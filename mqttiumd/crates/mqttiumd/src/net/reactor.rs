@@ -446,6 +446,8 @@ struct Shared {
     owing: AtomicBool,
     /// The thread left its loop: nothing queued from now on is served.
     dead: AtomicBool,
+    /// What its connections have carried, said once a pass.
+    traffic: super::traffic::Said,
     /// The single-owner loop's (`Link::notify_owned`), set at creation.
     inline: bool,
     /// Tests: the bound of the blocking wait in progress, `Some(None)` for
@@ -479,6 +481,7 @@ impl Shared {
             waker,
             owing: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            traffic: super::traffic::Said::default(),
             inline: false,
             #[cfg(test)]
             blocked: Mutex::new(None),
@@ -867,6 +870,13 @@ impl Reactors {
             next: AtomicUsize::new(0),
             id,
         })
+    }
+
+    /// What the connections of the pool have carried.
+    pub(crate) fn traffic(&self) -> super::Traffic {
+        (self.threads.iter())
+            .map(|(shared, _)| shared.traffic.read())
+            .fold(super::Traffic::default(), super::Traffic::plus)
     }
 
     /// Creates the link of a task before the task itself exists, so that
@@ -1774,6 +1784,7 @@ fn run(poll: Poll, shared: &Shared) {
             return;
         }
         lp.run_ready(None);
+        shared.traffic.say(lp.scratch.traffic);
         let deadline = lp.deadline();
         if !lp.wait(shared, deadline, &|| false) {
             return;
@@ -1942,6 +1953,7 @@ pub(crate) fn inline_drive(start: &PassStart) -> Drive {
         let (ran, spent) = owned
             .lp
             .run_ready(Some((INLINE_BUDGET, start.at, start.bytes)));
+        owned.shared.traffic.say(owned.lp.scratch.traffic);
         Drive { ran, spent }
     })
 }

@@ -1249,8 +1249,12 @@ impl<F: Framing> Task<F> {
     ) -> Result<bool, &'static str> {
         let (count, progress) = match self.core.send_bytes(&scratch.ciphertext, &[]) {
             Ok(count) if count == scratch.ciphertext.len() => {
-                for frame in scratch.write_batch.drain(..) {
-                    Kept::from(frame).written(&mut scratch.reports_batch, &mut scratch.left);
+                for kept in (scratch.write_batch.drain(..)).filter_map(Kept::alone::<F>) {
+                    kept.written(
+                        &mut scratch.reports_batch,
+                        &mut scratch.left,
+                        &mut scratch.traffic,
+                    );
                 }
                 return Ok(true);
             }
@@ -1433,10 +1437,20 @@ impl<F: Framing> Task<F> {
         }
         let completed = output.take().expect("the frame written");
         if completed.batch.is_empty() {
-            Kept::from(completed.frame).written(&mut scratch.reports_batch, &mut scratch.left);
+            if let Some(kept) = Kept::alone::<F>(completed.frame) {
+                kept.written(
+                    &mut scratch.reports_batch,
+                    &mut scratch.left,
+                    &mut scratch.traffic,
+                );
+            }
         }
         for kept in completed.batch {
-            kept.written(&mut scratch.reports_batch, &mut scratch.left);
+            kept.written(
+                &mut scratch.reports_batch,
+                &mut scratch.left,
+                &mut scratch.traffic,
+            );
         }
         Ok(true)
     }
@@ -1534,6 +1548,7 @@ impl<F: Framing> Task<F> {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
                         heard_packet = true;
+                        scratch.traffic.packets_received += 1;
                     }
                     let to_core = credit.is_none() || !is_shard_ack(&packet);
                     allowed.ends(&packet, to_core);
@@ -1731,7 +1746,10 @@ impl<F: Framing> Task<F> {
             self.core.give_room()?;
         }
         let owed = self.framing.owes();
-        progress |= self.input_turn(scratch)?;
+        let before = self.machine.parser.consumed;
+        let turned = self.input_turn(scratch);
+        (scratch.traffic).read(before, self.machine.parser.consumed);
+        progress |= turned?;
         // What the framing now has to send leaves with the next turn.
         progress |= !owed && self.framing.owes();
         // Nothing a follow-up turn could act on without an event: the read

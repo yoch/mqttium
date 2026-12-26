@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a client waits for the broker: a watchdog only.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -349,6 +349,44 @@ fn a_websocket_client_and_another_one_talk() {
         client.stream.write_all(&leaves.concat()).unwrap();
         assert_eq!(client.ends(), b"\x88\x02\x03\xe8", "a Close, and the end");
     }
+}
+
+/// SIGHUP reads the certificate of a `wss://` listener again: who connects then
+/// is given the new one, and who was connected goes on.
+#[test]
+fn a_reload_gives_a_secure_listener_its_new_certificate() {
+    let dir = temp_dir("reload");
+    certificate(&dir);
+    let d = dir.display();
+    let body = format!(
+        "listener 0 127.0.0.1\nprotocol websockets\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n"
+    );
+    let broker = Broker::start(dir.clone(), &body, 1, &[]);
+    let address = broker.address(0);
+    let [mut before, mut after] = [b"be", b"af"].map(|client_id| {
+        if client_id == b"af" {
+            // It signs itself: whoever trusts it takes no other.
+            certificate(&dir);
+            let pid = nix::unistd::Pid::from_raw(broker.child.id().try_into().unwrap());
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+            let deadline = Instant::now() + PATIENCE;
+            while !std::fs::read_to_string(dir.join("events.jsonl"))
+                .unwrap()
+                .contains("\"certificate_reloaded\"")
+            {
+                assert!(Instant::now() < deadline, "the certificate is not read");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut client = Client::new(Box::new(tls(&dir, address)), address);
+        client.connect(V5, client_id);
+        client.subscribe(V5, client_id[0]);
+        client
+    });
+    before.say(&publish(V5, b'a', b"1"));
+    assert_eq!(after.takes(), publish(V5, b'a', b"1"));
+    after.say(&publish(V5, b'b', b"2"));
+    assert_eq!(before.takes(), publish(V5, b'b', b"2"));
 }
 
 /// The packets stand anywhere in the frames (MQTT-6.0.0-2): several in one, or

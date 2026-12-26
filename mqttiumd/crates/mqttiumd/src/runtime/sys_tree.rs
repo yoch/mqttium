@@ -1,0 +1,346 @@
+//! The topics that the broker publishes about itself, `$SYS/broker/...`, under
+//! the names and in the forms of Mosquitto's (`sys_interval`).
+//!
+//! A value is read from a count that the broker keeps anyway, or that the
+//! thread that makes it keeps for itself. It is a live message at QoS 0
+//! (`Owner::broker_message`): nothing is stored. Every `sys_interval` the
+//! values are read, and those that changed go to the clients that subscribe to
+//! them; a new subscription is given the values as they were last read, with
+//! RETAIN 1. While nobody subscribes, the broker does not wake for them: they
+//! are read by the first pass after their time.
+use super::wait_bound::{DeadlineSource, OwedInstant};
+use super::{Failure, Runtime, event_failure};
+use crate::codec::Packet;
+use crate::net::Traffic;
+use crate::writer::StoredMessages;
+use mqttiumd_contract::packet::{InboundPacket, SharedBytes};
+use mqttiumd_contract::pubsub::{LiveOrigin, Qos0DropReason, Qos0Origin};
+use mqttiumd_core::owner::{DelegatedQos0Batch, Population, ShardStepOutcome};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+const PREFIX: &str = "$SYS/broker/";
+const VERSION: &str = concat!("mqttiumd version ", env!("CARGO_PKG_VERSION"));
+
+/// The averages of `load/...`, with their time in seconds.
+const WINDOWS: [(&str, f64); 3] = [("1min", 60.0), ("5min", 300.0), ("15min", 900.0)];
+const COUNTS: usize = 22;
+const FLOWS: usize = 9;
+
+/// What the coordinator counts for these topics alone, since the start.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Counts {
+    /// The transports accepted, refused at a limit or not.
+    pub(super) sockets: u64,
+    connects: u64,
+    publishes: u64,
+    payload_bytes: u64,
+    /// The sessions that their Session Expiry Interval ended.
+    pub(super) expired: u64,
+}
+
+impl Counts {
+    /// A connection has given `packet`.
+    #[inline]
+    pub(super) fn received(&mut self, packet: &Packet) {
+        match packet {
+            Packet::Core(InboundPacket::Publish { payload, .. }) => {
+                self.publishes += 1;
+                self.payload_bytes += payload.len() as u64;
+            }
+            Packet::Connect(_) => self.connects += 1,
+            _ => {}
+        }
+    }
+}
+
+/// What the values are made of, read at once.
+#[derive(Clone, Copy, Default)]
+struct Figures {
+    owner: Population,
+    stored: StoredMessages,
+    carried: Traffic,
+    counts: Counts,
+    /// The copies that had no room.
+    dropped: u64,
+}
+
+impl Figures {
+    fn counts(&self, maximum: u64) -> [(&'static str, u64); COUNTS] {
+        let Self {
+            owner,
+            stored,
+            carried,
+            counts,
+            dropped,
+        } = self;
+        let [sessions, connected, subscriptions] =
+            [owner.sessions, owner.connected, owner.subscriptions].map(|count| count as u64);
+        let disconnected = sessions.saturating_sub(connected);
+        [
+            ("clients/total", sessions),
+            ("clients/maximum", maximum),
+            ("clients/connected", connected),
+            ("clients/active", connected),
+            ("clients/disconnected", disconnected),
+            ("clients/inactive", disconnected),
+            ("clients/expired", counts.expired),
+            ("subscriptions/count", subscriptions),
+            ("retained messages/count", stored.retained),
+            ("messages/stored", stored.count),
+            ("store/messages/count", stored.count),
+            ("store/messages/bytes", stored.payload_bytes),
+            ("messages/received", carried.packets_received),
+            ("messages/sent", carried.packets_sent),
+            ("bytes/received", carried.bytes_received),
+            ("bytes/sent", carried.bytes_sent),
+            ("publish/messages/received", counts.publishes),
+            ("publish/messages/sent", carried.publishes_sent),
+            ("publish/messages/dropped", *dropped),
+            ("publish/bytes/received", counts.payload_bytes),
+            ("publish/bytes/sent", carried.payload_sent),
+            ("connections/socket/count", counts.sockets),
+        ]
+    }
+
+    /// The counts whose loads are published.
+    fn flows(&self) -> [(&'static str, u64); FLOWS] {
+        let Self {
+            carried,
+            counts,
+            dropped,
+            ..
+        } = self;
+        [
+            ("messages/received", carried.packets_received),
+            ("messages/sent", carried.packets_sent),
+            ("publish/received", counts.publishes),
+            ("publish/sent", carried.publishes_sent),
+            ("publish/dropped", *dropped),
+            ("bytes/received", carried.bytes_received),
+            ("bytes/sent", carried.bytes_sent),
+            ("sockets", counts.sockets),
+            ("connections", counts.connects),
+        ]
+    }
+}
+
+/// A count, and the averages of what it grows by in a minute.
+#[derive(Clone, Copy, Default)]
+struct Load {
+    counted: u64,
+    averages: [f64; WINDOWS.len()],
+}
+
+impl Load {
+    /// The count is `now`, `elapsed` seconds after the last reading: each
+    /// average moves towards the rate since then as Mosquitto's does.
+    fn read(&mut self, now: u64, elapsed: f64) {
+        let grown = now.wrapping_sub(self.counted);
+        self.counted = now;
+        let rate = grown as f64 * 60.0 / elapsed;
+        for (average, (_, window)) in self.averages.iter_mut().zip(WINDOWS) {
+            *average = rate + (-elapsed / window).exp() * (*average - rate);
+        }
+    }
+}
+
+/// A topic, with its value as it was last read.
+struct Topic {
+    name: SharedBytes,
+    text: SharedBytes,
+    /// Whether that value has still to go to the subscribers.
+    changed: bool,
+}
+
+fn shared(text: &str) -> SharedBytes {
+    SharedBytes::copy_from(text.as_bytes(), text.len()).expect("no more than its own length")
+}
+
+/// The topics of the broker, and when they are read again.
+pub(crate) struct SysTree {
+    /// `sys_interval`; `None`: 0, there are none.
+    interval: Option<Duration>,
+    started: Instant,
+    /// When the values were last read, and when they are read again.
+    read_at: Instant,
+    due: OwedInstant<{ DeadlineSource::SysTopics as u8 }>,
+    pub(super) counts: Counts,
+    /// The highest `clients/total` of a reading.
+    maximum: u64,
+    loads: [Load; FLOWS],
+    /// Under the end of their name.
+    topics: BTreeMap<String, Topic>,
+    /// The messages that go to the clients, in order.
+    leaving: VecDeque<DelegatedQos0Batch>,
+}
+
+impl SysTree {
+    /// The topics of a broker that starts at `now`: their first reading is due.
+    pub(crate) fn new(interval: u16, now: Instant) -> Self {
+        let interval = (interval != 0).then(|| Duration::from_secs(interval.into()));
+        let mut due = OwedInstant::NONE;
+        due.set(interval.map(|_| now));
+        Self {
+            interval,
+            started: now,
+            read_at: now,
+            due,
+            counts: Counts::default(),
+            maximum: 0,
+            loads: [Load::default(); FLOWS],
+            topics: BTreeMap::new(),
+            leaving: VecDeque::new(),
+        }
+    }
+
+    /// Tests: `time` has passed since the last reading.
+    #[cfg(test)]
+    pub(super) fn passes(&mut self, time: Duration) {
+        self.started -= time;
+        self.read_at -= time;
+        self.due.set(self.due.get().map(|due| due - time));
+    }
+
+    fn say(&mut self, topic: &str, text: &str) {
+        match self.topics.get_mut(topic) {
+            Some(held) if held.text.as_slice() == text.as_bytes() => {}
+            Some(held) => {
+                held.text = shared(text);
+                held.changed = true;
+            }
+            None => {
+                let held = Topic {
+                    name: shared(&format!("{PREFIX}{topic}")),
+                    text: shared(text),
+                    changed: true,
+                };
+                self.topics.insert(topic.to_owned(), held);
+            }
+        }
+    }
+
+    /// Every value at `now`.
+    fn read(&mut self, now: Instant, figures: &Figures) {
+        let elapsed = now.saturating_duration_since(self.read_at).as_secs_f64();
+        self.maximum = self.maximum.max(figures.owner.sessions as u64);
+        self.say("version", VERSION);
+        let uptime = now.saturating_duration_since(self.started).as_secs();
+        self.say("uptime", &format!("{uptime} seconds"));
+        for (topic, count) in figures.counts(self.maximum) {
+            self.say(topic, &count.to_string());
+        }
+        for (at, (flow, count)) in figures.flows().into_iter().enumerate() {
+            if elapsed > 0.0 {
+                self.loads[at].read(count, elapsed);
+            }
+            for ((window, _), average) in WINDOWS.iter().zip(self.loads[at].averages) {
+                self.say(&format!("load/{flow}/{window}"), &format!("{average:.2}"));
+            }
+        }
+        self.read_at = now;
+    }
+}
+
+impl Runtime<'_> {
+    /// Gives the new subscribers of the topics the present values, then reads
+    /// the topics when their time has come and gives those that changed.
+    #[inline]
+    pub(super) fn sys_topics_at(&mut self, now: Instant) -> Result<(), Failure> {
+        if self.owner.broker_subscriptions() != 0 {
+            for (session, filter) in self.owner.take_new_broker_readers() {
+                let read = |topic: &&Topic| {
+                    let (filter, name) = (filter.as_slice(), topic.name.as_slice());
+                    mqttiumd_contract::topic::matches(filter, name)
+                };
+                for topic in self.sys.topics.values().filter(read) {
+                    let present = (self.owner).broker_message_to(session, &topic.name, &topic.text);
+                    self.sys.leaving.extend(present);
+                }
+            }
+            if !self.sys.leaving.is_empty() {
+                self.give_sys_messages()?;
+            }
+        }
+        if self.sys.due.get().is_some_and(|due| due <= now) {
+            self.read_sys_topics(now)?;
+            self.give_sys_messages()?;
+        }
+        Ok(())
+    }
+
+    /// When the wait has to end for `sys_topics_at`: only while somebody
+    /// subscribes to the topics.
+    #[inline]
+    pub(super) fn sys_topics_due(&self) -> Option<Instant> {
+        (self.sys.due.get()).filter(|_| self.owner.broker_subscriptions() != 0)
+    }
+
+    #[cold]
+    fn read_sys_topics(&mut self, now: Instant) -> Result<(), Failure> {
+        let Some(interval) = self.sys.interval else {
+            return Ok(());
+        };
+        self.sys.due.defer(now, now + interval);
+        if !self.sys.leaving.is_empty() {
+            // The clients have still to be given the last ones: the values are
+            // read a time later.
+            return Ok(());
+        }
+        let figures = Figures {
+            owner: self.owner.population(),
+            stored: self.writer.stored(),
+            carried: crate::net::carried(),
+            counts: self.sys.counts,
+            dropped: self.events.copies_dropped(),
+        };
+        self.sys.read(now, &figures);
+        for topic in self.sys.topics.values_mut() {
+            if !std::mem::take(&mut topic.changed) {
+                continue;
+            }
+            match self.owner.broker_message(&topic.name, &topic.text) {
+                Ok(message) => self.sys.leaving.extend(message),
+                Err(receivers) => (self.events)
+                    .counted(&self.local_tallies)
+                    .qos0_dropped(
+                        Qos0Origin::Live(LiveOrigin::Broker { present: false }),
+                        None,
+                        receivers,
+                        Qos0DropReason::CapacityExceeded,
+                    )
+                    .map_err(event_failure)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Each message goes to the shards of its receivers, or to the owner's queue
+    /// of live messages. One that finds no place for its effect waits, with
+    /// those that follow it, for the next pass.
+    #[cold]
+    fn give_sys_messages(&mut self) -> Result<(), Failure> {
+        while let Some(message) = self.sys.leaving.pop_front() {
+            if let Some(shards) = self.shards.as_mut() {
+                shards.send_qos0(message);
+                continue;
+            }
+            match self.owner.step_shard_qos0(&message, None) {
+                ShardStepOutcome::Applied { .. } => {
+                    self.progress = self.progress.wrapping_add(1);
+                }
+                ShardStepOutcome::NeedCapacity(_) => {
+                    self.sys.leaving.push_front(message);
+                    break;
+                }
+                ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("core_exhausted")),
+                ShardStepOutcome::Fatal(_) => return Err(Failure::plain("core_fault")),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "sys_tree/tests.rs"]
+mod tests;

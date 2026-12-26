@@ -43,7 +43,7 @@ impl Wire {
                 let connection = *connection;
                 let publication = match live.origin() {
                     LiveOrigin::Volatile { publication } => publication,
-                    LiveOrigin::Will { .. } => VolatilePublicationId {
+                    LiveOrigin::Will { .. } | LiveOrigin::Broker { .. } => VolatilePublicationId {
                         source: connection,
                         ingress_order: 0,
                     },

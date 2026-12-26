@@ -2485,27 +2485,30 @@ impl Owner {
             expiry: *expiry,
             properties: properties.clone(),
         };
-        // Only a delivery shard may not know the connection yet: without one, a
-        // receiver costs one search.
-        let connection_of = |session| {
-            if self.delegated_deliveries {
-                self.settled_connection(session)
-            } else {
-                self.connection_of(session)
-            }
-        };
         let targets = selected.iter().map(|target| super::DelegatedQos0Target {
             target: target.session,
-            connection: connection_of(target.session).map(|generation| ConnectionKey {
-                session: target.session,
-                generation,
-            }),
+            connection: self.live_connection(target.session),
             retain: false,
         });
         admit(if waits {
             self.plan_live_behind(&source.client_id, message, targets, (ahead, None), draft)?
         } else {
             self.plan_live(message, targets, selected.len(), draft)?
+        })
+    }
+
+    /// The connection that takes a live message for `session`. Only a delivery
+    /// shard may not know it yet: without one, a receiver costs one search.
+    #[inline]
+    pub(super) fn live_connection(&self, session: SessionId) -> Option<ConnectionKey> {
+        let generation = if self.delegated_deliveries {
+            self.settled_connection(session)
+        } else {
+            self.connection_of(session)
+        };
+        generation.map(|generation| ConnectionKey {
+            session,
+            generation,
         })
     }
 
@@ -6468,6 +6471,7 @@ impl Owner {
                         self.note_subscriber(&control);
                     }
                     let changes = control.changes.as_slice();
+                    self.note_broker_readers(control.session, changes);
                     let replaying = self.replaying(control.session);
                     self.replays_changed(control.session, changes, cutoff);
                     let mut replaces = false;

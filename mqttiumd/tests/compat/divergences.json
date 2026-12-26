@@ -197,10 +197,9 @@
   },
   {
     "id": "subscribe/sys-explicit-filter-v4",
-    "class": "profile-refused",
-    "difference": "Mosquitto sends its retained `$SYS/broker/version` message; mqttiumd grants the subscription and publishes nothing under `$SYS`.",
-    "lot": "Operations: metrics published under `$SYS` (chapter 1, section 3, row Exploitation)",
-    "fingerprint": "7953345e71ed7efe"
+    "class": "unspecified",
+    "difference": "Each broker sends its own name and version on `$SYS/broker/version`, with RETAIN 1.",
+    "fingerprint": "8946f2e0abfbda77"
   },
   {
     "id": "will/delay-interval-v5",

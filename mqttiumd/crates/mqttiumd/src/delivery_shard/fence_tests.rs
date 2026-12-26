@@ -105,7 +105,6 @@ pub(super) fn harness_sized(name: &str, room: u64, max_sessions: u32, limits: Li
         control_sender,
         control_receiver,
         wake: wake.clone(),
-        has_expiring: Arc::default(),
     };
     let (commands, coord_rx) = crate::wake::signalled(8, &wake);
     let path = std::env::temp_dir().join(format!(

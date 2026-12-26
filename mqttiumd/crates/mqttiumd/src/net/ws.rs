@@ -209,6 +209,20 @@ impl Framing for Framed {
         frame.bytes = bytes;
     }
 
+    /// The answer to the request and the control frames hold no packet. No packet
+    /// of a server begins as one of them does, nor as a frame of data.
+    fn before(frame: &Write) -> Option<usize> {
+        match frame.bytes[..] {
+            [b'H', ..] | [0x88..=0x8f, ..] => None,
+            [0x80..=0x87, length, ..] => Some(match length {
+                126 => 4,
+                127 => 10,
+                _ => 2,
+            }),
+            _ => Some(0),
+        }
+    }
+
     /// One frame holds the whole batch.
     fn begin(batch: &[Write], out: &mut Vec<u8>) -> usize {
         let header = Header::binary(batch.iter().map(Write::total_len).sum());

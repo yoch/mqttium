@@ -67,6 +67,10 @@ pub(super) trait Framing: Send + 'static {
     /// before a packet.
     fn wrap(frame: &mut Write);
 
+    /// How many bytes stand before the packet of `frame`, which left alone.
+    /// `None`: it holds none, but what the framing had to send.
+    fn before(frame: &Write) -> Option<usize>;
+
     /// Puts in `out` what goes before the packets of `batch`; how many bytes.
     fn begin(batch: &[Write], out: &mut Vec<u8>) -> usize;
 
@@ -141,6 +145,11 @@ impl Framing for Plain {
 
     #[inline(always)]
     fn wrap(_: &mut Write) {}
+
+    #[inline(always)]
+    fn before(_: &Write) -> Option<usize> {
+        Some(0)
+    }
 
     #[inline(always)]
     fn begin(_: &[Write], _: &mut Vec<u8>) -> usize {
