@@ -271,6 +271,35 @@ pub(super) fn named(effects: &[(EffectId, Effect)]) -> Vec<(u64, Vec<u32>)> {
         .collect()
 }
 
+/// The effects of a Will of QoS 1 for `topic`, which the store has.
+pub(super) fn will(owner: &mut Owner, topic: &[u8]) -> Vec<(EffectId, Effect)> {
+    let will = WillIntent {
+        id: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(9),
+        ),
+        session: SessionId::new(99_999),
+        client_id: bytes(b"gone"),
+        owner: None,
+        spec: WillSpec {
+            retain: false,
+            qos: Qos::AtLeastOnce,
+            topic: bytes(topic),
+            payload: bytes(b"p"),
+        },
+        state: WillState::Pending,
+    };
+    let read = applied(owner, Input::DiscoverWills);
+    let page = Input::WillPage {
+        effect: read[0].0,
+        items: BoundedVec::from_slice(core::slice::from_ref(&will), 1).unwrap(),
+        next: None,
+    };
+    run(owner, page)
+}
+
 /// Session 2 has three subscriptions with an identifier that match the topic
 /// `a`, two with the same one, beside another without; session 3 has only the
 /// latter; session 4, which is away, has one with an identifier.
@@ -333,31 +362,7 @@ fn a_copy_has_the_identifiers_of_the_subscriptions_that_match() {
         assert_eq!(copies(&effects), connected(text()), "retain {retain}");
     }
 
-    let will = WillIntent {
-        id: OperationId::new(
-            StoreIncarnation::new(1),
-            RunEpoch::new(1),
-            LogicalOwnerId::new(4),
-            OperationSeq::new(9),
-        ),
-        session: SessionId::new(99_999),
-        client_id: bytes(b"gone"),
-        owner: None,
-        spec: WillSpec {
-            retain: false,
-            qos: Qos::AtLeastOnce,
-            topic: bytes(b"a"),
-            payload: bytes(b"p"),
-        },
-        state: WillState::Pending,
-    };
-    let read = applied(&mut owner, Input::DiscoverWills);
-    let page = Input::WillPage {
-        effect: read[0].0,
-        items: BoundedVec::from_slice(core::slice::from_ref(&will), 1).unwrap(),
-        next: None,
-    };
-    let effects = run(&mut owner, page);
+    let effects = will(&mut owner, b"a");
     assert_eq!(named(&effects), ids);
     let effects = commit(&mut owner, &effects);
     assert_eq!(copies(&effects), connected(None));

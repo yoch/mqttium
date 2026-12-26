@@ -1080,7 +1080,7 @@ pub fn retained_records_producer_owner<S: DurableStore>(
 
 /// The publication of `will`, a Will of `r/will` with the payload `gone`, to
 /// `targets`. `qos` and `retain` are those of the Will.
-fn will_publication<S: DurableStore>(
+pub(super) fn will_publication<S: DurableStore>(
     w: &World<S>,
     seq: u64,
     will: OperationId,

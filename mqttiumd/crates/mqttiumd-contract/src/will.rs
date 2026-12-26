@@ -110,6 +110,7 @@ pub struct WillPublication {
     pub topic: SharedBytes,
     pub payload: PayloadRef,
     pub costs: Costs,
+    /// By ascending session, which has one for each of its copies.
     pub targets: BoundedVec<Target>,
     /// Present for a retained Will. Bit i preserves RETAIN on live target i.
     pub live_retain: Option<RetainMask>,
@@ -135,7 +136,7 @@ impl WillPublication {
                     index: index as u32,
                 })
                 || target.cause != DeliveryCause::LiveExact
-                || last.is_some_and(|session| session >= target.session)
+                || last.is_some_and(|last| last > target.session)
             {
                 return Err(RecipeError::InvalidField("will_targets"));
             }

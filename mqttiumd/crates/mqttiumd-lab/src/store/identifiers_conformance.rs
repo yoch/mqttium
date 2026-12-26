@@ -4,7 +4,9 @@ use super::conformance::{World, accounts_match_what_is_held, publication_id};
 use super::durable::*;
 use super::ownership_conformance::{DenyTopic, purge_all};
 use super::retained_conformance::expiry::{at, claim, clock, expiring, lifetime};
-use super::retained_conformance::{admitted, commit, consume, frozen, limits, pages, subscribe};
+use super::retained_conformance::{
+    admitted, commit, consume, frozen, limits, pages, subscribe, will_due, will_publication,
+};
 use mqttiumd_contract::command::{Command, LAST_KIND, Recipe, WithIdentifiers};
 use mqttiumd_contract::ids::{DeliveryId, SessionId, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
@@ -259,7 +261,7 @@ pub fn a_session_may_have_several_copies_of_a_message<S: DurableStore>(
     let one = Qos::AtLeastOnce;
     let value = admitted(&w, 1, b"m", b"value", one, &[]);
     commit(&mut w.store, &value);
-    let ask = subscribe(&w, 2, b, 1_000, &[(b"$share/g/m", one, 0)]);
+    let ask = subscribe(&w, 2, b, &[(b"$share/g/m", one, 0)]);
     commit(&mut w.store, &asking(&ask, &[300]));
     let message = admitted(&w, 3, b"m", b"payload", one, &[b, b, b, c]);
     commit(&mut w.store, &identified(message, &[(1, 7), (2, 300)]));
@@ -284,6 +286,20 @@ pub fn a_session_may_have_several_copies_of_a_message<S: DurableStore>(
     assert_eq!(read(&w.store, b), [copies[0], copies[2]]);
     let state = w.store.snapshot().expect("a snapshot");
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+
+    // A Will too.
+    for kind in [(one, false), (one, true)] {
+        let (mut w, will) = will_due(make, limits(), kind);
+        let (b, c) = (w.b, w.c);
+        let message = will_publication(&w, 4, will, kind, &[b, b, b, c]);
+        commit(&mut w.store, &identified(message, &[(1, 7), (2, 300)]));
+        w.store = reopen(w.store);
+        assert_eq!(read(&w.store, b), copies);
+        // It had an older message of the topic.
+        assert_eq!(read(&w.store, c), [[0; 0]; 2]);
+        let state = w.store.snapshot().expect("a snapshot");
+        assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+    }
 }
 
 pub fn all<S: DurableStore>(make: Make<'_, S>, reopen: &dyn Fn(S) -> S) {

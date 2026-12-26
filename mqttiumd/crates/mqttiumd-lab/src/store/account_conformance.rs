@@ -39,7 +39,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
 use mqttiumd_contract::subscription_id::MAX_SUBSCRIPTION_ID;
-use mqttiumd_contract::will::{WillPublication, WillSpec, WillState};
+use mqttiumd_contract::will::{WillIntent, WillPublication, WillSpec, WillState};
 
 /// Room for some twenty small messages, and as many recipients: every history
 /// fills both.
@@ -211,6 +211,9 @@ pub struct Met {
     /// Copies that had Subscription Identifiers, and left.
     pub identifiers_given_back: u32,
     pub restarts: u32,
+    /// Those that found several copies of a message for one session: a PUBLISH,
+    /// a retained message and a Will.
+    pub restarts_with_several_copies: u32,
 }
 
 struct Run<'a, S> {
@@ -265,6 +268,43 @@ fn kept(length: usize, described: u64, producer: u64, targets: usize, qos: Qos) 
         retained: message(length, described, value, false) + producer,
         ..Taken::default()
     }
+}
+
+/// What the message of `will` takes for `targets` sessions, without
+/// identifiers.
+fn published(will: &WillIntent, targets: usize) -> Taken {
+    let spec = &will.spec;
+    let value = u64::from(spec.retain && !spec.payload.is_empty());
+    let holders = value + targets as u64;
+    let owner = will.owner.as_ref().map(SharedBytes::as_slice);
+    let producer = value * named(will.client_id.as_slice(), owner);
+    let described = spec.topic.len() as u64;
+    Taken {
+        messages: message(spec.payload.len(), described, holders, false) + producer,
+        recipients: holders,
+        retained: message(spec.payload.len(), described, value, false) + producer,
+        ..Taken::default()
+    }
+}
+
+/// Whether a session has several copies of a PUBLISH, of a retained message and
+/// of a Will in `state`: `producer` sends all the messages but the Wills.
+fn has_several_copies(state: &DurableState, producer: SessionId) -> bool {
+    let mut copies = std::collections::BTreeMap::<_, u32>::new();
+    for (delivery, record) in &state.obligations {
+        *copies
+            .entry((record.target, delivery.publication))
+            .or_default() += 1;
+    }
+    let several = |will: bool, retained: Option<bool>| {
+        copies.iter().any(|((_, id), count)| {
+            let message = &state.publications[id];
+            *count > 1
+                && (message.source != producer) == will
+                && retained.is_none_or(|retained| message.retain == retained)
+        })
+    };
+    several(false, Some(false)) && several(false, Some(true)) && several(true, None)
 }
 
 /// The topic of a retained message: each has its own length.
@@ -537,10 +577,15 @@ impl<S: DurableStore> Run<'_, S> {
         self.apply(before, command, NOBODY, &Taken::default(), false)
     }
 
+    /// Some of the sessions, twice for two copies.
     fn recipients(&mut self, state: &DurableState) -> Vec<SessionId> {
-        let mut sessions = active(state);
-        sessions.retain(|_| self.random.below(3) == 0);
-        sessions
+        let mut to = Vec::new();
+        for session in active(state) {
+            let copies = [0, 0, 0, 0, 1, 2][self.random.below(6)];
+            to.extend(std::iter::repeat_n(session, copies));
+        }
+        to.truncate(self.limits.max_targets_per_admission);
+        to
     }
 
     /// A message to some of the sessions, at QoS 1 or 2.
@@ -627,7 +672,9 @@ impl<S: DurableStore> Run<'_, S> {
         } else {
             self.payload()
         };
-        let targets = &[self.w.b, self.w.c][..self.random.below(3)];
+        let (b, c) = (self.w.b, self.w.c);
+        let (few, twice) = ([b, c], [b, b, c]);
+        let targets = [&few[..0], &few[..1], &few, &twice][self.random.below(4)];
         let qos = [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce][self.random.below(3)];
         let mut command = admitted(&self.w, self.sequence, topic, &payload, qos, targets);
         if self.random.below(3) == 0 {
@@ -919,25 +966,18 @@ impl<S: DurableStore> Run<'_, S> {
     }
 
     /// The Will `id`, which waits, becomes a message for `targets`.
-    fn publish_will_to(&mut self, before: &DurableState, id: OperationId, targets: &[SessionId]) {
+    fn publish_will_to(
+        &mut self,
+        before: &DurableState,
+        id: OperationId,
+        targets: &[SessionId],
+    ) -> bool {
         let will = &before.wills[&id];
-        let spec = &will.spec;
-        let kept = u64::from(spec.retain && !spec.payload.is_empty());
-        let holders = kept + targets.len() as u64;
-        let owner = will.owner.as_ref().map(SharedBytes::as_slice);
-        let producer = kept * named(will.client_id.as_slice(), owner);
         let command = will_message(before, self.w.epoch, self.sequence, id, targets);
         let (command, identifiers) = self.identified(command, targets.len());
-        let topic = spec.retain.then_some(spec.topic.as_slice());
-        let described = spec.topic.len() as u64;
-        let adds = Taken {
-            messages: message(spec.payload.len(), described, holders, false)
-                + producer
-                + identifiers,
-            recipients: holders,
-            retained: message(spec.payload.len(), described, kept, false) + producer,
-            ..Taken::default()
-        };
+        let topic = will.spec.retain.then_some(will.spec.topic.as_slice());
+        let mut adds = published(will, targets.len());
+        adds.messages += identifiers;
         self.apply(
             before,
             &command,
@@ -947,7 +987,76 @@ impl<S: DurableStore> Run<'_, S> {
             },
             &adds,
             true,
-        );
+        )
+    }
+
+    /// Every client has a Will. Two fit once the messages keep to their share;
+    /// the clients after those are refused.
+    fn hold_wills(&mut self) {
+        self.make_room(1, 1);
+        for client in 0..CLIENTS {
+            let before = self.next();
+            let will = WillSpec {
+                retain: false,
+                qos: Qos::AtLeastOnce,
+                topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
+                payload: SharedBytes::copy_from(&[], 1_024).expect("fits"),
+            };
+            self.connect_as(&before, client, false, Some(will));
+        }
+    }
+
+    /// A Will that waits: the first, whose client leaves now if it is there.
+    fn waiting_will(&mut self) -> OperationId {
+        let before = self.next();
+        let (id, will) = before.wills.iter().next().expect("a Will is held");
+        if will.state == WillState::Armed {
+            let guard = SessionGuard {
+                session: will.session,
+                opened_by: before.sessions[&will.session].opened_by,
+            };
+            let operation = operation_id(self.w.epoch, self.sequence);
+            let command = end_will(operation, guard, SessionExpiry::Never, true);
+            self.ends(&before, &command);
+        }
+        *id
+    }
+
+    /// A session has two copies of a PUBLISH, of a retained message and of a
+    /// Will when the store starts again.
+    fn several_copies(mut self) -> Self {
+        const TOPIC: &[u8] = b"r/twice";
+        let (twice, qos) = ([self.w.b; 2], Qos::AtLeastOnce);
+        let will = self.waiting_will();
+        let before = self.state();
+        let of_will = published(&before.wills[&will], twice.len());
+        let producer = self.producer(&before);
+        let value = kept(1, TOPIC.len() as u64, producer, twice.len(), qos);
+        // The retained values leave room for both in their half.
+        let half = self.limits.budget.stored / 2;
+        loop {
+            let before = self.next();
+            if taken(&before, NOBODY).retained + value.retained + of_will.retained <= half {
+                break;
+            }
+            let topic = before.retained.keys().next().expect("some are retained");
+            self.value(&before, topic, 0, Qos::AtMostOnce, &[]);
+        }
+        // Three identifiers at most for each copy of the Will.
+        let identifiers = twice.len() as u64 * held(length_of(&[MAX_SUBSCRIPTION_ID; 3]));
+        let bytes = message(0, 1, 2, false) + value.messages + of_will.messages + identifiers;
+        self.make_room(bytes, 8);
+        let before = self.next();
+        assert!(self.publish_empty(&before, &twice), "it had room");
+        let before = self.next();
+        let retained = self.value(&before, TOPIC, 1, qos, &twice);
+        assert!(retained, "it had room");
+        let before = self.next();
+        assert!(self.publish_will_to(&before, will, &twice), "it had room");
+        let before = self.next();
+        self = self.restart(&before);
+        self.check();
+        self
     }
 
     /// Time passes, and what expired is removed.
@@ -1012,6 +1121,8 @@ impl<S: DurableStore> Run<'_, S> {
         self.w.epoch = open(&mut self.w.store);
         self.clock();
         self.met.restarts += 1;
+        let several = has_several_copies(before, self.w.producer);
+        self.met.restarts_with_several_copies += u32::from(several);
         self
     }
 
@@ -1052,19 +1163,9 @@ impl<S: DurableStore> Run<'_, S> {
         let share = self.limits.budget.stored;
         let producer = self.producer(&self.state());
         let value = |length| kept(length, KEPT.len() as u64, producer, 0, Qos::AtMostOnce).messages;
-        // Two Wills fit once the messages keep to their share; the clients
-        // after those are refused.
-        self.make_room(1, 1);
-        for client in 0..CLIENTS {
-            let before = self.next();
-            let will = WillSpec {
-                retain: false,
-                qos: Qos::AtLeastOnce,
-                topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
-                payload: SharedBytes::copy_from(&[], 1_024).expect("fits"),
-            };
-            self.connect_as(&before, client, false, Some(will));
-        }
+        self.hold_wills();
+        self = self.several_copies();
+        self.hold_wills();
         // Retained values until they have their half, and one is refused.
         let retained = taken(&self.state(), NOBODY).retained;
         self.make_room(share / 2 + 2 * MESSAGE_BYTES - retained, 8);
@@ -1118,21 +1219,11 @@ impl<S: DurableStore> Run<'_, S> {
                 break;
             }
         }
-        // The Will that waits, or one whose client leaves now.
+        let id = self.waiting_will();
         let before = self.next();
-        let (id, will) = before.wills.iter().next().expect("two Wills are held");
-        if will.state == WillState::Armed {
-            let guard = SessionGuard {
-                session: will.session,
-                opened_by: before.sessions[&will.session].opened_by,
-            };
-            let operation = operation_id(self.w.epoch, self.sequence);
-            let command = end_will(operation, guard, SessionExpiry::Never, true);
-            self.ends(&before, &command);
-        }
-        let before = self.next();
-        let retained = will.spec.retain && !will.spec.payload.is_empty();
-        self.publish_will_to(&before, *id, &targets[..usize::from(!retained)]);
+        let spec = &before.wills[&id].spec;
+        let retained = spec.retain && !spec.payload.is_empty();
+        self.publish_will_to(&before, id, &targets[..usize::from(!retained)]);
         let before = self.next();
         self.value(&before, b"r/lost", LONGEST, Qos::AtMostOnce, &targets);
         let before = self.next();
@@ -1290,6 +1381,10 @@ pub fn all<S: DurableStore>(
                 met.identifiers_given_back,
             ),
             ("restarts", met.restarts),
+            (
+                "restarts with several copies for a session",
+                met.restarts_with_several_copies,
+            ),
         ] {
             assert!(times > 0, "seed {seed} met no {what}: {met:?}");
         }

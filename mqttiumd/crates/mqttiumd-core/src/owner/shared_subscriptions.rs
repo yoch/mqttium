@@ -2,7 +2,7 @@
 //! chooses, and the copies that a session gets for itself and for its groups.
 
 use super::copied_identifiers::{
-    answers, commit, connect_with, copies, named, packet, publish, run,
+    answers, commit, connect_with, copies, named, packet, publish, run, will,
 };
 use super::groups::Published;
 use super::routing::{Refusal, Selection};
@@ -350,6 +350,11 @@ fn a_session_gets_a_copy_for_itself_and_for_each_group() {
         let effects = commit(&mut owner, &effects);
         assert_eq!(sent(&effects), [(3, vec![])], "retain {retain}");
     }
+
+    let effects = will(&mut owner, b"c");
+    assert_eq!(sorted(named(&effects)), expected);
+    let effects = commit(&mut owner, &effects);
+    assert_eq!(sent(&effects), [(3, vec![])]);
 
     // One receiver, that a group chose: the message goes on at once.
     assert_eq!(

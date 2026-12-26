@@ -127,6 +127,64 @@ fn will_open_end_and_publication_have_distinct_strict_roundtrips() {
     assert!(!debug.contains("offline"));
     assert!(!debug.contains("atelier"));
 }
+/// A session has a target for each of its copies, one after the other, and the
+/// sessions come in ascending order.
+#[test]
+fn a_will_may_have_several_copies_for_a_session() {
+    let id = PublicationId::new(
+        StoreIncarnation::new(1),
+        RunEpoch::new(2),
+        LogicalOwnerId::new(3),
+        PublicationSeq::new(1),
+    );
+    let will_to = |sessions: &[u64]| {
+        let target = |(session, index): (&u64, u32)| Target {
+            session: SessionId::new(*session),
+            session_revision: Revision::new(1),
+            delivery: DeliveryId {
+                publication: id,
+                index,
+            },
+            effective_qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
+            cause: DeliveryCause::LiveExact,
+        };
+        let targets: Vec<_> = sessions.iter().zip(0..).map(target).collect();
+        FrozenRecipe::freeze(Recipe::WillPublication(WillPublication {
+            live_retain: None,
+            operation: op(3),
+            will: op(1),
+            publication: id,
+            route_revision: Revision::new(1),
+            topic: bytes(b"t"),
+            payload: PayloadRef {
+                id: PayloadId::new(
+                    StoreIncarnation::new(1),
+                    RunEpoch::new(2),
+                    LogicalOwnerId::new(3),
+                    PayloadSeq::new(1),
+                ),
+                length: PayloadBytes::new(7),
+            },
+            costs: Costs {
+                payload_bytes: PayloadBytes::new(7),
+                references: References::new(sessions.len() as u64),
+                exchange_slots: ExchangeSlots::ZERO,
+                receipt_slots: ReceiptSlots::new(1),
+            },
+            targets: BoundedVec::from_slice(&targets, targets.len()).unwrap(),
+        }))
+    };
+    let several = will_to(&[5, 5, 5, 6]).expect("ascending");
+    let raw = several.to_canonical_bytes();
+    assert_eq!(
+        Recipe::decode_canonical(&raw, 16, 1024).as_ref(),
+        Ok(several.get())
+    );
+    for sessions in [&[6, 5][..], &[5, 6, 5]] {
+        let refused = will_to(sessions).map(|_| ());
+        assert_eq!(refused, Err(RecipeError::InvalidField("will_targets")));
+    }
+}
 #[test]
 fn invalid_will_is_rejected_before_encoding() {
     for topic in [b"".as_slice(), b"a/+", b"a/#", b"a\0b", b"\xff"] {
