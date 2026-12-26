@@ -613,8 +613,9 @@ impl Connections {
         // the read only rewinds `next` or blocks `known_through` when a
         // notified obligation at or below the page bound was missed by `items`.
         let (next_after, allow_advance) = if discard {
-            // A page that is empty for want of bytes is read again from the
-            // cursor of its read, unless a notification says otherwise.
+            // A page without a message that has not read to the end is read
+            // again from the cursor of its read, unless a notification says
+            // otherwise.
             let again = next.filter(|_| dirty.is_none() && !c.rescan_needed);
             c.rescan_needed = true;
             c.caught_up = false;

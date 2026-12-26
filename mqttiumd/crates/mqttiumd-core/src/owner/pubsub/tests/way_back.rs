@@ -612,6 +612,50 @@ fn an_end_given_up_does_not_end_the_gap() {
     world.all_arrived();
 }
 
+/// The message where the read ends is stored, and leaves memory before the page
+/// comes and before the answer to its commit. The next read shows it, before the
+/// one stored behind it, whether the page showed a message or none.
+#[test]
+fn an_end_given_up_before_its_answer_is_read_next() {
+    for empty in [true, false] {
+        let mut world = World::new(Qos::AtLeastOnce, 8);
+        if empty {
+            world.refused.insert(1);
+        }
+        world.turns = false;
+        world.publish_unclaimed();
+        assert!(!world.publish());
+        world.store();
+        world.answer();
+        world.store();
+        if empty {
+            // As a SUBSCRIBE asks for.
+            world.owner.read_from_the_start(TARGET);
+        }
+        world.turns = true;
+        world.work();
+        assert!(world.reads[0].until.is_some());
+        world.read();
+        assert_eq!(world.shown, usize::from(!empty));
+        assert!(world.need(1) > 0);
+        assert_eq!(world.behind(), 0);
+        world.early_page();
+        world.publish_unclaimed();
+        while !world.commands.is_empty() {
+            world.store();
+        }
+        assert_eq!(world.reads.len(), 1, "{empty}");
+        // The answer is late still.
+        world.read();
+        world.early_page();
+        while !world.commands.is_empty() {
+            world.store();
+        }
+        world.settle();
+        world.all_arrived();
+    }
+}
+
 /// The first message is answered and ends while a page that shows it is under
 /// way: it does not come back.
 #[test]

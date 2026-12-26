@@ -4146,16 +4146,18 @@ impl Owner {
             }
         }
         debug_assert!(bytes <= read.bytes, "a page over the room of its read");
-        // One that ended before its first message, for want of bytes, is read
-        // again, with room for it.
-        let again = items.is_empty() && left_out > 0;
-        // The first message kept behind the gap ends it: the one that the read
-        // was to end at, or one that it shows, kept since it was asked for. A
-        // read that has met neither says nothing of what lacks.
         let kept = |id| {
             let known = self.pubsub.delivery(id);
             known.is_some_and(|slot| self.pubsub.deliveries.row(slot).is_behind())
         };
+        // One without a message is read again from its start if it ended for
+        // want of bytes, and then with room for the first one, or if it met its
+        // end, which has left memory since.
+        let again =
+            items.is_empty() && (left_out > 0 || met.is_some_and(|met| !kept(met.delivery)));
+        // The first message kept behind the gap ends it: the one that the read
+        // was to end at, or one that it shows, kept since it was asked for. A
+        // read that has met neither says nothing of what lacks.
         let end = if again {
             None
         } else {
@@ -4165,12 +4167,13 @@ impl Owner {
             connection,
             discard: again,
             known_only: read.known_only,
-            // With no end, it goes on after `met` too: that message is over since,
-            // and the page says nothing of those behind it.
+            // With no end, it goes on after the last message shown, never after
+            // `met`: that one has left memory, and may be still to be sent.
             next: if again {
                 read.after
             } else {
                 next.filter(|_| end.is_none())
+                    .and(items.last().map(WorkItem::cursor))
             },
             end,
         }))
