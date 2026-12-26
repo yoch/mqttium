@@ -356,7 +356,7 @@ fn the_read_of_a_will_goes_after_a_packet_that_needs_no_command() {
         runtime.owner.set_will_gated(false);
         let (sensor, _lost) = with_a_will(runtime, b"sensor");
         // The read made at the start is answered.
-        until(runtime, |r| wills_are_read(r));
+        until(runtime, wills_are_read);
         gate.close();
         runtime.close(sensor, "test_close").unwrap();
         until(runtime, |r| !r.lifecycle_inflight.is_empty());
@@ -444,7 +444,7 @@ fn a_change_goes_after_a_page_whose_will_does_not() {
         assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
         // The reload ends: the Will goes.
         runtime.owner.set_will_gated(false);
-        until(runtime, |r| wills_are_read(r));
+        until(runtime, wills_are_read);
         assert!(runtime.owner.will_retry().is_none(), "the Will was put off");
     });
 }
