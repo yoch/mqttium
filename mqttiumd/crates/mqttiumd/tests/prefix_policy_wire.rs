@@ -35,7 +35,7 @@ impl Broker {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let pki = dir.join("pki");
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
         let made = Command::new("python3")
             .arg(&script)
             .arg(&pki)

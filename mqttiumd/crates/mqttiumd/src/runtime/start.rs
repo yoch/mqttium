@@ -302,14 +302,14 @@ fn pinned_alone(
 }
 
 /// Routes the signals the broker answers to this run: SIGINT and SIGTERM
-/// stop it, SIGHUP reloads its configuration where the caller blocked the
-/// three signals (`crate::signals`).
+/// stop it, and the others ask what `Requests` names where the caller
+/// blocked them (`crate::signals`).
 fn install_signals(
     cancel: &Arc<AtomicBool>,
     stop: &crate::wake::StopWaiter,
-    reload: &crate::signals::ReloadRequest,
+    requests: &crate::signals::Requests,
 ) -> Result<crate::signals::Routed, Failure> {
-    crate::signals::install(cancel, stop, reload).map_err(Failure::plain)
+    crate::signals::install(cancel, stop, requests).map_err(Failure::plain)
 }
 
 /// A listener of the run: its runtime form, and the addresses it binds.
@@ -346,16 +346,21 @@ impl Endpoint {
     }
 }
 
-/// The endpoints of the configured listeners: their TLS loaded, their
-/// host names resolved.
+/// The endpoints of the listeners, the identities of the one with client
+/// certificates, and what to warn of.
+type Prepared = (Vec<Endpoint>, Option<Security>, Vec<String>);
+
+/// Prepares the configured `listeners`, of which `file` gave what the command
+/// line did not change: loads their TLS files and resolves their host names.
 fn prepare_listeners(
     listeners: &[crate::config::ParsedListener],
+    file: Option<&crate::config::ParsedConfig>,
     auth: &[crate::auth::gate::ListenerAuth],
     access: bool,
     client_chain: security::ClientChain,
     room: security::PolicyRoom,
-) -> Result<(Vec<Endpoint>, Option<Security>), Failure> {
-    use crate::config::{BindTo, ListenerTransport, TlsFloor};
+) -> Result<Prepared, Failure> {
+    use crate::config::BindTo;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
     if let Err(reason) = pinned_alone(listeners, auth, access) {
         crate::console::err(format_args!("mqttiumd: {reason}"));
@@ -363,6 +368,7 @@ fn prepare_listeners(
     }
     let mut endpoints = Vec::with_capacity(listeners.len());
     let mut pinned = None;
+    let mut warnings = Vec::new();
     for (index, listener) in listeners.iter().enumerate() {
         let id = security::ListenerId(
             u16::try_from(index).map_err(|_| Failure::plain("listener_count"))?,
@@ -384,11 +390,12 @@ fn prepare_listeners(
                 true,
             ),
             BindTo::Address(ip) => (vec![SocketAddr::new(*ip, port)], false),
-            BindTo::Host(host) => {
+            BindTo::Host(host, family) => {
                 let mut addresses: Vec<SocketAddr> = (host.as_str(), port)
                     .to_socket_addrs()
                     .map(Iterator::collect)
                     .unwrap_or_default();
+                addresses.retain(|address| family.is_none_or(|only| only.has(address.ip())));
                 // IPv4 first, then IPv6, each once.
                 addresses.sort_by_key(|address| (matches!(address.ip(), IpAddr::V6(_)), *address));
                 addresses.dedup();
@@ -401,49 +408,53 @@ fn prepare_listeners(
                 (addresses, false)
             }
         };
-        let (mode, tls, min_tls_version) = match &listener.transport {
-            ListenerTransport::Plain => {
-                (SecurityMode::Open, None, rustls::ProtocolVersion::TLSv1_3)
-            }
-            ListenerTransport::ServerOnly { cert, key, floor } => {
-                let tls12 = *floor == TlsFloor::Tls12;
-                let config = security::server_only(cert, key, tls12).map_err(Failure::plain)?;
-                let min = if tls12 {
-                    rustls::ProtocolVersion::TLSv1_2
-                } else {
-                    rustls::ProtocolVersion::TLSv1_3
-                };
-                (SecurityMode::Open, Some(config), min)
-            }
-            ListenerTransport::Pinned(files) => {
-                let loaded = Security::load_with(files, client_chain, room).map_err(|cause| {
-                    let mut failure = Failure::plain(cause);
-                    if cause == "policy_capacity_exceeded" {
-                        failure.names = vec![("setting", "global_max_clients".to_owned())];
-                    }
+        let tls = security::ListenerTls::load(&listener.transport, client_chain, room).map_err(
+            |refusal| {
+                let file = refusal.file(&listener.transport).display().to_string();
+                let mut failure = Failure::plain(refusal.cause);
+                failure.names.push((refusal.directive, file));
+                if refusal.cause == "policy_capacity_exceeded" {
                     failure
-                })?;
-                let config = loaded.tls.clone();
-                pinned = Some(loaded);
-                (
-                    SecurityMode::PinnedMtls,
-                    Some(config),
-                    rustls::ProtocolVersion::TLSv1_3,
-                )
-            }
+                        .names
+                        .push(("setting", "global_max_clients".to_owned()));
+                }
+                failure
+            },
+        )?;
+        warnings.extend(tls.as_ref().and_then(|tls| tls.warning(listener)));
+        let served = tls.as_ref().zip(listener.transport.pair());
+        let served = served.map(|(tls, (cert, key))| security::Served {
+            pair: tls.pair.clone(),
+            cert: cert.to_owned(),
+            key: key.to_owned(),
+            port,
+            by_file: file
+                .and_then(|file| file.listeners.get(index))
+                .is_some_and(|of_file| of_file.transport == listener.transport),
+            authority: tls.security.as_ref().map(|s| s.authority.clone()),
+        });
+        let (tls, min_tls_version, security) = match tls {
+            Some(tls) => (Some(tls.config), tls.min_version, tls.security),
+            None => (None, rustls::ProtocolVersion::TLSv1_3, None),
         };
-        let mode = if mode == SecurityMode::Open && listener.security.password_file.is_some() {
+        let mode = if security.is_some() {
+            SecurityMode::PinnedMtls
+        } else if listener.security.password_file.is_some() {
             SecurityMode::Credential
         } else {
-            mode
+            SecurityMode::Open
         };
+        pinned = pinned.or(security);
         endpoints.push(Endpoint {
             runtime: ListenerRuntime {
                 id,
                 mode,
                 tls,
                 min_tls_version,
+                websocket: listener.websocket.clone().map(Arc::new),
+                served,
                 scope: listener.security.clone(),
+                versions: listener.versions,
                 max_connections: listener.max_connections,
                 // As many as the settings say once the run has them.
                 open: 0,
@@ -457,7 +468,7 @@ fn prepare_listeners(
             },
         });
     }
-    Ok((endpoints, pinned))
+    Ok((endpoints, pinned, warnings))
 }
 
 /// One listening socket: IPv6 sockets are IPv6-only, so that a listener on
@@ -540,6 +551,10 @@ fn listener_mode(listener: &ListenerRuntime) -> String {
             "TLS 1.2 and 1.3, no client certificate".to_owned()
         }
         (Some(_), _) => "TLS 1.3, no client certificate".to_owned(),
+    };
+    let transport = match listener.websocket {
+        Some(_) => format!("WebSocket on {transport}"),
+        None => transport,
     };
     let anonymous = listener.scope.allow_anonymous == Some(true);
     let passwords = listener.scope.password_file.is_some();
@@ -630,7 +645,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         ..Default::default()
     };
     // Signalled until the run returns.
-    let _routed = install_signals(&cancel, &asked, &reload.request)?;
+    let _routed = install_signals(&cancel, &asked, &reload.requests())?;
     let disk_db_active = config.stores_on_disk();
     check_written_paths(&config, disk_db_active)?;
     // The store's existing files are made 0600 again, as the user the run
@@ -655,16 +670,23 @@ pub fn run(config: Config) -> Result<(), Failure> {
         .limits
         .with_settings(settings)
         .within_sessions(&settings.capacities);
+    let quiet = config.settings.log_type_none;
     let journal = crate::events::Journal {
-        file: config.events.clone(),
-        sinks: config.sinks.clone(),
+        file: config.events.clone().filter(|_| !quiet),
+        sinks: if quiet {
+            Vec::new()
+        } else {
+            config.sinks.clone()
+        },
         max_bytes: usize::try_from(config.settings.events_max_bytes).unwrap_or(usize::MAX),
-        none: config.settings.log_dest_none,
+        queue_bytes: usize::try_from(config.settings.events_queue_bytes).unwrap_or(usize::MAX),
+        none: quiet || config.settings.log_dest_none,
         timestamps: config.settings.log_timestamp,
     };
     let events = Events::start(&journal, config.event_level)
         .map_err(event_failure)?
         .with_connection_messages(limits.settings.connection_messages);
+    let _journal = events.until_the_end();
     // The start-up report's warnings, in the journal as well.
     for warning in config
         .settings
@@ -715,8 +737,9 @@ pub fn run(config: Config) -> Result<(), Failure> {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
     }
-    let (endpoints, security) = match prepare_listeners(
+    let (endpoints, security, out_of_date) = match prepare_listeners(
         &config.listeners,
+        config.reload.as_ref().map(|source| &source.loaded),
         &config.auth,
         config.access.is_some(),
         config.settings.client_chain,
@@ -728,7 +751,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             return Err(failure);
         }
     };
-    if let Some(warning) = fewer {
+    for warning in fewer.into_iter().chain(out_of_date) {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
         events
             .emit("startup_warning", json!({"details": {"warning": warning}}))
@@ -2614,7 +2637,7 @@ pub(super) fn run_inner_with(
         _ => return Err(Failure::plain("startup_protocol")),
     };
     stop.install(&wake);
-    reload.request.install(&wake);
+    reload.requests().install(&wake);
     for over in &boot.over_budget {
         let details = crate::stored_memory::over_budget(over);
         if let Some(warning) = details["warning"].as_str() {
@@ -2842,6 +2865,19 @@ pub(super) fn run_inner_with(
         );
         check_startup_cancel(&cancel)?;
         let sockets = bind_listeners(&binds)?;
+        #[cfg(target_os = "linux")]
+        if !sockets
+            .iter()
+            .all(|(_, socket)| crate::net::diag::answers(socket))
+        {
+            let warning = "the system does not say what waits in a socket (module tcp_diag): a \
+                           client that falls silent while the broker does not read it is found \
+                           only once it is read";
+            crate::console::err(format_args!("mqttiumd: warning: {warning}"));
+            events
+                .emit("startup_warning", json!({"details": {"warning": warning}}))
+                .map_err(event_failure)?;
+        }
         // Once the listeners are bound: an instance refused its port never
         // touches the `pid_file` of the one that holds it.
         if let Some(pid_file) = pid_file
@@ -3034,7 +3070,10 @@ pub(super) fn run_inner_with(
             stop_acceptors(acceptors, events, stop);
             return Err(failure);
         }
-        manager.ready();
+        // Whoever learns that the broker is ready finds its start in the
+        // journal.
+        events.wait_for_the_file();
+        runtime.serves(&manager);
         // The line names the serving mode and why it was chosen. The
         // sharded mode has no model of its own protocol yet and known open
         // conditions (record 0066): the operator is told. So is the
@@ -3109,6 +3148,7 @@ pub(super) fn run_inner_with(
                 // (the counters summary included): each is at most one pass
                 // late.
                 let now = Instant::now();
+                crate::gaps::look(now);
                 runtime.turn_at(now)?;
                 let idle = runtime.progress == before;
                 // A pass that made progress but left nothing behind needs no
@@ -3257,6 +3297,9 @@ pub(super) fn runtime_on_boot<'a>(
     )
     .map_err(|refused| Failure::unmade_owner("owner_creation", &refused.reason))?;
     owner.watch_bindings();
+    if limits.settings.sys_interval != 0 {
+        owner.publish_broker_topics();
+    }
     owner.set_open_resolution_delay(super::open_resolution_delay_for(
         limits.settings.bounds.connect,
     ));
@@ -3316,10 +3359,15 @@ pub(super) fn runtime_on_boot<'a>(
         .collect();
     let ready_peers = net::ReadyQueue::new();
     ready_peers.live.count_in(events.frames_written());
+    let sys = super::sys_tree::SysTree::new(limits.settings.sys_interval, crate::mono::now())
+        .with_log(events.take_for_topics(), &wake);
     Ok(Runtime {
         progress: 0,
         wake,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        sys,
+        manager: ServiceManager::default(),
+        alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
         limits,
         listeners: ListenerRuntime::single(security.as_ref()),
@@ -3481,10 +3529,6 @@ pub(super) fn runtime_on_boot<'a>(
         takeover_trace: None,
         timers: super::timers::Timers::default(),
         inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0)), super::WRITER_INPUTS),
-        inflight_route_ops: ScopedSeqMap::with_scope(
-            (epoch, LogicalOwnerId::new(0)),
-            super::WRITER_INPUTS,
-        ),
         lifecycle_inflight: BTreeMap::new(),
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),

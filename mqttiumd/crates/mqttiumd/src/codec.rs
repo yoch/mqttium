@@ -41,6 +41,43 @@ pub fn connect_response_version(body: &[u8]) -> Option<Version> {
     })
 }
 
+/// The protocol level of a Mosquitto bridge (its `try_private`, on by
+/// default): MQTT 3.1.1, and a bit that says what it is. Not a level of the
+/// specification: a server that does not know it refuses it, and the bridge
+/// comes back at level 4.
+const BRIDGE_LEVEL: u8 = 0x80 | Version::V311.level();
+
+/// Whether `body`, that of a CONNECT, comes from a Mosquitto bridge that says
+/// so. Mosquitto then gives it what an MQTT 3.1.1 client cannot ask for:
+/// its own messages do not come back to it, and a live message keeps its
+/// RETAIN flag, so that two brokers hold the same retained messages.
+#[must_use]
+pub fn of_a_bridge(body: &[u8]) -> bool {
+    body.strip_prefix(b"\0\x04MQTT")
+        .is_some_and(|rest| rest.first() == Some(&BRIDGE_LEVEL))
+}
+
+/// The protocol versions that a listener serves
+/// (`accept_protocol_versions`), both unless it says otherwise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Versions {
+    pub v311: bool,
+    pub v5: bool,
+}
+
+impl Versions {
+    pub const BOTH: Self = Self {
+        v311: true,
+        v5: true,
+    };
+}
+
+impl Default for Versions {
+    fn default() -> Self {
+        Self::BOTH
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
     pub max_packet: usize,
@@ -51,6 +88,9 @@ pub struct Bounds {
     /// may subscribe to. The others are refused.
     pub max_filters: usize,
     pub max_payload: usize,
+    /// The connection is a bridge's (`of_a_bridge`): each filter of its
+    /// SUBSCRIBE takes No Local and Retain As Published.
+    pub bridge: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +152,10 @@ thread_local! {
     /// (`offer_credentials`): the decoder runs on the coordinator, which
     /// sets it before each CONNECT. False by default: today's profile.
     static CREDENTIALS_OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The protocol versions that this listener serves (`serve_versions`),
+    /// set with it. Both by default.
+    static VERSIONS_SERVED: std::cell::Cell<Versions> =
+        const { std::cell::Cell::new(Versions::BOTH) };
 }
 
 /// Sets whether the next CONNECT decoded on this thread comes through a
@@ -121,6 +165,13 @@ thread_local! {
 /// the profile: MQTT 5 0x83, MQTT 3.1.1 return code 4.
 pub fn offer_credentials(offered: bool) {
     CREDENTIALS_OFFERED.with(|cell| cell.set(offered));
+}
+
+/// Sets the protocol versions that the listener of the next CONNECT decoded
+/// on this thread serves. A CONNECT of another one is refused as one of an
+/// unknown protocol level is, before the rest of it is read.
+pub fn serve_versions(served: Versions) {
+    VERSIONS_SERVED.with(|cell| cell.set(served));
 }
 
 /// The CONNECT flags the profile checks: the credential flags count only
@@ -173,6 +224,7 @@ pub struct FilterRequests {
     /// Its filters, and so the codes of its acknowledgement.
     pub filters: usize,
     version: Version,
+    bridge: bool,
     longest: usize,
     /// How many more go to the core at most.
     to_core: usize,
@@ -238,6 +290,7 @@ impl FilterRequests {
             self.unsubscribe,
             &unit,
             self.longest,
+            self.bridge,
         )
         .map(Some)
     }
@@ -866,9 +919,10 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             return Err(malformed("InvalidProtocolName"));
         }
     }
+    let served = VERSIONS_SERVED.with(std::cell::Cell::get);
     let version = match input.byte()? {
-        4 => Version::V311,
-        5 => Version::V5,
+        4 | BRIDGE_LEVEL if served.v311 => Version::V311,
+        5 if served.v5 => Version::V5,
         _ => {
             return Err(Error {
                 reason: 0x84,
@@ -1925,6 +1979,12 @@ fn unstorable(version: Version, unsubscribe: bool) -> u8 {
     }
 }
 
+/// No Local and Retain As Published, for the filters of a bridge.
+const BRIDGE_OPTIONS: SubscriptionOptions = match SubscriptionOptions::from_bits(4 | 8) {
+    Some(options) => options,
+    None => SubscriptionOptions::DEFAULT,
+};
+
 /// The request of the core for the filters of `unit`, `MAX_FILTERS` at most.
 #[cfg_attr(not(feature = "mutants"), expect(unused_variables))]
 fn unit_request(
@@ -1933,6 +1993,7 @@ fn unit_request(
     unsubscribe: bool,
     unit: &[Filter<'_>],
     longest: usize,
+    bridge: bool,
 ) -> Result<InboundPacket, Error> {
     if unsubscribe {
         let mut filters = Vec::with_capacity(unit.len());
@@ -1956,7 +2017,11 @@ fn unit_request(
             filter: SharedBytes::copy_from(filter.text, longest)
                 .map_err(|_| oversized("FilterTooLarge"))?,
             qos: filter.qos,
-            options: filter.options,
+            options: if bridge {
+                BRIDGE_OPTIONS
+            } else {
+                filter.options
+            },
         });
     }
     Ok(InboundPacket::Subscribe {
@@ -2007,6 +2072,7 @@ fn subscribe(
         unsubscribe,
         filters: 0,
         version,
+        bridge: bounds.bridge,
         longest,
         to_core,
         at: input.at,
@@ -2027,7 +2093,15 @@ fn subscribe(
         return Ok(Packet::Requests(requests));
     }
     // The ordinary case: one request the core takes as it is.
-    unit_request(version, packet_id, unsubscribe, &unit, longest).map(Packet::Core)
+    unit_request(
+        version,
+        packet_id,
+        unsubscribe,
+        &unit,
+        longest,
+        bounds.bridge,
+    )
+    .map(Packet::Core)
 }
 
 fn puback(version: Version, body: &[u8]) -> Result<Packet, Error> {
@@ -3740,6 +3814,7 @@ mod tests {
         max_topic: 1024,
         max_filters: 16_384,
         max_payload: 32_768,
+        bridge: false,
     };
 
     fn connect(properties: &[u8], client: &[u8]) -> Vec<u8> {

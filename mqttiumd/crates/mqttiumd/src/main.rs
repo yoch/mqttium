@@ -78,7 +78,9 @@ fn command_line_listeners(
                 config::ListenerTransport::Plain,
                 config::ListenerTransport::Pinned,
             ),
+            versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
+            websocket: None,
         }]);
     };
     if listen.is_none() && pinned.is_none() {
@@ -119,6 +121,52 @@ fn command_line_listeners(
     Ok(listeners)
 }
 
+/// The exit status of a command line or a configuration file that starts no
+/// broker (`EX_CONFIG` of `sysexits.h`): the same start would be refused
+/// again, so whoever supervises the broker has nothing to try. Every other
+/// refusal, and a run that fails, exits with 2.
+const WRONG_CONFIGURATION: i32 = 78;
+
+/// The command line, as `-h` and a refusal of it print it.
+const USAGE: &str = "\
+usage: mqttiumd [-c CONFIG_PATH] [-d] [-p PORT] [-q] [-v] [OPTIONS]
+       mqttiumd -c CONFIG_PATH --test-config
+       mqttiumd check-config CONFIG_PATH
+       mqttiumd -h | --version
+
+As Mosquitto's:
+  -c, --config-file PATH  the configuration file, that of a Mosquitto broker
+  -d, --daemon            in the background; the start does not wait for it
+  -h, --help              this text
+  -p, --port PORT         instead of 1883 where the file names no listener,
+                          on this machine alone; may be repeated
+  -q, --quiet             no journal, whatever the file says
+  -v, --verbose           every record in the journal, whatever the file says
+      --test-config       read and check the file, start nothing
+      --version           the version
+
+Without a file and without one of the options below, the broker serves this
+machine alone, on port 1883, and keeps nothing: its store is in memory.
+
+This broker's own, before the file's lines:
+  --db PATH | --existing-db PATH     the store, durable by default
+  --storage-mode durable|log|volatile
+  --snapshot-interval SECS           with a volatile store
+  --listen ADDRESS                   default 127.0.0.1:1883
+  --events PATH                      the journal; default: beside the store,
+                                     or standard error
+  --event-level audit|ops
+  --max-connections N
+  --max-queued-messages N            default 1000, as Mosquitto; 0: no bound
+  --stored-messages-limit PERCENT%|SIZE
+                                     default 25% of the memory, or of the file
+                                     system of a durable store
+  --io-threads N                     0: one thread for the network and the
+                                     broker, plain TCP without delivery shards,
+                                     where it is the default; otherwise 2 to 4
+  --delivery-shards N                experimental when N >= 1
+  --tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH";
+
 /// Why the command line starts no broker.
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
@@ -139,17 +187,97 @@ impl Refusal {
     }
 }
 
+/// Mosquitto's options that take no value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Flags {
+    /// `-d`: in the background.
+    daemon: bool,
+    /// `-h`: the options, and nothing else.
+    help: bool,
+    /// `-q`: no journal, whatever the file says, and before `-v`.
+    quiet: bool,
+    /// `--test-config`: the file is read and checked, and nothing starts.
+    test_config: bool,
+    /// `-v`: every record, whatever the file says.
+    verbose: bool,
+    /// `--version`: the version, and nothing else.
+    version: bool,
+}
+
+/// Takes the options without a value out of the command line; the others
+/// are left with theirs.
+fn take_flags(mut args: impl Iterator<Item = String>) -> (Vec<String>, Flags) {
+    let (mut options, mut flags) = (Vec::new(), Flags::default());
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-d" | "--daemon" => flags.daemon = true,
+            "-h" | "--help" => flags.help = true,
+            "-q" | "--quiet" => flags.quiet = true,
+            "--test-config" => flags.test_config = true,
+            "-v" | "--verbose" => flags.verbose = true,
+            "--version" => flags.version = true,
+            _ => {
+                options.push(arg);
+                options.extend(args.next());
+            }
+        }
+    }
+    (options, flags)
+}
+
 /// The broker's configuration from its command line and the file it
-/// names, if any.
-fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, Refusal> {
-    let raw: Vec<String> = args_iter.collect();
-    let config_path = config_path(&raw).map_err(Refusal::Usage)?;
-    let loaded = config_path
-        .as_deref()
-        .map(load_configuration)
-        .transpose()
-        .map_err(Refusal::Configuration)?;
-    from_arguments(raw, config_path, loaded).map_err(Refusal::Usage)
+/// names, if any. A command line with none of this broker's own options and
+/// no file is one of Mosquitto's, which then starts as with an empty file.
+fn configuration(options: Vec<String>, flags: Flags) -> Result<Config, Refusal> {
+    let config_path = config_path(&options).map_err(Refusal::Usage)?;
+    if flags.test_config && config_path.is_none() {
+        return Err(Refusal::Usage(
+            "--test-config needs the file to test: -c CONFIG_PATH".to_owned(),
+        ));
+    }
+    let mosquittos = |option: &String| option == "-p" || option == "--port";
+    let bare = config_path.is_none() && options.iter().step_by(2).all(mosquittos);
+    let loaded = match config_path.as_deref() {
+        Some(path) => Some(load_configuration(path).map_err(Refusal::Configuration)?),
+        None if bare => config::without_a_file().map(|parsed| (parsed, None)),
+        None => None,
+    };
+    let mut config = from_arguments(options, config_path, loaded).map_err(Refusal::Usage)?;
+    if bare {
+        mqttiumd::console::err(format_args!(
+            "mqttiumd: no configuration file: only this machine is served (127.0.0.1 and ::1), without a password, and nothing is kept"
+        ));
+    }
+    if flags.verbose {
+        // As `log_type all`: the detail alone, not the promise of `audit`.
+        if config.event_level != mqttiumd::events::Level::Audit {
+            config.event_level = mqttiumd::events::Level::Detail;
+        }
+        config.settings.log_type_none = false;
+    }
+    config.settings.log_type_none |= flags.quiet;
+    Ok(config)
+}
+
+/// Goes to the background, as `-d` asks: the process that was started ends
+/// at once, and the broker goes on without its terminal, its standard
+/// streams on `/dev/null`. No other thread may exist yet.
+#[cfg(target_os = "linux")]
+fn to_the_background(config: &Config) -> Result<(), String> {
+    use mqttiumd::events::sink::Target;
+    let streams = |target: &Target| matches!(target, Target::Stdout | Target::Stderr);
+    let quiet = config.settings.log_type_none || config.settings.log_dest_none;
+    if config.events.is_none() && config.sinks.iter().all(streams) && !quiet {
+        mqttiumd::console::err(format_args!(
+            "mqttiumd: warning: -d closes standard output and standard error, where the journal goes: name a `log_dest file PATH` or `log_dest syslog` to keep it"
+        ));
+    }
+    nix::unistd::daemon(true, false).map_err(|error| format!("-d: {error}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn to_the_background(_: &Config) -> Result<(), String> {
+    Err("-d is not available on this system".to_owned())
 }
 
 /// The `-c` / `--config PATH` of the command line, read first so explicit
@@ -159,7 +287,7 @@ fn config_path(raw: &[String]) -> Result<Option<PathBuf>, String> {
     let mut i = 0;
     while i < raw.len() {
         let arg = &raw[i];
-        if arg == "-c" || arg == "--config" {
+        if arg == "-c" || arg == "--config" || arg == "--config-file" {
             let value = raw
                 .get(i + 1)
                 .ok_or_else(|| "missing argument value for --config".to_owned())?;
@@ -225,10 +353,14 @@ fn from_arguments(
         None => (None, None),
     };
     // What SIGHUP reads again: the file, as read now.
-    let reload = config_path
+    let mut reload = config_path
         .clone()
         .zip(loaded.clone())
-        .map(|(path, loaded)| mqttiumd::runtime::reload::Source { path, loaded });
+        .map(|(path, loaded)| mqttiumd::runtime::reload::Source {
+            path,
+            loaded,
+            ports: Vec::new(),
+        });
     let mut db = loaded.as_ref().and_then(|c| c.db.clone());
     let mut require_existing_db = loaded.as_ref().is_some_and(|c| c.require_existing_db);
     let mut storage_mode_from_file = loaded.as_ref().map(|c| c.storage_mode);
@@ -237,6 +369,7 @@ fn from_arguments(
     let file_listeners = loaded.as_ref().map(|c| c.listeners.clone());
     let user = loaded.as_ref().and_then(|c| c.user.clone());
     let mut listen: Option<std::net::SocketAddr> = None;
+    let mut ports: Vec<u16> = Vec::new();
     let mut events = loaded.as_ref().and_then(config::ParsedConfig::journal_file);
     let sinks = loaded.as_ref().map(|c| c.sinks.clone()).unwrap_or_default();
     let mut settings = loaded
@@ -273,7 +406,11 @@ fn from_arguments(
             .next()
             .ok_or_else(|| "missing argument value".to_owned())?;
         match arg.as_str() {
-            "-c" | "--config" => {}
+            "-c" | "--config" | "--config-file" => {}
+            "-p" | "--port" => {
+                let port = value.parse().ok().filter(|&port| port != 0);
+                ports.push(port.ok_or_else(|| "-p expects a port, 1 to 65535".to_owned())?);
+            }
             "--db" if !existing_db_cli_set => {
                 db = Some(PathBuf::from(value));
                 require_existing_db = false;
@@ -437,7 +574,22 @@ fn from_arguments(
             );
         }
     };
-    let listeners = command_line_listeners(file_listeners, listen, pinned, &mut auth)?;
+    let mut listeners = command_line_listeners(file_listeners, listen, pinned, &mut auth)?;
+    if !ports.is_empty() {
+        if listen.is_some() {
+            return Err("--listen and -p exclude each other".to_owned());
+        }
+        if config_path.is_some() && !config::names_no_listener(&listeners) {
+            mqttiumd::console::err(format_args!(
+                "mqttiumd: warning: -p has no effect: the configuration file has its own listener"
+            ));
+        } else {
+            config::on_ports(&mut listeners, &mut auth, &ports);
+            if let Some(source) = &mut reload {
+                source.on_ports(ports);
+            }
+        }
+    }
     let tls = listeners
         .iter()
         .any(|listener| !matches!(listener.transport, config::ListenerTransport::Plain));
@@ -589,7 +741,10 @@ fn main() {
             std::process::exit(2);
         };
         match config::check_file(Path::new(path)) {
-            Ok((report, _)) => {
+            Ok((mut report, parsed)) => {
+                if let Some(parsed) = &parsed {
+                    report.try_certificates(parsed);
+                }
                 mqttiumd::console::out(format_args!(
                     "{}",
                     serde_json::to_string_pretty(&report.to_json())
@@ -652,19 +807,50 @@ fn main() {
     if args.peek().is_some_and(|arg| arg == "policy") {
         std::process::exit(mqttiumd::policy_transition::run(args.skip(1)));
     }
-    let mut config = match parse_arguments(args) {
+    let (options, flags) = take_flags(args);
+    if flags.help {
+        mqttiumd::console::out(format_args!("{USAGE}"));
+        return;
+    }
+    if flags.version {
+        mqttiumd::console::out(format_args!(
+            "mqttiumd version {}",
+            env!("CARGO_PKG_VERSION")
+        ));
+        return;
+    }
+    let mut config = match configuration(options, flags) {
         Ok(c) => c,
         Err(Refusal::Configuration(e)) => {
             mqttiumd::console::err(format_args!("mqttiumd: {e}"));
-            std::process::exit(2);
+            std::process::exit(WRONG_CONFIGURATION);
         }
         Err(Refusal::Usage(e)) => {
-            mqttiumd::console::err(format_args!(
-                "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS [--events NEW_JSONL_PATH (default: beside the store, or standard error)] [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards; default: single-owner for plain TCP without delivery shards, otherwise 2 to 4 reactor threads)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--max-queued-messages N (default 1000, as Mosquitto; 0: no bound)] [--stored-messages-limit PERCENT%|SIZE (default 25% of the memory, or of the file system of a durable store)] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
-            ));
-            std::process::exit(2);
+            mqttiumd::console::err(format_args!("mqttiumd: {e}\n{USAGE}"));
+            std::process::exit(WRONG_CONFIGURATION);
         }
     };
+    if flags.test_config {
+        let (refusals, warnings) =
+            mqttiumd::security::try_listeners(&config.listeners, &config.settings);
+        for warning in warnings {
+            mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
+        }
+        for refusal in &refusals {
+            mqttiumd::console::err(format_args!("mqttiumd: {refusal}"));
+        }
+        if !refusals.is_empty() {
+            std::process::exit(2);
+        }
+        mqttiumd::console::err(format_args!("Configuration file is OK."));
+        return;
+    }
+    if flags.daemon
+        && let Err(reason) = to_the_background(&config)
+    {
+        mqttiumd::console::err(format_args!("mqttiumd refused: {reason}"));
+        std::process::exit(2);
+    }
     // This process is the broker's: the signals it answers go to its
     // waiting thread (SIGHUP reloads), blocked here before any other
     // thread exists.
@@ -698,6 +884,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_arguments(args: impl Iterator<Item = String>) -> Result<Config, Refusal> {
+        let (options, flags) = take_flags(args);
+        configuration(options, flags)
+    }
 
     #[test]
     fn lifecycle_points_are_bounded_and_instrumented_only() {
@@ -766,6 +957,60 @@ mod tests {
             assert_eq!(
                 result.err().as_ref().map(Refusal::message),
                 Some("unknown or unavailable option")
+            );
+        }
+    }
+
+    /// A command line written for Mosquitto starts as there: without a file,
+    /// this machine alone is served, and nothing is kept.
+    #[test]
+    fn a_command_line_of_mosquitto_is_read_as_there() {
+        let read = |args: &[&str]| parse_arguments(args.iter().map(|arg| (*arg).to_owned()));
+        let served = |config: &Config| -> Vec<(u16, config::BindTo)> {
+            let of = |l: &config::ParsedListener| (l.port, l.bind.clone());
+            config.listeners.iter().map(of).collect()
+        };
+        let here = |port| (port, config::BindTo::Loopback);
+        let volatile = StorageMode::Volatile {
+            snapshot_interval: None,
+        };
+
+        let bare = read(&[]).unwrap();
+        assert_eq!(served(&bare), [here(1883)]);
+        assert_eq!(bare.storage_mode, volatile);
+        assert_eq!(bare.listeners[0].security.allow_anonymous, Some(true));
+        assert!(bare.events.is_none() && !bare.settings.log_type_none);
+
+        let two = read(&["-v", "-p", "1884", "-d", "--port", "1885"]).unwrap();
+        assert_eq!(served(&two), [here(1884), here(1885)]);
+        assert_eq!(two.auth.len(), 2);
+        let audit = cfg!(feature = "test-hooks");
+        assert_eq!(two.event_level == mqttiumd::events::Level::Audit, audit);
+        assert_ne!(two.event_level, mqttiumd::events::Level::Ops);
+        assert!(read(&["-q", "-v"]).unwrap().settings.log_type_none);
+
+        // A store that the command line names stays the durable one.
+        let own = read(&["--db", "unused.sqlite", "-p", "1884"]).unwrap();
+        assert_eq!(served(&own), [here(1884)]);
+        assert_eq!(own.storage_mode, StorageMode::Durable);
+        assert!(
+            read(&["--listen", "127.0.0.1:0"]).is_err(),
+            "no store named"
+        );
+
+        for (args, why) in [
+            (&["-p", "0"][..], "-p expects a port"),
+            (&["-p", "65536"], "-p expects a port"),
+            (
+                &["--db", "a.sqlite", "--listen", "127.0.0.1:1", "-p", "1884"],
+                "exclude each other",
+            ),
+            (&["--test-config"], "needs the file to test"),
+        ] {
+            let refusal = read(args).err();
+            assert!(
+                refusal.as_ref().is_some_and(|r| r.message().contains(why)),
+                "{args:?}: {refusal:?}"
             );
         }
     }

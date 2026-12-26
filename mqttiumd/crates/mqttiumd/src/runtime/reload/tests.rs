@@ -333,32 +333,33 @@ fn a_file_written_for_another_kind_of_listener_is_refused() {
         }
     }
     for (from, to, named) in [
-        (&tls, tls.replace("s.crt", "other"), "certfile"),
-        (&tls, tls.replace("s.key", "other"), "keyfile"),
-        (&tls, format!("{tls}tls_version tlsv1.3\n"), "tls_version"),
+        // Another certificate or key is taken by the reload itself.
+        (&tls, tls.replace("s.crt", "other"), &[][..]),
+        (&tls, tls.replace("s.key", "other"), &[]),
+        (&certificates, certificates.replace("s.crt", "other"), &[]),
         (
-            &certificates,
-            certificates.replace("s.crt", "other"),
-            "certfile",
+            &tls,
+            format!("{tls}tls_version tlsv1.3\n"),
+            &["tls_version"],
         ),
         (
             &plain,
             format!("{plain}max_connections 5\n"),
-            "max_connections",
+            &["max_connections"],
         ),
         (
             &plain,
             format!("{plain}allow_zero_length_clientid false\n"),
-            "allow_zero_length_clientid",
+            &["allow_zero_length_clientid"],
         ),
         (
             &plain,
             format!("{plain}auto_id_prefix p-\n"),
-            "auto_id_prefix",
+            &["auto_id_prefix"],
         ),
     ] {
         for (from, to) in [(from, &to), (&to, from)] {
-            assert_eq!(taken(from, to), Ok(vec![named]), "{from}{to}");
+            assert_eq!(taken(from, to), Ok(named.to_vec()), "{from}{to}");
         }
     }
 
@@ -416,6 +417,31 @@ fn a_changed_user_or_listener_bound_is_named() {
         "user broker\nlistener 1884 127.0.0.1\nallow_anonymous true\nmax_connections 10\nlistener 1885 127.0.0.1\n",
     );
     assert_eq!(restart_required(&old, &bounded), vec!["max_connections"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a WebSocket listener asks is not applied by a reload either. On one of
+/// MQTT alone nothing asks it, and nothing changes.
+#[test]
+fn a_changed_websocket_listener_is_named() {
+    let dir = std::env::temp_dir().join(format!("mqttiumd-reload-ws-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mqtt = "listener 1884 127.0.0.1\nallow_anonymous true\n";
+    let websocket = format!("{mqtt}protocol websockets\n");
+    let changes = |old: &str, new: &str| restart_required(&parsed(&dir, old), &parsed(&dir, new));
+    let origin = "websockets_origin http://a\n";
+    let size = "packet_buffer_size 512\n";
+    assert_eq!(changes(mqtt, &websocket), ["protocol"]);
+    assert_eq!(
+        changes(&websocket, &format!("{websocket}{origin}")),
+        ["websockets_origin"]
+    );
+    assert_eq!(
+        changes(&websocket, &format!("{websocket}{size}")),
+        ["packet_buffer_size"]
+    );
+    let asked = format!("{mqtt}{origin}{size}");
+    assert_eq!(changes(mqtt, &asked), [""; 0]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -480,8 +506,7 @@ fn a_changed_log_timestamp_is_named() {
 }
 
 /// Each directive a reload cannot apply is named for itself: a change of
-/// `auto_id_prefix` alone is not `allow_zero_length_clientid`, and a
-/// change of `tls_version` alone is not `certfile`.
+/// `auto_id_prefix` alone is not `allow_zero_length_clientid`.
 #[test]
 fn a_change_is_named_by_its_own_directive() {
     let dir = std::env::temp_dir().join(format!("mqttiumd-reload-names-{}", std::process::id()));
@@ -490,6 +515,11 @@ fn a_change_is_named_by_its_own_directive() {
     let old = parsed(&dir, base);
     let prefixed = parsed(&dir, &format!("{base}auto_id_prefix pre-\n"));
     assert_eq!(restart_required(&old, &prefixed), vec!["auto_id_prefix"]);
+    let versions = parsed(&dir, &format!("{base}accept_protocol_versions 5\n"));
+    assert_eq!(
+        restart_required(&old, &versions),
+        vec!["accept_protocol_versions"]
+    );
     let zero = parsed(&dir, &format!("{base}allow_zero_length_clientid false\n"));
     assert_eq!(
         restart_required(&old, &zero),

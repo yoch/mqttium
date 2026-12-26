@@ -10,6 +10,8 @@ use crate::stored_memory::SizeSetting;
 
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
+/// Mosquitto's default `sys_interval`, in seconds.
+pub const DEFAULT_SYS_INTERVAL: u16 = 10;
 /// Mosquitto's default `max_inflight_messages`, and what the usual libraries of
 /// MQTT 3.1.1, which announces no maximum, have under way by default.
 pub const DEFAULT_INFLIGHT: u16 = 20;
@@ -51,6 +53,9 @@ pub struct Settings {
     /// `mqttiumd_events_max_bytes`: the size of the event journal's file
     /// before it rotates to `.previous`.
     pub events_max_bytes: u64,
+    /// `mqttiumd_events_queue_bytes`: what waits for the event journal's
+    /// file at most.
+    pub events_queue_bytes: u64,
     /// `mqttiumd_log_checkpoint_bytes`: the size of a `log` store's log
     /// before a checkpoint compacts it.
     pub log_checkpoint_bytes: u64,
@@ -88,9 +93,14 @@ pub struct Settings {
     /// `max_keepalive`: the longest Keep Alive a client may use, in
     /// seconds; 0: any.
     pub max_keepalive: u16,
+    /// `sys_interval`: the seconds between two readings of the broker's own
+    /// topics (`$SYS`); 0: it has none.
+    pub sys_interval: u16,
     /// `log_dest none`: the journal has no destination but those written
     /// after it, neither the file beside the store nor standard error.
     pub log_dest_none: bool,
+    /// `log_type none`, or `-q`: no journal, whatever its destinations.
+    pub log_type_none: bool,
     /// `log_timestamp`: every journal record carries `time`, the wall
     /// clock in RFC 3339 UTC; on by default, as in Mosquitto.
     pub log_timestamp: bool,
@@ -123,6 +133,7 @@ impl Default for Settings {
             max_packet_size: None,
             check_retain_source: true,
             events_max_bytes: crate::events::MAX_LOG as u64,
+            events_queue_bytes: crate::events::QUEUE_BYTES as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             stored_messages_limit: None,
             transit_messages_limit: None,
@@ -135,9 +146,26 @@ impl Default for Settings {
             max_topic_bytes: DEFAULT_TOPIC_BYTES,
             persistent_client_expiration: None,
             max_keepalive: 0,
+            sys_interval: DEFAULT_SYS_INTERVAL,
             log_dest_none: false,
+            log_type_none: false,
             log_timestamp: true,
         }
+    }
+}
+
+impl Settings {
+    /// The refusal of a journal queue that holds more than a whole segment
+    /// of the journal's file, or `None`: the file changes its segment once
+    /// at most among the lines it is given together.
+    #[must_use]
+    pub fn events_queue_refusal(&self) -> Option<String> {
+        (self.events_queue_bytes > self.events_max_bytes).then(|| {
+            format!(
+                "mqttiumd_events_queue_bytes {} must be at most mqttiumd_events_max_bytes {}",
+                self.events_queue_bytes, self.events_max_bytes
+            )
+        })
     }
 }
 
@@ -242,6 +270,15 @@ pub const NATIVE: &[Native] = &[
         bounds: "event journal file size before rotation to `.previous`",
         set: |settings, value| settings.events_max_bytes = value,
         get: |settings| settings.events_max_bytes,
+    },
+    Native {
+        directive: "mqttiumd_events_queue_bytes",
+        min: 64 << 10,
+        max: 16 << 20,
+        unit: "bytes",
+        bounds: "records that wait for the event journal's file, before it lacks the next ones and counts them (not at `mqttiumd_event_level audit`, where none waits)",
+        set: |settings, value| settings.events_queue_bytes = value,
+        get: |settings| settings.events_queue_bytes,
     },
     Native {
         directive: "mqttiumd_log_checkpoint_bytes",
@@ -523,6 +560,7 @@ impl Settings {
             max_topic_bytes: self.max_topic_bytes,
             persistent_client_expiration: self.persistent_client_expiration,
             max_keepalive: self.max_keepalive,
+            sys_interval: self.sys_interval,
         }
     }
 }
@@ -601,12 +639,12 @@ fn atoi(text: &str) -> i32 {
     int
 }
 
-/// Reads a `max_keepalive` value as Mosquitto does: the first word, a
-/// whole number in C's `strtol` base 0 (`0x` hexadecimal, a leading `0`
+/// Reads a `max_keepalive` or a `sys_interval` as Mosquitto does: the first
+/// word, a whole number in C's `strtol` base 0 (`0x` hexadecimal, a leading `0`
 /// octal), within 0..=65535; `None` otherwise. The flag says the text is
 /// not plainly the decimal digits of the value read.
 #[must_use]
-pub fn parse_max_keepalive(text: &str) -> Option<(u16, bool)> {
+pub fn parse_seconds(text: &str) -> Option<(u16, bool)> {
     let word = text.split(' ').next().unwrap_or("");
     let (negative, unsigned) = match word.as_bytes().first() {
         Some(b'-') => (true, &word[1..]),
@@ -675,6 +713,7 @@ pub struct Applied {
     pub max_topic_bytes: u16,
     pub persistent_client_expiration: Option<u32>,
     pub max_keepalive: u16,
+    pub sys_interval: u16,
 }
 
 impl Applied {
@@ -696,6 +735,7 @@ impl Applied {
         max_topic_bytes: DEFAULT_TOPIC_BYTES,
         persistent_client_expiration: None,
         max_keepalive: 0,
+        sys_interval: DEFAULT_SYS_INTERVAL,
     };
 
     /// The Session Expiry Interval the broker uses for one a client gave
@@ -1006,6 +1046,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The queue of the journal holds one of its files at most.
+    #[test]
+    fn a_journal_queue_larger_than_the_file_is_refused() {
+        let dir = directory("events-queue-bytes");
+        let file = "mqttiumd_events_max_bytes 1048576\n";
+        let (_, settings) = configured(
+            &dir,
+            &format!("{file}mqttiumd_events_queue_bytes 1048576\n"),
+        );
+        assert_eq!(settings.unwrap().events_queue_bytes, 1 << 20);
+        let (report, settings) = configured(
+            &dir,
+            &format!("{file}mqttiumd_events_queue_bytes 1048577\n"),
+        );
+        assert!(settings.is_none());
+        let refusal =
+            "mqttiumd_events_queue_bytes 1048577 must be at most mqttiumd_events_max_bytes 1048576";
+        assert!(format!("{report:?}").contains(refusal), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `max_inflight_messages` is the window of what every client sends, and of
     /// what an MQTT 3.1.1 client is sent; a v5 client's Receive Maximum is its
     /// own, bounded by the broker's.
@@ -1106,10 +1167,10 @@ mod tests {
             ("010", (8, true)),
             ("+5", (5, true)),
         ] {
-            assert_eq!(parse_max_keepalive(text), Some(read), "{text}");
+            assert_eq!(parse_seconds(text), Some(read), "{text}");
         }
         for text in ["65536", "-1", "abc", "1.5", "10s", ""] {
-            assert_eq!(parse_max_keepalive(text), None, "{text}");
+            assert_eq!(parse_seconds(text), None, "{text}");
         }
     }
 
@@ -1248,6 +1309,32 @@ mod tests {
                 DirectiveStatus::Blocking,
                 "{line}"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sys_interval`, read as `max_keepalive`: 10 seconds unless it is written.
+    #[test]
+    fn sys_interval_reads_as_mosquitto() {
+        let dir = std::env::temp_dir().join(format!("mqttiumd-sys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (line, read) in [
+            ("", 10),
+            ("sys_interval 0\n", 0),
+            ("sys_interval 0x10\n", 16),
+            ("sys_interval 65535\n", 65_535),
+        ] {
+            let (report, settings) = configured(&dir, line);
+            assert!(report.ok, "{line}: {:?}", report.errors);
+            assert_eq!(settings.unwrap().sys_interval, read, "{line}");
+        }
+        for line in [
+            "sys_interval 65536\n",
+            "sys_interval -1\n",
+            "sys_interval\n",
+        ] {
+            let (report, settings) = configured(&dir, line);
+            assert!(!report.ok && settings.is_none(), "{line}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

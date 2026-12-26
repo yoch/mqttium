@@ -341,13 +341,13 @@ fn a_will_goes_behind_the_publications_before_it() {
         // The answer of this one is not read.
         runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
-        assert_eq!(runtime.inflight_route_ops.len(), 1);
+        assert_eq!(runtime.inflight.len(), 1);
         let page = runtime.held_results.pop().expect("the page");
         runtime.queue(page).unwrap();
         runtime.drain_inputs().unwrap();
         runtime.dispatch().unwrap();
         assert!(pending_will(runtime).is_none(), "the Will waits in the box");
-        assert_eq!(runtime.inflight_route_ops.len(), 2);
+        assert_eq!(runtime.inflight.len(), 2);
         until(runtime, |r| {
             r.inflight.is_empty() && super::reply_permits::will_decided(r)
         });

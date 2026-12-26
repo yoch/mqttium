@@ -245,7 +245,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition that changes the routes is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.absent.publish.another_message",
@@ -441,7 +441,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition that changes the routes is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.another_message",
@@ -727,7 +727,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition that changes the routes is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.await_pubrel.publish.another_message",
@@ -3470,7 +3470,7 @@
       "mutations": [
         "DEM-MU-04"
       ],
-      "justification": "ADM-006, past the guard every PUBLISH meets first (inbound_qos2.release_requested.publish.held: a pending control result or lifecycle transition hands it back intact): as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
+      "justification": "ADM-006, past the guard every PUBLISH meets first (inbound_qos2.release_requested.publish.held: a pending control result or a lifecycle transition that changes the routes hands it back intact): as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
     },
     {
       "id": "inbound_qos2.release_requested.publish.defer",
@@ -3541,7 +3541,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition that changes the routes is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.release_requested.publish.another_message",
@@ -4167,7 +4167,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition that changes the routes is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.release_pending.publish.another_message",
@@ -4327,7 +4327,7 @@
         "MU-08",
         "MU-01"
       ],
-      "justification": "DEM-009: after a certain refusal a new preparation gets another OperationId and keeps the logical request. Only a fence placed by a resolution of the owner before the command arrived can be overcome so (record 0013, line 4, as amended on 5 December 2026; record 0071, section 4): the fence ended the operation, not the release. The result arms a deadline one resolution delay ahead and persists nothing; that deadline prepares the release again, as often as it is fenced, without spinning. The exchange is still durably open, the client is owed a PUBCOMP only after a commit, and on a live connection it will not send PUBREL again. This is the first terminal answer of the release (terminal_answer: awaited); a further refusal of the same operation is absorbed (inbound_qos2.release_pending.release_result.retained)."
+      "justification": "DEM-009: after a certain refusal a new preparation gets another OperationId and keeps the logical request. Two refusals can be overcome so (record 0013, line 4, as amended; record 0071, section 4): a fence placed by a resolution of the owner before the command arrived, which ended the operation, not the release; and an exchange that is not there while a command that ends its session is with the store without its last answer: the exchange ends with the session, or, if that end is not committed, the next refusal is definitive. The result arms a deadline one resolution delay ahead and persists nothing; that deadline prepares the release again, as often as it is refused so, without spinning. The client is owed a PUBCOMP only after a commit, and on a live connection it will not send PUBREL again. This is the first terminal answer of the release (terminal_answer: awaited); a further refusal of the same operation is absorbed (inbound_qos2.release_pending.release_result.retained)."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.defer",
@@ -5294,7 +5294,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition that changes the routes is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.answer_held_accept.publish.another_message",
@@ -6002,7 +6002,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition that changes the routes is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.answer_held_refusal.publish.another_message",
@@ -6709,7 +6709,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition that changes the routes is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.answer_held_resent.publish.another_message",

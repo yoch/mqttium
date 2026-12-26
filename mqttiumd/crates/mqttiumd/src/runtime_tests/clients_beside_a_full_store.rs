@@ -1,7 +1,9 @@
 //! Messages wait for a place in the store while clients connect and leave.
 //! Such a message waits for no session, and more of them take its turn as
-//! soon as it goes: the clients that wait go in together all the same, and
-//! the message waits for one group of them at most.
+//! soon as it goes: the clients that wait go in together all the same, others
+//! join them, and the message waits for one group at most of the sessions with
+//! subscriptions that end.
+use super::will_beside_sessions::{leave_answers, take_answers};
 use super::*;
 
 fn quiet_connect(client: &[u8]) -> codec::Connect {
@@ -31,7 +33,7 @@ fn waiting(runtime: &mut Runtime<'_>, name: &str, count: usize) -> Vec<TcpStream
 }
 
 /// A client whose message waits: the store has no place for its answer.
-fn a_message_waits(runtime: &mut Runtime<'_>) -> TcpStream {
+pub(super) fn a_message_waits(runtime: &mut Runtime<'_>) -> TcpStream {
     let (publisher, mut client) = peer(runtime);
     runtime
         .connect(publisher, quiet_connect(b"publisher"))
@@ -73,34 +75,51 @@ fn clients_go_in_together_while_a_message_waits_for_a_place() {
     });
 }
 
+/// Clients come while others are with the store, and a message waits for a
+/// place: they do not wait for the answers of these.
 #[test]
-fn a_message_goes_after_one_group_of_clients_at_most() {
+fn clients_join_others_while_a_message_waits_for_a_place() {
     with_runtime(128, |runtime, _| {
-        let leaving: Vec<_> = (0..4)
-            .map(|n| {
-                let (generation, mut client) = peer(runtime);
-                let connect = codec::Connect {
-                    clean_start: true,
-                    expiry: SessionExpiry::OnDisconnect,
-                    ..quiet_connect(format!("leaving-{n}").as_bytes())
-                };
-                runtime.connect(generation, connect).unwrap();
-                assert_eq!(served_frame(runtime, &mut client).0, 0x20);
-                (generation, client)
-            })
+        let _publishing = a_message_waits(runtime);
+        leave_answers(runtime);
+        let mut clients = waiting(runtime, "first", 2);
+        runtime.drain_inputs().unwrap();
+        assert_eq!(runtime.owner.lifecycle_count(), 2);
+        clients.extend(waiting(runtime, "next", 2));
+        runtime.drain_inputs().unwrap();
+        let together = runtime.owner.lifecycle_count();
+        take_answers(runtime);
+        until(runtime, |r| r.session_requests.is_empty());
+        FORCE_REPLY_ROOM.with(|room| room.set(None));
+        for client in &mut clients {
+            assert_eq!(read_frame(client).0, 0x20);
+        }
+        assert_eq!(together, 4, "clients with the store together");
+    });
+}
+
+#[test]
+fn a_message_goes_after_one_group_of_ends_at_most() {
+    with_runtime(128, |runtime, _| {
+        let leaving: Vec<_> = (0..8)
+            .map(|n| will_beside_session_ends::receiver(runtime, format!("leaving-{n}").as_bytes()))
             .collect();
         let mut publishing = a_message_waits(runtime);
-        let _clients = waiting(runtime, "client", 4);
-        runtime.drain_inputs().unwrap();
-        assert_eq!(runtime.owner.lifecycle_count(), 4);
-        // The answers to this group are not read yet.
-        for (generation, _) in &leaving {
+        // The answers to the first group are not read until the others wait.
+        leave_answers(runtime);
+        for (generation, _) in &leaving[..4] {
             runtime.packet(*generation, 0xe0, vec![]).unwrap();
         }
-        runtime.drain_inputs().unwrap();
+        until(runtime, |r| r.owner.lifecycle_count() == 4);
+        for (generation, _) in &leaving[4..] {
+            runtime.packet(*generation, 0xe0, vec![]).unwrap();
+        }
+        until(runtime, |r| r.lifecycle.len() == 4);
+        pump(runtime);
         assert_eq!(runtime.owner.lifecycle_count(), 4, "nobody joins it");
         FORCE_REPLY_ROOM.with(|room| room.set(None));
         assert_eq!(runtime.deferred_inputs.len(), 1, "the message still waits");
+        take_answers(runtime);
         answered(runtime);
         assert!(
             runtime.deferred_inputs.is_empty(),

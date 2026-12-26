@@ -528,6 +528,9 @@ fn with_runtime_at(
         session_scan_left: false,
         pass_now: None,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        sys: super::sys_tree::SysTree::new(0, Instant::now()),
+        manager: ServiceManager::default(),
+        alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
@@ -654,7 +657,6 @@ fn with_runtime_at(
         takeover_trace: None,
         timers: crate::runtime::timers::Timers::default(),
         inflight: ScopedSeqMap::new(),
-        inflight_route_ops: ScopedSeqMap::new(),
         lifecycle_inflight: BTreeMap::new(),
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),
@@ -945,6 +947,7 @@ fn peer_with_budget(
             window: runtime.limits.settings.window(),
             keep_alive: 0,
             version: None,
+            bridge: false,
             connected: false,
             pending: false,
             will_managed: false,
@@ -1089,6 +1092,7 @@ fn until_within(
 /// Reads the next frame, serving the runtime while it has not arrived: a
 /// four-slot output lane is refilled by dispatches, and a wait for output
 /// must not depend on how the transport's thread was scheduled.
+#[track_caller]
 fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u8>) {
     let deadline = Instant::now() + PATIENCE;
     let mut first = [0u8; 1];
@@ -1105,7 +1109,11 @@ fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                assert!(Instant::now() < deadline, "no frame arrived");
+                assert!(
+                    Instant::now() < deadline,
+                    "no frame arrived; {}",
+                    runtime.rest_report()
+                );
                 pump(runtime);
             }
             Err(err) => panic!("peek failed waiting for frame: {err:?}"),
@@ -6328,7 +6336,7 @@ fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() 
         "the cancelled run failed: {:?}",
         result.err()
     );
-    let journal = std::fs::read_to_string(&event_path).unwrap();
+    let journal = events.filed_for_test(&event_path);
     let dropped: u64 = journal
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -8124,7 +8132,9 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
                         ..
                     }
                 );
-                assert!(admission || matches!(&response, Response::Work { .. }));
+                // The page of the Wills that are due is read every 100 ms.
+                let read = matches!(&response, Response::Work { .. } | Response::Wills { .. });
+                assert!(admission || read, "{:?}", std::mem::discriminant(&response));
                 if let Response::Store {
                     effect, operation, ..
                 } = &response
@@ -9852,7 +9862,7 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
         runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         assert_eq!(
-            runtime.inflight_route_ops.len(),
+            runtime.inflight.len(),
             1,
             "admission against route must be pending"
         );
@@ -9879,7 +9889,7 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
             runtime.dispatch().unwrap();
         }
         assert_eq!(
-            runtime.inflight_route_ops.len(),
+            runtime.inflight.len(),
             1,
             "admission against route must still be pending"
         );
@@ -10254,6 +10264,8 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
         runtime.connect(old, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut client);
+        will_beside_sessions::subscribe(runtime, old);
+        assert_eq!(served_frame(runtime, &mut client).0, 0x90);
         let session = runtime.peers[&old].session.unwrap();
         runtime.close(old, "test_lost").unwrap();
         until(runtime, |r| {
@@ -10261,42 +10273,13 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
                 && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
-        // A detached session of another client, whose destructive clean
-        // start is an exclusive open: it holds the lifecycle alone (a
-        // non-exclusive open would let the expiry join it, ADR 0069), and
-        // leaves the session that will expire to its expiry.
-        let (third, mut third_client) = peer(runtime);
-        runtime
-            .connect(third, connect_packet(b"lane-other"))
-            .unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        read_frame(&mut third_client);
-        runtime.close(third, "test_lost").unwrap();
-        until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.closing_facts() == 0
-                && r.lifecycle_inflight.is_empty()
-        });
-        let (opening, _other) = peer(runtime);
-        runtime
-            .connect(
-                opening,
-                codec::Connect {
-                    clean_start: true,
-                    ..connect_packet(b"lane-other")
-                },
-            )
-            .unwrap();
+        // The expiry takes a subscription away: it waits for that of another
+        // client, which is with the store. Its answer is not read yet.
+        let (other, mut other_client) = connected(runtime, b"lane-other");
+        will_beside_sessions::subscribe(runtime, other);
         runtime.drain_inputs().unwrap();
-        // A real committed result exists; retain it outside the owner.
-        let held = next_control_reply(runtime);
-        assert!(matches!(
-            &held,
-            ControlResponse::Lifecycle {
-                reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
-                ..
-            }
-        ));
+        runtime.dispatch().unwrap();
+        assert_eq!(runtime.owner.changes_in_flight(), ChangesInFlight::Open);
         clock.set(sample(1_000_000_000));
         runtime.expire_sessions().unwrap();
         assert_eq!(runtime.lifecycle.expiries_waiting(), 1);
@@ -10316,9 +10299,7 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
                 .any(|i| matches!(i, Input::ExpireSession { .. })),
             "blocked_expiry_escaped_its_reserved_lane"
         );
-        relay_control_reply(runtime, held);
-        // Only its expiry retires the session: the held open was of
-        // another client, whose session it replaced.
+        assert_eq!(served_frame(runtime, &mut other_client).0, 0x90);
         until(runtime, |r| !r.sessions.values().any(|s| s.id == session));
         assert!(runtime.sessions.contains_key(b"lane-other".as_slice()));
         assert_eq!(runtime.lifecycle.expiries_waiting(), 0);
@@ -11487,7 +11468,7 @@ fn tls_test_client_on(
     let pki = directory.join("pki");
     let status = crate::child_spawns::output(
         std::process::Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py"))
             .arg(&pki),
     )
     .expect("local demo credential generator");
@@ -11534,6 +11515,7 @@ fn tls_test_client_on(
         policy: Some(security.policy),
         min_version: rustls::ProtocolVersion::TLSv1_3,
         places: net::Places::new(1),
+        websocket: None,
         handshake_timeout: crate::security::HANDSHAKE_TIMEOUT,
         limits: crate::net::TransportLimits::DEFAULT,
         clock: runtime.clock.clone(),
@@ -12408,6 +12390,9 @@ fn direct_runtime<'a>(
         session_scan_left: false,
         pass_now: None,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        sys: super::sys_tree::SysTree::new(0, Instant::now()),
+        manager: ServiceManager::default(),
+        alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
@@ -12534,7 +12519,6 @@ fn direct_runtime<'a>(
         takeover_trace: None,
         timers: crate::runtime::timers::Timers::default(),
         inflight: ScopedSeqMap::new(),
-        inflight_route_ops: ScopedSeqMap::new(),
         lifecycle_inflight: BTreeMap::new(),
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),
@@ -13110,6 +13094,9 @@ mod release_requested;
 mod reload_held_gone;
 #[path = "runtime_tests/reload_progress.rs"]
 mod reload_progress;
+#[cfg(not(loom))]
+#[path = "runtime_tests/reload_reading.rs"]
+mod reload_reading;
 #[path = "runtime_tests/reload_replays.rs"]
 mod reload_replays;
 #[cfg(not(loom))]
@@ -13181,8 +13168,12 @@ mod startup_stop;
 mod stop_progress;
 #[path = "runtime_tests/stop_wake.rs"]
 mod stop_wake;
+#[path = "runtime_tests/stopped_broker.rs"]
+mod stopped_broker;
 #[path = "runtime_tests/stored_receivers.rs"]
 mod stored_receivers;
+#[path = "runtime_tests/sys_topics.rs"]
+mod sys_topics;
 #[path = "runtime_tests/takeover_framed.rs"]
 mod takeover_framed;
 #[path = "runtime_tests/takeover_lane.rs"]
@@ -13202,6 +13193,8 @@ mod unread_output;
 mod wait_bound_oracle;
 #[path = "runtime_tests/wait_bound_registry.rs"]
 mod wait_bound_registry;
+#[path = "runtime_tests/websocket.rs"]
+mod websocket;
 #[path = "runtime_tests/wide_expiry.rs"]
 mod wide_expiry;
 #[path = "runtime_tests/wide_turns.rs"]
@@ -13325,11 +13318,15 @@ mod connect_take_settle;
 mod clients_beside_a_full_store;
 #[path = "runtime_tests/closed_collection.rs"]
 mod closed_collection;
+#[path = "runtime_tests/commands_that_change_no_route.rs"]
+mod commands_that_change_no_route;
 
 #[path = "runtime_tests/page_behind_an_end.rs"]
 mod page_behind_an_end;
 #[path = "runtime_tests/scripted_answers.rs"]
 mod scripted_answers;
+#[path = "runtime_tests/watchdog.rs"]
+mod watchdog;
 
 #[path = "runtime_tests/way_back_in_a_flow.rs"]
 mod way_back_in_a_flow;

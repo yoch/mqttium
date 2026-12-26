@@ -552,6 +552,50 @@ fn a_takeover_goes_on_once_the_old_connection_has_read_all() {
     }
 }
 
+/// The broker stops 1 ms before the end of the wait. The old connection still has
+/// its time to read the DISCONNECT, and no more than that.
+#[test]
+fn a_stop_takes_nothing_of_the_wait_before_a_takeover() {
+    for reads in [true, false] {
+        let pool = Reactors::new(1).unwrap();
+        with_runtime(128, |runtime, directory| {
+            let mut world = on_the_pool(runtime, &pool);
+            let (_other, release) = busy(runtime, &pool);
+            world.old_client.write_all(&[0xe0, 0]).unwrap();
+            world
+                .old_client
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            let clock = Frozen::at(Instant::now());
+            crate::gaps::look(clock.now());
+            let pass = |runtime: &mut Runtime<'_>, after| {
+                clock.advance(after);
+                crate::gaps::look(clock.now());
+                runtime.turn_at(clock.now()).unwrap();
+            };
+            let (_, mut client) = connect_again(runtime);
+            assert!(is_looked_at(runtime, world.old));
+            pass(runtime, READ_DEFER_STEP - Duration::from_millis(1));
+            pass(runtime, Duration::from_secs(6));
+            assert!(is_looked_at(runtime, world.old), "the stop decided");
+            if reads {
+                drop(release);
+                until(runtime, |r| !r.peers.contains_key(&world.old));
+                drop(clock);
+                assert_eq!(after_connack(runtime, &world, &mut client), None);
+                assert_eq!(published(directory, world.will), 0, "it left in good order");
+                return;
+            }
+            for _ in 0..crate::gaps::GRACE.as_millis() / 100 {
+                pass(runtime, Duration::from_millis(100));
+            }
+            assert!(!is_looked_at(runtime, world.old), "it waits for ever");
+            drop(clock);
+            drop(release);
+        });
+    }
+}
+
 /// With the end of the wait not armed, nothing wakes the coordinator for it: the
 /// oracle of the deadlines says so at the first wait.
 #[test]

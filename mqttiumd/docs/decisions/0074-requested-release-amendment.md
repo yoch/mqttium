@@ -7,7 +7,9 @@ contracts in place, by one named amendment of the transition registry P1
 and `mqttiumd`.
 
 Amended 26 December 2026, by the project owner (an identifier in use
-closes nothing; see the last amendment below).
+closes nothing; see the amendment of that date below).
+Amended 26 December 2026, by the project owner (only a transition
+that changes the routes holds a PUBLISH; see the last amendment below).
 
 ## Context
 
@@ -441,3 +443,16 @@ Absent the PUBLISH waits instead of closing. The seven rows that were
 unreachable become ordinary points of `.publish.held`. The transition
 checker of `mqttiumd-lab` reaches them, its SUBSCRIBE taking the
 identifier of its PUBLISH.
+
+## Amendment of 26 December 2026: only what changes the routes holds a PUBLISH
+
+Until this amendment every lifecycle transition under way held every
+PUBLISH back. Section 4 of record 0069 keeps that for the transitions that
+change the routes: the end of a session that has subscriptions, by a close,
+an expiry, a revocation or the CONNECT that replaces it. Beside any other
+transition a PUBLISH is examined at once.
+
+`publish_gate` says so in its three values, and the eight rows
+`.publish.held` in their justification. No row is added or removed, and none
+changes its disposition. Where the two amendments of December 2026 say "a
+lifecycle transition is under way", read "one that changes the routes".

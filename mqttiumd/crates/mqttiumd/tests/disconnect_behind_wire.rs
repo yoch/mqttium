@@ -6,6 +6,8 @@
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -227,7 +229,9 @@ fn a_disconnect_behind_a_waiting_publication_then_a_fin_discards_the_will() {
             .write_all(&connect_311_with_will(b"behind-311"))
             .unwrap();
         assert_eq!(read_packet(&mut client), (0x20, vec![0, 0]), "{mode:?}");
-        let opened = broker.opened();
+        let opened = recorded::recorded("the connections", || {
+            Some(broker.opened()).filter(|opened| opened.len() >= 2)
+        });
         let connection = opened.last().unwrap().clone();
         // Twenty exchanges fill the window, one more waits for a slot, the
         // DISCONNECT is read behind it, then the stream ends.

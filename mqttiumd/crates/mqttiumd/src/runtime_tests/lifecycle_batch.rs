@@ -32,6 +32,9 @@ pub(super) fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) 
         runtime.connect(generation, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut client);
+        let filter = vec![0, 1, 0, 0, 3, b'd', b'u', b'e', 1];
+        runtime.packet(generation, 0x82, filter).unwrap();
+        assert_eq!(served_frame(runtime, &mut client).0, 0x90);
         runtime.close(generation, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
@@ -280,6 +283,76 @@ fn the_commit_of_an_end_asks_for_the_read_of_its_will_at_once() {
     });
 }
 
+/// Forty clients connect at once to a store that hands its answers over one
+/// by one. The core reads the first and sends one open, which the store finds
+/// at once and commits alone. The places serve this commit and the one that
+/// forms behind it, so the crowd costs four commits.
+#[test]
+fn forty_clients_that_connect_at_once_cost_four_commits() {
+    use crate::writer::{CONTROL_QUEUE, ControlRequest, owner_request_lanes};
+    const CLIENTS: usize = 40;
+    with_runtime(128, |runtime, _| {
+        runtime.set_limits(Limits::new(2 * CLIENTS));
+        // The test stands between the runtime and its store.
+        let requests = crate::wake::Wake::new();
+        let (_, (held, sent)) = owner_request_lanes(1, CONTROL_QUEUE, &requests, &runtime.wake);
+        let (answer, answers) = crate::wake::bounded(CONTROL_QUEUE);
+        let writer = runtime.writer.threaded_mut();
+        let to_store = std::mem::replace(&mut writer.control_sender, held);
+        let from_store = std::mem::replace(&mut writer.control_receiver, answers);
+        let _clients: Vec<_> = (0..CLIENTS)
+            .map(|n| {
+                let (connection, client) = peer(runtime);
+                let connect = connect_packet(format!("crowd-{n}").as_bytes());
+                runtime.connect(connection, connect).unwrap();
+                client
+            })
+            .collect();
+        let mut commits = Vec::new();
+        let mut unread = std::collections::VecDeque::new();
+        let deadline = Instant::now() + PATIENCE;
+        while commits.iter().sum::<usize>() < CLIENTS {
+            assert!(
+                Instant::now() < deadline,
+                "{commits:?}; {}",
+                runtime.rest_report()
+            );
+            if let Some(first) = unread.pop_front() {
+                assert!(answer.send(first).is_ok());
+            }
+            pump(runtime);
+            let taken: Vec<_> = sent.try_iter().collect();
+            let asked = taken.len();
+            let opens = (taken.iter())
+                .filter(|request| matches!(request, ControlRequest::Lifecycle(..)))
+                .count();
+            for request in taken {
+                assert!(to_store.try_send(request).is_ok());
+            }
+            // The core reads the other answers during this commit.
+            for rest in unread.drain(..) {
+                assert!(answer.send(rest).is_ok());
+            }
+            pump(runtime);
+            for _ in 0..asked {
+                unread.push_back(from_store.recv_timeout(PATIENCE).unwrap());
+            }
+            if opens > 0 {
+                commits.push(opens);
+            }
+        }
+        for rest in unread {
+            assert!(answer.send(rest).is_ok());
+            pump(runtime);
+        }
+        let writer = runtime.writer.threaded_mut();
+        writer.control_sender = to_store;
+        writer.control_receiver = from_store;
+        until(runtime, |r| r.session_requests.is_empty());
+        assert!(commits.len() <= 4, "the opens of each commit: {commits:?}");
+    });
+}
+
 /// A client with a Will loses its transport while sessions are detached;
 /// from the store's receipt of its end, the store's commands are held in
 /// the box (`hold_effects`, left raised) and the sessions are due: their
@@ -489,5 +562,52 @@ fn a_retained_will_goes_behind_the_retained_message_before_it() {
             forward(request);
         }
         assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+    });
+}
+
+/// Clients come back at once, each to start anew over the session it had, with
+/// or without subscriptions: they go to the store together.
+#[test]
+fn clients_that_start_anew_go_to_the_store_together() {
+    const CLIENTS: usize = 8;
+    with_runtime(128, |runtime, _| {
+        let anew = |n: usize| codec::Connect {
+            clean_start: true,
+            keep_alive: 0,
+            ..connect_packet(format!("client-{n}").as_bytes())
+        };
+        for n in 0..CLIENTS {
+            let (generation, mut client) = peer(runtime);
+            runtime.connect(generation, anew(n)).unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+            if n % 2 == 0 {
+                will_beside_sessions::subscribe(runtime, generation);
+                assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+            }
+            runtime.close(generation, "test_lost").unwrap();
+            until(runtime, |r| {
+                !r.owner.session_status().lifecycle_pending && r.closing_facts() == 0
+            });
+        }
+        runtime.hold_effects = true;
+        let mut clients: Vec<_> = (0..CLIENTS)
+            .map(|n| {
+                let (generation, client) = peer(runtime);
+                runtime.connect(generation, anew(n)).unwrap();
+                client
+            })
+            .collect();
+        until(runtime, |r| {
+            r.will_connects.is_empty() && r.owner.lifecycle_count() != 0
+        });
+        pump(runtime);
+        let together = runtime.owner.lifecycle_count();
+        runtime.hold_effects = false;
+        for client in &mut clients {
+            let (first, body) = served_frame(runtime, client);
+            assert_eq!((first, &body[..2]), (0x20, [0, 0].as_slice()));
+        }
+        assert_eq!(together, CLIENTS, "clients with the store together");
+        assert_eq!(runtime.sessions.len(), CLIENTS);
     });
 }

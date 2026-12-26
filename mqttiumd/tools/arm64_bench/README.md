@@ -118,12 +118,8 @@ python3 tools/arm64_bench/idle_thread_bench.py \
   --out /tmp/idle_threads.jsonl
 ```
 
-The active load reference is Mosquitto 2.1.4. Its builder verifies the source
-archive and builds the broker, client library and publisher. The frozen preview
-uses 2.0.21. To replay that version with `tools/run_broker_load.py` or
-`tools/run_progression_ab.py`, pass `2.0.21` to the builder and
-`--reference-version 2.0.21` to the runner; supply the unpacked source
-directory to `--reference`. The ARM64 tools above take the broker executable.
+The load reference is Mosquitto 2.1.4. Its builder verifies the source
+archive and builds the broker, client library and publisher. The ARM64 tools above take the broker executable.
 
 Generated JSON outputs and compiled binaries must stay outside the repository
 (e.g. `/tmp/`) and are never committed.

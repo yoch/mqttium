@@ -175,13 +175,10 @@ fn successor_behind_an_unrelated_open_at(
     successor_behind_an_open(runtime, expiry, disconnect, before_successor, false)
 }
 
-/// As `successor_behind_an_unrelated_open`, C's open exclusive: C's
-/// session is stored and detached first, and C opens it again with Clean
-/// Start, a destructive open that no other lifecycle operation joins
-/// (record 0069, section 3). A's end then waits for C's open, whose
-/// answer's step plans it, as any end did before lifecycle operations of
-/// disjoint sessions were batched.
-fn successor_behind_an_exclusive_open(
+/// As `successor_behind_an_unrelated_open`, C being connected already: it
+/// subscribes. A's end, which takes a subscription away, then waits for the
+/// answer (record 0069, section 3), whose step plans it.
+fn successor_behind_a_subscription(
     runtime: &mut Runtime<'_>,
     disconnect: Vec<u8>,
 ) -> (
@@ -198,37 +195,22 @@ fn successor_behind_an_open(
     expiry: SessionExpiry,
     disconnect: Vec<u8>,
     before_successor: impl FnOnce(),
-    exclusive: bool,
+    subscribes: bool,
 ) -> (
     ConnectionGeneration,
     TcpStream,
     ConnectionGeneration,
     TcpStream,
 ) {
-    if exclusive {
-        let (stored, mut stored_client) = peer(runtime);
-        runtime.connect(stored, connect_packet(b"ended-c")).unwrap();
-        let frames = serve(runtime, &mut [&mut stored_client], PATIENCE, |frames| {
+    let connected = subscribes.then(|| {
+        let (c, mut c_client) = peer(runtime);
+        runtime.connect(c, connect_packet(b"ended-c")).unwrap();
+        let frames = serve(runtime, &mut [&mut c_client], PATIENCE, |frames| {
             connack(&frames[0]).is_some()
         });
-        assert!(
-            connack(&frames[0]).is_some(),
-            "C's first CONNACK: {frames:?}"
-        );
-        runtime.close(stored, "test_lost").unwrap();
-        let deadline = Instant::now() + PATIENCE;
-        while runtime.peers.contains_key(&stored)
-            || !(runtime.closing_facts() == 0)
-            || runtime.owner.lifecycle_count() != 0
-        {
-            assert!(
-                Instant::now() < deadline,
-                "C's first session never detached"
-            );
-            round(runtime);
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
+        assert!(connack(&frames[0]).is_some(), "C's CONNACK: {frames:?}");
+        (c, c_client)
+    });
     let (a, mut a_client) = peer(runtime);
     runtime
         .connect(
@@ -257,21 +239,18 @@ fn successor_behind_an_open(
         "A's SUBACK: {frames:?}"
     );
     runtime.hold_effects = true;
-    let (c, c_client) = peer(runtime);
-    runtime
-        .connect(
-            c,
-            codec::Connect {
-                clean_start: exclusive,
-                ..connect_packet(b"ended-c")
-            },
-        )
-        .unwrap();
+    let (c, c_client) = connected.unwrap_or_else(|| peer(runtime));
+    if subscribes {
+        let subscribe = vec![0, 1, 0, 0, 1, b'u', 1];
+        runtime.packet(c, 0x82, subscribe).unwrap();
+    } else {
+        runtime.connect(c, connect_packet(b"ended-c")).unwrap();
+    }
     let deadline = Instant::now() + PATIENCE;
-    while !submitted(runtime, c) {
+    while !submitted(runtime, c) && runtime.owner.changes_in_flight() == ChangesInFlight::None {
         assert!(
             Instant::now() < deadline,
-            "C's open was never submitted; {}",
+            "C's command was never submitted; {}",
             runtime.rest_report()
         );
         round(runtime);
@@ -364,13 +343,13 @@ fn held_round(runtime: &mut Runtime<'_>) -> Result<(), Failure> {
 fn a_definitive_refusal_of_an_end_stops_before_a_successor_resumes() {
     with_runtime(128, |runtime, directory| {
         let (_b, mut b_client, _c, _c_client) =
-            successor_behind_an_exclusive_open(runtime, vec![0, 5, 0x11, 0, 0, 0, 0]);
+            successor_behind_a_subscription(runtime, vec![0, 5, 0x11, 0, 0, 0, 0]);
         for _ in 0..50 {
             round(runtime);
             thread::sleep(Duration::from_millis(1));
         }
         // One step per drain: the effects of the step that answers C's
-        // open leave the box before A's end is planned.
+        // subscription leave the box before A's end is planned.
         runtime.limits.drain_steps = 1;
         let mut refused = None;
         let mut frames = Vec::new();
@@ -493,7 +472,7 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
         }
 
         let (b, _b_client, _c, _c_client) =
-            successor_behind_an_exclusive_open(runtime, vec![0, 5, 0x11, 0, 0, 0, 0]);
+            successor_behind_a_subscription(runtime, vec![0, 5, 0x11, 0, 0, 0, 0]);
         for _ in 0..50 {
             round(runtime);
             thread::sleep(Duration::from_millis(1));
@@ -599,13 +578,13 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
             "B's open was stepped after the refusal; {}",
             runtime.rest_report()
         );
-        // The events of the opens of D, A and C (twice: its stored session,
-        // then its exclusive open), and none of B's. The coordinator writes
+        // The events of the opens of D, A and C, and none of B's. The
+        // coordinator writes
         // each submission's record to the journal file before it goes on,
         // and it has stopped: the file holds every open it ever submitted.
         assert_eq!(
             opens_submitted(directory),
-            4,
+            3,
             "B's open reached the writer after the refusal"
         );
     });
@@ -818,78 +797,7 @@ fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_deta
     });
 }
 
-/// As above, C's open exclusive (`successor_behind_an_exclusive_open`):
-/// A's detach cannot join it and waits, queued, behind it, its deadline
-/// not yet given to the session. Two rules keep B behind that detach, each
-/// enough here: the runtime's gate (a detach other than one from Never to
-/// Never), and, once C's open commits, the closing lane taken before the
-/// ordinary one, which puts the detach in the lifecycle before B's open,
-/// where the core admits no flight sharing its session (record 0069,
-/// section 3).
-#[test]
-fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_detach_waiting_for_an_exclusive_open()
- {
-    let clock = Arc::new(crate::session_time::testing::FakeClock::new(
-        SessionClockReading {
-            domain: [0x4d; 32],
-            tick: 100,
-            civil: 0,
-        },
-    ));
-    let advance = clock.clone();
-    with_runtime_clock(128, clock, |runtime, _| {
-        let (b, mut b_client, c, mut c_client) = successor_behind_an_open(
-            runtime,
-            SessionExpiry::After(1),
-            vec![0, 0],
-            move || {
-                advance.set(SessionClockReading {
-                    domain: [0x4d; 32],
-                    tick: 100 + 5_000_000_000,
-                    civil: 0,
-                });
-            },
-            true,
-        );
-        for _ in 0..50 {
-            round(runtime);
-            thread::sleep(Duration::from_millis(1));
-        }
-        runtime.hold_effects = false;
-        let frames = serve(
-            runtime,
-            &mut [&mut b_client, &mut c_client],
-            PATIENCE,
-            |frames| connack(&frames[0]).is_some() && connack(&frames[1]).is_some(),
-        );
-        assert_eq!(
-            connack(&frames[1]).map(|body| body[..2].to_vec()),
-            Some(vec![0, 0]),
-            "C's CONNACK: {frames:?}; {}",
-            runtime.rest_report()
-        );
-        assert_eq!(
-            connack(&frames[0]).map(|body| body[..2].to_vec()),
-            Some(vec![0, 0]),
-            "B resumed a session whose expiry passed: {frames:?}; {}",
-            runtime.rest_report()
-        );
-        runtime.packet(c, 0x30, vec![0, 1, b't', 0, b'x']).unwrap();
-        let frames = serve(
-            runtime,
-            &mut [&mut b_client],
-            Duration::from_millis(300),
-            |frames| frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
-        );
-        assert!(
-            !frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
-            "B received a publication through the expired session's subscription: {frames:?}"
-        );
-        assert!(runtime.peers.contains_key(&b), "B closed");
-    });
-}
-
-/// Twelve unrelated detachments are live in the lifecycle (its non-open
+/// Unrelated detachments are live in the lifecycle (its non-open
 /// places full, the places kept for opens free), their commands held. A,
 /// whose session expires one second after its connection ends, loses its
 /// transport: its detach is refused for want of a non-open place and waits
@@ -912,6 +820,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
     ));
     let advance = clock.clone();
     with_runtime_clock(128, clock, |runtime, _| {
+        runtime.limits.closing_inputs *= 4;
         let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS
             - mqttiumd_core::owner::LIFECYCLE_OPEN_RESERVE;
         let (a, mut a_client) = peer(runtime);
@@ -952,7 +861,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
             round(runtime);
             thread::sleep(Duration::from_millis(1));
         }
-        // The twelve detachments fill the non-open places, held.
+        // The detachments fill the non-open places, held.
         runtime.hold_effects = true;
         for (filler, _) in &fillers {
             runtime.close(*filler, "test_lost").unwrap();
@@ -1025,7 +934,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
 /// successor's open waits behind the close of its session. A's session
 /// never expires and its DISCONNECT keeps that: its detach changes
 /// nothing, and no runtime gate holds a successor's CONNECT behind it.
-/// Twelve unrelated detachments fill the non-open places, held: A's
+/// Unrelated detachments fill the non-open places, held: A's
 /// detach waits in the lifecycle queue, while its transport's close
 /// unbinds the session. B requests A's Client Identifier with Clean
 /// Start false: its open waits, parked behind A's detach, although a
@@ -1036,6 +945,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
 #[test]
 fn a_successor_waits_behind_an_unchanged_detach_of_its_session_and_keeps_it() {
     with_runtime(128, |runtime, _| {
+        runtime.limits.closing_inputs *= 4;
         let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS
             - mqttiumd_core::owner::LIFECYCLE_OPEN_RESERVE;
         let (a, mut a_client) = peer(runtime);

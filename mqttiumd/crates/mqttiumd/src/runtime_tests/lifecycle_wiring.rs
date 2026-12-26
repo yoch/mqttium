@@ -207,14 +207,11 @@ fn an_expiry_is_not_held_back_by_a_stream_of_ephemeral_disconnects() {
     assert!(found.iter().all(|g| *g <= 1), "groups waited: {found:?}");
 }
 
-/// Property: a hold is kept only while nothing it read changes. A
-/// reconnect of a session whose previous transport is lost but not yet
-/// unbound in the owner is an exclusive open, held beside a live open of
-/// another client; the transport's close then unbinds the session, which
-/// makes the reconnect a resume that may join: the choice is made again
-/// and admits it.
+/// A client comes back over another transport before the end of the first one
+/// is applied: its session still has the lost connection. It joins the live
+/// open of another client.
 #[test]
-fn a_hold_is_made_again_when_the_session_it_read_is_unbound() {
+fn a_client_that_comes_back_too_early_does_not_wait_for_the_others() {
     with_runtime(128, |runtime, _| {
         let (first, socket) = connected(runtime, b"rebinding", SessionExpiry::Never);
         runtime.hold_effects = true;
@@ -238,17 +235,11 @@ fn a_hold_is_made_again_when_the_session_it_read_is_unbound() {
         read_will_checks(runtime);
         runtime.drain_inputs().unwrap();
         assert!(
-            runtime.owner.lifecycle_op_for_connection(second).is_none(),
-            "the reconnect joined while the session was bound"
-        );
-        runtime.closing_inputs.push_back(closed);
-        runtime.drain_inputs().unwrap();
-        runtime.drain_inputs().unwrap();
-        assert!(
             runtime.owner.lifecycle_op_for_connection(second).is_some(),
-            "the reconnect was not admitted after the unbind; {}",
+            "the client that came back waits; {}",
             runtime.rest_report()
         );
+        runtime.closing_inputs.push_back(closed);
         runtime.hold_effects = false;
         settle(runtime);
     });

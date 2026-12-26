@@ -8,6 +8,8 @@
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -312,8 +314,11 @@ fn a_reserved_connect_flag_is_closed_without_a_connack_and_recorded_as_malformed
         stream.write_all(&packet(0x10, &body)).unwrap();
         assert_eq!(until_close(&mut stream), [0u8; 0], "level {level}");
     }
+    let refused = recorded::recorded("both refusals", || {
+        Some(broker.refused()).filter(|refused| refused.len() >= 2)
+    });
     assert_eq!(
-        broker.refused(),
+        refused,
         [
             ("ReservedConnectFlag".to_owned(), 0x81),
             ("ReservedConnectFlag".to_owned(), 0x81)

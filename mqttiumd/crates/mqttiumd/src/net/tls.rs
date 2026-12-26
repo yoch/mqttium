@@ -6,6 +6,7 @@ use super::*;
 use crate::security::{HANDSHAKE_BYTES, HANDSHAKE_TIMEOUT};
 use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
 use std::io::BufRead as _;
+use std::ops::Range;
 
 const READ_CHUNK: usize = 16 * 1024;
 /// What rustls reads at a time, and all its buffer holds between two records.
@@ -28,9 +29,10 @@ const RECORD_OVERHEAD: usize = 22;
 // taken the one before.
 const RECORD_BODY: usize = 16 * 1024;
 
-pub(super) struct Task {
+pub(super) struct Task<F = Plain> {
     pub core: Arc<ConnCore>,
     pub state: ServerConnection,
+    pub framing: F,
     pub clock: Arc<BrokerClock>,
     /// The pinned-certificate policy that names the principal; None on a
     /// listener without client certificates (no principal).
@@ -182,7 +184,7 @@ impl Machine {
 }
 
 /// The plaintext rustls already decrypted.
-struct Plaintext<'a> {
+pub(super) struct Plaintext<'a> {
     tls: &'a mut ServerConnection,
     allowed: &'a mut Allowance,
 }
@@ -252,6 +254,51 @@ impl Source for Plaintext<'_> {
         body.extend_from_slice(&held[..count]);
         reader.consume(count);
         plain_ended(Ok(count), partial)
+    }
+}
+
+/// The same, for a framing that changes it: rustls only lends it to be read.
+/// `at` says where the first of what it still holds stands in `copy`.
+pub(super) struct Copied<'a> {
+    pub plain: Plaintext<'a>,
+    pub copy: &'a mut [u8],
+    pub at: &'a mut Range<usize>,
+}
+
+impl super::ws::Bytes for Copied<'_> {
+    fn at_hand(&mut self) -> &mut [u8] {
+        &mut self.copy[self.at.clone()]
+    }
+
+    fn refill(&mut self, partial: bool) -> Result<usize, &'static str> {
+        let mut reader = self.plain.tls.reader();
+        let count = reader.fill_buf().map(|held| {
+            let count = held.len().min(self.copy.len());
+            self.copy[..count].copy_from_slice(&held[..count]);
+            count
+        });
+        let count = plain_ended(count, partial)?;
+        *self.at = 0..count;
+        Ok(count)
+    }
+
+    fn take(&mut self, count: usize) {
+        self.plain.tls.reader().consume(count);
+        self.at.start += count;
+    }
+
+    fn read_into(&mut self, partial: bool, into: &mut [u8]) -> Result<usize, &'static str> {
+        read_plain(self.plain.tls, into, partial)
+    }
+
+    fn room_for(&mut self, header: codec::Header, came: usize) -> Option<usize> {
+        let held = held(self.plain.tls);
+        self.plain.allowed.room_for(header, came + held)
+    }
+
+    /// As for `Plaintext`: the reads of the socket end a turn, not these.
+    fn all_read(&self) -> bool {
+        false
     }
 }
 
@@ -634,7 +681,7 @@ fn seal_next(
     ciphertext: &mut Vec<u8>,
 ) -> Result<usize, &'static str> {
     let total = frame.total_len();
-    if total > MAX_PACKET_BYTES {
+    if total > MAX_WRITE_BYTES {
         return Err("tls_application_boundary");
     }
     let end = total.min(sealed + RECORD_BODY);
@@ -724,7 +771,7 @@ impl io::Write for BoundedCiphertext<'_> {
     }
 }
 
-impl Task {
+impl<F: Framing> Task<F> {
     #[cfg(feature = "test-hooks")]
     fn armed(&self, name: &str) -> bool {
         self.trace
@@ -895,18 +942,16 @@ impl Task {
     /// poisoned), or a control record past its limit: the peer then sees a
     /// truncated stream. The attempts never wait, and each first checks that
     /// limit: a peer that does not read gets the end of the transport alone.
+    /// The end that the framing says has the alert behind it (`last_words`).
     fn close_notify(&mut self, code: &'static str) {
         let control_expired = |machine: &Machine| {
             machine
                 .control_pending
                 .is_some_and(|advanced| advanced.elapsed() >= SHORT_WRITE_TIMEOUT)
         };
-        if !matches!(self.machine.phase, Phase::Active)
-            || code != "cancelled"
-            || self.machine.tls_failed
-            || self.machine.output.is_some()
-            || !self.machine.unsealed.is_empty()
-            || !self.core.outgoing_is_empty()
+        let all_said = code == "cancelled" && self.core.outgoing_is_empty();
+        if !all_said
+            || !self.between_records()
             || (self.state.wants_write() && control_expired(&self.machine))
         {
             return;
@@ -925,6 +970,43 @@ impl Task {
         }
     }
 
+    /// Whether what follows can be read: the handshake is over, no error ended
+    /// the TLS state, and every record sealed has left whole.
+    fn between_records(&self) -> bool {
+        matches!(self.machine.phase, Phase::Active)
+            && !self.machine.tls_failed
+            && self.machine.output.is_none()
+            && self.machine.unsealed.is_empty()
+    }
+
+    /// The last bytes of the framing, as they leave: what the TLS state still had
+    /// to send, their record, then the close_notify alert. `None` when it has none
+    /// to send, or the client could not read them.
+    fn last_words(&mut self, code: &'static str) -> Option<Vec<u8>> {
+        if !self.between_records() {
+            return None;
+        }
+        let last = self.framing.end(&self.core, code)?;
+        // The answer to a key update leaves before a record is sealed.
+        let _ = self.state.writer().write(&[]);
+        let mut bytes = Vec::new();
+        self.take_control(&mut bytes)?;
+        let mut record = Vec::new();
+        seal_record(&mut self.state, &last, &[], &mut record).ok()?;
+        bytes.append(&mut record);
+        self.state.send_close_notify();
+        self.take_control(&mut bytes)?;
+        Some(bytes)
+    }
+
+    /// Puts in `bytes` the control records that the TLS state has to send.
+    fn take_control(&mut self, bytes: &mut Vec<u8>) -> Option<()> {
+        while self.state.wants_write() {
+            self.state.write_tls(bytes).ok()?;
+        }
+        Some(())
+    }
+
     /// One turn of the handshake. Its reads may take the client's last
     /// flight and, behind it, the records of its first packets (its
     /// CONNECT), which the TLS state decrypts and only the first input turn
@@ -940,7 +1022,7 @@ impl Task {
         let carried =
             turn.is_ok() && matches!(self.machine.phase, Phase::Active) && !self.state.wants_read();
         if !carried {
-            self.core.reading.store(false, Ordering::Release);
+            self.core.reading.store(NOT_READING, Ordering::Release);
         }
         #[cfg(test)]
         if turn.is_ok() && matches!(self.machine.phase, Phase::Active) {
@@ -961,6 +1043,7 @@ impl Task {
         // The deadline is judged once the bytes available have been read
         // (`sent == 0 && read == 0` below): a handshake whose bytes arrived
         // in time and are read late, after a stall of the broker, goes on.
+        let end = crate::gaps::judged_at(start, start + self.machine.handshake_timeout);
         while self.state.is_handshaking() || self.state.wants_write() {
             if received >= HANDSHAKE_BYTES {
                 return Err("tls_handshake_bytes");
@@ -972,12 +1055,12 @@ impl Task {
                 Flush::Interrupted => {
                     return Ok(Turn {
                         progress: true,
-                        deadline: Some(start + self.machine.handshake_timeout),
+                        deadline: Some(end),
                         settled: false,
                     });
                 }
             };
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
             let read = match self.read_ciphertext(HANDSHAKE_BYTES - received, true)? {
                 CipherRead::Bytes { count, .. } => count,
                 CipherRead::Drained => 0,
@@ -986,7 +1069,7 @@ impl Task {
                 CipherRead::Retry => {
                     return Ok(Turn {
                         progress: true,
-                        deadline: Some(start + self.machine.handshake_timeout),
+                        deadline: Some(end),
                         settled: false,
                     });
                 }
@@ -994,12 +1077,12 @@ impl Task {
             received += read;
             self.machine.phase = Phase::Handshake { start, received };
             if sent == 0 && read == 0 {
-                if start.elapsed() >= self.machine.handshake_timeout {
+                if Instant::now() >= end {
                     return Err("tls_handshake_deadline");
                 }
                 return Ok(Turn {
                     progress,
-                    deadline: Some(start + self.machine.handshake_timeout),
+                    deadline: Some(end),
                     settled: false,
                 });
             }
@@ -1065,31 +1148,41 @@ impl Task {
         if self.state.wants_write() {
             return Ok(Next::Idle(self.flush_control()? != Flush::Sent(0)));
         }
-        if self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty()) {
-            return Ok(Next::Idle(false));
+        let own = self.framing.own();
+        let of_framing = own.is_some();
+        scratch.write_batch.extend(own);
+        if !of_framing {
+            if self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty()) {
+                return Ok(Next::Idle(false));
+            }
+            self.core
+                .pop_outgoing_batch(
+                    &mut scratch.write_batch,
+                    true,
+                    const { RECORD_BODY - F::HEADER },
+                    MAX_COALESCE_FRAMES,
+                )
+                .map_err(|()| "output_producer_closed")?;
+            if scratch.write_batch.is_empty() {
+                return Ok(Next::Idle(false));
+            }
+            self.machine.watermark.took(scratch.write_batch.len());
         }
-        self.core
-            .pop_outgoing_batch(
-                &mut scratch.write_batch,
-                true,
-                RECORD_BODY,
-                MAX_COALESCE_FRAMES,
-            )
-            .map_err(|()| "output_producer_closed")?;
-        if scratch.write_batch.is_empty() {
-            return Ok(Next::Idle(false));
-        }
-        self.machine.watermark.took(scratch.write_batch.len());
         // A coalesced batch, or one frame without expiry within one record:
         // sealed into the scratch, with no box unless its first write leaves
         // some of it (`write_sealed`). The time of its write starts here,
         // before sealing, as a boxed frame's does.
         if scratch.write_batch.len() > 1
             || (scratch.write_batch[0].expiry.is_none()
-                && scratch.write_batch[0].total_len() <= RECORD_BODY)
+                && scratch.write_batch[0].total_len() <= const { RECORD_BODY - F::HEADER })
         {
             let time = self.core.write_now();
-            let sealed = if let [frame] = scratch.write_batch.as_slice() {
+            let sealed = if let [frame] = scratch.write_batch.as_mut_slice()
+                && (of_framing || !F::copies(frame))
+            {
+                if !of_framing {
+                    F::wrap(frame);
+                }
                 seal_record(
                     &mut self.state,
                     &frame.bytes,
@@ -1101,6 +1194,7 @@ impl Task {
                 )
             } else {
                 scratch.coalesce_bytes.clear();
+                F::begin(&scratch.write_batch, &mut scratch.coalesce_bytes);
                 for f in &scratch.write_batch {
                     f.append_to_vec(&mut scratch.coalesce_bytes);
                 }
@@ -1120,7 +1214,8 @@ impl Task {
             return Ok(Next::Sealed(time));
         }
         let time = self.core.write_now();
-        let frame = scratch.write_batch.pop().expect("len == 1");
+        let mut frame = scratch.write_batch.pop().expect("len == 1");
+        F::wrap(&mut frame);
         let mut ciphertext = Vec::new();
         let sealed = if frame.expiry.is_some() {
             0
@@ -1157,8 +1252,12 @@ impl Task {
     ) -> Result<bool, &'static str> {
         let (count, progress) = match self.core.send_bytes(&scratch.ciphertext, &[]) {
             Ok(count) if count == scratch.ciphertext.len() => {
-                for frame in scratch.write_batch.drain(..) {
-                    Kept::from(frame).written(&mut scratch.reports_batch, &mut scratch.left);
+                for kept in (scratch.write_batch.drain(..)).filter_map(Kept::alone::<F>) {
+                    kept.written(
+                        &mut scratch.reports_batch,
+                        &mut scratch.left,
+                        &mut scratch.traffic,
+                    );
                 }
                 return Ok(true);
             }
@@ -1340,11 +1439,21 @@ impl Task {
             return Ok(true);
         }
         let completed = output.take().expect("the frame written");
-        if completed.batch.is_empty() {
-            Kept::from(completed.frame).written(&mut scratch.reports_batch, &mut scratch.left);
+        if completed.batch.is_empty()
+            && let Some(kept) = Kept::alone::<F>(completed.frame)
+        {
+            kept.written(
+                &mut scratch.reports_batch,
+                &mut scratch.left,
+                &mut scratch.traffic,
+            );
         }
         for kept in completed.batch {
-            kept.written(&mut scratch.reports_batch, &mut scratch.left);
+            kept.written(
+                &mut scratch.reports_batch,
+                &mut scratch.left,
+                &mut scratch.traffic,
+            );
         }
         Ok(true)
     }
@@ -1391,6 +1500,19 @@ impl Task {
         if reads == Reads::Not {
             // Its client has the time of a record again once it is read.
             self.machine.record_since = None;
+            if self.core.input_closed.load(Ordering::Relaxed) {
+                // A record is longer than the plaintext that it brings.
+                let held = held(&mut self.state) + self.machine.records.came();
+                let ended = self.core.end_input_cut_short(
+                    &mut self.machine.parser,
+                    &mut scratch.incoming_batch,
+                    &mut self.stalled,
+                    (held, self.machine.records.rest()),
+                    "tls_read_io",
+                )?;
+                self.machine.read_owed &= !ended;
+                progressed |= ended;
+            }
             return Ok(progressed);
         }
         scratch.incoming_batch.clear();
@@ -1406,7 +1528,7 @@ impl Task {
         // nor their packets in the lane (`Connection::may_have_heard_since`).
         let reading = self.machine.read_owed;
         if reading {
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
         }
         let mut heard_packet = false;
         let in_hand = !self.state.wants_read();
@@ -1420,15 +1542,22 @@ impl Task {
         // next turn reads again.
         let mut short = false;
         let mut late = None;
+        let consumed = self.machine.parser.consumed;
         let mut allowed = self.core.allowance(&self.machine.parser);
         allowed.records = RECORD_ROOM;
+        let mut at = 0..0;
         while scratch.incoming_batch.len() < limit {
             late = None;
+            let framing = &mut self.framing;
             let parsed = self.machine.parser.packet(
-                &mut Plaintext {
-                    tls: &mut self.state,
-                    allowed: &mut allowed,
-                },
+                &mut framing.opened(
+                    Plaintext {
+                        tls: &mut self.state,
+                        allowed: &mut allowed,
+                    },
+                    &mut scratch.read_buf,
+                    &mut at,
+                ),
                 self.clock.as_ref(),
                 &mut observed,
             );
@@ -1436,6 +1565,7 @@ impl Task {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
                         heard_packet = true;
+                        scratch.traffic.packets_received += 1;
                     }
                     let to_core = credit.is_none() || !is_shard_ack(&packet);
                     allowed.ends(&packet, to_core);
@@ -1514,11 +1644,13 @@ impl Task {
             self.machine.eof_reported = true;
             progressed = true;
         }
+        self.framing.rest();
         if reading && !self.machine.read_owed && parse_err.is_none() {
             parse_err = self.machine.waited(late);
         }
         self.release_buffer();
-        self.core.record_read(heard_packet, in_hand, &allowed);
+        let parsed = self.machine.parser.consumed != consumed;
+        (self.core).record_read::<F>(heard_packet, parsed, in_hand, &allowed);
         #[cfg(test)]
         if reading {
             let hook = self.core.after_read_turn.lock().unwrap().take();
@@ -1547,7 +1679,8 @@ impl Task {
         let mut behind = Behind::default();
         if !ended {
             behind.held = memory(&mut self.state, self.machine.records.longest)
-                + self.machine.buffer.saturating_sub(BUFFER_OWN);
+                + self.machine.buffer.saturating_sub(BUFFER_OWN)
+                + self.framing.holds();
             behind.record = self.machine.records.came();
         }
         progressed |= self
@@ -1609,11 +1742,10 @@ impl Task {
         // A frame in progress stays visible to the terminal facts.
         self.machine.output = output;
         written?;
-        let in_progress = self
-            .machine
-            .output
-            .as_ref()
-            .map_or(0, |encoded| encoded.frame_count());
+        let in_progress = match &self.machine.output {
+            Some(encoded) if !self.framing.writes_own() => encoded.frame_count(),
+            _ => 0,
+        };
         let held = self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty());
         self.machine
             .watermark
@@ -1631,7 +1763,13 @@ impl Task {
         if waits && !held {
             self.core.give_room()?;
         }
-        progress |= self.input_turn(scratch)?;
+        let owed = self.framing.owes();
+        let before = self.machine.parser.consumed;
+        let turned = self.input_turn(scratch);
+        (scratch.traffic).read(before, self.machine.parser.consumed);
+        progress |= turned?;
+        // What the framing now has to send leaves with the next turn.
+        progress |= !owed && self.framing.owes();
         // Nothing a follow-up turn could act on without an event: the read
         // debt is paid (EAGAIN or a short rest), the TLS state holds no
         // plaintext (`wants_read`, checked whatever ended the turn), no frame or control record is pending, no lane is
@@ -1648,6 +1786,7 @@ impl Task {
             && self.machine.control_pending.is_none()
             && self.stalled.is_none()
             && self.machine.parser.is_idle()
+            && !self.framing.owes()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
         if settled {
             // A key update the peer asked for in what was just read waits
@@ -1699,7 +1838,7 @@ impl Task {
     }
 }
 
-impl Driven for Task {
+impl<F: Framing> Driven for Task<F> {
     fn descriptor(&self) -> RawFd {
         self.core.stream.as_raw_fd()
     }
@@ -1731,13 +1870,23 @@ impl Driven for Task {
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
-        if self.core.is_cancelled() {
-            return Err("cancelled");
+        if let Some(turn) = self.framing.ending(&self.core) {
+            return turn;
         }
-        match self.machine.phase {
-            Phase::Handshake { start, received } => self.handshake_turn(start, received),
-            Phase::Active => self.active_turn(scratch),
-        }
+        let served = if self.core.is_cancelled() {
+            Err("cancelled")
+        } else {
+            match self.machine.phase {
+                Phase::Handshake { start, received } => self.handshake_turn(start, received),
+                Phase::Active => self.active_turn(scratch),
+            }
+        };
+        served.or_else(|code| {
+            if let Some(last) = self.last_words(code) {
+                self.framing.ends(Ending::new(code, last));
+            }
+            self.framing.ending(&self.core).unwrap_or(Err(code))
+        })
     }
 
     #[cfg(test)]
@@ -1749,16 +1898,25 @@ impl Driven for Task {
         let mut task = *self;
         #[cfg(feature = "test-hooks")]
         task.hold_finish();
-        task.close_notify(code);
+        if !task.framing.is_ending() {
+            // Its reactor stops, and it had no turn for its last bytes (`turn`).
+            match task.last_words(code) {
+                // One attempt, which never waits.
+                Some(last) => drop(task.core.write_socket(&last, &[])),
+                None => task.close_notify(code),
+            }
+        }
         task.core.stop(code);
         task.core.end_reading(&mut task.machine.parser.reading);
+        let of_framing = task.framing.writes_own();
         let active = task
             .machine
             .output
             .map(|e| e.into_kept())
             .unwrap_or_default()
             .into_iter()
-            .chain(task.machine.unsealed);
+            .chain(task.machine.unsealed)
+            .filter(|_| !of_framing);
         task.core.finish_task(task.stalled, code, active);
     }
 }
@@ -1791,7 +1949,7 @@ pub(super) mod tests {
         ));
         let status = crate::child_spawns::output(
             std::process::Command::new("python3")
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py"))
                 .arg(&path),
         )
         .expect("local demo credential generator");
@@ -1878,6 +2036,7 @@ pub(super) mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock,
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -2104,9 +2263,9 @@ pub(super) mod tests {
     }
 
     /// A client that sends nothing is closed at the end of the handshake
-    /// budget, and the reactor is not woken for it before.
+    /// budget, and the reactor is seldom woken for it before.
     #[test]
-    fn a_silent_handshake_ends_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_silent_handshake_ends_at_its_deadline_and_is_seldom_woken_for_before() {
         let pki = pki();
         let pool = Reactors::new(1).unwrap();
         let (server, _client) = socket_pair();
@@ -2120,7 +2279,7 @@ pub(super) mod tests {
             "closed after {took:?}"
         );
         assert!(
-            timed <= 2,
+            timed <= crate::gaps::sleeps(HANDSHAKE_TIMEOUT) + 1,
             "{timed} timed wake-ups for one handshake deadline"
         );
     }
@@ -2567,6 +2726,7 @@ pub(super) mod tests {
             &core1.link,
             Box::new(super::super::Task {
                 core: Arc::clone(&core1),
+                framing: crate::net::Plain,
                 clock: shared_clock(),
                 leftover: None,
                 parser: Parser::default(),
@@ -2622,6 +2782,7 @@ pub(super) mod tests {
         let mut tls_task = Task {
             core: Arc::clone(&core2),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -2686,6 +2847,7 @@ pub(super) mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -3203,6 +3365,7 @@ pub(super) mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -3318,10 +3481,19 @@ pub(super) mod tests {
         .unwrap();
         let (server, socket) = socket_pair();
         let pool = Reactors::shared().unwrap();
-        let (core, connection) = open_with(pool, server, Wake::new(), None, true, limits).unwrap();
+        let (core, connection) = open_with(
+            pool,
+            server,
+            Wake::new(),
+            None,
+            crate::net::Wire::Tls,
+            limits,
+        )
+        .unwrap();
         let mut task = Task {
             core,
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -3732,6 +3904,67 @@ pub(super) mod tests {
         holds.settle_input(2 * packet.len() as u32, Owes::Nothing);
         runs(&mut task, &mut scratch, &|_| waits.queued_incoming() == 1);
         runs(&mut full, &mut scratch, &|_| holds.queued_incoming() > 10);
+    }
+
+    /// A client that ends while it waits for room is known at once if what came
+    /// of its packet, or of the record that it began, can never be whole
+    /// (`intake_tests::a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it`).
+    /// A record that is whole may bring the last packets of the client: it is
+    /// opened once it has room, and what follows it is known then.
+    #[test]
+    fn a_client_that_ends_in_a_record_without_room_does_not_wait_for_it() {
+        let pki = pki();
+        // The packet, the bytes that never come of its records, and whether the
+        // first of them is whole.
+        for (length, lacks, opens) in [
+            (16_000, 1, false),
+            (30_000, 16_000, false),
+            (30_000, 1, true),
+            (30_000, 0, true),
+        ] {
+            let room = Arc::new(InputRoom::new(50_000, PACKET_ROOM));
+            let limits = TransportLimits {
+                room: Some(Arc::clone(&room)),
+                ..TransportLimits::DEFAULT
+            };
+            let (mut full, holds, mut holder, mut scratch) = direct_with(&pki, &limits);
+            let (mut task, waits, mut waiter, _) = direct_with(&pki, &limits);
+            holds.open_input(0);
+            waits.open_input(0);
+            let packet = whole(9_000);
+            for _ in 0..4 {
+                let record = sealed(&mut holder, &packet);
+                takes(&mut full, &holder, &mut scratch, &record);
+            }
+            let held = room.count();
+            let records = sealed(&mut waiter, &whole(length));
+            let sent = &records[..records.len() - lacks];
+            (&waiter.sock).write_all(sent).unwrap();
+            waiter.sock.shutdown(std::net::Shutdown::Write).unwrap();
+            let runs = |task: &mut Task, scratch: &mut ReactorScratch, done: &dyn Fn() -> bool| {
+                let end = Instant::now() + SET_UP;
+                while !done() {
+                    assert!(Instant::now() < end, "{length}, {lacks}");
+                    task.readable(true);
+                    task.input_closed();
+                    while task.turn(scratch).unwrap().progress {}
+                }
+            };
+            if opens {
+                runs(&mut task, &mut scratch, &|| room.is_short());
+                assert!(!task.turn(&mut scratch).unwrap().progress);
+                assert!(!waits.input_ended());
+                holds.settle_input(4 * packet.len() as u32, Owes::Nothing);
+            }
+            runs(&mut task, &mut scratch, &|| waits.input_ended());
+            assert!(!room.is_short());
+            if lacks == 0 {
+                assert_eq!(waits.queued_incoming(), 2, "the packet, and the end");
+                continue;
+            }
+            assert_eq!(room.count(), if opens { 0 } else { held });
+            assert_eq!(input_ended(&waits), Some("truncated_packet"));
+        }
     }
 
     /// Each byte counts once, whether the parser takes a packet in one look, in
@@ -4475,6 +4708,7 @@ pub(super) mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,

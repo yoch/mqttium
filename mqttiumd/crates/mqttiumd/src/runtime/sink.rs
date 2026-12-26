@@ -46,27 +46,6 @@ impl Sink<'_, '_> {
         self.inputs.replies() + pending < WRITER_INPUTS
     }
 }
-fn recipe_touches_routes(recipe: &Recipe) -> bool {
-    match recipe {
-        Recipe::AnnotatedPublication(value) => recipe_touches_routes(value.inner.as_ref()),
-        Recipe::WithClaims(value) => recipe_touches_routes(value.inner.as_ref()),
-        Recipe::AdmitPublication(_)
-        | Recipe::ClaimedPublication(_)
-        | Recipe::MultiClaimedPublication(_)
-        | Recipe::RetainedPublication(_)
-        | Recipe::RetainedQos0(_)
-        | Recipe::WideAdmit(_)
-        | Recipe::WideRetainedQos0(_)
-        | Recipe::ExpiringPublication(_)
-        | Recipe::UpdateSubscriptions(_)
-        | Recipe::ReplaySubscriptions(_)
-        | Recipe::TimedReplaySubscriptions(_)
-        | Recipe::WillPublication(_)
-        | Recipe::WideWill(_) => true,
-        _ => false,
-    }
-}
-
 impl Sink<'_, '_> {
     fn submit_lifecycle(&mut self, effect: OwnedEffect) -> SubmitResult {
         let (operation_id, is_resolve) = match effect.effect() {
@@ -366,7 +345,9 @@ impl EffectSink for Sink<'_, '_> {
                         payload,
                         *retain
                             && (version == Version::V5
+                                || peer.bridge
                                 || *cause == DeliveryCause::RetainedReplay
+                                || origin.is_present_value()
                                 || codec::legacy_live_retain_kept()),
                         expiry_val.map(|value| value.interval),
                         properties.as_deref(),
@@ -688,7 +669,6 @@ impl EffectSink for Sink<'_, '_> {
                     }
                     return accepted.into();
                 }
-                let touches_routes = recipe_touches_routes(command.recipe.get());
                 #[cfg(feature = "model-trace")]
                 let lease_submit =
                     crate::delivery_shard::lease_trace::coord_traced().and_then(|traced| {
@@ -705,9 +685,6 @@ impl EffectSink for Sink<'_, '_> {
                             }
                             self.inflight.insert(id, operation_id);
                             *self.writer_pending += 1;
-                            if touches_routes {
-                                self.inflight_route_ops.insert(id, ());
-                            }
                             #[cfg(feature = "test-hooks")]
                             if let Some(input) = early_finish {
                                 self.inputs.push_back(input);
@@ -1164,6 +1141,7 @@ impl EffectSink for Sink<'_, '_> {
                 let version = peer.version.unwrap_or_default();
                 let retain = retain
                     && (version == Version::V5
+                        || peer.bridge
                         || *cause == DeliveryCause::RetainedReplay
                         || codec::legacy_live_retain_kept());
                 let expiry_val = expiry.as_deref().copied();
@@ -1474,58 +1452,6 @@ impl Sink<'_, '_> {
             Effect::Persist { command }
                 if matches!(command.recipe.get(), Recipe::SessionLifecycle(_)) =>
             {
-                let conflicts_with_route_ops = !self.inflight_route_ops.is_empty()
-                    && match command.recipe.get() {
-                        Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
-                            SessionAction::Close { .. }
-                            | SessionAction::EndWill {
-                                expiry: SessionExpiry::OnDisconnect,
-                                ..
-                            }
-                            | SessionAction::Expire { .. } => true,
-                            SessionAction::Open {
-                                client_id,
-                                expected: Some(guard),
-                                clean_start,
-                                ..
-                            } => {
-                                *clean_start
-                                    || self.sessions.get(client_id.as_slice()).is_none_or(|s| {
-                                        s.id != guard.session
-                                            || s.expiry == SessionExpiry::OnDisconnect
-                                    })
-                            }
-                            SessionAction::OpenAt {
-                                client_id,
-                                expected: Some(guard),
-                                clean_start,
-                                now,
-                                ..
-                            }
-                            | SessionAction::OpenWillAt {
-                                client_id,
-                                expected: Some(guard),
-                                clean_start,
-                                now,
-                                ..
-                            } => {
-                                *clean_start
-                                    || self.sessions.get(client_id.as_slice()).is_none_or(|s| {
-                                        s.id != guard.session
-                                            || s.expiry == SessionExpiry::OnDisconnect
-                                            || s.detached
-                                                .as_deref()
-                                                .and_then(|d| d.deadline)
-                                                .is_some_and(|deadline| deadline <= *now)
-                                    })
-                            }
-                            _ => false,
-                        },
-                        _ => false,
-                    };
-                if conflicts_with_route_ops {
-                    return refused(effect, SubmitBlock::QueueFull);
-                }
                 if let Recipe::SessionLifecycle(lifecycle) = command.recipe.get()
                     && let SessionAction::Open {
                         expected: Some(guard),

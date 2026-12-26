@@ -2,7 +2,7 @@
 //! than the subscriber's Maximum Packet Size is discarded as completed.
 //!
 //! This is the active successor of the frozen system reception
-//! `tests/system/pubsub_reception.py::destination_packet_limit` (criterion
+//! `pubsub_reception.py::destination_packet_limit` (in the history; criterion
 //! F-packet-limit), which asserts the rule that record 0025 replaced: the
 //! connection was closed and the obligation kept for a larger connection.
 //! Since the amendment of 21 November 2026 the delivery is discarded, the

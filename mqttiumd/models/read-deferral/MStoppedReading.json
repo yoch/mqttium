@@ -3,13 +3,20 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "Keep Alive of one client while its transport may have stopped reading for want of room towards the core (ConnCore::note_input, ConnCore::record_read, Connection::leaves_unread, Peer::read_grace). Safety: a client whose bytes wait while the broker does not read is not closed; its clock starts again when they are taken; with the broker on time, a client that sends no more is closed one and a half Keep Alive after its last byte was taken, and the grace, at most. Not covered: the memory orderings, an interrupted peek and the index of the deadlines (MReadDeferral).",
+  "summary": "Keep Alive of one client while its transport may have stopped reading for want of room towards the core or for its packet (ConnCore::note_input, ConnCore::record_read, Peer::keep_alive_waits, Connection::judge_unread, ConnCore::end_input_cut_short). Safety: a client that lives and that the broker, or its system, keeps from sending is not closed, though its link be cut for less than half a Keep Alive; nor is one whose bytes came in time and wait; what a client wrote before it ended is read if it is whole. A stop of the broker gives a client that it cut one grace of running time, and never more than one. With the broker on time, one that could have sent more is closed one and a half Keep Alive after its last bytes, and one that is gone after that and the time of an answer. Not covered: how the system counts the time without an answer, the looks that are added while some output is sent again, the memory orderings, an interrupted peek and the index of the deadlines (MReadDeferral).",
   "issues": [
     648
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+    "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+    "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/stopped_broker.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/takeover_framed.rs",
+    "mqttiumd/crates/mqttiumd/src/net/diag.rs",
+    "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs"
   ],
   "replays": [
     {
@@ -36,31 +43,274 @@
   "mutant_actions": {},
   "configs": [
     {
-      "config": "MStoppedReading-repaired.cfg",
+      "config": "MStoppedReading-repaired-one-stop.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
-        "NotJudgedUnheard",
-        "AWholeSpanFromTheReading"
-      ]
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd"
+      ],
+      "disabled_actions": {
+        "Cut": "the link stays",
+        "Return": "the link stays",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input"
+      }
     },
     {
-      "config": "MStoppedReading-repaired-on-time.cfg",
+      "config": "MStoppedReading-repaired-one-stop-refused.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
-        "NotJudgedUnheard",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
         "AWholeSpanFromTheReading",
-        "ADeadClientIsFound"
-      ]
+        "AWaitEndsLater",
+        "QuestionsEnd"
+      ],
+      "disabled_actions": {
+        "Cut": "the link stays",
+        "Return": "the link stays",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-one-stop-ended.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd"
+      ],
+      "disabled_actions": {
+        "Cut": "the link stays",
+        "Return": "the link stays"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-two-stops.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd",
+        "WhoIsClosedHadItsTime",
+        "AStopGivesOneGrace"
+      ],
+      "disabled_actions": {
+        "Cut": "the link stays",
+        "Return": "the link stays",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input",
+        "Look": "the transport always has room, so the system is not asked",
+        "Mark": "the transport always has room, so the system is not asked"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-two-stops-apart.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd",
+        "WhoIsClosedHadItsTime",
+        "AStopGivesOneGrace"
+      ],
+      "disabled_actions": {
+        "Cut": "the link stays",
+        "Return": "the link stays",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-three-stops.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd",
+        "WhoIsClosedHadItsTime",
+        "AStopGivesOneGrace"
+      ],
+      "disabled_actions": {
+        "Cut": "the link stays",
+        "Return": "the link stays",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input",
+        "Look": "the transport always has room, so the system is not asked",
+        "Mark": "the transport always has room, so the system is not asked",
+        "ReadClock": "no packet is whole and no input waits, so nothing is heard"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-on-time-refused.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd",
+        "WhoCouldWriteIsFound",
+        "AGoneClientIsFound"
+      ],
+      "disabled_actions": {
+        "ReadClock": "no time passes between the clock and the mark",
+        "Return": "whoever is cut is gone",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-on-time-probes-that-are-not-counted.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd",
+        "WhoCouldWriteIsFound",
+        "AGoneClientIsFound"
+      ],
+      "disabled_actions": {
+        "ReadClock": "no time passes between the clock and the mark",
+        "Return": "whoever is cut is gone",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-on-time-ended.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd",
+        "WhoCouldWriteIsFound",
+        "AGoneClientIsFound"
+      ],
+      "disabled_actions": {
+        "ReadClock": "no time passes between the clock and the mark",
+        "Return": "whoever is cut is gone"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-on-time-keeps-its-keep-alive.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd",
+        "WhoCouldWriteIsFound",
+        "AGoneClientIsFound"
+      ],
+      "disabled_actions": {
+        "ReadClock": "no time passes between the clock and the mark",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input"
+      }
+    },
+    {
+      "config": "MStoppedReading-repaired-on-time-short-keep-alive.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ABlockedClientIsSpared",
+        "WhoKeepsItIsSpared",
+        "WhoSpokeIsSpared",
+        "WhatIsWholeIsRead",
+        "AWholeSpanFromTheReading",
+        "AWaitEndsLater",
+        "QuestionsEnd",
+        "WhoCouldWriteIsFound",
+        "AGoneClientIsFound"
+      ],
+      "disabled_actions": {
+        "ReadClock": "no time passes between the clock and the mark",
+        "End": "the client does not end its input",
+        "NoticeEnd": "the client does not end its input",
+        "CutShort": "the client does not end its input",
+        "EndRead": "the client does not end its input"
+      }
     },
     {
       "config": "MStoppedReading-mut-judged-unheard.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "NotJudgedUnheard",
+      "invariant": "ABlockedClientIsSpared",
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
@@ -72,7 +322,7 @@
       "config": "MStoppedReading-mut-hand-forgotten.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "NotJudgedUnheard",
+      "invariant": "WhatIsWholeIsRead",
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
@@ -81,6 +331,22 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
           "test": "keep_alive_does_not_judge_a_tls_client_whose_plaintext_the_transport_holds"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-last-bytes-not-seen.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhoSpokeIsSpared",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "keep_alive_spares_a_client_whose_bytes_are_left_unread"
         }
       ]
     },
@@ -109,52 +375,332 @@
       ]
     },
     {
-      "config": "MStoppedReading-mut-any-stop.cfg",
+      "config": "MStoppedReading-mut-last-bytes-alone.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "ADeadClientIsFound",
+      "invariant": "ABlockedClientIsSpared",
       "replayed_by": [
         {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        },
+        {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
-          "test": "a_silent_client_is_closed_although_its_lane_is_full"
+          "test": "a_client_read_while_it_is_judged_again_has_its_time_from_there"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer"
         }
       ]
     },
     {
-      "config": "MStoppedReading-mut-stop-kept.cfg",
+      "config": "MStoppedReading-mut-refused-not-seen.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "ADeadClientIsFound",
+      "invariant": "ABlockedClientIsSpared",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
-          "test": "a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read"
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
         }
       ]
     },
     {
-      "config": "MStoppedReading-reach-spared.cfg",
-      "kind": "reach",
+      "config": "MStoppedReading-mut-no-question.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoSparedWitness"
+      "invariant": "AGoneClientIsFound",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer"
+        }
+      ]
     },
     {
-      "config": "MStoppedReading-reach-closed-after-it-was-spared.cfg",
-      "kind": "reach",
+      "config": "MStoppedReading-mut-half-the-time-to-answer.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoCloseAfterItWasSparedWitness"
+      "invariant": "WhoKeepsItIsSpared",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_cut_of_less_than_half_a_keep_alive_leaves_a_question_that_is_answered"
+        }
+      ]
     },
     {
-      "config": "MStoppedReading-reach-started-by-a-part.cfg",
-      "kind": "reach",
+      "config": "MStoppedReading-mut-mark-not-read-again.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoClockStartedByAPartWitness"
+      "invariant": "AWholeSpanFromTheReading",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_read_while_it_is_judged_again_has_its_time_from_there"
+        }
+      ]
     },
     {
-      "config": "MStoppedReading-reach-silent-behind-a-full-lane.cfg",
+      "config": "MStoppedReading-mut-turn-not-seen.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ABlockedClientIsSpared",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_whose_bytes_are_being_read_is_not_silent"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-gap-gives-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ABlockedClientIsSpared",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_wait_cut_by_a_stop_is_judged_once_the_thread_has_run"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/stopped_broker.rs",
+          "test": "a_client_in_the_middle_of_a_packet_is_not_closed_by_a_stop"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-one-time-for-every-wait.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ABlockedClientIsSpared",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_second_stop_takes_nothing_of_what_the_first_gave"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-first-gap-decides.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ABlockedClientIsSpared",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/stopped_broker.rs",
+          "test": "a_client_in_the_middle_of_a_packet_is_not_closed_by_a_stop"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/stopped_broker.rs",
+          "test": "a_client_that_waits_for_a_credit_is_not_closed_by_a_stop"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_long_pass_early_in_a_wait_takes_nothing_from_a_stop_at_its_end"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_stop_does_not_use_up_at_its_end_what_an_earlier_one_gave"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-time-runs-in-a-gap.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhoIsClosedHadItsTime",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_second_stop_takes_nothing_of_what_the_first_gave"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/takeover_framed.rs",
+          "test": "a_stop_takes_nothing_of_the_wait_before_a_takeover"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-gap-that-ran-out-is-forgotten.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AStopGivesOneGrace",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_wait_ends_however_often_the_thread_stops"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-asked-though-it-reads.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AWholeSpanFromTheReading",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-questions-go-on.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "QuestionsEnd",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-question-kept.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AWaitEndsLater",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_read_while_it_is_judged_again_has_its_time_from_there"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-time-from-the-judgement.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AGoneClientIsFound",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-end-is-judged.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhatIsWholeIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/diag.rs",
+          "test": "the_system_tells_when_bytes_came_and_the_memory_that_they_take"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-end-is-not-compared.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhatIsWholeIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs",
+          "test": "a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-end-waits-for-its-turn.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhoCouldWriteIsFound",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs",
+          "test": "a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-comparison-a-client-that-hangs.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "EveryClientIsFound",
+      "non_product": "what the rule does not find: a client whose machine answers and whose window is shut"
+    },
+    {
+      "config": "MStoppedReading-comparison-a-late-transport.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "ABlockedClientIsSpared",
+      "non_product": "only the transport thread is late, for longer than the grace of a late read (Peer::read_grace): the coordinator meets no gap"
+    },
+    {
+      "config": "MStoppedReading-comparison-a-crowd-of-stops.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "ACrowdOfStopsIsMadeGood",
+      "non_product": "a second stop less than one grace after the first: the client gets no more time from it, and is closed though it could not send"
+    },
+    {
+      "config": "MStoppedReading-comparison-an-empty-socket-refuses.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "ABlockedClientIsSpared",
+      "non_product": "Linux takes a segment for an empty socket whatever the memory left: this is what depends on it"
+    },
+    {
+      "config": "MStoppedReading-reach-blocked-client-asked.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoSilentClientBehindAFullLaneWitness"
+      "invariant": "NoBlockedClientIsAskedWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-close-behind-a-shut-window.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCloseBehindAShutWindowWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-cut-client-asked.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCutClientIsAskedWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-read-while-asked.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadWhileAskedWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-refused-client-spared.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusedClientIsSparedWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-end-after-a-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndAfterAWaitWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-cut-in-a-packet.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCutWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-silent-with-bytes-that-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSilentClientWithBytesThatWaitWitness"
     }
   ]
 }

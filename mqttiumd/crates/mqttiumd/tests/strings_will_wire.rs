@@ -1296,7 +1296,9 @@ fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
     // commits across teardown: zero Wills installed, decided, or admitted, and
     // only the 40 marker publications admitted.
     let at_loss = stored_wills(&broker, b"without-will", 0);
-    let after = will_event_counts(&broker);
+    let after = wait_for_events(&broker, |c| {
+        c.regular_admissions >= before.regular_admissions + 40
+    });
     assert!(
         held == 0
             && at_loss == 0

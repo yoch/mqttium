@@ -2316,7 +2316,7 @@ impl Owner {
             // and the route revision moves with a subscription change or
             // the end of a session. None is open when the command leaves
             // (`routes_at_rest`); a later change reaches the store behind
-            // it, and a later end waits for its answer.
+            // it, and a later end waits until the store has it.
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(reason),
@@ -2485,27 +2485,30 @@ impl Owner {
             expiry: *expiry,
             properties: properties.clone(),
         };
-        // Only a delivery shard may not know the connection yet: without one, a
-        // receiver costs one search.
-        let connection_of = |session| {
-            if self.delegated_deliveries {
-                self.settled_connection(session)
-            } else {
-                self.connection_of(session)
-            }
-        };
         let targets = selected.iter().map(|target| super::DelegatedQos0Target {
             target: target.session,
-            connection: connection_of(target.session).map(|generation| ConnectionKey {
-                session: target.session,
-                generation,
-            }),
+            connection: self.live_connection(target.session),
             retain: false,
         });
         admit(if waits {
             self.plan_live_behind(&source.client_id, message, targets, (ahead, None), draft)?
         } else {
             self.plan_live(message, targets, selected.len(), draft)?
+        })
+    }
+
+    /// The connection that takes a live message for `session`. Only a delivery
+    /// shard may not know it yet: without one, a receiver costs one search.
+    #[inline]
+    pub(super) fn live_connection(&self, session: SessionId) -> Option<ConnectionKey> {
+        let generation = if self.delegated_deliveries {
+            self.settled_connection(session)
+        } else {
+            self.connection_of(session)
+        };
+        generation.map(|generation| ConnectionKey {
+            session,
+            generation,
         })
     }
 
@@ -3424,7 +3427,7 @@ impl Owner {
                 draft,
             );
         }
-        if !self.lifecycle.is_empty() {
+        if self.lifecycle_mutates_routes() {
             return Err(blocked());
         }
         let (packet_id, subscribing) = match packet {
@@ -3689,7 +3692,7 @@ impl Owner {
     /// The expired messages to remove now, which no connection ever sent. Those
     /// of a session with an operation in flight wait for its answer: the store
     /// may have ended the session, and removed them with it. At most
-    /// `MAX_CONCURRENT_SESSION_OPENS` (16) sessions have one.
+    /// `MAX_CONCURRENT_SESSION_OPENS` sessions have one.
     fn removals_due(&self) -> impl Iterator<Item = (usize, &Delivery)> {
         let deliveries = &self.pubsub.deliveries;
         let candidates = deliveries.control_candidates().iter();
@@ -4898,10 +4901,11 @@ impl Owner {
     /// overwrites no newer value.
     /// One is stored already, or its source's session gone, it is dropped.
     ///
-    /// It passes the gate of a PUBLISH (`routes_at_rest`), and nothing it
-    /// waits for waits for it: a session command is held for the route
-    /// commands with the writer (the sink's `inflight_route_ops`), and a
-    /// fenced command is not one of them.
+    /// It passes the gate of a PUBLISH (`routes_at_rest`), and waits for the
+    /// answer to the end of its session: the store would apply that end first
+    /// and refuse it. Nothing it waits for waits for it: a session command
+    /// waits for the store's first answers (`command_waits`), and a fenced
+    /// command has had its own.
     fn plan_fenced_retained_reissue(
         &self,
         kept: &RetainedFlight,
@@ -4918,6 +4922,9 @@ impl Owner {
         };
         // First: behind an older one that waits for the same, it goes next.
         self.routes_at_rest(draft)?;
+        if (self.lifecycle.iter()).any(|flight| flight.ends == Some(source.session)) {
+            return Err(blocked());
+        }
         if !self.pubsub.retained.goes_next(kept) {
             let deadline = self.arm_deadline(draft)?;
             return Ok(changed(Change::RetainedKept { token, deadline }));
@@ -5619,13 +5626,15 @@ impl Owner {
         self.pubsub.volatile.holders(gone)
     }
 
-    /// Whether `operation` is that of a SUBSCRIBE in flight: its commit
-    /// is answered by a SUBACK, and its retained values follow it. An
-    /// UNSUBSCRIBE's is not.
+    /// The connection that sent the SUBSCRIBE in flight of `operation`, if it
+    /// is that of one: its commit is answered there by a SUBACK, and its
+    /// retained values follow it, unless the session has left that
+    /// connection. An UNSUBSCRIBE's is not.
     #[must_use]
-    pub fn subscribe_in_flight(&self, operation: OperationId) -> bool {
+    pub fn subscribe_in_flight(&self, operation: OperationId) -> Option<ConnectionGeneration> {
         (self.pubsub.changes.by_operation(operation))
-            .is_some_and(|control| matches!(control.packet, InboundPacket::Subscribe { .. }))
+            .filter(|control| matches!(control.packet, InboundPacket::Subscribe { .. }))
+            .map(|control| control.connection.generation)
     }
 
     /// A message published at QoS 0 enters the lanes of its receivers. Those
@@ -6467,6 +6476,7 @@ impl Owner {
                         self.note_subscriber(&control);
                     }
                     let changes = control.changes.as_slice();
+                    self.note_broker_readers(control.session, changes);
                     let replaying = self.replaying(control.session);
                     self.replays_changed(control.session, changes, cutoff);
                     let mut replaces = false;

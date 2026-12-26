@@ -3,8 +3,12 @@
 //! anonymous access scoped per listener, the start-up as a user, and the
 //! empty ClientID. Certificates are made by `openssl` in the test's own
 //! directory.
+#[path = "support/certificates.rs"]
+mod certificates;
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -182,71 +186,9 @@ fn plain_connack(address: SocketAddr, packet: &[u8]) -> Option<(u8, Option<Strin
     connack(&mut stream)
 }
 
-/// A CA and a server certificate for 127.0.0.1 and ::1, EC P-256.
+/// An authority (`ca.crt`) and the pair it signs (`server.crt`, `server.key`).
 fn certificates(dir: &Path) {
-    let run = |args: &[&str]| {
-        let status = Command::new("openssl")
-            .args(args)
-            .current_dir(dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("openssl");
-        assert!(status.success(), "openssl {args:?}");
-    };
-    run(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
-        "-nodes",
-        "-days",
-        "2",
-        "-subj",
-        "/CN=test CA",
-        "-keyout",
-        "ca.key",
-        "-out",
-        "ca.crt",
-    ]);
-    run(&[
-        "req",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
-        "-nodes",
-        "-subj",
-        "/CN=127.0.0.1",
-        "-keyout",
-        "server.key",
-        "-out",
-        "server.csr",
-    ]);
-    std::fs::write(
-        dir.join("server.ext"),
-        "subjectAltName=IP:127.0.0.1,IP:::1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n",
-    )
-    .unwrap();
-    run(&[
-        "x509",
-        "-req",
-        "-in",
-        "server.csr",
-        "-CA",
-        "ca.crt",
-        "-CAkey",
-        "ca.key",
-        "-CAcreateserial",
-        "-days",
-        "2",
-        "-extfile",
-        "server.ext",
-        "-out",
-        "server.crt",
-    ]);
+    certificates::Authority::new(dir).pair("server");
 }
 
 /// A TLS client trusting `ca`, offering only `versions`, sharing one
@@ -404,6 +346,67 @@ fn per_listener_anonymous_scoped() {
             Some((refusal, None))
         );
     }
+}
+
+/// `listener_allow_anonymous` decides for its listener and leaves the others
+/// to `allow_anonymous`, wherever that line stands.
+#[test]
+fn a_listener_decides_for_itself_on_anonymous_clients() {
+    let listeners = "listener 0 127.0.0.1\nlistener_allow_anonymous true\nlistener 0 127.0.0.1\nlistener_allow_anonymous false\nlistener 0 127.0.0.1\n";
+    for (name, body, rest) in [
+        (
+            "own-before",
+            format!("allow_anonymous false\n{listeners}"),
+            false,
+        ),
+        (
+            "own-after",
+            format!("{listeners}allow_anonymous true\n"),
+            true,
+        ),
+    ] {
+        let broker = Broker::start(name, &body, 3);
+        for (socket, open) in broker.sockets.iter().zip([true, false, rest]) {
+            for (version, refusal) in [(5, 0x87), (4, 5)] {
+                assert_eq!(
+                    plain_connack(*socket, &connect_packet(version, "anyone", true, None)),
+                    Some((if open { 0 } else { refusal }, None)),
+                    "{name}, MQTT {version}"
+                );
+            }
+        }
+    }
+}
+
+/// `accept_protocol_versions`: a client of another version is refused with
+/// the code of its own version, whatever else its CONNECT says, and the
+/// other listeners serve it.
+#[test]
+fn a_listener_serves_the_versions_that_it_accepts() {
+    let broker = Broker::start(
+        "versions",
+        "allow_anonymous true\nlistener 0 127.0.0.1\naccept_protocol_versions 4\nlistener 0 127.0.0.1\naccept_protocol_versions 5\nlistener 0 127.0.0.1\n",
+        3,
+    );
+    for (socket, served) in broker.sockets.iter().zip([&[4][..], &[5], &[4, 5]]) {
+        for (version, refusal) in [(4, 1), (5, 0x84)] {
+            let packet = connect_packet(version, "anyone", true, None);
+            let code = if served.contains(&version) {
+                0
+            } else {
+                refusal
+            };
+            assert_eq!(plain_connack(*socket, &packet), Some((code, None)));
+            if code != 0 {
+                // The reserved flag, a malformed packet where it is read.
+                let mut malformed = packet;
+                malformed[9] |= 1;
+                assert_eq!(plain_connack(*socket, &malformed), Some((code, None)));
+            }
+        }
+    }
+    journalled(&broker.dir, "packet_refused", 4);
+    assert_eq!(journal_count(&broker.dir, "packet_refused"), 4);
 }
 
 /// A listener with neither password file nor anonymous access starts and
@@ -859,6 +862,7 @@ fn a_late_client_loses_its_room_on_a_full_listener_only() {
     assert!(established(&client, address, "one-too-many").is_err());
     let kept = [&first, &second, &third];
     assert!(kept.iter().all(|session| still_open(&session.sock)));
+    journalled(&dir, "connection_refused", 1);
     assert_eq!(closed_for(&dir, "connection_limit"), 1);
     assert_eq!(journal_count(&dir, "connection_refused"), 1);
 }
@@ -1106,7 +1110,10 @@ fn late_clients_that_all_speak_at_once_leave_room_for_the_others() {
     assert!(took < Duration::from_secs(4), "served after {took:?}");
     assert!(served.iter().all(still_open));
     assert_eq!(open(&flood).iter().filter(|&&open| open).count(), 8);
-    assert_eq!(closed_for(&dir, "connection_limit"), 4);
+    let closed = recorded::recorded("the four closed for room", || {
+        Some(closed_for(&dir, "connection_limit")).filter(|closed| *closed >= 4)
+    });
+    assert_eq!(closed, 4);
 }
 
 /// A TLS listener at its own limit, with hundreds of silent clients in its

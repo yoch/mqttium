@@ -131,7 +131,7 @@ it. Its scripts are its only verification, and CI runs them in the jobs
 proofs/credits/run.sh                    # preflight, harnesses, witnesses, coverage, digests
 python3 proofs/credits/mutants.py        # each mutant caught as aimed
 python3 proofs/credits/selftest.py       # the scripts refuse what they claim to check
-python3 proofs/prove.py command          # or lease-lighten; the job `proofs`
+python3 proofs/prove.py command          # or durable-ack, lease-lighten; the job `proofs`
 ```
 
 `prove.py` runs the harnesses and the mutants listed in the crate's
@@ -209,12 +209,8 @@ cargo test -p mqttiumd --locked
 cargo test -p mqttiumd --features test-hooks --locked
 ```
 
-The system receptions under `tests/system/`, the `tools/run_*_reception.sh`
-scripts, `preview/` and the pilot kits are frozen evidence of the
-executable built from `51be4079` (report 0026). They run on demand
-(`mqttiumd-frozen-receptions.yml`) and are not repaired when the runtime or
-a limit changes; cover the behaviour with a runtime test or a compatibility
-scenario first. The distributed executable is built with
+The receptions of the first preview are in the history, at `bf9f702e8`
+(record 0044, report 0026). The distributed executable is built with
 `cargo build -p mqttiumd --profile dist --locked`; `[profile.release]` is
 the profile the run manifests record and stays unchanged.
 

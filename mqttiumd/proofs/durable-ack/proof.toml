@@ -1,0 +1,189 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-core/src/durable_ack.rs"
+harnesses = [
+    "duplicate_and_pubrel_never_anticipate_the_store",
+    "store_result_acknowledges_only_what_the_store_decided",
+    "submission_moves_only_from_prepared_to_submitted",
+    "timeout_moves_only_open_commands_to_indeterminate",
+]
+
+# Submission skips Submitted and lands in Committed.
+[[mutants]]
+name = "submit-lands-committed"
+find = "Some(SubmitDecision { phase: next })"
+replace = "Some(SubmitDecision { phase: CommandPhase::Committed })"
+fails = ["D2: submission moves to submitted"]
+
+# Acknowledge on PendingOrUnknown: emit a positive acknowledgement before the store decides.
+[[mutants]]
+name = "ack-on-unknown"
+find = '''
+        (Verdict::Transition(CommandPhase::Indeterminate), _) => ResultDecision::Await {
+            phase: CommandPhase::Indeterminate,
+        },
+'''
+replace = '''
+        (Verdict::Transition(CommandPhase::Indeterminate), _) => ResultDecision::Committed {
+            facts: exchange.expected_facts(),
+            frame: (!exchange.retired).then(|| accept_frame(exchange.kind, exchange.packet_id)),
+            await_pubrel: false,
+        },
+'''
+fails = [
+    "D4: a positive PUBACK, PUBREC or PUBCOMP leaves only after a matching store commit",
+]
+
+# Treat PendingOrUnknown as a certain rejection instead of staying indeterminate.
+[[mutants]]
+name = "unknown-as-rejection"
+find = '''
+        (Verdict::Transition(CommandPhase::Indeterminate), _) => ResultDecision::Await {
+            phase: CommandPhase::Indeterminate,
+        },
+'''
+replace = '''
+        (Verdict::Transition(CommandPhase::Indeterminate), _) => ResultDecision::Rejected {
+            frame: None,
+            keep_release: false,
+        },
+'''
+fails = ["D5: an unknown outcome emits no frame and stays indeterminate"]
+
+# Accept a commit whose durable facts belong to another publication or exchange.
+[[mutants]]
+name = "ack-on-wrong-facts"
+find = '''
+            if facts != exchange.expected_facts() {
+                return ResultDecision::Fault(ResultFault::ContradictoryOutcome);
+            }
+'''
+replace = '''
+            let _ = &facts;
+'''
+fails = [
+    "D4: a positive PUBACK, PUBREC or PUBCOMP leaves only after a matching store commit",
+    "D9: a commit with wrong facts or a recipe mismatch is a fault and emits no frame",
+]
+
+# Wrong frame type: emit PUBCOMP instead of PUBACK for a committed QoS 1 admission.
+[[mutants]]
+name = "qos1-commit-emits-pubcomp"
+find = '''
+        } => OutboundFrame::Puback {
+            packet_id,
+            reason: if unmatched {
+                PubackReason::NoMatchingSubscribers
+            } else {
+                PubackReason::Success
+            },
+        },
+'''
+replace = '''
+        } => {
+            let _ = unmatched;
+            OutboundFrame::Pubcomp {
+                packet_id,
+                reason: AckReason::Success,
+            }
+        }
+'''
+fails = [
+    "D4: a positive PUBACK, PUBREC or PUBCOMP leaves only after a matching store commit",
+]
+
+# Send a positive acknowledgement when the store certainly rejected an admission.
+[[mutants]]
+name = "positive-ack-on-rejection"
+find = "frame: Some(refuse_frame(qos, exchange.packet_id, rejection)),"
+replace = "frame: Some(accept_frame(exchange.kind, exchange.packet_id)),"
+fails = [
+    "D4: a positive PUBACK, PUBREC or PUBCOMP leaves only after a matching store commit",
+]
+
+# Emit a frame for a retired exchange after its session ended.
+[[mutants]]
+name = "ack-on-retired"
+find = '''
+            let frame =
+                (!exchange.retired).then(|| accept_frame(exchange.kind, exchange.packet_id));
+'''
+replace = '''
+            let frame = Some(accept_frame(exchange.kind, exchange.packet_id));
+'''
+fails = ["D7: a retired exchange emits no frame"]
+
+# Emit PUBCOMP on a fenced or overtaken release instead of keeping it for reissue.
+[[mutants]]
+name = "pubcomp-on-fenced-release"
+find = '''
+                        ResultDecision::Rejected {
+                            frame: None,
+                            keep_release: true,
+                        }
+'''
+replace = '''
+                        ResultDecision::Rejected {
+                            frame: Some(accept_frame(exchange.kind, exchange.packet_id)),
+                            keep_release: false,
+                        }
+'''
+fails = [
+    "D4: a positive PUBACK, PUBREC or PUBCOMP leaves only after a matching store commit",
+]
+
+# Keep PreconditionFailed release even when the session is not ending.
+[[mutants]]
+name = "overtaken-without-session-ending"
+find = "rejection == RejectReason::PreconditionFailed && exchange.session_ending;"
+replace = "rejection == RejectReason::PreconditionFailed;"
+fails = [
+    "D8: a release never emits PUBCOMP on rejection and keeps only fenced or overtaken releases",
+]
+
+# Fault an overtaken release (PreconditionFailed while session_ending) instead of keeping it.
+[[mutants]]
+name = "overtaken-not-kept"
+find = "if rejection == RejectReason::Fenced || overtaken {"
+replace = "if rejection == RejectReason::Fenced {"
+fails = [
+    "D8: a release never emits PUBCOMP on rejection and keeps only fenced or overtaken releases",
+]
+
+# Timeout treats an open command as rejected instead of indeterminate.
+[[mutants]]
+name = "timeout-lands-rejected"
+find = "Some(TimeoutDecision { phase: next })"
+replace = "Some(TimeoutDecision { phase: CommandPhase::RejectedCertain })"
+fails = ["D12: only an open command times out into indeterminate"]
+
+# Re-emit PUBREC on a duplicate PUBLISH while admission is still pending.
+[[mutants]]
+name = "pubrec-on-duplicate-while-pending"
+find = '''
+        InboundStage::AdmissionPending | InboundStage::AnswerHeld { .. } => {
+            DuplicatePublishDecision::Absorb
+        }
+'''
+replace = '''
+        InboundStage::AdmissionPending => DuplicatePublishDecision::Resend(OutboundFrame::Pubrec {
+            packet_id,
+            reason: AckReason::Success,
+        }),
+        InboundStage::AnswerHeld { .. } => DuplicatePublishDecision::Absorb,
+'''
+fails = ["D14: a duplicate PUBLISH re-emits PUBREC only after admission committed"]
+
+# Allow PUBREL to submit a release while admission is still pending.
+[[mutants]]
+name = "pubrel-allowed-while-pending"
+find = '''
+        InboundStage::AdmissionPending | InboundStage::AnswerHeld { resent: false } => {
+            PubrelDecision::ProtocolError
+        }
+'''
+replace = '''
+        InboundStage::AdmissionPending => PubrelDecision::Release { clear_held: false },
+        InboundStage::AnswerHeld { resent: false } => PubrelDecision::ProtocolError,
+'''
+fails = ["D16: PUBREL before PUBREC was eligible is a protocol error"]

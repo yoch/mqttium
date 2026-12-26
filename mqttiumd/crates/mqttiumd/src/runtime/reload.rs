@@ -4,8 +4,10 @@
 //!
 //! As Mosquitto, a reload applies what can be reloaded and leaves the rest
 //! as it was, naming each such directive (`restart_required`). Here the
-//! reloadable directives are the access ones: `allow_anonymous`,
-//! `password_file` and `acl_file`. Who a reload affects:
+//! reloadable directives are the access ones, `allow_anonymous`,
+//! `password_file` and `acl_file`, and `certfile` and `keyfile`, which
+//! are read apart (`certificates`): neither waits for the other. Who a reload
+//! affects:
 //! - removed: a principal no listener of the new file admits (no line in
 //!   the new password file; anonymous access turned off everywhere; a user
 //!   name once its listener's file is dropped with anonymous access off).
@@ -46,35 +48,46 @@ use serde_json::json;
 use super::{Failure, Request, Runtime, event_failure};
 use crate::auth::acl::{AclPolicy, AclRules};
 use crate::auth::gate::{ListenerAuth, ScopedPolicy};
-use crate::config::{ListenerTransport, ParsedConfig};
-use crate::signals::ReloadRequest;
+use crate::config::{ListenerTransport, ParsedConfig, WebSocket};
+use crate::signals::{ReloadRequest, Request as Asked, Requests};
 
 #[cfg(feature = "model-trace")]
 pub(crate) mod trace;
 
 /// The coordinator's side of reloads: where a SIGHUP is read, the file it
 /// reads again, the generation of the configuration in force, and the
-/// event under way, if one is.
+/// event under way, if one is; and where the other signals that do not
+/// stop the run are read.
 #[derive(Default)]
 pub(super) struct Reload {
     pub(super) request: ReloadRequest,
+    /// The requests of the other signals (`Requests`).
+    pub(super) save: Asked,
+    pub(super) tree: Asked,
+    pub(super) journal: Asked,
     pub(super) source: Option<Source>,
     /// The configuration the run uses for what a reload does not apply:
     /// the file as read at start-up, taken at the first reload. A
     /// directive that needs a restart is compared with it, never with
     /// the last file read.
-    pub(super) running: Option<ParsedConfig>,
+    pub(super) running: Option<Arc<ParsedConfig>>,
     /// Incremented by each reload that parsed.
     pub(super) generation: u64,
     pub(super) event: Option<Box<Event>>,
+    /// The thread that reads the files, while it has some to read.
+    pub(super) reading: Option<super::reading::Reading>,
+    /// Tests: no thread can be made, and the file is read by the turn that
+    /// takes its signal.
+    #[cfg(test)]
+    pub(super) no_thread: bool,
     /// The access rules in force, as read with the configuration in force
     /// (the basis of the next reload's `narrowed`).
     pub(super) rules: Option<Arc<AclPolicy>>,
     /// `check_retain_source false` in force.
     pub(super) retain_source_ignored: bool,
-    /// A SIGHUP arrived during the event: the file is read again at its
-    /// end (any number of them coalesce into one).
-    pub(super) pending: bool,
+    /// What the last SIGHUP has read, until its event begins: at once, or at
+    /// the end of the event under way (any number of them coalesce into one).
+    pub(super) pending: Option<FileRead>,
     /// The last batch of expired deliveries the drain took was the
     /// event's (a refusal gives it back to the event).
     pub(super) expired_taken: bool,
@@ -252,86 +265,104 @@ type Held = (ConnectionGeneration, crate::codec::Connect);
 /// The pause before a page the store deferred is sent again.
 const PAGE_RETRY: Duration = Duration::from_millis(50);
 
-impl Runtime<'_> {
-    /// Reads a SIGHUP raised since the last turn: the configuration file is
-    /// read again. A file that cannot be read or parsed, or that does not
-    /// say what the rules of each running listener are, changes nothing and
-    /// is journalled (`policy_reload_failed`); a changed directive that
-    /// cannot be reloaded is left as it was and named (`restart_required`).
-    /// A broker started from its command line has no file to read again.
-    /// During an event, a SIGHUP is kept for its end.
-    pub(super) fn reload_if_asked(&mut self) -> Result<(), Failure> {
-        if !self.reload.request.take() {
-            return Ok(());
+impl Reload {
+    /// Where the signals leave what they ask of this run.
+    pub(super) fn requests(&self) -> Requests {
+        Requests {
+            reload: self.request.clone(),
+            save: self.save.clone(),
+            tree: self.tree.clone(),
+            journal: self.journal.clone(),
         }
-        if self.reload.event.is_some() {
-            self.reload.pending = true;
-            return Ok(());
-        }
-        self.reload_read(Vec::new()).map(drop)
     }
+}
 
-    /// Reads the file again and begins its event, into which the CONNECTs
-    /// `carried` (held by the event just ended) go; gives them back when
-    /// no event began.
-    fn reload_read(&mut self, carried: Vec<Held>) -> Result<Vec<Held>, Failure> {
-        let Some(source) = self.reload.source.as_ref() else {
-            return Ok(carried);
-        };
-        let generation = self.reload.generation.wrapping_add(1);
-        let parsed = match crate::config::check_file(&source.path) {
-            Ok((_, Some(parsed))) => parsed,
-            Ok((report, None)) => {
-                self.reload_failed(
-                    generation,
-                    report.errors.len().max(1),
-                    report.errors.first(),
-                )?;
-                return Ok(carried);
-            }
-            Err(error) => {
-                self.reload_failed(generation, 1, Some(&error))?;
-                return Ok(carried);
-            }
-        };
-        let running = self
-            .reload
-            .running
-            .get_or_insert_with(|| source.loaded.clone());
-        let parsed = match for_running(running, self.auth.scopes(), parsed) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                self.reload_failed(generation, 1, Some(&error))?;
-                return Ok(carried);
-            }
-        };
-        let restart = restart_required(running, &parsed);
-        if !restart.is_empty() {
+impl Runtime<'_> {
+    /// Answers the signals taken since the last turn that ask for something
+    /// else than a stop. SIGUSR1 is Mosquitto's order to write its database:
+    /// the store writes what it has not written yet, or says that nothing
+    /// waits. SIGUSR2 prints Mosquitto's subscriptions for its developers:
+    /// not done here, and the journal says so. SIGRTMIN opens the journal's
+    /// file again, as SIGHUP does, and nothing else.
+    pub(super) fn answer_signals(&mut self) -> Result<(), Failure> {
+        if self.reload.save.take() {
+            self.writer.save_now();
+        }
+        if self.reload.tree.take() {
             self.events
                 .emit(
-                    "restart_required",
-                    json!({"details": {"generation": generation, "directives": restart}}),
+                    "signal_not_served",
+                    json!({"details": {"signal": "SIGUSR2"}}),
                 )
                 .map_err(event_failure)?;
         }
-        self.reload_begin(generation, parsed, carried)
+        if self.reload.journal.take() {
+            self.events.reopen_file().map_err(event_failure)?;
+        }
+        self.reload_if_asked()
+    }
+
+    /// For a SIGHUP raised since the last turn, opens the path of the
+    /// journal's file again if it leads elsewhere, then has the other files
+    /// read again (`reading`); applies what was read. A configuration file
+    /// that cannot be read or parsed, or that does not say what the rules of
+    /// each running listener are, changes nothing and is journalled
+    /// (`policy_reload_failed`); a changed directive that cannot be reloaded
+    /// is left as it was and named (`restart_required`). A broker started from
+    /// its command line has no such file. During an event, what was read is
+    /// kept for its end. The certificates are read again whatever becomes of
+    /// the file.
+    pub(super) fn reload_if_asked(&mut self) -> Result<(), Failure> {
+        self.files_found()?;
+        if self.reload.request.take() {
+            self.events.reopen_file().map_err(event_failure)?;
+            self.files_ask()?;
+        }
+        if self.reload.event.is_some() {
+            return Ok(());
+        }
+        match self.reload.pending.take() {
+            Some(read) => self.reload_read(read, Vec::new()).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// Takes the file as it was `read` and begins its event, into which the
+    /// CONNECTs `carried` (held by the event just ended) go; gives them back
+    /// when no event began.
+    fn reload_read(&mut self, read: FileRead, carried: Vec<Held>) -> Result<Vec<Held>, Failure> {
+        let generation = self.reload.generation.wrapping_add(1);
+        let accepted = match read {
+            Ok(accepted) => accepted,
+            Err(errors) => {
+                self.reload_failed(generation, &errors)?;
+                return Ok(carried);
+            }
+        };
+        if !accepted.restart.is_empty() {
+            self.events
+                .emit(
+                    "restart_required",
+                    json!({"details": {
+                        "generation": generation,
+                        "directives": accepted.restart,
+                    }}),
+                )
+                .map_err(event_failure)?;
+        }
+        self.reload_begin(generation, *accepted, carried)
     }
 
     /// The reload of `generation` read no usable file: the configuration in
     /// force stays whole.
-    fn reload_failed(
-        &mut self,
-        generation: u64,
-        errors: usize,
-        first: Option<&String>,
-    ) -> Result<(), Failure> {
+    fn reload_failed(&mut self, generation: u64, errors: &[String]) -> Result<(), Failure> {
         self.events
             .emit(
                 "policy_reload_failed",
                 json!({"details": {
                     "generation": generation,
-                    "errors": errors,
-                    "first": first,
+                    "errors": errors.len().max(1),
+                    "first": errors.first(),
                     "effect": "the configuration in force is kept whole: nothing of the new file applies, a removed user included, until it is corrected and read again, or the broker restarted",
                 }}),
             )
@@ -343,20 +374,13 @@ impl Runtime<'_> {
     /// without their Will, the planning of Wills held. The CONNECTs
     /// `carried` from the event before are judged as the connections are:
     /// one this file ends is refused, the others wait for this event's
-    /// end. Gives them back when no event began.
+    /// end.
     fn reload_begin(
         &mut self,
         generation: u64,
-        parsed: ParsedConfig,
+        Accepted { parsed, rules, .. }: Accepted,
         mut carried: Vec<Held>,
     ) -> Result<Vec<Held>, Failure> {
-        let rules = match rules_of(&parsed) {
-            Ok(rules) => rules,
-            Err(error) => {
-                self.reload_failed(generation, 1, Some(&error))?;
-                return Ok(carried);
-            }
-        };
         let source = self.reload.source.as_ref().expect("a source");
         let live: Vec<Live> = self
             .peers
@@ -934,14 +958,13 @@ impl Runtime<'_> {
         if let (Some(source), Some(parsed)) = (self.reload.source.as_mut(), event.parsed) {
             source.loaded = parsed;
         }
-        // A SIGHUP that came meanwhile is read now: its event begins
+        // What a SIGHUP read meanwhile is applied now: its event begins
         // before the held CONNECTs go on, and holds them (the Wills stay
         // gated); they go on here only when no event began.
         let held = event.held;
-        let held = if std::mem::take(&mut self.reload.pending) {
-            self.reload_read(held)?
-        } else {
-            held
+        let held = match self.reload.pending.take() {
+            Some(read) => self.reload_read(read, held)?,
+            None => held,
         };
         if self.reload.event.is_some() {
             return Ok(());
@@ -1087,6 +1110,80 @@ impl Runtime<'_> {
 pub struct Source {
     pub path: PathBuf,
     pub loaded: ParsedConfig,
+    /// The ports that the command line (`-p`) gives a file that names no
+    /// listener; none without it.
+    pub ports: Vec<u16>,
+}
+
+impl Source {
+    /// The command line gives the file these ports, now and at each reload.
+    pub fn on_ports(&mut self, ports: Vec<u16>) {
+        completed(&mut self.loaded, &ports);
+        self.ports = ports;
+    }
+}
+
+/// Adds to what the file says, `parsed`, the `ports` of the command line.
+fn completed(parsed: &mut ParsedConfig, ports: &[u16]) {
+    if !ports.is_empty() && crate::config::names_no_listener(&parsed.listeners) {
+        crate::config::on_ports(&mut parsed.listeners, &mut parsed.auth, ports);
+    }
+}
+
+/// What a reload read of the configuration file: what the running listeners
+/// take of it, or the errors for which nothing of it applies.
+pub(super) type FileRead = Result<Box<Accepted>, Vec<String>>;
+
+/// A configuration file read again, that the running listeners may take.
+pub(super) struct Accepted {
+    /// Its listeners in the order of those that run (`for_running`).
+    pub(super) parsed: ParsedConfig,
+    rules: Option<Arc<AclPolicy>>,
+    /// The directives whose change waits for a restart.
+    restart: Vec<&'static str>,
+}
+
+/// The configuration file to read again, and what it is read against.
+pub(super) struct FileToRead {
+    path: PathBuf,
+    ports: Vec<u16>,
+    running: Arc<ParsedConfig>,
+    /// The rules in force on the running listeners.
+    runs: Vec<ListenerAuth>,
+}
+
+impl FileToRead {
+    /// Reads the file, and the password and access files it names: all that a
+    /// reload does before it looks at who is connected.
+    pub(super) fn read(&self) -> FileRead {
+        let one = |error| vec![error];
+        let (report, parsed) = crate::config::check_file(&self.path).map_err(one)?;
+        let mut parsed = parsed.ok_or(report.errors)?;
+        completed(&mut parsed, &self.ports);
+        let parsed = for_running(&self.running, &self.runs, parsed).map_err(one)?;
+        Ok(Box::new(Accepted {
+            rules: rules_of(&parsed).map_err(one)?,
+            restart: restart_required(&self.running, &parsed),
+            parsed,
+        }))
+    }
+}
+
+impl Runtime<'_> {
+    /// The configuration file that a SIGHUP reads again, if there is one.
+    pub(super) fn file_to_read(&mut self) -> Option<FileToRead> {
+        let source = self.reload.source.as_ref()?;
+        let running = self
+            .reload
+            .running
+            .get_or_insert_with(|| Arc::new(source.loaded.clone()));
+        Some(FileToRead {
+            path: source.path.clone(),
+            ports: source.ports.clone(),
+            running: Arc::clone(running),
+            runs: self.auth.scopes().to_vec(),
+        })
+    }
 }
 
 /// The access rules of a configuration's `acl_file`, read once: every
@@ -1361,7 +1458,8 @@ const TLS_DIRECTIVES: [(&str, Admission, TlsField); 6] = [
 /// The directives whose change a reload cannot apply, as the families the
 /// file sets them by: each is left as it was and named in a
 /// `restart_required` record. Everything but `allow_anonymous`,
-/// `password_file` and `acl_file`.
+/// `password_file` and `acl_file`, and `certfile` and `keyfile`: whether a
+/// listener has them at all is another matter (`for_running`).
 #[must_use]
 pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'static str> {
     let mut changed = Vec::new();
@@ -1384,7 +1482,11 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         &crate::config::ParsedListener,
     ) -> bool| { pairs().any(|(a, b)| differs(a, b)) };
     check(listeners_differ, "listener");
-    for (name, _, field) in TLS_DIRECTIVES {
+    let of_the_start = |name: &str| !matches!(name, "certfile" | "keyfile");
+    for (name, _, field) in TLS_DIRECTIVES
+        .into_iter()
+        .filter(|(name, ..)| of_the_start(name))
+    {
         check(
             any(&|a, b| field(&a.transport) != field(&b.transport)),
             name,
@@ -1401,7 +1503,11 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         old.events != new.events || old.sinks != new.sinks || log_dest_none,
         "log_dest",
     );
-    check(old.event_level != new.event_level, "log_type");
+    let log_type_none = old.settings.log_type_none != new.settings.log_type_none;
+    check(
+        old.event_level != new.event_level || log_type_none,
+        "log_type",
+    );
     // The broker's bound follows from these and from its sessions, which
     // have their own directive.
     check(
@@ -1411,10 +1517,29 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
             .eq(new.listeners.iter().map(|l| l.max_connections)),
         "max_connections",
     );
+    check(
+        any(&|a, b| a.websocket.is_some() != b.websocket.is_some()),
+        "protocol",
+    );
+    let asks = |differs: fn(&WebSocket, &WebSocket) -> bool| {
+        pairs().any(|(a, b)| match (&a.websocket, &b.websocket) {
+            (Some(a), Some(b)) => differs(a, b),
+            _ => false,
+        })
+    };
+    check(asks(|a, b| a.origins != b.origins), "websockets_origin");
+    check(
+        asks(|a, b| a.request_bytes != b.request_bytes),
+        "packet_buffer_size",
+    );
     check(old.io_threads != new.io_threads, "mqttiumd_io_threads");
     check(
         old.delivery_shards != new.delivery_shards,
         "mqttiumd_delivery_shards",
+    );
+    check(
+        any(&|a, b| a.versions != b.versions),
+        "accept_protocol_versions",
     );
     check(
         any(&|a, b| a.security.allow_zero_length_clientid != b.security.allow_zero_length_clientid),
@@ -1426,8 +1551,8 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     check(old.user != new.user, "user");
     let (s, t) = (&old.settings, &new.settings);
-    // `log_dest none` is a setting named with `log_dest` above.
-    let mut named = log_dest_none;
+    // These two settings are named above, with the lines they come from.
+    let mut named = log_dest_none || log_type_none;
     named |= check(
         s.applied().window() != t.applied().window(),
         "max_inflight_messages",
@@ -1455,6 +1580,7 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         "persistent_client_expiration",
     );
     named |= check(s.max_keepalive != t.max_keepalive, "max_keepalive");
+    named |= check(s.sys_interval != t.sys_interval, "sys_interval");
     named |= check(s.log_timestamp != t.log_timestamp, "log_timestamp");
     named |= check(
         s.stored_messages_limit != t.stored_messages_limit,

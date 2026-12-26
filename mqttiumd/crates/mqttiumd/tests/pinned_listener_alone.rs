@@ -33,7 +33,7 @@ fn scratch(name: &str) -> PathBuf {
 /// The repository's demonstration PKI in `dir/pki`.
 fn pki(dir: &Path) -> TlsFiles {
     let pki = dir.join("pki");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
     let made = Command::new("python3")
         .arg(&script)
         .arg(&pki)
@@ -149,7 +149,7 @@ fn the_command_line_pins_only_a_listener_without_another_way_in() {
         .unwrap();
         let (code, stderr) = launch(&conf, &files)
             .unwrap_or_else(|| panic!("{name}: the pinned listener started with `{conflict}`"));
-        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert_eq!(code, Some(78), "{name}: {stderr}");
         assert!(
             stderr.contains(conflict) && stderr.contains("pinned"),
             "{name}: the refusal names the conflict: {stderr}"
@@ -200,7 +200,9 @@ fn listener(transport: ListenerTransport, allow_anonymous: bool) -> ParsedListen
             allow_anonymous: Some(allow_anonymous),
             ..SecurityScope::default()
         },
+        versions: mqttiumd::codec::Versions::default(),
         max_connections: None,
+        websocket: None,
     }
 }
 

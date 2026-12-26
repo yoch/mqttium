@@ -10,7 +10,7 @@ use super::*;
 const TOPIC: &[u8] = b"atelier/sensor/status";
 
 /// The SUBSCRIBE `id` of `topic`.
-fn subscribe_to(topic: &[u8], id: u16) -> Vec<u8> {
+pub(super) fn subscribe_to(topic: &[u8], id: u16) -> Vec<u8> {
     let [high, low] = id.to_be_bytes();
     let mut body = vec![high, low, 0, 0, topic.len() as u8];
     body.extend_from_slice(topic);
@@ -317,7 +317,8 @@ fn the_read_of_a_will_waits_for_one_change_of_the_line() {
             for id in 1..=LINE as u16 {
                 runtime.packet(subscriber, 0x82, subscribe(id)).unwrap();
             }
-            until(runtime, |r| r.deferred_inputs.len() == LINE);
+            // The first goes beside the end of the session.
+            until(runtime, |r| r.deferred_inputs.len() == LINE - 1);
             gate.free();
             until(runtime, |r| r.owner.will_status().reading);
             let gone = LINE - left(runtime);
@@ -373,19 +374,23 @@ fn wills_are_read(runtime: &Runtime<'_>) -> bool {
     !runtime.owner.will_discovery_owed() && !status.reading && !status.admission_pending
 }
 
-/// The read of a Will stands behind a SUBSCRIBE that the broker refuses, and
-/// its client reads nothing more. The read goes after it at once, on a broker
-/// that has nothing else to do.
+/// The read of a Will stands behind a SUBSCRIBE that the broker refuses, which
+/// waited for the end of a session with subscriptions, and its client reads
+/// nothing more. The read goes after it at once, on a broker that has nothing
+/// else to do.
 #[test]
 fn the_read_of_a_will_goes_after_a_packet_that_needs_no_command() {
     with_a_silent_client(|runtime, gate, silent, answers| {
         runtime.owner.set_will_gated(false);
+        let (leaving, _left) = will_beside_session_ends::receiver(runtime, b"leaving");
         let (sensor, _lost) = with_a_will(runtime, b"sensor");
         // The read made at the start is answered.
         until(runtime, wills_are_read);
         gate.close();
-        runtime.close(sensor, "test_close").unwrap();
-        until(runtime, |r| !r.lifecycle_inflight.is_empty());
+        for connection in [leaving, sensor] {
+            runtime.close(connection, "test_close").unwrap();
+        }
+        until(runtime, |r| r.lifecycle_inflight.len() == 2);
         runtime.packet(silent, 0x82, refused_subscribe()).unwrap();
         until(runtime, |r| r.deferred_inputs.len() == 1);
         gate.free();
@@ -397,24 +402,18 @@ fn the_read_of_a_will_goes_after_a_packet_that_needs_no_command() {
 }
 
 /// The read of the Wills that a broker makes as it starts finds none. It stands
-/// behind that same SUBSCRIBE, and the change of another client behind both. The
-/// change goes after the read, on a broker that has nothing else to do: neither
-/// the packet nor the read brings an answer that would have it tried again.
+/// behind that same SUBSCRIBE, which waited for the end of a session with
+/// subscriptions, and the change of another client behind both. The change goes
+/// after the read, on a broker that has nothing else to do: neither the packet
+/// nor the read brings an answer that would have it tried again.
 #[test]
 fn a_change_goes_after_a_read_that_finds_no_will() {
     with_a_silent_client(|runtime, gate, silent, _| {
         let (other, mut receiving) = connected(runtime, b"other");
-        // The end of its connection starts the time of its session.
-        let (gone, mut leaving) = peer(runtime);
-        let connect = codec::Connect {
-            expiry: SessionExpiry::After(600),
-            ..connect_packet(b"gone")
-        };
-        runtime.connect(gone, connect).unwrap();
-        assert_eq!(served_frame(runtime, &mut leaving).0, 0x20);
+        let (leaving, _left) = will_beside_session_ends::receiver(runtime, b"leaving");
         assert!(runtime.owner.will_discovery_owed());
         gate.close();
-        runtime.close(gone, "test_close").unwrap();
+        runtime.close(leaving, "test_close").unwrap();
         until(runtime, |r| !r.lifecycle_inflight.is_empty());
         runtime.packet(silent, 0x82, refused_subscribe()).unwrap();
         until(runtime, |r| r.deferred_inputs.len() == 1);
@@ -479,7 +478,7 @@ fn a_change_goes_after_a_page_whose_will_does_not() {
 /// store answers the other. What `ask` starts after `prepare` is done,
 /// `served` says, long before the end of their subscriptions; and these go
 /// on, each client in its turn. How many came in between.
-fn beside_endless_subscriptions<T>(
+pub(super) fn beside_endless_subscriptions<T>(
     prepare: impl FnOnce(&mut Runtime<'_>) -> T,
     ask: impl FnOnce(&mut Runtime<'_>, &T),
     served: impl Fn(&Runtime<'_>, &T) -> bool,
@@ -717,7 +716,10 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         let (first, mut receiving) = qos0_order::client(runtime, b"first", 8);
         let (other, mut other_receiving) = qos0_order::client(runtime, b"other", 8);
         let ends = SessionExpiry::OnDisconnect;
-        let (leaving, _leaving) = external_release::connected(runtime, b"leaving", ends);
+        let (leaving, mut left) = external_release::connected(runtime, b"leaving", ends);
+        // Its end changes the routes: it waits for the change before it.
+        runtime.packet(leaving, 0x82, subscribe(1)).unwrap();
+        assert_eq!(served_frame(runtime, &mut left).0, 0x90);
         let (slow, _slow) = qos0_order::client(runtime, b"slow", 8);
         until(runtime, |r| {
             r.frames.is_empty() && !r.owner.will_discovery_owed()

@@ -7,10 +7,10 @@ use std::net::TcpListener;
 
 /// What a socket holds before a turn, if the peer still sends as much: more
 /// than one may read.
-const PLENTY: usize = TURN_BYTES + READ_BUFFER + 8 * 1024;
+pub(super) const PLENTY: usize = TURN_BYTES + READ_BUFFER + 8 * 1024;
 
 /// The two ends of a connection, the first with room for `PLENTY`.
-fn pair() -> (TcpStream, TcpStream) {
+pub(super) fn pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
@@ -35,7 +35,7 @@ fn publish(size: usize) -> Vec<u8> {
 }
 
 /// Waits until `stream` holds `bytes` that nobody has read.
-fn arrived(stream: &TcpStream, bytes: usize) {
+pub(super) fn arrived(stream: &TcpStream, bytes: usize) {
     let mut seen = vec![0; bytes];
     let end = Instant::now() + Duration::from_secs(10);
     loop {
@@ -56,6 +56,7 @@ fn read_in_turns(count: usize, size: usize) -> usize {
     connection.open_input(0);
     let mut task = Task {
         core: Arc::clone(&connection.core),
+        framing: Plain,
         clock: system(),
         leftover: None,
         parser: Parser::default(),
@@ -154,6 +155,7 @@ fn a_turn_that_ends_on_its_bytes_comes_back_without_an_event() {
             true,
             false,
             TransportLimits::DEFAULT,
+            Plain,
         )
         .unwrap();
         let end = Instant::now() + Duration::from_secs(10);

@@ -1,7 +1,7 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3437,7 +3437,9 @@
-                         };
+@@ -4331,7 +4331,9 @@ impl Owner {
+                     crate::durable_ack::DuplicatePublishDecision::Resend(frame) => {
                          // The PUBREC sent again waits for the answers of
                          // the publications received before this copy.
 -                        if self.preceded(session.id, ingress_order, None) {

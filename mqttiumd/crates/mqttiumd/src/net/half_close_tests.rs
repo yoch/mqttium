@@ -25,6 +25,7 @@ fn manual() -> (Connection, Task, TcpStream) {
     let (_, connection) = open(server, Wake::new(), None, false).unwrap();
     let task = Task {
         core: Arc::clone(&connection.core),
+        framing: Plain,
         clock: system(),
         leftover: None,
         parser: Parser::default(),

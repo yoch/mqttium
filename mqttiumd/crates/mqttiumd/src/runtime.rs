@@ -7,6 +7,7 @@ use crate::{
     net,
     receiving::Terminal,
     security::{self, ListenerId, ListenerRuntime, Security, SecurityMode},
+    service_manager::ServiceManager,
     writer::{
         Boot, ControlRequest, ControlResponse, DirectWriter, Failure, Hooks, Request, Response,
         Session, StoreHandle, Writer,
@@ -41,7 +42,9 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{ChangesInFlight, InlineClaimOracle as _, Owner, OwnerConfig};
+use mqttiumd_core::owner::{
+    ChangesInFlight, InlineClaimOracle as _, LifecycleBarrier, Owner, OwnerConfig,
+};
 use mqttiumd_store_api::{
     ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
 };
@@ -66,7 +69,7 @@ const TIMERS: usize = 512;
 /// Due expiries `expire_sessions` queues per turn: as many as the
 /// lifecycle has places (ADR 0069). What is taken from the queue is the
 /// lifecycle choice's (`lifecycle_plan`).
-const SESSION_EXPIRY_PER_TURN: usize = 16;
+const SESSION_EXPIRY_PER_TURN: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
 /// The sizes of the lifecycle for its choice (ADR 0069).
 const LIFECYCLE_LIMITS: lifecycle_queue::Limits = lifecycle_queue::Limits {
     places: mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS,
@@ -135,9 +138,9 @@ const fn reply_storage_taken() -> usize {
     0
 }
 const ORDINARY_INPUTS: usize = 92;
-/// Maximum concurrent distinct non-destructive session openings in flight on
-/// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
-const LIFECYCLE_IN_FLIGHT: usize = 16;
+/// The session commands in flight on the reserved control lane: one for each
+/// place of the core (record 0069).
+const LIFECYCLE_IN_FLIGHT: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
 /// The effects one lifecycle step may leave in the owner's box (its
 /// transition's bound): the room of the box in lifecycle operations.
 const LIFECYCLE_STEP_EFFECTS: usize = 3;
@@ -164,9 +167,6 @@ pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// over its grace, and a packet recorded meanwhile is served at the
 /// signal of its lane, not at the step.
 pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
-/// The same while the transport leaves unread what the peer sent, whose end the
-/// step does not decide.
-pub(crate) const UNREAD_DEFER_STEP: Duration = Duration::from_secs(1);
 /// How long a deadline charged to the peer, past its instant, may wait
 /// for the transport to read what the peer sent (`Peer::read_grace`),
 /// from its first deferral. Fixed, and independent of the partial-packet
@@ -664,6 +664,7 @@ const BOUNDS: Bounds = Bounds {
     max_topic: crate::writer::MAX_TOPIC,
     max_filters: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
     max_payload: crate::writer::MAX_PAYLOAD,
+    bridge: false,
 };
 // The announced Maximum Packet Size follows the payload limit.
 const _: () = assert!(codec::ANNOUNCED_PACKET_BYTES as usize == BOUNDS.max_payload + 8);
@@ -883,7 +884,7 @@ impl EndWait {
     fn limit(&self, line: Instant, credit: Duration) -> Option<Instant> {
         let since = self.since?;
         let since = if self.in_line { since.max(line) } else { since };
-        peer_deadlines::fire_instant(since, credit, true)
+        peer_deadlines::end_instant(since, credit, true)
     }
 }
 
@@ -899,6 +900,15 @@ struct ConnackValues {
 }
 
 impl PeerCold {
+    /// When `takeover_look` ends, a gap of the broker counted
+    /// (`gaps::judged_at`).
+    #[inline]
+    fn takes_over_at(&self) -> Option<Instant> {
+        let until = self.takeover_look?;
+        let since = until.checked_sub(READ_DEFER_STEP).unwrap_or(until);
+        Some(crate::gaps::judged_at(since, until))
+    }
+
     /// Nothing of the cold part is owed: the end's reserved facts
     /// (`input_end`) included, which a collection during the end's drain
     /// (the last credit wait cleared there) would otherwise free before
@@ -1051,6 +1061,8 @@ struct Peer {
     window: u16,
     keep_alive: u16,
     version: Option<Version>,
+    /// A Mosquitto bridge that says so (`codec::of_a_bridge`).
+    bridge: bool,
     connected: bool,
     pending: bool,
     will_managed: bool,
@@ -1096,7 +1108,9 @@ struct Peer {
 struct ReadDeferral {
     /// The instant the deferred deadline runs from; `u64::MAX` for none.
     basis: u64,
-    /// The first deferral past it, from which the grace runs.
+    /// The first deferral past it, from which the grace runs. `u64::MAX`: the
+    /// system of the peer is asked whether it is there, until `recheck`,
+    /// whatever is heard meanwhile.
     first: u64,
     /// The instant the deadline is judged again: later than the last
     /// deferral, and never earlier than before it.
@@ -1109,6 +1123,10 @@ impl ReadDeferral {
         first: 0,
         recheck: 0,
     };
+
+    const fn asks(self) -> bool {
+        self.first == u64::MAX
+    }
 }
 
 /// `at` in nanoseconds since `started`.
@@ -1368,9 +1386,9 @@ impl Peer {
     /// is later than `now` and never moves earlier: the coordinator's wait
     /// ends there, not at once.
     ///
-    /// The grace starts when the broker reads: a deferral has no end while it
-    /// leaves `unread` what the peer sent, and is judged again a second later.
-    /// The standard counts from the last packet that the server receives
+    /// The grace starts when the broker reads. While it leaves unread what the
+    /// peer sent, it has no end, and `keep_alive_waits` judges the deadline. The
+    /// standard counts from the last packet that the server receives
     /// (MQTT-3.1.2-22). One that the broker holds and has not read, in the
     /// socket or in the transport, is received.
     ///
@@ -1379,10 +1397,10 @@ impl Peer {
     /// process may have stopped, and a grace counted from it could be spent
     /// before the broker runs again to read. Whether the deferral is within
     /// the grace is judged at `now`, the instant the pass read what it saw.
-    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant, unread: bool) -> bool {
+    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
         let (basis, now) = (ns_since(started, basis), ns_since(started, now));
         let mut from = now;
-        if unread || self.read_deferred.basis != basis {
+        if self.read_deferred.basis != basis {
             from = now.max(ns_since(started, crate::mono::now()));
             self.read_deferred = ReadDeferral {
                 basis,
@@ -1395,16 +1413,58 @@ impl Peer {
             .first
             .saturating_add(span_ns(READ_DEFER_GRACE))
             .saturating_add(1);
-        let step = if unread {
-            UNREAD_DEFER_STEP
-        } else {
-            READ_DEFER_STEP
-        };
-        let step = from.saturating_add(span_ns(step));
+        let step = from.saturating_add(span_ns(READ_DEFER_STEP));
         let within = now < grace_end;
         let recheck = if within { step.min(grace_end) } else { step };
         self.read_deferred.recheck = self.read_deferred.recheck.max(recheck);
         within
+    }
+
+    /// Whether Keep Alive, running from `basis` and past its instant at `now`,
+    /// waits: for the transport to read (`read_grace`), or, while this one leaves
+    /// unread what waits in its socket, for what the system says of that
+    /// (`Connection::judge_unread`). `mark` is the `heard_mark` read before.
+    fn keep_alive_waits(
+        &mut self,
+        basis: Instant,
+        mark: u64,
+        now: Instant,
+        started: Instant,
+    ) -> bool {
+        let unread = self.io.leaves_unread();
+        let mut asked = self.read_deferred.asks();
+        if asked && !(unread && self.read_deferred.basis == ns_since(started, basis)) {
+            self.io.ask_no_more();
+            self.read_deferred = ReadDeferral::NONE;
+            asked = false;
+            if (self.keep_alive_at(basis, started)).is_some_and(|at| now < at) {
+                return true;
+            }
+        }
+        if !self.io.may_have_heard_since(mark) {
+            return false;
+        }
+        if !unread {
+            return self.read_grace(basis, now, started) || self.io.heard_mark() != mark;
+        }
+        let span = Duration::from_millis(keep_alive_ms(self.keep_alive));
+        let (after, asks) = match self.io.judge_unread(span, asked) {
+            None => {
+                // Read meanwhile: its clock starts again with these bytes.
+                self.read_deferred = ReadDeferral::NONE;
+                return self.io.heard_mark() != mark;
+            }
+            Some(net::JudgedAgain::After(after)) => (after, false),
+            Some(net::JudgedAgain::Asked(after)) => (after, true),
+        };
+        let from = ns_since(started, now.max(crate::mono::now()));
+        let recheck = from.saturating_add(span_ns(after));
+        self.read_deferred = ReadDeferral {
+            basis: ns_since(started, basis),
+            first: if asks { u64::MAX } else { recheck },
+            recheck,
+        };
+        true
     }
 
     /// The instant a deadline charged to the peer, counted from `basis`
@@ -1414,10 +1474,14 @@ impl Peer {
     #[inline]
     fn read_deferred_at(&self, basis: Instant, fire: Instant, started: Instant) -> Instant {
         let deferral = self.read_deferred;
+        let recheck = started + Duration::from_nanos(deferral.recheck);
+        if deferral.asks() {
+            return recheck;
+        }
         if deferral.basis == u64::MAX || deferral.basis != ns_since(started, basis) {
             return fire;
         }
-        fire.max(started + Duration::from_nanos(deferral.recheck))
+        fire.max(recheck)
     }
 
     /// Whether its TLS handshake is not over (`Runtime::authenticated`).
@@ -1447,10 +1511,12 @@ impl Peer {
             } else {
                 span
             };
-            return peer_deadlines::fire_instant(self.connect_since(started), span, true);
+            return peer_deadlines::end_instant(self.connect_since(started), span, true);
         }
-        let fire = peer_deadlines::fire_instant(self.connect_since(started), span, true)?;
-        Some(self.read_deferred_at(self.created_instant(started), fire, started))
+        let since = self.connect_since(started);
+        let fire = peer_deadlines::fire_instant(since, span, true)?;
+        let at = self.read_deferred_at(self.created_instant(started), fire, started);
+        Some(crate::gaps::judged_at(since, at))
     }
 
     /// The instant Keep Alive, running from `basis` (the last packet heard
@@ -1474,7 +1540,8 @@ impl Peer {
             Duration::from_millis(keep_alive_ms(self.keep_alive)),
             true,
         )?;
-        Some(self.read_deferred_at(basis, fire, started))
+        let at = self.read_deferred_at(basis, fire, started);
+        Some(crate::gaps::judged_at(basis, at))
     }
 
     /// Whether the queues of this connection are shrunk once it has been
@@ -2188,6 +2255,12 @@ struct Runtime<'a> {
     /// first pass that found a count unwritten (`counters_at`); none while
     /// every count is written.
     counters_due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::CountersSummary as u8 }>,
+    /// The topics of the broker (`$SYS`).
+    sys: sys_tree::SysTree,
+    /// The manager told that the run is alive, and when it is next
+    /// (`Runtime::serves`); none if it does not ask for it.
+    manager: ServiceManager,
+    alive_due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::Watchdog as u8 }>,
     /// The fast counts this coordinator makes on its own thread, added into
     /// the journal's shared counters when the summary takes them.
     local_tallies: crate::events::LocalTallies,
@@ -2360,8 +2433,9 @@ struct Runtime<'a> {
     /// The messages that wait for the wide command in flight, and the later
     /// packets of their connections.
     wide: wide_line::WideLine,
-    /// What waits for the subscription changes went before the one at the
-    /// head of `deferred_inputs`: that one goes next (`head_lets_others_go`).
+    /// The operations that wait for the subscription changes went before the
+    /// one at the head of `deferred_inputs`: that one goes next
+    /// (`head_lets_others_go`).
     others_went: bool,
     /// When the broker last ended an exchange or applied an answer of the
     /// store, and when the head of `deferred_inputs` last left. A connection
@@ -2448,11 +2522,6 @@ struct Runtime<'a> {
     takeover_trace: Option<TakeoverTrace>,
     timers: timers::Timers,
     inflight: ScopedSeqMap<EffectId, OperationId>,
-    /// Subset of `inflight` ordinary-lane commands that depend on or mutate
-    /// `route_revision` or target session presence; control-lane lifecycle and
-    /// Will admissions wait for this set to drain so they never overtake and
-    /// invalidate in-flight admissions of unrelated clients.
-    inflight_route_ops: ScopedSeqMap<EffectId, ()>,
     /// Admission credit of the control lane: each lifecycle `Persist` the
     /// writer has not answered, with its operation, at most
     /// `LIFECYCLE_IN_FLIGHT`. A terminal answer for the operation returns
@@ -2954,11 +3023,25 @@ impl Runtime<'_> {
         self.pass_now = Some(now);
         let before = self.progress;
         let turned = self.turn_from(now).and_then(|()| self.counters_at(now));
+        if self.alive_due.get().is_some_and(|due| now >= due) {
+            self.alive_due.set(self.manager.alive(now));
+        }
         self.pass_now = None;
         if self.progress != before {
             self.forget_refusals();
         }
         turned
+    }
+
+    /// The clients are served from now on: the service manager is told, and
+    /// told that the run is alive until it stops.
+    fn serves(&mut self, manager: &ServiceManager) {
+        manager.ready();
+        self.manager = manager.clone();
+        if let StoreHandle::Direct(direct) = &mut self.writer {
+            direct.manager = manager.clone();
+        }
+        self.alive_due.set(manager.alive(crate::mono::now()));
     }
 
     /// The counters summary after a pass at `now`: owed from the first
@@ -3037,7 +3120,7 @@ impl Runtime<'_> {
         if self.auth.lane_due() {
             self.drain_auth_results()?;
         }
-        self.reload_if_asked()?;
+        self.answer_signals()?;
         self.promote_checks_owed()?;
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;
@@ -3056,6 +3139,7 @@ impl Runtime<'_> {
         self.connections_at(now)?;
         self.discover_work_at(now);
         self.drain_pending_work();
+        self.sys_topics_at(now)?;
         self.expire_messages_at(now)?;
         self.expire_sessions()?;
         self.due_deadlines_at(now)?;
@@ -3248,6 +3332,7 @@ impl Runtime<'_> {
                 continue;
             };
             let version = peer.version.unwrap_or_default();
+            let bridge = peer.bridge;
             let receive_maximum = peer.receive_maximum;
             let max_packet = peer.max_packet;
             let outgoing = peer.io.outgoing_handle();
@@ -3266,6 +3351,7 @@ impl Runtime<'_> {
                     receive_maximum,
                     max_packet,
                     version,
+                    bridge,
                     outgoing,
                     pending_inline,
                     self.owner.stored_qos0_open(connection.session),
@@ -3637,11 +3723,11 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whether a deferred `input` is one whose admission needs the session
-    /// lifecycle empty: a SUBSCRIBE, an UNSUBSCRIBE, a PUBLISH that is given
+    /// Whether a deferred `input` is one that waits for the live operations
+    /// that change the routes: a SUBSCRIBE, an UNSUBSCRIBE, a PUBLISH that is given
     /// to the store (not one at QoS 0 without RETAIN), the page of a Will, or
-    /// the deadline at which a fenced retained PUBLISH goes again (no other
-    /// is deferred, `requeue_needing_capacity`).
+    /// the deadline at which a fenced retained PUBLISH or a fenced session end
+    /// goes again (no other is deferred, `requeue_needing_capacity`).
     fn is_route_packet(input: &Input) -> bool {
         match input {
             Input::Deadline { .. } | Input::WillPage { .. } => true,
@@ -3665,13 +3751,13 @@ impl Runtime<'_> {
     /// Whether what is to be tried next lets the lifecycle operations that
     /// may go do so before it.
     ///
-    /// The changes of several clients are with the store together, and no
-    /// lifecycle operation starts beside them. No change joins them once one
-    /// waits (`lifecycle_plan`), but those of the line would follow at once,
-    /// and clients that subscribe without pause would hold it for ever. So the
-    /// first change of the next group gives way once, to one group of
-    /// operations, and goes after that group: no operation joins it. The
-    /// changes behind it go with it: what waits closes their group after them.
+    /// A subscription change does so until one of them that changes the routes
+    /// has gone. No such operation starts beside the changes in flight, and no
+    /// change joins these once it waits (`lifecycle_plan`); but those of the
+    /// line would follow at once, and clients that subscribe without pause would
+    /// hold it for ever. So the first change of the next group gives way to one
+    /// group of these operations, and goes after it, with the changes behind it:
+    /// no other operation that changes the routes joins that group.
     ///
     /// The read of the Wills does so each time: the page that it brings
     /// holds the operations that come meanwhile, and would hold these too.
@@ -3687,40 +3773,33 @@ impl Runtime<'_> {
                 None => false,
             }
     }
-    /// Whether a packet that waits holds the lifecycle back: any that needs
-    /// it empty, unless what goes next lets it go first.
+    /// Whether the subscription change that is to be tried next still waits for
+    /// an operation that changes the routes, which waits itself for the live
+    /// ones: their answers bring the retry back. If none is live, something
+    /// else holds that operation, and the change does not wait for it.
+    fn gives_way_to_live(&self) -> bool {
+        self.head_lets_others_go()
+            && (self.deferred_inputs.front()).is_some_and(Self::is_subscription_change)
+            && self.owner.lifecycle_count() != 0
+            && !self.owner.lifecycle_mutates_routes()
+            && self.lifecycle.route_change_waits(
+                &self.owner,
+                &self.lifecycle_external(),
+                self.session_now().ok(),
+                LIFECYCLE_LIMITS,
+            )
+    }
+    /// Whether a packet that waits holds back the operations that change the
+    /// routes, once one of them is live: unless what goes next lets them go
+    /// first.
     fn route_packet_holds_lifecycle(&self) -> bool {
         self.route_admission_deferred() && !self.head_lets_others_go()
     }
-    /// What goes before the head of the line, which lets it go: the ends to be
-    /// sent again if it is a change, then the lifecycle operations that the
-    /// choice admits.
-    #[cold]
-    #[inline(never)]
-    fn before_head(&mut self) -> Result<Option<Input>, Failure> {
-        let change = (self.deferred_inputs.front()).is_some_and(Self::is_subscription_change);
-        if change {
-            let owner = &self.owner;
-            let again = self.control_inputs.take_untried(|input| {
-                matches!(input, Input::Deadline { token, .. }
-                    if owner.lifecycle_deadline_is_live(*token))
-            });
-            if again.is_some() {
-                return Ok(again);
-            }
-        }
-        if !self.lifecycle_goes()? {
-            return Ok(None);
-        }
-        // This group only, even if the change is tried in a later pass.
-        self.others_went |= change;
-        Ok(self.lifecycle.take_planned())
-    }
-    /// Whether a deferred packet may wait for the session lifecycle to
-    /// empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the page of a Will
+    /// Whether a deferred packet may wait for the live operations that change
+    /// the routes: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the page of a Will
     /// (ADR 0069, the drain barrier). One deferred for another reason
     /// raises the barrier too: with the store full, one always waits, for a
-    /// place, and it waits for the lifecycle as soon as it has one. Read
+    /// place, and it waits for these operations as soon as it has one. Read
     /// from the count kept where packets are deferred and taken back.
     fn route_admission_deferred(&self) -> bool {
         #[cfg(test)]
@@ -4262,6 +4341,7 @@ impl Runtime<'_> {
         for (session, count) in journal.taken.drain(..) {
             let held = journal.pending.get_or_insert_default(session);
             held.1 = held.1.saturating_add(count);
+            self.events.count_dropped(count);
         }
         if journal.pending.is_empty() {
             return Ok(());
@@ -4471,14 +4551,11 @@ impl Runtime<'_> {
             route_deferred: holds,
             route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0
                 && !self.head_lets_others_go(),
+            changes_in_flight: room.changes != ChangesInFlight::None,
             persist_room: persist > 0,
             // No count beyond a whole set changes a decision: it must not
             // change the signature either.
-            room: if room.changes == ChangesInFlight::Closed {
-                0
-            } else {
-                persist.min(outbox_ops).min(LIFECYCLE_LIMITS.places)
-            },
+            room: persist.min(outbox_ops).min(LIFECYCLE_LIMITS.places),
             control_receipts: room.control_receipts.min(LIFECYCLE_LIMITS.places),
             open_receipts: room.open_receipts.min(LIFECYCLE_LIMITS.places),
             fresh_room: room.fresh_sessions,
@@ -4489,6 +4566,7 @@ impl Runtime<'_> {
     fn lifecycle_signature(&self) -> lifecycle_queue::waiting::Signature {
         lifecycle_queue::waiting::Signature {
             external: self.lifecycle_external(),
+            changes: self.owner.subscription_changes_counted(),
             live: self.owner.lifecycle_digest(),
             mutations: self.lifecycle.mutations(),
             turn: self.lifecycle.turn,
@@ -4508,8 +4586,8 @@ impl Runtime<'_> {
     /// the clock read for its step. The box is first handed on while the
     /// lifecycle is empty and lacks room for a whole set; a set is never
     /// held for room: what fits is admitted. The subscription changes in
-    /// flight hold it, and no other joins them once a set waits for their
-    /// end alone.
+    /// flight hold the operations that change the routes, and no other change
+    /// joins them once such an operation waits.
     fn lifecycle_plan(&mut self) -> Result<bool, Failure> {
         #[cfg(test)]
         if self.hold_lifecycle_plan {
@@ -4543,23 +4621,16 @@ impl Runtime<'_> {
         // The persist room the steps will be given, and the one the
         // choice reads.
         self.owner.set_persist_room(self.persist_room(None));
-        let mut signature = self.lifecycle_signature();
-        let mut ext = signature.external;
-        let mut decided = self
-            .lifecycle
-            .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
-        if matches!(
-            decided.decision,
-            lifecycle_queue::waiting::Decision::Admit(_)
-        ) && self.owner.changes_in_flight() == ChangesInFlight::Open
+        let signature = self.lifecycle_signature();
+        let ext = signature.external;
+        if self.owner.changes_in_flight() == ChangesInFlight::Open
+            && (self.lifecycle).route_change_waits(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS)
         {
             self.owner.close_changes();
-            signature = self.lifecycle_signature();
-            ext = signature.external;
-            decided = self
-                .lifecycle
-                .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
         }
+        let decided = self
+            .lifecycle
+            .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
         #[cfg(test)]
         {
             self.lifecycle.check_consistent();
@@ -4623,7 +4694,8 @@ impl Runtime<'_> {
     /// the class that does not lead next; to empty, the background leads
     /// next if the interactive class led and it waits. A step that keeps
     /// the count (an in-place follow-up) writes nothing. A member the
-    /// owner accepted leaves the queue.
+    /// owner accepted leaves the queue. One that changes the routes is what
+    /// the subscription change that waits first gave way to.
     #[inline(never)]
     fn lifecycle_stepped(&mut self, live_before: usize, applied: bool) {
         self.lifecycle.count_call();
@@ -4647,6 +4719,12 @@ impl Runtime<'_> {
                 .lifecycle
                 .turn
                 .on_empty(self.lifecycle.background_waits());
+        }
+        if live_after > live_before
+            && self.owner.lifecycle_mutates_routes()
+            && (self.deferred_inputs.front()).is_some_and(Self::is_subscription_change)
+        {
+            self.others_went = true;
         }
         #[cfg(test)]
         self.check_lifecycle_bits(turn_before, live_before, live_after, class);
@@ -5308,7 +5386,7 @@ impl Runtime<'_> {
     /// checks that act on it (tests).
     #[cfg(test)]
     fn scan_peer_deadlines(&self, peer: &Peer, owed: &mut Vec<(PeerDeadline, Instant)>) {
-        use peer_deadlines::fire_instant;
+        use peer_deadlines::{end_instant, fire_instant};
         let cold = peer.cold.as_deref();
         let mut owe = |kind, at: Option<Instant>| {
             if let Some(at) = at {
@@ -5330,12 +5408,12 @@ impl Runtime<'_> {
         if let Some((_, since)) = peer.closing() {
             owe(
                 PeerDeadline::CloseFlush,
-                fire_instant(since, CLOSE_FLUSH_FALLBACK, true),
+                end_instant(since, CLOSE_FLUSH_FALLBACK, true),
             );
             if cold.is_some_and(|c| c.grace_entered) {
                 owe(
                     PeerDeadline::TlsGrace,
-                    fire_instant(since, peer_deadlines::TLS_TERMINAL_GRACE, false),
+                    end_instant(since, peer_deadlines::TLS_TERMINAL_GRACE, false),
                 );
             }
             return;
@@ -5349,14 +5427,17 @@ impl Runtime<'_> {
         if let Some(since) = cold.and_then(|c| c.capacity_wait) {
             owe(
                 PeerDeadline::CapacityWait,
-                fire_instant(
+                end_instant(
                     since.max(self.progress_at.credit),
                     self.limits.settings.bounds.credit,
                     true,
                 ),
             );
         }
-        owe(PeerDeadline::Takeover, cold.and_then(|c| c.takeover_look));
+        owe(
+            PeerDeadline::Takeover,
+            cold.and_then(PeerCold::takes_over_at),
+        );
         owe(
             PeerDeadline::KeepAlive,
             peer.keep_alive_at(peer.last_heard_or_packet(self.started), self.started),
@@ -5653,6 +5734,7 @@ impl Runtime<'_> {
                 .map(|security| security.policy.clone()),
             min_version: on.min_tls_version,
             places: Arc::clone(&on.places),
+            websocket: on.websocket.clone(),
             handshake_timeout: self.limits.settings.bounds.tls_handshake,
             limits: self.transport_limits(),
             clock: self.clock.clone(),
@@ -5669,6 +5751,7 @@ impl Runtime<'_> {
         listener: ListenerId,
         stream: std::net::TcpStream,
     ) -> Result<bool, Failure> {
+        self.sys.counts.sockets += 1;
         if matches!(self.room(listener), Room::Late(_) | Room::Later) {
             self.newcomers.push(Newcomer {
                 listener,
@@ -5723,9 +5806,20 @@ impl Runtime<'_> {
         let source = stream.peer_addr().ok().map(|address| address.ip());
         let secure = self.secure_listener(listener);
         let tls = secure.is_some();
-        let io = match secure {
-            Some(secure) => net::spawn_tls(stream, secure, self.wake.clone(), Some(ready)),
-            None => net::spawn_with_ready(
+        let on = self.listeners.get(listener.index());
+        let websocket = on.and_then(|on| on.websocket.clone());
+        let io = match (secure, websocket) {
+            (Some(secure), _) => net::spawn_tls(stream, secure, self.wake.clone(), Some(ready)),
+            (None, Some(websocket)) => net::spawn_websocket(
+                stream,
+                self.clock.clone(),
+                self.wake.clone(),
+                ready,
+                self.system_clock,
+                self.transport_limits(),
+                websocket,
+            ),
+            (None, None) => net::spawn_with_ready(
                 stream,
                 self.clock.clone(),
                 self.wake.clone(),
@@ -5763,6 +5857,7 @@ impl Runtime<'_> {
                 window: self.limits.settings.window(),
                 keep_alive: 0,
                 version: None,
+                bridge: false,
                 connected: false,
                 pending: false,
                 will_managed: false,
@@ -6178,10 +6273,11 @@ impl Runtime<'_> {
         // else and without moving the others, but for the lifecycle
         // operations that it lets go. That may hand the box on, which may
         // close a client and serve this line: the wake is read again.
-        if self.head_lets_others_go()
-            && let Some(other) = self.before_head()?
-        {
-            return Ok(Some(other));
+        if self.head_lets_others_go() && self.lifecycle_goes()? {
+            return Ok(self.lifecycle.take_planned());
+        }
+        if self.gives_way_to_live() {
+            self.deferred_retries = 0;
         }
         if self.deferred_retries > 0 {
             if let Some(head) = self.deferred_inputs.front() {
@@ -6365,11 +6461,11 @@ impl Runtime<'_> {
         if retried || self.deferred_inputs.is_empty() {
             self.deferred_refusal = Some(self.park(need));
         }
-        // A change that waits for the others, not for another change, has
-        // let them go before it.
+        // A change that waits for operations that change the routes has let
+        // them go before it.
         if (retried || self.deferred_inputs.is_empty())
             && Self::is_subscription_change(&packet)
-            && self.owner.changes_in_flight() == ChangesInFlight::None
+            && self.owner.lifecycle_mutates_routes()
         {
             self.others_went = true;
         }
@@ -6736,12 +6832,12 @@ impl Runtime<'_> {
     /// from the oldest. So may the room, the receipt or the effect slot a
     /// requested release waits for: its wake is asked for.
     fn retry_deferred(&mut self) {
-        // A route packet at the head waits for an empty lifecycle (record
-        // 0069, section 3): while a flight is live, its retry would be
-        // refused again and spend a step of the drain, before the answers
-        // that may empty the lifecycle. The answer that empties it grants
+        // A route packet at the head waits for the live operations that change
+        // the routes (record 0069, section 3): while there is one, its retry
+        // would be refused again and spend a step of the drain, before the
+        // answers that may end them. The answer to the last of them grants
         // the walk. A head that waits for a receipt waits for a collection.
-        if !(self.owner.lifecycle_count() != 0
+        if !(self.owner.lifecycle_mutates_routes()
             && self
                 .deferred_inputs
                 .front()
@@ -7735,9 +7831,9 @@ impl Runtime<'_> {
     /// Begins the retirement of a connection under the facts of the first
     /// decision to close it (`code` when there was none). Every receipt its
     /// transport published is read first, to the lane's end. While a
-    /// tracked frame of the connection remains, of any kind, for TLS, and
-    /// for a connection that was given a live message, the transport must
-    /// finish before the close: its last receipts then follow, and the
+    /// tracked frame of the connection remains, of any kind, for a connection
+    /// that says its end (`Connection::says_end`), and for one that was given a
+    /// live message, the transport must finish before the close: its last receipts then follow, and the
     /// close fails only what none of them answered.
     fn close(
         &mut self,
@@ -7768,11 +7864,11 @@ impl Runtime<'_> {
         );
         self.peers[&generation].io.close();
         self.collect_written_to_empty(generation)?;
-        let tls = self.peers[&generation].io.is_tls();
-        if tls || self.frames_of(generation) || self.terminal_inputs_of(generation) {
+        let says_end = self.peers[&generation].io.says_end();
+        if says_end || self.frames_of(generation) || self.terminal_inputs_of(generation) {
             self.drain_inputs()?;
         }
-        if tls || self.frames_of(generation) || self.terminal_inputs_of(generation) {
+        if says_end || self.frames_of(generation) || self.terminal_inputs_of(generation) {
             // The transport's last receipts are published before
             // `is_finished` reads true.
             if !self.peers[&generation].io.is_finished() {
@@ -8515,7 +8611,15 @@ impl Runtime<'_> {
                 .map_err(event_failure)?;
                 self.rearm_ready_work(session, true);
             }
-            SessionChange::Closed { session, .. } => self.retire_session(session, &client_id)?,
+            SessionChange::Closed { session, .. } => {
+                let timer = self.expiry_timers.get(&session);
+                if let Some(deadline) = timer.and_then(|timer| timer.detached.deadline)
+                    && self.session_now()? >= deadline
+                {
+                    self.sys.counts.expired += 1;
+                }
+                self.retire_session(session, &client_id)?;
+            }
             SessionChange::Detached {
                 session,
                 expiry,
@@ -9163,10 +9267,8 @@ impl Runtime<'_> {
                             writer: &mut self.writer,
                             limits: &self.limits,
                             peers: &mut self.peers,
-                            sessions: &self.sessions,
                             events: self.events.counted(&self.local_tallies),
                             inflight: &mut self.inflight,
-                            inflight_route_ops: &mut self.inflight_route_ops,
                             lifecycle_inflight: &mut self.lifecycle_inflight,
                             reply_pools: &self.reply_pools,
                             lifecycle_ops: &[],
@@ -9174,6 +9276,8 @@ impl Runtime<'_> {
                             will_reads: &mut self.will_reads,
                             work_reads: &mut self.work_reads,
                             writer_pending: &mut self.writer_pending,
+                            #[cfg(feature = "model-trace")]
+                            sessions: &self.sessions,
                             bindings: &self.cached_bindings,
                             #[cfg(feature = "test-hooks")]
                             work_cache: &self.work_cache,
@@ -9908,7 +10012,6 @@ impl Runtime<'_> {
             return Ok(false);
         };
         facts.other = true;
-        facts.changes_closed = self.owner.changes_in_flight() == ChangesInFlight::Closed;
         match input {
             // The open of a connection gone or closing is dropped with its
             // session request: nothing of it reached the owner, and a
@@ -10015,12 +10118,24 @@ impl Runtime<'_> {
             // lead it waiting (ADR 0069).
             let closed = matches!(&*input, Input::Deadline { .. })
                 && !self.lifecycle.is_empty()
-                && self.lifecycle.cohort_closed(&self.owner);
+                && self.lifecycle.cohort_closed(
+                    &self.owner,
+                    &self.lifecycle_external(),
+                    self.session_now().ok(),
+                    LIFECYCLE_LIMITS,
+                );
             // The members of a planned set go in together: the choice was
             // made with the barrier, before the first of them.
-            self.owner.set_lifecycle_barrier(
-                !Self::lifecycle_input(input) && (self.route_packet_holds_lifecycle() || closed),
-            );
+            self.owner
+                .set_lifecycle_barrier(if Self::lifecycle_input(input) {
+                    LifecycleBarrier::Down
+                } else if closed {
+                    LifecycleBarrier::Raised
+                } else if self.route_packet_holds_lifecycle() {
+                    LifecycleBarrier::RouteChanges
+                } else {
+                    LifecycleBarrier::Down
+                });
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its
@@ -10088,7 +10203,7 @@ impl Runtime<'_> {
                             facts.ready_work = Some((*session, false));
                             if let Some(shards) = self.shards.as_mut()
                                 && self.session_ids.contains(session)
-                                && self.owner.subscribe_in_flight(*operation)
+                                && let Some(asked) = self.owner.subscribe_in_flight(*operation)
                             {
                                 // The committed session, answered or
                                 // resolved: its shard is notified once
@@ -10096,7 +10211,17 @@ impl Runtime<'_> {
                                 // output, so retained replays never
                                 // overtake it (MQTT-3.8.4-1). An
                                 // UNSUBACK consumes no notification.
-                                self.pending_suback_notify.insert(*session);
+                                // Without the connection that asked, no
+                                // SUBACK goes: the next one, if it is
+                                // there, is notified after this step, or
+                                // else its attachment reads the store.
+                                let connection = self.owner.connection_of(*session);
+                                if connection == Some(asked) {
+                                    self.pending_suback_notify.insert(*session);
+                                } else {
+                                    self.pending_suback_notify.remove(session);
+                                    facts.resumed = connection.and(Some(*session));
+                                }
                                 // Its lease is taken back now: the SUBACK
                                 // may wait for a place, and a publication
                                 // claimed meanwhile would pass the
@@ -10343,11 +10468,6 @@ impl Runtime<'_> {
         if facts.wakes_business && self.owner.collection_ready() {
             self.maintenance_needed = true;
         }
-        // What waited for the last of the subscription changes in flight goes
-        // before the next one (`before_head`), which is tried in this pass.
-        if facts.changes_closed && self.owner.changes_in_flight() == ChangesInFlight::None {
-            self.control_inputs.forget_refusals();
-        }
         if let Some(collected) = facts.collected.take() {
             self.receipt_collection_applied(collected)?;
         }
@@ -10377,6 +10497,9 @@ impl Runtime<'_> {
             // A committed Will's step names the sessions it stored a
             // delivery for (`last_inline_ready_target`), woken below.
             self.continue_will_discovery()?;
+        }
+        if let Some(session) = facts.resumed {
+            self.notify_work(session)?;
         }
         Ok(())
     }
@@ -10888,6 +11011,15 @@ impl Runtime<'_> {
                 self.effects_awaited |= need.resource == Resource::EffectSlots;
                 self.defer(read, need, true);
             }
+            // A session end that was fenced goes again at this deadline. It waits
+            // at the head: it has its turn before any further change of the
+            // routes, and before more operations that change them.
+            again @ Input::Deadline { token, .. }
+                if need.wake == WakeCondition::ResultDelivered
+                    && self.owner.end_kept_until(token) =>
+            {
+                self.defer(again, need, true);
+            }
             other if self.maintenance_input(&other) => {
                 self.control_inputs.refuse_back(other);
             }
@@ -11092,10 +11224,8 @@ impl Runtime<'_> {
             writer: &mut self.writer,
             limits: &self.limits,
             peers: &mut self.peers,
-            sessions: &self.sessions,
             events: self.events.counted(&self.local_tallies),
             inflight: &mut self.inflight,
-            inflight_route_ops: &mut self.inflight_route_ops,
             lifecycle_inflight: &mut self.lifecycle_inflight,
             reply_pools: &self.reply_pools,
             lifecycle_ops: &self.scratch_lifecycle_ops,
@@ -11103,6 +11233,8 @@ impl Runtime<'_> {
             will_reads: &mut self.will_reads,
             work_reads: &mut self.work_reads,
             writer_pending: &mut self.writer_pending,
+            #[cfg(feature = "model-trace")]
+            sessions: &self.sessions,
             bindings: &self.cached_bindings,
             #[cfg(feature = "test-hooks")]
             work_cache: &self.work_cache,
@@ -11627,7 +11759,6 @@ impl Runtime<'_> {
                         if let Some(shards) = self.shards.as_ref() {
                             shards.trace_durable(operation);
                         }
-                        self.inflight_route_ops.remove(&effect);
                         #[cfg(feature = "test-hooks")]
                         if matches!(
                             reply,
@@ -12312,6 +12443,15 @@ impl Runtime<'_> {
             max_filters: self.limits.capacities().subscriptions_per_client as usize,
             ..BOUNDS
         }
+    }
+
+    /// The protocol versions that the listener of `generation` serves.
+    fn versions(&self, generation: ConnectionGeneration) -> codec::Versions {
+        self.peers
+            .get(&generation)
+            .and_then(|peer| self.listeners.get(peer.listener.index()))
+            .map(|listener| listener.versions)
+            .unwrap_or_default()
     }
 
     /// Whether the listener of `generation` offers credentials
@@ -13935,13 +14075,17 @@ impl Runtime<'_> {
         observed: net::FrameObservation,
     ) -> Result<(), Failure> {
         let mut body = body.into();
-        let (has_wire_progress, version) = match self.peers.get(&generation) {
-            Some(peer) => (peer.io.has_pending_wire_progress(), peer.version),
+        let (has_wire_progress, version, bridge) = match self.peers.get(&generation) {
+            Some(peer) => (
+                peer.io.has_pending_wire_progress(),
+                peer.version,
+                peer.bridge,
+            ),
             None => {
                 if !self.admit_generation(generation)? {
                     return Ok(());
                 }
-                (false, None)
+                (false, None, false)
             }
         };
         if has_wire_progress {
@@ -13987,15 +14131,23 @@ impl Runtime<'_> {
         }
         // A CONNECT's credentials are read only on a listener that offers
         // them; elsewhere the decoder refuses them as outside the profile.
-        // Only the decoding of a CONNECT reads the flag.
+        // A listener serves the protocol versions of its settings. Only the
+        // decoding of a CONNECT reads the two.
         if first >> 4 == 1 {
             codec::offer_credentials(self.credentials_offered(generation));
+            codec::serve_versions(self.versions(generation));
+            if let Some(peer) = self.peers.get_mut(&generation) {
+                peer.bridge = codec::of_a_bridge(&body);
+            }
         }
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
             &mut body,
-            self.bounds(),
+            Bounds {
+                bridge,
+                ..self.bounds()
+            },
             Some(&mut self.topic_cache),
         ) {
             Ok(v) => v,
@@ -14179,6 +14331,7 @@ impl Runtime<'_> {
             }
             other => other,
         };
+        self.sys.counts.received(&decoded);
         let started = self.started;
         let shards_active = self.shards.is_some();
         let p = self
@@ -15292,8 +15445,12 @@ impl Runtime<'_> {
                                 .get_mut(&generation)
                                 .expect("live peer")
                                 .cold_mut();
-                            if now.saturating_duration_since(since)
-                                < peer_deadlines::TLS_TERMINAL_GRACE
+                            if peer_deadlines::end_instant(
+                                since,
+                                peer_deadlines::TLS_TERMINAL_GRACE,
+                                false,
+                            )
+                            .is_some_and(|at| now < at)
                             {
                                 cold.tls_grace = true;
                                 #[cfg(test)]
@@ -15466,7 +15623,7 @@ impl Runtime<'_> {
         };
         let closing = p.closing();
         if closing.is_none()
-            && let Some(until) = p.cold.as_deref().and_then(|c| c.takeover_look)
+            && let Some(until) = p.cold.as_deref().and_then(PeerCold::takes_over_at)
             && (now >= until || !p.io.may_hold_input())
         {
             return self.take_over(generation);
@@ -15477,16 +15634,21 @@ impl Runtime<'_> {
         let heard_mark = p.io.heard_mark();
         let last_heard_or_pkt = p.last_heard_or_packet(self.started);
         let expired = if let Some((code, since)) = closing {
-            (now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK).then_some(code)
+            peer_deadlines::end_instant(since, CLOSE_FLUSH_FALLBACK, true)
+                .is_some_and(|at| now >= at)
+                .then_some(code)
         } else if (p.pending || !p.connected)
             && p.connect_at(self.started, self.limits.settings.bounds.connect)
                 .is_some_and(|at| now >= at)
         {
             Some("connect_deadline")
-        } else if capacity_wait.is_some_and(|since| {
-            now.saturating_duration_since(since.max(self.progress_at.credit))
-                > self.limits.settings.bounds.credit
-        }) {
+        } else if capacity_wait
+            .and_then(|since| {
+                let since = since.max(self.progress_at.credit);
+                peer_deadlines::end_instant(since, self.limits.settings.bounds.credit, true)
+            })
+            .is_some_and(|at| now >= at)
+        {
             Some("input_capacity")
         } else if p
             // The clock runs from the last complete packet the transport
@@ -15534,10 +15696,10 @@ impl Runtime<'_> {
         // The deferral lets the broker read; it lasts the grace of
         // `Peer::read_grace` unless a packet is recorded: bytes that frame
         // no packet (TLS records without application data) do not hold it.
-        // A transport that has stopped reading, its lane full, may take
-        // longer: while bytes wait there (`Connection::leaves_unread`), a
-        // packet has reached the server and only the broker has not looked at
-        // it, so the grace has not begun.
+        // A transport that has stopped reading may take longer: while bytes wait
+        // there (`Connection::leaves_unread`), only the broker has not looked at
+        // them, so the grace has not begun. When they came, and whether more
+        // could have, the system says (`Connection::judge_unread`).
         // A deferred deadline is judged again a step later
         // (`READ_DEFER_STEP`), not at the next pass: its instant, the same
         // here and in the index (`Peer::keep_alive_at`, `Peer::connect_at`),
@@ -15552,16 +15714,14 @@ impl Runtime<'_> {
         #[cfg(any(test, feature = "test-hooks"))]
         let judged = expired;
         let expired = expired.filter(|&code| match code {
-            "keep_alive" => !self.peers.get_mut(&generation).is_some_and(|p| {
-                let unread = p.io.leaves_unread();
-                p.io.may_have_heard_since(heard_mark)
-                    && (p.read_grace(last_heard_or_pkt, now, started, unread)
-                        || p.io.heard_mark() != heard_mark)
-            }),
+            "keep_alive" => !self
+                .peers
+                .get_mut(&generation)
+                .is_some_and(|p| p.keep_alive_waits(last_heard_or_pkt, heard_mark, now, started)),
             "connect_deadline" => !self.peers.get_mut(&generation).is_some_and(|p| {
                 !p.connect_taken()
                     && (heard_mark != 0 || p.io.may_have_heard_since(heard_mark))
-                    && (p.read_grace(p.created_instant(started), now, started, false)
+                    && (p.read_grace(p.created_instant(started), now, started)
                         || p.io.heard_mark() != heard_mark)
             }),
             _ => true,
@@ -16460,8 +16620,9 @@ struct StepFacts {
     finish: Option<(OperationId, DeliveryId)>,
     collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)>,
     will_progress: bool,
-    /// Something waited for the end of the subscription changes in flight.
-    changes_closed: bool,
+    /// With delivery shards, the session of a SUBSCRIBE committed after it
+    /// went on to another connection.
+    resumed: Option<SessionId>,
     opening: Option<ConnectionGeneration>,
     settings: Option<ConnectionGeneration>,
     previous_lifecycle: Option<OperationId>,
@@ -16475,10 +16636,8 @@ struct StepFacts {
 struct Sink<'a, 'b> {
     writer: &'a mut StoreHandle<'b>,
     peers: &'a mut PeerTable,
-    sessions: &'a Sessions,
     events: crate::events::Counted<'a>,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
-    inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
     lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
     reply_pools: &'a Arc<crate::writer::permits::ReplyPools>,
     lifecycle_ops: &'a [OperationId],
@@ -16487,6 +16646,8 @@ struct Sink<'a, 'b> {
     work_reads: &'a mut ScopedSeqMap<EffectId, SessionId>,
     /// `Runtime::writer_pending`, kept as the sink submits requests.
     writer_pending: &'a mut usize,
+    #[cfg(feature = "model-trace")]
+    sessions: &'a Sessions,
     bindings: &'a SegmentedMap<SessionId, ConnectionGeneration>,
     #[cfg(feature = "test-hooks")]
     work_cache: &'a BTreeMap<DeliveryId, WorkItem>,
@@ -16864,6 +17025,7 @@ pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
             publication.ingress_order
         ),
         Qos0Origin::Live(LiveOrigin::Will { will }) => format!("will/{}", operation_text(will)),
+        Qos0Origin::Live(LiveOrigin::Broker { .. }) => String::from("broker"),
         Qos0Origin::Consumed {
             delivery,
             operation: id,
@@ -16900,6 +17062,7 @@ fn nz(v: u32) -> NonZeroU32 {
 
 mod arrived;
 mod behind;
+mod certificates;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
 // check of every test build recomputes each decision with them, and the
@@ -16908,6 +17071,7 @@ mod lane;
 #[allow(dead_code)]
 mod lifecycle_queue;
 mod peer_deadlines;
+mod reading;
 pub mod reload;
 mod retiring;
 pub(crate) mod room;
@@ -16918,6 +17082,7 @@ mod sessions;
 mod sink;
 mod start;
 mod stop;
+pub(crate) mod sys_tree;
 pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;

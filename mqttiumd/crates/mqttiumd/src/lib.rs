@@ -12,6 +12,7 @@ mod descriptors;
 pub(crate) mod emission;
 
 pub mod events;
+pub(crate) mod gaps;
 pub(crate) mod model_trace;
 pub(crate) mod mono;
 #[cfg(feature = "mutants")]

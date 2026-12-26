@@ -27,6 +27,15 @@ Following Lot 8 (record [0064](0064-lot8-direct-dispatch-compact-state-and-wal-s
 ## Decision
 
 ### 1. Zero-refusal route-mutation serialization (`mqttiumd-core`, `mqttiumd`)
+
+(Amended 26 December 2026, by the project owner: section 4 of record
+[0069](0069-concurrent-distinct-session-open-batching.md) replaces both gates below by
+one, in the owner. A command that changes the routes leaves the owner once the store
+has said something of every message sent to it before, and starts when no subscription
+change is with the store. No command overtakes a message that names the routes, so the
+sink keeps no list of its own. What this section guarantees is unchanged: no message is
+refused because the session of another client ends.)
+
 - **`Owner::dispatch` route gate (`crates/mqttiumd-core/src/owner.rs`)**: Track `pending_admissions: usize` in `Owner`. Before dispatching a lifecycle command whose action can remove a session or advance `route_revision` (`Close`, `Expire`, `EndWill { expiry: OnDisconnect }`, or `Open` / `OpenAt` / `OpenWillAt` with `expected: Some(_)` and `clean_start: true`), wait while `has_pending_route_admissions()` is true. Non-destructive resume/takeover actions (`clean_start: false`, `Detach`, `EndWill` with retained session) remain ungated on the reserved lifecycle lane so takeover liveness behind a full ordinary lane (ADR 0029 / ADR 0046) is preserved.
 - **`Sink::try_submit` inflight route barrier (`crates/mqttiumd/src/runtime/sink.rs`)**: Track `inflight_route_ops: ScopedFlatMap<EffectId, ()>` for route-dependent recipes already submitted to the writer lane (`AdmitPublication`, `ClaimedPublication`, `MultiClaimedPublication`, `Retained*`, `ExpiringPublication`, `UpdateSubscriptions`, `*ReplaySubscriptions`). Route-mutating lifecycle and will commands return `SubmitBlock::QueueFull` until `inflight_route_ops` drains, preventing the control lane from overtaking queued route-dependent writes in the writer thread.
 

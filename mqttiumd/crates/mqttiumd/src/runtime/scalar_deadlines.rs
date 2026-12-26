@@ -134,10 +134,12 @@ impl Runtime<'_> {
             DeadlineSource::CoreTimers
             | DeadlineSource::PeerDeadlines
             | DeadlineSource::CountersSummary
+            | DeadlineSource::Watchdog
             | DeadlineSource::QueueDropped
             | DeadlineSource::SessionExpiry
             | DeadlineSource::Tick
-            | DeadlineSource::PageRoom => None,
+            | DeadlineSource::PageRoom
+            | DeadlineSource::SysTopics => None,
             DeadlineSource::Maintenance => self.last_maintenance_flush.checked_add(IDLE_TICK),
             DeadlineSource::WillDiscovery if self.owner.will_read_at_once() => {
                 Some(self.last_will_scan)

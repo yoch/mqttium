@@ -567,13 +567,17 @@ impl AuthState {
             self.pool = Some((started, lane));
         }
         let (pool, _) = self.pool.as_ref().ok_or(Refused::Stopped)?;
+        // The stops of the broker until now are known here, not in the pool.
+        let taken = waiting.deadline.checked_sub(self.deadline);
+        let deadline = crate::gaps::judged_at(taken.unwrap_or(waiting.deadline), waiting.deadline);
         pool.submit(Job {
             connection,
             table_generation: self.table_generation,
             table,
             user,
             password,
-            deadline: waiting.deadline,
+            since: crate::mono::now(),
+            deadline,
             cancel: crate::sync::Arc::clone(cancel),
         })
         .map_err(|(refused, _)| refused)?;

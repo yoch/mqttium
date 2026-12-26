@@ -8,6 +8,9 @@ preserves the existing clear-text loopback profile.
 Amended 26 December 2026, by the project owner (when a frame is sealed, its
 write deadline, where the two seconds of a handshake start, the size of a policy).
 
+Amended 26 December 2026, by the project owner (the certificate and the
+key of a listener are read again while the broker runs).
+
 Amendment of acceptance (21 November 2026).
 Amended by 0058 (accepted): the broker sends close_notify on an orderly TLS
 close, and the TLS task shuts its own socket.
@@ -65,6 +68,40 @@ preserves checked ownership. Any change to the registry or topic grants
 requires an explicit offline data transition because existing obligations
 and retained replay were authorized under the recorded policy. The trusted
 operator and filesystem control the database and configuration.
+
+## Certificate and key read again
+
+A listener, with or without client certificates, serves one whole pair: a
+certificate chain and its private key. SIGHUP reads both files again, for each
+listener apart. Their paths are those of the configuration read with the same
+signal, or those in force if it is refused or if there is none.
+
+A pair takes the place of the one in force when all of this holds:
+
+- the files are within the bounds of the start, and the key belongs to the
+  certificate;
+- its dates include the present, or those of the pair in force exclude it too;
+- where the listener requires client certificates, the chain verifies under the
+  trust anchors in force, as the start requires already;
+- two readings, one second apart, have found the same bytes.
+
+Otherwise the pair in force stays. The files are read again each second, for ten
+seconds, and then the journal names the file and the cause. The files are never
+read by the thread that serves clients. A new SIGHUP begins everything afresh, and
+the access rules never wait for a pair.
+
+A handshake uses the pair in force when the broker took its connection, and an
+established connection is not touched. No session is resumed, so every later
+connection is given the new certificate.
+
+The pairs and the access rules do not wait for each other. A pair that cannot be
+taken leaves the new rules in force, and a configuration that is refused does not
+stop the renewal of a pair at its path in force.
+
+The trust anchors of the clients and the file of identities are read at the start
+only. They decide who may enter: to change them would oblige the broker to end the
+connections that they no longer admit. A SIGHUP that finds other contents in them
+names the file in `restart_required`.
 
 ## Topic authority
 

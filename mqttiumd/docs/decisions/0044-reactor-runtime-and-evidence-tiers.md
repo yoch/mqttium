@@ -81,6 +81,12 @@ site, split, forward and cutover kits are historical evidence of the
 qualified executable built from `51be4079f7ee42f46500e993315eddc971f0a8d4`.
 They stay in the repository and run on demand only. They are not
 maintained as the runtime and its limits change. Report 0026 lists them.
+Amended 26 December 2026, by the project owner: they are no longer in the
+tree. The history keeps them at `bf9f702e8afb4e42433e164c9752f23db6a5315d`,
+the last revision at which every one of their jobs was green, with the
+executable that they measured. Report 0026 still lists them. What a product
+test still uses, the generator of test certificates, moves beside these
+tests.
 
 **Build profile.** `[profile.release]` stays as the run manifests record
 it. The distributed executable is built with a separate `dist` profile.
@@ -90,7 +96,8 @@ it. The distributed executable is built with a separate `dist` profile.
 - `mqttiumd/AGENTS.md` states the two tiers.
 - The required CI of the broker is `contracts`, `models`, `pilot proof` and
   `runtime`. The frozen jobs move to `mqttiumd-frozen-receptions.yml` and
-  the four preview workflows to manual dispatch.
+  the four preview workflows to manual dispatch (both are removed since the
+  amendment of 26 December 2026).
 - A frozen reception that fails after a runtime change is not a detection
   and is not repaired. A regression it would have caught is covered by a
   runtime test or a compatibility scenario before the behaviour changes.

@@ -144,6 +144,23 @@ fn a_counters_summary_read_stale_is_caught() {
 }
 
 #[test]
+fn a_word_to_the_watchdog_read_stale_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::Watchdog),
+            |r, now| {
+                r.alive_due.set(Some(now + Duration::from_millis(5)));
+            },
+        );
+    });
+}
+
+#[test]
 fn a_session_deadline_read_stale_is_caught() {
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
@@ -454,6 +471,28 @@ fn a_look_for_room_read_stale_is_caught() {
     });
 }
 
+#[test]
+fn a_reading_of_the_broker_topics_read_stale_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let (reader, mut socket) = super::qos0_order::client(runtime, b"reader", 8);
+        let mut subscribe = vec![0, 1, 0, 0, 6];
+        subscribe.extend_from_slice(b"$SYS/x\0");
+        runtime.packet(reader, 0x82, subscribe).unwrap();
+        assert_eq!(served_frame(runtime, &mut socket).0, 0x90);
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::SysTopics),
+            |r, now| {
+                r.sys = super::sys_tree::SysTree::new(10, now + Duration::from_millis(5));
+            },
+        );
+    });
+}
+
 /// The witness, for `source`, that the oracle of the bound catches a
 /// stale reading of it: every source has one (no wildcard).
 pub(super) fn stale_witness(source: DeadlineSource) -> fn() {
@@ -461,10 +500,12 @@ pub(super) fn stale_witness(source: DeadlineSource) -> fn() {
         DeadlineSource::CoreTimers => a_core_timer_read_stale_is_caught,
         DeadlineSource::PeerDeadlines => a_connection_deadline_read_stale_is_caught,
         DeadlineSource::CountersSummary => a_counters_summary_read_stale_is_caught,
+        DeadlineSource::Watchdog => a_word_to_the_watchdog_read_stale_is_caught,
         DeadlineSource::QueueDropped => a_dropped_copies_record_read_stale_is_caught,
         DeadlineSource::SessionExpiry => a_session_deadline_read_stale_is_caught,
         DeadlineSource::Tick => the_tick_read_stale_is_caught,
         DeadlineSource::PageRoom => a_look_for_room_read_stale_is_caught,
+        DeadlineSource::SysTopics => a_reading_of_the_broker_topics_read_stale_is_caught,
         DeadlineSource::Maintenance => a_maintenance_read_stale_is_caught,
         DeadlineSource::WillDiscovery => a_will_discovery_read_stale_is_caught,
         DeadlineSource::WillBarrier => a_will_barrier_read_stale_is_caught,

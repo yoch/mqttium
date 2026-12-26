@@ -3,7 +3,7 @@
 //! granted, and a PUBLISH to a topic it is not granted.
 //!
 //! A real executable with its TLS listener, credentials made by the
-//! repository's demonstration PKI (`preview/demo-pki.py`, which runs
+//! repository's demonstration PKI (`tests/pki/demo-pki.py`, which runs
 //! `openssl`), and `openssl s_client` as the TLS transport of a minimal
 //! client written here, whose decoder is independent of the product codec.
 //! Native witnesses of the conformance gate: `conformance-guard: <name>`
@@ -40,7 +40,7 @@ impl Broker {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let pki = dir.join("pki");
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
         let made = Command::new("python3")
             .arg(&script)
             .arg(&pki)

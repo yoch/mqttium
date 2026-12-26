@@ -644,14 +644,15 @@ fn drain_barriers_holding_lifecycle(runtime: &mut Runtime<'_>, held: &mut Vec<Co
     }
 }
 
-/// Sixteen permanently missing `Persist` replies fill every Persist slot in
+/// Permanently missing `Persist` replies fill every Persist slot in
 /// `lifecycle_inflight`. Reserved recovery capacity (`LIFECYCLE_RESOLVE_IN_FLIGHT`)
-/// must still reconcile all sixteen opens, reclaim their superseded `Persist`
-/// entries, admit a seventeenth open, and absorb late replies cleanly.
+/// must still reconcile all these opens, reclaim their superseded `Persist`
+/// entries, admit one open more, and absorb late replies cleanly.
 #[test]
-fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
+fn lost_open_replies_in_every_place_still_reconcile_and_admit_one_open_more() {
     const OPENS: usize = LIFECYCLE_IN_FLIGHT;
     with_runtime(128, |runtime, directory| {
+        runtime.set_limits(Limits::new(2 * OPENS));
         let mut clients = Vec::new();
         for n in 0..OPENS {
             let (generation, client) = peer(runtime);
@@ -661,12 +662,12 @@ fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
                 .unwrap();
             clients.push((generation, client));
         }
-        // Drive preflight barriers and submission of all 16 Persist commands
-        // while intercepting and holding all 16 authentic Persist replies.
+        // Drive preflight barriers and submission of every Persist command
+        // while intercepting and holding every authentic Persist reply.
         let mut lost_replies = Vec::with_capacity(OPENS);
         let deadline = Instant::now() + PATIENCE;
         while lost_replies.len() < OPENS {
-            assert!(Instant::now() < deadline, "all 16 opens must submit");
+            assert!(Instant::now() < deadline, "every open must submit");
             drain_barriers_holding_lifecycle(runtime, &mut lost_replies);
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
@@ -683,14 +684,14 @@ fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
         }
         assert_eq!(runtime.lifecycle_inflight.len(), OPENS);
 
-        // Reserved recovery slots must reconcile every open and reclaim all 16
+        // Reserved recovery slots must reconcile every open and reclaim all the
         // superseded Persist entries without deadlocking lifecycle_inflight.
         let mut max_resolves = 0usize;
         let deadline = Instant::now() + PATIENCE;
         while runtime.owner.session_status().lifecycle_pending
             || !runtime.lifecycle_inflight.is_empty()
         {
-            assert!(Instant::now() < deadline, "all 16 opens must reconcile");
+            assert!(Instant::now() < deadline, "every open must reconcile");
             pump_timed(runtime);
             max_resolves = max_resolves.max(runtime.writer.lifecycle_resolve_pending());
             thread::sleep(Duration::from_millis(1));
@@ -701,16 +702,14 @@ fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
         );
         assert!(runtime.lifecycle_inflight.is_empty());
 
-        // A seventeenth open must now be admitted cleanly.
-        let (gen17, mut client17) = peer(runtime);
-        runtime
-            .connect(gen17, connect_packet(b"open-seventeenth"))
-            .unwrap();
-        let (kind, body) = served_frame_timed(runtime, &mut client17);
+        // One open more must now be admitted cleanly.
+        let (last, mut last_client) = peer(runtime);
+        runtime.connect(last, connect_packet(b"one-more")).unwrap();
+        let (kind, body) = served_frame_timed(runtime, &mut last_client);
         assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]));
-        assert!(runtime.peers[&gen17].connected);
+        assert!(runtime.peers[&last].connected);
 
-        // The 16 dropped Persist replies arrive late: each reaches the owner,
+        // The dropped Persist replies arrive late: each reaches the owner,
         // agrees with what its resolution established, and changes nothing.
         // Withheld, they carry no permit: each takes the bounded duplicate
         // pool until the owner has absorbed it.
@@ -1023,8 +1022,7 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
         },
         |runtime, directory| {
             // 1) Block ordinary `Outbox::dispatch` with a single queued
-            // business Persist while keeping `inflight_route_ops` empty so
-            // priority lifecycle controls continue unimpeded.
+            // business Persist: the lifecycle controls go on beside it.
             let (pub_gen, _pub_client) = connected(runtime, b"evict-pub");
             let saved_in_flight = runtime.limits.in_flight;
             runtime.set_in_flight_limit(0);

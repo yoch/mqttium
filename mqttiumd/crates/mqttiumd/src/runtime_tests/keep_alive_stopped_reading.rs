@@ -4,6 +4,7 @@
 //! starts again when these bytes are taken. With no byte waiting it is
 //! silent, and is closed at its deadline.
 use super::admitted_open_deadline::closed_codes;
+use super::read_deferral_wait::next_read_held;
 use super::*;
 use crate::mono::Frozen;
 
@@ -165,6 +166,126 @@ fn a_silent_client_is_closed_although_its_lane_is_full() {
             .peer_deadline_check(generation, judged, false, false)
             .unwrap();
         assert!(closed_as_silent(runtime, directory, generation));
+    });
+}
+
+/// Nothing comes, and the broker may be the reason: the system of the client is
+/// asked whether it is there. Without an answer the connection ends once it has
+/// had the time for one. With one it goes on, and is judged again one and a half
+/// Keep Alive after it, a second later at least. It is asked no more then, nor once
+/// the broker reads.
+#[test]
+fn a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer() {
+    #[derive(PartialEq)]
+    enum Then {
+        Gone,
+        Answers,
+        Read,
+    }
+    for then in [Then::Gone, Then::Answers, Then::Read] {
+        with_runtime(128, |runtime, directory| {
+            let (generation, mut client) = connected(runtime, codec::Version::V5);
+            client.write_all(&[0xc0, 0].repeat(PAST_THE_LANE)).unwrap();
+            wait_unserved(|| runtime.peers[&generation].io.leaves_unread());
+            client.write_all(&[0x30, 9, 0]).unwrap();
+            wait_unserved(|| unheard(runtime, generation));
+            let judged_at = |runtime: &Runtime<'_>| {
+                let peer = &runtime.peers[&generation];
+                let basis = peer.last_heard_or_packet(runtime.started);
+                peer.keep_alive_at(basis, runtime.started).unwrap()
+            };
+            let check = |runtime: &mut Runtime<'_>, at| {
+                runtime
+                    .peer_deadline_check(generation, at, false, false)
+                    .unwrap();
+            };
+            runtime.peers[&generation].io.script_blocked(1);
+            let first = judged_at(runtime);
+            check(runtime, first);
+            assert!(runtime.peers[&generation].io.is_asking());
+            let answered_by = judged_at(runtime);
+            assert!(answered_by >= first + Duration::from_secs(5));
+            check(runtime, answered_by - Duration::from_nanos(1));
+            assert_eq!(closing(runtime, generation), None);
+            match then {
+                Then::Gone => runtime.peers[&generation].io.script_blocked(6),
+                Then::Answers => runtime.peers[&generation].io.script_blocked(0),
+                Then::Read => {
+                    for _ in 0..PAST_THE_LANE {
+                        assert_eq!(served_frame(runtime, &mut client), (0xd0, Vec::new()));
+                    }
+                    until(runtime, |r| !r.peers[&generation].io.leaves_unread());
+                    // Whatever was heard, the questions end when they were to.
+                    assert_eq!(judged_at(runtime), answered_by);
+                }
+            }
+            check(runtime, answered_by);
+            if then == Then::Gone {
+                assert!(closed_as_silent(runtime, directory, generation));
+                return;
+            }
+            // Read, it has said nothing for longer than its Keep Alive.
+            let asking = |peer: &Peer| peer.io.is_asking();
+            assert!(!runtime.peers.get(&generation).is_some_and(asking));
+            if then == Then::Answers {
+                assert_eq!(closing(runtime, generation), None);
+                assert!(judged_at(runtime) >= answered_by + Duration::from_secs(1));
+            }
+        });
+    }
+}
+
+/// It was asked, and as it is judged once more its transport takes the bytes that
+/// wait: its time starts again with them.
+#[test]
+fn a_client_read_while_it_is_judged_again_has_its_time_from_there() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = connected(runtime, codec::Version::V5);
+        client.write_all(&[0xc0, 0].repeat(PAST_THE_LANE)).unwrap();
+        wait_unserved(|| runtime.peers[&generation].io.leaves_unread());
+        client.write_all(&[0x30, 9, 0]).unwrap();
+        wait_unserved(|| unheard(runtime, generation));
+        let started = runtime.started;
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        let basis = peer.last_heard_or_packet(started);
+        peer.io.script_blocked(1);
+        let first = peer.keep_alive_at(basis, started).unwrap();
+        assert!(peer.keep_alive_waits(basis, peer.io.heard_mark(), first, started));
+        let again = peer.keep_alive_at(basis, started).unwrap();
+        peer.io.script_blocked(6);
+        let mark = peer.io.heard_mark();
+        peer.io.heard_at(again);
+        assert!(peer.keep_alive_waits(basis, mark, again, started));
+        let basis = peer.last_heard_or_packet(started);
+        assert!(peer.keep_alive_at(basis, started).unwrap() > again);
+    });
+}
+
+/// Its window opens as it is judged, because a turn has just taken the bytes that
+/// waited, and has not said yet that it heard them.
+#[test]
+fn a_client_whose_bytes_are_being_read_is_not_silent() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = connected(runtime, codec::Version::V5);
+        client.write_all(&[0xc0, 0].repeat(PAST_THE_LANE)).unwrap();
+        wait_unserved(|| runtime.peers[&generation].io.leaves_unread());
+        client.write_all(&[0xc0, 0]).unwrap();
+        wait_unserved(|| unheard(runtime, generation));
+        let (taken, release) = next_read_held(runtime, generation);
+        let held = std::cell::Cell::new(false);
+        until(runtime, |_| {
+            held.set(held.get() || taken.try_recv().is_ok());
+            held.get()
+        });
+        let started = runtime.started;
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        assert!(peer.io.leaves_unread());
+        let basis = peer.last_heard_or_packet(started);
+        let (mark, due) = (peer.io.heard_mark(), peer.keep_alive_at(basis, started));
+        peer.io.script_silent();
+        assert!(peer.keep_alive_waits(basis, mark, due.unwrap(), started));
+        drop(release);
+        wait_unserved(|| runtime.peers[&generation].io.heard_mark() != mark);
     });
 }
 

@@ -191,13 +191,13 @@ bounded, so arbitrarily many blocked vanished clients are not promised. Will
 receipt/inventory retention is bounded and old schema formats are refused.
 Proposed 0035 adds a private MQTT 5 listener using TLS 1.3 and mandatory
 client certificates. Durable ClientID ownership and immutable authorization
-policy bound session recovery. See [the secure preview guide](../../preview/SECURE.md).
+policy bound session recovery.
 
 Proposed 0036 provides a read-only plan and a single-transaction offline apply
 for monotone authorization changes on current secure schema13. The tool preserves historic
 MQTT state and makes a verified standalone backup before changing authority.
 Grant removal and principal or ClientID transfer still need explicit
-reconciliation. See [the offline operator guide](../../preview/POLICY.md).
+reconciliation.
 
 Certificate reload, remote administration,
 automated rotation and revocation, tenant isolation, and restrictive policy changes
@@ -214,8 +214,8 @@ outbox and durable recipient ledgers now receive deferred delivery for one
 30-minute dashboard outage, with explicit acceptance of measured freshness
 and finite storage before pilot activation. Independent real-time dashboard
 supervision remains NO-GO under the shared broker quota. The measured online
-gap was 1,798.11 seconds. See `docs/pilot/forward-decision.md` and the results
-manifest. The original 49bbaaa4 runtime races were corrected and requalified.
+gap was 1,798.11 seconds. The history keeps the decision and
+its results (record 0044). The original 49bbaaa4 runtime races were corrected and requalified.
 Full-PR independent review and power-loss reception remain open.
 
 ## Version 0.1 on the reactor runtime (records 0044 to 0046)
@@ -227,7 +227,7 @@ runtime models. Each row is open; none is repaired by a frozen reception.
 | Condition | Closed by | Blocks |
 | - | - | - |
 | **Order under late store results, beyond the witnesses.** Four witnesses keep the two orders apart. The order of the PUBLISH packets: with the result of a first admission held back, a subscriber still reads the publications in the order of their reception, and a session that was offline reads twelve messages in order across the pages of its window (runtime tests, both versions, QoS 1 and 2). The order of the PUBRELs: the core sends them in the order of the PUBRECs when their preparations are answered in reverse (core test), and on real sockets no PUBREL leaves while the preparation of an earlier PUBREC is held unknown, the two leaving in order once the SQLite store resolves it (runtime test with the barrier `hold-pubrel-ready-result`, both versions); a resumed session receives its PUBRELs in the order of its PUBRECs. Not asserted: either order at a takeover, across a crash inside a group commit, or when the write itself is late. The broker's own PUBACK and PUBREC keep the order of reception since record 0050 (row below) | Witnesses at a takeover and across a crash inside a group | Conformance |
-| **The profile refuses what Mosquitto accepts.** A non-zero Will Delay Interval and Will properties, shared subscriptions, subscription identifiers, topic aliases, `$SYS`, MQTT 3.1, packets over the announced 1,048,584 bytes (the scenarios of class `profile-refused` in the matrix against Mosquitto 2.1.4). Every gap, directive by directive, is in the [migration guide](../migration-from-mosquitto.md#gaps) | Product lots of version 0.1 | Version 0.1 |
+| **The profile refuses what Mosquitto accepts.** A non-zero Will Delay Interval and Will properties, shared subscriptions, subscription identifiers, topic aliases, MQTT 3.1, packets over the announced 1,048,584 bytes (the scenarios of class `profile-refused` in the matrix against Mosquitto 2.1.4). Every gap, directive by directive, is in the [migration guide](../migration-from-mosquitto.md#gaps) | Product lots of version 0.1 | Version 0.1 |
 | **Pressure on QoS 1 and 2 beyond the store's rate.** Refusals 0x97 in the PUBACK, more than half of the publications at 3,000 per second offered to 64 connections on a loaded host. No connection is closed for it: a publication that finds every exchange credit lent waits for one, and is closed only when the broker has returned none for five seconds (record 0046 as amended after the counter-audit of `bbe1453`). The exchange table holds eight entries for every session (record 0061), so clients that fill their window together no longer wait for one another's credit | A store that commits faster | Load profile of version 0.1 |
 | **Durable QoS 1 throughput.** One store worker commits a few thousand publications per second on tmpfs; report 0027 has the figures against Mosquitto. A fifth of the worker's samples were still statement preparation and a quarter the re-reading of work for online subscribers | Store (cached statements everywhere, direct delivery), Volatile profile of ARC-020 | Performance target |
 | **A reactor thread held by a TLS test barrier.** In a build with `test-hooks` a held TLS frame barrier blocks the reactor thread that serves it | Not planned: the barriers belong to the frozen secure reception | Nothing current |
@@ -279,7 +279,7 @@ Implemented under records `0051`–`0054`, accepted on 27 November 2026, and val
 - **End-to-end MQTT 5 PUBLISH application properties (0053)**: carries `0x01` Payload Format Indicator (enforcing RFC 3629 UTF-8 when `1`, `0x99`), `0x03` Content Type, `0x08` Response Topic, `0x09` Correlation Data, and ordered `0x26` User Properties across QoS 0/1/2, retained restarts (SQLite and Volatile snapshots), and strips them for MQTT 3.1.1 subscribers via canonical recipe kind `23` and `publications.properties BLOB`.
 - **Native `mosquitto.conf` subset reader (0054)**: added `mqttiumd::config`, `-c`/`--config PATH`, and `mqttiumd check-config PATH` classifying every encountered directive (`CFG-001`) and blocking unknown or security-weakening options before opening sockets or databases (`CFG-002`, `CFG-006`, `SEC-005`).
 
-Still open: Will properties beyond zero Will Delay, Topic Aliases, Shared Subscriptions, Subscription Identifiers, `$SYS`, and cross-host power-loss receptions remain outside the implemented profile.
+Still open: Will properties beyond zero Will Delay, Topic Aliases, Shared Subscriptions, Subscription Identifiers, and cross-host power-loss receptions remain outside the implemented profile.
 
 ## Validation of the lot 10 head (`9dfd568`, 26 November 2026) and Lot 11 hardening (`fe85e2ab`)
 

@@ -87,7 +87,7 @@ class OperationalEventDetailsTests(unittest.TestCase):
               "allowed": "58720256", "setting": "mqttiumd_stored_messages_limit",
               "refused": "120", "since_ms": 4294967295}, "PASS"),
             ("stopped", {"accepted_commands_certainly_rejected": False, "events_lost": "52",
-                         "writer_released": True}, "PASS"),
+                         "events_unconfirmed": "3", "writer_released": True}, "PASS"),
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "events.jsonl"
@@ -440,7 +440,7 @@ class LiveReadyEventTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             pki = directory / "pki"
-            subprocess.run(["python3", str(ROOT / "preview/demo-pki.py"), str(pki)], check=True,
+            subprocess.run(["python3", str(ROOT / "tests/pki/demo-pki.py"), str(pki)], check=True,
                            stdout=subprocess.DEVNULL)
             conf = directory / "bounds.conf"
             conf.write_text("allow_anonymous false\nmqttiumd_connect_timeout 10\n"

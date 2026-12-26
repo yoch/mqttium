@@ -2,7 +2,7 @@
 
 use super::super::reactor::Reactors;
 use super::super::tls::tests::{Pki, client, ended, pki, shared_clock, socket_pair, within};
-use super::super::{Connection, ReadyQueue, open_on, spawn_tls_on};
+use super::super::{Connection, Plain, ReadyQueue, open_on, spawn_tls_on};
 use super::*;
 use crate::security::{Security, TlsFiles};
 use crate::wake::Wake;
@@ -32,13 +32,14 @@ fn hello(pki: &Pki) -> Vec<u8> {
 }
 
 /// A listener with `places`, where a client and a handshake have `timeout`.
-fn listener(pki: &Pki, places: &Arc<Places>, timeout: Duration) -> Listener {
+pub(in crate::net) fn listener(pki: &Pki, places: &Arc<Places>, timeout: Duration) -> Listener {
     let security = security(pki);
     Listener {
         config: security.tls,
         policy: Some(security.policy),
         min_version: rustls::ProtocolVersion::TLSv1_3,
         places: Arc::clone(places),
+        websocket: None,
         handshake_timeout: timeout,
         limits: super::super::TransportLimits::DEFAULT,
         clock: shared_clock(),
@@ -236,7 +237,8 @@ fn a_silent_connection_is_closed_at_its_time_and_looked_at_once() {
         let (reason, took, timed) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_handshake_deadline"));
         assert!(took >= SECOND && took < 2 * SECOND, "closed after {took:?}");
-        assert!(timed <= 3, "{timed} timed wake-ups for two instants");
+        let sleeps = crate::gaps::sleeps(SECOND) + 2;
+        assert!(timed <= sleeps, "{timed} timed wake-ups for two instants");
         let looks = connection.socket_reads();
         // At the accept, for the byte, before it is late, and before the end.
         // The poll may report twice a byte that comes while it reports the
@@ -263,7 +265,7 @@ fn a_record_that_came_in_time_is_heard_by_a_late_thread() {
             // No thread serves this connection: the test takes its turns.
             let wake = Wake::new();
             let (core, _connection) = open_on(&pool, server, wake.clone(), None, true).unwrap();
-            let mut arrival = Arrival::new(core, listener(&pki, &places, time));
+            let mut arrival = Arrival::new(core, listener(&pki, &places, time), Plain);
             if late {
                 arrival.accepted -= time / LATE_PART;
             }

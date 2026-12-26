@@ -27,6 +27,11 @@ follows it, and a campaign of the bench now commits through `apply_group`
 and is judged by the oracle up to the acknowledgements observed. The
 decision itself is unchanged.
 
+Amendment of 26 December 2026, by the project owner. The store
+worker puts the session commands and the ordinary commands that wait in one
+group ("Left open", group formation; the rule is in section 4 of record 0069).
+The store and its method are unchanged.
+
 ## Context
 
 Every command of the SQLite store is one `BEGIN IMMEDIATE` … `COMMIT`
@@ -268,7 +273,11 @@ are exactly as after sequential application.
   delay of ARC-020 is not implemented, and its byte bound follows from
   the bounds of the members (see above) instead of a limit of the group.
   No group is formed while test controls are armed, so the instrumented
-  receptions exercise groups of one.
+  receptions exercise groups of one. The session commands that wait in the
+  control lane stand first in that group, at most half of it (32 of 64). When
+  no member has a certain answer, the worker presents the group again at once,
+  in two: the session commands, then the others. A member that was durable all
+  the same is recognised by its identity, without a second write.
 - **The core after such a kill.** The kill test presents the commands of
   the group again to a new worker. The product does not: after a restart
   the core learns what is durable from the recovery pages and resolves

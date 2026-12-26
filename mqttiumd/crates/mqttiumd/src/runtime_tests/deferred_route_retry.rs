@@ -1,11 +1,11 @@
-//! A PUBLISH, SUBSCRIBE or UNSUBSCRIBE deferred by a live lifecycle is
-//! admitted only once no lifecycle flight is live (record 0069, section
-//! 3): its retry is granted by the answer that can empty the lifecycle,
-//! not by every answer while other flights are still live.
+//! A PUBLISH, SUBSCRIBE or UNSUBSCRIBE that waits for session commands that
+//! change the routes is admitted only once none of them is live (record 0069,
+//! sections 3 and 4): its retry is granted by the answer to the last of them,
+//! not by every answer while others are still live.
 use super::*;
 use crate::session_time::testing::FakeClock;
 
-fn sample(tick: u64) -> SessionClockReading {
+pub(super) fn sample(tick: u64) -> SessionClockReading {
     SessionClockReading {
         domain: [71; 32],
         tick,
@@ -46,21 +46,28 @@ fn quiet_connect(client: &[u8]) -> codec::Connect {
     connect
 }
 
-/// One session of one second's expiry, detached by its transport's loss,
-/// then due: its expiry is queued.
-fn one_due_expiry(runtime: &mut Runtime<'_>, clock: &FakeClock) {
+/// One session of one second's expiry with a subscription, detached by its
+/// transport's loss.
+pub(super) fn detached_with_a_subscription(runtime: &mut Runtime<'_>) {
     let (generation, mut client) = peer(runtime);
     let mut connect = quiet_connect(b"due");
     connect.expiry = SessionExpiry::After(1);
     runtime.connect(generation, connect).unwrap();
     until(runtime, |r| r.session_requests.is_empty());
     read_frame(&mut client);
+    let filter = vec![0, 1, 0, 0, 1, b'o', 1];
+    runtime.packet(generation, 0x82, filter).unwrap();
+    assert_eq!(served_frame(runtime, &mut client).0, 0x90);
     runtime.close(generation, "test_lost").unwrap();
     until(runtime, |r| {
         !r.owner.session_status().lifecycle_pending
             && r.closing_facts() == 0
             && r.lifecycle_inflight.is_empty()
     });
+}
+
+/// It is due: its expiry is queued.
+pub(super) fn falls_due(runtime: &mut Runtime<'_>, clock: &FakeClock) {
     clock.set(sample(1_000_000_000));
     while runtime.lifecycle.expiries_waiting() == 0 {
         runtime.expire_sessions().unwrap();
@@ -82,7 +89,8 @@ fn a_deferred_publication_is_admitted_as_soon_as_before_once_the_lifecycle_empti
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut publishing).0, 0x20);
-        one_due_expiry(runtime, &clock);
+        detached_with_a_subscription(runtime);
+        falls_due(runtime, &clock);
         runtime.hold_effects = true;
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.owner.lifecycle_count(), 1);

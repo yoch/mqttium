@@ -143,7 +143,8 @@ impl Owner {
     /// Whether the store may be given one more message now. A message that
     /// waits for its second issue keeps its place.
     pub(in crate::owner) fn message_goes(&self) -> bool {
-        self.pending_admissions + self.pubsub.retained.commands < self.messages_most
+        let messages = self.unanswered_slots - self.held_answers;
+        messages + self.pubsub.retained.commands < self.messages_most
     }
 }
 
@@ -162,9 +163,21 @@ impl RetainedList {
         self.commands == 0
     }
 
-    /// Whether a command is with the store or on its way to it.
-    pub(in crate::owner) fn any_submitted(&self) -> bool {
-        self.commands > self.fenced.len()
+    /// Whether the store has said nothing yet of a command.
+    pub(in crate::owner) fn any_unanswered(&self) -> bool {
+        self.unanswered().next().is_some()
+    }
+
+    /// Whether the store has said nothing yet of a message of `session`.
+    pub(in crate::owner) fn any_unanswered_of(&self, session: SessionId) -> bool {
+        self.unanswered()
+            .any(|flight| flight.origin.source.session == session)
+    }
+
+    fn unanswered(&self) -> impl Iterator<Item = &RetainedFlight> {
+        (self.waiting.iter())
+            .filter_map(Entry::flight)
+            .filter(|flight| !flight.in_flight.store_answered)
     }
 
     /// How many commands have too many receivers for the listed kinds, the

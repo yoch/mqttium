@@ -68,14 +68,14 @@ fn a_full_control_lane_leaves_the_read_of_the_wills_owed() {
     });
 }
 
-/// Fifteen fenced ends and sixteen opens wait for their deadlines, and so
-/// does a Will whose first answer was undecided. All thirty-two are due in
-/// the pass that reads the Will's resolution, which commits it while another
-/// Will waits in the inventory. The run goes on, and once the operations are
-/// over the second Will, which a reload held back until then, is published,
-/// once.
+/// Fenced ends and opens take the places of the control lane but one, and wait
+/// for their deadlines, and so does a Will whose first answer was undecided.
+/// All are due in the pass that reads the Will's resolution, which commits it
+/// while another Will waits in the inventory. The run goes on, and once the
+/// operations are over the second Will, which a reload held back until then, is
+/// published, once.
 #[test]
-fn a_will_committed_in_a_pass_with_thirty_two_deadlines_due_leaves_the_next_one_its_read() {
+fn a_will_committed_in_a_pass_with_a_lane_of_deadlines_due_leaves_the_next_one_its_read() {
     let gate = Arc::new(TurnGate::default());
     let writer = TestWriter::DurableGated(Arc::clone(&gate));
     with_runtime_layout(128, writer, Hooks::default(), |runtime, directory| {
@@ -143,7 +143,8 @@ fn a_will_committed_in_a_pass_with_thirty_two_deadlines_due_leaves_the_next_one_
             ),
             "the resolution does not find the first Will committed"
         );
-        // Fifteen session ends, each fenced before it is executed.
+        // Session ends, all but one of those that may be fenced, each fenced
+        // before it is executed.
         let mut clients = Vec::new();
         for n in 0..FENCED {
             let name = format!("fenced-{n}");
@@ -168,7 +169,8 @@ fn a_will_committed_in_a_pass_with_thirty_two_deadlines_due_leaves_the_next_one_
                 r.owner.outbox_is_empty() && r.lifecycle_inflight.is_empty()
             });
         }
-        // Sixteen opens the writer does not answer.
+        // An open for each place, which the writer does not answer.
+        runtime.set_limits(Limits::new(2 * MAX_CONCURRENT_SESSION_OPENS));
         gate.close();
         for n in 0..MAX_CONCURRENT_SESSION_OPENS {
             let (generation, client) = peer(runtime);
@@ -184,7 +186,7 @@ fn a_will_committed_in_a_pass_with_thirty_two_deadlines_due_leaves_the_next_one_
         }
         // Their questions about a stored Will, answered first.
         gate.grant();
-        reached(runtime, "sixteen opens are submitted", |r| {
+        reached(runtime, "the opens are submitted", |r| {
             r.lifecycle_inflight.len() == MAX_CONCURRENT_SESSION_OPENS
         });
         assert_eq!(
@@ -206,7 +208,7 @@ fn a_will_committed_in_a_pass_with_thirty_two_deadlines_due_leaves_the_next_one_
         runtime.owner.set_will_gated(false);
         runtime
             .turn_at(now)
-            .expect("thirty-two deadlines do not end the run");
+            .expect("a lane full of deadlines does not end the run");
         assert!(!runtime.owner.will_operation_is_live(first));
         assert!(
             runtime.owner.will_discovery_owed() || runtime.owner.will_status().reading,

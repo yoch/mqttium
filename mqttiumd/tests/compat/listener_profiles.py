@@ -283,7 +283,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mqttiumd-listeners-") as tmp:
         work = Path(tmp)
         pki = work / "pki"
-        subprocess.run([sys.executable, Path(__file__).resolve().parents[2] / "preview/demo-pki.py", pki],
+        subprocess.run([sys.executable, Path(__file__).resolve().parents[2] / "tests/pki/demo-pki.py", pki],
                        check=True, timeout=30)
         report = {"reference_version": version,
                   "binary_sha256": {path.name: digest(path) for path in (broker, reference)},

@@ -4,6 +4,8 @@
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -184,7 +186,13 @@ impl Drop for Broker {
 #[test]
 fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
     let broker = Broker::start("limits", "volatile", 2);
-    let text = journal::journal_file_text(broker.directory.join("events-0.jsonl"));
+    let text = recorded::recorded("the bounds", || {
+        let text = journal::journal_file_text(broker.directory.join("events-0.jsonl"));
+        ["ready", "message_expiry_clock", "receipt_policy"]
+            .iter()
+            .all(|kind| text.contains(&format!("\"kind\":\"{kind}\"")))
+            .then_some(text)
+    });
     let events: Vec<serde_json::Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -203,7 +211,7 @@ fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
     // Mirrors the private `SESSION_EXPIRY_PER_TURN` of
     // `crates/mqttiumd/src/runtime.rs`, out of reach of this test crate:
     // change both together.
-    assert_eq!(ready["session_expiry_per_turn"], 16);
+    assert_eq!(ready["session_expiry_per_turn"], 32);
     assert_eq!(details("message_expiry_clock")["batch"], 4);
     let policy = details("receipt_policy");
     assert_eq!(policy["receipt_collection_rows"], 512);

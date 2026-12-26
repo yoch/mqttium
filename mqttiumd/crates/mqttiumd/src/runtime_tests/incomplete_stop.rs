@@ -2,7 +2,7 @@
 //! finds on the same store.
 //!
 //! The writer of the durable store takes no turn (`TurnGate`) while the
-//! detaches of sixteen sessions fill the lifecycle window and the sessions
+//! detaches of forty sessions fill the lifecycle window and the sessions
 //! of the cases end behind them. The stop's session bound then expires with
 //! their ends not submitted: the runtime reports `shutdown_incomplete` and
 //! gives them up. The writer drains what it was given, as the executable's
@@ -103,7 +103,8 @@ fn an_incomplete_clean_stop_leaves_the_ends_it_did_not_submit_to_the_next_start(
             let first = served_frame(runtime, &mut queued_stream);
             let second = served_frame(runtime, &mut queued_stream);
             assert_eq!((first.0, second.0), (0x32, 0x32), "{first:?} {second:?}");
-            let fillers: Vec<_> = (0..16)
+            runtime.limits.closing_inputs *= 4;
+            let fillers: Vec<_> = (0..40)
                 .map(|n| {
                     open(
                         runtime,

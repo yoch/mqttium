@@ -1,16 +1,13 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
-index 6ae4e5a0..cee65824 100644
+index efd628cf8..1aca32b16 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
-@@ -743,10 +743,7 @@ impl Owner {
-                 let resumes = old.is_some_and(|s| {
-                     !*clean_start
-                         && s.expiry != SessionExpiry::OnDisconnect
--                        && !s
--                            .detached()
--                            .and_then(|d| d.deadline)
--                            .is_some_and(|deadline| now.is_some_and(|now| now >= deadline))
-+                        && now.is_none_or(|_| true)
-                 });
+@@ -1963,7 +1963,7 @@ impl Owner {
+                     }
+                     _ => None,
+                 };
+-                let resumes = old.is_some_and(|s| !s.is_replaced(*clean_start, now));
++                let resumes = old.is_some_and(|s| !s.is_replaced(*clean_start, now.and(None)));
                  (expected.is_none() || old.is_some())
                      && reported == *expiry
+                     && session_present == resumes

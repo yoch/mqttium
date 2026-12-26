@@ -1,0 +1,60 @@
+[Unit]
+Description=MQTTium MQTT broker
+Documentation=https://github.com/yoch/mqttium/tree/main/mqttiumd/docs
+After=network-online.target
+Wants=network-online.target
+# Tried again for as long as it takes: see Restart.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=mqttiumd
+Group=mqttiumd
+ExecStart=/usr/bin/mqttiumd -c /etc/mqttiumd/mqttiumd.conf
+# The signal goes first: the broker keeps by itself what a mistake is about, and
+# takes the rest, a removed user or a renewed certificate. The check then fails
+# the reload, and says why.
+ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/usr/bin/mqttiumd check-config /etc/mqttiumd/mqttiumd.conf
+# An address that is not there yet, a disk that is full: the next start may
+# succeed. Status 78 says that the configuration is wrong, and only a
+# correction helps.
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=78
+StateDirectory=mqttiumd
+StateDirectoryMode=0750
+LogsDirectory=mqttiumd
+LogsDirectoryMode=0750
+RuntimeDirectory=mqttiumd
+UMask=0027
+
+# To listen on a port under 1024, in an override of this unit:
+#   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+#   AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
+[Install]
+WantedBy=multi-user.target

@@ -4,7 +4,7 @@
 (`crates/mqttiumd-store-sqlite/src/group.rs`, decision record 0045): K
 commands in one transaction of the engine, one savepoint per command, one
 `COMMIT`, and the answers only after it. The store worker forms the
-groups and delivers the answers (`group_responses_into` and the worker
+groups and delivers the answers (`commit_pass` and the worker
 loop in `crates/mqttiumd/src/writer.rs`). A caller that was told nothing
 certain about a member reconciles it by its identity.
 
@@ -125,9 +125,12 @@ durable. No guard reads it.
 - `MAX_GROUP`, the empty group and the group of one, which is `apply`.
 - How the worker forms a group: the `Persist` commands waiting in its
   request lane, at most `GROUP` (which is `MAX_GROUP` for this store),
-  none while test controls exist. A `LoadWork` read found among them
+  none while test controls exist. The commands of the sessions stand before
+  them in the same group and take at most half of it. If it is not committed,
+  the writer presents both parts again in the same turn, each alone, which is
+  `Represent`. A `LoadWork` read found among them
   does not end the group: it is answered after the commit. The store
-  returns the answers together; `group_responses_into` turns them into
+  returns the answers together; `commit_pass` turns them into
   replies, queued for their owner, and the worker loop publishes them one
   at a time (`rtx.try_send`), in the order of the requests, which is what
   `Release` is. A kill between two of them is
@@ -228,10 +231,10 @@ of the scope's. Effects and operations are numbered by first appearance;
 | Record | Actor | Emitted at | Model step | Observed |
 | - | - | - | - | - |
 | `Submit`, `ShardSubmit` | the owner | the replay's `try_send`, accepted by the owner's lane (the replay is the owner) | a stutter: the submission queued on its lane, once per effect; one operation, one client | effect, operation, client |
-| `GroupFormed` | writer | `group_responses_into`, before the test seam | a stutter: the members are exactly the submissions, each once, each lane's in submission order | each member's lane, effect, operation, in member order |
-| `StoreCall` | writer | `group_responses_into`, after the test seam, before `apply_group` | `Begin`; opens the window of the store's hidden steps | nothing |
+| `GroupFormed` | writer | `commit_pass`, before the test seam | a stutter: the members are exactly the submissions, each once, each lane's in submission order | each member's lane, effect, operation, in member order |
+| `StoreCall` | writer | `commit_pass`, after the test seam, before `apply_group` | `Begin`; opens the window of the store's hidden steps | nothing |
 | (hidden) | store | inside `apply_group` (store crate, which records nothing) | `MemberStage`, `MemberUndo`, `MemberReject`, `MemberUndoFault`, `EngineDrops`, `Decide`, `Commit`, only between `StoreCall` and `StoreReturned` | through `StoreReturned` |
-| `StoreReturned` | writer | `group_responses_into`, `apply_group` returned | a stutter: the model at `reply`; closes the window | each member's answer and `Applied::wrote`, and its receipt read back with `established` |
+| `StoreReturned` | writer | `commit_pass`, `apply_group` returned | a stutter: the model at `reply`; closes the window | each member's answer and `Applied::wrote`, and its receipt read back with `established` |
 | `Release` | writer | `WriterLoop::turn`, each reply `try_send_drain` moved to the owner's lane (every pass, a retry after a full lane included); the mutant's early `try_send` in `before_group_commit` | `Release(m)` of the member of that effect, the reply equal to the model's | lane, effect, operation, reply |
 | `Received`, `ShardReceived` | the owner | the replay's `try_recv` on the owner's lane | a stutter: the head of that lane's released replies, same member and reply | effect, operation, reply |
 | `Reopened` | store | the replay, the writer dropped, `SqliteStore::inspect` on the file | `Finish`; each decided operation's state is `durable`, with the client its stored recipe opens equal to its submission's; each session opened by a submitted operation of its client; each operation opened as many sessions as `effects`; a refused open names a client opened by another operation of an earlier member | decisions (operation, decision, recipe's client), sessions (client, id, opener), incarnation, epoch |
@@ -293,7 +296,7 @@ happened to be queued in time. They fill the lane again.
 | `EngineDrops` | `tx.is_autocommit()` and `Lost` in `apply_group` | `a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group` |
 | `Decide` | `any_wrote` on the answers of the members, before `write_meta` and K1 | A group of recognised members only, which returns without a commit: `a_committed_group_whose_answers_were_lost_is_found_again_by_identity` (the group presented again, no member writes, the state is the same), `a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain` (two committed members answered on a failing medium) and, through the real worker, the five tests of `crates/mqttiumd/tests/writer_group_kill.rs`, which present the committed group again and compare the file, its revision included |
 | `Commit` | `write_meta`, K1, then `tx.commit()`, not called on a failing medium | `a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain`, `a_group_passes_each_kill_point_once`; a commit that fails on a deferred constraint: the second half of `a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group`; the result "durable, and the call returns an error": `a_group_whose_durable_commit_returns_an_error_is_reconciled_without_a_second_effect` and, on the engine alone, `the_engine_reports_an_error_for_a_commit_it_made_durable` (`src/commit_error_tests.rs`). No test makes `write_meta` fail |
-| `Release`, `Finish` | The return of `apply_group`; `group_responses_into`, which queues each answer for its owner, and `rtx.try_send_drain` in the worker loop (`writer.rs`) | `varied_groups_equal_their_sequential_application` compares the answers; the five tests of `crates/mqttiumd/tests/writer_group_kill.rs` take none to four of the five answers of a group from the real worker, on its one lane; `r3_records_a_trace_of_the_group_commit_family` delivers one group to three owners (trace check). No test of the product crate observes the delivery around a failed commit |
+| `Release`, `Finish` | The return of `apply_group`; `commit_pass`, which queues each answer for its owner, and `rtx.try_send_drain` in the worker loop (`writer.rs`) | `varied_groups_equal_their_sequential_application` compares the answers; the five tests of `crates/mqttiumd/tests/writer_group_kill.rs` take none to four of the five answers of a group from the real worker, on its one lane; `r3_records_a_trace_of_the_group_commit_family` delivers one group to three owners (trace check). No test of the product crate observes the delivery around a failed commit |
 | `Crash` | The kill points K1 and K2b; `SIGKILL` of the process of the worker | `a_kill_before_the_commit_of_a_group_leaves_no_member`, `a_kill_once_the_commit_of_a_group_is_logged_keeps_every_member`; after the commit, between two answers: `a_worker_killed_after_one_answer_of_its_group_left_every_member` and its four siblings (`writer_group_kill.rs`) |
 | `Resolve` | `resolve_and_fence` (`src/lib.rs` of the store crate) | `a_committed_group_whose_answers_were_lost_is_found_again_by_identity`, the two reconciliation tests of `src/commit_error_tests.rs`; the fence of an absence: `a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain` |
 | `Represent` | `recognise`, called by `apply`, and `recognise_with_meta`, which it ends in and which `member` calls | The same tests, and the five tests of `writer_group_kill.rs`, which present the group again to a new worker |

@@ -112,9 +112,9 @@ struct Sim {
     session: Option<SessionId>,
     connection: Option<ConnectionGeneration>,
     opens: bool,
-    exclusive: bool,
     creates_session: bool,
     may_fence: bool,
+    mutates_routes: bool,
 }
 
 impl From<LifecycleProfile> for Sim {
@@ -124,9 +124,9 @@ impl From<LifecycleProfile> for Sim {
             session: p.session,
             connection: p.connection,
             opens: p.opens,
-            exclusive: p.exclusive,
             creates_session: p.creates_session,
             may_fence: p.may_fence,
+            mutates_routes: p.mutates_routes,
         }
     }
 }
@@ -137,9 +137,31 @@ impl From<LifecycleProfile> for Sim {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct Needs {
     pub(in crate::runtime) opens: bool,
-    pub(in crate::runtime) exclusive: bool,
     pub(in crate::runtime) creates_session: bool,
     pub(in crate::runtime) may_fence: bool,
+    pub(in crate::runtime) mutates_routes: bool,
+}
+
+/// How far a choice has gone in each line: the last operation that it looked
+/// at, and how many it has gone past that are held
+/// (`External::holds_route_changes`).
+#[derive(Default)]
+struct Gone {
+    closes: (Option<Key>, usize),
+    opens: (Option<Key>, usize),
+    expiries: (Option<u64>, usize),
+    /// All that it has looked at.
+    walked: usize,
+}
+
+/// What a choice asks of each operation, whatever it has picked.
+struct Asked<'a> {
+    owner: &'a Owner,
+    now: Option<u64>,
+    /// The operations that change the routes are held.
+    held: bool,
+    fenced: Vec<Option<SessionId>>,
+    limits: Limits,
 }
 
 /// The needs of `input` judged by `owner` as of `now`: an input the
@@ -148,15 +170,15 @@ pub(in crate::runtime) fn needs_of(owner: &Owner, input: &Input, now: Option<u64
     match owner.lifecycle_profile(input, now) {
         Some(p) => Needs {
             opens: p.opens,
-            exclusive: p.exclusive,
             creates_session: p.creates_session,
             may_fence: p.may_fence,
+            mutates_routes: p.mutates_routes,
         },
         None => Needs {
             opens: super::super::lane::is_open(input),
-            exclusive: false,
             creates_session: false,
             may_fence: false,
+            mutates_routes: false,
         },
     }
 }
@@ -175,6 +197,9 @@ pub(in crate::runtime) enum Planned {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct Signature {
     pub(in crate::runtime) external: External,
+    /// The starts and the ends of subscription changes. Between two plans one
+    /// may end and another start: an end may have lost its last subscription.
+    pub(in crate::runtime) changes: u64,
     pub(in crate::runtime) live: u64,
     pub(in crate::runtime) mutations: u64,
     pub(in crate::runtime) turn: Turn,
@@ -925,27 +950,25 @@ impl LifecycleQueue {
     ) -> bool {
         let fresh = sim.iter().filter(|f| f.creates_session).count();
         let fencing = sim.iter().filter(|f| f.may_fence).count();
-        needs.exclusive
-            || (needs.creates_session && fresh >= ext.fresh_room)
+        (needs.creates_session && fresh >= ext.fresh_room)
             || (needs.may_fence && fenced + fencing >= limits.places)
     }
 
-    /// The next interactive candidate after `after`: the closes when
-    /// `closes`, the opens when `opens`, in one key order.
+    /// The next interactive candidate, after these of the closes and of the
+    /// opens, in one key order; `None` for a line that is not looked at.
     fn next_interactive(
         &self,
-        after: Option<Key>,
-        closes: bool,
-        opens: bool,
+        closes: Option<Option<Key>>,
+        opens: Option<Option<Key>>,
     ) -> Option<(Place, &Waiting)> {
-        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let open = opens
-            .then(|| self.opens.range((from, Bound::Unbounded)).next())
-            .flatten();
-        let close = closes
-            .then(|| self.closes.range((from, Bound::Unbounded)).next())
-            .flatten();
-        match (close, open) {
+        fn next(
+            line: &BTreeMap<Key, Waiting>,
+            after: Option<Option<Key>>,
+        ) -> Option<(&Key, &Waiting)> {
+            let from = after?.map_or(Bound::Unbounded, Bound::Excluded);
+            line.range((from, Bound::Unbounded)).next()
+        }
+        match (next(&self.closes, closes), next(&self.opens, opens)) {
             (Some((ck, cw)), Some((ok, _))) if ck < ok => Some((Place::Close(*ck), cw)),
             (_, Some((ok, ow))) => Some((Place::Open(*ok), ow)),
             (Some((ck, cw)), None) => Some((Place::Close(*ck), cw)),
@@ -961,13 +984,69 @@ impl LifecycleQueue {
             .map(|(due, w)| (Place::Expiry(*due), w))
     }
 
-    #[cfg(test)]
-    fn walk(walked: &mut usize) {
-        *walked += 1;
+    /// The first operation of a class that may start beside `sim`, in its order
+    /// from where the choice has `gone`: an `end` or an `open` only if one more
+    /// has its place and its receipt. It goes past those that change the routes
+    /// while they are held, as many in each line as there are places, and looks
+    /// no further there. With its needs, if they were read.
+    fn next_to_start(
+        &self,
+        background: bool,
+        (ends, opens): (bool, bool),
+        sim: &[Sim],
+        asked: &Asked<'_>,
+        gone: &mut Gone,
+    ) -> Option<(Place, &Waiting, Option<Needs>)> {
+        let within = |passed: usize| passed < asked.limits.places;
+        loop {
+            let next = if background {
+                (ends && within(gone.expiries.1))
+                    .then(|| self.next_background(gone.expiries.0))
+                    .flatten()
+            } else {
+                self.next_interactive(
+                    (ends && within(gone.closes.1)).then_some(gone.closes.0),
+                    (opens && within(gone.opens.1)).then_some(gone.opens.0),
+                )
+            };
+            let (place, w) = next?;
+            gone.walked += 1;
+            let passed = match place {
+                Place::Expiry(due) => {
+                    gone.expiries.0 = Some(due);
+                    &mut gone.expiries.1
+                }
+                Place::Open(key) => {
+                    gone.opens.0 = Some(key);
+                    &mut gone.opens.1
+                }
+                Place::Close(key) | Place::Unsettled(key) => {
+                    gone.closes.0 = Some(key);
+                    &mut gone.closes.1
+                }
+            };
+            let needs = (asked.held).then(|| needs_of(asked.owner, &w.input, asked.now));
+            if needs.is_some_and(|needs| needs.mutates_routes) {
+                *passed += 1;
+            } else if self.eligible(place, w, sim, &asked.fenced) {
+                return Some((place, w, needs));
+            }
+        }
     }
-    #[cfg(not(test))]
-    #[inline(always)]
-    fn walk(_: &mut usize) {}
+
+    /// The operation for which nothing joins the `live` ones, if there is one:
+    /// the first of the class that does not lead them that may start.
+    fn closes_the_cohort(
+        &self,
+        ext: &External,
+        live: &[Sim],
+        asked: &Asked<'_>,
+        gone: &mut Gone,
+    ) -> Option<(Place, Option<Needs>)> {
+        let fits = (ext.receipt(false, 0), ext.receipt(true, 0));
+        self.next_to_start(!self.turn.cohort_bg, fits, live, asked, gone)
+            .map(|(place, _, needs)| (place, needs))
+    }
 
     /// `super::plan` over the real containers: the decision, and the
     /// members admitted in their order. Changes nothing.
@@ -978,52 +1057,34 @@ impl LifecycleQueue {
         now: Option<u64>,
         limits: Limits,
     ) -> Decided {
-        let mut walked = 0usize;
         // The last operation judged: on a hold, the one it held on; a
         // hold or nothing judges no other without admitting it.
         let mut reads: Option<(Place, Needs)> = None;
         if !self.has_candidates() {
-            return Decided::new(Decision::Nothing, walked, reads);
+            return Decided::new(Decision::Nothing, 0, reads);
         }
         let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
-        let fenced: Vec<Option<SessionId>> = owner.fenced_end_sessions().collect();
+        let asked = Asked {
+            owner,
+            now,
+            held: ext.holds_route_changes(live.iter().any(|f| f.mutates_routes)),
+            fenced: owner.fenced_end_sessions().collect(),
+            limits,
+        };
         let empty = live.is_empty();
-        if ext.full() || fenced.len() >= limits.places {
-            return Decided::new(Decision::Hold, walked, reads);
-        }
-        if empty && ext.route_retry_ready {
-            return Decided::new(Decision::Hold, walked, reads);
-        }
-        if !empty
-            && (ext.route_deferred
-                || live.len() >= limits.places
-                || live.iter().any(|f| f.exclusive))
+        if ext.full()
+            || ext.route_retry_ready
+            || asked.fenced.len() >= limits.places
+            || live.len() >= limits.places
         {
-            return Decided::new(Decision::Hold, walked, reads);
+            return Decided::new(Decision::Hold, 0, reads);
         }
-        if !empty {
-            let other_bg = !self.turn.cohort_bg;
-            let mut cursor_i = None;
-            let mut cursor_b = None;
-            loop {
-                let closes = ext.receipt(false, 0);
-                let next = if other_bg {
-                    closes.then(|| self.next_background(cursor_b)).flatten()
-                } else {
-                    self.next_interactive(cursor_i, closes, ext.receipt(true, 0))
-                };
-                let Some((place, w)) = next else { break };
-                Self::walk(&mut walked);
-                if self.eligible(place, w, &live, &fenced) {
-                    return Decided::new(Decision::Hold, walked, reads);
-                }
-                match place {
-                    Place::Expiry(due) => cursor_b = Some(due),
-                    Place::Open(key) | Place::Close(key) | Place::Unsettled(key) => {
-                        cursor_i = Some(key);
-                    }
-                }
-            }
+        let mut gone = Gone::default();
+        if !empty
+            && let Some((place, needs)) = self.closes_the_cohort(ext, &live, &asked, &mut gone)
+        {
+            let reads = needs.map(|needs| (place, needs));
+            return Decided::new(Decision::Hold, gone.walked, reads);
         }
         let cap = (limits.places - live.len()).min(ext.room);
         let bg_leads = if empty {
@@ -1031,80 +1092,59 @@ impl LifecycleQueue {
         } else {
             self.turn.cohort_bg
         };
+        let other_ends = if bg_leads {
+            !self.closes.is_empty()
+        } else {
+            !self.expiries.is_empty()
+        };
         let mut sim = live;
         let mut out: Vec<Place> = Vec::new();
-        let mut cursor_i: Option<Key> = None;
-        let mut cursor_b: Option<u64> = None;
-        let end_places = limits.places - limits.open_reserve;
         // Beside live flights the other class has no eligible operation
         // (the hold above): flights only join, so it has none in the whole
         // set and is not walked again.
-        let classes: &[bool] = if empty {
-            &[bg_leads, !bg_leads]
-        } else {
-            std::slice::from_ref(&bg_leads)
-        };
-        'set: while out.len() < cap {
-            let ends = sim.iter().filter(|f| !f.opens).count() < end_places
-                && ext.receipt(false, out.len());
-            for &bg in classes {
-                if bg && !ends {
-                    continue;
-                }
-                loop {
-                    let next = if bg {
-                        self.next_background(cursor_b)
+        for (bg, end_places) in limits.passes(bg_leads, empty, other_ends) {
+            while out.len() < cap {
+                let ends = sim.iter().filter(|f| !f.opens).count() < end_places;
+                let fits = (
+                    ends && ext.receipt(false, out.len()),
+                    ext.receipt(true, out.len()),
+                );
+                let Some((place, w, needs)) = self.next_to_start(bg, fits, &sim, &asked, &mut gone)
+                else {
+                    break;
+                };
+                let needs = needs.unwrap_or_else(|| needs_of(owner, &w.input, now));
+                reads = Some((place, needs));
+                // One that needs an empty lifecycle joins only an empty
+                // one: otherwise the set ends, or holds when empty.
+                if Self::needs_empty(needs, &sim, asked.fenced.len(), ext, limits)
+                    && !sim.is_empty()
+                {
+                    let decision = if out.is_empty() {
+                        Decision::Hold
                     } else {
-                        self.next_interactive(cursor_i, ends, ext.receipt(true, out.len()))
+                        Decision::Admit(out)
                     };
-                    let Some((place, w)) = next else { break };
-                    Self::walk(&mut walked);
-                    match place {
-                        Place::Expiry(due) => cursor_b = Some(due),
-                        Place::Open(key) | Place::Close(key) | Place::Unsettled(key) => {
-                            cursor_i = Some(key);
-                        }
-                    }
-                    if !self.eligible(place, w, &sim, &fenced) {
-                        continue;
-                    }
-                    let needs = needs_of(owner, &w.input, now);
-                    reads = Some((place, needs));
-                    // One that needs an empty lifecycle joins only an empty
-                    // one: otherwise the set ends, or holds when empty.
-                    if Self::needs_empty(needs, &sim, fenced.len(), ext, limits) && !sim.is_empty()
-                    {
-                        let decision = if out.is_empty() {
-                            Decision::Hold
-                        } else {
-                            Decision::Admit(out)
-                        };
-                        return Decided::new(decision, walked, reads);
-                    }
-                    sim.push(Sim {
-                        client: w.client.clone(),
-                        session: w.session,
-                        connection: w.connection,
-                        opens: needs.opens,
-                        exclusive: needs.exclusive,
-                        creates_session: needs.creates_session,
-                        may_fence: needs.may_fence,
-                    });
-                    out.push(place);
-                    if needs.exclusive {
-                        break 'set;
-                    }
-                    continue 'set;
+                    return Decided::new(decision, gone.walked, reads);
                 }
+                sim.push(Sim {
+                    client: w.client.clone(),
+                    session: w.session,
+                    connection: w.connection,
+                    opens: needs.opens,
+                    creates_session: needs.creates_session,
+                    may_fence: needs.may_fence,
+                    mutates_routes: needs.mutates_routes,
+                });
+                out.push(place);
             }
-            break;
         }
         let decision = if out.is_empty() {
             Decision::Nothing
         } else {
             Decision::Admit(out)
         };
-        Decided::new(decision, walked, reads)
+        Decided::new(decision, gone.walked, reads)
     }
 
     /// Adopts a decision of `decide` (`walked`: the operations it
@@ -1158,35 +1198,63 @@ impl LifecycleQueue {
         self.planned.iter_mut().map(|(_, w)| &mut w.input)
     }
 
-    /// Whether an eligible operation of the class that does not lead the
-    /// live cohort waits: the cohort is closed (a fenced end issued again
+    /// Whether an operation of the class that does not lead the live cohort
+    /// waits and may start: the cohort is closed (a fenced end issued again
     /// at its deadline joins it only if not).
-    pub(in crate::runtime) fn cohort_closed(&self, owner: &Owner) -> bool {
+    pub(in crate::runtime) fn cohort_closed(
+        &self,
+        owner: &Owner,
+        ext: &External,
+        now: Option<u64>,
+        limits: Limits,
+    ) -> bool {
         if owner.lifecycle_count() == 0 {
             return false;
         }
         let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
+        let asked = Asked {
+            owner,
+            now,
+            held: ext.holds_route_changes(live.iter().any(|f| f.mutates_routes)),
+            fenced: owner.fenced_end_sessions().collect(),
+            limits,
+        };
+        self.closes_the_cohort(ext, &live, &asked, &mut Gone::default())
+            .is_some()
+    }
+
+    /// Whether an operation that changes the routes is among the first of its
+    /// line and could start once the live operations and the subscription
+    /// changes in flight are answered: a change that waits lets it go first, and
+    /// none joins those in flight. The first of a line are as many as there are
+    /// places: the others come closer while these go. The fenced ends that fill
+    /// their places hold it for longer than these answers: it does not count.
+    pub(in crate::runtime) fn route_change_waits(
+        &self,
+        owner: &Owner,
+        ext: &External,
+        now: Option<u64>,
+        limits: Limits,
+    ) -> bool {
+        let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
         let fenced: Vec<Option<SessionId>> = owner.fenced_end_sessions().collect();
-        let room = owner.lifecycle_room();
-        let (ends, opens) = (room.control_receipts > 0, room.open_receipts > 0);
-        if self.turn.cohort_bg {
-            let mut cursor = None;
-            while let Some((place, w)) = self.next_interactive(cursor, ends, opens) {
-                if self.eligible(place, w, &live, &fenced) {
-                    return true;
-                }
-                cursor = match place {
-                    Place::Open(key) | Place::Close(key) | Place::Unsettled(key) => Some(key),
-                    Place::Expiry(_) => unreachable!("an interactive candidate"),
-                };
+        let waits = |place: Place, w: &Waiting| {
+            fenced.len() < limits.places && self.eligible(place, w, &live, &fenced) && {
+                let needs = needs_of(owner, &w.input, now);
+                needs.mutates_routes && ext.receipt(needs.opens, 0)
             }
-            false
-        } else {
-            ends && self
-                .expiries
-                .iter()
-                .any(|(due, w)| self.eligible(Place::Expiry(*due), w, &live, &fenced))
-        }
+        };
+        let closes = self.closes.iter().map(|(key, w)| (Place::Close(*key), w));
+        let opens = self.opens.iter().map(|(key, w)| (Place::Open(*key), w));
+        let expiries = self
+            .expiries
+            .iter()
+            .map(|(due, w)| (Place::Expiry(*due), w));
+        closes
+            .take(limits.places)
+            .chain(opens.take(limits.places))
+            .chain(expiries.take(limits.places))
+            .any(|(place, w)| waits(place, w))
     }
 
     // ---- Views for the check and the tests ---------------------------
@@ -1399,9 +1467,9 @@ impl LifecycleQueue {
                         Place::Expiry(d) => d,
                     },
                     opens: needs.opens,
-                    exclusive: needs.exclusive,
                     creates_session: needs.creates_session,
                     may_fence: needs.may_fence,
+                    mutates_routes: needs.mutates_routes,
                     client: client(&w.client),
                     session: w.session,
                     connection: w.connection,
@@ -1414,9 +1482,9 @@ impl LifecycleQueue {
             .lifecycle_profiles()
             .map(|p| Flight {
                 opens: p.opens,
-                exclusive: p.exclusive,
                 creates_session: p.creates_session,
                 may_fence: p.may_fence,
+                mutates_routes: p.mutates_routes,
                 client: client(&Some(p.client_id)),
                 session: p.session,
                 connection: p.connection,

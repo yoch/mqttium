@@ -38,16 +38,20 @@ fn page(owner: &mut Owner) -> Input {
 }
 
 /// Lifecycle operations overlap for ever, each admitted before the one ahead
-/// is answered. The read starts beside them, and the Will goes after those in
-/// flight when its page came: no other joins them meanwhile.
+/// is answered. The read starts beside them. The Will goes after those that
+/// change the routes and were in flight when its page came: no other such one
+/// joins them meanwhile, and the openings go on.
 #[test]
 fn an_owed_will_goes_while_unrelated_opens_overlap() {
     let mut owner = world(64);
     let opened_by = open_session(&mut owner, 1, EXPIRY);
     let detached = detach_session(&mut owner, 1, opened_by);
+    let other = open_session(&mut owner, 4, EXPIRY);
+    subscribe(&mut owner, 1);
+    subscribe(&mut owner, 4);
     let first = persist(&apply(&mut owner, open_input(2, &[2], EXPIRY)));
     let page = page(&mut owner);
-    // The end of a session may move the routes.
+    // The end of a session with a subscription moves the routes.
     let second = persist(&apply(&mut owner, expire_input(1, opened_by, detached)));
     let _ = answer(&mut owner, first, committed(opened(2, EXPIRY, 0)));
     drain(&mut owner);
@@ -56,8 +60,9 @@ fn an_owed_will_goes_while_unrelated_opens_overlap() {
     };
     assert_eq!(need.wake, WakeCondition::ResultDelivered);
     // The adapter keeps the page as a packet that waits for the routes.
-    owner.set_lifecycle_barrier(true);
-    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_none());
+    owner.set_lifecycle_barrier(LifecycleBarrier::RouteChanges);
+    assert!(admitted(&mut owner, end_input(4, other)).is_none());
+    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_some());
     let _ = answer(&mut owner, second, committed(closed(1, 1)));
     let planned = apply(&mut owner, input);
     assert!(

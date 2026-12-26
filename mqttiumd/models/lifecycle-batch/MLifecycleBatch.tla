@@ -18,9 +18,14 @@ EXTENDS Integers, FiniteSets
  * counting the fresh opens in flight (an uncommitted expiry or close frees
  * nothing), and when the fenced ends plus the live operations that may leave
  * one fit their bound. Live takeovers, destructive clean starts and expired
- * replacements (XOpen) stay exclusive. The owner merges the route revision
+ * replacements (XOpen) are no exception. The owner merges the route revision
  * of an answer by its maximum and checks an answer's revision against the
  * revision it held when the operation was submitted.
+ *
+ * Every session here has subscriptions: its end, or its replacement, changes
+ * the routes (Changes). Only such an operation excludes a message or a
+ * subscription change that goes to the store; an open or a detachment starts
+ * beside them (models/lifecycle-gate).
  *
  * The store (the writer's group) takes the submitted operations in lane
  * order, a prefix at a time, and decides each member in order inside one
@@ -38,8 +43,11 @@ EXTENDS Integers, FiniteSets
  *                            or close as a free slot
  * - "OverwriteRevision"    : the route revision overwritten, not merged by max
  * - "NoFencedBound"        : the fenced-ends bound ignores the live ends
+ * - "ReplacementNotCounted": it ignores the live opens that replace a session
  * - "CurrentRevisionCheck" : an answer's revision checked against the owner's
  *                            current revision (the released check)
+ * - "FollowupNotHeld"      : the close that follows an open goes to the store
+ *                            beside a subscription change
  *
  * SpecProgress: the bounded-progress question. Due expiries are queued; each
  * runtime pass offers up to ExpiryPerPass of them first (the static input
@@ -48,7 +56,8 @@ EXTENDS Integers, FiniteSets
  *
  * The rule constants and the code that implements each (record 0069):
  * - BarrierOnRoute       : the drain barrier while a PUBLISH, SUBSCRIBE,
- *                          UNSUBSCRIBE or a Will is deferred
+ *                          UNSUBSCRIBE or a Will is deferred: no operation
+ *                          that changes the routes joins the live ones
  *                          (Runtime::route_admission_deferred);
  * - OpenReserve          : the places kept for opens
  *                          (LIFECYCLE_OPEN_RESERVE);
@@ -114,6 +123,10 @@ Ops == 1..(3 * MaxOps + 1)
 Status == {"none", "attached", "detached"}
 Kinds == {"Open", "XOpen", "Detach", "Close", "EndWill", "Expire"}
 EndKinds == {"Detach", "Close", "EndWill", "Expire"}
+OpenKinds == {"Open", "XOpen"}
+
+\* Whether an operation changes the routes. Released, all of them count.
+Changes(kind) == Design = "released" \/ kind \notin {"Open", "Detach"}
 
 Max(a, b) == IF a >= b THEN a ELSE b
 
@@ -203,14 +216,20 @@ TypeOK ==
 (* ---------------------------- admission ---------------------------- *)
 
 \* An operation that may leave a fenced end: an end, or an open whose close
-\* follow-up may be one (the follow-up joins without a new admission).
-MayFence(kind, od) == kind \in EndKinds \/ kind = "XOpen" \/ (kind = "Open" /\ od)
+\* follow-up may be one (the follow-up joins without a new admission): that of
+\* the session it opened, or, refused, that of the session it replaces.
+MayFence(kind, od) ==
+    \/ kind \in EndKinds
+    \/ kind = "XOpen" /\ Mutation # "ReplacementNotCounted"
+    \/ kind = "Open" /\ od
 
 \* Released: a batch-safe open is a fresh open or a non-destructive resume
 \* that cannot need a close follow-up.
 BatchSafe(kind, od) == kind = "Open" /\ ~od
 
 Removes(f) == f.kind \in {"Close", "Expire", "EndWill"}
+
+NoChangeIn(fl) == \A f \in fl : ~Changes(f.kind)
 
 \* The drain barrier is raised (Owner::set_lifecycle_barrier, set by the
 \* runtime before each lifecycle step): while a route admission waits for
@@ -234,7 +253,7 @@ Joins(fl, c, kind, creates, od, barrier) ==
             THEN Cardinality(fenced) + pending_ends < MaxFenced
             ELSE Cardinality(fenced) < MaxFenced
     IN
-    /\ ~sub_pending
+    /\ ~(sub_pending /\ Changes(kind))
     /\ no_fenced_end
     /\ fenced_room
     /\ IF Design = "released" THEN
@@ -246,20 +265,19 @@ Joins(fl, c, kind, creates, od, barrier) ==
              /\ (~creates \/ owned + pending_fresh < Capacity)
        ELSE
           \/ fl = {}
-          \/ /\ kind # "XOpen"
-             /\ \A f \in fl : f.kind # "XOpen"
-             /\ Cardinality(fl) < MaxConcurrent
+          \/ /\ Cardinality(fl) < MaxConcurrent
              /\ (Mutation = "NoDisjointness" \/ \A f \in fl : f.client # c)
              /\ (~creates \/ fits)
-             \* The drain barrier (BarrierRaised), and with BarrierOnOpen
-             \* while an open waits: nothing but that open joins a live
-             \* lifecycle: it empties.
-             /\ ~barrier
-             /\ (kind = "Open" \/ ~(BarrierOnOpen /\ open_waiting))
+             \* The drain barrier (BarrierRaised): nothing that changes the
+             \* routes joins. With BarrierOnOpen while an open waits, nothing
+             \* but that open joins a live lifecycle: it empties.
+             /\ ~(barrier /\ Changes(kind))
+             /\ (kind \in OpenKinds \/ ~(BarrierOnOpen /\ open_waiting))
              \* The places reserved for opens: operations other than opens
              \* take at most MaxConcurrent - OpenReserve of them.
-             /\ (kind = "Open"
-                 \/ Cardinality({ f \in fl : f.kind # "Open" }) < MaxConcurrent - OpenReserve)
+             /\ (kind \in OpenKinds
+                 \/ Cardinality({ f \in fl : f.kind \notin OpenKinds })
+                        < MaxConcurrent - OpenReserve)
 
 CanJoin(fl, c, kind, creates, od) == Joins(fl, c, kind, creates, od, BarrierRaised)
 
@@ -376,7 +394,11 @@ Run(S, failed, answered, st) ==
             rest == Run(S \ {f}, failed, answered, next)
         IN << rest[1] \cup {g}, rest[2] >>
 
-Eligible == { f \in flights : ~f.sent /\ f.durable = "none" }
+\* A close follow-up joins without an admission: its command stays with the
+\* owner while a subscription change is with the store (Owner::command_waits).
+Held(f) == Mutation # "FollowupNotHeld" /\ sub_pending /\ Changes(f.kind)
+
+Eligible == { f \in flights : ~f.sent /\ f.durable = "none" /\ ~Held(f) }
 
 \* A group commit of the prefix of the lane up to operation k. Without
 \* Faults, nothing fails and every answer arrives.
@@ -463,7 +485,12 @@ ApplyCore(f) ==
            new_rev == IF carries THEN merged ELSE orev
            checked == IF Design = "released" \/ Mutation = "CurrentRevisionCheck"
                       THEN f.rev >= orev ELSE f.rev >= f.rev_sub
-           close_followup == ok /\ f.kind = "Open" /\ f.od /\ f.closed
+           \* The transport of the open closed, or the refused open had closed
+           \* that of a session that ends with it
+           \* (Owner::followup_for_refused_takeover).
+           close_followup ==
+               \/ ok /\ f.kind = "Open" /\ f.od /\ f.closed
+               \/ ~ok /\ f.kind = "XOpen" /\ ostat[c] = "attached" /\ ood[c]
            fence_end == f.durable = "fenced" /\ f.kind \in EndKinds
            fu == NewFlight(c, "Close", FALSE, FALSE, FALSE, TRUE, next_op)
        IN
@@ -499,10 +526,9 @@ ReissueOf(e) ==
                    ELSE ostat[c] = "attached"
            others == fenced \ {e}
            joins ==
-               /\ ~sub_pending
+               /\ ~(sub_pending /\ Changes(e.kind))
                /\ IF Design = "released" THEN flights = {}
-                  ELSE /\ \A f \in flights : f.kind # "XOpen"
-                       /\ Cardinality(flights) < MaxConcurrent
+                  ELSE /\ Cardinality(flights) < MaxConcurrent
                        /\ \A f \in flights : f.client # c
        IN
        IF owed
@@ -521,10 +547,10 @@ Reissue == \E e \in fenced : ReissueOf(e)
 
 (* ----------------------- subscription change ----------------------- *)
 
-\* A SUBSCRIBE waits while a lifecycle flight is live; lifecycle admission
-\* waits while it is pending. It advances the route revision.
+\* A SUBSCRIBE waits while an operation that changes the routes is live, and
+\* such an operation waits while it is pending. It advances the route revision.
 SubscribeStart ==
-    /\ ~sub_done /\ ~sub_pending /\ flights = {}
+    /\ ~sub_done /\ ~sub_pending /\ NoChangeIn(flights)
     /\ sub_pending' = TRUE
     /\ UNCHANGED << store_vars, owner_vars, flights, fenced, next_op, sub_done >>
     /\ UNCHANGED progress_vars
@@ -597,10 +623,10 @@ Pass ==
 
 \* The held PUBLISH is tried when it arrives and again after each store
 \* answer the owner applies (the deferred packets are retried first after a
-\* result, Runtime::retry_deferred): it is admitted only with no lifecycle
-\* flight live and no subscription change pending.
+\* result, Runtime::retry_deferred): it is admitted only with no change of the
+\* routes live and no subscription change pending.
 \* With StoreFull the next one waits as soon as it goes.
-PublicationGoes(fl) == fl = {} /\ ~sub_pending
+PublicationGoes(fl) == NoChangeIn(fl) /\ ~sub_pending
 TryPublication(fl) ==
     pub_state' = IF PublicationGoes(fl) /\ ~StoreFull THEN "served" ELSE "waiting"
 
@@ -643,6 +669,7 @@ CapacityRespected ==
 AtMostOneFlightPerClient ==
     \A f1, f2 \in flights : (f1 # f2) => (f1.client # f2.client)
 
+\* The released design only.
 ExclusiveAlone ==
     (\E f \in flights : f.kind = "XOpen") => Cardinality(flights) = 1
 
@@ -669,7 +696,10 @@ NoContradictoryOutcome == ~contradiction
 
 FencedEndsBounded == Cardinality(fenced) <= MaxFenced
 
-RouteQuiescence == sub_pending => flights = {}
+\* A close follow-up may be live, but the store does not have it.
+RouteQuiescence ==
+    sub_pending =>
+        \A f \in flights : Changes(f.kind) => f.followup /\ ~f.sent
 
 \* Bounded progress: the open of the unrelated client is in a group commit
 \* within Bound group commits.
@@ -682,6 +712,9 @@ PublicationServedWithin == pub_waits <= PubBound
 \* Reachability witnesses (violated where they must be reachable).
 NeverMixedLifecycleGroup == ~mixed_group
 NeverFollowupGrouped == ~followup_grouped
+NeverReplacementBesideAnother ==
+    \A f \in flights : f.kind = "XOpen" => Cardinality(flights) = 1
+NeverBesideASubscription == sub_pending => flights = {}
 NeverRevisionsOutOfOrder == ~revs_out_of_order
 
 =============================================================================

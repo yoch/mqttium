@@ -8,7 +8,10 @@
 //! operations instead of a yes or no, and the receipts: one kept for opens,
 //! and those the rest of the traffic takes or gives back, the last of which
 //! no open takes. An operation that finds none waits, and those that open,
-//! or those that do not, go on past it.
+//! or those that do not, go on past it. The sessions of every other client have
+//! subscriptions: what ends one changes the routes, and waits for the
+//! subscription change with the store, or for another such operation while a
+//! packet waits. The others go on past it too.
 //!
 //! Every state reachable from the empty one within the depth is explored
 //! breadth first; the cycle search then looks for a reachable cycle, every
@@ -51,7 +54,7 @@ enum Rules {
 enum K {
     OpenFresh,
     OpenResume,
-    OpenExclusive,
+    OpenReplaces,
     Close,
     Expire,
 }
@@ -72,7 +75,7 @@ struct Op {
 
 impl Op {
     fn opens(&self) -> bool {
-        matches!(self.kind, K::OpenFresh | K::OpenResume | K::OpenExclusive)
+        matches!(self.kind, K::OpenFresh | K::OpenResume | K::OpenReplaces)
     }
     fn session(&self) -> Option<u8> {
         (self.kind != K::OpenFresh).then_some(self.client)
@@ -86,13 +89,16 @@ impl Op {
     fn key(&self) -> u64 {
         (u64::from(self.stamp) * 2 + u64::from(self.rank())) * 64 + u64::from(self.seq)
     }
+    fn mutates_routes(&self) -> bool {
+        matches!(self.kind, K::OpenReplaces | K::Close | K::Expire) && self.client.is_multiple_of(2)
+    }
     fn entry(&self) -> Entry<u8, u8, u8> {
         Entry {
             key: self.key(),
             opens: self.opens(),
-            exclusive: self.kind == K::OpenExclusive,
             creates_session: self.kind == K::OpenFresh,
-            may_fence: matches!(self.kind, K::OpenExclusive | K::Close | K::Expire),
+            may_fence: matches!(self.kind, K::OpenReplaces | K::Close | K::Expire),
+            mutates_routes: self.mutates_routes(),
             client: self.client,
             session: self.session(),
             connection: self.connection(),
@@ -123,6 +129,8 @@ struct D {
     live: Vec<Op>,
     route: bool,
     retry: bool,
+    /// A subscription change is with the store.
+    change: bool,
     room: u8,
     /// Receipts kept for opens, whatever the rest of the traffic takes.
     part: u8,
@@ -151,6 +159,8 @@ enum Ev {
     Refuse(u8),
     Route,
     Retry,
+    /// A subscription change goes to the store, or its answer comes.
+    Change,
     Room,
     /// Receipts taken or given back by operations of another kind.
     Receipts,
@@ -180,6 +190,7 @@ impl D {
             live: Vec::new(),
             route: false,
             retry: false,
+            change: false,
             room: 3,
             part: u8::from(rules != Rules::NoOpenPart),
             receipts: RECEIPTS,
@@ -187,6 +198,9 @@ impl D {
             cut: 0,
             hit: false,
         }
+    }
+    fn change_live(&self) -> bool {
+        self.live.iter().any(Op::mutates_routes)
     }
     /// The part of the opens that none of them holds.
     fn held(&self) -> u8 {
@@ -297,7 +311,7 @@ impl std::fmt::Display for D {
         };
         write!(
             f,
-            "closes=[{}] opens=[{}] unsettled=[{}] bg=[{}] parked=[{}] live=[{}] route={} retry={} room={} receipts={} bg_next={} cohort_bg={}",
+            "closes=[{}] opens=[{}] unsettled=[{}] bg=[{}] parked=[{}] live=[{}] route={} retry={} change={} room={} receipts={} bg_next={} cohort_bg={}",
             ops(&self.closes),
             ops(&self.opens),
             ops(&self.unsettled),
@@ -306,6 +320,7 @@ impl std::fmt::Display for D {
             ops(&self.live),
             self.route,
             self.retry,
+            self.change,
             self.room,
             self.receipts,
             self.turn.bg_next,
@@ -326,11 +341,16 @@ fn lacks_receipt(d: &D, op: &Op) -> bool {
     }
 }
 
+/// An operation that changes the routes, while what names them holds it.
+fn held(d: &D, op: &Op) -> bool {
+    op.mutates_routes() && (d.change || (d.route && d.change_live()))
+}
+
 /// `Owner::lifecycle_admits` (no fenced end in this model) with the
-/// persistence room, `taken` operations already stepped in this set (the
-/// barrier is for the first only), and the receipts.
+/// persistence room, `taken` operations already stepped in this set, and the
+/// receipts.
 fn owner_admits(d: &D, op: &Op, taken: usize) -> bool {
-    if usize::from(d.room) <= taken || lacks_receipt(d, op) {
+    if usize::from(d.room) <= taken || lacks_receipt(d, op) || held(d, op) {
         return false;
     }
     let e = op.entry();
@@ -341,11 +361,7 @@ fn owner_admits(d: &D, op: &Op, taken: usize) -> bool {
     if flights.is_empty() {
         return true;
     }
-    if e.exclusive
-        || flights.len() >= LIMITS.places
-        || flights.iter().any(|f| f.exclusive)
-        || (d.route && taken == 0)
-    {
+    if flights.len() >= LIMITS.places {
         return false;
     }
     if !e.opens
@@ -378,7 +394,10 @@ fn predecessor(d: &D, op: &Op) -> bool {
 }
 
 fn eligible(d: &D, op: &Op) -> bool {
-    !predecessor(d, op) && !d.live.iter().any(|f| f.shares(op)) && !lacks_receipt(d, op)
+    !predecessor(d, op)
+        && !d.live.iter().any(|f| f.shares(op))
+        && !lacks_receipt(d, op)
+        && !held(d, op)
 }
 
 fn needs_empty(d: &D, op: &Op) -> bool {
@@ -467,7 +486,10 @@ fn update(d: &mut D, target: &Op, f: impl Fn(&mut Op)) {
     }
 }
 
-fn check_admit(d: &D, op: &Op, taken: usize, first: bool) -> Result<(), Violation> {
+/// `d` as the owner sees it at the step of `op`, `taken` others of its set
+/// being admitted. A class may leave a place to an end of the other
+/// (`Limits::passes`).
+fn check_admit(d: &D, op: &Op, taken: usize, leaves: Option<Class>) -> Result<(), Violation> {
     let fail = |property, detail: String| Err(Violation { property, detail });
     if !owner_admits(d, op, taken) {
         return fail("safety: admitted what the owner refuses", format!("{op:?}"));
@@ -475,7 +497,7 @@ fn check_admit(d: &D, op: &Op, taken: usize, first: bool) -> Result<(), Violatio
     if predecessor(d, op) {
         return fail("causal order: a predecessor waits", format!("{op:?}"));
     }
-    if first && !d.live.is_empty() && other_waits(d) {
+    if taken == 0 && !d.live.is_empty() && other_waits(d) {
         return fail(
             "cohort closed: joined while the other class waits",
             format!("{op:?}"),
@@ -484,8 +506,9 @@ fn check_admit(d: &D, op: &Op, taken: usize, first: bool) -> Result<(), Violatio
     // Class order: no older eligible operation of its class that fits.
     let class = op.class();
     for o in eligible_of(d, class) {
+        let ends = d.live.iter().filter(|f| !f.opens()).count();
         let fits = o.opens()
-            || d.live.iter().filter(|f| !f.opens()).count() < LIMITS.places - LIMITS.open_reserve;
+            || ends + usize::from(leaves == Some(class)) < LIMITS.places - LIMITS.open_reserve;
         if o.key() < op.key() && class == Class::Interactive && fits {
             return fail(
                 "class order: an older eligible operation passed",
@@ -513,7 +536,7 @@ fn check_idle(d: &D, decision: &Planned) -> Result<(), Violation> {
     }
     // Work conservation, with its exemptions written down.
     let closed = !d.live.is_empty() && other_waits(d);
-    if closed || (d.live.is_empty() && d.retry) {
+    if closed || d.retry {
         return Ok(());
     }
     let order = [lead(d), other(lead(d))];
@@ -641,6 +664,7 @@ fn settle(mut d: D) -> Result<D, Violation> {
         let ext = External {
             route_deferred: d.route,
             route_retry_ready: d.retry,
+            changes_in_flight: d.change,
             persist_room: d.room > 0,
             room: usize::from(d.room),
             control_receipts: usize::from(d.receipts),
@@ -671,8 +695,14 @@ fn settle(mut d: D) -> Result<D, Violation> {
             usize::MAX
         };
         let partial = executed < ops.len();
+        let leads = lead(&d);
+        let other_ends = class_ops(&d, other(leads)).iter().any(|o| !o.opens());
+        let leaves = (d.live.is_empty() && other_ends).then_some(leads);
         for (taken, op) in ops.iter().take(executed).enumerate() {
-            check_admit(&d, op, taken, taken == 0)?;
+            // The barrier is for what joins without a plan.
+            let mut seen = d.clone();
+            seen.route &= taken == 0;
+            check_admit(&seen, op, taken, leaves)?;
             admit(&mut d, op)?;
         }
         if d.cut > 0 {
@@ -695,7 +725,7 @@ fn events(d: &D, clients: u8) -> Vec<Ev> {
     let interactive =
         d.closes.len() + d.opens.len() + d.parked.iter().filter(|o| o.kind != K::Expire).count();
     if interactive < QI {
-        for k in [K::OpenFresh, K::OpenResume, K::OpenExclusive] {
+        for k in [K::OpenFresh, K::OpenResume, K::OpenReplaces] {
             for c in 0..clients {
                 for g in 0..2 {
                     v.push(Ev::Open(k, c, g));
@@ -748,6 +778,9 @@ fn events(d: &D, clients: u8) -> Vec<Ev> {
         }
     }
     v.extend([Ev::Route, Ev::Retry, Ev::Room, Ev::Receipts]);
+    if !d.change_live() {
+        v.push(Ev::Change);
+    }
     v
 }
 
@@ -817,6 +850,7 @@ fn apply(mut d: D, ev: Ev, rules: Rules) -> D {
         Ev::Refuse(k) => d.cut = k + 1,
         Ev::Route => d.route = !d.route,
         Ev::Retry => d.retry = !d.retry,
+        Ev::Change => d.change = !d.change,
         Ev::Room => d.room = (d.room + 1) % 4,
         Ev::Receipts => d.receipts = (d.receipts + 1) % (RECEIPTS + 1),
     }

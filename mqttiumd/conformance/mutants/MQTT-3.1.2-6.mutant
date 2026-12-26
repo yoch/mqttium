@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
-index 61b714eb..0afbc910 100644
+index efd628cf8..ea6973536 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
-@@ -259,6 +259,14 @@ impl Owner {
+@@ -1208,6 +1208,14 @@ impl Owner {
              return Err(IMPOSSIBLE);
          }
          let creates_session = known.is_none();
@@ -14,6 +14,6 @@ index 61b714eb..0afbc910 100644
 +            })?;
 +            return Ok(super::Change::Nothing);
 +        }
-         let non_destructive_resume = known.is_some_and(|s| {
-             !clean_start
-                 && s.connection.is_none()
+         // The fenced end of the session this CONNECT names is decided
+         // first: the old Will disposition precedes any successor.
+         if self.fenced_ends_full() || known.is_some_and(|s| self.end_fenced(s.id)) {

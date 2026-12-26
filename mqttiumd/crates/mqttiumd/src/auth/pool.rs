@@ -79,7 +79,9 @@ pub struct Job<V> {
     /// user name, 64 KiB at most, is freed with the job.
     pub user: Weak<str>,
     pub password: Weak<Zeroizing<Vec<u8>>>,
-    /// The CONNECT deadline: past it the job is dropped unhashed.
+    /// When it was given to the pool, and the CONNECT deadline: past it the job
+    /// is dropped unhashed.
+    pub since: Instant,
     pub deadline: Instant,
     /// Set by the coordinator when the connection has gone.
     pub cancel: Arc<AtomicBool>,
@@ -329,8 +331,7 @@ impl Pace {
     /// of the thread slows those it falls on, not the next ones. Judged from
     /// the second question and a sixty-fourth of the work on: that is what a
     /// check too late costs.
-    fn ends_after(&mut self, deadline: Instant, done: u32, all: u32) -> bool {
-        let now = crate::mono::now();
+    fn ends_after(&mut self, now: Instant, deadline: Instant, done: u32, all: u32) -> bool {
         let first = self.done == 0;
         let took = now.saturating_duration_since(self.asked);
         self.fastest = self.fastest.min(took / (done - self.done).max(1));
@@ -367,10 +368,12 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
             }
         };
         let begun = crate::mono::now();
+        crate::gaps::nothing_before(begun);
+        let deadline = || crate::gaps::judged_at(job.since, job.deadline);
         let (Some(user), Some(password), false) = (
             job.user.upgrade(),
             job.password.upgrade(),
-            job.cancel.load(Ordering::Acquire) || begun >= job.deadline,
+            job.cancel.load(Ordering::Acquire) || begun >= deadline(),
         ) else {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -379,8 +382,10 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
         // slow for the time left: it stops.
         let pace = RefCell::new(Pace::new(begun));
         let stop = |done, all| {
+            let now = crate::mono::now();
+            crate::gaps::look(now);
             job.cancel.load(Ordering::Acquire)
-                || pace.borrow_mut().ends_after(job.deadline, done, all)
+                || pace.borrow_mut().ends_after(now, deadline(), done, all)
         };
         #[cfg(test)]
         shared.progress.0.fetch_add(1, Ordering::AcqRel);

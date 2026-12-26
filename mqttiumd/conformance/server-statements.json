@@ -4884,23 +4884,48 @@
         "id": "MQTT-6.0.0-1",
         "feature": "websocket",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "the_packets_stand_anywhere_in_the_frames",
+            "assertion": "websocket-packets-in-binary-frames"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "a_text_frame_ends_the_connection",
+            "assertion": "websocket-text-frame-closes"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "a_websocket_client_and_another_one_talk"
+          }
         ],
-        "note": "Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "code": [
+          "mqttiumd/crates/mqttiumd/src/net/ws/frame.rs:begins"
+        ],
+        "note": "On a listener with `protocol websockets`: every packet that the client reads comes in a frame of opcode 2, over TCP and TLS, and a text frame that holds a whole PINGREQ is answered by a Close 1003 and the end of the connection, without a PINGRESP."
       },
       {
         "id": "MQTT-6.0.0-2",
         "feature": "websocket",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "the_packets_stand_anywhere_in_the_frames",
+            "assertion": "websocket-packets-across-frames"
+          }
         ],
-        "note": "Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "code": [
+          "mqttiumd/crates/mqttiumd/src/net/ws.rs:fill"
+        ],
+        "note": "A CONNECT in three frames of one message with a Ping among them, then three PUBLISH packets in two frames, cut at each place in turn: all are answered or delivered, in order."
       },
       {
         "id": "MQTT-6.0.0-3",
@@ -4914,12 +4939,24 @@
         "id": "MQTT-6.0.0-4",
         "feature": "websocket",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "the_subprotocol_is_mqtt",
+            "assertion": "websocket-subprotocol-mqtt"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "a_listener_refuses_what_it_does_not_serve"
+          }
         ],
-        "note": "Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "code": [
+          "mqttiumd/crates/mqttiumd/src/net/ws/handshake.rs:grant"
+        ],
+        "note": "A request that offers `mqtt`, alone, before or behind other names, is answered 101 with `Sec-WebSocket-Protocol: mqtt` and no other name, and serves the client; one that offers `mqttv3.1` alone, or nothing, is answered 400 and no name is selected."
       }
     ],
     "3.1.1": [
@@ -7619,23 +7656,48 @@
         "id": "MQTT-6.0.0-1",
         "feature": "websocket",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "legacy_packets_stand_anywhere_in_the_frames",
+            "assertion": "websocket-packets-in-binary-frames"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "a_text_frame_ends_a_legacy_connection",
+            "assertion": "websocket-text-frame-closes"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "a_websocket_client_and_another_one_talk"
+          }
         ],
-        "note": "Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "code": [
+          "mqttiumd/crates/mqttiumd/src/net/ws/frame.rs:begins"
+        ],
+        "note": "On a listener with `protocol websockets`: every packet that the client reads comes in a frame of opcode 2, over TCP and TLS, and a text frame that holds a whole PINGREQ is answered by a Close 1003 and the end of the connection, without a PINGRESP."
       },
       {
         "id": "MQTT-6.0.0-2",
         "feature": "websocket",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "legacy_packets_stand_anywhere_in_the_frames",
+            "assertion": "websocket-packets-across-frames"
+          }
         ],
-        "note": "Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "code": [
+          "mqttiumd/crates/mqttiumd/src/net/ws.rs:fill"
+        ],
+        "note": "A CONNECT in three frames of one message with a Ping among them, then three PUBLISH packets in two frames, cut at each place in turn: all are answered or delivered, in order."
       },
       {
         "id": "MQTT-6.0.0-3",
@@ -7649,12 +7711,24 @@
         "id": "MQTT-6.0.0-4",
         "feature": "websocket",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "the_subprotocol_of_a_legacy_client_is_mqtt",
+            "assertion": "websocket-subprotocol-mqtt"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "a_listener_refuses_what_it_does_not_serve"
+          }
         ],
-        "note": "Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "code": [
+          "mqttiumd/crates/mqttiumd/src/net/ws/handshake.rs:grant"
+        ],
+        "note": "A request that offers `mqtt`, alone, before or behind other names, is answered 101 with `Sec-WebSocket-Protocol: mqtt` and no other name, and serves the client; one that offers `mqttv3.1` alone, or nothing, is answered 400 and no name is selected."
       },
       {
         "id": "MQTT-7.0.0-1",

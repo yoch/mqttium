@@ -175,7 +175,7 @@ fn the_last_pubrec_wakes_the_first_in_the_line() {
         let mut burst: Vec<u8> = (1..=LAST).flat_map(|id| message(2, id, 1)).collect();
         burst.extend(message(2, OVER, 45_000));
         holder.write_all(&burst).unwrap();
-        until_read(|| runtime.peers[&holds].io.held_input() > 45_000);
+        until_read(|| runtime.peers[&holds].io.whole_input() > 45_000);
         waiter.write_all(&message(1, 1, 40_000)).unwrap();
         until_read(|| room.is_short());
         assert!(runtime.peers[&waits].io.held_input() < 40_000);
@@ -213,7 +213,7 @@ fn an_answer_that_cannot_leave_wakes_the_first_in_the_line() {
                 .collect();
             burst.extend(message(1, OVER, 45_000));
             holder.write_all(&burst).unwrap();
-            until_read(|| runtime.peers[&holds].io.held_input() > 45_000);
+            until_read(|| runtime.peers[&holds].io.whole_input() > 45_000);
             waiter.write_all(&message(1, 1, 40_000)).unwrap();
             until_read(|| room.is_short());
             assert_eq!(served_frame(runtime, &mut waiter), (0x40, vec![0, 1]));
@@ -283,7 +283,7 @@ fn an_output_that_becomes_full_wakes_the_first_in_the_line() {
         holder.write_all(&message(1, 1, 1)).unwrap();
         until(runtime, |r| r.peers[&holds].blocked_output().is_some());
         holder.write_all(&message(1, 2, 45_000)).unwrap();
-        until_read(|| runtime.peers[&holds].io.held_input() > 45_000);
+        until_read(|| runtime.peers[&holds].io.whole_input() > 45_000);
         waiter.write_all(&message(1, 1, 40_000)).unwrap();
         until_read(|| room.is_short());
         assert!(runtime.peers[&waits].io.held_input() < 40_000);

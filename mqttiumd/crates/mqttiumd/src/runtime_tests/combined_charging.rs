@@ -1,6 +1,6 @@
 //! The reservations made before a request is emitted, at their limits
 //! together: the Persist permits of lifecycle `Persist`s
-//! (`permits::Pool::Persist`, sixteen), the business places of the writer's
+//! (`permits::Pool::Persist`), the business places of the writer's
 //! reply storage (`reply_room`) and the room for the stored messages, which
 //! a read takes with its page permit (`Pool::Page`). Each was brought to its
 //! limit alone (`reply_permits`, `business_room`, `page_admission`); here all
@@ -64,7 +64,7 @@ const ROOM: usize = READS;
 const RELEASES: [u8; ROOM + 1] = [21, 22, 23];
 /// The session commands whose answers hold every Persist permit: an end, for
 /// which the Will waits, and opens.
-const COMMANDS: usize = 16;
+const COMMANDS: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
 
 /// Runs `test` on `mode`'s writer, with sixteen bytes for the stored
 /// messages, `READS` reads of work admitted at once, and a reply storage of
@@ -182,7 +182,7 @@ fn box_kinds(runtime: &Runtime<'_>) -> Vec<String> {
 /// A business connection brings `ROOM + 1` QoS 2 exchanges to PUBREC (a
 /// publication would wait behind the lifecycle operations below: the
 /// core's route barrier). The Will of a lost connection is read and its
-/// page held back; sixteen opens whose answers the core refuses
+/// page held back; opens whose answers the core refuses
 /// (`REFUSED`) take every Persist permit, then the Will's page is taken
 /// up behind them: its `Persist` waits for a permit. The reply storage is
 /// brought to `ROOM` business places. A connection whose output queue is
@@ -198,6 +198,11 @@ fn box_kinds(runtime: &Runtime<'_>) -> Vec<String> {
 /// acknowledging what it receives.
 fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
     with_mode(mode, |runtime| {
+        // Room for the connections of all the session commands.
+        runtime.set_limits(Limits {
+            connections: 2 * COMMANDS,
+            ..runtime.limits
+        });
         let (a, _a_client) = subscriber(runtime, b"combined-a", 8, SessionExpiry::Never, b'a');
         let mut readers = Vec::new();
         for id in [&b"combined-b1"[..], b"combined-b2", b"combined-b3"] {
@@ -267,7 +272,7 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             NonZeroU32::new(65_536).unwrap(),
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
-        // The Persist limit: sixteen session commands, their answers refused.
+        // The Persist limit: session commands, their answers refused.
         runtime.force_result_slots = Some(refused_result);
         REFUSED.with(|r| r.set(true));
         runtime.close(ending, "test_close").unwrap();

@@ -5,6 +5,8 @@
 //! then a commit, then a reopen of the same store. A Will on loss is
 //! published once (MQTT-3.1.2-8); a normal DISCONNECT publishes none
 //! (MQTT-3.14.4-3), before the reopen and after it.
+use super::will_behind_subscription::beside_endless_subscriptions;
+use super::will_beside_session_ends::receiver;
 use super::*;
 use mqttiumd_contract::outcome::RejectReason;
 
@@ -231,42 +233,23 @@ fn a_fenced_detach_is_issued_again_instead_of_stopping_the_broker() {
     });
 }
 
-/// A fenced Detach whose retry waits for an unrelated SUBSCRIBE to finish
-/// is not retried ahead of the result that finishes it. The retry is due on
-/// the control lane, the SUBSCRIBE's committed result waits on the ordinary
-/// lane: one drain applies the result, whatever the retry answers, and the
-/// Detach then commits. Selecting the retry for every step of the pass, and
-/// again in the next, would leave the result unapplied for ever.
+/// The end of a session with subscriptions, fenced, whose retry waits for an
+/// unrelated SUBSCRIBE to finish is not retried ahead of the result that
+/// finishes it. The retry is due on the control lane, the SUBSCRIBE's committed
+/// result waits on the ordinary lane: one drain applies the result, whatever
+/// the retry answers, and the end then commits. Selecting the retry for every
+/// step of the pass, and again in the next, would leave the result unapplied
+/// for ever.
 #[test]
-fn a_fenced_detach_retry_leaves_its_turn_to_the_result_it_waits_for() {
+fn a_fenced_end_retry_leaves_its_turn_to_the_result_it_waits_for() {
     with_runtime(128, |runtime, directory| {
-        let (generation, mut client) = peer(runtime);
-        let mut connect = connect_packet(b"fenced-detach-waits");
-        connect.expiry = SessionExpiry::After(60);
-        runtime.connect(generation, connect).unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        read_frame(&mut client);
         let (other, mut other_client) = peer(runtime);
         runtime
-            .connect(other, connect_packet(b"fenced-detach-other"))
+            .connect(other, connect_packet(b"fenced-end-other"))
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut other_client);
-        let cached = runtime.sessions[b"fenced-detach-waits".as_slice()].clone();
-        let observed_at = runtime.session_now().unwrap();
-        step(
-            runtime,
-            Input::DetachSession {
-                connection: ConnectionKey {
-                    session: cached.id,
-                    generation,
-                },
-                opened_by: cached.opened_by,
-                expiry: SessionExpiry::After(60),
-                observed_at,
-            },
-        );
-        fence_pending_end(runtime);
+        let session = fenced_with_subscriptions(runtime);
         // The unrelated SUBSCRIBE reaches the store; its committed result
         // is collected on the ordinary lane, not applied.
         runtime
@@ -315,13 +298,38 @@ fn a_fenced_detach_retry_leaves_its_turn_to_the_result_it_waits_for() {
         until(runtime, |r| !r.owner.session_status().lifecycle_pending);
         let durable =
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
-        let detached = durable.sessions[&cached.id]
-            .detached
-            .expect("the session is detached");
-        assert_eq!(
-            Some(detached.deadline),
-            SessionExpiry::After(60).deadline(observed_at)
-        );
+        assert!(!durable.sessions.contains_key(&session), "it has ended");
         assert_eq!(served_frame(runtime, &mut other_client).0, 0x90);
     });
+}
+
+/// A session with subscriptions whose end was fenced, and is kept.
+pub(super) fn fenced_with_subscriptions(runtime: &mut Runtime<'_>) -> SessionId {
+    let (leaving, _client) = receiver(runtime, b"leaving");
+    let session = runtime.sessions[b"leaving".as_slice()].id;
+    runtime.hold_effects = true;
+    runtime.close(leaving, "test_close").unwrap();
+    until(runtime, |r| r.owner.lifecycle_count() == 1);
+    fence_pending_end(runtime);
+    runtime.hold_effects = false;
+    session
+}
+
+/// The end of a session with subscriptions was fenced. It goes again when its
+/// time has come, among clients that subscribe without pause.
+#[test]
+fn a_fenced_end_with_subscriptions_goes_again_while_clients_subscribe() {
+    beside_endless_subscriptions(
+        fenced_with_subscriptions,
+        |runtime, _| {
+            let token = runtime
+                .timers
+                .keys()
+                .find(|token| runtime.owner.lifecycle_deadline_is_live(*token))
+                .expect("fenced_session_end_forgotten");
+            let now = LogicalTime::new(0);
+            runtime.queue(Input::Deadline { token, now }).unwrap();
+        },
+        |runtime, _| !runtime.owner.session_status().lifecycle_pending,
+    );
 }

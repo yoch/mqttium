@@ -4,11 +4,13 @@
 //! the client sees a clean close, not an unexpected end of stream.
 //!
 //! A real executable with its TLS listener and credentials made by the
-//! repository's demonstration PKI (`preview/demo-pki.py`, which runs
+//! repository's demonstration PKI (`tests/pki/demo-pki.py`, which runs
 //! `openssl`).
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -41,7 +43,7 @@ impl Broker {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let pki = dir.join("pki");
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
         let made = Command::new("python3")
             .arg(&script)
             .arg(&pki)
@@ -508,7 +510,9 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_clos
     send(&mut subscriber, &subscribe(b"atelier/+"));
     let (first, body) = read_packet(&mut subscriber);
     assert_eq!((first, body.last()), (0x90, Some(&1)), "SUBACK");
-    let opened = broker.opened();
+    let opened = recorded::recorded("the connections", || {
+        Some(broker.opened()).filter(|opened| !opened.is_empty())
+    });
     assert_eq!(opened.len(), 1, "set-up: one connection");
     let slow = opened[0].clone();
     let socket = TcpStream::connect(broker.addr).unwrap();

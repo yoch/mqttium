@@ -10,6 +10,7 @@ const BOUNDS: Bounds = Bounds {
     max_topic: 1024,
     max_filters: 16_384,
     max_payload: 32768,
+    bridge: false,
 };
 
 #[test]

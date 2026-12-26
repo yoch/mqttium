@@ -1,5 +1,6 @@
 //! The journal's outputs other than its file: standard output, standard
-//! error, and the local syslog socket (`log_dest stdout|stderr|syslog`).
+//! error, the local syslog socket, and the topics under `$SYS/broker/log`
+//! (`log_dest stdout|stderr|syslog|topic`).
 //!
 //! A record is handed to a bounded queue of [`QUEUE_LINES`] lines with a
 //! `try_send`: the caller never waits for a reader, and asks for no
@@ -10,6 +11,9 @@
 //! `events_dropped` record, at most once per [`ANNOUNCE_INTERVAL`] per sink
 //! (a reader that closed its end fails every write). A reader that never
 //! reads therefore costs the broker one failed `try_send` per record.
+//!
+//! The topics have no thread: the coordinator, which gives their messages to
+//! the clients, drains their queue ([`ForTopics`]).
 use std::io::{self, Write};
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
@@ -17,6 +21,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::signals::Request;
 // Loom's atomics under `cfg(all(loom, test))` (ADR 0072).
 use crate::sync::{AtomicU64, Ordering};
 
@@ -48,6 +53,8 @@ pub enum Target {
         socket: PathBuf,
         facility: u8,
     },
+    /// The clients that subscribe to `$SYS/broker/log/...`.
+    Topic,
 }
 
 impl Target {
@@ -58,6 +65,7 @@ impl Target {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
             Self::Syslog { .. } => "syslog",
+            Self::Topic => "topic",
         }
     }
 
@@ -72,9 +80,16 @@ impl Target {
 }
 
 /// One queued record: its syslog severity and its line, newline included.
-struct Queued {
-    severity: u8,
-    line: Vec<u8>,
+pub(crate) struct Queued {
+    pub(crate) severity: u8,
+    pub(crate) line: Vec<u8>,
+}
+
+/// The records of `log_dest topic`, for the coordinator.
+pub(crate) struct ForTopics {
+    pub(crate) lines: Receiver<Queued>,
+    /// Raised once one is there.
+    pub(crate) some: Request,
 }
 
 /// The counts a sink shares with its thread.
@@ -133,6 +148,8 @@ pub(crate) struct Sink {
     /// Disconnected when the thread has written everything and ended.
     /// Behind a lock only to make the sink `Sync`: `close` alone reads it.
     done: Mutex<Receiver<()>>,
+    /// Those of the topics: `ForTopics::some`.
+    for_topics: Option<Request>,
 }
 
 impl Sink {
@@ -145,6 +162,33 @@ impl Sink {
     #[cfg(test)]
     pub(crate) fn to_writer(name: &'static str, writer: Box<dyn Write + Send>) -> io::Result<Self> {
         Self::spawn_output(name, Output::Stream(writer))
+    }
+
+    /// That of the topics, and what is given to it.
+    pub(crate) fn for_topics() -> (Self, ForTopics) {
+        let (sender, lines) = std::sync::mpsc::sync_channel(QUEUE_LINES);
+        let some = Request::default();
+        let sink = Self {
+            name: Target::Topic.name(),
+            sender: Some(sender),
+            counts: Arc::default(),
+            // It has no thread to wait for.
+            done: Mutex::new(std::sync::mpsc::channel().1),
+            for_topics: Some(some.clone()),
+        };
+        (sink, ForTopics { lines, some })
+    }
+
+    /// Whether only clients read it.
+    pub(crate) fn is_for_topics(&self) -> bool {
+        self.for_topics.is_some()
+    }
+
+    /// Whether the records of `kind` go there. The topics have those of the
+    /// broker's life (`super::is_of_the_broker`): a message sent to a client
+    /// that reads them would make another record otherwise, without end.
+    pub(crate) fn takes(&self, kind: &str) -> bool {
+        !self.is_for_topics() || super::is_of_the_broker(kind)
     }
 
     fn spawn_output(name: &'static str, mut output: Output) -> io::Result<Self> {
@@ -164,6 +208,7 @@ impl Sink {
             sender: Some(sender),
             counts,
             done: Mutex::new(done),
+            for_topics: None,
         })
     }
 
@@ -181,7 +226,14 @@ impl Sink {
         };
         match sender.try_send(Queued { severity, line }) {
             // The queue had room: the thread wrote since the drops.
-            Ok(()) => self.counts.resume(),
+            Ok(()) => {
+                self.counts.resume();
+                if let Some(some) = &self.for_topics {
+                    some.raise();
+                }
+            }
+            // The run has ended: nobody publishes the last records.
+            Err(TrySendError::Disconnected(_)) if self.is_for_topics() => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => self.counts.drop_one(),
         }
     }
@@ -273,6 +325,7 @@ impl Output {
             Target::Stdout => Self::Stream(Box::new(io::stdout())),
             Target::Stderr => Self::Stream(Box::new(io::stderr())),
             Target::Syslog { socket, facility } => Self::Syslog(Syslog::new(socket, facility)),
+            Target::Topic => unreachable!("it has no thread"),
         }
     }
 

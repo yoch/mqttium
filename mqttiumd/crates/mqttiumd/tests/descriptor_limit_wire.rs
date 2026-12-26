@@ -271,13 +271,13 @@ fn a_low_soft_limit_is_raised_for_the_configured_connections() {
     if hard_limit() < CONFIGURED + 41 {
         return;
     }
-    let broker = Broker::start(&dir, "ulimit -S -n 6", "persistence false\n");
+    let mut broker = Broker::start(&dir, "ulimit -S -n 6", "persistence false\n");
     assert!(
         broker.soft_limit() >= CONFIGURED + 20,
         "{}",
         broker.soft_limit()
     );
-    let ready = &broker.records("ready")[0];
+    let ready = broker.wait_for("ready");
     assert_eq!(ready["details"]["max_connections"], CONFIGURED);
     assert!(broker.records("startup_warning").is_empty());
     let mut clients: Vec<_> = (0..16)

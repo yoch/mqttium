@@ -11,7 +11,8 @@
 //!   earliest entry of the connection-deadline index (`PeerDeadlines`:
 //!   every entry goes in through `PeerDeadlines::push`), the
 //!   counters summary (`counters_due`, written only by
-//!   `Runtime::counters_at`) and the earliest pending count of copies the queue
+//!   `Runtime::counters_at`), the next word to the watchdog (`alive_due`,
+//!   written when it is said) and the earliest pending count of copies the queue
 //!   bound dropped (`QueueDroppedJournal::due`, written only with the
 //!   counts, by `Runtime::write_queue_dropped`);
 //! - the part computed from several of the coordinator's fields, kept
@@ -33,12 +34,13 @@
 //!   projection of the session clock onto the coordinator's, which a
 //!   suspend moves), the tick and the boot-time timer's fallback
 //!   (`tick_bound`, relative to `now`; the timer's task ends on its own
-//!   thread), the Will discovery (the owner's Will inventory, changed
-//!   inside its steps), the direct store's snapshot (its dirty flag,
-//!   changed by every mutation of the store) and whether an empty sweep
-//!   is skipped (the owner's and the store's expiring messages; the
-//!   threaded writer's flag changes under the coordinator). Each costs a
-//!   few loads when it owes nothing.
+//!   thread), the topics of the broker (whether a client subscribes to
+//!   them) and the Will discovery (the owner's Will inventory), both
+//!   changed inside the owner's steps, the direct store's snapshot (its
+//!   dirty flag, changed by every mutation of the store) and whether an
+//!   empty sweep is skipped (the owner's and the store's expiring
+//!   messages; the threaded writer's flag changes under the coordinator).
+//!   Each costs a few loads when it owes nothing.
 //!
 //! A test build and the `test-hooks` feature compute the whole bound
 //! again at every wait, from every source (the core timers by a scan of
@@ -96,6 +98,9 @@ deadline_sources! {
     PeerDeadlines => "peers",
     /// The counters summary (`Runtime::counters_due`).
     CountersSummary => "counters",
+    /// The next word to the service manager's watchdog
+    /// (`Runtime::alive_due`).
+    Watchdog => "watchdog",
     /// The counts of copies the queue bound dropped
     /// (`QueueDroppedJournal::due`).
     QueueDropped => "queue-dropped",
@@ -107,6 +112,9 @@ deadline_sources! {
     /// The next look for the room that a read of stored work waits for
     /// (`RoomWatch::due`).
     PageRoom => "page-room",
+    /// The next reading of the broker's own topics, while a client subscribes
+    /// to them (`Runtime::sys_topics_due`).
+    SysTopics => "sys-topics",
     /// Receipt maintenance (`Runtime::maintenance_due`).
     Maintenance => "maintenance",
     /// The Will discovery (`Runtime::will_discovery_due`).
@@ -131,10 +139,12 @@ impl DeadlineSource {
             Self::CoreTimers
             | Self::PeerDeadlines
             | Self::CountersSummary
+            | Self::Watchdog
             | Self::QueueDropped
             | Self::SessionExpiry
             | Self::Tick
-            | Self::PageRoom => false,
+            | Self::PageRoom
+            | Self::SysTopics => false,
             Self::Maintenance
             | Self::WillDiscovery
             | Self::WillBarrier
@@ -284,10 +294,12 @@ pub(super) struct HotBound {
     core_timers: Option<Instant>,
     peer_deadlines: Option<Instant>,
     counters_summary: Option<Instant>,
+    watchdog: Option<Instant>,
     queue_dropped: Option<Instant>,
     session_expiry: Option<Instant>,
     tick: Option<Instant>,
     page_room: Option<Instant>,
+    sys_topics: Option<Instant>,
     scalars: HotScalars,
 }
 
@@ -330,10 +342,12 @@ impl HotBound {
             core_timers,
             peer_deadlines,
             counters_summary,
+            watchdog,
             queue_dropped,
             session_expiry,
             tick,
             page_room,
+            sys_topics,
             scalars,
         } = self;
         earliest(
@@ -344,7 +358,7 @@ impl HotBound {
                 ),
                 earliest(session_expiry, scalars.earliest()),
             ),
-            earliest(tick, page_room),
+            earliest(earliest(tick, page_room), earliest(sys_topics, watchdog)),
         )
     }
 
@@ -357,10 +371,12 @@ impl HotBound {
             DeadlineSource::CoreTimers => self.core_timers,
             DeadlineSource::PeerDeadlines => self.peer_deadlines,
             DeadlineSource::CountersSummary => self.counters_summary,
+            DeadlineSource::Watchdog => self.watchdog,
             DeadlineSource::QueueDropped => self.queue_dropped,
             DeadlineSource::SessionExpiry => self.session_expiry,
             DeadlineSource::Tick => self.tick,
             DeadlineSource::PageRoom => self.page_room,
+            DeadlineSource::SysTopics => self.sys_topics,
             DeadlineSource::Maintenance => scalars.maintenance,
             DeadlineSource::WillDiscovery => scalars.will_discovery,
             DeadlineSource::WillBarrier => scalars.kept,
@@ -421,21 +437,29 @@ impl Runtime<'_> {
         LIVE_READS.with(|reads| reads.set(Some((sessions, tick))));
         let hot = HotBound {
             core_timers: read_source(DeadlineSource::CoreTimers, self.timers_due(now)),
-            peer_deadlines: read_source(
-                DeadlineSource::PeerDeadlines,
-                self.peer_deadlines.earliest(),
-            ),
+            peer_deadlines: read_source(DeadlineSource::PeerDeadlines, self.peer_wait_until(now)),
             counters_summary: read_source(DeadlineSource::CountersSummary, self.counters_due.get()),
+            watchdog: read_source(DeadlineSource::Watchdog, self.alive_due.get()),
             queue_dropped: read_source(DeadlineSource::QueueDropped, self.queue_dropped.due.get()),
             session_expiry: read_source(DeadlineSource::SessionExpiry, sessions),
             tick: read_source(DeadlineSource::Tick, tick),
             page_room: read_source(DeadlineSource::PageRoom, self.room.due(&self.read_line)),
+            sys_topics: read_source(DeadlineSource::SysTopics, self.sys_topics_due()),
             scalars,
         };
         let bound = hot.earliest();
         #[cfg(any(test, feature = "test-hooks"))]
         self.check_wait_bound(now, bound, &hot);
         bound
+    }
+
+    /// Until when a wait at `now` may last for the connections' deadlines:
+    /// it ends early enough to see a stop of the broker before the next one
+    /// (`gaps::sleep_until`).
+    #[inline]
+    fn peer_wait_until(&self, now: Instant) -> Option<Instant> {
+        let next = self.peer_deadlines.earliest()?;
+        Some(crate::gaps::sleep_until(next, now))
     }
 
     /// The instant `source` owes after a pass at `now`, read again from
@@ -455,12 +479,14 @@ impl Runtime<'_> {
                 .iter()
                 .next()
                 .and_then(|(_, earliest)| self.timers_due_from(earliest, now)),
-            DeadlineSource::PeerDeadlines => self.peer_deadlines.earliest(),
+            DeadlineSource::PeerDeadlines => self.peer_wait_until(now),
             DeadlineSource::CountersSummary => self.counters_due.get(),
+            DeadlineSource::Watchdog => self.alive_due.get(),
             DeadlineSource::QueueDropped => self.queue_dropped.due_recomputed(),
             DeadlineSource::SessionExpiry => self.session_wait_until(now),
             DeadlineSource::Tick => self.tick_bound(now),
             DeadlineSource::PageRoom => self.room.due(&self.read_line),
+            DeadlineSource::SysTopics => self.sys_topics_due(),
             DeadlineSource::Maintenance => self.maintenance_due(now),
             DeadlineSource::WillDiscovery => self.will_discovery_due(),
             DeadlineSource::WillBarrier => self.will_barrier_due(now),

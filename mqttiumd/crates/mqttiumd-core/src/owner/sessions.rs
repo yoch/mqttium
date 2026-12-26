@@ -20,14 +20,17 @@ pub struct SessionStatus {
     pub lifecycle_pending: bool,
 }
 
-/// Maximum distinct non-destructive session openings admitted concurrently.
-pub const MAX_CONCURRENT_SESSION_OPENS: usize = 16;
+/// The session commands under way at once, and the ends that a refused
+/// attempt left to be issued again. A place is given back with the answer of
+/// the store: they serve the commit under way and the one that forms behind
+/// it, sixteen commands for each.
+pub const MAX_CONCURRENT_SESSION_OPENS: usize = 32;
 
 /// Places of the live lifecycle flights kept for session opens (ADR 0069):
 /// detachments, closes, Will ends and expiries take at most
 /// `MAX_CONCURRENT_SESSION_OPENS - LIFECYCLE_OPEN_RESERVE` of them, so that
 /// a mass expiry leaves an unrelated CONNECT a place in its next group.
-pub const LIFECYCLE_OPEN_RESERVE: usize = 4;
+pub const LIFECYCLE_OPEN_RESERVE: usize = 8;
 
 /// Prompt resolutions of session opens that may be unanswered at a time
 /// (ADR 0071). A failed group of opens would otherwise ask the store for as
@@ -118,13 +121,27 @@ pub struct LifecycleProfile {
     pub connection: Option<ConnectionGeneration>,
     /// A session open, of any form.
     pub opens: bool,
-    /// A live takeover, a destructive clean start or an expired
-    /// replacement: it runs alone.
-    pub exclusive: bool,
     /// A fresh open: it needs a place among the sessions.
     pub creates_session: bool,
     /// It may leave a fenced end.
     pub may_fence: bool,
+    /// It ends a session that has subscriptions. While a subscription change
+    /// has no last answer, or while a packet that names the routes waits and
+    /// another such operation is live, it does not start.
+    pub mutates_routes: bool,
+}
+
+/// What nothing joins, or not all, of a live lifecycle
+/// (`Owner::set_lifecycle_barrier`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LifecycleBarrier {
+    /// Any operation may join.
+    #[default]
+    Down,
+    /// Those that change the routes do not join one another.
+    RouteChanges,
+    /// None joins.
+    Raised,
 }
 
 /// What bounds the lifecycle operations admitted before a dispatch
@@ -140,7 +157,8 @@ pub struct LifecycleRoom {
     pub open_receipts: usize,
     /// Sessions that can still be created.
     pub fresh_sessions: usize,
-    /// The subscription changes in flight, which hold every lifecycle command.
+    /// The subscription changes in flight, which hold the operations that
+    /// change the routes.
     pub changes: super::ChangesInFlight,
 }
 
@@ -203,14 +221,17 @@ pub(super) struct Flight {
     pub(super) client_id: SharedBytes,
     pub(super) connection: ConnectionGeneration,
     pub(super) connection_closed: bool,
-    /// A live takeover, a destructive clean start or an expired
-    /// replacement: it runs alone (ADR 0069).
-    pub(super) exclusive: bool,
     pub(super) creates_session: bool,
     /// An end, or an open whose close follow-up joins without a new
     /// admission: it may leave a fenced end, counted against the bound of
     /// the fenced ends from its admission.
     pub(super) may_fence: bool,
+    /// The session that the store ends with it, if any.
+    pub(super) ends: Option<SessionId>,
+    /// That session has subscriptions: the routes change with it.
+    pub(super) mutates_routes: bool,
+    /// Its command stays in the box (`Owner::command_waits`).
+    pub(super) held: bool,
     /// The route revision the owner held when the operation was
     /// submitted: the revision its answer carries is at least this one,
     /// whatever answers of its group were applied before it.
@@ -228,12 +249,10 @@ struct Joining<'a> {
     /// Its connection; `None` for a transportless expiry, whose
     /// placeholder generation is no connection.
     connection: Option<ConnectionGeneration>,
-    /// A live takeover, a destructive clean start or an expired
-    /// replacement.
-    exclusive: bool,
     creates_session: bool,
-    /// It may leave a fenced end (`Owner::may_fence`).
+    /// It may leave a fenced end.
     may_fence: bool,
+    mutates_routes: bool,
     /// A session open, of any form.
     opens: bool,
 }
@@ -245,14 +264,15 @@ impl<'a> Joining<'a> {
         client_id: &'a SharedBytes,
         session: SessionId,
         connection: Option<ConnectionGeneration>,
+        mutates_routes: bool,
     ) -> Self {
         Self {
             client_id,
             session: Some(session),
             connection,
-            exclusive: false,
             creates_session: false,
             may_fence: true,
+            mutates_routes,
             opens: false,
         }
     }
@@ -629,31 +649,28 @@ impl Owner {
     fn fenced_ends_full(&self) -> bool {
         self.fenced_ends.len() >= MAX_CONCURRENT_SESSION_OPENS
     }
-    /// Raises or lowers the drain barrier of the lifecycle, before a step
-    /// (ADR 0069): the adapter raises it while a PUBLISH, SUBSCRIBE or
-    /// UNSUBSCRIBE, or the page of a Will, it deferred may wait for the
-    /// lifecycle to empty, unless the step is a member of a group it chose
-    /// with that in mind, on an empty lifecycle. Raised, nothing joins a
-    /// live lifecycle: it drains, and what waits is admitted before a new
-    /// group.
-    pub fn set_lifecycle_barrier(&mut self, raised: bool) {
-        self.lifecycle_barrier = raised;
+    /// Sets the drain barrier of the lifecycle, before a step (ADR 0069). The
+    /// adapter raises it for the operations that change the routes while a
+    /// PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the page of a Will, that it
+    /// deferred may wait for one of them, unless the step is a member of a
+    /// group it chose with that in mind. No other joins the live one then:
+    /// it ends, and what waits is admitted before the next.
+    pub fn set_lifecycle_barrier(&mut self, barrier: LifecycleBarrier) {
+        self.lifecycle_barrier = barrier;
     }
-    /// Whether an operation may leave a fenced end: an end, or an open
-    /// whose close follow-up joins the live flights without a new
-    /// admission (expiry on disconnect without a Will, or a takeover whose
-    /// refusal closes the session it left).
-    fn may_fence(action: &SessionAction, exclusive: bool) -> bool {
-        match action {
-            SessionAction::Close { .. }
-            | SessionAction::Detach { .. }
-            | SessionAction::Expire { .. }
-            | SessionAction::EndWill { .. } => true,
-            SessionAction::Open { expiry, .. } | SessionAction::OpenAt { expiry, .. } => {
-                exclusive || *expiry == SessionExpiry::OnDisconnect
-            }
-            SessionAction::OpenWillAt { .. } => exclusive,
-        }
+    /// Whether an open that finds the session `known` may leave a fenced end:
+    /// its close follow-up joins the live operations without a new admission.
+    /// The session it opens may end with its connection, without a Will, or its
+    /// refusal closes the session that it takes over or replaces.
+    fn open_may_fence(
+        known: Option<&Session>,
+        clean_start: bool,
+        expiry: SessionExpiry,
+        now: Option<u64>,
+        with_will: bool,
+    ) -> bool {
+        known.is_some_and(|s| s.connection.is_some() || s.is_replaced(clean_start, now))
+            || (!with_will && expiry == SessionExpiry::OnDisconnect)
     }
     /// The stored session an operation acts on, if any.
     fn target_session(action: &SessionAction) -> Option<SessionId> {
@@ -667,30 +684,111 @@ impl Owner {
             | SessionAction::EndWill { guard, .. } => Some(guard.session),
         }
     }
+    /// The session that the store ends with `action`: that of an end, of an
+    /// expiry or of a revocation, and the one that an open replaces.
+    fn session_ended_by(&self, action: &SessionAction) -> Option<SessionId> {
+        let replaced = |guard: &SessionGuard, clean_start: bool, now: Option<u64>| {
+            self.session_by_id
+                .get(&guard.session)
+                .and_then(|&idx| self.sessions.as_slice().get(idx))
+                .is_none_or(|session| session.is_replaced(clean_start, now))
+                .then_some(guard.session)
+        };
+        match action {
+            SessionAction::Close { guard, .. }
+            | SessionAction::Expire { guard, .. }
+            | SessionAction::EndWill {
+                guard,
+                expiry: SessionExpiry::OnDisconnect,
+                ..
+            } => Some(guard.session),
+            SessionAction::Open {
+                expected: Some(guard),
+                clean_start,
+                ..
+            } => replaced(guard, *clean_start, None),
+            SessionAction::OpenAt {
+                expected: Some(guard),
+                clean_start,
+                now,
+                ..
+            }
+            | SessionAction::OpenWillAt {
+                expected: Some(guard),
+                clean_start,
+                now,
+                ..
+            } => replaced(guard, *clean_start, Some(*now)),
+            SessionAction::Open { expected: None, .. }
+            | SessionAction::OpenAt { expected: None, .. }
+            | SessionAction::OpenWillAt { expected: None, .. }
+            | SessionAction::Detach { .. }
+            | SessionAction::EndWill { .. } => None,
+        }
+    }
+    /// Whether an open that finds the session `known` ends it, and it has
+    /// subscriptions.
+    fn replaces_routes(
+        &self,
+        known: Option<&Session>,
+        clean_start: bool,
+        now: Option<u64>,
+    ) -> bool {
+        known.is_some_and(|s| s.is_replaced(clean_start, now) && self.has_routes(s.id))
+    }
+    /// Whether the routes change when `session` ends: it has subscriptions, or
+    /// a change of them has no last answer.
+    fn has_routes(&self, session: SessionId) -> bool {
+        self.pubsub.changes.of(session).is_some() || self.route_of(session).is_some()
+    }
+    /// Whether the command of `flight` stays in the box. A message names the
+    /// session of its publisher and those of its receivers. It must be with
+    /// the store before one of them ends: so an end waits for the first
+    /// answer to the messages of its own client, and to all of them if the
+    /// session has subscriptions. A deadline that passes is no answer.
+    fn command_waits(&self, flight: &Flight) -> bool {
+        if flight.mutates_routes {
+            return self.has_pending_route_admissions();
+        }
+        (flight.ends).is_some_and(|session| self.messages_unanswered(session))
+    }
+    /// Whether a command that has left the box ends `session`, and has no last
+    /// answer: the store may have ended the session already.
+    pub(super) fn is_ending(&self, session: SessionId) -> bool {
+        (self.lifecycle.iter()).any(|flight| flight.ends == Some(session) && !flight.held)
+    }
+    /// The commands that wait no longer may leave the box.
+    pub(super) fn release_held_commands(&mut self) {
+        for at in 0..self.lifecycle.len() {
+            let flight = &self.lifecycle[at];
+            if flight.held && !self.command_waits(flight) {
+                self.lifecycle[at].held = false;
+            }
+        }
+    }
     /// Whether an operation of `client_id`, on `session` and `connection`
     /// (`None` for a transportless expiry, whose placeholder generation is
     /// no connection), may join the live lifecycle flights (ADR 0069): any
-    /// operation joins an idle lifecycle. Otherwise neither it nor a
-    /// live flight is exclusive, a place is left, no live flight shares its
-    /// client, session or connection, and a fresh open fits the sessions
-    /// held plus the fresh opens in flight, an uncommitted expiry or close
-    /// freeing nothing. While the drain barrier is raised, nothing joins a
-    /// live lifecycle; an operation
-    /// other than an open finds no place among the
-    /// [`LIFECYCLE_OPEN_RESERVE`] kept for opens.
+    /// operation joins an idle lifecycle. Otherwise a place is left, no live
+    /// flight shares its client, session or connection, and a fresh open fits
+    /// the sessions held plus the fresh opens in flight, an uncommitted expiry
+    /// or close freeing nothing. An operation other than an open finds no place among
+    /// the [`LIFECYCLE_OPEN_RESERVE`] kept for opens.
     fn lifecycle_joins(&self, joining: Joining<'_>) -> bool {
         if self.lifecycle.is_empty() {
             return true;
         }
-        if joining.exclusive
-            || self.lifecycle.len() >= MAX_CONCURRENT_SESSION_OPENS
-            || self.lifecycle.iter().any(|f| f.exclusive)
-        {
+        if self.lifecycle.len() >= MAX_CONCURRENT_SESSION_OPENS {
             return false;
         }
-        // The drain barrier: a route admission, or a Will, waits for the
-        // lifecycle to empty.
-        if self.lifecycle_barrier {
+        let held = match self.lifecycle_barrier {
+            LifecycleBarrier::Down => false,
+            LifecycleBarrier::RouteChanges => {
+                joining.mutates_routes && self.lifecycle_mutates_routes()
+            }
+            LifecycleBarrier::Raised => true,
+        };
+        if held {
             return false;
         }
         // The places kept for opens.
@@ -730,6 +828,19 @@ impl Owner {
         };
         fenced_room && self.lifecycle_joins(joining)
     }
+    /// Whether an operation starts now: it joins the live ones
+    /// ([`Self::lifecycle_admits`]), and one that changes the routes waits for
+    /// the end of the subscription changes in flight.
+    fn starts(&self, joining: Joining<'_>, draft: &mut Draft) -> Result<(), Stop> {
+        let mutates_routes = joining.mutates_routes;
+        if !self.lifecycle_admits(joining) {
+            return Err(waiting());
+        }
+        if mutates_routes {
+            self.no_change_in_flight(draft)?;
+        }
+        Ok(())
+    }
     /// What the adapter's choice of the lifecycle operations to admit
     /// reads of a waiting lifecycle input (ADR 0069): the identities and
     /// the needs its step would present to the admission of the live
@@ -739,7 +850,7 @@ impl Owner {
     /// it joins nothing.
     #[must_use]
     pub fn lifecycle_profile(&self, input: &Input, now: Option<u64>) -> Option<LifecycleProfile> {
-        let end = |session: SessionId, connection: Option<ConnectionGeneration>| {
+        let end = |session, connection: Option<ConnectionGeneration>, ends: bool| {
             let held = self
                 .session_by_id
                 .get(&session)
@@ -749,9 +860,9 @@ impl Owner {
                 session: Some(held.id),
                 connection,
                 opens: false,
-                exclusive: false,
                 creates_session: false,
                 may_fence: true,
+                mutates_routes: ends && self.has_routes(held.id),
             })
         };
         match input {
@@ -790,13 +901,21 @@ impl Owner {
                 Some(now.unwrap_or(*at)),
                 true,
             )),
-            Input::EndSessionWill { connection, .. }
-            | Input::EndSession { connection, .. }
-            | Input::DetachSession { connection, .. } => {
-                end(connection.session, Some(connection.generation))
+            Input::EndSessionWill {
+                connection, expiry, ..
+            } => end(
+                connection.session,
+                Some(connection.generation),
+                *expiry == SessionExpiry::OnDisconnect,
+            ),
+            Input::EndSession { connection, .. } => {
+                end(connection.session, Some(connection.generation), true)
+            }
+            Input::DetachSession { connection, .. } => {
+                end(connection.session, Some(connection.generation), false)
             }
             Input::ExpireSession { guard, .. } | Input::RevokeSession { guard } => {
-                end(guard.session, None)
+                end(guard.session, None, true)
             }
             _ => None,
         }
@@ -875,25 +994,14 @@ impl Owner {
             .session_by_client
             .get(client_id)
             .and_then(|&idx| self.sessions.as_slice().get(idx));
-        let creates_session = known.is_none();
-        let non_destructive_resume = known.is_some_and(|s| {
-            !clean_start
-                && s.connection.is_none()
-                && s.expiry != SessionExpiry::OnDisconnect
-                && !s
-                    .detached()
-                    .and_then(|d| d.deadline)
-                    .is_some_and(|deadline| now.is_some_and(|now| now >= deadline))
-        });
-        let exclusive = !(creates_session || non_destructive_resume);
         LifecycleProfile {
             client_id: client_id.clone(),
             session: known.map(|s| s.id),
             connection: Some(connection),
             opens: true,
-            exclusive,
-            creates_session,
-            may_fence: exclusive || (!with_will && expiry == SessionExpiry::OnDisconnect),
+            creates_session: known.is_none(),
+            may_fence: Self::open_may_fence(known, clean_start, expiry, now, with_will),
+            mutates_routes: self.replaces_routes(known, clean_start, now),
         }
     }
     /// The live lifecycle flights as `lifecycle_profile` presents a
@@ -905,9 +1013,9 @@ impl Owner {
             session: Self::target_session(&f.command.action),
             connection: (!transportless(&f.command.action)).then_some(f.connection),
             opens: f.opens(),
-            exclusive: f.exclusive,
             creates_session: f.creates_session,
             may_fence: f.may_fence,
+            mutates_routes: f.mutates_routes,
         })
     }
     /// The session each fenced end guards, if any, in their order.
@@ -915,6 +1023,11 @@ impl Owner {
         self.fenced_ends
             .iter()
             .map(|end| end.guard().map(|g| g.session))
+    }
+    /// Whether `token` ends the delay of a fenced end.
+    #[must_use]
+    pub fn end_kept_until(&self, token: DeadlineToken) -> bool {
+        self.fenced_ends.iter().any(|end| end.deadline == token)
     }
     /// The number of fenced ends kept.
     #[must_use]
@@ -926,7 +1039,7 @@ impl Owner {
     /// `Persist`s the room set before the step admits beside those
     /// waiting in the box (`persist_admitted`), the receipts, the
     /// sessions that can still be created, and whether a subscription
-    /// change holds every lifecycle command.
+    /// change holds those that change the routes.
     #[must_use]
     pub fn lifecycle_room(&self) -> LifecycleRoom {
         let persist = if self.persist_room.free == usize::MAX {
@@ -1008,31 +1121,22 @@ impl Owner {
             base
         }
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "lifecycle flight construction carries batching and creation flags explicitly"
-    )]
+    /// The operation that asks the store for `action`. An end acts for no open
+    /// transport, and may leave a fenced end; an open says for itself what it
+    /// creates and may leave.
     fn session_flight(
         &self,
         action: SessionAction,
         client_id: SharedBytes,
         connection: ConnectionGeneration,
-        connection_closed: bool,
-        exclusive: bool,
-        creates_session: bool,
         draft: &mut Draft,
     ) -> Result<Flight, Stop> {
         if !self.persist_admitted(draft) {
             return Err(no_persist_room());
         }
         let operation = self.operation(draft)?;
-        let opens = matches!(
-            action,
-            SessionAction::Open { .. }
-                | SessionAction::OpenAt { .. }
-                | SessionAction::OpenWillAt { .. }
-        );
-        let may_fence = Self::may_fence(&action, exclusive);
+        let opens = action.opens();
+        let ends = self.session_ended_by(&action);
         let command = SessionLifecycle { operation, action };
         let recipe = Recipe::SessionLifecycle(command.clone());
         // An open is resolved first after the shorter open delay: its
@@ -1051,10 +1155,12 @@ impl Owner {
             command,
             client_id,
             connection,
-            connection_closed,
-            exclusive,
-            creates_session,
-            may_fence,
+            connection_closed: !opens,
+            creates_session: false,
+            may_fence: true,
+            ends,
+            mutates_routes: ends.is_some_and(|session| self.has_routes(session)),
+            held: ends.is_some(),
             submitted_revision: self.route_revision,
             prompt,
             in_flight,
@@ -1107,39 +1213,25 @@ impl Owner {
             return Err(IMPOSSIBLE);
         }
         let creates_session = known.is_none();
-        let non_destructive_resume = known.is_some_and(|s| {
-            !clean_start
-                && s.connection.is_none()
-                && s.expiry != SessionExpiry::OnDisconnect
-                && !s
-                    .detached()
-                    .and_then(|d| d.deadline)
-                    .is_some_and(|deadline| now.is_some_and(|now| now >= deadline))
-        });
         // The fenced end of the session this CONNECT names is decided
         // first: the old Will disposition precedes any successor.
         if self.fenced_ends_full() || known.is_some_and(|s| self.end_fenced(s.id)) {
             return Err(waiting());
         }
-        // A live takeover, a destructive clean start and an expired
-        // replacement run alone; any other open joins the live operations
-        // of other clients (ADR 0069). One whose transport may close before
-        // its answer (expiry on disconnect, no Will) counts as an end: its
-        // close follow-up takes its place without a new admission.
-        let exclusive = !(creates_session || non_destructive_resume);
-        let may_fence = exclusive || (will.is_none() && expiry == SessionExpiry::OnDisconnect);
-        if !self.lifecycle_admits(Joining {
-            client_id,
-            session: known.map(|s| s.id),
-            connection: Some(connection),
-            exclusive,
-            creates_session,
-            may_fence,
-            opens: true,
-        }) {
-            return Err(waiting());
-        }
-        self.no_change_in_flight(draft)?;
+        // It joins the live operations of other clients (ADR 0069).
+        let may_fence = Self::open_may_fence(known, clean_start, expiry, now, will.is_some());
+        self.starts(
+            Joining {
+                client_id,
+                session: known.map(|s| s.id),
+                connection: Some(connection),
+                creates_session,
+                may_fence,
+                mutates_routes: self.replaces_routes(known, clean_start, now),
+                opens: true,
+            },
+            draft,
+        )?;
         if let Some(previous) = known.and_then(|s| s.connection) {
             draft.close(previous, CloseReason::SessionTakenOver)?;
         }
@@ -1175,15 +1267,11 @@ impl Owner {
             },
             (None, Some(_)) => return Err(IMPOSSIBLE),
         };
-        let flight = self.session_flight(
-            action,
-            client_id.clone(),
-            connection,
-            false,
-            exclusive,
+        let flight = Flight {
             creates_session,
-            draft,
-        )?;
+            may_fence,
+            ..self.session_flight(action, client_id.clone(), connection, draft)?
+        };
         Ok(changed(Change::Submit(flight)))
     }
     #[expect(
@@ -1244,14 +1332,15 @@ impl Owner {
         if self.end_fenced(session.id) {
             return Ok(super::Change::Nothing);
         }
-        if !self.lifecycle_admits(Joining::end(
-            &session.client_id,
-            session.id,
-            Some(connection.generation),
-        )) {
-            return Err(waiting());
-        }
-        self.no_change_in_flight(draft)?;
+        self.starts(
+            Joining::end(
+                &session.client_id,
+                session.id,
+                Some(connection.generation),
+                expiry == SessionExpiry::OnDisconnect && self.has_routes(session.id),
+            ),
+            draft,
+        )?;
         draft.end(connection.generation)?;
         let flight = self.session_flight(
             SessionAction::EndWill {
@@ -1265,9 +1354,6 @@ impl Owner {
             },
             session.client_id.clone(),
             connection.generation,
-            true,
-            false,
-            false,
             draft,
         )?;
         Ok(changed(Change::Submit(flight)))
@@ -1297,14 +1383,15 @@ impl Owner {
         if self.end_fenced(session.id) {
             return Ok(super::Change::Nothing);
         }
-        if !self.lifecycle_admits(Joining::end(
-            &session.client_id,
-            session.id,
-            Some(connection.generation),
-        )) {
-            return Err(waiting());
-        }
-        self.no_change_in_flight(draft)?;
+        self.starts(
+            Joining::end(
+                &session.client_id,
+                session.id,
+                Some(connection.generation),
+                self.has_routes(session.id),
+            ),
+            draft,
+        )?;
         draft.end(connection.generation)?;
         let flight = self.session_flight(
             SessionAction::Close {
@@ -1316,9 +1403,6 @@ impl Owner {
             },
             session.client_id.clone(),
             connection.generation,
-            true,
-            false,
-            false,
             draft,
         )?;
         Ok(changed(Change::Submit(flight)))
@@ -1353,14 +1437,15 @@ impl Owner {
         if self.end_fenced(session.id) {
             return Ok(super::Change::Nothing);
         }
-        if !self.lifecycle_admits(Joining::end(
-            &session.client_id,
-            session.id,
-            Some(connection.generation),
-        )) {
-            return Err(waiting());
-        }
-        self.no_change_in_flight(draft)?;
+        self.starts(
+            Joining::end(
+                &session.client_id,
+                session.id,
+                Some(connection.generation),
+                false,
+            ),
+            draft,
+        )?;
         draft.end(connection.generation)?;
         let flight = self.session_flight(
             SessionAction::Detach {
@@ -1373,9 +1458,6 @@ impl Owner {
             },
             session.client_id.clone(),
             connection.generation,
-            true,
-            false,
-            false,
             draft,
         )?;
         Ok(changed(Change::Submit(flight)))
@@ -1402,10 +1484,15 @@ impl Owner {
         {
             return Ok(super::Change::Nothing);
         }
-        if !self.lifecycle_admits(Joining::end(&session.client_id, session.id, None)) {
-            return Err(waiting());
-        }
-        self.no_change_in_flight(draft)?;
+        self.starts(
+            Joining::end(
+                &session.client_id,
+                session.id,
+                None,
+                self.has_routes(session.id),
+            ),
+            draft,
+        )?;
         // This transportless flight never emits a frame/close or exposes the
         // placeholder generation; its SessionChanged effect carries None.
         let flight = self.session_flight(
@@ -1416,9 +1503,6 @@ impl Owner {
             },
             session.client_id.clone(),
             ConnectionGeneration::new(0),
-            true,
-            false,
-            false,
             draft,
         )?;
         Ok(changed(Change::Submit(flight)))
@@ -1445,10 +1529,15 @@ impl Owner {
         {
             return Ok(super::Change::Nothing);
         }
-        if !self.lifecycle_admits(Joining::end(&session.client_id, session.id, None)) {
-            return Err(waiting());
-        }
-        self.no_change_in_flight(draft)?;
+        self.starts(
+            Joining::end(
+                &session.client_id,
+                session.id,
+                None,
+                self.has_routes(session.id),
+            ),
+            draft,
+        )?;
         let flight = self.session_flight(
             SessionAction::Close {
                 guard,
@@ -1456,9 +1545,6 @@ impl Owner {
             },
             session.client_id.clone(),
             ConnectionGeneration::new(0),
-            true,
-            false,
-            false,
             draft,
         )?;
         Ok(changed(Change::Submit(flight)))
@@ -1564,9 +1650,6 @@ impl Owner {
             },
             flight.client_id.clone(),
             flight.connection,
-            true,
-            false,
-            false,
             draft,
         )
         .map(Some)
@@ -1609,9 +1692,6 @@ impl Owner {
             },
             previous.client_id.clone(),
             flight.connection,
-            true,
-            false,
-            false,
             draft,
         )
         .map(Some)
@@ -1888,14 +1968,7 @@ impl Owner {
                     }
                     _ => None,
                 };
-                let resumes = old.is_some_and(|s| {
-                    !*clean_start
-                        && s.expiry != SessionExpiry::OnDisconnect
-                        && !s
-                            .detached()
-                            .and_then(|d| d.deadline)
-                            .is_some_and(|deadline| now.is_some_and(|now| now >= deadline))
-                });
+                let resumes = old.is_some_and(|s| !s.is_replaced(*clean_start, now));
                 (expected.is_none() || old.is_some())
                     && reported == *expiry
                     && session_present == resumes
@@ -2063,25 +2136,26 @@ impl Owner {
         }
         // It leaves the fenced ends for the live flights: no room among
         // the fenced ends is taken, it joins as any end of its session.
+        let mutates_routes =
+            (self.session_ended_by(&end.action)).is_some_and(|session| self.has_routes(session));
         if !self.lifecycle_joins(Joining {
             client_id: &end.client_id,
             session: Self::target_session(&end.action),
             connection: (!transportless(&end.action)).then_some(end.connection),
-            exclusive: false,
             creates_session: false,
             may_fence: true,
+            mutates_routes,
             opens: false,
         }) {
             return Err(waiting());
         }
-        self.no_change_in_flight(draft)?;
+        if mutates_routes {
+            self.no_change_in_flight(draft)?;
+        }
         let flight = self.session_flight(
             end.action.clone(),
             end.client_id.clone(),
             end.connection,
-            true,
-            false,
-            false,
             draft,
         )?;
         Ok(changed(Change::Reissued {
@@ -2187,6 +2261,7 @@ impl Owner {
                         expiry,
                         retired,
                         route_revision,
+                        cancelled,
                         ..
                     } => {
                         if let Some(old) = retired {
@@ -2236,7 +2311,9 @@ impl Owner {
                         if bound {
                             self.hand_discovery_owed(session);
                         }
-                        self.merge_route_revision(route_revision);
+                        if cancelled.routes > 0 {
+                            self.merge_route_revision(route_revision);
+                        }
                     }
                     SessionChange::Detached {
                         session,
@@ -2256,10 +2333,12 @@ impl Owner {
                     SessionChange::Closed {
                         session,
                         route_revision,
-                        ..
+                        cancelled,
                     } => {
                         self.retire_session(session)?;
-                        self.merge_route_revision(route_revision);
+                        if cancelled.routes > 0 {
+                            self.merge_route_revision(route_revision);
+                        }
                     }
                 }
                 self.remember_finished(finished)?;
@@ -2323,6 +2402,8 @@ impl Owner {
     }
     /// The route revision an applied answer carries, merged by its
     /// maximum: answers of one group are applied in any order (ADR 0069).
+    /// Only that of an answer that removed routes: another one may carry the
+    /// revision of a subscription change whose answer has not come yet.
     fn merge_route_revision(&mut self, route_revision: Revision) {
         self.route_revision = Some(
             self.route_revision
@@ -3993,12 +4074,11 @@ mod tests {
     }
 
     /// Replays `models/session-open-batch/MSessionOpenBatch.tla`:
-    /// concurrent distinct non-destructive opens pipeline up to headroom,
-    /// same-client / same-connection / capacity-overflow / exclusive
-    /// transitions serialize cleanly, and out-of-order commits preserve
-    /// owner/store consistency.
+    /// concurrent distinct opens pipeline up to headroom, same-client /
+    /// same-connection / capacity-overflow transitions serialize cleanly, and
+    /// out-of-order commits preserve owner/store consistency.
     #[test]
-    fn concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives() {
+    fn concurrent_distinct_opens_pipeline_and_serialize_conflicts() {
         let incarnation = StoreIncarnation::new(1);
         let epoch = RunEpoch::new(2);
         let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -4148,9 +4228,7 @@ mod tests {
         assert_eq!(owner.lifecycle_count(), 0);
         assert_eq!(owner.sessions.len(), 3);
 
-        // 5. Detach c2, then start a non-destructive resume of c2; a live
-        // takeover on c3 waits until the batch drains (replays
-        // mut-exclusive-overlap).
+        // 5. Detach c2, then start a non-destructive resume of c2.
         let detach_c2 = apply(
             &mut owner,
             Input::EndSessionWill {
@@ -4199,11 +4277,6 @@ mod tests {
             },
         );
         assert_eq!(owner.lifecycle_count(), 2);
-        // A live takeover of c3 stays exclusive.
-        assert!(matches!(
-            open_will(&mut owner, 7, b"c3", false, SessionExpiry::Never, 22),
-            StepOutcome::NeedCapacity { .. }
-        ));
         // 6. The sessions are full: a fresh open of c4 finds no slot in
         // c1's uncommitted close (replays mut-expiry-counts-free).
         assert!(matches!(

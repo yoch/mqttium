@@ -32,6 +32,9 @@ use crate::wake::Wake;
 #[cfg(all(loom, test))]
 mod activity_loom_tests;
 mod arrival;
+#[cfg(target_os = "linux")]
+pub(crate) mod diag;
+mod framing;
 #[cfg(test)]
 mod half_close_tests;
 mod intake;
@@ -51,14 +54,23 @@ mod room_loom_tests;
 #[cfg(all(test, not(loom)))]
 mod room_tests;
 mod tls;
+mod traffic;
 #[cfg(test)]
 mod turn_tests;
+mod unread;
+mod ws;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
+use framing::{Ending, Framing, Plain};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
+pub(crate) use unread::JudgedAgain;
 
+use crate::config::WebSocket;
 use intake::Reads;
 use reactor::{Driven, Link, Reactors, Turn};
+pub(crate) use traffic::Traffic;
+#[cfg(test)]
+pub(crate) use ws::{REQUEST, client_frame};
 
 pub const INPUT_SLOTS: usize = 32;
 pub const OUTPUT_SLOTS: usize = 256;
@@ -70,6 +82,8 @@ pub const MAX_PACKET_BYTES: usize = 1_048_576 + 65_536 + 1_024;
 const _: () = assert!(crate::writer::MAX_PAYLOAD + crate::writer::MAX_TOPIC < MAX_PACKET_BYTES);
 // The properties of a PUBLISH have no bound but that of their packet.
 const _: () = assert!(MAX_PACKET_BYTES <= mqttiumd_contract::properties::MAX_PROPERTY_BYTES);
+/// The longest write of one packet, with what its framing puts before it.
+const MAX_WRITE_BYTES: usize = MAX_PACKET_BYTES + ws::HEADER_BYTES;
 // A correlated frame publishes one receipt, its end: queued writes, one active
 // write and eight more. This is a receipt bound; it grants no additional
 // outgoing-frame admission capacity.
@@ -196,8 +210,8 @@ pub enum Incoming {
         code: &'static str,
     },
     /// The peer ended its input direction cleanly (`eof`, `truncated_packet`,
-    /// `partial_packet_timeout`, `tls_eof`, `tls_close_notify`), behind every
-    /// packet read before. The transport reads no more but still writes:
+    /// `partial_packet_timeout`, `tls_eof`, `tls_close_notify`, `ws_close`),
+    /// behind every packet read before. The transport reads no more but still writes:
     /// it ends when the runtime closes it, or on a failure of its socket.
     InputEnded {
         code: &'static str,
@@ -497,26 +511,44 @@ pub(crate) struct Kept {
     correlation: Option<(EffectId, ConnectionKey)>,
     report: WriteReport,
     bytes: usize,
+    /// Of a PUBLISH: the bytes of its payload.
+    payload: Option<usize>,
     live: Option<LiveFrame>,
 }
 
 impl From<Write> for Kept {
     #[inline]
     fn from(frame: Write) -> Self {
+        Self::behind(frame, 0)
+    }
+}
+
+impl Kept {
+    /// `frame`, which left alone; `None` if it holds no packet: nobody is told of
+    /// its end, and it does not count.
+    #[inline]
+    fn alone<F: Framing>(frame: Write) -> Option<Self> {
+        let before = F::before(&frame)?;
+        Some(Self::behind(frame, before))
+    }
+
+    /// The packet that stands `before` bytes after the beginning of `frame`.
+    #[inline]
+    fn behind(frame: Write, before: usize) -> Self {
         Self {
-            bytes: frame.total_len(),
+            bytes: frame.total_len() - before,
+            payload: frame.published(before),
             correlation: frame.correlation,
             report: frame.report,
             live: frame.live,
         }
     }
-}
 
-impl Kept {
     /// Every byte of the frame left.
     #[inline]
-    fn written(self, reports: &mut Vec<Report>, left: &mut Left) {
+    fn written(self, reports: &mut Vec<Report>, left: &mut Left, traffic: &mut Traffic) {
         let (correlation, bytes) = (self.correlation, self.bytes);
+        traffic.sent(bytes, self.payload);
         if let Some(live) = self.live {
             let recorded = self.report != WriteReport::None;
             let origin = live.origin();
@@ -576,6 +608,14 @@ impl Write {
     #[must_use]
     pub fn total_len(&self) -> usize {
         self.bytes.len() + self.payload.as_ref().map_or(0, SharedBytes::len)
+    }
+
+    /// Of a PUBLISH, the length of its payload, which is never in `bytes`. The
+    /// packet stands `before` bytes after their beginning.
+    #[inline]
+    fn published(&self, before: usize) -> Option<usize> {
+        let publish = self.bytes.get(before).is_some_and(|first| first >> 4 == 3);
+        publish.then(|| self.payload.as_ref().map_or(0, SharedBytes::len))
     }
 
     #[inline]
@@ -673,6 +713,8 @@ pub(crate) struct ReactorScratch {
     pub(crate) reports_batch: Vec<Report>,
     /// What this turn has done of the live messages (`ConnCore::say_left`).
     pub(crate) left: Left,
+    /// What the thread has carried (`traffic`).
+    pub(crate) traffic: Traffic,
     /// The record a TLS transport sealed, before its first write: at most
     /// one record (`tls::Next::Sealed`).
     pub(crate) ciphertext: Vec<u8>,
@@ -687,6 +729,7 @@ impl ReactorScratch {
             coalesce_bytes: Vec::with_capacity(COALESCE_BYTES),
             reports_batch: Vec::with_capacity(BURST),
             left: Left::default(),
+            traffic: Traffic::default(),
             ciphertext: Vec::new(),
         }
     }
@@ -1339,6 +1382,11 @@ impl OutgoingHandle {
     }
 }
 
+/// What `ConnCore::reading` says.
+const NOT_READING: u8 = 0;
+const READING: u8 = 1;
+const HOLDING: u8 = 2;
+
 /// Single shared allocation holding all cross-thread connection state: socket,
 /// reactor link, control flags, optional TLS principal, and both directional
 /// bounded queues (replacing 7 separate `Arc` allocations per connection).
@@ -1350,11 +1398,12 @@ pub(super) struct ConnCore {
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     pub(super) heard: crate::sync::AtomicU64,
-    /// The transport may have taken bytes from the socket whose packets are
-    /// not yet recorded in `heard`, or not yet in the lane: set before a turn
-    /// that may read, and at the end of every turn as long as it leaves such
-    /// bytes in its hands (`note_input`, `Connection::may_have_heard_since`).
-    pub(super) reading: crate::sync::AtomicBool,
+    /// Whether the transport may have taken bytes from the socket whose packets
+    /// are not yet recorded in `heard`, or not yet in the lane: `READING` from
+    /// before a turn that may read, then `HOLDING` as long as its end leaves such
+    /// bytes in its hands (`note_input`, `Connection::may_have_heard_since`), and
+    /// `NOT_READING`.
+    pub(super) reading: crate::sync::AtomicU8,
     /// The watermark: every frame admitted up to this sequence number
     /// (`OutgoingState::admitted`) finished on the wire, written or expired
     /// before its first byte, and the receipt it asked for is in its
@@ -1386,7 +1435,7 @@ pub(super) struct ConnCore {
     input_ended: AtomicBool,
     /// The socket's input has an end, which the transport may not have read
     /// yet (`reactor::Driven::input_closed`): the connection is going to
-    /// close. Only the transport's task writes and reads it.
+    /// close. Only the transport's task writes it.
     input_closed: AtomicBool,
     /// The frames and the bytes of `end_for_room`: zero frames, nothing is
     /// asked.
@@ -1407,6 +1456,9 @@ pub(super) struct ConnCore {
     /// Boxed: a connection without shards pays a pointer, not the route.
     shard_route: OnceLock<Box<ShardIoRoute>>,
     pub(super) principal: Option<Box<OnceLock<Principal>>>,
+    /// Its task has last bytes of its own to send when the core closes it
+    /// (`Connection::close`).
+    says_end: bool,
     /// How far a TLS transport has come towards its handshake.
     stage: arrival::Stage,
     to_core: Mutex<ToCoreState>,
@@ -1438,6 +1490,9 @@ pub(super) struct ConnCore {
     /// of the socket's answer, for the tests of the read deferral.
     #[cfg(test)]
     scripted_peeks: Mutex<VecDeque<io::ErrorKind>>,
+    /// What the system says from now on (`look`).
+    #[cfg(test)]
+    scripted_look: Mutex<Option<unread::Look>>,
     /// How many of the next socket writes fail with `Interrupted`, writing
     /// nothing, for the tests of the write turn.
     #[cfg(test)]
@@ -1907,8 +1962,9 @@ impl ConnCore {
         if open != was_open {
             (self.input_changes).store(changes.wrapping_add(1), Ordering::Release);
         }
-        if self.reading.load(Ordering::Relaxed) != holding {
-            self.reading.store(holding, Ordering::Release);
+        let left = if holding { HOLDING } else { NOT_READING };
+        if self.reading.load(Ordering::Relaxed) != left {
+            self.reading.store(left, Ordering::Release);
         }
         open
     }
@@ -2047,8 +2103,9 @@ impl ConnCore {
         link: Arc<Link>,
         wake: Wake,
         ready: Option<(Arc<ReadyQueue>, u64)>,
-        is_tls: bool,
+        wire: Wire,
     ) -> Arc<Self> {
+        let is_tls = wire == Wire::Tls;
         let initial_activity = ready.is_none();
         Arc::new(Self {
             stream,
@@ -2058,7 +2115,7 @@ impl ConnCore {
             wake,
             ready,
             heard: crate::sync::AtomicU64::new(0),
-            reading: crate::sync::AtomicBool::new(false),
+            reading: crate::sync::AtomicU8::new(NOT_READING),
             published_seq: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             output: live::Output::new(),
@@ -2086,6 +2143,7 @@ impl ConnCore {
             shard_route_active: AtomicBool::new(false),
             shard_route: OnceLock::new(),
             principal: is_tls.then(|| Box::new(OnceLock::new())),
+            says_end: wire != Wire::Tcp,
             stage: arrival::Stage::new(is_tls),
             to_core: Mutex::new(ToCoreState {
                 incoming: VecDeque::new(),
@@ -2131,6 +2189,8 @@ impl ConnCore {
             scripted_reads: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             scripted_peeks: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            scripted_look: Mutex::new(None),
             #[cfg(test)]
             interrupted_writes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -2420,6 +2480,18 @@ impl ConnCore {
         self.progress_pending.load(Ordering::Acquire)
     }
 
+    /// What the system says of the socket, if it does.
+    fn look(&self) -> Option<unread::Look> {
+        #[cfg(test)]
+        if let Some(look) = *self.scripted_look.lock().unwrap() {
+            return Some(look);
+        }
+        #[cfg(target_os = "linux")]
+        return diag::look(&self.stream);
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     /// One non-blocking peek of the socket: how many bytes it holds, at
     /// most one. Tests may script its failures (`scripted_peeks`).
     #[inline]
@@ -2435,11 +2507,23 @@ impl ConnCore {
     /// `packet`, or any byte once the broker is late, the input having been
     /// stopped or the turn having read all that it may. It took its bytes from
     /// its hands (`held`) or from the socket (`allowed`). The clock of a client
-    /// that waited for the broker starts again from there.
+    /// that waited for the broker starts again from there. In the frames of
+    /// WebSocket, only the bytes of packets count: the parser has `parsed` some.
     #[inline]
-    fn record_read(&self, packet: bool, held: bool, allowed: &intake::Allowance) {
+    fn record_read<F: Framing>(
+        &self,
+        packet: bool,
+        parsed: bool,
+        held: bool,
+        allowed: &intake::Allowance,
+    ) {
         let late = self.input_unread() || allowed.taken >= TURN_BYTES;
-        if packet || late && (held || allowed.taken > 0) {
+        let came = if F::WIRE == Wire::WebSocket {
+            parsed
+        } else {
+            held || allowed.taken > 0
+        };
+        if packet || late && came {
             record_heard(self);
         }
     }
@@ -3327,7 +3411,8 @@ impl ConnCore {
         if let Some(code) = full_code {
             let st = stalled.as_mut().expect("first blocked report retained");
             st.reports.extend(fresh);
-            if st.stalled_since.get_or_insert_with(Instant::now).elapsed() >= RESULT_WAIT {
+            let since = *st.stalled_since.get_or_insert_with(Instant::now);
+            if Instant::now() >= given_up_at(since) {
                 return Err(code);
             }
         }
@@ -4534,6 +4619,13 @@ pub(crate) use reactor::{
     pause, read_bytes,
 };
 
+/// What the connections of the process have carried.
+pub(crate) fn carried() -> Traffic {
+    Reactors::shared()
+        .map(Reactors::traffic)
+        .unwrap_or_default()
+}
+
 /// Defers the wake-ups of the reactor threads until the guard is dropped.
 /// A caller that serves many lanes in one pass pays one wake-up per thread
 /// instead of one per lane. A deferred wake-up is late, never lost.
@@ -4597,7 +4689,18 @@ fn open_on(
     is_tls: bool,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
     let limits = TransportLimits::writing(TEST_WRITE_TIMEOUT);
-    open_with(pool, stream, wake, ready, is_tls, &limits)
+    let wire = if is_tls { Wire::Tls } else { Wire::Tcp };
+    open_with(pool, stream, wake, ready, wire, &limits)
+}
+
+/// What stands between the packets of a connection and its socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wire {
+    Tcp,
+    /// The frames of WebSocket, on plain TCP.
+    WebSocket,
+    /// The records of TLS, the frames of WebSocket in them or not.
+    Tls,
 }
 
 /// The shared core of one connection of `pool` and the socket settings both
@@ -4610,7 +4713,7 @@ fn open_with(
     stream: TcpStream,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
-    is_tls: bool,
+    wire: Wire,
     limits: &TransportLimits,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
     stream.set_nodelay(true)?;
@@ -4618,7 +4721,7 @@ fn open_with(
     let socket = socket2::SockRef::from(&stream);
     let send_buffer = u32::try_from(socket.send_buffer_size()?).unwrap_or(u32::MAX);
     let link = pool.link(wake.clone());
-    let core = ConnCore::new(stream, send_buffer, limits, link, wake, ready, is_tls);
+    let core = ConnCore::new(stream, send_buffer, limits, link, wake, ready, wire);
     let connection = Connection {
         #[cfg(test)]
         incoming: Inbound {
@@ -4673,6 +4776,7 @@ fn spawn_with_wake_on(
         false,
         false,
         TransportLimits::DEFAULT,
+        Plain,
     )
 }
 
@@ -4696,6 +4800,31 @@ pub(crate) fn spawn_with_ready(
         SHORT_RESTS_SUPPORTED,
         system_clock,
         limits,
+        Plain,
+    )
+}
+
+/// `spawn_with_ready` for a listener whose clients speak MQTT over WebSocket,
+/// as `settings` says.
+pub(crate) fn spawn_websocket(
+    stream: TcpStream,
+    clock: Arc<BrokerClock>,
+    wake: Wake,
+    ready: (Arc<ReadyQueue>, u64),
+    system_clock: bool,
+    limits: TransportLimits,
+    settings: Arc<WebSocket>,
+) -> io::Result<Connection> {
+    spawn_plain_on_pool(
+        Reactors::shared()?,
+        stream,
+        clock,
+        wake,
+        Some(ready),
+        SHORT_RESTS_SUPPORTED,
+        system_clock,
+        limits,
+        ws::Framed::new(settings),
     )
 }
 
@@ -4720,11 +4849,12 @@ pub(crate) fn spawn_with_ready_on(
         SHORT_RESTS_SUPPORTED,
         system_clock,
         TransportLimits::DEFAULT,
+        Plain,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_plain_on_pool(
+fn spawn_plain_on_pool<F: Framing>(
     pool: &Reactors,
     stream: TcpStream,
     clock: Arc<BrokerClock>,
@@ -4733,10 +4863,12 @@ fn spawn_plain_on_pool(
     short_rests: bool,
     may_hold_wakes: bool,
     limits: TransportLimits,
+    framing: F,
 ) -> io::Result<Connection> {
-    let (core, connection) = open_with(pool, stream, wake, ready, false, &limits)?;
+    let (core, connection) = open_with(pool, stream, wake, ready, F::WIRE, &limits)?;
     let task = Task {
         core: core.clone(),
+        framing,
         clock,
         leftover: None,
         parser: Parser::with_partial_timeout(limits.partial_packet),
@@ -4773,9 +4905,12 @@ pub(crate) fn spawn_tls_on(
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
 ) -> io::Result<Connection> {
-    let (core, connection) = open_with(pool, stream, wake, ready, true, &listener.limits)?;
-    let task = arrival::Secure::Arriving(arrival::Arrival::new(core.clone(), listener));
-    pool.register(&core.link, Box::new(task));
+    let (core, connection) = open_with(pool, stream, wake, ready, Wire::Tls, &listener.limits)?;
+    let task: Box<dyn Driven> = match listener.websocket.clone() {
+        Some(settings) => arrival::driven(core.clone(), listener, ws::Framed::new(settings)),
+        None => arrival::driven(core.clone(), listener, Plain),
+    };
+    pool.register(&core.link, task);
     Ok(connection)
 }
 
@@ -5428,14 +5563,22 @@ impl Connection {
         self.core.input_unread()
     }
 
-    /// Ends the connection. A plain task is stopped here: its socket is
-    /// shut on this thread. A TLS task owns the state that seals the
-    /// close_notify alert (RFC 8446 §6.1), so it is only cancelled here: it
-    /// sends the alert, shuts the socket and records the reason on its own
-    /// thread when it ends. The owner of a TLS connection waits for
-    /// `is_finished` before it treats the socket as shut.
+    /// Whether the connection says that it ends, in bytes of its own: the
+    /// close_notify alert of TLS (RFC 8446 §6.1), the Close of WebSocket
+    /// (RFC 6455, section 7.1.1).
+    #[inline]
+    pub fn says_end(&self) -> bool {
+        self.core.says_end
+    }
+
+    /// Ends the connection. The task of one that has nothing to say is stopped
+    /// here: its socket is shut on this thread. The task of another owns what
+    /// makes its last bytes (`says_end`), so it is only cancelled here: it
+    /// sends them, shuts the socket and records the reason on its own thread
+    /// when it ends. The owner of such a connection waits for `is_finished`
+    /// before it treats the socket as shut.
     pub fn close(&self) {
-        if self.is_tls() {
+        if self.says_end() {
             self.core.cancelled.store(true, Ordering::Release);
         } else {
             self.core.stop("cancelled");
@@ -5491,6 +5634,12 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn held_input(&self) -> usize {
         room::Holder::held(&*self.core).all()
+    }
+
+    /// Those of them that are of whole packets, which the core has not admitted.
+    #[cfg(test)]
+    pub(crate) fn whole_input(&self) -> usize {
+        room::Holder::held(&*self.core).whole
     }
 
     /// `ConnCore::open_input`.
@@ -5665,11 +5814,19 @@ fn store_heard(heard: &crate::sync::AtomicU64, since: u64) {
 /// at least Acquire), and with it the record.
 #[inline]
 fn reading_or_heard_since(
-    reading: &crate::sync::AtomicBool,
+    reading: &crate::sync::AtomicU8,
     heard: &crate::sync::AtomicU64,
     mark: u64,
 ) -> bool {
-    reading.load(Ordering::SeqCst) || heard.load(Ordering::Acquire) != mark
+    reading.load(Ordering::SeqCst) != NOT_READING || heard.load(Ordering::Acquire) != mark
+}
+
+/// Whether a turn may have taken bytes that `heard` does not say yet. For a look at the
+/// socket that finds its window open: if a turn has opened it, the load sees that turn,
+/// or its end, and with it the record.
+#[inline]
+fn turn_under_way(reading: &crate::sync::AtomicU8) -> bool {
+    reading.load(Ordering::SeqCst) == READING
 }
 
 /// The peeks of a socket `peeked_or_heard_since` makes while each is
@@ -5691,7 +5848,7 @@ const PEEK_ATTEMPTS: u32 = 4;
 fn peeked_or_heard_since(
     mut peek: impl FnMut() -> io::Result<usize>,
     notify: impl FnOnce(),
-    reading: &crate::sync::AtomicBool,
+    reading: &crate::sync::AtomicU8,
     heard: &crate::sync::AtomicU64,
     mark: u64,
 ) -> bool {
@@ -5746,6 +5903,11 @@ pub(super) struct StalledState {
     pub(super) unpaid_ack: Option<Incoming>,
 }
 
+/// When the receipts that the core has not taken since `since` are given up.
+fn given_up_at(since: Instant) -> Instant {
+    crate::gaps::judged_at(since, since + RESULT_WAIT)
+}
+
 impl StalledState {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
@@ -5759,7 +5921,7 @@ impl StalledState {
         if self.reports.is_empty() {
             return None;
         }
-        self.stalled_since.map(|since| since + RESULT_WAIT)
+        self.stalled_since.map(given_up_at)
     }
 
     /// Whether the next input turn reaches the parser: no packet waits for
@@ -5923,6 +6085,15 @@ impl ScratchSource<'_> {
     fn buffered(&self) -> usize {
         let leftover = self.leftover.as_deref();
         leftover.map_or(0, Leftover::len) + self.scratch_end - self.scratch_start
+    }
+
+    /// The bytes at hand, which may be changed where they stand.
+    #[inline]
+    fn in_scratch(&mut self) -> &mut [u8] {
+        match self.leftover.as_deref_mut() {
+            Some(left) => &mut left.bytes[left.start..],
+            None => &mut self.scratch[self.scratch_start..self.scratch_end],
+        }
     }
 
     #[inline]
@@ -6215,6 +6386,7 @@ fn input_end(code: &'static str) -> bool {
             | ROOM_NEEDED
             | "tls_eof"
             | "tls_close_notify"
+            | "ws_close"
     )
 }
 
@@ -6616,16 +6788,18 @@ impl Active {
     /// unwritten ones; a single frame is retired when its last byte left.
     /// Returns the frames of the write that are left unwritten.
     fn retire_written(self, reports: &mut Vec<Report>, left: &mut Left) -> Vec<Kept> {
-        let offset = self.offset;
+        let (offset, total) = (self.offset, self.frame.total_len());
         let mut kept = self.into_kept();
-        let mut end = 0usize;
+        // What the framing put before the first frame of a batch leaves with it.
+        let mut end = total - kept.iter().map(|kept| kept.bytes).sum::<usize>();
         let whole = kept.iter().take_while(|kept| {
             end += kept.bytes;
             end <= offset
         });
         let whole = whole.count();
         for kept in kept.drain(..whole) {
-            kept.written(reports, left);
+            // The connection has ended: the sums of the thread are not here.
+            kept.written(reports, left, &mut Traffic::default());
         }
         kept
     }
@@ -6666,7 +6840,7 @@ fn write_attempt(
     write: &mut impl FnMut(&[u8], &[u8]) -> io::Result<usize>,
 ) -> Result<Attempt, WriteFailure> {
     let total = active.frame.total_len();
-    if total > MAX_PACKET_BYTES {
+    if total > MAX_WRITE_BYTES {
         return Err(WriteFailure::Failed("output_packet_too_large"));
     }
     if active.offset < total {
@@ -6769,9 +6943,11 @@ fn write_attempts(
     result
 }
 
-/// One plain TCP connection task (~80 bytes when idle, zero heap buffers).
-struct Task {
+/// One plain TCP connection task (~80 bytes when idle, zero heap buffers),
+/// whose packets stand on the socket in `F`.
+struct Task<F = Plain> {
     core: Arc<ConnCore>,
+    framing: F,
     clock: Arc<BrokerClock>,
     leftover: Option<Box<Leftover>>,
     parser: Parser,
@@ -6841,7 +7017,7 @@ impl Watermark {
     }
 }
 
-impl Task {
+impl<F: Framing> Task<F> {
     /// Holds the completion of a correlated frame while a test asks for it.
     #[cfg(test)]
     fn held_by_test(&mut self) -> bool {
@@ -6901,6 +7077,11 @@ impl Task {
             if written >= TURN_BYTES {
                 break;
             }
+            if self.active.is_none()
+                && let Some(own) = self.framing.own()
+            {
+                self.active = Some(Box::new(Active::new(own)));
+            }
             if self.active.is_none() {
                 if self.has_stalled_reports() {
                     break;
@@ -6921,12 +7102,13 @@ impl Task {
                     break;
                 }
                 self.watermark.took(scratch.write_batch.len());
-                if scratch.write_batch.len() == 1 {
-                    let frame = scratch.write_batch.pop().expect("len == 1");
+                if scratch.write_batch.len() == 1 && !F::copies(&scratch.write_batch[0]) {
+                    let mut frame = scratch.write_batch.pop().expect("len == 1");
+                    F::wrap(&mut frame);
                     // Fast path: non-expiring single frame completing in one non-blocking write.
                     if frame.expiry.is_none() {
                         let total = frame.total_len();
-                        if total > MAX_PACKET_BYTES {
+                        if total > MAX_WRITE_BYTES {
                             self.active = Some(Box::new(Active::new(frame)));
                             return Err("output_packet_too_large");
                         }
@@ -6981,8 +7163,13 @@ impl Task {
                                         serde_json::json!({ "frames": [frame_id(frame.correlation)] }),
                                     )
                                 });
-                                Kept::from(frame)
-                                    .written(&mut scratch.reports_batch, &mut scratch.left);
+                                if let Some(kept) = Kept::alone::<F>(frame) {
+                                    kept.written(
+                                        &mut scratch.reports_batch,
+                                        &mut scratch.left,
+                                        &mut scratch.traffic,
+                                    );
+                                }
                                 if scratch.reports_batch.len() >= BURST {
                                     self.core.flush_reports(
                                         &mut scratch.reports_batch,
@@ -7031,13 +7218,13 @@ impl Task {
                     // Coalesced batch fast path: flatten into reusable scratch bytes
                     // (zero heap allocation when the single write succeeds).
                     scratch.coalesce_bytes.clear();
+                    F::begin(&scratch.write_batch, &mut scratch.coalesce_bytes);
                     for f in &scratch.write_batch {
                         f.append_to_vec(&mut scratch.coalesce_bytes);
                     }
                     let total = scratch.coalesce_bytes.len();
                     let materialize =
                         |batch: &mut Vec<Write>, bytes: &[u8], offset: usize| -> Box<Active> {
-                            let entries: Vec<Kept> = batch.drain(..).map(Kept::from).collect();
                             let mut act = Active::new(Write {
                                 correlation: None,
                                 bytes: FrameBytes::from(bytes.to_vec()),
@@ -7046,7 +7233,7 @@ impl Task {
                                 report: WriteReport::None,
                                 live: None,
                             });
-                            act.batch = entries;
+                            act.batch = batch.drain(..).map(Kept::from).collect();
                             act.offset = offset;
                             Box::new(act)
                         };
@@ -7086,8 +7273,11 @@ impl Task {
                             progressed = true;
                             written += total;
                             for frame in scratch.write_batch.drain(..) {
-                                Kept::from(frame)
-                                    .written(&mut scratch.reports_batch, &mut scratch.left);
+                                Kept::from(frame).written(
+                                    &mut scratch.reports_batch,
+                                    &mut scratch.left,
+                                    &mut scratch.traffic,
+                                );
                             }
                             if scratch.reports_batch.len() >= BURST {
                                 self.core
@@ -7232,7 +7422,13 @@ impl Task {
                     credit_record("Complete", serde_json::json!({ "frames": frames }))
                 });
                 let active = self.active.take().expect("frame written above");
-                Kept::from(active.frame).written(&mut scratch.reports_batch, &mut scratch.left);
+                if let Some(kept) = Kept::alone::<F>(active.frame) {
+                    kept.written(
+                        &mut scratch.reports_batch,
+                        &mut scratch.left,
+                        &mut scratch.traffic,
+                    );
+                }
             } else {
                 #[cfg(feature = "model-trace")]
                 self.core.trace("task", || {
@@ -7240,7 +7436,11 @@ impl Task {
                 });
                 let completed = self.active.take().expect("active batch");
                 for kept in completed.batch {
-                    kept.written(&mut scratch.reports_batch, &mut scratch.left);
+                    kept.written(
+                        &mut scratch.reports_batch,
+                        &mut scratch.left,
+                        &mut scratch.traffic,
+                    );
                 }
             }
             progressed = true;
@@ -7309,6 +7509,21 @@ impl Task {
             }
         }
         if reads == Reads::Not {
+            if self.core.input_closed.load(Ordering::Relaxed) {
+                let held = self.leftover.as_deref().map_or(0, Leftover::len);
+                let ended = self.core.end_input_cut_short(
+                    &mut self.parser,
+                    &mut scratch.incoming_batch,
+                    &mut self.stalled,
+                    (held, 0),
+                    "read_io",
+                )?;
+                if ended {
+                    self.leftover = None;
+                    self.read_owed = false;
+                }
+                progressed |= ended;
+            }
             return Ok(progressed);
         }
         scratch.incoming_batch.clear();
@@ -7322,13 +7537,14 @@ impl Task {
         // Bytes this turn takes from the socket are not yet recorded heard,
         // nor their packets in the lane (`Connection::may_have_heard_since`).
         if self.read_owed {
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
         }
         let mut heard_packet = false;
         // The packets of one read were received together.
         let mut observed: Option<FrameObservation> = None;
         let held = self.leftover.is_some();
-        let mut source = ScratchSource {
+        let consumed = self.parser.consumed;
+        let mut source = self.framing.source(ScratchSource {
             core: &self.core,
             leftover: &mut self.leftover,
             scratch: &mut scratch.read_buf,
@@ -7339,7 +7555,7 @@ impl Task {
             allowed: self.core.allowance(&self.parser),
             drained: false,
             retry: false,
-        };
+        });
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
             let before = self.parser.consumed;
@@ -7350,9 +7566,10 @@ impl Task {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
                         heard_packet = true;
+                        scratch.traffic.packets_received += 1;
                     }
                     let to_core = credit.is_none() || !is_shard_ack(&packet);
-                    source.allowed.ends(&packet, to_core);
+                    F::socket(&mut source).allowed.ends(&packet, to_core);
                     scratch.incoming_batch.push(packet);
                     progressed = true;
                 }
@@ -7366,16 +7583,20 @@ impl Task {
                 }
             }
         }
-        progressed |= source.short || source.retry;
-        let source_short = source.short;
-        let source_retry = source.retry;
-        let drained = source.drained;
-        let allowed = source.allowed;
+        let moved = F::moved(&source);
+        let &mut ScratchSource {
+            short,
+            retry,
+            drained,
+            allowed,
+            ..
+        } = F::socket(&mut source);
         drop(source);
+        progressed |= moved || short || retry;
         // On Linux/Android with default 1-byte SO_RCVLOWAT, a short read proves
         // the receive queue held no more at that instant unless an edge also
         // reported EOF, error, or TCP urgent data (`short_rests`).
-        if drained || (source_short && self.short_rests && !source_retry) {
+        if drained || (short && self.short_rests && !retry) {
             self.read_owed = false;
         }
         #[cfg(test)]
@@ -7385,7 +7606,8 @@ impl Task {
                 hook();
             }
         }
-        self.core.record_read(heard_packet, held, &allowed);
+        let parsed = self.parser.consumed != consumed;
+        (self.core).record_read::<F>(heard_packet, parsed, held, &allowed);
         #[cfg(test)]
         if heard_packet {
             let hook = self.core.after_read_turn.lock().unwrap().take();
@@ -7410,7 +7632,8 @@ impl Task {
             ended = true;
         }
         let behind = intake::Behind {
-            held: (self.leftover.as_deref()).map_or(0, |left| left.bytes.capacity()),
+            held: (self.leftover.as_deref()).map_or(0, |left| left.bytes.capacity())
+                + self.framing.holds(),
             record: 0,
         };
         progressed |= (self.core).count_input(&mut self.parser, behind, allowed)?;
@@ -7429,9 +7652,77 @@ impl Task {
         }
         Ok(progressed)
     }
+
+    /// A turn of a connection that goes on.
+    fn serve(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+        if self.core.is_cancelled() {
+            return Err("cancelled");
+        }
+        scratch.reports_batch.clear();
+        let mut progress = self
+            .core
+            .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
+        let turned = self.output_turn(scratch);
+        self.core.say_left(&mut scratch.left);
+        match turned {
+            Ok(moved) => {
+                progress |= moved;
+                let in_progress = match &self.active {
+                    Some(active) if !self.framing.writes_own() => active.batch.len().max(1),
+                    _ => 0,
+                };
+                let held = self.has_stalled_reports();
+                self.watermark.advance(&self.core, in_progress, held);
+                let leaves = self.active.is_some() && !held;
+                self.core.note_output(leaves);
+                if leaves {
+                    self.core.give_room()?;
+                }
+            }
+            Err(code) => {
+                // A successful write can precede this failure in the same
+                // turn. Publish its evidence before finish_task emits
+                // failures for the remaining correlated writes.
+                if !scratch.reports_batch.is_empty() {
+                    let _ = self
+                        .core
+                        .flush_reports(&mut scratch.reports_batch, &mut self.stalled);
+                }
+                return Err(code);
+            }
+        }
+        #[cfg(test)]
+        let input_held = self.core.input_held.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let input_held = false;
+        if !input_held {
+            let before = self.parser.consumed;
+            let turned = self.input_turn(scratch);
+            scratch.traffic.read(before, self.parser.consumed);
+            progress |= turned?;
+        }
+        let settled = !input_held
+            && !self.read_owed
+            && self.leftover.is_none()
+            && self.active.is_none()
+            && !self.framing.owes()
+            && self.stalled.is_none()
+            && self.parser.is_idle()
+            && !self.core.outgoing_pending.load(Ordering::Acquire);
+        let input_open = (self.core).note_input(
+            &self.parser,
+            self.stalled.as_deref(),
+            self.leftover.is_some(),
+        ) && !input_held;
+        Ok(Turn {
+            progress,
+            deadline: self.deadline(input_open),
+            settled,
+        })
+    }
 }
 
-impl Driven for Task {
+impl<F: Framing> Driven for Task<F> {
     fn descriptor(&self) -> RawFd {
         self.core.stream.as_raw_fd()
     }
@@ -7459,65 +7750,17 @@ impl Driven for Task {
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
-        if self.core.is_cancelled() {
-            return Err("cancelled");
+        if let Some(turn) = self.framing.ending(&self.core) {
+            return turn;
         }
-        scratch.reports_batch.clear();
-        let mut progress = self
-            .core
-            .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
-        let turned = self.output_turn(scratch);
-        self.core.say_left(&mut scratch.left);
-        match turned {
-            Ok(moved) => {
-                progress |= moved;
-                let in_progress = self
-                    .active
-                    .as_ref()
-                    .map_or(0, |active| active.batch.len().max(1));
-                let held = self.has_stalled_reports();
-                self.watermark.advance(&self.core, in_progress, held);
-                let leaves = in_progress > 0 && !held;
-                self.core.note_output(leaves);
-                if leaves {
-                    self.core.give_room()?;
-                }
+        self.serve(scratch).or_else(|code| {
+            // Inside a frame, the client would take more bytes for a part of it.
+            if self.active.is_none()
+                && let Some(last) = self.framing.end(&self.core, code)
+            {
+                self.framing.ends(Ending::new(code, last.to_vec()));
             }
-            Err(code) => {
-                // A successful write can precede this failure in the same
-                // turn. Publish its evidence before finish_task emits
-                // failures for the remaining correlated writes.
-                if !scratch.reports_batch.is_empty() {
-                    let _ = self
-                        .core
-                        .flush_reports(&mut scratch.reports_batch, &mut self.stalled);
-                }
-                return Err(code);
-            }
-        }
-        #[cfg(test)]
-        let input_held = self.core.input_held.load(Ordering::SeqCst);
-        #[cfg(not(test))]
-        let input_held = false;
-        if !input_held {
-            progress |= self.input_turn(scratch)?;
-        }
-        let settled = !input_held
-            && !self.read_owed
-            && self.leftover.is_none()
-            && self.active.is_none()
-            && self.stalled.is_none()
-            && self.parser.is_idle()
-            && !self.core.outgoing_pending.load(Ordering::Acquire);
-        let input_open = (self.core).note_input(
-            &self.parser,
-            self.stalled.as_deref(),
-            self.leftover.is_some(),
-        ) && !input_held;
-        Ok(Turn {
-            progress,
-            deadline: self.deadline(input_open),
-            settled,
+            self.framing.ending(&self.core).unwrap_or(Err(code))
         })
     }
 
@@ -7527,6 +7770,14 @@ impl Driven for Task {
         task.core.trace("task", || {
             credit_record("End", serde_json::json!({ "code": code }))
         });
+        // Its reactor stops, and it had no turn for its last bytes (`turn`).
+        if !task.framing.is_ending()
+            && task.active.is_none()
+            && let Some(last) = task.framing.end(&task.core, code)
+        {
+            // One attempt, which never waits.
+            let _ = task.core.write_socket(&last, &[]);
+        }
         // `takeover` records the task's `End` in `stop`, where it installs
         // its terminal reason.
         task.core.stop(code);
@@ -7541,7 +7792,7 @@ impl Driven for Task {
         // left before the task ended.
         let (mut written, mut left) = (Vec::new(), Left::default());
         let active = match task.active.take() {
-            Some(act) => {
+            Some(act) if !task.framing.writes_own() => {
                 let unwritten = act.retire_written(&mut written, &mut left);
                 #[cfg(feature = "model-trace")]
                 retired.extend(written.iter().filter_map(|report| match report {
@@ -7553,7 +7804,7 @@ impl Driven for Task {
                 }));
                 unwritten
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         };
         #[cfg(feature = "model-trace")]
         task.core.trace("task", || {
@@ -8235,6 +8486,7 @@ mod tests {
             correlation: Some((effect, connection)),
             report: WriteReport::Complete,
             bytes,
+            payload: None,
             live: None,
         }
     }
@@ -8319,6 +8571,7 @@ mod tests {
         let (connection, _peer) = manual_pair();
         let mut task = Task {
             core: Arc::clone(&connection.core),
+            framing: Plain,
             clock: ticks_of(Arc::new(FakeClock::new(reading(100)))),
             leftover: None,
             parser: Parser::default(),
@@ -8508,6 +8761,7 @@ mod tests {
     pub(super) fn manual_task(connection: &Connection) -> Task {
         Task {
             core: Arc::clone(&connection.core),
+            framing: Plain,
             clock: ticks_of(Arc::new(FakeClock::new(reading(100)))),
             leftover: None,
             parser: Parser::default(),
@@ -8846,7 +9100,7 @@ mod tests {
         AtomicBool::new(false)
     }
 
-    fn reading(tick: u64) -> SessionClockReading {
+    pub(super) fn reading(tick: u64) -> SessionClockReading {
         SessionClockReading {
             domain: [1; 32],
             tick,
@@ -8854,7 +9108,7 @@ mod tests {
         }
     }
 
-    fn timed_frame() -> (Vec<u8>, WriteExpiry) {
+    pub(super) fn timed_frame() -> (Vec<u8>, WriteExpiry) {
         let encoded = codec::encode_qos0_expiring(
             &SharedBytes::copy_from(b"t", 1).unwrap(),
             &SharedBytes::copy_from(b"payload", 7).unwrap(),
@@ -9383,6 +9637,7 @@ mod tests {
                 write: TEST_WRITE_TIMEOUT,
                 ..TransportLimits::DEFAULT
             },
+            Plain,
         )
         .unwrap()
     }
@@ -9861,7 +10116,7 @@ mod tests {
             let limits = TransportLimits::writing(10 * SOON);
             let pool = Reactors::shared().unwrap();
             let (_, connection) =
-                open_with(pool, server, Wake::new(), None, false, &limits).unwrap();
+                open_with(pool, server, Wake::new(), None, Wire::Tcp, &limits).unwrap();
             let mut task = manual_task(&connection);
             let mut scratch = ReactorScratch::new();
             connection
@@ -11283,6 +11538,7 @@ mod tests {
                 partial_packet: Duration::from_secs(1),
                 ..TransportLimits::DEFAULT
             },
+            Plain,
         )
         .unwrap();
         let start = Instant::now();
@@ -11517,27 +11773,27 @@ mod tests {
     /// thread of a pool of its own, or on the test thread as the single
     /// owner does (`--io-threads 0`). Either way the pool counts the waits
     /// of its loop that their bound ended: its timed wake-ups.
-    enum Driver {
+    pub(super) enum Driver {
         Threads(Reactors),
         Owner(reactor::InlinePool),
     }
 
     impl Driver {
-        fn both() -> [Self; 2] {
+        pub(super) fn both() -> [Self; 2] {
             [
                 Self::Threads(Reactors::new(1).unwrap()),
                 Self::Owner(Reactors::inline_for_test()),
             ]
         }
 
-        fn pool(&self) -> &Reactors {
+        pub(super) fn pool(&self) -> &Reactors {
             match self {
                 Self::Threads(pool) => pool,
                 Self::Owner(owner) => &owner.0,
             }
         }
 
-        fn name(&self) -> &'static str {
+        pub(super) fn name(&self) -> &'static str {
             match self {
                 Self::Threads(_) => "reactor thread",
                 Self::Owner(_) => "single owner",
@@ -11550,7 +11806,7 @@ mod tests {
 
         /// Runs the transports until `done`, for at most `patience`: the
         /// owner makes its passes, each bound by what is left of it.
-        fn until(&self, patience: Duration, mut done: impl FnMut() -> bool) -> bool {
+        pub(super) fn until(&self, patience: Duration, mut done: impl FnMut() -> bool) -> bool {
             let end = Instant::now() + patience;
             loop {
                 if done() {
@@ -11577,6 +11833,7 @@ mod tests {
                 open_on(self.pool(), server, Wake::new(), None, false).unwrap();
             let task = Task {
                 core: Arc::clone(&core),
+                framing: Plain,
                 clock: system(),
                 leftover: None,
                 parser,
@@ -11594,10 +11851,10 @@ mod tests {
     }
 
     /// A partial packet whose peer goes silent ends the connection at its
-    /// time, two seconds here, and its loop is not woken before: it sleeps until the
-    /// deadline, in both I/O modes.
+    /// time, two seconds here, and its loop wakes no oftener than it needs to see a
+    /// stop of the broker (`gaps::sleep_until`), in both I/O modes.
     #[test]
-    fn a_silent_partial_packet_is_closed_at_its_deadline_and_not_woken_for_before() {
+    fn a_silent_partial_packet_is_closed_at_its_deadline_and_seldom_woken_for_before() {
         const TIMEOUT: Duration = Duration::from_secs(2);
         for driver in Driver::both() {
             let (server, mut peer) = socket_pair();
@@ -11632,7 +11889,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(TIMEOUT) + 1,
                 "{}: {timed} timed wake-ups for one deadline",
                 driver.name()
             );
@@ -11640,9 +11897,9 @@ mod tests {
     }
 
     /// A write the peer does not read fails at the end of its budget, and
-    /// the loop is not woken for it before, in both I/O modes.
+    /// the loop is seldom woken for it before, in both I/O modes.
     #[test]
-    fn a_stalled_write_fails_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_stalled_write_fails_at_its_deadline_and_is_seldom_woken_for_before() {
         for driver in Driver::both() {
             let (server, peer) = socket_pair();
             socket2::SockRef::from(&peer)
@@ -11686,7 +11943,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(TEST_WRITE_TIMEOUT) + 1,
                 "{}: {timed} timed wake-ups for one write deadline",
                 driver.name()
             );
@@ -11695,9 +11952,9 @@ mod tests {
     }
 
     /// A receipt the core leaves no room for ends the transport after its
-    /// wait, and the loop is not woken for it before, in both I/O modes.
+    /// wait, and the loop is seldom woken for it before, in both I/O modes.
     #[test]
-    fn a_full_report_lane_ends_the_transport_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_full_report_lane_ends_the_transport_at_its_deadline_and_is_seldom_woken_for_before() {
         for driver in Driver::both() {
             let (server, _peer) = socket_pair();
             let connection = driver.spawn(server);
@@ -11724,7 +11981,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(RESULT_WAIT) + 1,
                 "{}: {timed} timed wake-ups for one receipt deadline",
                 driver.name()
             );
@@ -13764,6 +14021,7 @@ mod tests {
                     write: TEST_WRITE_TIMEOUT,
                     ..TransportLimits::DEFAULT
                 },
+                Plain,
             )
             .unwrap();
             connection.core.trace_run.store(run, Ordering::Relaxed);

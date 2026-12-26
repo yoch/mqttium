@@ -545,6 +545,22 @@ mutants! {
         "Under `max_keepalive`, a connection whose CONNACK announced a Server Keep Alive is held to the Keep Alive its CONNECT asked (MQTT-3.1.2-22).";
     ServerKeepAliveUnannounced => "server-keep-alive-unannounced",
         "Under `max_keepalive`, the CONNACK omits the Server Keep Alive while the connection is held to it (MQTT-3.2.2-22).";
+    WebsocketPacketsInText => "websocket-packets-in-text",
+        "The packets leave in WebSocket text frames (MQTT-6.0.0-1).";
+    LegacyWebsocketPacketsInReserved => "legacy-websocket-packets-in-reserved",
+        "The packets leave in WebSocket frames of the reserved opcode 3 (MQTT 3.1.1 MQTT-6.0.0-1).";
+    WebsocketTextRead => "websocket-text-read",
+        "A WebSocket text frame is read as a binary one (MQTT-6.0.0-1).";
+    LegacyWebsocketTextSkipped => "legacy-websocket-text-skipped",
+        "A WebSocket text frame is answered with a Pong, its packet passed over, and the connection goes on (MQTT 3.1.1 MQTT-6.0.0-1).";
+    WebsocketFrameTailDropped => "websocket-frame-tail-dropped",
+        "What follows a whole packet in its WebSocket frame is dropped (MQTT-6.0.0-2).";
+    LegacyWebsocketPacketCutRefused => "legacy-websocket-packet-cut-refused",
+        "A packet that goes on in the next WebSocket frame ends the connection (MQTT 3.1.1 MQTT-6.0.0-2).";
+    WebsocketSubprotocolUnnamed => "websocket-subprotocol-unnamed",
+        "The answer to a WebSocket request names no subprotocol (MQTT-6.0.0-4).";
+    LegacyWebsocketSubprotocolOld => "legacy-websocket-subprotocol-old",
+        "The answer to a WebSocket request names the subprotocol `mqttv3.1` (MQTT 3.1.1 MQTT-6.0.0-4).";
 }
 
 impl Mutant {
@@ -1535,6 +1551,30 @@ pub fn reused_identifier_dropped(version: Version, qos2: bool, id: u16) -> bool 
     }
     let previous = LAST[usize::from(qos2)].swap(u32::from(id), Ordering::Relaxed);
     previous == u32::from(id) && active(mutant)
+}
+
+/// The first byte of a WebSocket frame of the broker under the selected
+/// mutant.
+pub fn websocket_frame(first: u8) -> u8 {
+    if active(Mutant::WebsocketPacketsInText) {
+        0x81
+    } else if active(Mutant::LegacyWebsocketPacketsInReserved) {
+        0x83
+    } else {
+        first
+    }
+}
+
+/// The answer to a WebSocket request under the selected mutant.
+pub fn websocket_answer(answer: String) -> String {
+    const NAME: &str = "Sec-WebSocket-Protocol: mqtt\r\n";
+    if active(Mutant::WebsocketSubprotocolUnnamed) {
+        answer.replace(NAME, "")
+    } else if active(Mutant::LegacyWebsocketSubprotocolOld) {
+        answer.replace(NAME, "Sec-WebSocket-Protocol: mqttv3.1\r\n")
+    } else {
+        answer
+    }
 }
 
 #[cfg(test)]

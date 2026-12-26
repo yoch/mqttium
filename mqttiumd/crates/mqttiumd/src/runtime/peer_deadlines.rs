@@ -27,7 +27,8 @@
 //! (`fire_instant`): on the nanosecond clock of `Instant` the two are the
 //! same condition, and a wake at exactly `base + span` does not spin.
 use super::{
-    CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable, note_end_visited, ns_since,
+    CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerCold, PeerTable, note_end_visited,
+    ns_since,
 };
 use crate::settings::Bounds;
 use std::collections::BTreeSet;
@@ -96,6 +97,15 @@ pub(super) fn fire_instant(base: Instant, span: Duration, strict: bool) -> Optio
     } else {
         Some(at)
     }
+}
+
+/// The first instant at which a check of `now - base` against `span` ends a
+/// wait that began at `base`: `fire_instant`, or later while a gap of the
+/// broker gives it time (`gaps::judged_at`).
+#[inline]
+pub(super) fn end_instant(base: Instant, span: Duration, strict: bool) -> Option<Instant> {
+    let at = fire_instant(base, span, strict)?;
+    Some(crate::gaps::judged_at(base, at))
 }
 
 /// A kind of deadline a connection owes.
@@ -168,20 +178,20 @@ pub(super) fn deadline_of(
     let closing = cold.and_then(|c| c.closing).map(|f| (f.code, f.decided));
     match kind {
         PeerDeadline::CloseFlush => {
-            closing.and_then(|(_, since)| fire_instant(since, CLOSE_FLUSH_FALLBACK, true))
+            closing.and_then(|(_, since)| end_instant(since, CLOSE_FLUSH_FALLBACK, true))
         }
         PeerDeadline::TlsGrace => closing
             .filter(|_| cold.is_some_and(|c| c.tls_grace))
-            .and_then(|(_, since)| fire_instant(since, TLS_TERMINAL_GRACE, false)),
+            .and_then(|(_, since)| end_instant(since, TLS_TERMINAL_GRACE, false)),
         // Once the close is decided, its flush has the limit.
         _ if closing.is_some() => None,
         PeerDeadline::CapacityWait => {
             let credit = cold
                 .and_then(|c| c.capacity_wait)
-                .and_then(|since| fire_instant(since.max(progress.credit), bounds.credit, true));
+                .and_then(|since| end_instant(since.max(progress.credit), bounds.credit, true));
             [credit, end()].into_iter().flatten().min()
         }
-        PeerDeadline::Takeover => cold.and_then(|c| c.takeover_look),
+        PeerDeadline::Takeover => cold.and_then(PeerCold::takes_over_at),
         PeerDeadline::Connect => (peer.pending || !peer.connected)
             .then(|| peer.connect_at(started, bounds.connect))
             .flatten(),

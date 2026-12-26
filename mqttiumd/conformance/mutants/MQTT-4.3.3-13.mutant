@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 3daff6191..04cab9491 100644
+index 3cef313a0..7c310c328 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -965,6 +965,8 @@ struct Slot {
+@@ -979,6 +979,8 @@ struct Slot {
      /// is in `slot_by_key` no more, and only waits for the answer of the store,
      /// which it tells nobody.
      replaced: bool,
@@ -11,28 +11,28 @@ index 3daff6191..04cab9491 100644
  }
  
  impl Slot {
-@@ -5671,7 +5673,19 @@ impl Owner {
+@@ -5705,7 +5707,19 @@ impl Owner {
                          }
                      }
-                 } else {
--                    self.plan_answer(slot, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
-+                    // MUTANT MQTT-4.3.3-13: suppress PUBCOMP only when this
-+                    // exchange's message expiry has actually passed.
-+                    let expired = slot.expiry.is_some_and(|e| {
-+                        self.message_now.is_some_and(|now| {
-+                            matches!(
-+                                e.state(now),
-+                                crate::contract::message_expiry::ExpiryState::Expired
-+                            )
-+                        })
-+                    });
-+                    if !expired {
-+                        self.plan_answer(slot, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
-+                    }
-                     Change::End {
-                         slot: index,
-                         finished,
-@@ -6471,13 +6485,13 @@ impl Owner {
+                     Some(frame) => {
+-                        self.plan_answer(slot, frame, draft)?;
++                        // MUTANT MQTT-4.3.3-13: suppress PUBCOMP only when this
++                        // exchange's message expiry has actually passed.
++                        let expired = slot.expiry.is_some_and(|e| {
++                            self.message_now.is_some_and(|now| {
++                                matches!(
++                                    e.state(now),
++                                    crate::contract::message_expiry::ExpiryState::Expired
++                                )
++                            })
++                        });
++                        if !expired {
++                            self.plan_answer(slot, frame, draft)?;
++                        }
+                         Change::End {
+                             slot: index,
+                             finished,
+@@ -6493,13 +6507,13 @@ impl Owner {
                  let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                  let op = in_flight.operation;
                  let Some(Input::Packet {
@@ -48,7 +48,7 @@ index 3daff6191..04cab9491 100644
                  // Committed, it ends the older ones of its topic.
                  if retain {
                      self.pubsub.retained.admitted_behind(&in_flight, &topic);
-@@ -6501,6 +6515,7 @@ impl Owner {
+@@ -6523,6 +6537,7 @@ impl Owner {
                      retired: false,
                      digest,
                      replaced: false,
@@ -56,7 +56,7 @@ index 3daff6191..04cab9491 100644
                  })?;
                  let Unclaimed { read, kept } =
                      unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
-@@ -7036,6 +7051,7 @@ impl Owner {
+@@ -7058,6 +7073,7 @@ impl Owner {
                      retired: false,
                      digest: Some(*digest),
                      replaced: false,

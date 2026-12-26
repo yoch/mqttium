@@ -1,11 +1,10 @@
 #!/bin/sh
 # Build the pinned benchmark broker and its matching client library and publisher.
 set -eu
-out=${1:?usage: build-load-reference.sh NEW_DIRECTORY [2.1.4|2.0.21]}
+out=${1:?usage: build-load-reference.sh NEW_DIRECTORY [2.1.4]}
 version=${2:-2.1.4}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 case "$version" in
-    2.0.21) exec sh "$root/preview/build-mosquitto-reference.sh" "$out" ;;
     2.1.4) sh "$root/tests/compat/build-reference.sh" "$out" ;;
     *) echo "unsupported load reference: $version" >&2; exit 2 ;;
 esac

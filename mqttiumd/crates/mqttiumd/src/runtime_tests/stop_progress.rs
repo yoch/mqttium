@@ -42,7 +42,7 @@ fn code(stopped: Result<(), Failure>) -> Result<(), &'static str> {
     stopped.map_err(|failure| failure.code)
 }
 
-/// The writer commits one group a second, of twelve ends at most: the stop
+/// The writer commits one group a second, of twenty-four ends at most: the stop
 /// lasts several, longer than its bound, and is complete, because each group
 /// is a step.
 #[test]
@@ -54,7 +54,8 @@ fn a_stop_waits_for_ends_that_are_committed_slowly() {
         TestWriter::DurableGated(Arc::clone(&gate)),
         Hooks::default(),
         |runtime, directory| {
-            let clients: Vec<_> = (0..16)
+            runtime.limits.closing_inputs *= 4;
+            let clients: Vec<_> = (0..32)
                 .map(|n| open(runtime, &format!("kept-{n:02}"), HELD))
                 .collect();
             gate.close();
@@ -78,7 +79,7 @@ fn a_stop_waits_for_ends_that_are_committed_slowly() {
             let store =
                 mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
                     .unwrap();
-            assert_eq!(store.sessions.len(), 16);
+            assert_eq!(store.sessions.len(), 32);
             assert!(store.sessions.values().all(|held| held.detached.is_some()));
         },
     );
@@ -180,7 +181,7 @@ fn a_stop_commits_no_end_the_next_start_finds_by_itself() {
 /// from the last instant committed, and they would live again meanwhile.
 #[test]
 fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
-    const ENDED: usize = 24;
+    const ENDED: usize = 48;
     const DUE: usize = 20;
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {

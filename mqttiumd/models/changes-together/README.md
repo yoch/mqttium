@@ -21,22 +21,26 @@ few clients. They prove nothing of the Rust code and replace none of its tests.
    compared with the number held when the change was sent. It is above the present
    number by no more than the changes in flight, itself included.
 5. **What names the present number, or would move it unseen, waits until no change is
-   in flight:** a publication that is stored, the page of a Will, a session command.
+   in flight:** a publication that is stored, the page of a Will, the end of a session
+   with subscriptions. The other session commands wait for no change, and no change waits
+   for them.
 6. **A group closes as soon as something waits for its end.** From then on no change
    goes, neither a new one nor one of the line, until the last one in flight is
    answered. It does not matter what waits, nor where: in the
    line (a publication, a retained message sent again, a message at QoS 0 for a client
-   whose change is in flight) or outside it (the read of the Wills, a session command,
-   an end sent again). What was told to wait counts; no list of them is kept, so none
-   can be forgotten. Two waits do not count: a change that waits for the change of its
-   own client, or for a place among those in flight. Else one client that sends two
-   SUBSCRIBEs in a row would hold everybody.
+   whose change is in flight) or outside it (the read of the Wills, or the end of a
+   session with subscriptions, whether its connection ended, a CONNECT asks for a new
+   session, or it is sent again). What was told to wait counts; no list of them is
+   kept, so none can be forgotten. Two waits do not count: a change that waits for the
+   change of its own client, or for a place among those in flight. Else one client that
+   sends two SUBSCRIBEs in a row would hold everybody.
 7. **What waits outside the line goes before the next group.** The line is tried first
    when an answer comes, and its head may be a change. That change gives way once, to
    all those that are ready together, then it goes.
 8. **Only what is ready counts, in 6 and in 7:** what would go at once if no change were
-   in flight. A CONNECT may wait for a place among the sessions, and that may take
-   hours. So a command asks for the end of the changes last, after all that it needs.
+   in flight, and no other session command. An end may wait for a place among those that
+   are to be sent again, and nobody knows for how long. So a command asks for the end of
+   the changes last, after all that it needs.
 9. **The owner has room for every answer.** Before it sends a change, it counts the
    subscriptions that those in flight add, and never what they remove. If the change
    does not fit while others are in flight, it waits for their end, as in 5. It is
@@ -150,8 +154,8 @@ python ../tools/formal/run_tlc.py --models-dir models/changes-together
 | `CommitOfUnknownOutcome` | none | `apply_group` answers `PendingOrUnknown` for each member | `each_change_of_a_commit_without_answer_is_asked_for` |
 | `Resolve` | none | `Owner::plan_pubsub_deadline` emits `ResolveAndFence` | `each_change_of_a_commit_without_answer_is_asked_for` |
 | `Done` | none | nothing is left | none |
-| `ComesOutside`, `OutsiderIsTold`, `GoesOutside` | 6, 7, 8 | what is refused outside the line because a change is in flight: the session commands (`Owner::no_change_in_flight`), and those that the choice would admit (`Runtime::lifecycle_plan`); an end sent again | `a_connect_goes_among_changes_without_pause` (`mut-only-the-line-counts`), `a_connect_that_waits_for_a_place_does_not_part_the_changes` (`mut-waits-for-what-is-not-ready`) |
-| `HeadGivesWay` | 7, 8 | `Runtime::before_head`, once for each group (`others_went`); the last answer of the group lets an end that was refused be tried again (`StepFacts::changes_closed`) | `a_session_end_sent_again_goes_among_changes_without_pause` (`mut-the-head-does-not-give-way`), `a_change_gives_way_once_to_clients_that_connect_without_pause` (`mut-always-gives-way`), `a_client_that_waits_does_not_part_the_changes_of_the_line` |
-| `ReadinessTurns` | 8 | what the lifecycle choice reads beside the change: places, receipts, room (`Runtime::lifecycle_external`) | `a_connect_that_waits_for_a_place_does_not_part_the_changes` |
+| `ComesOutside`, `OutsiderIsTold`, `GoesOutside` | 6, 7, 8 | what is refused outside the line because a change is in flight: the ends of sessions with subscriptions (`Owner::no_change_in_flight`), and those of them that wait for the choice (`Runtime::lifecycle_plan`, `LifecycleQueue::route_change_waits`); an end sent again | `a_connect_that_ends_a_session_goes_among_changes_without_pause` (`mut-only-the-line-counts`), `a_connect_that_waits_for_a_place_does_not_part_the_changes` (`mut-waits-for-what-is-not-ready`) |
+| `HeadGivesWay` | 7, 8 | `Runtime::head_lets_others_go`, once for each group (`others_went`); an end sent again waits at the head of the line, before every change | `a_session_end_sent_again_goes_among_changes_without_pause` (`mut-the-head-does-not-give-way`), `a_change_gives_way_once_to_clients_that_connect_without_pause` (`mut-always-gives-way`), `a_client_that_waits_does_not_part_the_changes_of_the_line` |
+| `ReadinessTurns` | 8 | what else the end needs: a place among the ends that are to be sent again, a receipt | `a_connect_that_waits_for_a_place_does_not_part_the_changes` |
 | `Comes` | 3, 6 | as `ChangeComes` and `PublicationComes` | as `ChangeComes` and `PublicationComes` |
 | `Answered` | 4 | as `TakeAnswer`: the answer frees a place, then the line is tried first (`Runtime::retry_deferred`) | as `TakeAnswer` and `HeadGoes` |

@@ -92,7 +92,7 @@
     {
       "decision": "0013",
       "path": "docs/decisions/0013-broker-behaviours-left-open.md",
-      "sha256": "cb76a8786465fa54a30d7ff1c458864c0ecad09cf3bfbd21618821226b422a09"
+      "sha256": "d1fee1fe170e0a2e81cf9ad1363d74f40c0ed4f8da2f5a50b34acee0cefd8cd7"
     },
     {
       "decision": "0014",
@@ -132,7 +132,7 @@
     {
       "decision": "0022",
       "path": "docs/decisions/0022-product-tcp-qos2.md",
-      "sha256": "fd3a27a6240f371b35c86063cd255a9ce202826727ecc6378386840b3c97ef9b"
+      "sha256": "b44a36cbe57fac9b2398c6aa970aba3acee164c548bbad1d58e6d27942823a27"
     },
     {
       "decision": "0023",
@@ -172,7 +172,7 @@
     {
       "decision": "0030",
       "path": "docs/decisions/0030-finite-session-expiry.md",
-      "sha256": "37570a5a4605f48e6fb10b153f707e107fce7bab72de938c89842cb3d9401b72"
+      "sha256": "ac173f55e0d8ee5bdd54629943d846dfd8a4d02ce799bbd3de6962b138fce680"
     },
     {
       "decision": "0031",
@@ -197,7 +197,7 @@
     {
       "decision": "0035",
       "path": "docs/decisions/0035-private-mtls-profile.md",
-      "sha256": "acd11a38d08f9d55ec6865e1500d116a581e23acd815b049175918d8979e5bc1"
+      "sha256": "e58e8e0c19ce2bf8db2216b813c919897bed3693f29ac12c4249cf189e6d3b57"
     },
     {
       "decision": "0036",
@@ -242,17 +242,17 @@
     {
       "decision": "0044",
       "path": "docs/decisions/0044-reactor-runtime-and-evidence-tiers.md",
-      "sha256": "2204e1fc572eadfa6592eb5d3076e0af5368637d9c47580d85a2bb387ca0c12c"
+      "sha256": "b63e234b89c0acd5a5d730fb5f4d1923d027d33894becf86e4d757f47e3f790b"
     },
     {
       "decision": "0045",
       "path": "docs/decisions/0045-group-commit.md",
-      "sha256": "2ce338365bfb985e85bdecf30eaf0c4dd37b1ce3216643cfc98ecacfaa7beda2"
+      "sha256": "376b8b50155e515cb233dccf5a9fe9baa00a510f690ca96c65c35da96cef80ca"
     },
     {
       "decision": "0046",
       "path": "docs/decisions/0046-input-backpressure.md",
-      "sha256": "e103e429401f656a66c73750592012cb4723fbd27e28324a34cedf85b1b646ba"
+      "sha256": "0d87d61d3e3e3f94a42839f107682915a384aba2855dacdd04f6476b141ac93c"
     },
     {
       "decision": "0047",
@@ -292,7 +292,7 @@
     {
       "decision": "0054",
       "path": "docs/decisions/0054-mosquitto-config-subset.md",
-      "sha256": "da8ebeadf14d90c0b414b11a745c4cdb8cc014be98aca7292b6ccc6db7d69bba"
+      "sha256": "9e8cc5ed14027ddf459cdc96298ab7a2ce5dbc7dcd8bdf77638ce6f06fd60d16"
     },
     {
       "decision": "0055",
@@ -347,12 +347,12 @@
     {
       "decision": "0065",
       "path": "docs/decisions/0065-lot9-refusals-fairness-and-atomic-fanout.md",
-      "sha256": "2e00a952e2c0cbe00d2d5f27fbb2e98cfaaa142c6af50c243c2a1bc86f6c9a20"
+      "sha256": "0636065e3191b7c7d20c34950dda5f996be4c95f8fc7a047ae2fd8d509b05ff0"
     },
     {
       "decision": "0069",
       "path": "docs/decisions/0069-concurrent-distinct-session-open-batching.md",
-      "sha256": "d62119811f525230e8199b90317c1a34e2b291320cf5171d31c334223fb3eda4"
+      "sha256": "3507f0f3d6cd99d81b06e088881612403e3cde9f3ec2f440d024b625d12a486f"
     },
     {
       "decision": "0070",
@@ -362,7 +362,7 @@
     {
       "decision": "0071",
       "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
-      "sha256": "d334aac98961760fbcc824effcd12fd3f4f885a7a583ab28b799f3c3f73a8415"
+      "sha256": "c3b188bce79d543a8ceac0c869fde42c9e8ae2f3ba74e18be8db4823464d030f"
     },
     {
       "decision": "0072",
@@ -377,7 +377,7 @@
     {
       "decision": "0074",
       "path": "docs/decisions/0074-requested-release-amendment.md",
-      "sha256": "4852ac0223fe50ebdc2322ab2dcf3f319de7f0cbe06cbfe298624e1bdb123bf4"
+      "sha256": "7db56450fb8478aa3f8c50c91814d5dd982496c2a3c24b4d8616b64683efd5a8"
     },
     {
       "decision": "0075",
@@ -422,7 +422,7 @@
     {
       "decision": "0083",
       "path": "docs/decisions/0083-product-event-wall-clock-time.md",
-      "sha256": "668a3ff2cf19dc241935a2b99f534c1dd9c6dc24a30bfd89dfc6f0e79894bb61"
+      "sha256": "3c35b10073562c2e35ad898dcd5856b548b01d8351c7b372b030e9fb85b32f5c"
     },
     {
       "decision": "0084",
@@ -433,6 +433,11 @@
       "decision": "0085",
       "path": "docs/decisions/0085-message-contents-by-number.md",
       "sha256": "9b638df858810518a6a04f241c03cfa9e0dae17e35ba4e7b4712bfd792a7ffc1"
+    },
+    {
+      "decision": "0086",
+      "path": "docs/decisions/0086-statistics-topics.md",
+      "sha256": "92a1c3d39a7e5096874131287edec104bbcba89087474a3ec7eaf4fb3de535d1"
     }
   ],
   "entries": [

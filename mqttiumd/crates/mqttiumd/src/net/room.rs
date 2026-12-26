@@ -42,6 +42,7 @@
 //! the core do this among themselves, each change under one lock, which a
 //! connection within its `OWN` does not take.
 
+use crate::gaps::judged_at;
 use crate::sync::{AtomicBool, AtomicUsize, Mutex, MutexGuard, Ordering, fence};
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
@@ -354,11 +355,25 @@ impl<H> Entry<H> {
         }
         if self.time.wait != wait.number {
             // Nothing of it has changed since somebody waits.
-            return Some(wait.since + PATIENCE);
+            return Some(judged_at(wait.since, wait.since + PATIENCE));
         }
         // A TLS record counts whole until it opens, and may hold less.
         let came = self.held.came.saturating_sub(self.time.came);
-        Some(self.time.since? + allowed(came).saturating_sub(self.time.used))
+        let since = self.time.since?;
+        let left = allowed(came).saturating_sub(self.time.used);
+        Some(judged_at(since, since + left))
+    }
+
+    /// Its time stops at `now`: it keeps what it had left, a stop of the broker
+    /// counted.
+    fn stop_time(&mut self, since: Instant, now: Instant) {
+        let allowed = allowed(self.held.came.saturating_sub(self.time.came));
+        let over = judged_at(since, since + allowed.saturating_sub(self.time.used));
+        self.time.used = match over.checked_duration_since(now) {
+            Some(left) => allowed.saturating_sub(left),
+            None => self.time.used + now.saturating_duration_since(since),
+        };
+        self.time.since = None;
     }
 }
 
@@ -519,6 +534,19 @@ impl<H: Holder> Room<H> {
         });
         tell(told);
         has_room
+    }
+
+    /// The input of `connection` has ended while a packet of it waited for room:
+    /// it needs none any more. `change` states what its transport still holds.
+    pub(crate) fn wait_no_more(&self, connection: &Arc<H>, now: Instant, change: impl FnOnce(&H)) {
+        tell(self.under_lock(now, |state, _| {
+            change(connection);
+            state.leave_lines(key(connection));
+            state.change(connection, now, |entry| {
+                (entry.asks, entry.in_short_line) = (None, false);
+            });
+            state.refresh(connection, now);
+        }));
     }
 
     /// `connection` ends: `change` states what its transport still holds,
@@ -707,10 +735,7 @@ impl<H: Holder> State<H> {
             // The time runs while the client can act, and what is used of it
             // stays used.
             match (entry.time.since, entry.client_can_act()) {
-                (Some(since), false) => {
-                    entry.time.used += now.saturating_duration_since(since);
-                    entry.time.since = None;
-                }
+                (Some(since), false) => entry.stop_time(since, now),
                 (None, true) => entry.time.since = Some(now),
                 _ => {}
             }
@@ -891,7 +916,7 @@ impl<H: Holder> State<H> {
             return None;
         }
         let since = still.unwrap_or(now);
-        let over = since + PATIENCE;
+        let over = judged_at(since, since + PATIENCE);
         if over <= now {
             return Some(first);
         }

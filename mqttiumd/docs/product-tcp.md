@@ -1,13 +1,15 @@
 # MQTT preview for private networks
 
 A broker started from a `mosquitto.conf` serves its listeners: plain TCP on
-any interface, TLS 1.2 and 1.3 without client certificate, password files
-and access rules; the [migration guide](migration-from-mosquitto.md) states what it reads and how it differs from
-Mosquitto 2.1.4. Started from its command line alone, it serves one
-anonymous plain TCP listener (`--listen`, 127.0.0.1:1883 by default). The
+any interface, TLS 1.2 and 1.3 without client certificate, either of them with
+[WebSocket](#mqtt-over-websocket), password files and access rules; the [migration guide](migration-from-mosquitto.md) states what it reads and how it differs from
+Mosquitto 2.1.4. Started from its command line alone, with a store (`--db`)
+or a `--storage-mode`, it serves one anonymous plain TCP listener (`--listen`,
+127.0.0.1:1883 by default); with neither, see
+[Mosquitto's command line](#mosquittos-command-line). The
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
-ClientID ownership and static topic grants; for setup, see the [secure preview guide](../preview/SECURE.md)
-and [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
+ClientID ownership and static topic grants; see
+[record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
 schema 23 and a database separate from the schema 22 of the other listeners.
 The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
@@ -15,9 +17,7 @@ effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
 the bounded profile of the earlier receptions, which
 `contracts/v1/product-profile.json` freezes.
 
-The same listener accepts MQTT 3.1.1 and MQTT 5. The
-[interoperability preview](../preview/MQTT311.md) shows ordinary Mosquitto clients
-using the default MQTT version and the shared routing across both versions.
+The same listener accepts MQTT 3.1.1 and MQTT 5, with one routing for both.
 The adapter retains the protocol level for each transport generation.
 [record 0038](decisions/0038-mqtt311-wire-profile.md) specifies the level-4
 profile. [record 0040](decisions/0040-mqtt311-incoming-qos2.md) adds incoming
@@ -44,18 +44,11 @@ Effective delivery QoS is the minimum of the published and granted QoS:
 Replacing a filter changes
 future matching decisions, not the QoS of an existing obligation.
 
-## Downloadable local preview
-
-The PR's `mqttiumd-secure-preview-linux-x86_64` artifact contains the normal
-standalone archive. Extract it and run `./start.sh ./data`; no laboratory,
-Git or compiler is required. The bundled [quick start](../preview/README.md)
-starts temperature and archive receivers with the Mosquitto MQTT 5 clients.
-Keep the data directory for restart; logs are fresh for every start. The
-artifact's BUILD.json and extraction receipt identify its actual platform.
+## Topic filters
 
 `atelier/+/temperature` selects one level; `atelier/#` includes the parent and
 all descendants. Empty levels are significant. Leading wildcards exclude `$`
-topics; explicit `$SYS/#` is allowed but creates no metrics service. Matching
+topics; `$SYS/#` reads [those of the broker](#the-topics-of-the-broker-sys). Matching
 preserves UTF-8 bytes and case. A session with several eligible matching
 filters gets one delivery at their maximum granted QoS, capped by the published
 QoS. No Local is applied separately to each contribution.
@@ -85,6 +78,28 @@ cargo build --locked -p mqttiumd
 python -m pip install -r tests/system/requirements.txt
 ```
 
+### Mosquitto's command line
+
+The options of `mosquitto` mean what they mean there; `-h` lists them with this
+broker's own.
+
+| Option | What it does |
+| - | - |
+| `-c PATH`, `--config-file PATH` (or `--config`) | Reads the configuration file |
+| `-p PORT`, `--port PORT` | The port on 127.0.0.1 and ::1, instead of 1883, of a broker whose file names no listener or that has no file; it may be repeated. When the file names a listener the option has no effect, and a warning says so |
+| `-v`, `--verbose` | Every record in the journal, whatever the file's `log_type`: as `log_type all` |
+| `-q`, `--quiet` | No journal, whatever the file and `-v` say. The warnings of the start and a refusal to start are still printed |
+| `-d`, `--daemon` | In the background (Linux only): the command ends with status 0 once the configuration is read, before the broker serves; a later refusal is in the journal alone. Standard output and standard error are closed, and a warning says so when the journal goes nowhere else |
+| `--test-config` | Reads and checks the file that `-c` names, starts nothing, and ends with status 0 when the broker would accept it, certificates and keys included. `check-config PATH` gives the decision on every line |
+| `-h`, `--help`; `--version` | On standard output; nothing starts |
+
+Without a file and without any option of its own, as `mqttiumd`, `mqttiumd -v`
+or `mqttiumd -p 1884`, the broker starts as `mosquitto` does: anonymous
+clients of this machine alone, and a store in memory. One line on standard
+error says so.
+
+### The options of this broker
+
 Five options size and observe the executable (records 0044, 0046, 0051
 and 0066):
 
@@ -94,7 +109,7 @@ and 0066):
 | `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
 | `--max-connections N` | 1 to 1,000,000; another value is refused. Each connection needs a session: a value above `global_max_clients` serves as many connections as that, with a start-up warning | That of `global_max_connections` below; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 25% |
-| `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record. A journal file that refuses its lines ends the run at `audit`, not at `ops` | `ops`; `audit` in a build with `test-hooks` |
+| `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record, and the broker goes no further without it: the thread whose record it is waits for the journal file, and a file that refuses it ends the run. At `ops` the file has a thread of its own: neither a slow file nor a full one holds the broker or ends the run | `ops`; `audit` in a build with `test-hooks` |
 
 Native settings with explicit bounds open values this version fixed
 before. Each defaults to the value it had; a value outside its bounds
@@ -106,6 +121,7 @@ in its `restart_required` record.
 | Setting | What it bounds | Default | Bounds | Raising or lowering it |
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
+| `mqttiumd_events_queue_bytes` | Records that wait for the event journal's file, while it is slow or refuses them, before it lacks the next ones and counts them. Not used at `mqttiumd_event_level audit`, where none waits | 1,048,576 bytes | 65,536 to 16,777,216 bytes, and `mqttiumd_events_max_bytes` at most | Raising keeps more records through a longer stall or a longer time without room, for up to twice as much memory while they wait; lowering loses some sooner |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the two segments may together reach four times the value, and the image comes on top) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_clock_timeout` | How long the machine has been up when the start waits no more for the civil clock to be set, after a restart of the machine and only if the store's last anchor knew that clock ([the broker's time](#the-brokers-time-record-0030)) | 60 s | 0 to 600 s; 0 never waits | Raising gives a slow network the time to set the clock of a machine without a battery; lowering opens the broker sooner, and a stop may then not be counted |
@@ -750,9 +766,7 @@ python tests/system/external_sessions.py --client paho --port 1883 \
   --disconnect-expiry 0 --expected-session-present 1
 ```
 
-These helpers use the public APIs. The reception command
-`tools/run_session_reception.sh /tmp/mqttiumd-session-reception` additionally
-waits for the broker's known lifecycle result and independent durable cleanup.
+These helpers use the public APIs.
 
 The profile accepts ordinary and retained QoS 0/1/2 PUBLISH, PUBREL, hierarchical SUBSCRIBE and
 UNSUBSCRIBE, recipient PUBACK/PUBREC/PUBCOMP, PINGREQ and ordinary DISCONNECT. Completed valid
@@ -939,15 +953,14 @@ the configuration gives and that has no room draws a warning on standard error
 and in the journal (`startup_warning`, with both numbers). The start also
 gives the kernel's table of the process's descriptors the size of the run, so
 that it does not grow while the clients come: 8,192 places and 66 KiB for
-4,096 connections, 131,072 places and 1 MiB for 100,000. Raise the hard
-limit of the service then, for example with systemd:
+4,096 connections, 131,072 places and 1 MiB for 100,000. systemd gives a
+service a hard limit of 524,288, so its unit needs no `LimitNOFILE`, and a
+lower one there would take connections away. For more connections than that:
 
 ```ini
 [Service]
-LimitNOFILE=8192
+LimitNOFILE=1048576
 ```
-
-(["Stopping the broker"](#stopping-the-broker) has the whole unit.)
 
 The kernel setting `net.core.somaxconn` bounds the clients that may arrive at
 the same instant on a listening socket, 4,096 by default on current kernels:
@@ -971,21 +984,31 @@ listening socket itself ends the run (`accept_failed`).
 Timers, ordinary inputs and the effect box are multiplied for every further
 sixteen connections of the limit; the effect box stops at 4,096 and the commands in flight at 512. A full input queue slows its peer through
 TCP and closes nothing; the store worker commits the commands waiting in
-its queue as one transaction (record 0045). Maintenance and up to sixteen
+its queue as one transaction (record 0045). Maintenance and up to thirty-two
 session lifecycle operations in flight share the writer's reserved control
-lanes of 32 places; consecutive lifecycle commands are committed as one
-transaction (record 0069), which the question of a CONNECT about the Will of
-its client does not divide: it is answered after the commit. The lifecycle
+lanes of 64 places; the lifecycle commands that wait are committed with those
+commands, in one transaction of which they are the first and take at most half
+(record 0069). The question of a CONNECT about the Will of its client does not
+divide it: it is answered after the commit. When the store cannot commit such a
+transaction, the lifecycle commands and the others are presented again, apart:
+a message too large for the disk does not hold the end of a session.
+
+Only the end of a session with subscriptions, or the CONNECT that replaces it,
+changes what a message leans on. Such an operation starts when no message and
+no subscription change is waiting for the store's answer, and those that wait
+go first; several start together. Every other one, a client that connects or
+one that leaves its session behind, starts beside them. The lifecycle
 operations that wait for a place
 (session opens, the close, Will-end and detach intents, due session
 expiries) wait in one queue: the connections' operations in the order their
 CONNECT or intent arrived, the expiries in the order they fell due. The
-coordinator admits a set of them when the lifecycle is empty, the kind that
+coordinator admits a set of them when none is in flight, the kind that
 leads it first: while both kinds wait, a set led by the connections'
 operations is followed by one led by the expiries, and the reverse.
-Operations other than opens take at most twelve of the sixteen places.
-While a set is in flight, nothing joins it if an operation of the other
-kind could be admitted. No two operations of one Client Identifier,
+Operations other than opens take at most twenty-four of the thirty-two places,
+and the kind that leads leaves one of these to the other. While a set is in
+flight, nothing joins it if an operation of the other kind could be admitted:
+a CONNECT waits for the end of a set of expiries, and no longer. No two operations of one Client Identifier,
 session or connection are in flight together; among the connections'
 operations a later one sharing any of them with an earlier one waits
 behind it, and an expiry waits behind a waiting close, Will end or detach
@@ -1103,27 +1126,47 @@ arrives meanwhile is served at once, as any packet is; a peer whose bytes have
 all been read, a byte of a packet and silence included, is not deferred and is
 closed at its deadline.
 
-Keep Alive does not judge a client that the broker has stopped reading while
-its bytes wait, in the socket or in the transport: its messages wait for the
-store, for room, for a place in its window or for a credit, and its PINGREQ behind
-them. The clock starts again when these bytes are read, and with each 256 KiB that
-the broker reads at once of a longer packet, so a client that is gone
-meanwhile is found one and a half Keep Alive after its last byte is read, and
-5 seconds at most if the broker was reading as it was judged. The write of its
-answers has its own limit (`mqttiumd_write_timeout`). A client
-whose bytes have all been read is judged, although its later packets would find
-no room.
+When the broker has stopped reading a client whose bytes wait, for the store, for
+room, for a place in its window or for a credit, Keep Alive runs from the last bytes
+that its socket has received, read or not. Past it, on Linux, the broker looks at the
+socket:
 
-A client that is gone and waits for room is found one and a half Keep Alive after
-its turn comes. No single time bounds that turn: it depends on those that wait
-before it. Each of them has 5 seconds, and 1 second more for each 32 KiB that it
-sends: 39 seconds at most for the longest packet. As many have theirs at once as
-three quarters of the part hold, about twenty of the longest packets on a machine
-of 1 GiB. So a hundred clients before it, each in the middle of such a packet, take
-half a minute if they are gone too, and three minutes at most if they send as
-slowly as the broker allows. All the 4,096 of the default would take twenty minutes,
-and two hours at most. Meanwhile it keeps its connection and about 34 KiB, and its
-Will is not published; its own next connection takes its place at once.
+- the client could have sent more, since at least half of the memory of its socket is
+  free and the system refused nothing of what it sent: it is silent, and is closed;
+- it may be blocked, since the broker does not read it: its system is asked whether it
+  is there, for a little more than half a Keep Alive, 6 seconds at least. A link that is
+  cut for less than half a Keep Alive ends no client. Without an answer it is closed,
+  at 2.1 Keep Alive, or a little later if some output waited for it. With one it is
+  not, and is judged again one and a half Keep Alive after it.
+
+A client that only waits for a PINGRESP, and sends nothing meanwhile, is silent too: the
+answer to its PINGREQ may wait behind packets that the broker does not read yet.
+
+Linux answers through its module `tcp_diag`, which it loads by itself. Where it is not
+there, the start says so (`startup_warning`), and the broker does as on another system.
+
+A client that ends its connection, or whose system resets it, in the middle of a packet
+that waits for room is known at once. In two cases a client that waits for room is
+found only when its turn comes: its program hangs while its system answers, its socket
+being full; or it ended behind whole packets that the broker has not read, where a
+DISCONNECT may be. On other systems than Linux, every silent client is found then only.
+
+No single time bounds that turn: it depends on those that wait before it. Each of them
+has 5 seconds, and 1 second more for each 32 KiB that it sends: 39 seconds at most for
+the longest packet. As many have theirs at once as three quarters of the part hold,
+about twenty of the longest packets on a machine of 1 GiB. Meanwhile such a client keeps
+its connection and about 34 KiB, and its Will is not published; its own next connection
+takes its place at once.
+
+When the broker reads again, the clock starts with what it reads, and with each 256 KiB
+that it reads at once of a longer packet; a client is then found 5 seconds late at most,
+if the broker was reading as it was judged. The write of its answers has its own limit
+(`mqttiumd_write_timeout`).
+
+The time in which the broker does not run counts against no client. After a stop of more
+than half a second (a paused container, a machine that swaps), a wait that began before it
+has 5 seconds more, counted while the broker runs and given once, before it ends a
+connection. Message Expiry, Session Expiry and Will Delay go on. A slow disk is no stop.
 
 The CONNECT deadline has two parts. The
 peer's: its CONNECT received within the CONNECT timeout (3 s by default) of
@@ -1235,6 +1278,50 @@ results remain correlated after socket closure. Generations do not repeat,
 and the runtime checks its live map before core delivery even after the core's
 bounded closed-generation memory evicts an old entry. Late store results may
 reconcile knowledge but do not authorize output on a retired connection.
+
+### MQTT over WebSocket
+
+A listener with `protocol websockets` serves the clients that speak MQTT over
+WebSocket (RFC 6455, and section 6 of MQTT 3.1.1 and MQTT 5), the browsers
+among them, and no others: MQTT without WebSocket needs a listener of its own.
+
+```text
+listener 9001
+protocol websockets
+websockets_origin https://dashboard.example.com
+```
+
+A client opens it with an HTTP/1.1 request, for any path, that offers the
+subprotocol `mqtt`. With `websockets_origin`, once for each origin, the request
+must come from one of them, written as the browser sends it: scheme, host, and
+port if it is not that of the scheme. That holds back the pages of other sites
+in a browser and nothing else, since any other program sends the origin that it
+likes: the access is still for the passwords and the access rules to decide.
+A request that is refused has its answer and the connection ends:
+
+| Answer | `connection_closed` | Cause |
+| - | - | - |
+| 400 | `ws_malformed_request`, `ws_not_requested` | Not an HTTP request, or one that asks for no WebSocket connection: a client of MQTT alone, a page opened in a browser |
+| 400 | `ws_subprotocol` | The client does not offer `mqtt`, alone or among others: offer it, `mqttv3.1` is not enough |
+| 403 | `ws_origin_not_allowed` | No origin, or one that no `websockets_origin` names |
+| 405, 426, 505 | `ws_method`, `ws_version`, `ws_http_version` | Not `GET`; not version 13 of WebSocket; not HTTP/1 |
+| 431 | `ws_request_too_long` | More bytes than `packet_buffer_size`, 4,096 by default: cookies, most often |
+
+The packets then travel in binary frames, wherever the frames are cut. A frame
+of text ends the connection (`ws_text_frame`), and so does a fault of the
+frames (`ws_unmasked_frame`, `ws_invalid_length`, `ws_protocol_error`). No
+extension is accepted, so nothing is compressed. The broker answers a Ping, but
+it is no packet: the Keep Alive of a client asks for a PINGREQ. The limits and
+the times are those of any other connection: the request, and the CONNECT behind
+it, have `mqttiumd_connect_timeout` together and take the same room, and the
+limits on the sizes count the packets without their frames.
+
+`wss://` is the same listener with `certfile` and `keyfile`. The broker names no
+application protocol in the TLS handshake (ALPN): the clients of WebSocket go on
+with HTTP/1.1 then. A proxy in front of the broker must speak HTTP/1.1 to it, not
+`h2`.
+
+`crates/mqttiumd/tests/websocket_wire.rs` drives such listeners.
 
 ## Filters, ordering and initially QoS 0
 
@@ -1380,6 +1467,61 @@ retained value or read an older one after it:
   stored value first, with RETAIN 1, then the messages that waited, in their
   order: it reads the newest value, older ones, and the newest again. It ends on
   the stored value, unless a message for it was dropped for want of room.
+
+### The topics of the broker (`$SYS`)
+
+The broker publishes what it counts about itself under `$SYS/broker/`, with the
+names and the forms of Mosquitto's topics, so that the tools that read those
+read these. The setting is Mosquitto's `sys_interval`: the seconds between two
+readings, 10 by default, 0 for no such topic.
+
+| Topic, after `$SYS/broker/` | Value |
+| - | - |
+| `version` | `mqttiumd version` and the version |
+| `uptime` | Time since the start: `<n> seconds` |
+| `clients/total`, `clients/maximum` | The sessions, connected or not, and the most a reading found |
+| `clients/connected`, `clients/active` | The sessions a client is connected to |
+| `clients/disconnected`, `clients/inactive` | The others |
+| `clients/expired` | The sessions that ended by their Session Expiry Interval |
+| `subscriptions/count` | The subscriptions |
+| `retained messages/count` | The topics with a retained message |
+| `messages/stored`, `store/messages/count`, `store/messages/bytes` | The messages stored, each once however many receivers it has, and the bytes of their payloads |
+| `messages/received`, `messages/sent` | The MQTT packets of every kind |
+| `bytes/received`, `bytes/sent` | Their bytes, without those of TLS nor of the frames of WebSocket |
+| `publish/messages/received`, `publish/messages/sent` | The PUBLISH packets |
+| `publish/bytes/received`, `publish/bytes/sent` | The bytes of their payloads |
+| `publish/messages/dropped` | The copies that found no room: beyond `max_queued_messages`, or at QoS 0 in the output of their receiver |
+| `connections/socket/count` | The connections accepted at a listener |
+| `load/<what>/1min`, `5min`, `15min` | How much a count grows in a minute, as an average over that time, with two decimals. `<what>`: `messages/received`, `messages/sent`, `publish/received`, `publish/sent`, `publish/dropped`, `bytes/received`, `bytes/sent`, `sockets` (the connections accepted), `connections` (the CONNECT packets) |
+
+They are live messages at QoS 0, made from memory: nothing is stored. A new
+subscription is given every value as it was last read, with RETAIN 1, if its
+Retain Handling asks for retained messages. Each reading then sends the values
+that changed. While no client subscribes to them, the broker does not wake up
+to read them.
+
+A subscription to `#` does not match them (MQTT-4.7.2-1), and no client may
+publish on them. The access rules say who reads them, as for any topic; a rule
+for `#` does not include them, one for `$SYS/#` does. Without an access file,
+every client may read them.
+
+With `log_dest topic`, the records of the event journal are published too, each
+once, as the JSON line that the other destinations get, for the clients that
+subscribe to them at that moment: on `$SYS/broker/log/E` those of a fault, on `W`
+those of a refusal, a failure or a loss, on `N` those of the start and the stop,
+on `I` the others. They tell what happens to the broker and to its clients.
+Whatever `log_type` says, there is no record for each message there, nor the
+`counters` record: one sent to a client that reads these topics would make
+another. They name clients, users and addresses: where not every client may know
+them, an access file must keep `$SYS/broker/log/#` for those who may. A broker
+whose only destination is `topic` keeps its journal nowhere, and what happens
+while nobody subscribes is lost.
+
+Under load, records are lost for these topics rather than any client waiting. A
+client that reads them too slowly loses the oldest of those that wait for it, as
+with any message at QoS 0. When the broker has 4,096 of them still to publish,
+the newer ones are lost, and an `events_dropped` record says how many once there
+is room again. The other destinations have their own queues.
 
 ## Durable obligations delivered at QoS 0
 
@@ -1627,11 +1769,26 @@ removes the cumulative receipt ceiling described below. Outgoing QoS 1 numbers
 are recycled after known durable Finish application; session capacity, active
 claims, checked causal identities and storage budgets remain finite.
 
+### Signals
+
+SIGINT and SIGTERM [stop the broker](#stopping-the-broker). Four others ask
+something of it while it serves, as they do of Mosquitto:
+
+| Signal | What the broker does |
+| - | - |
+| SIGHUP | Opens the path of its journal file again if the file was moved, as `logrotate` does. Reads its configuration file again, and the [certificate and key](migration-from-mosquitto.md#certificates-read-again) of each TLS listener |
+| SIGUSR1 | Writes what its store has not written yet. In `volatile` mode with snapshots, an image, whatever the interval: `volatile_snapshot_saved`, with `forced` true, says that the file is whole and holds everything acknowledged before the signal. Otherwise nothing waits, and `save_without_effect` says why in `cause`: `each_change_is_on_disk` (`durable` and `log`), `store_in_memory_only` (no file to write), `snapshot_is_current` (nothing changed since the last image) |
+| SIGUSR2 | Nothing but the record `signal_not_served`. Mosquitto prints its subscriptions and retained topics for its developers |
+| SIGRTMIN (Linux) | Opens the journal's file again if it was moved, and nothing else |
+
+After SIGUSR1 the file of `volatile` mode may be copied, since each image
+replaces the last one whole. The files of `durable` and `log` modes are
+written all the time: copy them while the broker is stopped.
+
 ### Stopping the broker
 
 SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
-the writer; SIGHUP reloads the configuration (see the migration guide). At the
-stop, before the first connection is closed, every taken CONNECT not yet
+the writer. At the stop, before the first connection is closed, every taken CONNECT not yet
 answered, past its budget or not, is closed `shutdown` with the stop's own
 facts, unless a packet the transport decoded behind it decides the close (a
 DISCONNECT keeps its Session Expiry Interval and its Will decision): the stop
@@ -1640,15 +1797,17 @@ close reads), and a committed open is reconciled as at any close.
 The stop's closes cancel what is still queued on a connection, a busy or
 refusal CONNACK queued before the stop included.
 
-A program that embeds the broker must block SIGINT, SIGTERM and SIGHUP itself
-for SIGHUP to mean "reload" rather than "stop": it calls
-`mqttiumd::signals::block()` in its main thread before it starts any other
-thread and before the run, as the executable does, so that every thread
-inherits the mask and the broker's one waiting thread takes the three
-signals. A run never changes the signal mask of a thread it did not start:
-when the calling thread has not blocked them, the run installs a process-wide
-handler instead, and any of the three signals, SIGHUP included, stops the run
-cleanly.
+A program that embeds the broker must block the signals itself for SIGHUP to
+mean "reload" rather than "stop", and for the three others to reach the
+broker: it calls `mqttiumd::signals::block()` in its main thread before it
+starts any other thread and before the run, as the executable does, so that
+every thread inherits the mask and the broker's one waiting thread takes them.
+A run never changes the signal mask of a thread it did not start: when the
+calling thread has not blocked SIGINT, SIGTERM and SIGHUP, the run installs a
+process-wide handler for these three instead, and any of them, SIGHUP
+included, stops the run cleanly. The others are then the program's own. On
+Linux `block()` keeps every real-time signal for the broker, which answers
+SIGRTMIN alone.
 
 The stop lasts as long as it advances. The listeners end first. Then its
 phases follow one another: the clients (their connections closed, the ends of
@@ -1686,33 +1845,50 @@ publishes the Will of each client whose end was not committed.
 
 Under systemd, the broker says when it is ready, when it stops, and that it
 still advances, so the two timeouts of the unit only bound a broker that says
-nothing:
+nothing. [`service/mqttiumd.service`](../service/mqttiumd.service) is a whole
+unit, with the restrictions that the broker bears: no privilege, no capability,
+and a system that it can only read, but for its own folders. A reload sends
+SIGHUP, then checks the configuration (`mqttiumd check-config`), so `systemctl
+reload` fails on a mistake, and the system's journal says which. What has no
+mistake is taken all the same: a user who was removed is out though a
+certificate is not ready yet, and a new certificate is served though the
+configuration is refused. A broker that ends on a fault is started again after
+2 s, for as long as it takes, unless its configuration is wrong (exit status
+78). The unit starts the broker as its own account, and the drop of privileges
+(`user`) then has nothing to do. For a port under 1024 it needs the capability
+that the unit names. In a unit of a user's own session (`systemctl --user`),
+leave out `ProtectHome`: it hides the socket on which the broker says that it is
+ready.
 
-```ini
-[Service]
-Type=notify
-ExecStart=/usr/local/bin/mqttiumd --config /etc/mqttiumd/mqttiumd.conf
-ExecReload=/bin/kill -HUP $MAINPID
-TimeoutStartSec=90
-TimeoutStopSec=90
-LimitNOFILE=8192
-```
+The other files of [`service/`](../service/) are the account
+(`sysusers.conf`), the configuration that a new installation starts with
+(`mqttiumd.conf`), and what to add to the unit to keep the configuration and
+the folders of Mosquitto (`mosquitto-paths.conf`).
 
-Keep both above `mqttiumd_startup_timeout` and `mqttiumd_stop_timeout`. A
-container runtime hears nothing of this and kills the broker a fixed time
-after its signal, 10 s for Docker and 30 s for Kubernetes: raise it
-(`--stop-timeout`, `terminationGracePeriodSeconds`) above the time a stop
-takes with your clients and your store. In `volatile` mode that time must
-cover one whole image of the store, and in `log` mode two: the one under way
-at the signal is finished, and another follows if anything was committed
-since. The journal of a stop shows how
-long it took: from the `shutdown_step` before the image's record
-(`log_checkpoint_saved` or `volatile_snapshot_saved`, with `forced` true) to
-that record. A broker killed before its end is found in `durable` and `log`
-modes as after any loss of the process; in `volatile` mode everything since
-the last whole snapshot is lost. A periodic snapshot under way at the signal
-is given up and none starts after it, since the last one holds all of it: a
-broker killed during the last one goes back to the snapshot before both.
+The broker also answers a watchdog (`WatchdogSec`), which our unit does not ask
+for and Mosquitto's does: its main loop says that it is alive twice in that
+time, and at each step of the image that it writes itself (`volatile` mode
+without delivery shards), so that a long one is not taken for a broker that
+hangs. With `mqttiumd_event_level audit`, a loop that waits for a slow disk to
+take a line of the journal says nothing meanwhile: 3 minutes, as in
+Mosquitto's unit, leave room for that, and a few seconds do not.
+
+systemd waits 90 s for a start and for a stop unless `TimeoutStartSec` and
+`TimeoutStopSec` say more. Keep both above `mqttiumd_startup_timeout` and
+`mqttiumd_stop_timeout`. A container runtime hears nothing of this and kills
+the broker a fixed time after its signal, 10 s for Docker and 30 s for
+Kubernetes: raise it (`--stop-timeout`, `terminationGracePeriodSeconds`) above
+the time a stop takes with your clients and your store. In `volatile` mode that
+time must cover one whole image of the store, and in `log` mode two: the one
+under way at the signal is finished, and another follows if anything was
+committed since. The journal of a stop shows how long it took: from the
+`shutdown_step` before the image's record (`log_checkpoint_saved` or
+`volatile_snapshot_saved`, with `forced` true) to that record. A broker killed
+before its end is found in `durable` and `log` modes as after any loss of the
+process; in `volatile` mode everything since the last whole snapshot is lost. A
+periodic snapshot under way at the signal is given up and none starts after it,
+since the last one holds all of it: a broker killed during the last one goes
+back to the snapshot before both.
 
 **Changing the storage mode.** A start in another mode finds what a start in
 the same mode would find, after a clean stop and after a kill. After a kill in
@@ -1798,8 +1974,9 @@ at a fixed width (`2026-12-19T21:57:45.161840Z`). Ordered by `seq` and by
 `time`, the records agree as long as the wall clock does not step back;
 `time` is what the clock read, and it can step, so order and gaps are read
 from `seq`. A clock set before 1970 is written as the epoch. Every record
-written successfully is offered to every destination as the same line, the
-marker included, and a destination keeps it unless it loses its own copy:
+is offered to every destination as the same line, the marker included (at
+`audit`, a marker once the file has it), and a destination keeps it unless
+it loses its own copy:
 standard output, standard error and syslog queue at most 4,096 lines each,
 and a line that finds the queue full or fails to be written is dropped and
 counted; while the run serves, the count is announced (`events_dropped`)
@@ -1809,9 +1986,10 @@ before `stopped`, the broker attempts once the announcement of each
 destination's outstanding count. Drops after that count was taken (the
 announcement itself, on a full destination, or a write that fails later)
 are counted and not necessarily announced. A gap in `seq` alone does not
-show that a destination lost a record: a change of segment that fails
-consumes the marker's number, which no destination receives (nor, at
-`audit`, the record that caused it). With a journal file, each
+show that a destination lost a record. At `audit`, a change of segment that
+fails consumes the marker's number, which no destination receives, nor the
+record that caused it; at the other levels, a `stopped` that the file refused
+is given again under a later number. With a journal file, each
 destination receives the records in `seq` order; without one, two
 records written at once can reach two destinations in different orders,
 and each destination is put in order by `seq` once collected. The
@@ -1827,33 +2005,50 @@ the receipt reception use the normal build and its normal autocheckpoint.
 
 The journal's file can refuse a line: a full disk or quota (`ENOSPC`,
 `EDQUOT`), a medium that fails (`EIO`), a change of segment that finds no
-descriptor or no file to rename (`EMFILE`, `ENOENT`). What follows depends on
-the event level.
+descriptor (`EMFILE`). It can also neither take a line nor refuse it for a
+while: a disk that stalls. What follows depends on the event level.
 
-- At `ops` the run goes on without the file. Every record keeps taking its
-  sequence number and reaches the other destinations; the file lacks it. The
+- At `ops` the run goes on. A thread of the broker adds its record to a
+  queue and never waits for the file: the journal's own thread writes the
+  records, in the order of `seq`, as soon as the file takes them. The same
+  holds with `log_type debug` or `all`, which write every record.
+
+  When the file refuses lines, its thread keeps them, cuts off a line that
+  the refusal left unfinished, and tries again once a second, with room asked
+  for first; a change of segment that failed is finished in the same way. The
   other destinations are warned at once, and once for the whole suspension:
-  an `events_dropped` record of `sink: file` and `state: suspended`, with
-  the `cause` and the `step` that failed (`append` or `rotation`). Without
-  another destination the warning is written on standard error.
+  an `events_dropped` record of `sink: file` and `state: suspended`, with the
+  `cause` and the `step` that failed (`append` or `rotation`). Without another
+  destination the warning is written on standard error. A file removed,
+  replaced or shortened in the meantime, to make room for instance, is left,
+  and a new one opened at the path.
 
-  The journal's own thread tries the file again once a second; no other
-  thread waits for a try. It cuts off a line the refusal left unfinished,
-  finishes the change of segment, and asks for 64 KiB of room. A file
-  removed, replaced or shortened in the meantime, to make room for instance,
-  is left, and a new one opened at the path. The first record the file then
-  takes is an `events_dropped` of `state: resumed`, after the `log_rotated`
-  marker in a new segment: `dropped` lines are missing, from the number
-  `since_seq` on, the first of them refused `since_ms` milliseconds earlier.
-  `seq` keeps the hole, of exactly that size. The `counters` record that
-  follows, or more than one when the kinds are many, counts the missing
-  lines by kind, each as `<kind>_lost`.
+  The queue holds 1 MiB of records (`mqttiumd_events_queue_bytes`), of which
+  one of a connection takes about 300 bytes. A record that finds it full keeps
+  its sequence number and reaches the other destinations; the file lacks it,
+  and every later one until the queue is at most half full. If the file had
+  refused nothing, the warning is given then, with `cause: queue_full`.
 
-  At the stop the file is tried once more, for one second at most. The run
-  ends well, and `stopped` says in `events_lost` how many lines the file
-  lacked in all; when the file is still suspended, `stopped` goes to the
-  other destinations, or to standard error.
-- At `audit` every record is owed. The file is written no more: what it
+  Once the file takes its lines again, an `events_dropped` of `state: resumed`
+  says how many are missing: `dropped`, from the number `since_seq` on, the
+  suspension having begun `since_ms` milliseconds earlier. `seq` keeps the
+  hole, of exactly that size, right before this record; `dropped` is `0` when
+  the queue had room for them all. The `counters` record that follows a loss,
+  or more than one when the kinds are many, counts the missing lines by kind,
+  each as `<kind>_lost`.
+
+  At the stop, and when a start is refused, the file has one second to take
+  what waits, a file that refuses being tried once more. The run ends well,
+  and `stopped` says in `events_lost` how many lines the file lacked in all,
+  if any; when the file does not take that record, it goes to the other
+  destinations, or to standard error. A write that hangs until the end may
+  still reach the file after it: its lines are counted apart, in
+  `events_unconfirmed`, and the file stays locked meanwhile, so that a run that
+  the same process starts on it is refused. A broker that is killed, or that
+  crashes, loses the records that were still in the queue.
+- At `audit` every record is owed: the thread whose record it is writes it
+  before it goes on. A medium that neither takes nor refuses a line holds that
+  thread until it does. A file that refuses a line is written no more: what it
   holds is no longer known, so no sequence number can be written to it twice.
   The other destinations keep receiving the records, each write of a record
   is reported as failed, and the run ends as for any lost record, without a
@@ -1862,9 +2057,37 @@ the event level.
   destination, and the destinations still accepting lines receive the refusal
   (`startup_or_runtime_refused`) instead; the file itself receives neither.
 
-At both levels a journal file that cannot be opened refuses the start. A
-write is made by the thread whose record it is: a medium that neither takes
-nor refuses a line holds that thread until it does.
+  Only `mqttiumd_event_level audit` and `--event-level audit` ask for it;
+  `log_type` never does.
+
+At every level a journal file that cannot be opened refuses the start.
+
+A program that rotates logs, such as `logrotate`, moves the file, then sends
+SIGHUP or SIGRTMIN. If the path no longer leads to the file in use, the broker
+leaves that file, whose last line is whole, and opens the path again, and the
+sequence goes on. It does so within moments of the signal, and what it writes
+in between is still in the moved file: compress that one at the next rotation
+(`delaycompress`). An empty file which the program put at the path is used as
+it is, with its owner and its mode; any other becomes the `.previous` segment,
+as at a start, unless another run writes it. When the path cannot be opened,
+the file in use stays in use, and a `log_reopen_failed` record gives the
+`cause`; the next signal tries again. Without a signal the broker writes to the
+moved file until its next change of segment, which opens a new one at the path.
+
+SIGRTMIN is the one to send, since it asks nothing else of the broker. In the
+file of `logrotate`:
+
+```
+postrotate
+    systemctl kill --kill-whom=main --signal=SIGRTMIN mqttiumd
+endscript
+```
+
+`systemctl reload` sends nothing while the configuration has a mistake: our
+unit checks it first. The file that comes with Mosquitto
+(`/etc/logrotate.d/mosquitto`) speaks to Mosquitto's service alone: change its
+`postrotate` as above for a broker that writes to
+`/var/log/mosquitto/mosquitto.log`.
 
 A record's line is at most 2,048 bytes, 2,085 with `time`. A text that
 comes from outside the broker (a ClientID, a path, the error of a
@@ -2002,49 +2225,6 @@ The refused start changed neither.
    was acknowledged since is lost. If the database is damaged, only an empty
    store is left, at the price given above.
 
-## System reception
-
-```bash
-tools/run_tcp_reception.sh /tmp/mqttiumd-tcp-reception
-tools/run_qos1_reception.sh /tmp/mqttiumd-qos1-reception
-tools/run_pubsub_reception.sh /tmp/mqttiumd-pubsub-reception
-tools/run_qos0_reception.sh /tmp/mqttiumd-qos0-reception
-tools/run_receipt_reception.sh /tmp/mqttiumd-receipt-reception
-```
-
-mqttium 1.3.0 is primary through public APIs; Paho 2.1.0 is a second
-implementation. Receipts retain imported identity/version/hash, executed binary
-hashes/features, commands, wire/message observations, durable facts, reached
-injection points and process statuses. A system witness belongs to its own run.
-Hooks require `--features mqttiumd/test-hooks` and are absent by default; the
-SQLite feature is recorded independently. Holds are acknowledged with synced
-events, and the supervisor releases or kills that same process.
-
-The QoS 0 receipt observes the six matrix cells with roles reversed and an
-independent frame parser. It checks no-commit pure traffic, drops/budgets,
-consume barriers/lost results, three crash positions, mixed fanout, filter
-replacement and credit separation. Three negative controls target emission
-before consumption, repeated output of a consumed obligation and wrong QoS 1
-accounting. Ready-backlog and post-readiness invalid-QoS regressions, including
-lost notifications, have their own retained observations. The index and case
-verdicts determine what actually ran; publisher QoS 0 completion is not the
-positive broker/destination observation.
-
-Earlier receipts retain incoming QoS 1/2, claim/finish, stale-generation/receipt
-and no-premature-ACK controls. The QoS 1 proxy independently observes PUBACK
-withheld from a living mqttium client with its original reconnecting receipt.
-Critical crash/collision schedules use raw TCP; manual ACK behavior is checked
-on the wire. Quota/corruption interventions use isolated copies or test runs and
-are labeled rather than presented as ordinary product configuration changes.
-
-These are finite system tests. Existing K1/K2b/K3 qualifications and proof/model
-limits stay separate; no new path automatically qualifies all P1/P2. ADRs
-Records 0024 to 0028 are accepted, 0025 and 0026 with amendments (see the index of decisions); the guard partitions stay incomplete.
-Legacy epoch-zero/session collection, indefinite operation,
-shared delivery, runtime management of authorization policy, deployment
-security and performance remain separate. Process SIGKILL is not a power-loss
-or universal storage guarantee.
-
 ## Recyclable outgoing QoS 1 identifiers
 
 [ADR 0028](decisions/0028-outgoing-packet-identifier-reuse.md) removes
@@ -2084,22 +2264,6 @@ boundary. Arbitrary identical wire ACKs first observed after reuse carry no
 internal claim identity; the broker cannot promise to distinguish them as old
 packets.
 
-The autonomous finite reception uses normal mqttium/Paho public clients and a
-separate bounded TCP observer, requiring at least 65537 numbered outgoing QoS 1
-receives and known durable terminations on one subscriber connection, process
-and file, with active receipt collection and unchanged quotas:
-
-```bash
-tools/run_pi_reception.sh /tmp/mqttiumd-outgoing-pi-reception
-```
-
-Its index identifies the exact source/binaries, client modules, connection
-counts, wire PI/DUP/ACKs, new claim identities, distinct Finish facts, final
-SQL state, resource windows, separate crashes and precise mutation reasons.
-See [report 0012](reports/0012-outgoing-pi-reuse.md). This is system reception,
-not an extension of the fixture oracle's qualifying scope. The existing
-receipt, QoS 0/1/2 and pub/sub receptions remain separate regression gates.
-
 The simultaneous session limit is `global_max_clients`. Explicit termination and finite
 expiry recover eligible capacity; valid offline infinite sessions are preserved.
 No automatic eviction or unlimited-service claim follows from these mechanisms.
@@ -2124,7 +2288,6 @@ python tests/system/external_sessions.py --client mqttium --port 1883 \
 python tests/system/external_sessions.py --client paho --port 1883 \
   --client-id demo-override --clean-start 0 --expiry infinite \
   --disconnect-expiry 2 --expected-session-present 0
-tools/run_expiry_reception.sh /tmp/mqttiumd-expiry-reception
 ```
 
 The mqttium helper uses only public APIs; it does not expose DISCONNECT expiry
@@ -2211,7 +2374,7 @@ with its `cause` (`timer_unavailable`, `arm_failed`, `timer_ended`,
 `not_armed`), then `left` when a timer is armed again or nothing is owed. Each
 detached session with a finite deadline has one entry in the session expiry
 timer map, bounded by the live sessions (`global_max_clients`). Each reactor turn queues at
-most sixteen due sessions, as many as the lifecycle has places (record 0069), and marks them queued to avoid duplicate expiry
+most thirty-two due sessions, as many as the lifecycle has places (record 0069), and marks them queued to avoid duplicate expiry
 inputs; the rest wait for the next turn. A queued expiry is admitted from
 the one queue of waiting lifecycle operations, not by a budget of its own:
 see [Bounds and transport](#bounds-and-transport). The separate message
@@ -2230,11 +2393,8 @@ its Client Identifier would otherwise resume the session with Session
 Present 1. Each stop is journalled as `startup_or_runtime_refused` with its
 code, and the process exits with status 2.
 
-See proposed [0030](decisions/0030-finite-session-expiry.md),
-[the continuation journal](reception/finite-expiry-journal.md), and
-[the finite model](../models/session-expiry/README.md). Expiry reception is
-system evidence, separate from the fixture oracle's K1/K2b/K3 qualification.
-Will variants outside the received profile and general migration remain separate increments.
+See [0030](decisions/0030-finite-session-expiry.md) and
+[the finite model](../models/session-expiry/README.md). Will variants outside the received profile and general migration remain separate increments.
 
 
 ## Durable retained values (record 0032)
@@ -2312,13 +2472,7 @@ is provided. New canonical tags10/11/12 preserve tags1–9 byte meanings. Reader
 validate bounded inventory, producer fields, QoS, causes, flags and version
 relationships; physical quick_check alone is insufficient.
 
-Run `tools/run_retained_reception.sh /tmp/retained-reception` for source-pinned
-normal/public-client tests, real writer barriers, same-file SIGKILLs, authentic
-lost results, compiled negative controls and a standalone extracted-archive
-demo. These are product system tests, separate from the existing qualifying
-K1/K2b/K3 fixture scope. The package's `demo.sh` executes the short Mosquitto
-publish-before-dashboard, restart, replace and empty-retained-clear guide.
-The retained reception here covers MQTT 5. Enhanced Authentication, shared
+Enhanced Authentication, shared
 subscriptions and Subscription Identifiers remain outside the profile.
 
 ## Message Expiry (record 0033)
@@ -2362,18 +2516,14 @@ has 265 frame registrations (its 256 output places and nine more); each
 reserves one runtime input for the end of its frame, plus the effect box.
 Correlated lifecycle/receipt controls retain independent lanes.
 
-Run `tools/run_message_expiry_reception.sh /tmp/message-expiry-reception` from
-this directory. Its new tests are system evidence, not extension of historical
-K1/K2b/K3 independent-oracle qualification. Message Expiry does not implement
+Message Expiry does not implement
 shared subscriptions, dynamic authentication or schema migration.
 
 
 ## Zero-delay durable Will (record 0034)
 
 A CONNECT Will is accepted at QoS 0, 1 or 2 and published at its QoS, with either RETAIN value and a Will Delay Interval absent or zero.
-Use `preview/will-demo.sh /tmp/mqttiumd-sensor-demo` with Mosquitto clients to
-observe retained `online`, a real sensor-process SIGKILL and non-retained
-`offline`. The package guide starts with these commands. The broker binds
+The broker binds
 localhost by default. The authenticated listener has a separate configuration and storage profile.
 
 OpenWillAt installs the exact attachment's immutable Will before known Open
@@ -2437,12 +2587,10 @@ transaction commits; a parsed normal DISCONNECT followed by an earlier crash
 cannot leave recoverable proof of an uncommitted cancellation. Server shutdown
 or failure may defer Wills until restart. This is not a guarantee of notification
 before a server SIGKILL, power-loss certification, or complete MQTT compliance.
-The [secure preview guide](../preview/SECURE.md) exercises this Will behavior over mTLS.
 
 ## Retained presence (record 0037)
 
-Run `python3 retained-will-demo.py ./presence-demo-data` from the extracted
-mTLS preview. A retained Will replaces the stored value without subscribers.
+A retained Will replaces the stored value without subscribers.
 An empty Will clears the value and is delivered live according to the same
 QoS and RAP rules as other retained publications. Fresh SUBSCRIBE replay uses
 the saved producer ClientID for No Local even after the source session ends.

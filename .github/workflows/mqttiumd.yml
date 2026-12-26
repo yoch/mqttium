@@ -31,12 +31,11 @@ jobs:
     name: contracts
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    # Includes normal/instrumented suites, isolated reconstruction of three
-    # deterministic crash campaigns and the bounded complementary experiments.
-    # Measured on the hosted runner: the workspace tests 889 s, the kill
-    # points step 894 s, every step after them 24 minutes at the last
-    # complete run: about 55 minutes. The limit is about twice that.
-    timeout-minutes: 120
+    # Includes the normal and instrumented suites of the stores and of the lab,
+    # isolated reconstruction of three deterministic crash campaigns and the
+    # bounded complementary experiments. Measured on the hosted runner when it
+    # also played every test of the product twice: about 55 minutes.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -58,22 +57,24 @@ jobs:
         run: python -m pip install --disable-pip-version-check -r tests/oracle/requirements.txt
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # The job `runtime` plays the tests of the product, in its two builds.
+      - run: cargo test --workspace --exclude mqttiumd --locked
       # The kill points of the SQLite store exist in a build with the feature
       # `kill-points` only, which no manifest may turn on: a product build
       # never carries them. The tests of the crate are run with it, among
       # them a child killed with every row of a command written and COMMIT
-      # not called. This second workspace run also plays the tests of the
-      # executable in the threaded mode (`--io-threads 2` before their own
-      # options), since the first one plays them in the default, the
-      # single-owner mode of a plain TCP listener.
+      # not called.
       - name: Kill points stay out of the product and hold in the store
-        env:
-          MQTTIUMD_TEST_BROKER_ARGS: "--io-threads 2"
         run: |
           tools/check_kill_points.sh
           cargo clippy --workspace --all-targets --features mqttiumd-lab/kill-points --locked -- -D warnings
-          cargo test --workspace --features mqttiumd-lab/kill-points --locked
+          cargo test --workspace --exclude mqttiumd --features mqttiumd-lab/kill-points --locked
+      # The job `runtime` plays the tests of the executable in the default, the
+      # single-owner mode of a plain TCP listener.
+      - name: The executable in the threaded mode
+        env:
+          MQTTIUMD_TEST_BROKER_ARGS: "--io-threads 2"
+        run: cargo test -p mqttiumd --test '*' --locked
       # The fault points of the log store exist with its feature
       # `log-write-points` only, which neither workspace run above turns on
       # for the store's own tests: every test of the store runs here with
@@ -386,12 +387,11 @@ jobs:
       - name: The runner refuses a proof or a mutant that shows nothing
         run: python3 proofs/selftest.py
       - run: python3 proofs/prove.py command
+      - run: python3 proofs/prove.py durable-ack
       - run: python3 proofs/prove.py lease-lighten
 
   # The product executable: its unit and white-box runtime tests in the
-  # normal and the instrumented (`test-hooks`) configurations. The system
-  # receptions of the bounded preview are frozen (ADR 0044) and live in
-  # mqttiumd-frozen-receptions.yml.
+  # normal and the instrumented (`test-hooks`) configurations.
   runtime:
     name: runtime
     if: github.event.pull_request.draft != true

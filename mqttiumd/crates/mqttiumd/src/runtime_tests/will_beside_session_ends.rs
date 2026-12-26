@@ -10,7 +10,10 @@ const TOPIC: &[u8] = b"atelier/sensor/status";
 
 /// `name`, subscribed to the topic of the Will; its session ends with its
 /// connection.
-fn receiver(runtime: &mut Runtime<'_>, name: &[u8]) -> (ConnectionGeneration, TcpStream) {
+pub(super) fn receiver(
+    runtime: &mut Runtime<'_>,
+    name: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut client) = peer(runtime);
     let connect = codec::Connect {
         expiry: SessionExpiry::OnDisconnect,

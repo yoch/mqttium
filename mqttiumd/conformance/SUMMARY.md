@@ -21,15 +21,15 @@ are killed but one of whose claims lacks such a review is
 
 | Status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
-| `covered` | 196 | 118 |
-| of which `direct` | 184 | 105 |
-| `direct`, certified (killed mutant, claims reviewed against the clause) | 180 | 104 |
+| `covered` | 199 | 121 |
+| of which `direct` | 187 | 108 |
+| `direct`, certified (killed mutant, claims reviewed against the clause) | 183 | 107 |
 | `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 0 | 0 |
 | `direct`, pending certification | 4 | 1 |
 | of which `partial` | 10 | 12 |
 | not reviewed | 2 | 1 |
 | `implemented-untested` | 0 | 1 |
-| `profile-refused` | 21 | 3 |
+| `profile-refused` | 18 | 0 |
 | `open` | 0 | 0 |
 | `not-applicable` | 34 | 17 |
 | statements | 251 | 139 |
@@ -42,15 +42,15 @@ certified by an independent reader, or not.
 
 | Review status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
-| certified | 201 | 116 |
+| certified | 205 | 120 |
 | unreviewed | 0 | 0 |
-| claims | 201 | 116 |
+| claims | 205 | 120 |
 
 ## Open (0)
 
 Applies to a server, and either no implementation and no deliberate refusal was found, or the behaviour looks non-conformant. The note says which.
 
-## Refused by the profile (24)
+## Refused by the profile (18)
 
 The broker deliberately rejects or does not offer the feature today. The note says what a client observes.
 
@@ -89,17 +89,6 @@ The broker deliberately rejects or does not offer the feature today. The note sa
 | - | - | - | - |
 | 5.0 | `MQTT-3.3.2-7` | `mqttiumd/crates/mqttiumd/src/codec.rs:properties` | Not offered: Topic Alias Maximum is 0 and a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94, so no mapping exists to carry over. |
 | 5.0 | `MQTT-3.3.2-12` | `mqttiumd/crates/mqttiumd/src/codec.rs:properties` | Not offered: the CONNACK announces Topic Alias Maximum 0, so there is no value to accept; a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94. |
-
-### websocket (6)
-
-| MQTT | Statement | Code | Note |
-| - | - | - | - |
-| 5.0 | `MQTT-6.0.0-1` | `mqttiumd/crates/mqttiumd/src/codec.rs:flags` | Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply. |
-| 5.0 | `MQTT-6.0.0-2` | `mqttiumd/crates/mqttiumd/src/codec.rs:flags` | Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply. |
-| 5.0 | `MQTT-6.0.0-4` | `mqttiumd/crates/mqttiumd/src/codec.rs:flags` | Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply. |
-| 3.1.1 | `MQTT-6.0.0-1` | `mqttiumd/crates/mqttiumd/src/codec.rs:flags` | Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply. |
-| 3.1.1 | `MQTT-6.0.0-2` | `mqttiumd/crates/mqttiumd/src/codec.rs:flags` | Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply. |
-| 3.1.1 | `MQTT-6.0.0-4` | `mqttiumd/crates/mqttiumd/src/codec.rs:flags` | Not offered: there is no WebSocket listener. An HTTP upgrade request is read as MQTT bytes: its first byte is a PUBACK type with invalid flags and the connection is closed without a reply. |
 
 ### will (2)
 
