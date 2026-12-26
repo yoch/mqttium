@@ -248,14 +248,18 @@ fn configuration(options: Vec<String>, flags: Flags) -> Result<Config, Refusal> 
         ));
     }
     let mosquittos = |option: &String| option == "-p" || option == "--port";
+    let bare = config_path.is_none() && options.iter().step_by(2).all(mosquittos);
     let loaded = match config_path.as_deref() {
         Some(path) => Some(load_configuration(path).map_err(Refusal::Configuration)?),
-        None if options.iter().step_by(2).all(mosquittos) => {
-            config::without_a_file().map(|parsed| (parsed, None))
-        }
+        None if bare => config::without_a_file().map(|parsed| (parsed, None)),
         None => None,
     };
     let mut config = from_arguments(options, config_path, loaded).map_err(Refusal::Usage)?;
+    if bare {
+        mqttiumd::console::err(format_args!(
+            "mqttiumd: no configuration file: only this machine is served (127.0.0.1 and ::1), without a password, and nothing is kept"
+        ));
+    }
     if flags.verbose {
         config.event_level = mqttiumd::events::Level::Audit;
         config.settings.log_type_none = false;

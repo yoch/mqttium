@@ -104,7 +104,8 @@ broker's own.
 
 Without a file and without any option of its own, as `mqttiumd`, `mqttiumd -v`
 or `mqttiumd -p 1884`, the broker starts as `mosquitto` does: anonymous
-clients of this machine alone, and a store in memory, which the start says.
+clients of this machine alone, and a store in memory. One line on standard
+error says so.
 
 ### The options of this broker
 

@@ -94,7 +94,8 @@ fn without_a_file_the_port_is_served_on_this_machine_and_quietly() {
         .read_to_string(&mut said)
         .unwrap();
     assert!(child.wait().unwrap().success(), "{said}");
-    assert!(said.contains("in memory") && !said.contains('{'), "{said}");
+    let runs = "no configuration file: only this machine is served";
+    assert!(said.contains(runs) && !said.contains('{'), "{said}");
 }
 
 /// `-d`: the command ends at once with status 0, and the broker serves
