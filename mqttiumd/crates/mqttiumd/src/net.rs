@@ -61,7 +61,7 @@ mod unread;
 mod ws;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
-use framing::{Framing, Plain};
+use framing::{Ending, Framing, Plain};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
 pub(crate) use unread::JudgedAgain;
 
@@ -2507,11 +2507,23 @@ impl ConnCore {
     /// `packet`, or any byte once the broker is late, the input having been
     /// stopped or the turn having read all that it may. It took its bytes from
     /// its hands (`held`) or from the socket (`allowed`). The clock of a client
-    /// that waited for the broker starts again from there.
+    /// that waited for the broker starts again from there. In the frames of
+    /// WebSocket, only the bytes of packets count: the parser has `parsed` some.
     #[inline]
-    fn record_read(&self, packet: bool, held: bool, allowed: &intake::Allowance) {
+    fn record_read<F: Framing>(
+        &self,
+        packet: bool,
+        parsed: bool,
+        held: bool,
+        allowed: &intake::Allowance,
+    ) {
         let late = self.input_unread() || allowed.taken >= TURN_BYTES;
-        if packet || late && (held || allowed.taken > 0) {
+        let came = if F::WIRE == Wire::WebSocket {
+            parsed
+        } else {
+            held || allowed.taken > 0
+        };
+        if packet || late && came {
             record_heard(self);
         }
     }
@@ -7525,6 +7537,7 @@ impl<F: Framing> Task<F> {
         // The packets of one read were received together.
         let mut observed: Option<FrameObservation> = None;
         let held = self.leftover.is_some();
+        let consumed = self.parser.consumed;
         let mut source = self.framing.source(ScratchSource {
             core: &self.core,
             leftover: &mut self.leftover,
@@ -7587,7 +7600,8 @@ impl<F: Framing> Task<F> {
                 hook();
             }
         }
-        self.core.record_read(heard_packet, held, &allowed);
+        let parsed = self.parser.consumed != consumed;
+        (self.core).record_read::<F>(heard_packet, parsed, held, &allowed);
         #[cfg(test)]
         if heard_packet {
             let hook = self.core.after_read_turn.lock().unwrap().take();
@@ -7632,36 +7646,9 @@ impl<F: Framing> Task<F> {
         }
         Ok(progressed)
     }
-}
 
-impl<F: Framing> Driven for Task<F> {
-    fn descriptor(&self) -> RawFd {
-        self.core.stream.as_raw_fd()
-    }
-
-    fn readable(&mut self, must_drain: bool) {
-        self.read_owed = true;
-        // The edge carried EOF, an error, or TCP urgent data (`EPOLLPRI`): a
-        // short read can stop ahead of queued ordinary bytes or EOF with no
-        // further edge, so the task falls back to confirming reads for life.
-        if must_drain {
-            self.short_rests = false;
-        }
-    }
-
-    fn input_closed(&mut self) {
-        self.core.input_closed.store(true, Ordering::Relaxed);
-    }
-
-    fn wants_priority_events(&self) -> bool {
-        self.short_rests
-    }
-
-    fn may_hold_core_wakes(&self) -> bool {
-        self.may_hold_wakes
-    }
-
-    fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+    /// A turn of a connection that goes on.
+    fn serve(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
         if self.core.is_cancelled() {
             return Err("cancelled");
         }
@@ -7727,6 +7714,49 @@ impl<F: Framing> Driven for Task<F> {
             settled,
         })
     }
+}
+
+impl<F: Framing> Driven for Task<F> {
+    fn descriptor(&self) -> RawFd {
+        self.core.stream.as_raw_fd()
+    }
+
+    fn readable(&mut self, must_drain: bool) {
+        self.read_owed = true;
+        // The edge carried EOF, an error, or TCP urgent data (`EPOLLPRI`): a
+        // short read can stop ahead of queued ordinary bytes or EOF with no
+        // further edge, so the task falls back to confirming reads for life.
+        if must_drain {
+            self.short_rests = false;
+        }
+    }
+
+    fn input_closed(&mut self) {
+        self.core.input_closed.store(true, Ordering::Relaxed);
+    }
+
+    fn wants_priority_events(&self) -> bool {
+        self.short_rests
+    }
+
+    fn may_hold_core_wakes(&self) -> bool {
+        self.may_hold_wakes
+    }
+
+    fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+        if let Some(turn) = self.framing.ending(&self.core) {
+            return turn;
+        }
+        self.serve(scratch).or_else(|code| {
+            // Inside a frame, the client would take more bytes for a part of it.
+            if self.active.is_none()
+                && let Some(last) = self.framing.end(&self.core, code)
+            {
+                self.framing.ends(Ending::new(code, last.to_vec()));
+            }
+            self.framing.ending(&self.core).unwrap_or(Err(code))
+        })
+    }
 
     fn finish(self: Box<Self>, code: &'static str) {
         let mut task = *self;
@@ -7734,8 +7764,9 @@ impl<F: Framing> Driven for Task<F> {
         task.core.trace("task", || {
             credit_record("End", serde_json::json!({ "code": code }))
         });
-        // Inside a frame, the client would take more bytes for a part of it.
-        if task.active.is_none()
+        // Its reactor stops, and it had no turn for its last bytes (`turn`).
+        if !task.framing.is_ending()
+            && task.active.is_none()
             && let Some(last) = task.framing.end(&task.core, code)
         {
             // One attempt, which never waits.

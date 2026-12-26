@@ -139,9 +139,17 @@ impl Connection {
         };
         match look.judged(span, asked) {
             // To the end of the millisecond that the system counts in.
-            Judged::Speaks => Some(JudgedAgain::After(
-                span - look.bytes + Duration::from_millis(1),
-            )),
+            Judged::Speaks => {
+                let after = span - look.bytes + Duration::from_millis(1);
+                // Bytes of TLS or WebSocket may hold no packet: once they are
+                // read, the client is judged soon.
+                let may_hold_none = self.says_end();
+                Some(JudgedAgain::After(if may_hold_none {
+                    after.min(LATER)
+                } else {
+                    after
+                }))
+            }
             // A turn under way may have opened the window, with bytes of its own.
             Judged::Silent => {
                 super::turn_under_way(&core.reading).then_some(JudgedAgain::After(LATER))

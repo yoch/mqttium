@@ -389,29 +389,104 @@ fn the_last_words_are_read_over_tls() {
     }
 }
 
-/// Nothing follows a Close that the socket took in part: the client could not
-/// read it. It then sees that the session was cut.
+/// The Close and the end of the TLS session leave in as many parts as the socket
+/// takes. What it has not taken in their time is never sent.
 #[test]
-fn nothing_follows_a_close_that_is_cut() {
+fn a_close_over_tls_leaves_as_the_socket_takes_it() {
+    use ScriptedWrite::{AtMost, Interrupted, WouldBlock};
+    let pki = pki();
+    let blocked = [&[AtMost(9)][..], &[WouldBlock; 1_000]].concat();
+    for driver in Driver::both() {
+        for (script, whole) in [
+            (&[Interrupted][..], true),
+            (&[WouldBlock], true),
+            (&[AtMost(9), WouldBlock], true),
+            (&[AtMost(30), Interrupted], true),
+            (&blocked[..], false),
+        ] {
+            let case = format!("{}, {:?}", driver.name(), &script[..script.len().min(2)]);
+            let (opened, open) = mpsc::channel();
+            let (connection, client) = with_client(
+                &driver,
+                &pki,
+                |_| {},
+                move |mut client| {
+                    opens(&mut client);
+                    opened.send(()).unwrap();
+                    if whole {
+                        return to_the_end(&mut client);
+                    }
+                    let mut raw = Vec::new();
+                    client.sock.read_to_end(&mut raw).unwrap();
+                    (raw, false)
+                },
+            );
+            told(&driver, &open, || {});
+            connection.script_writes(script);
+            ends(&driver, &connection);
+            let (heard, clean) = client.join().unwrap();
+            assert_eq!(clean, whole, "{case}");
+            if whole {
+                assert_eq!(frames(&heard), [(CLOSE, vec![0x03, 0xe8])], "{case}");
+            } else {
+                assert_eq!(heard.len(), 9, "{case}: {heard:02x?}");
+            }
+        }
+    }
+}
+
+/// As on plain TCP, a Ping that waited for the broker is no packet.
+#[test]
+fn a_ping_behind_a_stopped_input_is_not_heard_over_tls() {
     let pki = pki();
     for driver in Driver::both() {
-        let (opened, open) = mpsc::channel();
-        let (connection, client) = with_client(
-            &driver,
-            &pki,
-            |_| {},
-            move |mut client| {
-                opens(&mut client);
-                opened.send(()).unwrap();
-                let mut raw = Vec::new();
-                client.sock.read_to_end(&mut raw).unwrap();
-                raw
-            },
-        );
-        told(&driver, &open, || {});
-        connection.script_writes(&[ScriptedWrite::AtMost(9)]);
-        ends(&driver, &connection);
-        let raw = client.join().unwrap();
-        assert_eq!(raw.len(), 9, "{}: {raw:02x?}", driver.name());
+        for (said, is_heard) in [
+            (frame(PING, b"ping"), false),
+            (
+                [frame(BINARY, &[0xc0, 0]), frame(PING, b"ping")].concat(),
+                true,
+            ),
+        ] {
+            let case = format!("{}, {said:02x?}", driver.name());
+            let (tells, told_by) = mpsc::channel();
+            let (stopped, stops) = mpsc::channel::<()>();
+            let (connection, client) = with_client(
+                &driver,
+                &pki,
+                |_| {},
+                move |mut client| {
+                    opens(&mut client);
+                    tells.send(()).unwrap();
+                    stops.recv().unwrap();
+                    let packets = [0xc0, 0].repeat(INPUT_SLOTS + 1);
+                    client.write_all(&frame(BINARY, &packets)).unwrap();
+                    stops.recv().unwrap();
+                    client.write_all(&said).unwrap();
+                    let mut pong = [0; 6];
+                    client.read_exact(&mut pong).unwrap();
+                    tells.send(()).unwrap();
+                    to_the_end(&mut client)
+                },
+            );
+            told(&driver, &told_by, || {});
+            let mut incoming = VecDeque::new();
+            // The end of the handshake has a place there.
+            connection.drain_incoming(&mut incoming, INPUT_SLOTS);
+            stopped.send(()).unwrap();
+            assert!(
+                driver.until(PATIENCE, || connection.leaves_unread()),
+                "{case}"
+            );
+            let before = connection.heard_mark();
+            stopped.send(()).unwrap();
+            let waits = || connection.may_have_heard_since(before);
+            assert!(driver.until(PATIENCE, waits), "{case}");
+            told(&driver, &told_by, || {
+                connection.drain_incoming(&mut incoming, INPUT_SLOTS);
+            });
+            assert_eq!(connection.heard_mark() != before, is_heard, "{case}");
+            ends(&driver, &connection);
+            client.join().unwrap();
+        }
     }
 }

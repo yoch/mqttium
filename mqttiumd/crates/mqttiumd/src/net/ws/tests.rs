@@ -1,6 +1,7 @@
 //! A WebSocket connection on a socket: its packets come and go as those of
 //! plain TCP do, and what WebSocket adds keeps its own rules.
 
+use super::super::framing::LAST_BYTES_TIMEOUT;
 use super::super::intake_tests::{connect, limits, limits_for, whole};
 use super::super::room::{Holder, OWN};
 use super::super::tests::{Driver, reading, socket_pair, timed_frame};
@@ -624,21 +625,55 @@ fn the_broker_says_a_normal_end_only_when_all_has_left() {
     assert!(heard.is_empty(), "no request came: {heard:02x?}");
 }
 
-/// The end of a connection waits for no client: its last bytes are one write,
-/// and what the socket does not take then is never sent.
+/// The last bytes that the socket does not take at once leave when it takes
+/// more, whichever side closes first.
 #[test]
-fn a_close_that_the_socket_does_not_take_is_not_waited_for() {
-    for (taken, kept) in [
-        (ScriptedWrite::WouldBlock, 0),
-        (ScriptedWrite::AtMost(1), 1),
-    ] {
-        let bench = Bench::opened();
-        let before = bench.connection.socket_writes();
-        bench.connection.script_writes(&[taken]);
-        let (connection, heard) = bench.end("cancelled");
-        assert_eq!(connection.socket_writes() - before, 1);
-        assert_eq!(heard.len(), kept);
+fn a_close_that_the_socket_takes_in_parts_is_read_whole() {
+    use ScriptedWrite::{AtMost, Interrupted, WouldBlock};
+    for client_closes in [true, false] {
+        for script in [
+            &[Interrupted][..],
+            &[WouldBlock],
+            &[AtMost(1), WouldBlock],
+            &[AtMost(3), Interrupted, WouldBlock],
+        ] {
+            let mut bench = Bench::opened();
+            if client_closes {
+                bench.say(frame(CLOSE, &1001_u16.to_be_bytes()));
+                bench.run().unwrap();
+            }
+            bench.connection.script_writes(script);
+            bench.connection.close();
+            let waits = script.iter().any(|write| matches!(write, WouldBlock));
+            if waits {
+                let turn = bench.turn().unwrap();
+                assert!(!turn.progress && turn.deadline.is_some(), "{turn:?}");
+            }
+            assert_eq!(bench.turn().unwrap_err(), "cancelled");
+            let (_, heard) = bench.end("cancelled");
+            let status: u16 = if client_closes { 1001 } else { 1000 };
+            let close = (CLOSE, status.to_be_bytes().to_vec());
+            assert_eq!(frames(&heard), [close], "{script:?}");
+        }
     }
+}
+
+/// They have a time, and what the socket has not taken then is never sent.
+#[test]
+fn a_close_that_the_socket_does_not_take_has_a_time() {
+    let mut bench = Bench::opened();
+    let mut script = vec![ScriptedWrite::WouldBlock; 3];
+    script[0] = ScriptedWrite::AtMost(1);
+    bench.connection.script_writes(&script);
+    let began = Instant::now();
+    bench.connection.close();
+    let until = bench.turn().unwrap().deadline.unwrap();
+    assert!(until >= began + LAST_BYTES_TIMEOUT);
+    assert!(until <= Instant::now() + LAST_BYTES_TIMEOUT);
+    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    assert_eq!(bench.turn().unwrap_err(), "cancelled");
+    let (_, heard) = bench.end("cancelled");
+    assert_eq!(heard.len(), 1);
 }
 
 /// A frame that the protocol does not allow ends the connection, with the
@@ -693,6 +728,34 @@ fn a_ping_is_not_heard() {
     bench.say(frame(BINARY, &[0xc0, 0]));
     bench.run().unwrap();
     assert_ne!(bench.connection.heard_mark(), silent);
+}
+
+/// Nor is it once the broker, late, has stopped reading: only the bytes of
+/// packets give a client its time again.
+#[test]
+fn a_ping_behind_a_stopped_input_is_not_heard() {
+    let (ping, pingreq) = (frame(PING, b"here"), frame(BINARY, &[0xc0, 0]));
+    for (said, is_heard) in [
+        (ping.clone(), false),
+        (pingreq.clone(), true),
+        ([ping, pingreq].concat(), true),
+    ] {
+        let mut bench = Bench::opened();
+        bench.say(frame(BINARY, &[0xc0, 0].repeat(INPUT_SLOTS + 1)));
+        bench.run().unwrap();
+        assert!(bench.connection.leaves_unread(), "set-up");
+        assert!(bench.task.leftover.is_none(), "set-up: all is framed");
+        let before = bench.connection.heard_mark();
+        bench.say(&said);
+        bench.run().unwrap();
+        assert_eq!(bench.connection.heard_mark(), before);
+        assert_eq!(bench.given().len(), INPUT_SLOTS);
+        bench.run().unwrap();
+        assert!(!bench.connection.leaves_unread());
+        assert!(!bench.connection.may_hold_input(), "all is read");
+        let heard = bench.connection.heard_mark() != before;
+        assert_eq!(heard, is_heard, "{said:02x?}");
+    }
 }
 
 /// A turn that reads only frames with nothing in them ends as another does,

@@ -4,8 +4,67 @@
 //! `net::Task` and `tls::Task` are compiled for each: a connection has no
 //! field and makes no test for a framing that is not its own.
 
-use super::{ConnCore, FrameBytes, ScratchSource, Source, Wire, Write, tls};
+use super::{ConnCore, FrameBytes, ScratchSource, Source, Turn, Wire, Write, tls};
+use std::io;
 use std::ops::Range;
+use std::time::{Duration, Instant};
+
+/// The time of the last bytes of a connection, from their first attempt: a
+/// client that does not take them then sees a connection that broke.
+pub(super) const LAST_BYTES_TIMEOUT: Duration =
+    Duration::from_millis(if cfg!(test) { 250 } else { 1_000 });
+
+/// The last bytes of a connection, while they leave. Its task does nothing
+/// else.
+pub(super) struct Ending {
+    /// Why it ends.
+    code: &'static str,
+    bytes: Vec<u8>,
+    sent: usize,
+    until: Instant,
+}
+
+impl Ending {
+    pub(super) fn new(code: &'static str, bytes: Vec<u8>) -> Self {
+        Self {
+            code,
+            bytes,
+            sent: 0,
+            until: Instant::now() + LAST_BYTES_TIMEOUT,
+        }
+    }
+
+    /// Writes what the socket takes. The rest waits until the socket takes more,
+    /// or for a last attempt at the end of its time. An error, the reason of the
+    /// end, once nothing more is to be done.
+    fn turn(&mut self, core: &ConnCore) -> Result<Turn, &'static str> {
+        while self.sent < self.bytes.len() {
+            match core.write_socket(&self.bytes[self.sent..], &[]) {
+                Ok(count) if count > 0 => self.sent += count,
+                Err(error) if super::retryable(&error) && Instant::now() < self.until => {
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Ok(Turn {
+                        progress: false,
+                        deadline: Some(self.until),
+                        settled: false,
+                    });
+                }
+                _ => break,
+            }
+        }
+        Err(self.code)
+    }
+}
+
+/// `Framing::ending` of a framing that keeps it in `slot`.
+pub(super) fn ending_turn(
+    slot: &mut Option<Box<Ending>>,
+    core: &ConnCore,
+) -> Option<Result<Turn, &'static str>> {
+    slot.as_mut().map(|ending| ending.turn(core))
+}
 
 /// What the task of a connection asks of the framing of its packets.
 pub(super) trait Framing: Send + 'static {
@@ -77,6 +136,15 @@ pub(super) trait Framing: Send + 'static {
     /// The connection ends with `code`, and no write is in progress: its last
     /// bytes, if the client can read them.
     fn end(&mut self, core: &ConnCore, code: &'static str) -> Option<FrameBytes>;
+
+    /// From now on, the turns of the task are those of `ending`.
+    fn ends(&mut self, ending: Ending);
+
+    /// A turn of the last bytes, if the connection is at them.
+    fn ending(&mut self, core: &ConnCore) -> Option<Result<Turn, &'static str>>;
+
+    /// Whether the connection is at its last bytes.
+    fn is_ending(&self) -> bool;
 }
 
 /// The packets as they are, on a listener of MQTT.
@@ -157,5 +225,18 @@ impl Framing for Plain {
     #[inline(always)]
     fn end(&mut self, _: &ConnCore, _: &'static str) -> Option<FrameBytes> {
         None
+    }
+
+    #[inline(always)]
+    fn ends(&mut self, _: Ending) {}
+
+    #[inline(always)]
+    fn ending(&mut self, _: &ConnCore) -> Option<Result<Turn, &'static str>> {
+        None
+    }
+
+    #[inline(always)]
+    fn is_ending(&self) -> bool {
+        false
     }
 }

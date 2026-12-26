@@ -942,15 +942,14 @@ impl<F: Framing> Task<F> {
     /// poisoned), or a control record past its limit: the peer then sees a
     /// truncated stream. The attempts never wait, and each first checks that
     /// limit: a peer that does not read gets the end of the transport alone.
-    /// The framing may have `said` its own end, whatever the reason
-    /// (`last_words`): the alert then follows it, unless it was cut.
-    fn close_notify(&mut self, code: &'static str, said: Option<bool>) {
+    /// The end that the framing says has the alert behind it (`last_words`).
+    fn close_notify(&mut self, code: &'static str) {
         let control_expired = |machine: &Machine| {
             machine
                 .control_pending
                 .is_some_and(|advanced| advanced.elapsed() >= SHORT_WRITE_TIMEOUT)
         };
-        let all_said = said.unwrap_or(code == "cancelled" && self.core.outgoing_is_empty());
+        let all_said = code == "cancelled" && self.core.outgoing_is_empty();
         if !all_said
             || !self.between_records()
             || (self.state.wants_write() && control_expired(&self.machine))
@@ -980,29 +979,32 @@ impl<F: Framing> Task<F> {
             && self.machine.unsealed.is_empty()
     }
 
-    /// The last bytes of the framing, in a record of their own: one attempt,
-    /// which never waits. `None` when it has none to send, or no room is left;
-    /// otherwise whether they all left.
-    fn last_words(&mut self, code: &'static str) -> Option<bool> {
+    /// The last bytes of the framing, as they leave: what the TLS state still had
+    /// to send, their record, then the close_notify alert. `None` when it has none
+    /// to send, or the client could not read them.
+    fn last_words(&mut self, code: &'static str) -> Option<Vec<u8>> {
         if !self.between_records() {
             return None;
         }
         let last = self.framing.end(&self.core, code)?;
         // The answer to a key update leaves before a record is sealed.
         let _ = self.state.writer().write(&[]);
-        if self.state.wants_write() {
-            let _ = self.send_control();
-            if self.state.wants_write() {
-                return None;
-            }
-        }
+        let mut bytes = Vec::new();
+        self.take_control(&mut bytes)?;
         let mut record = Vec::new();
-        let sealed = seal_record(&mut self.state, &last, &[], &mut record);
-        let sent = sealed.is_ok() && {
-            let sent = self.core.write_socket(&record, &[]);
-            matches!(sent, Ok(count) if count == record.len())
-        };
-        Some(sent)
+        seal_record(&mut self.state, &last, &[], &mut record).ok()?;
+        bytes.append(&mut record);
+        self.state.send_close_notify();
+        self.take_control(&mut bytes)?;
+        Some(bytes)
+    }
+
+    /// Puts in `bytes` the control records that the TLS state has to send.
+    fn take_control(&mut self, bytes: &mut Vec<u8>) -> Option<()> {
+        while self.state.wants_write() {
+            self.state.write_tls(bytes).ok()?;
+        }
+        Some(())
     }
 
     /// One turn of the handshake. Its reads may take the client's last
@@ -1540,6 +1542,7 @@ impl<F: Framing> Task<F> {
         // next turn reads again.
         let mut short = false;
         let mut late = None;
+        let consumed = self.machine.parser.consumed;
         let mut allowed = self.core.allowance(&self.machine.parser);
         allowed.records = RECORD_ROOM;
         let mut at = 0..0;
@@ -1646,7 +1649,8 @@ impl<F: Framing> Task<F> {
             parse_err = self.machine.waited(late);
         }
         self.release_buffer();
-        self.core.record_read(heard_packet, in_hand, &allowed);
+        let parsed = self.machine.parser.consumed != consumed;
+        (self.core).record_read::<F>(heard_packet, parsed, in_hand, &allowed);
         #[cfg(test)]
         if reading {
             let hook = self.core.after_read_turn.lock().unwrap().take();
@@ -1866,13 +1870,23 @@ impl<F: Framing> Driven for Task<F> {
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
-        if self.core.is_cancelled() {
-            return Err("cancelled");
+        if let Some(turn) = self.framing.ending(&self.core) {
+            return turn;
         }
-        match self.machine.phase {
-            Phase::Handshake { start, received } => self.handshake_turn(start, received),
-            Phase::Active => self.active_turn(scratch),
-        }
+        let served = if self.core.is_cancelled() {
+            Err("cancelled")
+        } else {
+            match self.machine.phase {
+                Phase::Handshake { start, received } => self.handshake_turn(start, received),
+                Phase::Active => self.active_turn(scratch),
+            }
+        };
+        served.or_else(|code| {
+            if let Some(last) = self.last_words(code) {
+                self.framing.ends(Ending::new(code, last));
+            }
+            self.framing.ending(&self.core).unwrap_or(Err(code))
+        })
     }
 
     #[cfg(test)]
@@ -1884,8 +1898,14 @@ impl<F: Framing> Driven for Task<F> {
         let mut task = *self;
         #[cfg(feature = "test-hooks")]
         task.hold_finish();
-        let said = task.last_words(code);
-        task.close_notify(code, said);
+        if !task.framing.is_ending() {
+            // Its reactor stops, and it had no turn for its last bytes (`turn`).
+            match task.last_words(code) {
+                // One attempt, which never waits.
+                Some(last) => drop(task.core.write_socket(&last, &[])),
+                None => task.close_notify(code),
+            }
+        }
         task.core.stop(code);
         task.core.end_reading(&mut task.machine.parser.reading);
         let of_framing = task.framing.writes_own();

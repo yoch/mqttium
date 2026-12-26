@@ -1,5 +1,6 @@
 //! A listener whose clients speak MQTT over WebSocket (MQTT 5.0 and 3.1.1,
 //! section 6).
+use super::admitted_open_deadline::closed_codes;
 use super::qos0_order::both_modes;
 use super::*;
 use crate::config::WebSocket;
@@ -92,4 +93,65 @@ fn the_time_for_the_connect_covers_the_request() {
         silent.read_to_end(&mut rest).unwrap();
         assert_eq!(rest, [0x88, 2, 0x03, 0xe8]);
     });
+}
+
+/// The input of the client is stopped, and Pings alone wait there. It is not
+/// judged before the broker has read them; it is then, soon, for they are no
+/// packets (MQTT-3.1.2-22). A PINGREQ gives it its time again.
+#[test]
+fn pings_behind_a_stopped_input_do_not_keep_a_silent_client() {
+    for speaks in [false, true] {
+        with_runtime(128, |runtime, directory| {
+            over_websocket(runtime);
+            let mut client = accepted(runtime);
+            opened(runtime, &mut client);
+            let connect = b"\x10\x0e\x00\x04MQTT\x04\x02\x00\x3c\x00\x02ws";
+            client.write_all(&client_frame(0x82, connect)).unwrap();
+            hears(runtime, &mut client, 2 + 4);
+            let generation = *runtime.peers.keys().next().unwrap();
+            // The coordinator takes nothing meanwhile.
+            let wait = |runtime: &Runtime<'_>, done: fn(&net::Connection) -> bool| {
+                let end = Instant::now() + PATIENCE;
+                while !done(&runtime.peers[&generation].io) {
+                    assert!(Instant::now() < end, "the transport did not stop");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let packets = [0xc0, 0].repeat(net::INPUT_SLOTS + 1);
+            client.write_all(&client_frame(0x82, &packets)).unwrap();
+            wait(runtime, net::Connection::leaves_unread);
+            let mut said = client_frame(0x89, b"here");
+            if speaks {
+                said.extend(client_frame(0x82, &[0xc0, 0]));
+            }
+            client.write_all(&said).unwrap();
+            wait(runtime, |io| io.may_have_heard_since(io.heard_mark()));
+
+            let peer = &runtime.peers[&generation];
+            let (before, started) = (peer.io.heard_mark(), runtime.started);
+            let basis = peer.last_heard_or_packet(started);
+            let due = peer.keep_alive_at(basis, started).unwrap();
+            runtime
+                .peer_deadline_check(generation, due, false, false)
+                .unwrap();
+            let peer = &runtime.peers[&generation];
+            assert!(peer.closing().is_none(), "judged before it is read");
+            let again = peer.keep_alive_at(basis, started).unwrap();
+            assert!(again <= due + Duration::from_secs(1), "judged much later");
+
+            until(runtime, |r| {
+                let io = &r.peers[&generation].io;
+                !io.leaves_unread() && !io.may_have_heard_since(io.heard_mark())
+            });
+            let heard = runtime.peers[&generation].io.heard_mark() != before;
+            assert_eq!(heard, speaks);
+            if !speaks {
+                runtime
+                    .peer_deadline_check(generation, again, false, false)
+                    .unwrap();
+                until(runtime, |r| !r.peers.contains_key(&generation));
+                assert_eq!(closed_codes(directory, generation), ["keep_alive"]);
+            }
+        });
+    }
 }

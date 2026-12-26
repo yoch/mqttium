@@ -11,10 +11,10 @@
 mod frame;
 mod handshake;
 
-use super::framing::Framing;
+use super::framing::{Ending, Framing, ending_turn};
 use super::{
     COALESCE_BYTES, ConnCore, FrameBytes, FrameObservation, READ_BUFFER, ScratchSource,
-    Source as _, Wire, Write, WriteReport, grow_body, tls,
+    Source as _, Turn, Wire, Write, WriteReport, grow_body, tls,
 };
 use crate::codec;
 use crate::config::WebSocket;
@@ -41,6 +41,8 @@ pub(super) struct Framed {
     pong: Option<Box<Control>>,
     /// What the client is told when the connection ends, if it is known.
     last: Option<Last>,
+    /// The last bytes, while they leave.
+    ending: Option<Box<Ending>>,
     writes_own: bool,
 }
 
@@ -71,6 +73,7 @@ impl Framed {
             answer: None,
             pong: None,
             last: None,
+            ending: None,
             writes_own: false,
         }
     }
@@ -243,6 +246,18 @@ impl Framing for Framed {
             Some(Last::Close(close)) => Some(FrameBytes::from_slice(close.as_bytes())),
             None => ends_well.then(|| FrameBytes::from_slice(Control::close(NORMAL).as_bytes())),
         }
+    }
+
+    fn ends(&mut self, ending: Ending) {
+        self.ending = Some(Box::new(ending));
+    }
+
+    fn ending(&mut self, core: &ConnCore) -> Option<Result<Turn, &'static str>> {
+        ending_turn(&mut self.ending, core)
+    }
+
+    fn is_ending(&self) -> bool {
+        self.ending.is_some()
     }
 }
 
