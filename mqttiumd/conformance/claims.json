@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. An exchange keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message; one without a digest takes any other message for a copy. Neither weakens the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. The messages that may be with the store at once now have a bound: this test sets none, so its second PUBLISH never waits for a place. The tests that this file has gained or changed beside it are not reached by it."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the file of the test names one more file of tests, which it does not call. An exchange keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message; one without a digest takes any other message for a copy. Neither weakens the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. A message can wait for a place at the store, or for a change of subscriptions or of a session: the test sets no bound and has no such change under way, so its second PUBLISH waits for neither."
       },
       "reviewed": {
         "by": "independent review, messages to many receivers",
-        "at": "2222e1899",
-        "witness": "c014eee6385f915ed3363cbe8c78554fa8c2e08d3d6e7776acd0481bb322dd20",
+        "at": "a7b80aefc",
+        "witness": "553089b81e9a429b01365bccc2321ccdbdf70f664d60070064690f5d1d4ae1c5",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -1507,13 +1507,14 @@
       "mutant_does": "A SUBSCRIBE or UNSUBSCRIBE, and so its answer, waits while the connection's send quota is zero",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave10 (217423fa)"
+        "source": "audit:certify-wave10 (217423fa)",
+        "note": "Re-read at the stated commit: the planted defect has the same lines. The check just before it now holds a SUBSCRIBE behind the session commands that change the subscriptions, and no longer behind every one. The test has none under way when it subscribes: its SUBSCRIBE reaches the planted defect, and waits there for the quota alone. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, close of line B",
-        "at": "251b93721",
+        "by": "independent review, messages to many receivers",
+        "at": "a7b80aefc",
         "witness": "f126c9168d4759a676d860c1d04b44d006a28e70c6ae5d5639466eef225576bb",
-        "mutant": "bf0836dde7f10b186236cdf868a259a876880bad9767681913d63b74c94516ce"
+        "mutant": "ab1ff89f4f703ce02087a4363846a421cb2692996ecf136d1f79169473ff8b20"
       },
       "excludes": "Excludes withholding the matching SUBACK at zero send quota or letting the queued QoS 1 PUBLISH through before PUBCOMP restores quota."
     },
@@ -6730,14 +6731,15 @@
       "mutant_does": "A CONNECT with Clean Start 0 whose ClientID has no session creates none: it is refused with CONNACK 0x80",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the planted defect has the same lines, at another place of the opening of a session. It refuses the CONNECT as soon as no session is known for its ClientID, before anything that an open can wait for, so the client of the test reads the code 0x80 in the CONNACK that must accept it. The test is unchanged."
       },
       "excludes": "Excludes refusing an unknown ClientID at Clean Start 0 or reporting a new session without preserving the subscriptions needed for queued and live delivery on resume.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, messages to many receivers",
+        "at": "a7b80aefc",
         "witness": "f52b083f42417696df9ae695f68ef8ce996901829a1b85a9877e1870a8e1cd2d",
-        "mutant": "e974da27ac74ad714f1e12cdbb65370ab90312fbad0ad8ec65a85fab6e24b7e2"
+        "mutant": "11f780bfc4213aa2c2b5b48f4b5d8dcfcc106da2fc7cc227b332e1a541a8a54c"
       }
     },
     {

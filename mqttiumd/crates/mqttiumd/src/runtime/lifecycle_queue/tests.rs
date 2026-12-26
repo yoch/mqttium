@@ -34,47 +34,44 @@ enum Kind {
     OpenFreshFencing,
     /// A non-destructive resume.
     OpenResume,
+    /// The same; a takeover, a clean start or an expired replacement.
     OpenResumeFencing,
-    /// A takeover, destructive clean start or expired replacement.
-    OpenExclusive,
     /// A due session expiry (the background class).
     Expire,
 }
 
-const I_KINDS: [Kind; 6] = [
+const I_KINDS: [Kind; 5] = [
     Kind::End,
     Kind::OpenFresh,
     Kind::OpenFreshFencing,
     Kind::OpenResume,
     Kind::OpenResumeFencing,
-    Kind::OpenExclusive,
 ];
-const LIVE_KINDS: [Kind; 7] = [
+const LIVE_KINDS: [Kind; 6] = [
     Kind::End,
     Kind::OpenFresh,
     Kind::OpenFreshFencing,
     Kind::OpenResume,
     Kind::OpenResumeFencing,
-    Kind::OpenExclusive,
     Kind::Expire,
 ];
 
 impl Kind {
     fn entry(self, client: u8, key: u64) -> Entry<u8, u8, u8> {
-        let (opens, exclusive, creates_session, may_fence) = match self {
-            Kind::End | Kind::Expire => (false, false, false, true),
-            Kind::OpenFresh => (true, false, true, false),
-            Kind::OpenFreshFencing => (true, false, true, true),
-            Kind::OpenResume => (true, false, false, false),
-            Kind::OpenResumeFencing => (true, false, false, true),
-            Kind::OpenExclusive => (true, true, false, true),
+        let (opens, creates_session, may_fence) = match self {
+            Kind::End | Kind::Expire => (false, false, true),
+            Kind::OpenFresh => (true, true, false),
+            Kind::OpenFreshFencing => (true, true, true),
+            Kind::OpenResume => (true, false, false),
+            Kind::OpenResumeFencing => (true, false, true),
         };
         Entry {
             key,
             opens,
-            exclusive,
             creates_session,
             may_fence,
+            // The operations that do not are in `detail`.
+            mutates_routes: true,
             client,
             session: (!creates_session).then_some(client),
             connection: None,
@@ -233,6 +230,7 @@ impl St {
         External {
             route_deferred: self.route,
             route_retry_ready: self.retry,
+            changes_in_flight: false,
             persist_room: self.persist,
             room: P,
             control_receipts: if self.control { P } else { 0 },
@@ -442,7 +440,7 @@ impl St {
             w >>= bits;
             v
         };
-        const KINDS: [Kind; 7] = LIVE_KINDS;
+        const KINDS: [Kind; 6] = LIVE_KINDS;
         let mut s = St::empty([false; 3], 0);
         s.group = take(3);
         s.fresh_room = take(2);
@@ -553,7 +551,7 @@ fn owner_admits(st: &St, e: &Entry<u8, u8, u8>, limits: Limits, live_empty: bool
     if n == 0 {
         return true;
     }
-    if e.exclusive || n >= limits.places || flights().any(|f| f.exclusive) || st.route {
+    if n >= limits.places || st.route {
         return false;
     }
     if !e.opens && flights().filter(|f| !f.opens).count() >= limits.places - limits.open_reserve {
@@ -589,6 +587,27 @@ fn eligible(st: &St, class: Class, idx: usize) -> bool {
 
 fn end_places_full(st: &St, limits: Limits) -> bool {
     st.fl().filter(|f| !f.opens).count() >= limits.places - limits.open_reserve
+}
+
+/// The class that leaves a place to an end of the other, which waits
+/// (`Limits::passes`): the one that leads a set formed on an empty lifecycle.
+fn leaves_a_place(st: &St) -> Option<Class> {
+    let class = lead_class(st);
+    let ends = (0..st.queue(other(class)).len()).any(|k| !st.entry(other(class), k).opens);
+    (st.nl == 0 && ends).then_some(class)
+}
+
+/// An end that finds no place, those of its class being taken but the one that
+/// it `leaves`.
+fn no_place(
+    st: &St,
+    e: &Entry<u8, u8, u8>,
+    class: Class,
+    leaves: Option<Class>,
+    limits: Limits,
+) -> bool {
+    let ends = st.fl().filter(|f| !f.opens).count() + usize::from(leaves == Some(class));
+    !e.opens && ends >= limits.places - limits.open_reserve
 }
 
 /// An eligible operation that the owner refuses now, admits on an empty
@@ -659,8 +678,14 @@ fn op_mut(st: &mut St, class: Class, idx: usize) -> &mut Op {
     }
 }
 
-/// Checks one choice against the oracle.
-fn check_choice(st: &St, decision: Decision, cfg: &Cfg) -> Result<(), Violation> {
+/// Checks one choice against the oracle, a class leaving a place to the other
+/// or none (`leaves_a_place`).
+fn check_choice(
+    st: &St,
+    decision: Decision,
+    leaves: Option<Class>,
+    cfg: &Cfg,
+) -> Result<(), Violation> {
     let limits = cfg.limits;
     match decision {
         Decision::Admit(class, key) => {
@@ -688,7 +713,7 @@ fn check_choice(st: &St, decision: Decision, cfg: &Cfg) -> Result<(), Violation>
                 let o = st.entry(class, k);
                 if st.queue(class)[k].age < age
                     && eligible(st, class, k)
-                    && !(!o.opens && end_places_full(st, limits))
+                    && !no_place(st, &o, class, leaves, limits)
                 {
                     return Err(Violation {
                         property: "class order: an older eligible operation passed",
@@ -704,7 +729,7 @@ fn check_choice(st: &St, decision: Decision, cfg: &Cfg) -> Result<(), Violation>
             if class != leading {
                 for k in 0..st.queue(leading).len() {
                     let o = st.entry(leading, k);
-                    if eligible(st, leading, k) && !(!o.opens && end_places_full(st, limits)) {
+                    if eligible(st, leading, k) && !no_place(st, &o, leading, leaves, limits) {
                         return Err(Violation {
                             property: "class order: the leading class passed",
                             detail: format!("{class:?} admitted {idx}, {leading:?} {k} waits"),
@@ -732,7 +757,7 @@ fn check_choice(st: &St, decision: Decision, cfg: &Cfg) -> Result<(), Violation>
                 }
                 let set = cfg.variant == Variant::SetForming;
                 let exempt = (!set && writer_drain(st, limits))
-                    || (set && st.nl == 0 && st.retry)
+                    || (set && st.retry)
                     || (set && st.nl > 0 && other_waits(st))
                     || predecessor_waits(st, class, idx)
                     || order[..pos]
@@ -756,8 +781,8 @@ fn check_choice(st: &St, decision: Decision, cfg: &Cfg) -> Result<(), Violation>
 }
 
 /// `check_choice`, passing over the properties the configuration ignores.
-fn checked(st: &St, decision: Decision, cfg: &Cfg) -> Result<(), Violation> {
-    match check_choice(st, decision, cfg) {
+fn checked(st: &St, decision: Decision, leaves: Option<Class>, cfg: &Cfg) -> Result<(), Violation> {
+    match check_choice(st, decision, leaves, cfg) {
         Err(v) if !cfg.ignore.iter().any(|p| v.property.starts_with(p)) => Err(v),
         _ => Ok(()),
     }
@@ -916,11 +941,11 @@ fn settle(mut st: St, cfg: &Cfg) -> Result<St, Violation> {
             let planned = plan(&ib, &bb, &[], st.turn, &live, &st.ext(), limits);
             let set = match planned {
                 Planned::Hold => {
-                    checked(&st, Decision::Hold, cfg)?;
+                    checked(&st, Decision::Hold, None, cfg)?;
                     return Ok(st);
                 }
                 Planned::Nothing => {
-                    checked(&st, Decision::Nothing, cfg)?;
+                    checked(&st, Decision::Nothing, None, cfg)?;
                     return Ok(st);
                 }
                 Planned::Admit(set) => set,
@@ -938,6 +963,7 @@ fn settle(mut st: St, cfg: &Cfg) -> Result<St, Violation> {
                 usize::MAX
             };
             let partial = executed < set.len();
+            let leaves = leaves_a_place(&st);
             for (class, key) in set.into_iter().take(executed) {
                 let orig = usize::try_from(key).expect("small key");
                 let idx = orig
@@ -948,7 +974,7 @@ fn settle(mut st: St, cfg: &Cfg) -> Result<St, Violation> {
                 // Behind the first of a set the barrier no longer counts.
                 let mut seen = st;
                 seen.route &= removed.is_empty();
-                checked(&seen, Decision::Admit(class, idx as u64), cfg)?;
+                checked(&seen, Decision::Admit(class, idx as u64), leaves, cfg)?;
                 let was_empty = st.nl == 0;
                 admit_one(&mut st, class, idx, cfg)?;
                 if was_empty {
@@ -971,7 +997,7 @@ fn settle(mut st: St, cfg: &Cfg) -> Result<St, Violation> {
         }
         let (decision, turn, rotate) =
             offer(cfg.variant, &ib, &bb, st.turn, &live, &st.ext(), limits);
-        checked(&st, decision, cfg)?;
+        checked(&st, decision, None, cfg)?;
         let Decision::Admit(class, key) = decision else {
             st.turn = turn;
             if let Some((class, key)) = rotate {
@@ -1148,8 +1174,7 @@ fn queues(kinds: &[Kind], n: usize) -> Vec<Vec<(Kind, u8)>> {
     out
 }
 
-/// Live sets the owner can hold: distinct clients, at most `places`, an
-/// exclusive flight alone.
+/// Live sets the owner can hold: distinct clients, at most `places`.
 fn live_sets(max: usize, places: usize) -> Vec<Vec<Fl>> {
     let mut out = vec![Vec::new()];
     for c0 in 0..CLIENTS {
@@ -1160,16 +1185,11 @@ fn live_sets(max: usize, places: usize) -> Vec<Vec<Fl>> {
             }]);
         }
     }
-    let shared = LIVE_KINDS
-        .iter()
-        .copied()
-        .filter(|k| *k != Kind::OpenExclusive)
-        .collect::<Vec<_>>();
     if max >= 2 && places >= 2 {
         for c0 in 0..CLIENTS {
             for c1 in c0 + 1..CLIENTS {
-                for &k0 in &shared {
-                    for &k1 in &shared {
+                for &k0 in &LIVE_KINDS {
+                    for &k1 in &LIVE_KINDS {
                         out.push(vec![
                             Fl {
                                 kind: k0,
@@ -1186,9 +1206,9 @@ fn live_sets(max: usize, places: usize) -> Vec<Vec<Fl>> {
         }
     }
     if max >= 3 && places >= 3 {
-        for &k0 in &shared {
-            for &k1 in &shared {
-                for &k2 in &shared {
+        for &k0 in &LIVE_KINDS {
+            for &k1 in &LIVE_KINDS {
+                for &k2 in &LIVE_KINDS {
                     out.push(vec![
                         Fl {
                             kind: k0,
@@ -1551,6 +1571,29 @@ fn exploration_of_the_set_forming_function() {
     let found = exploration(Variant::SetForming);
     println!("set forming: {found:?}");
     assert_eq!(found, [None, None, None]);
+}
+
+/// The class that leads a set leaves a place to an end of the other, which
+/// could find none each time that it may start.
+#[test]
+fn the_class_that_leads_leaves_a_place_to_an_end_of_the_other() {
+    for (leads, other) in [
+        (Class::Background, Class::Interactive),
+        (Class::Interactive, Class::Background),
+    ] {
+        let kind = |class| match class {
+            Class::Interactive => Kind::End,
+            Class::Background => Kind::Expire,
+        };
+        let mut st = St::empty([false, true, true], 0);
+        st.push(leads, kind(leads), 0);
+        st.push(leads, kind(leads), 1);
+        st.push(other, kind(other), 2);
+        st.turn.bg_next = leads == Class::Background;
+        let st = settle(st, &cfg(Variant::SetForming, 0)).expect("a set starts");
+        let live: Vec<u8> = st.lv().iter().map(|flight| flight.client).collect();
+        assert_eq!(live, [0, 2], "{leads:?} leads");
+    }
 }
 
 fn finds(variant: Variant, property: &str) {
@@ -1981,7 +2024,8 @@ fn f3_the_writer_line_holds_only_for_an_operation_needing_empty() {
         decide(Variant::Specified, &st),
         Decision::Admit(Class::Background, 0)
     );
-    let st = background_cohort(Kind::OpenExclusive);
+    let mut st = background_cohort(Kind::OpenFresh);
+    st.fresh_room = 0;
     assert_eq!(decide(Variant::Specified, &st), Decision::Hold);
 }
 
@@ -2015,7 +2059,7 @@ fn f4_an_interactive_end_at_full_end_places_keeps_an_open_out() {
         Decision::Admit(Class::Interactive, 1)
     );
     let c = cfg(Variant::Specified, 0);
-    let v = check_choice(&st, Decision::Nothing, &c).expect_err("conservation");
+    let v = check_choice(&st, Decision::Nothing, None, &c).expect_err("conservation");
     assert!(
         v.property.starts_with("work conservation"),
         "{}",
@@ -2029,8 +2073,8 @@ fn f4_an_interactive_end_at_full_end_places_keeps_an_open_out() {
 #[test]
 fn f5_a_reissued_end_inherits_a_stale_cohort_class() {
     let c = cfg(Variant::Specified, 0);
-    let mut st = St::empty([false, true, true], 1);
-    st.push(Class::Interactive, Kind::OpenExclusive, 2);
+    let mut st = St::empty([false, true, true], 0);
+    st.push(Class::Interactive, Kind::OpenFresh, 2);
     st.push(Class::Background, Kind::Expire, 1);
     st.turn.bg_next = true;
     let st = settle(st, &c).expect("the background cohort starts");
@@ -2078,7 +2122,7 @@ fn f6_a_causal_predecessor_is_passed() {
     let d = decide(Variant::PassInteractiveEnds, &st);
     assert_eq!(d, Decision::Admit(Class::Interactive, 1));
     let c = cfg(Variant::PassInteractiveEnds, 0);
-    let v = check_choice(&st, d, &c).expect_err("causal order");
+    let v = check_choice(&st, d, None, &c).expect_err("causal order");
     assert!(v.property.starts_with("causal order"), "{}", v.property);
 }
 
@@ -2094,9 +2138,9 @@ fn f7_a_scan_reads_the_whole_class() {
     let flights: Vec<Flight<u16, u16, u16>> = (100..112)
         .map(|c| Flight {
             opens: false,
-            exclusive: false,
             creates_session: false,
             may_fence: true,
+            mutates_routes: false,
             client: c,
             session: Some(c),
             connection: Some(c),
@@ -2106,9 +2150,9 @@ fn f7_a_scan_reads_the_whole_class() {
         .map(|c| Entry {
             key: u64::from(c),
             opens: false,
-            exclusive: false,
             creates_session: false,
             may_fence: true,
+            mutates_routes: false,
             client: c,
             session: Some(c),
             connection: Some(c),
@@ -2117,9 +2161,9 @@ fn f7_a_scan_reads_the_whole_class() {
     interactive.push(Entry {
         key: 50,
         opens: true,
-        exclusive: false,
         creates_session: false,
         may_fence: false,
+        mutates_routes: false,
         client: 60,
         session: Some(60),
         connection: Some(60),
@@ -2132,6 +2176,7 @@ fn f7_a_scan_reads_the_whole_class() {
     let ext = External {
         route_deferred: false,
         route_retry_ready: false,
+        changes_in_flight: false,
         persist_room: true,
         room: 16,
         control_receipts: 16,

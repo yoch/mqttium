@@ -32,6 +32,9 @@ pub(super) fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) 
         runtime.connect(generation, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut client);
+        let filter = vec![0, 1, 0, 0, 3, b'd', b'u', b'e', 1];
+        runtime.packet(generation, 0x82, filter).unwrap();
+        assert_eq!(served_frame(runtime, &mut client).0, 0x90);
         runtime.close(generation, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
@@ -489,5 +492,52 @@ fn a_retained_will_goes_behind_the_retained_message_before_it() {
             forward(request);
         }
         assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+    });
+}
+
+/// Clients come back at once, each to start anew over the session it had, with
+/// or without subscriptions: they go to the store together.
+#[test]
+fn clients_that_start_anew_go_to_the_store_together() {
+    const CLIENTS: usize = 8;
+    with_runtime(128, |runtime, _| {
+        let anew = |n: usize| codec::Connect {
+            clean_start: true,
+            keep_alive: 0,
+            ..connect_packet(format!("client-{n}").as_bytes())
+        };
+        for n in 0..CLIENTS {
+            let (generation, mut client) = peer(runtime);
+            runtime.connect(generation, anew(n)).unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+            if n % 2 == 0 {
+                will_beside_sessions::subscribe(runtime, generation);
+                assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+            }
+            runtime.close(generation, "test_lost").unwrap();
+            until(runtime, |r| {
+                !r.owner.session_status().lifecycle_pending && r.closing_facts() == 0
+            });
+        }
+        runtime.hold_effects = true;
+        let mut clients: Vec<_> = (0..CLIENTS)
+            .map(|n| {
+                let (generation, client) = peer(runtime);
+                runtime.connect(generation, anew(n)).unwrap();
+                client
+            })
+            .collect();
+        until(runtime, |r| {
+            r.will_connects.is_empty() && r.owner.lifecycle_count() != 0
+        });
+        pump(runtime);
+        let together = runtime.owner.lifecycle_count();
+        runtime.hold_effects = false;
+        for client in &mut clients {
+            let (first, body) = served_frame(runtime, client);
+            assert_eq!((first, &body[..2]), (0x20, [0, 0].as_slice()));
+        }
+        assert_eq!(together, CLIENTS, "clients with the store together");
+        assert_eq!(runtime.sessions.len(), CLIENTS);
     });
 }

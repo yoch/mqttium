@@ -7,6 +7,11 @@
 use super::*;
 use crate::session_time::testing::FakeClock;
 
+/// The places of the lifecycle, and those that only opens take.
+const PLACES: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
+const OPENS: usize = mqttiumd_core::owner::LIFECYCLE_OPEN_RESERVE;
+const ENDS: usize = PLACES - OPENS;
+
 fn sample(tick: u64) -> SessionClockReading {
     SessionClockReading {
         domain: [71; 32],
@@ -102,29 +107,29 @@ fn group(runtime: &mut Runtime<'_>) {
 
 /// Property: a set the choice admits is stepped member by member with
 /// nothing between them, then dispatched once: no answer of the store and
-/// no other input can be applied between two members. Twenty due
-/// expiries on an empty lifecycle: one set of twelve (the places left
-/// for ends), whose twelve steps follow each other in the trace, the
+/// no other input can be applied between two members. More due
+/// expiries than places for ends, on an empty lifecycle: one set that takes
+/// these places, whose steps follow each other in the trace, the
 /// dispatch after the last.
 #[test]
 fn a_planned_set_is_stepped_whole_then_dispatched_once() {
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
-        detached_expiring(runtime, "due", 20);
-        queue_expiries(runtime, &clock, 20);
+        detached_expiring(runtime, "due", ENDS + 8);
+        queue_expiries(runtime, &clock, ENDS + 8);
         runtime.lifecycle_plans.clear();
         runtime.selection_trace = Some(Vec::new());
         runtime.drain_inputs().unwrap();
         let trace = runtime.selection_trace.take().unwrap_or_default();
         let members = last_admitted(runtime);
-        assert_eq!(expiries(&members), 12, "{members:?}");
-        assert_eq!(runtime.owner.lifecycle_count(), 12);
+        assert_eq!(expiries(&members), ENDS, "{members:?}");
+        assert_eq!(runtime.owner.lifecycle_count(), ENDS);
         let first = trace
             .iter()
             .position(|line| line.contains("ExpireSession"))
             .expect("an expiry was stepped");
         assert!(
-            trace[first..first + 12]
+            trace[first..first + ENDS]
                 .iter()
                 .all(|line| line.contains("ExpireSession") && line.contains("Applied")),
             "the set's steps are not consecutive: {trace:#?}"
@@ -136,7 +141,9 @@ fn a_planned_set_is_stepped_whole_then_dispatched_once() {
             .map(|(at, _)| at)
             .collect();
         assert!(
-            dispatches.iter().all(|at| *at < first || *at >= first + 12),
+            dispatches
+                .iter()
+                .all(|at| *at < first || *at >= first + ENDS),
             "a dispatch between two members: {trace:#?}"
         );
         group(runtime);
@@ -146,13 +153,13 @@ fn a_planned_set_is_stepped_whole_then_dispatched_once() {
     });
 }
 
-/// Property: with 16 places, 12 of them for operations other than opens,
-/// a set formed while 40 expiries and 6 fresh opens wait takes 12
-/// expiries and 4 opens when the background leads, and the interactive
+/// Property: with 32 places, 24 of them for operations other than opens,
+/// a set formed while 40 expiries and 10 fresh opens wait takes 24
+/// expiries and 8 opens when the background leads, and the interactive
 /// class leads the next set, the background owed the one after (at
 /// the runtime's sizes).
 #[test]
-fn a_set_takes_twelve_ends_and_four_opens_at_the_runtime_sizes() {
+fn a_set_takes_twenty_four_ends_and_eight_opens_at_the_runtime_sizes() {
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         detached_expiring(runtime, "due", 40);
@@ -161,7 +168,7 @@ fn a_set_takes_twelve_ends_and_four_opens_at_the_runtime_sizes() {
         runtime.lifecycle.turn.bg_next = true;
         runtime.hold_effects = true;
         let mut sockets = Vec::new();
-        for n in 0..6 {
+        for n in 0..OPENS + 2 {
             let (generation, socket) = peer(runtime);
             runtime
                 .connect(generation, quiet_connect(format!("fresh-{n}").as_bytes()))
@@ -172,10 +179,10 @@ fn a_set_takes_twelve_ends_and_four_opens_at_the_runtime_sizes() {
         runtime.lifecycle_plans.clear();
         runtime.drain_inputs().unwrap();
         let members = last_admitted(runtime);
-        assert_eq!(members.len(), 16, "{members:?}");
-        assert_eq!(expiries(&members), 12, "{members:?}");
+        assert_eq!(members.len(), PLACES, "{members:?}");
+        assert_eq!(expiries(&members), ENDS, "{members:?}");
         assert!(runtime.lifecycle.turn.cohort_bg, "the background leads");
-        assert_eq!(runtime.owner.lifecycle_count(), 16);
+        assert_eq!(runtime.owner.lifecycle_count(), PLACES);
         runtime.hold_effects = false;
         group(runtime);
         // The empty lifecycle: the interactive class leads (the two opens
@@ -198,7 +205,7 @@ fn room_below_the_set_size_admits_what_fits() {
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         detached_expiring(runtime, "due", 6);
         queue_expiries(runtime, &clock, 6);
-        let taken: Vec<_> = (0..14)
+        let taken: Vec<_> = (0..PLACES - 2)
             .map(|_| {
                 runtime
                     .reply_pools
@@ -472,7 +479,7 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
 }
 
 /// Property: with 4 096 operations waiting, a decision inspects at most
-/// a bound of 33 entries (for 16 live flights, 16 fenced ends
+/// a bound of 65 entries (for 32 live flights, 32 fenced ends
 /// and the one admitted or held) besides the members its set admits.
 /// Six expiries are live; one more expiry of each of their sessions
 /// waits ahead (each skipped while they are live), behind them 4 096
@@ -529,13 +536,14 @@ fn a_decision_walks_a_bounded_number_of_waiting_operations() {
             });
         }
         // A decision while the six are live: it skips their six expiries
-        // and admits six others beside them (the places for ends).
+        // and admits others beside them, in the places left for ends.
         runtime.lifecycle.walked = (0, 0);
         runtime.drain_inputs().unwrap();
         let first = runtime.lifecycle.walked.1;
-        // Six admitted beside them (sessions no longer held: no flight).
-        assert_eq!(expiries(&last_admitted(runtime)), 6, "walked {first}");
-        assert_eq!(first, 12, "the six skipped and the six admitted");
+        // Admitted beside them (sessions no longer held: no flight).
+        let admitted = expiries(&last_admitted(runtime));
+        assert_eq!(admitted, ENDS - 6, "walked {first}");
+        assert_eq!(first, 6 + admitted, "the six skipped and those admitted");
         runtime.hold_effects = false;
         let mut most = first;
         let mut groups = 0;
@@ -550,7 +558,7 @@ fn a_decision_walks_a_bounded_number_of_waiting_operations() {
         println!(
             "4 102 expiries: {groups} groups, entries inspected by the decision beside the live six: {first}, most by one decision: {most}"
         );
-        assert!(most <= 33 + 12, "a decision inspected {most} entries");
+        assert!(most <= 65 + ENDS, "a decision inspected {most} entries");
     });
 }
 

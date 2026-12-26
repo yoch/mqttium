@@ -5,6 +5,7 @@
 //! [MQTT-3.3.1-7] removes it even where the new QoS 0 value is
 //! discarded). On the real writer and SQLite store, a fresh subscriber
 //! must not receive the value the clear replaced.
+use super::external_release::connected;
 use super::lifecycle_tables::{group, queue_expiries, quiet_connect, sample, settle};
 use super::qos0_order::{client, leave, payloads, publish, subscribe};
 use super::*;
@@ -382,10 +383,13 @@ fn a_newer_value_is_fenced(
     (publisher, publishing)
 }
 
-/// The delay of the fenced command ends now, with a session command open:
-/// the command stays kept.
+/// The delay of the fenced command ends now, with a session command open that
+/// changes the routes: the command stays kept.
 fn its_delay_ends(runtime: &mut Runtime<'_>, label: &str) -> DeadlineToken {
-    assert_ne!(runtime.owner.lifecycle_count(), 0, "{label}: none open");
+    assert!(
+        runtime.owner.lifecycle_mutates_routes(),
+        "{label}: none open"
+    );
     let token = runtime
         .timers
         .keys()
@@ -553,35 +557,45 @@ fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
     }
 }
 
-/// Clients that connect and leave without a pause keep session commands
-/// waiting at every instant. A fenced retained command has its turn all the
-/// same: it waits at the head of what waits for an empty lifecycle.
+/// Clients that connect, subscribe and leave without a pause keep commands that
+/// change the routes waiting at every instant. A fenced retained command has
+/// its turn all the same: it waits at the head of what waits for them.
 #[test]
 fn a_fenced_retained_message_has_its_turn_among_clients_that_come_and_go() {
     in_both_modes(|mode, runtime, directory, _| {
-        let _publisher = a_newer_value_is_fenced(runtime, directory);
+        runtime.set_limits(Limits::new(64));
+        // Each has a subscription, so that its end changes the routes.
         let mut here = VecDeque::new();
+        for n in 0..24 {
+            let name = format!("leaving-{n}");
+            let ends = SessionExpiry::OnDisconnect;
+            let (generation, mut socket) = connected(runtime, name.as_bytes(), ends);
+            subscribe(runtime, generation, b'x', 0);
+            assert_eq!(served_frame(runtime, &mut socket).0, 0x90);
+            here.push_back((generation, socket));
+        }
+        let _publisher = a_newer_value_is_fenced(runtime, directory);
         let mut kept = None;
         let mut groups = 0;
         while kept.is_none_or(|token| runtime.owner.retained_kept_until(token)) {
-            assert!(groups < 20, "{mode}: no turn in {groups} groups");
+            assert!(!here.is_empty(), "{mode}: no turn in {groups} groups");
+            let mut coming = Vec::new();
             for n in 0..4 {
                 let (generation, socket) = peer(runtime);
                 let connect = codec::Connect {
                     expiry: SessionExpiry::OnDisconnect,
-                    ..quiet_connect(format!("passing-{groups}-{n}").as_bytes())
+                    ..quiet_connect(format!("passing-{}-{n}", here.len()).as_bytes())
                 };
                 runtime.connect(generation, connect).unwrap();
-                here.push_back((generation, socket));
+                coming.push(socket);
             }
-            while here.len() > 8 {
-                let (generation, _socket) = here.pop_front().unwrap();
+            for (generation, _socket) in here.drain(..4) {
                 runtime.close(generation, "test_lost").unwrap();
             }
             group(runtime);
             if kept.is_some() {
                 groups += 1;
-            } else if runtime.owner.lifecycle_count() != 0 {
+            } else if runtime.owner.lifecycle_mutates_routes() {
                 kept = Some(its_delay_ends(runtime, mode));
             }
         }
@@ -590,12 +604,17 @@ fn a_fenced_retained_message_has_its_turn_among_clients_that_come_and_go() {
     });
 }
 
-/// Two messages of a topic are fenced, and their delays end while a session
-/// command is open. Both wait for its answer, the older at the head, and go
-/// then in one turn: the second does not wait for another delay.
+/// Two messages of a topic are fenced, and their delays end while the end of a
+/// session with a subscription is open. Both wait for its answer, the older at
+/// the head, and go then in one turn: the second does not wait for another
+/// delay.
 #[test]
 fn the_fenced_messages_of_a_topic_go_in_one_turn_in_their_order() {
     in_both_modes(|mode, runtime, directory, _| {
+        let ends = SessionExpiry::OnDisconnect;
+        let (leaving, mut left) = connected(runtime, b"leaving", ends);
+        subscribe(runtime, leaving, b'x', 0);
+        assert_eq!(served_frame(runtime, &mut left).0, 0x90);
         let (publisher, _publishing) = a_newer_value_is_fenced(runtime, directory);
         step_retained(runtime, publisher, b"r", b"c");
         fence_pending_retained(runtime);
@@ -608,9 +627,8 @@ fn the_fenced_messages_of_a_topic_go_in_one_turn_in_their_order() {
         let tokens = kept(runtime);
         assert_eq!(tokens.len(), 2, "{mode}");
         runtime.hold_effects = true;
-        let (opening, _socket) = peer(runtime);
-        runtime.connect(opening, quiet_connect(b"opening")).unwrap();
-        until(runtime, |r| r.owner.lifecycle_count() == 1);
+        runtime.close(leaving, "test_lost").unwrap();
+        until(runtime, |r| r.owner.lifecycle_mutates_routes());
         for &token in &tokens {
             let now = LogicalTime::new(0);
             runtime.queue(Input::Deadline { token, now }).unwrap();

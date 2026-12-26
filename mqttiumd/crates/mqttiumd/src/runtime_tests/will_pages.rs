@@ -154,14 +154,17 @@ fn a_page_goes_on_as_the_places_come_back() {
     });
 }
 
-/// A client comes while a page is with the store, and more Wills are due: its
-/// session command goes before the next page is asked for, which would hold it
-/// again.
+/// A session with a subscription ends while a page is with the store, and more
+/// Wills are due: its command goes before the next page is asked for, which
+/// would hold it again.
 #[test]
 fn session_commands_go_before_the_next_read() {
     lost(MAX_WILLS_READ as usize + 1, |runtime, gate, _| {
         let ends = SessionExpiry::OnDisconnect;
-        let (leaving, _left) = external_release::connected(runtime, b"leaving", ends);
+        let (leaving, mut left) = external_release::connected(runtime, b"leaving", ends);
+        let subscribe = will_behind_subscription::subscribe_to(b"atelier/lamp", 1);
+        runtime.packet(leaving, 0x82, subscribe).unwrap();
+        assert_eq!(served_frame(runtime, &mut left).0, 0x90);
         read(runtime, gate, |_| {});
         until(runtime, |r| {
             r.inflight.len() == MAX_WILLS_READ as usize && !r.will_page_waits()

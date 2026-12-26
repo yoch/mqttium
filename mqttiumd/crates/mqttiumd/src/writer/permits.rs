@@ -65,7 +65,7 @@ impl Pool {
     /// The permits of the pool.
     pub(crate) const fn total(self) -> usize {
         match self {
-            Self::Persist => 16,
+            Self::Persist => mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS,
             Self::Resolve => 4,
             Self::Collector => 1,
             Self::Duplicate => 4,

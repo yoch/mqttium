@@ -41,7 +41,9 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{ChangesInFlight, InlineClaimOracle as _, Owner, OwnerConfig};
+use mqttiumd_core::owner::{
+    ChangesInFlight, InlineClaimOracle as _, LifecycleBarrier, Owner, OwnerConfig,
+};
 use mqttiumd_store_api::{
     ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
 };
@@ -66,7 +68,7 @@ const TIMERS: usize = 512;
 /// Due expiries `expire_sessions` queues per turn: as many as the
 /// lifecycle has places (ADR 0069). What is taken from the queue is the
 /// lifecycle choice's (`lifecycle_plan`).
-const SESSION_EXPIRY_PER_TURN: usize = 16;
+const SESSION_EXPIRY_PER_TURN: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
 /// The sizes of the lifecycle for its choice (ADR 0069).
 const LIFECYCLE_LIMITS: lifecycle_queue::Limits = lifecycle_queue::Limits {
     places: mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS,
@@ -135,9 +137,9 @@ const fn reply_storage_taken() -> usize {
     0
 }
 const ORDINARY_INPUTS: usize = 92;
-/// Maximum concurrent distinct non-destructive session openings in flight on
-/// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
-const LIFECYCLE_IN_FLIGHT: usize = 16;
+/// The session commands in flight on the reserved control lane: one for each
+/// place of the core (record 0069).
+const LIFECYCLE_IN_FLIGHT: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
 /// The effects one lifecycle step may leave in the owner's box (its
 /// transition's bound): the room of the box in lifecycle operations.
 const LIFECYCLE_STEP_EFFECTS: usize = 3;
@@ -2360,8 +2362,9 @@ struct Runtime<'a> {
     /// The messages that wait for the wide command in flight, and the later
     /// packets of their connections.
     wide: wide_line::WideLine,
-    /// What waits for the subscription changes went before the one at the
-    /// head of `deferred_inputs`: that one goes next (`head_lets_others_go`).
+    /// The operations that wait for the subscription changes went before the
+    /// one at the head of `deferred_inputs`: that one goes next
+    /// (`head_lets_others_go`).
     others_went: bool,
     /// When the broker last ended an exchange or applied an answer of the
     /// store, and when the head of `deferred_inputs` last left. A connection
@@ -2448,11 +2451,6 @@ struct Runtime<'a> {
     takeover_trace: Option<TakeoverTrace>,
     timers: timers::Timers,
     inflight: ScopedSeqMap<EffectId, OperationId>,
-    /// Subset of `inflight` ordinary-lane commands that depend on or mutate
-    /// `route_revision` or target session presence; control-lane lifecycle and
-    /// Will admissions wait for this set to drain so they never overtake and
-    /// invalidate in-flight admissions of unrelated clients.
-    inflight_route_ops: ScopedSeqMap<EffectId, ()>,
     /// Admission credit of the control lane: each lifecycle `Persist` the
     /// writer has not answered, with its operation, at most
     /// `LIFECYCLE_IN_FLIGHT`. A terminal answer for the operation returns
@@ -3637,11 +3635,11 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whether a deferred `input` is one whose admission needs the session
-    /// lifecycle empty: a SUBSCRIBE, an UNSUBSCRIBE, a PUBLISH that is given
+    /// Whether a deferred `input` is one that waits for the live operations
+    /// that change the routes: a SUBSCRIBE, an UNSUBSCRIBE, a PUBLISH that is given
     /// to the store (not one at QoS 0 without RETAIN), the page of a Will, or
-    /// the deadline at which a fenced retained PUBLISH goes again (no other
-    /// is deferred, `requeue_needing_capacity`).
+    /// the deadline at which a fenced retained PUBLISH or a fenced session end
+    /// goes again (no other is deferred, `requeue_needing_capacity`).
     fn is_route_packet(input: &Input) -> bool {
         match input {
             Input::Deadline { .. } | Input::WillPage { .. } => true,
@@ -3665,13 +3663,13 @@ impl Runtime<'_> {
     /// Whether what is to be tried next lets the lifecycle operations that
     /// may go do so before it.
     ///
-    /// The changes of several clients are with the store together, and no
-    /// lifecycle operation starts beside them. No change joins them once one
-    /// waits (`lifecycle_plan`), but those of the line would follow at once,
-    /// and clients that subscribe without pause would hold it for ever. So the
-    /// first change of the next group gives way once, to one group of
-    /// operations, and goes after that group: no operation joins it. The
-    /// changes behind it go with it: what waits closes their group after them.
+    /// A subscription change does so until one of them that changes the routes
+    /// has gone. No such operation starts beside the changes in flight, and no
+    /// change joins these once it waits (`lifecycle_plan`); but those of the
+    /// line would follow at once, and clients that subscribe without pause would
+    /// hold it for ever. So the first change of the next group gives way to one
+    /// group of these operations, and goes after it, with the changes behind it:
+    /// no other operation that changes the routes joins that group.
     ///
     /// The read of the Wills does so each time: the page that it brings
     /// holds the operations that come meanwhile, and would hold these too.
@@ -3687,40 +3685,33 @@ impl Runtime<'_> {
                 None => false,
             }
     }
-    /// Whether a packet that waits holds the lifecycle back: any that needs
-    /// it empty, unless what goes next lets it go first.
+    /// Whether the subscription change that is to be tried next still waits for
+    /// an operation that changes the routes, which waits itself for the live
+    /// ones: their answers bring the retry back. If none is live, something
+    /// else holds that operation, and the change does not wait for it.
+    fn gives_way_to_live(&self) -> bool {
+        self.head_lets_others_go()
+            && (self.deferred_inputs.front()).is_some_and(Self::is_subscription_change)
+            && self.owner.lifecycle_count() != 0
+            && !self.owner.lifecycle_mutates_routes()
+            && self.lifecycle.route_change_waits(
+                &self.owner,
+                &self.lifecycle_external(),
+                self.session_now().ok(),
+                LIFECYCLE_LIMITS,
+            )
+    }
+    /// Whether a packet that waits holds back the operations that change the
+    /// routes, once one of them is live: unless what goes next lets them go
+    /// first.
     fn route_packet_holds_lifecycle(&self) -> bool {
         self.route_admission_deferred() && !self.head_lets_others_go()
     }
-    /// What goes before the head of the line, which lets it go: the ends to be
-    /// sent again if it is a change, then the lifecycle operations that the
-    /// choice admits.
-    #[cold]
-    #[inline(never)]
-    fn before_head(&mut self) -> Result<Option<Input>, Failure> {
-        let change = (self.deferred_inputs.front()).is_some_and(Self::is_subscription_change);
-        if change {
-            let owner = &self.owner;
-            let again = self.control_inputs.take_untried(|input| {
-                matches!(input, Input::Deadline { token, .. }
-                    if owner.lifecycle_deadline_is_live(*token))
-            });
-            if again.is_some() {
-                return Ok(again);
-            }
-        }
-        if !self.lifecycle_goes()? {
-            return Ok(None);
-        }
-        // This group only, even if the change is tried in a later pass.
-        self.others_went |= change;
-        Ok(self.lifecycle.take_planned())
-    }
-    /// Whether a deferred packet may wait for the session lifecycle to
-    /// empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the page of a Will
+    /// Whether a deferred packet may wait for the live operations that change
+    /// the routes: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the page of a Will
     /// (ADR 0069, the drain barrier). One deferred for another reason
     /// raises the barrier too: with the store full, one always waits, for a
-    /// place, and it waits for the lifecycle as soon as it has one. Read
+    /// place, and it waits for these operations as soon as it has one. Read
     /// from the count kept where packets are deferred and taken back.
     fn route_admission_deferred(&self) -> bool {
         #[cfg(test)]
@@ -4471,14 +4462,11 @@ impl Runtime<'_> {
             route_deferred: holds,
             route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0
                 && !self.head_lets_others_go(),
+            changes_in_flight: room.changes != ChangesInFlight::None,
             persist_room: persist > 0,
             // No count beyond a whole set changes a decision: it must not
             // change the signature either.
-            room: if room.changes == ChangesInFlight::Closed {
-                0
-            } else {
-                persist.min(outbox_ops).min(LIFECYCLE_LIMITS.places)
-            },
+            room: persist.min(outbox_ops).min(LIFECYCLE_LIMITS.places),
             control_receipts: room.control_receipts.min(LIFECYCLE_LIMITS.places),
             open_receipts: room.open_receipts.min(LIFECYCLE_LIMITS.places),
             fresh_room: room.fresh_sessions,
@@ -4489,6 +4477,7 @@ impl Runtime<'_> {
     fn lifecycle_signature(&self) -> lifecycle_queue::waiting::Signature {
         lifecycle_queue::waiting::Signature {
             external: self.lifecycle_external(),
+            changes: self.owner.subscription_changes_counted(),
             live: self.owner.lifecycle_digest(),
             mutations: self.lifecycle.mutations(),
             turn: self.lifecycle.turn,
@@ -4508,8 +4497,8 @@ impl Runtime<'_> {
     /// the clock read for its step. The box is first handed on while the
     /// lifecycle is empty and lacks room for a whole set; a set is never
     /// held for room: what fits is admitted. The subscription changes in
-    /// flight hold it, and no other joins them once a set waits for their
-    /// end alone.
+    /// flight hold the operations that change the routes, and no other change
+    /// joins them once such an operation waits.
     fn lifecycle_plan(&mut self) -> Result<bool, Failure> {
         #[cfg(test)]
         if self.hold_lifecycle_plan {
@@ -4543,23 +4532,16 @@ impl Runtime<'_> {
         // The persist room the steps will be given, and the one the
         // choice reads.
         self.owner.set_persist_room(self.persist_room(None));
-        let mut signature = self.lifecycle_signature();
-        let mut ext = signature.external;
-        let mut decided = self
-            .lifecycle
-            .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
-        if matches!(
-            decided.decision,
-            lifecycle_queue::waiting::Decision::Admit(_)
-        ) && self.owner.changes_in_flight() == ChangesInFlight::Open
+        let signature = self.lifecycle_signature();
+        let ext = signature.external;
+        if self.owner.changes_in_flight() == ChangesInFlight::Open
+            && (self.lifecycle).route_change_waits(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS)
         {
             self.owner.close_changes();
-            signature = self.lifecycle_signature();
-            ext = signature.external;
-            decided = self
-                .lifecycle
-                .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
         }
+        let decided = self
+            .lifecycle
+            .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
         #[cfg(test)]
         {
             self.lifecycle.check_consistent();
@@ -4623,7 +4605,8 @@ impl Runtime<'_> {
     /// the class that does not lead next; to empty, the background leads
     /// next if the interactive class led and it waits. A step that keeps
     /// the count (an in-place follow-up) writes nothing. A member the
-    /// owner accepted leaves the queue.
+    /// owner accepted leaves the queue. One that changes the routes is what
+    /// the subscription change that waits first gave way to.
     #[inline(never)]
     fn lifecycle_stepped(&mut self, live_before: usize, applied: bool) {
         self.lifecycle.count_call();
@@ -4647,6 +4630,12 @@ impl Runtime<'_> {
                 .lifecycle
                 .turn
                 .on_empty(self.lifecycle.background_waits());
+        }
+        if live_after > live_before
+            && self.owner.lifecycle_mutates_routes()
+            && (self.deferred_inputs.front()).is_some_and(Self::is_subscription_change)
+        {
+            self.others_went = true;
         }
         #[cfg(test)]
         self.check_lifecycle_bits(turn_before, live_before, live_after, class);
@@ -6178,10 +6167,11 @@ impl Runtime<'_> {
         // else and without moving the others, but for the lifecycle
         // operations that it lets go. That may hand the box on, which may
         // close a client and serve this line: the wake is read again.
-        if self.head_lets_others_go()
-            && let Some(other) = self.before_head()?
-        {
-            return Ok(Some(other));
+        if self.head_lets_others_go() && self.lifecycle_goes()? {
+            return Ok(self.lifecycle.take_planned());
+        }
+        if self.gives_way_to_live() {
+            self.deferred_retries = 0;
         }
         if self.deferred_retries > 0 {
             if let Some(head) = self.deferred_inputs.front() {
@@ -6365,11 +6355,11 @@ impl Runtime<'_> {
         if retried || self.deferred_inputs.is_empty() {
             self.deferred_refusal = Some(self.park(need));
         }
-        // A change that waits for the others, not for another change, has
-        // let them go before it.
+        // A change that waits for operations that change the routes has let
+        // them go before it.
         if (retried || self.deferred_inputs.is_empty())
             && Self::is_subscription_change(&packet)
-            && self.owner.changes_in_flight() == ChangesInFlight::None
+            && self.owner.lifecycle_mutates_routes()
         {
             self.others_went = true;
         }
@@ -6736,12 +6726,12 @@ impl Runtime<'_> {
     /// from the oldest. So may the room, the receipt or the effect slot a
     /// requested release waits for: its wake is asked for.
     fn retry_deferred(&mut self) {
-        // A route packet at the head waits for an empty lifecycle (record
-        // 0069, section 3): while a flight is live, its retry would be
-        // refused again and spend a step of the drain, before the answers
-        // that may empty the lifecycle. The answer that empties it grants
+        // A route packet at the head waits for the live operations that change
+        // the routes (record 0069, section 3): while there is one, its retry
+        // would be refused again and spend a step of the drain, before the
+        // answers that may end them. The answer to the last of them grants
         // the walk. A head that waits for a receipt waits for a collection.
-        if !(self.owner.lifecycle_count() != 0
+        if !(self.owner.lifecycle_mutates_routes()
             && self
                 .deferred_inputs
                 .front()
@@ -9163,10 +9153,8 @@ impl Runtime<'_> {
                             writer: &mut self.writer,
                             limits: &self.limits,
                             peers: &mut self.peers,
-                            sessions: &self.sessions,
                             events: self.events.counted(&self.local_tallies),
                             inflight: &mut self.inflight,
-                            inflight_route_ops: &mut self.inflight_route_ops,
                             lifecycle_inflight: &mut self.lifecycle_inflight,
                             reply_pools: &self.reply_pools,
                             lifecycle_ops: &[],
@@ -9174,6 +9162,8 @@ impl Runtime<'_> {
                             will_reads: &mut self.will_reads,
                             work_reads: &mut self.work_reads,
                             writer_pending: &mut self.writer_pending,
+                            #[cfg(feature = "model-trace")]
+                            sessions: &self.sessions,
                             bindings: &self.cached_bindings,
                             #[cfg(feature = "test-hooks")]
                             work_cache: &self.work_cache,
@@ -9908,7 +9898,6 @@ impl Runtime<'_> {
             return Ok(false);
         };
         facts.other = true;
-        facts.changes_closed = self.owner.changes_in_flight() == ChangesInFlight::Closed;
         match input {
             // The open of a connection gone or closing is dropped with its
             // session request: nothing of it reached the owner, and a
@@ -10015,12 +10004,24 @@ impl Runtime<'_> {
             // lead it waiting (ADR 0069).
             let closed = matches!(&*input, Input::Deadline { .. })
                 && !self.lifecycle.is_empty()
-                && self.lifecycle.cohort_closed(&self.owner);
+                && self.lifecycle.cohort_closed(
+                    &self.owner,
+                    &self.lifecycle_external(),
+                    self.session_now().ok(),
+                    LIFECYCLE_LIMITS,
+                );
             // The members of a planned set go in together: the choice was
             // made with the barrier, before the first of them.
-            self.owner.set_lifecycle_barrier(
-                !Self::lifecycle_input(input) && (self.route_packet_holds_lifecycle() || closed),
-            );
+            self.owner
+                .set_lifecycle_barrier(if Self::lifecycle_input(input) {
+                    LifecycleBarrier::Down
+                } else if closed {
+                    LifecycleBarrier::Raised
+                } else if self.route_packet_holds_lifecycle() {
+                    LifecycleBarrier::RouteChanges
+                } else {
+                    LifecycleBarrier::Down
+                });
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its
@@ -10342,11 +10343,6 @@ impl Runtime<'_> {
         }
         if facts.wakes_business && self.owner.collection_ready() {
             self.maintenance_needed = true;
-        }
-        // What waited for the last of the subscription changes in flight goes
-        // before the next one (`before_head`), which is tried in this pass.
-        if facts.changes_closed && self.owner.changes_in_flight() == ChangesInFlight::None {
-            self.control_inputs.forget_refusals();
         }
         if let Some(collected) = facts.collected.take() {
             self.receipt_collection_applied(collected)?;
@@ -10888,6 +10884,15 @@ impl Runtime<'_> {
                 self.effects_awaited |= need.resource == Resource::EffectSlots;
                 self.defer(read, need, true);
             }
+            // A session end that was fenced goes again at this deadline. It waits
+            // at the head: it has its turn before any further change of the
+            // routes, and before more operations that change them.
+            again @ Input::Deadline { token, .. }
+                if need.wake == WakeCondition::ResultDelivered
+                    && self.owner.end_kept_until(token) =>
+            {
+                self.defer(again, need, true);
+            }
             other if self.maintenance_input(&other) => {
                 self.control_inputs.refuse_back(other);
             }
@@ -11092,10 +11097,8 @@ impl Runtime<'_> {
             writer: &mut self.writer,
             limits: &self.limits,
             peers: &mut self.peers,
-            sessions: &self.sessions,
             events: self.events.counted(&self.local_tallies),
             inflight: &mut self.inflight,
-            inflight_route_ops: &mut self.inflight_route_ops,
             lifecycle_inflight: &mut self.lifecycle_inflight,
             reply_pools: &self.reply_pools,
             lifecycle_ops: &self.scratch_lifecycle_ops,
@@ -11103,6 +11106,8 @@ impl Runtime<'_> {
             will_reads: &mut self.will_reads,
             work_reads: &mut self.work_reads,
             writer_pending: &mut self.writer_pending,
+            #[cfg(feature = "model-trace")]
+            sessions: &self.sessions,
             bindings: &self.cached_bindings,
             #[cfg(feature = "test-hooks")]
             work_cache: &self.work_cache,
@@ -11627,7 +11632,6 @@ impl Runtime<'_> {
                         if let Some(shards) = self.shards.as_ref() {
                             shards.trace_durable(operation);
                         }
-                        self.inflight_route_ops.remove(&effect);
                         #[cfg(feature = "test-hooks")]
                         if matches!(
                             reply,
@@ -16460,8 +16464,6 @@ struct StepFacts {
     finish: Option<(OperationId, DeliveryId)>,
     collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)>,
     will_progress: bool,
-    /// Something waited for the end of the subscription changes in flight.
-    changes_closed: bool,
     opening: Option<ConnectionGeneration>,
     settings: Option<ConnectionGeneration>,
     previous_lifecycle: Option<OperationId>,
@@ -16475,10 +16477,8 @@ struct StepFacts {
 struct Sink<'a, 'b> {
     writer: &'a mut StoreHandle<'b>,
     peers: &'a mut PeerTable,
-    sessions: &'a Sessions,
     events: crate::events::Counted<'a>,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
-    inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
     lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
     reply_pools: &'a Arc<crate::writer::permits::ReplyPools>,
     lifecycle_ops: &'a [OperationId],
@@ -16487,6 +16487,8 @@ struct Sink<'a, 'b> {
     work_reads: &'a mut ScopedSeqMap<EffectId, SessionId>,
     /// `Runtime::writer_pending`, kept as the sink submits requests.
     writer_pending: &'a mut usize,
+    #[cfg(feature = "model-trace")]
+    sessions: &'a Sessions,
     bindings: &'a SegmentedMap<SessionId, ConnectionGeneration>,
     #[cfg(feature = "test-hooks")]
     work_cache: &'a BTreeMap<DeliveryId, WorkItem>,

@@ -56,13 +56,12 @@ pub(super) struct Entry<C, S, K> {
     pub(super) key: u64,
     /// A session open, of any form.
     pub(super) opens: bool,
-    /// A live takeover, a destructive clean start or an expired
-    /// replacement: it runs alone.
-    pub(super) exclusive: bool,
     /// A fresh open: it needs a place among the sessions.
     pub(super) creates_session: bool,
     /// It may leave a fenced end.
     pub(super) may_fence: bool,
+    /// It ends a session that has subscriptions.
+    pub(super) mutates_routes: bool,
     pub(super) client: C,
     /// The stored session it acts on, if any.
     pub(super) session: Option<S>,
@@ -74,9 +73,9 @@ pub(super) struct Entry<C, S, K> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Flight<C, S, K> {
     pub(super) opens: bool,
-    pub(super) exclusive: bool,
     pub(super) creates_session: bool,
     pub(super) may_fence: bool,
+    pub(super) mutates_routes: bool,
     pub(super) client: C,
     pub(super) session: Option<S>,
     /// `None` for an expiry: a live expiry shares no connection.
@@ -88,9 +87,9 @@ impl<C: Copy, S: Copy, K: Copy> Entry<C, S, K> {
     pub(super) fn flight(&self) -> Flight<C, S, K> {
         Flight {
             opens: self.opens,
-            exclusive: self.exclusive,
             creates_session: self.creates_session,
             may_fence: self.may_fence,
+            mutates_routes: self.mutates_routes,
             client: self.client,
             session: self.session,
             connection: self.connection,
@@ -113,13 +112,16 @@ pub(super) struct Live<'a, C, S, K> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct External {
     /// A deferred PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or a Will, may wait
-    /// for the lifecycle to empty: nothing joins a live one. A set formed
-    /// on an empty one is not cut for it: it waits for that set, whatever
-    /// its size.
+    /// for the live operations that change the routes: no other such one
+    /// joins them.
     pub(super) route_deferred: bool,
-    /// The set-forming rules: a deferred route packet can be retried now.
-    /// It goes before an operation on an empty lifecycle.
+    /// The set-forming rules: a deferred packet can be retried now. It goes
+    /// first: an operation that changes the routes, chosen before it, would
+    /// hold it once more.
     pub(super) route_retry_ready: bool,
+    /// Subscription changes are with the store: no operation that changes the
+    /// routes starts.
+    pub(super) changes_in_flight: bool,
     /// The persistence admits another command.
     pub(super) persist_room: bool,
     /// The set-forming rules: operations that fit in the persistence and
@@ -149,6 +151,12 @@ impl External {
             }
     }
 
+    /// Whether the operations that change the routes wait, one of them being
+    /// live or not (`change_live`). The others go past them.
+    pub(super) fn holds_route_changes(&self, change_live: bool) -> bool {
+        self.changes_in_flight || (self.route_deferred && change_live)
+    }
+
     /// Whether no lifecycle operation can be admitted, whatever it is.
     pub(super) fn full(&self) -> bool {
         !self.persist_room || self.room == 0 || !(self.receipt(false, 0) || self.receipt(true, 0))
@@ -161,6 +169,32 @@ impl External {
 pub(super) struct Limits {
     pub(super) places: usize,
     pub(super) open_reserve: usize,
+}
+
+impl Limits {
+    /// How a plan goes through the classes: which one (whether it is the
+    /// background), and how many operations that do not open may be live
+    /// then. Only its own class joins a live set.
+    ///
+    /// Of these places, on an empty lifecycle, the class that leads leaves
+    /// one to the `other_ends` that wait, and takes it only if they do not.
+    /// Otherwise one of them that changes the routes could find none each
+    /// time that it may start: the subscription changes and the openings
+    /// choose these times.
+    pub(super) fn passes(
+        self,
+        bg_leads: bool,
+        first_set: bool,
+        other_ends: bool,
+    ) -> impl Iterator<Item = (bool, usize)> {
+        let ends = self.places - self.open_reserve;
+        let passes = [
+            (bg_leads, ends - usize::from(first_set && other_ends)),
+            (!bg_leads, ends),
+            (bg_leads, ends),
+        ];
+        passes.into_iter().take(if first_set { 3 } else { 1 })
+    }
 }
 
 /// The kept history between cohorts.
@@ -281,14 +315,13 @@ impl<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy> Live<'_, C, S, K> {
         !(shares || fenced || close_ahead)
     }
     /// Whether the operation, eligible, can join only an empty lifecycle:
-    /// it is exclusive, a fresh open with no session place beside the
+    /// it is a fresh open with no session place beside the
     /// fresh opens in flight, or one that may leave a fenced end with no
     /// room beside the live flights that may.
     fn needs_empty(&self, op: &Entry<C, S, K>, ext: &External, limits: Limits) -> bool {
         let fresh = self.flights.iter().filter(|f| f.creates_session).count();
         let fencing = self.flights.iter().filter(|f| f.may_fence).count();
-        op.exclusive
-            || (op.creates_session && fresh >= ext.fresh_room)
+        (op.creates_session && fresh >= ext.fresh_room)
             || (op.may_fence && self.fenced.len() + fencing >= limits.places)
     }
 }
@@ -330,7 +363,7 @@ fn choose<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
     if !ext.persist_room || ext.control_receipts == 0 || live.fenced_full(limits) {
         return (Decision::Hold, None);
     }
-    if !empty && (live.flights.len() >= limits.places || live.flights.iter().any(|f| f.exclusive)) {
+    if live.flights.len() >= limits.places {
         return (Decision::Hold, None);
     }
     let bg_leads = if empty {
@@ -396,8 +429,12 @@ pub(super) enum Planned {
 /// The set-forming rules (the final form): the cohort is formed as a set at the empty
 /// boundary, every operation of it stepped before one dispatch; while the
 /// live set is not empty, nothing joins it if the other class has an
-/// eligible operation waiting. `interactive` holds the closes and the
+/// operation waiting that may start. `interactive` holds the closes and the
 /// opens in one total order (a close before an open of the same key).
+///
+/// Operations that change the routes may be held
+/// (`External::holds_route_changes`): the others go past them, and they do
+/// not close the other class.
 pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy>(
     interactive: &[Entry<C, S, K>],
     background: &[Entry<C, S, K>],
@@ -414,21 +451,22 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
     if ext.full() || live.fenced_full(limits) {
         return Planned::Hold;
     }
-    if empty && ext.route_retry_ready {
+    if ext.route_retry_ready {
         return Planned::Hold;
     }
-    if !empty
-        && (ext.route_deferred
-            || live.flights.len() >= limits.places
-            || live.flights.iter().any(|f| f.exclusive))
-    {
+    if live.flights.len() >= limits.places {
         return Planned::Hold;
     }
+    let held = ext.holds_route_changes(live.flights.iter().any(|f| f.mutates_routes));
+    let candidates = [
+        may_start(interactive, held, limits),
+        may_start(background, held, limits),
+    ];
     let class_of = |bg: bool| {
         if bg {
-            (Class::Background, background)
+            (Class::Background, &candidates[1])
         } else {
-            (Class::Interactive, interactive)
+            (Class::Interactive, &candidates[0])
         }
     };
     if !empty {
@@ -446,6 +484,12 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
     } else {
         turn.cohort_bg
     };
+    let other_ends = if bg_leads {
+        interactive.iter().any(|op| !op.opens)
+    } else {
+        !background.is_empty()
+    };
+    let passes: Vec<_> = limits.passes(bg_leads, empty, other_ends).collect();
     let mut sim: Vec<Flight<C, S, K>> = live.flights.to_vec();
     let mut out: Vec<(Class, u64)> = Vec::new();
     while out.len() < cap {
@@ -456,10 +500,10 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
         };
         match view.pick_one(
             interactive,
-            background,
+            &candidates,
             unsettled,
             &out,
-            bg_leads,
+            &passes,
             ext,
             limits,
         ) {
@@ -471,9 +515,6 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
                     .expect("picked from its class");
                 sim.push(op.flight());
                 out.push((class, key));
-                if op.exclusive {
-                    break;
-                }
             }
             Decision::Hold => {
                 return if out.is_empty() {
@@ -490,6 +531,27 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
     } else {
         Planned::Admit(out)
     }
+}
+
+/// The operations of a class that a choice looks at, those that change the
+/// routes being `held` or not. In each line, the closes or the opens, it goes
+/// past as many held ones as there are places, and looks no further.
+fn may_start<C: Copy, S: Copy, K: Copy>(
+    ops: &[Entry<C, S, K>],
+    held: bool,
+    limits: Limits,
+) -> Vec<Entry<C, S, K>> {
+    let mut passed = [0; 2];
+    ops.iter()
+        .filter(|op| {
+            let passed = &mut passed[usize::from(op.opens)];
+            let looked_at = *passed < limits.places;
+            let waits = held && op.mutates_routes;
+            *passed += usize::from(waits);
+            looked_at && !waits
+        })
+        .copied()
+        .collect()
 }
 
 impl<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy> Live<'_, C, S, K> {
@@ -531,31 +593,28 @@ impl<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy> Live<'_, C, S, K> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "the three classes, the picked set and the plan's leader are its whole input"
+        reason = "the classes, the picked set and the order of the plan are its whole input"
     )]
     fn pick_one(
         &self,
         interactive: &[Entry<C, S, K>],
-        background: &[Entry<C, S, K>],
+        candidates: &[Vec<Entry<C, S, K>>; 2],
         unsettled: &[Entry<C, S, K>],
         picked: &[(Class, u64)],
-        bg_leads: bool,
+        passes: &[(bool, usize)],
         ext: &External,
         limits: Limits,
     ) -> Decision {
-        let ends_full = self.non_opens() >= limits.places - limits.open_reserve;
-        for bg in [bg_leads, !bg_leads] {
-            let (class, ops) = if bg {
-                (Class::Background, background)
+        for &(bg, end_places) in passes {
+            let class = if bg {
+                Class::Background
             } else {
-                (Class::Interactive, interactive)
+                Class::Interactive
             };
-            if bg && ends_full {
-                continue;
-            }
-            for op in ops {
+            let ends_full = self.non_opens() >= end_places;
+            for op in &candidates[usize::from(bg)] {
                 if picked.contains(&(class, op.key))
-                    || (!bg && ends_full && !op.opens)
+                    || (ends_full && !op.opens)
                     || !ext.receipt(op.opens, picked.len())
                     || !self.eligible_set(op, class, interactive, unsettled)
                 {

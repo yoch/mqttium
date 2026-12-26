@@ -1576,19 +1576,22 @@ impl Outbox {
             flight.is_some(),
             |op| flight.is_some_and(|(current, _)| op == current),
             |token| flight.and_then(|(op, current)| (token == current).then_some(op)),
+            |_| false,
         )
     }
 
     /// Bounded session controls across one or more concurrent lifecycle
     /// flights. A blocked control fences later controls in this pass, and each
     /// flight's `ResolveAndFence` or `ArmDeadline` waits until its own
-    /// `Persist` leaves the queue.
+    /// `Persist` leaves the queue. The `Persist` of an operation that `held`
+    /// names stays, and fences nothing.
     pub fn dispatch_session_controls_matching(
         &mut self,
         sink: &mut dyn EffectSink,
         has_flights: bool,
         is_live_op: impl Fn(OperationId) -> bool,
         op_for_deadline: impl Fn(DeadlineToken) -> Option<OperationId>,
+        held: impl Fn(OperationId) -> bool,
     ) -> DispatchReport {
         if self.queue.is_empty() || (!has_flights && self.controls.session == 0) {
             return DispatchReport::default();
@@ -1608,7 +1611,7 @@ impl Outbox {
                     )
                 })
             };
-            let lifecycle_persist = matches!(effect.effect(), Effect::Persist {command} if matches!(command.recipe.get(), crate::command::Recipe::SessionLifecycle(_)));
+            let lifecycle_persist = matches!(effect.effect(), Effect::Persist {command} if matches!(command.recipe.get(), crate::command::Recipe::SessionLifecycle(of) if !held(of.operation)));
             let lifecycle_resolve = matches!(
                 effect.effect(),
                 Effect::ResolveAndFence { operation }
@@ -1660,16 +1663,31 @@ impl Outbox {
     ///
     /// What stays keeps its order.
     pub fn dispatch(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
-        self.scan(sink, false)
+        self.scan(sink, false, |_| false)
+    }
+
+    /// [`Self::dispatch`], but what `held` names is not offered. It holds
+    /// nothing else.
+    pub fn dispatch_beside(
+        &mut self,
+        sink: &mut dyn EffectSink,
+        held: impl Fn(&Effect) -> bool,
+    ) -> DispatchReport {
+        self.scan(sink, false, held)
     }
 
     /// [`Self::dispatch`] once the store has refused an effect: only what
     /// passes the store is offered.
     pub fn dispatch_past_the_store(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
-        self.scan(sink, true)
+        self.scan(sink, true, |_| false)
     }
 
-    fn scan(&mut self, sink: &mut dyn EffectSink, mut store_waits: bool) -> DispatchReport {
+    fn scan(
+        &mut self,
+        sink: &mut dyn EffectSink,
+        mut store_waits: bool,
+        held_back: impl Fn(&Effect) -> bool,
+    ) -> DispatchReport {
         let mut accepted = 0;
         let mut blocked = None;
         // The visited effects that stay, which go behind the unvisited ones
@@ -1709,7 +1727,7 @@ impl Outbox {
                         .skip(unvisited)
                         .any(|older| older.effect().wire_generation() == wire)
             } else {
-                store_waits
+                store_waits || held_back(effect.effect())
             };
             let (effect, goes_on) = if stays {
                 (effect, true)

@@ -7,12 +7,16 @@
 //! store at least once; the writer may split it, which no count here
 //! sees. Each table is checked against the claims of the choice
 //! (`plan`): an interactive operation waits for at most two
-//! groups and twelve admissions of the background, a background one for
-//! at most two groups and sixteen interactive admissions.
+//! groups and [`ENDS`] admissions of the background, a background one for
+//! at most two groups and [`PLACES`] interactive admissions.
 use super::*;
 use crate::session_time::testing::FakeClock;
 
 const K: [usize; 4] = [1, 4, 16, 64];
+/// The places of the lifecycle, and those that operations other than opens
+/// may take.
+const PLACES: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
+const ENDS: usize = PLACES - mqttiumd_core::owner::LIFECYCLE_OPEN_RESERVE;
 
 pub(super) fn sample(tick: u64) -> SessionClockReading {
     SessionClockReading {
@@ -205,9 +209,9 @@ fn connect_into_the_wave(
     (subject, client)
 }
 
-/// (1) An exclusive open (Clean Start on a detached session) during a
-/// wave of `k` due expiries.
-fn exclusive_open_during_expiries(k: usize) -> Waited {
+/// (1) A Clean Start on a detached session during a wave of `k` due
+/// expiries.
+fn clean_start_during_expiries(k: usize) -> Waited {
     let clock = Arc::new(FakeClock::new(sample(0)));
     let mut found = None;
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -306,7 +310,7 @@ fn resume_while_a_will_is_pending(k: usize) -> Waited {
     found.unwrap()
 }
 
-/// (4) A resume during a wave of `k` due expiries while sixteen other
+/// (4) A resume during a wave of `k` due expiries while [`PLACES`] other
 /// clients' CONNECTs arrive before every group, `k` of them in all.
 fn resume_among_arriving_opens(k: usize) -> Waited {
     let clock = Arc::new(FakeClock::new(sample(0)));
@@ -329,7 +333,7 @@ fn resume_among_arriving_opens(k: usize) -> Waited {
             let mut arrived = 0usize;
             let mut sockets = Vec::new();
             found = Some(waited(runtime, open_live(subject), is_expiry, |r| {
-                for _ in 0..16.min(k - arrived) {
+                for _ in 0..PLACES.min(k - arrived) {
                     let (generation, socket) = peer(r);
                     r.connect(
                         generation,
@@ -395,7 +399,7 @@ fn close_after_an_expiry_wave(k: usize) -> Waited {
 }
 
 /// (6) A due expiry queued before a stream of closes, the first of them
-/// live: sixteen close before every group, `k` in all.
+/// live: [`PLACES`] close before every group, `k` in all.
 fn expiry_behind_a_stream_of_closes(k: usize) -> Waited {
     let clock = Arc::new(FakeClock::new(sample(0)));
     let mut found = None;
@@ -423,7 +427,7 @@ fn expiry_behind_a_stream_of_closes(k: usize) -> Waited {
                 |r| expiries_waiting(r) == 0,
                 is_interactive,
                 |r| {
-                    for _ in 0..16 {
+                    for _ in 0..PLACES {
                         if let Some((generation, socket)) = closers.pop() {
                             r.close(generation, "test_lost").unwrap();
                             drop(socket);
@@ -444,8 +448,8 @@ fn the_oldest_eligible_operation_waits_a_bounded_time_in_six_set_ups() {
     type SetUp = (&'static str, fn(usize) -> Waited, bool);
     let tables: [SetUp; 6] = [
         (
-            "exclusive open during expiries",
-            exclusive_open_during_expiries,
+            "clean start during expiries",
+            clean_start_during_expiries,
             true,
         ),
         (
@@ -480,7 +484,7 @@ fn the_oldest_eligible_operation_waits_a_bounded_time_in_six_set_ups() {
         let groups: Vec<usize> = found.iter().map(|w| w.groups).collect();
         let admissions: Vec<usize> = found.iter().map(|w| w.admissions).collect();
         println!("TABLE {name}: K {K:?} groups {groups:?} other-class admissions {admissions:?}");
-        let most_admitted = if interactive { 12 } else { 16 };
+        let most_admitted = if interactive { ENDS } else { PLACES };
         if groups.iter().any(|g| *g > 2) || admissions.iter().any(|a| *a > most_admitted) {
             failures.push(format!(
                 "{name}: groups {groups:?} admissions {admissions:?}"
@@ -518,14 +522,14 @@ fn detached_named(runtime: &mut Runtime<'_>, prefix: &str, count: usize, seconds
     }
 }
 
-/// Claim 2: the oldest eligible interactive operation (an exclusive open)
-/// arrives while an interactive group is live and sixteen expiries wait:
+/// Claim 2: the oldest eligible interactive operation (a Clean Start)
+/// arrives while an interactive group is live and [`PLACES`] expiries wait:
 /// it is admitted after that group and one background group.
-fn exclusive_open_behind_its_class_with_expiries_waiting() -> Waited {
+fn clean_start_behind_its_class_with_expiries_waiting() -> Waited {
     let clock = Arc::new(FakeClock::new(sample(0)));
     let mut found = None;
     with_runtime_clock(128, clock.clone(), |runtime, _| {
-        detached_named(runtime, "due", 16, 1);
+        detached_named(runtime, "due", PLACES, 1);
         detached_subject(runtime);
         runtime.hold_effects = true;
         let (lead, _lead_socket) = patient_peer(runtime);
@@ -533,7 +537,7 @@ fn exclusive_open_behind_its_class_with_expiries_waiting() -> Waited {
         read_will_checks(runtime);
         runtime.drain_inputs().unwrap();
         assert!(runtime.owner.lifecycle_op_for_connection(lead).is_some());
-        queue_expiries(runtime, &clock, 16);
+        queue_expiries(runtime, &clock, PLACES);
         let (subject, _client) = patient_peer(runtime);
         runtime
             .connect(subject, subject_connect(true, SessionExpiry::After(600)))
@@ -548,7 +552,7 @@ fn exclusive_open_behind_its_class_with_expiries_waiting() -> Waited {
 }
 
 /// Claim 4: the oldest eligible expiry falls due while a background group
-/// is live and sixteen opens wait: it is admitted after that group and
+/// is live and [`PLACES`] opens wait: it is admitted after that group and
 /// one interactive group.
 fn expiry_behind_its_class_with_opens_waiting() -> Waited {
     let clock = Arc::new(FakeClock::new(sample(0)));
@@ -560,14 +564,14 @@ fn expiry_behind_its_class_with_opens_waiting() -> Waited {
         Hooks::default(),
         |runtime, _| {
             runtime.set_limits(Limits::new(128));
-            detached_named(runtime, "lead", 12, 1);
+            detached_named(runtime, "lead", ENDS, 1);
             detached_named(runtime, "late", 1, 2);
-            queue_expiries(runtime, &clock, 12);
+            queue_expiries(runtime, &clock, ENDS);
             runtime.hold_effects = true;
             runtime.drain_inputs().unwrap();
-            assert_eq!(runtime.owner.lifecycle_count(), 12);
+            assert_eq!(runtime.owner.lifecycle_count(), ENDS);
             let mut sockets = Vec::new();
-            for n in 0..16 {
+            for n in 0..PLACES {
                 let (generation, socket) = patient_peer(runtime);
                 runtime
                     .connect(generation, quiet_connect(format!("open-{n}").as_bytes()))
@@ -593,20 +597,20 @@ fn expiry_behind_its_class_with_opens_waiting() -> Waited {
     found.unwrap()
 }
 
-/// Claims 2 and 4 at the runtime's sizes: two groups, and at most twelve
-/// expiries or sixteen interactive operations admitted after its arrival.
+/// Claims 2 and 4 at the runtime's sizes: two groups, and at most [`ENDS`]
+/// expiries or [`PLACES`] interactive operations admitted after its arrival.
 #[test]
 fn the_oldest_eligible_operation_behind_its_own_class_waits_two_groups() {
-    let interactive = exclusive_open_behind_its_class_with_expiries_waiting();
+    let interactive = clean_start_behind_its_class_with_expiries_waiting();
     let background = expiry_behind_its_class_with_opens_waiting();
-    println!("TABLE claim 2 (exclusive open): {interactive:?}");
+    println!("TABLE claim 2 (clean start): {interactive:?}");
     println!("TABLE claim 4 (expiry): {background:?}");
     assert!(
-        interactive.groups <= 2 && interactive.admissions <= 12,
+        interactive.groups <= 2 && interactive.admissions <= ENDS,
         "claim 2: {interactive:?}"
     );
     assert!(
-        background.groups <= 2 && background.admissions <= 16,
+        background.groups <= 2 && background.admissions <= PLACES,
         "claim 4: {background:?}"
     );
 }

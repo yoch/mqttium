@@ -127,6 +127,20 @@ fn world(sessions: u32) -> Owner {
     owner
 }
 
+/// Session `n` has a subscription.
+fn subscribe(owner: &mut Owner, n: u64) {
+    owner
+        .push_route(super::super::Route {
+            topic: bytes(b"atelier"),
+            target: SessionId::new(n),
+            target_revision: Revision::new(1),
+            max_qos: crate::contract::packet::Qos::AtLeastOnce,
+            options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            fully_covered: true,
+        })
+        .unwrap();
+}
+
 /// The `Persist` of one lifecycle operation among `effects`.
 fn persist(effects: &[(EffectId, Effect)]) -> (EffectId, OperationId) {
     effects
@@ -168,11 +182,15 @@ fn opened(session: u64, expiry: SessionExpiry, route_revision: u64) -> SessionCh
         cancelled: SessionCancellations::default(),
     }
 }
+/// The end of `session` erased a subscription.
 fn closed(session: u64, route_revision: u64) -> SessionChange {
     SessionChange::Closed {
         session: SessionId::new(session),
         route_revision: Revision::new(route_revision),
-        cancelled: SessionCancellations::default(),
+        cancelled: SessionCancellations {
+            routes: 1,
+            ..SessionCancellations::default()
+        },
     }
 }
 fn open_input(generation: u64, client: &[u8], expiry: SessionExpiry) -> Input {
@@ -438,7 +456,7 @@ fn fence(owner: &mut Owner, submitted: (EffectId, OperationId)) {
 #[test]
 fn lifecycle_batch_fenced_ends_stay_within_their_bound() {
     let bound = MAX_CONCURRENT_SESSION_OPENS as u64;
-    let mut owner = world(32);
+    let mut owner = world(64);
     let mut by = Vec::new();
     for n in 1..=bound + 1 {
         by.push(open_session(&mut owner, n, EXPIRY));
@@ -539,6 +557,58 @@ fn lifecycle_batch_an_open_that_may_leave_a_fenced_end_counts_against_their_boun
     assert_eq!(owner.fenced_ends.len(), MAX_CONCURRENT_SESSION_OPENS);
 }
 
+/// `mut-replacement-not-counted`: a client starts anew over its session, which
+/// ends with its connection. If this open is refused, the end of that session
+/// follows, without an admission: it counts against the bound like an end.
+#[test]
+fn lifecycle_batch_an_open_that_replaces_a_session_counts_against_the_bound() {
+    let bound = MAX_CONCURRENT_SESSION_OPENS as u64;
+    let mut owner = world(64);
+    let mut by = Vec::new();
+    for n in 1..=bound - 1 {
+        by.push(open_session(&mut owner, n, EXPIRY));
+    }
+    for n in 40..=41 {
+        open_session(&mut owner, n, SessionExpiry::OnDisconnect);
+    }
+    for n in 1..bound - 1 {
+        let effects = apply(&mut owner, detach_input(n, by[n as usize - 1]));
+        fence(&mut owner, persist(&effects));
+    }
+    assert_eq!(owner.fenced_ends.len(), MAX_CONCURRENT_SESSION_OPENS - 2);
+    let start_anew = |generation: u64, client: u8| Input::OpenSessionAt {
+        connection: ConnectionGeneration::new(generation),
+        client_id: bytes(&[client]),
+        clean_start: true,
+        expiry: EXPIRY,
+        now: 10,
+    };
+    let end = persist(
+        &admitted(&mut owner, detach_input(bound - 1, by[bound as usize - 2]))
+            .expect("an end is admitted"),
+    );
+    let open =
+        persist(&admitted(&mut owner, start_anew(50, 40)).expect("a replacement is admitted"));
+    assert!(
+        admitted(&mut owner, start_anew(51, 41)).is_none(),
+        "a second replacement joined beyond the bound of the fenced ends"
+    );
+    // Their group rolls back, then the end that follows the refused open.
+    fence(&mut owner, open);
+    let follow_up = owner
+        .lifecycle
+        .iter()
+        .find(|f| {
+            matches!(f.command.action,
+                SessionAction::Close { guard, .. } if guard.session == SessionId::new(40))
+        })
+        .map(|f| (f.in_flight.answers.persist_id(), f.in_flight.operation))
+        .expect("the end that follows");
+    fence(&mut owner, end);
+    fence(&mut owner, follow_up);
+    assert_eq!(owner.fenced_ends.len(), MAX_CONCURRENT_SESSION_OPENS);
+}
+
 /// `reach-followup-grouped`: an open with expiry on disconnect whose
 /// transport closes in flight joins other operations, and its close
 /// follow-up takes its place beside them.
@@ -615,7 +685,7 @@ fn lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle() {
     let mut owner = world(8);
     let by1 = open_session(&mut owner, 1, EXPIRY);
     let by2 = open_session(&mut owner, 2, EXPIRY);
-    owner.set_lifecycle_barrier(true);
+    owner.set_lifecycle_barrier(LifecycleBarrier::Raised);
     let detach = admitted(&mut owner, detach_input(1, by1)).expect("an idle lifecycle admits one");
     assert!(admitted(&mut owner, detach_input(2, by2)).is_none());
     assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_none());
@@ -636,10 +706,30 @@ fn lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle() {
         StepOutcome::Applied { .. }
     ));
     assert_eq!(owner.lifecycle_count(), 0);
-    owner.set_lifecycle_barrier(false);
+    owner.set_lifecycle_barrier(LifecycleBarrier::Down);
     assert!(admitted(&mut owner, detach_input(2, by2)).is_some());
     assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_some());
     assert_eq!(owner.lifecycle_count(), 2);
+}
+
+/// What waits for the ends that change the routes lets no other one join
+/// them. The other operations go on.
+#[test]
+fn a_packet_that_waits_holds_only_the_ends_that_change_the_routes() {
+    let mut owner = world(8);
+    let by: Vec<_> = (1..=3)
+        .map(|n| open_session(&mut owner, n, EXPIRY))
+        .collect();
+    subscribe(&mut owner, 1);
+    subscribe(&mut owner, 2);
+    owner.set_lifecycle_barrier(LifecycleBarrier::RouteChanges);
+    assert!(admitted(&mut owner, end_input(3, by[2])).is_some());
+    let first = admitted(&mut owner, end_input(1, by[0])).expect("none is live");
+    assert!(admitted(&mut owner, end_input(2, by[1])).is_none());
+    assert!(admitted(&mut owner, open_input(4, &[4], EXPIRY)).is_some());
+    let first = persist(&first);
+    let _ = answer(&mut owner, first, committed(closed(1, 1)));
+    assert!(admitted(&mut owner, end_input(2, by[1])).is_some());
 }
 
 mod owed_will_turn;

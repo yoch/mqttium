@@ -2316,7 +2316,7 @@ impl Owner {
             // and the route revision moves with a subscription change or
             // the end of a session. None is open when the command leaves
             // (`routes_at_rest`); a later change reaches the store behind
-            // it, and a later end waits for its answer.
+            // it, and a later end waits until the store has it.
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(reason),
@@ -3424,7 +3424,7 @@ impl Owner {
                 draft,
             );
         }
-        if !self.lifecycle.is_empty() {
+        if self.lifecycle_mutates_routes() {
             return Err(blocked());
         }
         let (packet_id, subscribing) = match packet {
@@ -3689,7 +3689,7 @@ impl Owner {
     /// The expired messages to remove now, which no connection ever sent. Those
     /// of a session with an operation in flight wait for its answer: the store
     /// may have ended the session, and removed them with it. At most
-    /// `MAX_CONCURRENT_SESSION_OPENS` (16) sessions have one.
+    /// `MAX_CONCURRENT_SESSION_OPENS` sessions have one.
     fn removals_due(&self) -> impl Iterator<Item = (usize, &Delivery)> {
         let deliveries = &self.pubsub.deliveries;
         let candidates = deliveries.control_candidates().iter();
@@ -4895,10 +4895,11 @@ impl Owner {
     /// overwrites no newer value.
     /// One is stored already, or its source's session gone, it is dropped.
     ///
-    /// It passes the gate of a PUBLISH (`routes_at_rest`), and nothing it
-    /// waits for waits for it: a session command is held for the route
-    /// commands with the writer (the sink's `inflight_route_ops`), and a
-    /// fenced command is not one of them.
+    /// It passes the gate of a PUBLISH (`routes_at_rest`), and waits for the
+    /// answer to the end of its session: the store would apply that end first
+    /// and refuse it. Nothing it waits for waits for it: a session command
+    /// waits for the store's first answers (`command_waits`), and a fenced
+    /// command has had its own.
     fn plan_fenced_retained_reissue(
         &self,
         kept: &RetainedFlight,
@@ -4915,6 +4916,9 @@ impl Owner {
         };
         // First: behind an older one that waits for the same, it goes next.
         self.routes_at_rest(draft)?;
+        if (self.lifecycle.iter()).any(|flight| flight.ends == Some(source.session)) {
+            return Err(blocked());
+        }
         if !self.pubsub.retained.goes_next(kept) {
             let deadline = self.arm_deadline(draft)?;
             return Ok(changed(Change::RetainedKept { token, deadline }));

@@ -57,13 +57,6 @@ impl Lane {
         self.queue.len().saturating_sub(self.refused)
     }
 
-    /// The first input that `wanted` accepts among those no attempt refused
-    /// since the last release, out of the lane.
-    pub(super) fn take_untried(&mut self, wanted: impl FnMut(&Input) -> bool) -> Option<Input> {
-        let index = self.queue.iter().take(self.untried()).position(wanted)?;
-        self.queue.remove(index)
-    }
-
     /// A release: every input may be tried again.
     #[inline]
     pub(super) fn forget_refusals(&mut self) {

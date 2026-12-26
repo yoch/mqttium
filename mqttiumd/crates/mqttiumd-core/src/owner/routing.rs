@@ -901,16 +901,18 @@ impl Owner {
         }
     }
 
-    /// Removes the routes of `session`, which follow one another in
+    /// The first route of `session`: they follow one another in
     /// `route_by_key`.
-    pub(super) fn remove_routes_of(&mut self, session: SessionId) {
+    pub(super) fn route_of(&self, session: SessionId) -> Option<usize> {
         let least = (session, SharedBytes::copy_from(&[], 0).expect("empty"));
-        while let Some((_, &index)) = self
-            .route_by_key
-            .range(&least..)
-            .next()
+        (self.route_by_key.range(&least..).next())
             .filter(|((target, _), _)| *target == session)
-        {
+            .map(|(_, &index)| index)
+    }
+
+    /// Removes the routes of `session`.
+    pub(super) fn remove_routes_of(&mut self, session: SessionId) {
+        while let Some(index) = self.route_of(session) {
             self.remove_route(index);
         }
     }

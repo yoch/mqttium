@@ -18,6 +18,8 @@ pub(super) struct Changes {
     in_flight: alloc::vec::Vec<(SessionId, alloc::boxed::Box<Control>)>,
     /// Something waits for their end.
     closed: bool,
+    /// The starts and the ends so far.
+    counted: u64,
 }
 
 impl Changes {
@@ -25,6 +27,7 @@ impl Changes {
         Self {
             in_flight: alloc::vec::Vec::new(),
             closed: false,
+            counted: 0,
         }
     }
     pub(super) fn is_empty(&self) -> bool {
@@ -78,12 +81,14 @@ impl Changes {
             .try_reserve(1)
             .map_err(|_| CoreFault::AllocationFailed)?;
         self.in_flight.insert(place, (control.session, control));
+        self.counted = self.counted.wrapping_add(1);
         Ok(())
     }
     pub(super) fn take(&mut self, session: SessionId) -> Option<alloc::boxed::Box<Control>> {
         let place = self.place(session).ok()?;
         let (_, control) = self.in_flight.remove(place);
         self.closed &= !self.in_flight.is_empty();
+        self.counted = self.counted.wrapping_add(1);
         Some(control)
     }
 }
@@ -95,8 +100,9 @@ impl Owner {
         draft.changes_awaited = true;
         pubsub::blocked()
     }
-    /// A session command may move the number of all the subscriptions, which
-    /// the changes in flight would not see: it waits for their end.
+    /// The end of a session with subscriptions moves the number of all the
+    /// subscriptions, which the changes in flight would not see: it waits for
+    /// their end.
     pub(super) fn no_change_in_flight(&self, draft: &mut Draft) -> Result<(), Stop> {
         if self.pubsub.changes.is_empty() {
             Ok(())
@@ -105,14 +111,13 @@ impl Owner {
         }
     }
     /// The command of a message names the number of all the subscriptions, which
-    /// the answer to a change or to a session command in flight may move: it
-    /// waits for them, when it goes and when it is sent again.
+    /// the answer to a change or to the end of a session with subscriptions
+    /// may move: it waits for them, when it goes and when it is sent again.
     pub(super) fn routes_at_rest(&self, draft: &mut Draft) -> Result<(), Stop> {
-        if self.lifecycle.is_empty() {
-            self.no_change_in_flight(draft)
-        } else {
-            Err(pubsub::blocked())
+        if self.lifecycle_mutates_routes() {
+            return Err(pubsub::blocked());
         }
+        self.no_change_in_flight(draft)
     }
     /// Whether subscription changes are with the store, and whether others may
     /// join them.
@@ -123,6 +128,12 @@ impl Owner {
             (false, false) => ChangesInFlight::Open,
             (false, true) => ChangesInFlight::Closed,
         }
+    }
+    /// Moves each time that a subscription change starts or ends: what a session
+    /// has, and so whether its end changes the routes, may differ since.
+    #[must_use]
+    pub fn subscription_changes_counted(&self) -> u64 {
+        self.pubsub.changes.counted
     }
     /// Something that the owner was not given waits for the end of the changes
     /// in flight, and for nothing else: no other joins them.

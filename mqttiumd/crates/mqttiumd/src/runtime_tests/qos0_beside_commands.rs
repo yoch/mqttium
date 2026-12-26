@@ -8,6 +8,8 @@ use super::*;
 pub(super) const AT_LEAST_ONCE: u8 = 0x32;
 pub(super) const DISCONNECT: u8 = 0xe0;
 const UNSUBSCRIBE: u8 = 0xa2;
+/// What the other client reads.
+const OTHER_TOPIC: u8 = b'o';
 
 pub(super) struct World<'r, 'w> {
     pub(super) runtime: &'r mut Runtime<'w>,
@@ -49,8 +51,8 @@ impl Drop for Held {
     }
 }
 
-/// A reader of `TOPIC` at QoS 0, a publisher and another client, on a store
-/// that takes nothing more.
+/// A reader of `TOPIC` at QoS 0, a publisher and a client that reads another
+/// topic, on a store that takes nothing more.
 fn with_held_store(test: impl FnOnce(World<'_, '_>)) {
     with_held_store_on(0, test);
 }
@@ -67,7 +69,10 @@ pub(super) fn with_held_store_on(shards: usize, test: impl FnOnce(World<'_, '_>)
         subscribe(runtime, reader.0, TOPIC, 0);
         assert_eq!(served_frame(runtime, &mut reader.1).0, 0x90);
         let publisher = passes(runtime, passing(b"publisher"));
-        let other = passes(runtime, passing(b"other"));
+        // Its end changes the routes: a message at QoS 1 waits for it.
+        let mut other = passes(runtime, passing(b"other"));
+        subscribe(runtime, other.0, OTHER_TOPIC, 0);
+        assert_eq!(served_frame(runtime, &mut other.1).0, 0x90);
         settle(runtime);
         gate.close();
         let _held = Held(Arc::clone(&gate));

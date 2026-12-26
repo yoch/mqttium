@@ -21,9 +21,10 @@
 //! of them, beside a commit of 450 ms.
 //!
 //! In that line one of them waits as any packet does for what holds every
-//! stored message (a subscription change or a session command with the store, no
-//! room for its answer). It keeps its turn then: were it lost, changes that come
-//! without a pause would send it aside again each time.
+//! stored message (a subscription change or the end of a session with
+//! subscriptions with the store, no room for its answer). It keeps its turn
+//! then: were it lost, changes that come without a pause would send it aside
+//! again each time.
 //!
 //! The Wills to that many receivers count among these messages, all together
 //! as those of one client: they wait in the store, and at their turn the core

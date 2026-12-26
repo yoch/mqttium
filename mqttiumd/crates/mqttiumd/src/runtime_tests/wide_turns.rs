@@ -5,16 +5,18 @@ use super::qos0_beside_commands::{AT_LEAST_ONCE, DISCONNECT, Held, passing};
 use super::qos0_order::{KEPT, PLAIN, client, payloads, publish, settle, subscribe};
 use super::*;
 use mqttiumd_contract::wide::MIN_WIDE_TARGETS;
+use mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
 use std::sync::OnceLock;
 
-/// The topic of the wide messages, and that of the others.
+/// The topic of the wide messages, that of the others, and one without messages.
 const WIDE: u8 = b'w';
 const FEW: u8 = b'f';
+const OTHER: u8 = b'o';
 /// The clients connected at once while the receivers are made.
 const BATCH: usize = 12;
 /// Clients that connect together: more than two groups take, for one or two go
 /// before the answer to the first wide message is known.
-const ARRIVING: usize = 56;
+const ARRIVING: usize = 7 * MAX_CONCURRENT_SESSION_OPENS / 2;
 
 type Done<'a> = Box<dyn Fn(&World<'_, '_>) -> bool + 'a>;
 
@@ -64,7 +66,7 @@ fn with_receivers(test: impl Fn(World<'_, '_>)) {
 }
 
 fn on_store(directory: &Directory, writer: TestWriter, test: impl FnOnce(&mut Runtime<'_>)) {
-    let sessions = MIN_WIDE_TARGETS as u32 + 64;
+    let sessions = MIN_WIDE_TARGETS as u32 + 128;
     let hooks = Hooks::default();
     with_runtime_at(
         &directory.0,
@@ -126,6 +128,17 @@ impl World<'_, '_> {
         let connect = passing(name.as_bytes());
         self.runtime.connect(generation, connect).unwrap();
         (generation, socket)
+    }
+
+    /// A session of `name` with a subscription stays: the CONNECT that ends it
+    /// changes the routes.
+    fn leaves_a_session(&mut self, name: &str) {
+        let (generation, mut socket) = self.client(name);
+        subscribe(self.runtime, generation, OTHER, 1);
+        assert_eq!(served_frame(self.runtime, &mut socket).0, 0x90);
+        self.runtime.close(generation, "test_close").unwrap();
+        until(self.runtime, |r| !r.peers.contains_key(&generation));
+        settle(self.runtime);
     }
 
     /// The packets in the common line. The read of the Wills has a place there
@@ -219,6 +232,16 @@ impl World<'_, '_> {
     }
 }
 
+/// A client whose session has a subscription and ends with its connection: that
+/// end changes the routes.
+fn leaving(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+    let ends = SessionExpiry::OnDisconnect;
+    let (leaving, mut socket) = external_release::connected(runtime, b"leaving", ends);
+    subscribe(runtime, leaving, OTHER, 1);
+    assert_eq!(served_frame(runtime, &mut socket).0, 0x90);
+    (leaving, socket)
+}
+
 /// `name`, connected, whose Will is to the receivers of `WIDE`.
 fn with_a_will(runtime: &mut Runtime<'_>, name: &str) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut client) = peer(runtime);
@@ -237,13 +260,14 @@ fn connected(world: &World<'_, '_>, generation: ConnectionGeneration) -> bool {
 
 /// A client sends its wide messages without a pause. The others wait for one
 /// of them at most: the clients that connect, and a small message and a
-/// SUBSCRIBE that come while a session command is with the store.
+/// SUBSCRIBE that come while the end of a session changes the routes.
 #[test]
 fn the_others_wait_for_one_wide_message() {
     with_receivers(|mut world| {
         let (publisher, _told) = world.client("publisher");
         let (small, _small) = world.client("small");
         let (reader, _reader) = world.client("reader");
+        let (leaving, _left) = leaving(world.runtime);
         world.gate.close();
         for id in 1..=8 {
             world.publishes(publisher, WIDE, id);
@@ -252,7 +276,9 @@ fn the_others_wait_for_one_wide_message() {
         assert!(world.runtime.owner.wide_commands_full());
         assert_eq!(world.runtime.wide.len(), 7, "aside");
         assert_eq!(world.in_line(), 0);
-        // They come while the store commits the first one.
+        // They come while the store commits the first one: the end of a session
+        // first, so that it has a place among them.
+        world.runtime.close(leaving, "test_close").unwrap();
         world.gate.grant_turn();
         let arrived: Vec<_> = (0..ARRIVING)
             .map(|n| world.arrives(&format!("arriving-{n}")))
@@ -260,9 +286,13 @@ fn the_others_wait_for_one_wide_message() {
         world.turns_until("a group of them goes", |world| {
             world.stored == 1 && world.runtime.owner.lifecycle_count() > 1
         });
+        assert!(world.runtime.owner.lifecycle_mutates_routes());
         let runtime = &world.runtime;
         let left = runtime.lifecycle.opens_waiting() + runtime.will_connects.len();
-        assert!(left > 16, "more than a group is left: {left}");
+        assert!(
+            left > MAX_CONCURRENT_SESSION_OPENS,
+            "more than a group is left: {left}"
+        );
         assert_eq!(runtime.wide.len(), 7, "aside until the others went");
         world.publishes(small, FEW, 1);
         subscribe(world.runtime, reader, FEW, 1);
@@ -291,9 +321,10 @@ fn the_others_wait_for_one_wide_message() {
     });
 }
 
-/// A message of another client waits in the line, for one session command. The
+/// A message of another client waits in the line, for a CONNECT that ends a
+/// session with subscriptions. The
 /// wide messages of the publisher wait aside, or in the same line before it
-/// when they came during that command: nobody knows yet that they are wide.
+/// when they came during that CONNECT: nobody knows yet that they are wide.
 /// Either way they go behind it: it has waited for a wide one already.
 #[test]
 fn a_wide_message_goes_behind_what_waits_in_the_line() {
@@ -302,8 +333,10 @@ fn a_wide_message_goes_behind_what_waits_in_the_line() {
         let (small, _small) = world.client("small");
         let mut sockets = Vec::new();
         for (id, aside) in [(1, true), (3, false)] {
+            let arriving = format!("arriving-{id}");
+            world.leaves_a_session(&arriving);
             world.gate.close();
-            let (arriving, socket) = world.arrives(&format!("arriving-{id}"));
+            let (arriving, socket) = world.arrives(&arriving);
             sockets.push(socket);
             world.runtime.hold_lifecycle_plan = true;
             world.turns_until("its Will is read", |w| w.runtime.will_connects.is_empty());
@@ -608,14 +641,13 @@ fn a_wide_message_keeps_its_turn_while_the_subscriptions_change() {
     });
 }
 
-/// A Will to as many receivers is with the store: the end of a session, which
-/// may take one of them away, goes after its answer.
+/// A Will to as many receivers is with the store: the end of a session with
+/// subscriptions, which may take one of them away, goes after its answer.
 #[test]
 fn a_session_command_waits_for_a_wide_will_before_it() {
     with_receivers(|world| {
         let World { runtime, gate, .. } = world;
-        let ends = SessionExpiry::OnDisconnect;
-        let (leaving, _left) = external_release::connected(runtime, b"leaving", ends);
+        let (leaving, _left) = leaving(runtime);
         let (dying, _client) = with_a_will(runtime, "dying");
         runtime.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();

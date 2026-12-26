@@ -1947,6 +1947,56 @@ fn retained_qos0_fenced_is_kept_then_issued_again() {
     apply(&mut owner, retained_zero(4));
     assert!(!owner.pubsub.retained.is_empty());
 }
+/// The client leaves while its retained message waits for its second issue. The
+/// store applies the end first and would refuse the message: it waits for the
+/// answer. Without its session it is dropped; if the end was fenced, it goes.
+#[test]
+fn a_fenced_retained_message_does_not_go_beside_the_end_of_its_session() {
+    use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
+    let closed = StoreOutcome::Committed(CommitFacts::SessionLifecycle(SessionChange::Closed {
+        session: TARGET,
+        route_revision: Revision::new(0),
+        cancelled: SessionCancellations::default(),
+    }));
+    let fenced = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+    for ended in [closed, fenced] {
+        let mut owner = world();
+        let answer = |effect, operation, outcome| Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(outcome),
+        };
+        let (effect, command, _) = pending_retained(&mut owner);
+        apply(
+            &mut owner,
+            answer(effect, command.recipe.operation(), fenced),
+        );
+        let again = Input::Deadline {
+            token: retained(&owner)
+                .and_then(|kept| kept.in_flight.deadline())
+                .expect("armed"),
+            now: crate::contract::ids::LogicalTime::new(10000),
+        };
+        let (end, command) = message_command(apply(
+            &mut owner,
+            Input::EndSession {
+                connection: ConnectionKey {
+                    session: TARGET,
+                    generation: CONNECTION,
+                },
+                opened_by: None,
+                reason: SessionEndReason::Disconnect,
+            },
+        ));
+        let StepOutcome::NeedCapacity { input: again, .. } = owner.step_checked(again, TURN) else {
+            panic!("the message goes beside the end of its session");
+        };
+        apply(&mut owner, answer(end, command.recipe.operation(), ended));
+        let effects = apply(&mut owner, again);
+        let goes = (effects.iter()).any(|(_, effect)| matches!(effect, Effect::Persist { .. }));
+        assert_eq!(goes, ended == fenced, "{effects:?}");
+    }
+}
 fn product_subscribe() -> Input {
     Input::Packet {
         connection: CONNECTION,

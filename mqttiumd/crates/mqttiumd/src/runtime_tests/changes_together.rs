@@ -37,17 +37,32 @@ fn at_rest(runtime: &Runtime<'_>) -> bool {
         && !runtime.owner.will_discovery_owed()
 }
 
-/// The CONNECT `client_id` of `newcomer`. The store has read the Will of its
-/// client, and the answer is kept: `waits` gives it.
-fn connects(
+/// `client_id` subscribes and goes away: its session is kept.
+fn leaves_a_session(runtime: &mut Runtime<'_>, client_id: &[u8]) {
+    let expiry = SessionExpiry::After(600);
+    let (former, mut client) = external_release::connected(runtime, client_id, expiry);
+    runtime.packet(former, 0x82, subscribe_to(b"t", 1)).unwrap();
+    assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+    runtime.close(former, "test_close").unwrap();
+    until(runtime, |r| {
+        at_rest(r) && r.closing_facts() == 0 && !r.owner.session_status().lifecycle_pending
+    });
+}
+
+/// The CONNECT `client_id` of `newcomer`, for a new session: that of
+/// `leaves_a_session` ends, which changes the routes. The store has read the
+/// Will of the client, and the answer is kept: `waits` gives it.
+fn replaces(
     runtime: &mut Runtime<'_>,
     newcomer: ConnectionGeneration,
     client_id: &[u8],
 ) -> ControlResponse {
     runtime.hold_barrier_of = Some(newcomer);
-    runtime
-        .connect(newcomer, connect_packet(client_id))
-        .unwrap();
+    let connect = codec::Connect {
+        clean_start: true,
+        ..connect_packet(client_id)
+    };
+    runtime.connect(newcomer, connect).unwrap();
     until(runtime, |r| r.held_barrier.is_some());
     runtime.held_barrier.take().unwrap()
 }
@@ -59,12 +74,14 @@ fn waits(runtime: &mut Runtime<'_>, answer: ControlResponse) {
     assert!(!runtime.lifecycle.is_empty(), "nothing holds it");
 }
 
-/// The payloads of the messages that `client` gets until the broker is at
-/// rest, each with its retain flag.
+/// The payloads of the messages that `client` gets until the broker has been at
+/// rest for a while, each with its retain flag.
 fn received(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> Vec<(bool, u8)> {
     let mut messages = Vec::new();
     let mut quiet = 0;
+    let deadline = Instant::now() + PATIENCE;
     while quiet < 100 {
+        assert!(Instant::now() < deadline, "{}", runtime.rest_report());
         pump(runtime);
         client.set_nonblocking(true).unwrap();
         let more = client.peek(&mut [0]).is_ok_and(|bytes| bytes != 0);
@@ -75,7 +92,7 @@ fn received(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> Vec<(bool, u8)
             messages.push((first & 1 == 1, *body.last().unwrap()));
             quiet = 0;
         } else {
-            quiet += 1;
+            quiet = if at_rest(runtime) { quiet + 1 } else { 0 };
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -293,13 +310,15 @@ fn goes_among_changes_without_pause<T, U>(
     });
 }
 
-/// A client connects among the changes of clients that never stop.
+/// A client takes the place of its former session, which had a subscription,
+/// among the changes of clients that never stop.
 #[test]
-fn a_connect_goes_among_changes_without_pause() {
+fn a_connect_that_ends_a_session_goes_among_changes_without_pause() {
     goes_among_changes_without_pause(
         |runtime| {
+            leaves_a_session(runtime, b"newcomer");
             let (generation, socket) = peer(runtime);
-            (connects(runtime, generation, b"newcomer"), socket)
+            (replaces(runtime, generation, b"newcomer"), socket)
         },
         |runtime, (answer, socket)| {
             waits(runtime, answer);
@@ -307,6 +326,27 @@ fn a_connect_goes_among_changes_without_pause() {
         },
         |runtime, _| runtime.lifecycle.is_empty() && !runtime.lifecycle_inflight.is_empty(),
     );
+}
+
+/// A client with no session connects among the changes of clients that never
+/// stop. It waits for none of them, and none waits for it.
+#[test]
+fn a_connect_that_ends_no_session_goes_beside_the_changes() {
+    let gate = Arc::new(TurnGate::default());
+    let writer = TestWriter::DurableGated(Arc::clone(&gate));
+    with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
+        let mut flow = WithoutPause::new(runtime, &gate);
+        flow.begins(runtime);
+        let (generation, _newcomer) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"newcomer"))
+            .unwrap();
+        for _ in 0..4 {
+            assert!(flow.goes_on(runtime), "a change waited for it");
+        }
+        until(runtime, |r| r.sessions.contains_key(b"newcomer".as_slice()));
+        gate.free();
+    });
 }
 
 /// A client connects among the changes in flight, and leaves before its CONNECT
@@ -318,8 +358,9 @@ fn a_connect_that_is_withdrawn_does_not_open_the_changes_again() {
     let writer = TestWriter::DurableGated(Arc::clone(&gate));
     with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
         let clients = [b"one", b"two", b"six"].map(|id| qos0_order::client(runtime, id, 8));
+        leaves_a_session(runtime, b"newcomer");
         let (newcomer, _socket) = peer(runtime);
-        let answer = connects(runtime, newcomer, b"newcomer");
+        let answer = replaces(runtime, newcomer, b"newcomer");
         until(runtime, at_rest);
         gate.close();
         let subscribes = |runtime: &mut Runtime<'_>, client: usize| {
@@ -344,19 +385,20 @@ fn a_connect_that_is_withdrawn_does_not_open_the_changes_again() {
     });
 }
 
-/// A client connects, and as many ends of sessions as may wait to be sent
-/// again do. That may last: the changes of the others go on together.
+/// A client asks for a new session, and as many ends of sessions as may wait to
+/// be sent again do. That may last: the changes of the others go on together.
 #[test]
 fn a_connect_that_waits_for_a_place_does_not_part_the_changes() {
     let gate = Arc::new(TurnGate::default());
     let writer = TestWriter::DurableGated(Arc::clone(&gate));
     with_runtime_sessions(128, 129, writer, Hooks::default(), |runtime, _| {
         let mut flow = WithoutPause::new(runtime, &gate);
+        leaves_a_session(runtime, b"newcomer");
         let _ends: Vec<_> = (0..LIFECYCLE_LIMITS.places)
             .map(|n| leaves(runtime, format!("leaving-{n}").as_bytes()))
             .collect();
         let (generation, _newcomer) = peer(runtime);
-        let answer = connects(runtime, generation, b"newcomer");
+        let answer = replaces(runtime, generation, b"newcomer");
         flow.begins(runtime);
         waits(runtime, answer);
         for _ in 0..4 {
@@ -462,21 +504,29 @@ fn leaves(runtime: &mut Runtime<'_>, client: &[u8]) -> (DeadlineToken, TcpStream
     (token.expect("kept until its delay ends"), socket)
 }
 
-/// The end of a session whose first command was fenced is sent again among the
-/// changes of clients that never stop.
+/// The end of a session with subscriptions whose first command was fenced is
+/// sent again among the changes of clients that never stop.
 #[test]
 fn a_session_end_sent_again_goes_among_changes_without_pause() {
     goes_among_changes_without_pause(
-        |runtime| leaves(runtime, b"leaving"),
-        |runtime, (token, socket)| {
-            ends(runtime, token);
-            (token, socket)
+        |runtime| {
+            fenced_end::fenced_with_subscriptions(runtime);
+            // Its deadline leaves the box.
+            runtime.dispatch().unwrap();
+            let mut kept = runtime.timers.keys();
+            let token = kept.find(|token| runtime.owner.lifecycle_deadline_is_live(*token));
+            token.expect("kept until its delay ends")
         },
-        |runtime, (token, _)| !runtime.owner.lifecycle_deadline_is_live(*token),
+        |runtime, token| {
+            ends(runtime, token);
+            token
+        },
+        |runtime, token| !runtime.owner.lifecycle_deadline_is_live(*token),
     );
 }
 
-/// Five clients subscribe while a CONNECT waits, and one more CONNECT comes.
+/// Five clients subscribe while a CONNECT that ends a session waits, and one
+/// more comes.
 /// The first of the five gives way to the first CONNECT, then the five go
 /// together: the second CONNECT waits for them, and does not part them.
 #[test]
@@ -487,9 +537,12 @@ fn a_client_that_waits_does_not_part_the_changes_of_the_line() {
         let mut clients: Vec<_> = (0..6)
             .map(|n| qos0_order::client(runtime, format!("client-{n}").as_bytes(), 8))
             .collect();
+        for newcomer in [b"newcomer-0", b"newcomer-1"] {
+            leaves_a_session(runtime, newcomer);
+        }
         let mut newcomers = [peer(runtime), peer(runtime)];
-        let first = connects(runtime, newcomers[0].0, b"newcomer-0");
-        let second = connects(runtime, newcomers[1].0, b"newcomer-1");
+        let first = replaces(runtime, newcomers[0].0, b"newcomer-0");
+        let second = replaces(runtime, newcomers[1].0, b"newcomer-1");
         until(runtime, at_rest);
         gate.close();
         let subscribes = |runtime: &mut Runtime<'_>, of: &[(ConnectionGeneration, TcpStream)]| {
@@ -524,7 +577,8 @@ fn a_client_that_waits_does_not_part_the_changes_of_the_line() {
     });
 }
 
-/// Clients connect without a pause. A change that waits lets those that are
+/// Clients take the place of their former sessions without a pause. A change
+/// that waits lets those that are
 /// ready go before it, together and once: the next one goes behind it.
 #[test]
 fn a_change_gives_way_once_to_clients_that_connect_without_pause() {
@@ -532,9 +586,12 @@ fn a_change_gives_way_once_to_clients_that_connect_without_pause() {
     let writer = TestWriter::DurableGated(Arc::clone(&gate));
     with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
         let clients = [b"one", b"two"].map(|id| qos0_order::client(runtime, id, 8));
-        let newcomers = [peer(runtime), peer(runtime), peer(runtime)];
         let ids = [b"newcomer-0", b"newcomer-1", b"newcomer-2"];
-        let [first, second, third] = [0, 1, 2].map(|n| connects(runtime, newcomers[n].0, ids[n]));
+        for newcomer in ids {
+            leaves_a_session(runtime, newcomer);
+        }
+        let newcomers = [peer(runtime), peer(runtime), peer(runtime)];
+        let [first, second, third] = [0, 1, 2].map(|n| replaces(runtime, newcomers[n].0, ids[n]));
         until(runtime, at_rest);
         gate.close();
         let subscribes = |runtime: &mut Runtime<'_>, client: usize| {

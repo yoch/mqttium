@@ -801,8 +801,12 @@ fn the_writer_answering_a_route_operation_releases_a_session_close() {
             connected(runtime, b"route-publisher", SessionExpiry::Never);
         let (leaving, _leaving_client) =
             connected(runtime, b"route-leaving", SessionExpiry::OnDisconnect);
+        // Its end changes the routes: it waits for the admission.
+        runtime
+            .packet(leaving, 0x82, vec![0, 1, 0, 0, 1, b'o', 1])
+            .unwrap();
         until(runtime, |r| {
-            r.frames.is_empty() && r.lifecycle_inflight.is_empty()
+            r.frames.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
         });
         let requests = crate::wake::Wake::new();
         let ((held, lane), _control) =

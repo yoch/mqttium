@@ -174,10 +174,11 @@ fn a_group_closes_for_what_waits_for_its_end() {
         }
         from(4, 1, packet)
     };
+    // It ends a session that has a subscription.
     let opens = || Input::OpenSession {
         connection: ConnectionGeneration::new(9),
-        client_id: bytes(b"new"),
-        clean_start: false,
+        client_id: client(5),
+        clean_start: true,
         expiry: crate::contract::session::SessionExpiry::Never,
     };
     let waits: [&dyn Fn() -> Input; 4] = [
@@ -188,9 +189,11 @@ fn a_group_closes_for_what_waits_for_its_end() {
         &|| from(4, 1, publish(b"held", Qos::AtMostOnce, 1)),
     ];
     for (case, wait) in waits.into_iter().enumerate() {
-        let mut owner = clients(4, 64);
-        let _ = offered(&mut owner, from(1, 1, to(&["held"], 1))).expect("goes");
-        answered(&mut owner, 1, kept(1, HELD + 1));
+        let mut owner = clients(5, 64);
+        for (n, filter, number) in [(1, "held", HELD + 1), (5, "own", HELD + 2)] {
+            let _ = offered(&mut owner, from(n, 1, to(&[filter], 1))).expect("goes");
+            answered(&mut owner, n, kept(n, number));
+        }
         owner.lifecycle_enabled = true;
         for n in [1, 2] {
             let _ = offered(&mut owner, from(n, 2, to(&["a"], 2))).expect("goes");
@@ -200,9 +203,12 @@ fn a_group_closes_for_what_waits_for_its_end() {
         assert_eq!(owner.changes_in_flight(), ChangesInFlight::Closed);
         let third = || from(3, 1, to(&["a"], 1));
         assert_eq!(offered(&mut owner, third()), None, "case {case}");
-        answered(&mut owner, 2, kept(2, HELD + 2));
+        answered(&mut owner, 2, kept(2, HELD + 3));
         assert_eq!(offered(&mut owner, third()), None, "one is still in flight");
-        answered(&mut owner, 1, kept(1, HELD + 3));
+        // "Unknown" ends no change: only the last answer does.
+        answered(&mut owner, 1, StoreOutcome::PendingOrUnknown);
+        assert_eq!(offered(&mut owner, wait()), None, "case {case}");
+        answered(&mut owner, 1, kept(1, HELD + 4));
         assert_eq!(owner.changes_in_flight(), ChangesInFlight::None);
         assert!(offered(&mut owner, wait()).is_some(), "case {case}");
     }

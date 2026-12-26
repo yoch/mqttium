@@ -87,8 +87,9 @@ pub use pubsub::{
 };
 pub use receivers::{WidePlace, WideSender};
 pub use sessions::{
-    LIFECYCLE_OPEN_RESERVE, LifecycleProfile, LifecycleRoom, MAX_CONCURRENT_SESSION_OPENS,
-    PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom, SessionStatus,
+    LIFECYCLE_OPEN_RESERVE, LifecycleBarrier, LifecycleProfile, LifecycleRoom,
+    MAX_CONCURRENT_SESSION_OPENS, PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom,
+    SessionStatus,
 };
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
@@ -396,6 +397,15 @@ enum ClosingPlace {
 impl Session {
     fn detached(&self) -> Option<crate::contract::session::SessionDetachment> {
         self.detached.as_deref().copied()
+    }
+    /// Whether an open ends this session and starts another in its place: it
+    /// asks for it, or the session ends with its connection, or its time is
+    /// over at `now`.
+    fn is_replaced(&self, clean_start: bool, now: Option<u64>) -> bool {
+        let over = |deadline| now.is_some_and(|now| now >= deadline);
+        clean_start
+            || self.expiry == crate::contract::session::SessionExpiry::OnDisconnect
+            || (self.detached().and_then(|d| d.deadline)).is_some_and(over)
     }
     /// The guard, the owner, and whether a connection is bound.
     fn ownership(
@@ -1664,8 +1674,9 @@ pub struct Owner {
     held_answers: usize,
     /// Total slots currently in `AdmissionPending` or `AnswerHeld`.
     unanswered_slots: usize,
-    /// Total slots currently in `AdmissionPending` (depend on `route_revision`).
-    pending_admissions: usize,
+    /// The slots in `AdmissionPending` of whose command the store has said
+    /// nothing yet: it names the routes.
+    unanswered_admissions: usize,
     /// How many messages may be with the store at once
     /// (`Owner::set_messages_in_flight`).
     messages_most: usize,
@@ -1747,7 +1758,7 @@ pub struct Owner {
     fenced_ends: alloc::vec::Vec<sessions::FencedEnd>,
     /// The drain barrier (ADR 0069): a route admission waits for the
     /// lifecycle to empty, so nothing joins a live lifecycle.
-    lifecycle_barrier: bool,
+    lifecycle_barrier: LifecycleBarrier,
     lifecycle_enabled: bool,
     inline_claim_enabled: bool,
     delegated_deliveries: bool,
@@ -2031,7 +2042,7 @@ impl Owner {
             work: alloc::boxed::Box::new(crate::work::Unobserved),
             held_answers: 0,
             unanswered_slots: 0,
-            pending_admissions: 0,
+            unanswered_admissions: 0,
             messages_most: usize::MAX,
             last_observed_puback_ignored: false,
             last_step_may_unblock_work: true,
@@ -2067,7 +2078,7 @@ impl Owner {
             wills: will::State::new(),
             lifecycle: alloc::vec::Vec::new(),
             fenced_ends: alloc::vec::Vec::new(),
-            lifecycle_barrier: false,
+            lifecycle_barrier: LifecycleBarrier::Down,
             lifecycle_enabled: false,
             inline_claim_enabled: false,
             delegated_deliveries: false,
@@ -2150,6 +2161,8 @@ impl Owner {
     /// Hands effects to `sink` with the receipt and lifecycle control lanes.
     /// A transport refusal preserves write order on its generation. A command
     /// that the store refuses holds what waits for the store, and nothing else.
+    /// The command that ends a session stays while it waits for the store's
+    /// first answers (`command_waits`), and holds nothing.
     pub fn dispatch(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
         if self.outbox.is_empty() {
             return DispatchReport::default();
@@ -2164,10 +2177,8 @@ impl Owner {
             }
             Some(report)
         });
-        let pending_route_admissions = self.has_pending_route_admissions();
-        let lifecycle = if self.lifecycle_enabled
-            && !(pending_route_admissions && self.lifecycle_mutates_routes())
-        {
+        self.release_held_commands();
+        let lifecycle = if self.lifecycle_enabled {
             if !self.outbox.has_session_control()
                 && (self.lifecycle.is_empty() || !self.lifecycle_dispatch_dirty)
             {
@@ -2184,6 +2195,11 @@ impl Owner {
                             .find(|f| f.in_flight.deadline() == Some(token))
                             .map(|f| f.in_flight.operation)
                     },
+                    |op| {
+                        flights
+                            .iter()
+                            .any(|f| f.held && f.in_flight.operation == op)
+                    },
                 );
                 if report.blocked.is_none() {
                     self.lifecycle_dispatch_dirty = false;
@@ -2199,6 +2215,20 @@ impl Owner {
                 blocked,
                 ..self.outbox.dispatch_past_the_store(sink)
             }
+        } else if self.lifecycle.iter().any(|flight| flight.held) {
+            let flights = &self.lifecycle;
+            self.outbox.dispatch_beside(sink, |effect| match effect {
+                Effect::Persist { command } => {
+                    let operation = command.recipe.operation();
+                    flights
+                        .iter()
+                        .any(|f| f.held && f.in_flight.operation == operation)
+                }
+                Effect::ArmDeadline { token, .. } => flights
+                    .iter()
+                    .any(|f| f.held && f.in_flight.deadline() == Some(*token)),
+                _ => false,
+            })
         } else {
             self.outbox.dispatch(sink)
         };
@@ -2509,61 +2539,34 @@ impl Owner {
         }
     }
 
-    /// Whether any pending admission or subscription update depends on the
-    /// current `route_revision` and target session set.
+    /// Whether the store has said nothing yet of a command that names the
+    /// routes: a message, a Will. Or a subscription change has no last answer.
     fn has_pending_route_admissions(&self) -> bool {
-        self.pending_admissions > 0
-            || self.pubsub.retained.any_submitted()
+        self.unanswered_admissions > 0
+            || self.pubsub.retained.any_unanswered()
             || !self.pubsub.changes.is_empty()
             || self.wills.awaits_first_answer()
     }
 
-    /// Whether the active lifecycle command may remove a session or advance
-    /// `route_revision` in the store.
-    fn lifecycle_mutates_routes(&self) -> bool {
-        self.lifecycle
-            .iter()
-            .any(|flight| match &flight.command.action {
-                crate::contract::session::SessionAction::Close { .. }
-                | crate::contract::session::SessionAction::EndWill {
-                    expiry: crate::contract::session::SessionExpiry::OnDisconnect,
-                    ..
-                }
-                | crate::contract::session::SessionAction::Expire { .. } => true,
-                crate::contract::session::SessionAction::Open {
-                    expected: Some(guard),
-                    clean_start,
-                    ..
-                } => {
-                    *clean_start
-                        || self.session_by_id.get(&guard.session).is_none_or(|&idx| {
-                            self.sessions.as_slice()[idx].expiry
-                                == crate::contract::session::SessionExpiry::OnDisconnect
-                        })
-                }
-                crate::contract::session::SessionAction::OpenAt {
-                    expected: Some(guard),
-                    clean_start,
-                    now,
-                    ..
-                }
-                | crate::contract::session::SessionAction::OpenWillAt {
-                    expected: Some(guard),
-                    clean_start,
-                    now,
-                    ..
-                } => {
-                    *clean_start
-                        || self.session_by_id.get(&guard.session).is_none_or(|&idx| {
-                            let s = &self.sessions.as_slice()[idx];
-                            s.expiry == crate::contract::session::SessionExpiry::OnDisconnect
-                                || s.detached()
-                                    .and_then(|d| d.deadline)
-                                    .is_some_and(|deadline| deadline <= *now)
-                        })
-                }
-                _ => false,
+    /// Whether the store has said nothing yet of a message that `session`
+    /// published. Its command names the session.
+    fn messages_unanswered(&self, session: SessionId) -> bool {
+        self.pubsub.retained.any_unanswered_of(session)
+            || self.slots_by_session.get(&session).is_some_and(|slots| {
+                slots.iter().any(|index| {
+                    matches!(
+                        &self.slots[index].state,
+                        SlotState::AdmissionPending(in_flight, _) if !in_flight.store_answered
+                    )
+                })
             })
+    }
+
+    /// Whether a live session command removes routes. What names them waits
+    /// for its answer.
+    #[must_use]
+    pub fn lifecycle_mutates_routes(&self) -> bool {
+        self.lifecycle.iter().any(|flight| flight.mutates_routes)
     }
 
     /// Where the slot at `index` is listed for the close that ends it:
@@ -2702,7 +2705,7 @@ impl Owner {
                     self.slot_by_deadline.insert(dl, index);
                 }
                 self.unanswered_slots += 1;
-                self.pending_admissions += 1;
+                self.unanswered_admissions += usize::from(!f.store_answered);
             }
             SlotState::ReleasePending(f) => {
                 let op = f.operation;
@@ -2745,7 +2748,7 @@ impl Owner {
                     self.slot_by_deadline.remove(&dl);
                 }
                 self.unanswered_slots = self.unanswered_slots.saturating_sub(1);
-                self.pending_admissions = self.pending_admissions.saturating_sub(1);
+                self.unanswered_admissions -= usize::from(!f.store_answered);
             }
             SlotState::ReleasePending(f) => {
                 let op = f.operation;

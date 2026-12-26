@@ -3481,10 +3481,6 @@ pub(super) fn runtime_on_boot<'a>(
         takeover_trace: None,
         timers: super::timers::Timers::default(),
         inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0)), super::WRITER_INPUTS),
-        inflight_route_ops: ScopedSeqMap::with_scope(
-            (epoch, LogicalOwnerId::new(0)),
-            super::WRITER_INPUTS,
-        ),
         lifecycle_inflight: BTreeMap::new(),
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),

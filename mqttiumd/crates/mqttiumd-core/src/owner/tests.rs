@@ -19,6 +19,7 @@ use crate::contract::step::PlanStamp;
 
 mod retained_order;
 mod reused_identifier;
+mod session_ends;
 pub(super) mod wire;
 
 /// A refused plan, with the work its planning spent.

@@ -1,7 +1,6 @@
-//! The end of a clean session waits in the box for the answer to every
-//! publication that the store has. What the store has nothing to do with leaves
-//! meanwhile, and the commands behind the end do not. On the real writer and
-//! SQLite store.
+//! The end of a session with subscriptions waits in the box for the answer to
+//! every publication that the store has. Everything behind it leaves meanwhile.
+//! On the real writer and SQLite store.
 use super::ended_session::close_in_box;
 use super::*;
 
@@ -25,8 +24,8 @@ fn pass(runtime: &mut Runtime<'_>) {
 }
 
 /// The publisher sends two messages. The first is stored, the broker has not
-/// read the answer to the second, and a clean session ends. The reader has a
-/// message that it has not acknowledged.
+/// read the answer to the second, and a session with a subscription ends. The
+/// reader has a message that it has not acknowledged.
 fn while_an_end_waits(test: impl FnOnce(Waiting<'_, '_>)) {
     with_runtime(128, |runtime, _| {
         // As the broker does: a stored message is sent with its answer.
@@ -49,6 +48,9 @@ fn while_an_end_waits(test: impl FnOnce(Waiting<'_, '_>)) {
         };
         runtime.connect(leaving, connect).unwrap();
         assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+        let subscribe = vec![0, 1, 0, 1, b'o', 1];
+        runtime.packet(leaving, 0x82, subscribe).unwrap();
+        assert_eq!(served_frame(runtime, &mut client).0, 0x90);
         until(runtime, |r| {
             r.inflight.is_empty() && r.inputs.is_empty() && r.owner.outbox_is_empty()
         });
@@ -81,15 +83,6 @@ fn while_an_end_waits(test: impl FnOnce(Waiting<'_, '_>)) {
             reader: (reader, reading),
         });
     });
-}
-
-/// What waits in the box and does not pass the store.
-fn waiting(runtime: &Runtime<'_>) -> Vec<EffectId> {
-    let outbox = runtime.owner.outbox().pending();
-    outbox
-        .filter(|effect| !effect.effect().passes_the_store())
-        .map(OwnedEffect::id)
-        .collect()
 }
 
 /// The PUBACK of a stored message, this message to its reader, and a PINGRESP.
@@ -152,10 +145,10 @@ fn a_message_that_waits_for_a_command_does_not_leave_with_the_answers() {
     });
 }
 
-/// The reader acknowledges its message: this command waits behind the end, and
-/// goes to the store after it.
+/// The reader acknowledges its message: this command does not wait behind the
+/// end.
 #[test]
-fn no_command_passes_the_end_of_a_session() {
+fn a_command_goes_past_the_end_of_a_session_that_waits() {
     while_an_end_waits(|held| {
         let Waiting {
             runtime,
@@ -163,20 +156,11 @@ fn no_command_passes_the_end_of_a_session() {
             reader: (reader, _reading),
             ..
         } = held;
-        let end = waiting(runtime);
         runtime.packet(reader, 0x40, vec![0, 1]).unwrap();
         pass(runtime);
-        let commands = waiting(runtime);
-        assert!(
-            commands.len() > end.len(),
-            "the acknowledgement asks nothing"
-        );
-        assert!(commands.starts_with(&end));
-
+        assert_eq!(runtime.inflight.len(), 2, "the acknowledgement waits");
+        assert!(close_in_box(runtime), "the end waits for the last message");
         runtime.queue(stored).unwrap();
-        pass(runtime);
-        assert!(waiting(runtime).starts_with(&commands));
-        assert_eq!(runtime.inflight.len(), 1, "the store has the last message");
         until(runtime, |r| {
             r.owner.outbox_is_empty() && r.inflight.is_empty() && r.lifecycle_inflight.is_empty()
         });
