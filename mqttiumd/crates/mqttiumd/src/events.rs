@@ -20,6 +20,7 @@ mod shorten;
 pub mod sink;
 mod suspension;
 mod wall_time;
+pub(crate) use wall_time::day;
 pub(crate) use line::Line;
 pub(crate) use shorten::insert_text;
 use sink::{Sink, Target};

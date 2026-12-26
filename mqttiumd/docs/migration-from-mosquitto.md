@@ -11,7 +11,10 @@ mqttiumd -c /etc/mosquitto/mosquitto.conf
 `restart_required` or `blocking`) with its reason, the start-up warnings,
 and `launch_requires`, what the command line must still give
 ([ADR 0054](decisions/0054-mosquitto-config-subset.md)). A `blocking`
-directive refuses the start. The reference is Mosquitto 2.1.4. Its
+directive refuses the start. It also loads the certificate and the key of
+each TLS listener as the start does, and refuses what the start refuses, such
+as a key that is not that of the certificate: run it with the rights of the
+account that the broker runs as. The reference is Mosquitto 2.1.4. Its
 behaviours below were observed on it, by `tests/system/l17_acceptance.sh`
 (`L17_BROKER=both` prints the two brokers side by side), the parity scripts
 `tests/system/l17_acl.py` and `tests/system/session_bounds_parity.py`, and
@@ -189,6 +192,7 @@ Refusals after the file is read print `mqttiumd: MESSAGE`, then
 | The store naming a file it may not replace | `the store PATH is WHAT PATH: name another path` (or `a file of the store PATH …`) | `store_path_collision` |
 | A port under 1024 without the capability | `listener ADDRESS: port P needs CAP_NET_BIND_SERVICE: the broker opens its listeners after dropping root` | `listen_port_needs_cap_net_bind_service` |
 | A host name that does not resolve | ``listener P: the host name `HOST` does not resolve`` | `listen_host_unresolved` |
+| A `certfile`, `keyfile`, `cafile` or `mqttiumd_identities` that cannot be used | None: the code has the directive and its file beside it | `security_file_unavailable`, `invalid_certificate_file`, `invalid_private_key`, `server_certificate_key_mismatch` (the key is not that of the certificate), `server_certificate_chain_or_time` (client certificates required: the server's certificate does not come from `cafile`, or is out of its dates), and others |
 
 ### What a reload takes
 
@@ -269,6 +273,7 @@ start.
 | `a Mosquitto database was found at PATH and is not read: nothing is imported from it` | `mosquitto.db` (or `persistence_file`) in `persistence_location`, or in the working directory with `persistence true` |
 | `NAME VALUE: WHAT THE BROKER DOES`, as `set_tcp_nodelay false: TCP_NODELAY is set on every connection all the same: a small packet leaves at once` | A [line that changes nothing](#what-works-unmodified) though it asks for something: `log_type subscribe`, `unsubscribe` or `websockets`, `set_tcp_nodelay false`, `allow_duplicate_messages true`, `autosave_on_changes true`, `max_topic_alias` or `max_topic_alias_broker` other than 0, `packet_buffer_size`, `retry_interval`, `dhparamfile`, `log_timestamp_format`; and `accept_protocol_versions` with 3 |
 | ``NAME: `crlfile` has no effect: the listener asks for no client certificate``, and the same for `capath` | `crlfile` or `capath` on a listener without `require_certificate true` |
+| ``listener P (BIND): `certfile PATH` expired on DAY: the clients that check its dates refuse it``, or `… is not valid before DAY: …` | The certificate of a listener without client certificates is out of its dates. It is served all the same, as Mosquitto serves it |
 | `persistent_client_expiration VALUE is read as Ns`; `max_keepalive VALUE is read as N` | A value Mosquitto reads other than it shows |
 | `the limit of L open files leaves room for R connections of the N configured (max_connections or global_max_connections): at most R are served; N need a hard limit of H (systemd: LimitNOFILE=H)` | The hard limit of open files is below what the connections that are configured need. Written once the listeners are bound: `check-config` does not show it |
 | `each connection needs a session, and the broker holds S at most (global_max_clients): at most S connections of the N configured (max_connections or global_max_connections) are served` | `global_max_connections`, or the sum of the `max_connections` of the listeners, is above `global_max_clients` |

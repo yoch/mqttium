@@ -100,6 +100,17 @@ pub struct ConfigReport {
 }
 
 impl ConfigReport {
+    /// Adds what the start would refuse and warn of in the files of the TLS
+    /// listeners of `parsed`, which it loads as the start does. A reload does
+    /// not ask: a pair that cannot be taken leaves the rest of the file valid.
+    pub fn try_certificates(&mut self, parsed: &ParsedConfig) {
+        let (refusals, warnings) =
+            crate::security::try_listeners(&parsed.listeners, &parsed.settings);
+        self.ok &= refusals.is_empty();
+        self.errors.extend(refusals);
+        self.warnings.extend(warnings);
+    }
+
     #[must_use]
     pub fn to_json(&self) -> Value {
         let directives: Vec<Value> = self

@@ -3,6 +3,8 @@
 //! anonymous access scoped per listener, the start-up as a user, and the
 //! empty ClientID. Certificates are made by `openssl` in the test's own
 //! directory.
+#[path = "support/certificates.rs"]
+mod certificates;
 #[path = "support/journal.rs"]
 mod journal;
 
@@ -182,71 +184,9 @@ fn plain_connack(address: SocketAddr, packet: &[u8]) -> Option<(u8, Option<Strin
     connack(&mut stream)
 }
 
-/// A CA and a server certificate for 127.0.0.1 and ::1, EC P-256.
+/// An authority (`ca.crt`) and the pair it signs (`server.crt`, `server.key`).
 fn certificates(dir: &Path) {
-    let run = |args: &[&str]| {
-        let status = Command::new("openssl")
-            .args(args)
-            .current_dir(dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("openssl");
-        assert!(status.success(), "openssl {args:?}");
-    };
-    run(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
-        "-nodes",
-        "-days",
-        "2",
-        "-subj",
-        "/CN=test CA",
-        "-keyout",
-        "ca.key",
-        "-out",
-        "ca.crt",
-    ]);
-    run(&[
-        "req",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
-        "-nodes",
-        "-subj",
-        "/CN=127.0.0.1",
-        "-keyout",
-        "server.key",
-        "-out",
-        "server.csr",
-    ]);
-    std::fs::write(
-        dir.join("server.ext"),
-        "subjectAltName=IP:127.0.0.1,IP:::1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n",
-    )
-    .unwrap();
-    run(&[
-        "x509",
-        "-req",
-        "-in",
-        "server.csr",
-        "-CA",
-        "ca.crt",
-        "-CAkey",
-        "ca.key",
-        "-CAcreateserial",
-        "-days",
-        "2",
-        "-extfile",
-        "server.ext",
-        "-out",
-        "server.crt",
-    ]);
+    certificates::Authority::new(dir).pair("server");
 }
 
 /// A TLS client trusting `ca`, offering only `versions`, sharing one

@@ -99,7 +99,7 @@ broker's own.
 | `-v`, `--verbose` | Every record in the journal, whatever the file's `log_type` (`--event-level audit`) |
 | `-q`, `--quiet` | No journal, whatever the file and `-v` say. The warnings of the start and a refusal to start are still printed |
 | `-d`, `--daemon` | In the background (Linux only): the command ends with status 0 once the configuration is read, before the broker serves; a later refusal is in the journal alone. Standard output and standard error are closed, and a warning says so when the journal goes nowhere else |
-| `--test-config` | Reads and checks the file that `-c` names, starts nothing, and ends with status 0 when the broker would accept it. `check-config PATH` gives the decision on every line |
+| `--test-config` | Reads and checks the file that `-c` names, starts nothing, and ends with status 0 when the broker would accept it, certificates and keys included. `check-config PATH` gives the decision on every line |
 | `-h`, `--help`; `--version` | On standard output; nothing starts |
 
 Without a file and without any option of its own, as `mqttiumd`, `mqttiumd -v`

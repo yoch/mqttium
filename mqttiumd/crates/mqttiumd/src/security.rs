@@ -2,6 +2,7 @@
 
 use crate::capacities::Capacities;
 use crate::codec;
+use crate::config::{ListenerTransport, ParsedListener, TlsFloor};
 use mqttiumd_contract::packet::InboundPacket;
 use mqttiumd_contract::pubsub::{FilterList, SubscriptionFilter};
 use mqttiumd_store_sqlite::StoragePolicy;
@@ -10,9 +11,10 @@ use rustls::client::verify_server_cert_signed_by_trust_anchor;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{
-    CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
-    SignatureScheme,
+    CertificateError, DigitallySignedStruct, DistinguishedName, InconsistentKeys, RootCertStore,
+    ServerConfig, SignatureScheme,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -104,6 +106,201 @@ pub struct Policy {
 pub struct Security {
     pub tls: Arc<ServerConfig>,
     pub policy: Arc<Policy>,
+    pub(crate) pair: Pair,
+}
+
+/// Why the TLS of a listener cannot be loaded: the directive that names the
+/// file at fault, and the cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TlsRefusal {
+    pub(crate) directive: &'static str,
+    pub(crate) cause: &'static str,
+}
+
+impl TlsRefusal {
+    /// A refusal for `directive`, whose cause comes last.
+    fn of(directive: &'static str) -> impl Fn(&'static str) -> Self + Copy {
+        move |cause| Self { directive, cause }
+    }
+
+    /// The file it names among those of `transport`.
+    pub(crate) fn file(self, transport: &ListenerTransport) -> &Path {
+        let (cert, key, others) = match transport {
+            ListenerTransport::Plain => return Path::new(""),
+            ListenerTransport::ServerOnly { cert, key, .. } => (cert, key, None),
+            ListenerTransport::Pinned(files) => (&files.cert, &files.key, Some(files)),
+        };
+        match (self.directive, others) {
+            ("cafile", Some(files)) => &files.client_ca,
+            ("mqttiumd_identities", Some(files)) => &files.identities,
+            ("keyfile", _) => key,
+            _ => cert,
+        }
+    }
+}
+
+/// A listener's certificate chain and private key, read from its files: the
+/// key is that of the certificate.
+#[derive(Clone)]
+pub(crate) struct Pair(Arc<CertifiedKey>);
+
+/// Where the dates of a certificate put an instant, with the seconds since
+/// 1970 of the date that it is past or before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dates {
+    Current,
+    Ended(u64),
+    Early(u64),
+}
+
+impl Pair {
+    pub(crate) fn read(cert: &Path, key: &Path) -> Result<Self, TlsRefusal> {
+        let (of_cert, of_key) = (TlsRefusal::of("certfile"), TlsRefusal::of("keyfile"));
+        let chain = certificates(cert).map_err(of_cert)?;
+        ParsedCertificate::try_from(&chain[0])
+            .map_err(|_| of_cert("invalid_server_certificate"))?;
+        let key =
+            rustls::crypto::ring::sign::any_supported_type(&private_key(key).map_err(of_key)?)
+                .map_err(|_| of_key("invalid_private_key"))?;
+        let pair = CertifiedKey::new(chain, key);
+        match pair.keys_match() {
+            Ok(()) | Err(rustls::Error::InconsistentKeys(InconsistentKeys::Unknown)) => {
+                Ok(Self(Arc::new(pair)))
+            }
+            Err(_) => Err(of_key("server_certificate_key_mismatch")),
+        }
+    }
+
+    /// The pair as every connection of a configuration is given it.
+    fn resolver(&self) -> Arc<SingleCertAndKey> {
+        Arc::new(SingleCertAndKey::from(self.0.clone()))
+    }
+
+    /// Checks the chain at `now`, dates included, as a client that trusts
+    /// `roots` does.
+    fn verified(&self, roots: &RootCertStore, now: UnixTime) -> Result<(), rustls::Error> {
+        let (leaf, rest) = self.0.cert.split_first().expect("a chain has a leaf");
+        verify_server_cert_signed_by_trust_anchor(
+            &ParsedCertificate::try_from(leaf)?,
+            roots,
+            rest,
+            now,
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .all,
+        )
+    }
+
+    /// Where the dates of the certificate put `now`. They are checked before
+    /// the chain is followed: no authority is needed.
+    pub(crate) fn dates(&self, now: UnixTime) -> Dates {
+        match self.verified(&RootCertStore::empty(), now) {
+            Err(rustls::Error::InvalidCertificate(CertificateError::ExpiredContext {
+                not_after,
+                ..
+            })) => Dates::Ended(not_after.as_secs()),
+            Err(rustls::Error::InvalidCertificate(CertificateError::NotValidYetContext {
+                not_before,
+                ..
+            })) => Dates::Early(not_before.as_secs()),
+            _ => Dates::Current,
+        }
+    }
+}
+
+/// The TLS of a listener, loaded from its files.
+pub(crate) struct ListenerTls {
+    pub(crate) config: Arc<ServerConfig>,
+    /// The lowest TLS version a handshake may conclude with.
+    pub(crate) min_version: rustls::ProtocolVersion,
+    pub(crate) pair: Pair,
+    /// Who its clients are, where it takes them by their certificates.
+    pub(crate) security: Option<Security>,
+}
+
+impl ListenerTls {
+    /// The TLS of a listener of `transport`, none on plain TCP: what a start
+    /// serves with, and what a check of the configuration tries.
+    pub(crate) fn load(
+        transport: &ListenerTransport,
+        client_chain: ClientChain,
+        room: PolicyRoom,
+    ) -> Result<Option<Self>, TlsRefusal> {
+        Ok(Some(match transport {
+            ListenerTransport::Plain => return Ok(None),
+            ListenerTransport::ServerOnly { cert, key, floor } => {
+                let pair = Pair::read(cert, key)?;
+                let tls12 = *floor == TlsFloor::Tls12;
+                Self {
+                    config: server_only(&pair, tls12).map_err(TlsRefusal::of("tls_version"))?,
+                    min_version: if tls12 {
+                        rustls::ProtocolVersion::TLSv1_2
+                    } else {
+                        rustls::ProtocolVersion::TLSv1_3
+                    },
+                    pair,
+                    security: None,
+                }
+            }
+            ListenerTransport::Pinned(files) => {
+                let security = Security::load_with(files, client_chain, room)?;
+                Self {
+                    config: security.tls.clone(),
+                    min_version: rustls::ProtocolVersion::TLSv1_3,
+                    pair: security.pair.clone(),
+                    security: Some(security),
+                }
+            }
+        }))
+    }
+
+    /// What to say of the certificate of `listener` while it is out of its
+    /// dates: a client that checks them refuses it.
+    pub(crate) fn warning(&self, listener: &ParsedListener) -> Option<String> {
+        let (is, date) = match self.pair.dates(certificate_time()?) {
+            Dates::Current => return None,
+            Dates::Ended(date) => ("expired on", date),
+            Dates::Early(date) => ("is not valid before", date),
+        };
+        let (ListenerTransport::ServerOnly { cert, .. }
+        | ListenerTransport::Pinned(TlsFiles { cert, .. })) = &listener.transport
+        else {
+            return None;
+        };
+        Some(format!(
+            "listener {} ({}): `certfile {}` {is} {}: the clients that check its dates refuse it",
+            listener.port,
+            listener.bind.describe(),
+            cert.display(),
+            crate::events::day(date),
+        ))
+    }
+}
+
+/// Loads the TLS of `listeners` as their start does under `settings`, and
+/// keeps nothing of it: what the start would refuse, and what it would warn
+/// of.
+#[must_use]
+pub fn try_listeners(
+    listeners: &[ParsedListener],
+    settings: &crate::settings::Settings,
+) -> (Vec<String>, Vec<String>) {
+    let room = PolicyRoom::of(settings.capacities.capacities().sessions);
+    let (mut refusals, mut warnings) = (Vec::new(), Vec::new());
+    for listener in listeners {
+        match ListenerTls::load(&listener.transport, settings.client_chain, room) {
+            Ok(tls) => warnings.extend(tls.and_then(|tls| tls.warning(listener))),
+            Err(refusal) => refusals.push(format!(
+                "listener {} ({}): the start refuses `{} {}`: {}",
+                listener.port,
+                listener.bind.describe(),
+                refusal.directive,
+                refusal.file(&listener.transport).display(),
+                refusal.cause
+            )),
+        }
+    }
+    (refusals, warnings)
 }
 
 /// The bounds of a client's certificate chain: at most `certificates`
@@ -775,6 +972,7 @@ impl Security {
     /// client chain bounds and for the most identities a run may ask.
     pub fn load(files: &TlsFiles) -> Result<Self, &'static str> {
         Self::load_with(files, ClientChain::DEFAULT, PolicyRoom::MOST)
+            .map_err(|refusal| refusal.cause)
     }
 
     /// The listener's TLS configuration and policy from `files`, a client's
@@ -783,29 +981,30 @@ impl Security {
         files: &TlsFiles,
         client_chain: ClientChain,
         room: PolicyRoom,
-    ) -> Result<Self, &'static str> {
-        let policy = Arc::new(Policy::read(&files.identities, room)?);
+    ) -> Result<Self, TlsRefusal> {
+        let of_authority = TlsRefusal::of("cafile");
+        let policy = Policy::read(&files.identities, room)
+            .map(Arc::new)
+            .map_err(TlsRefusal::of("mqttiumd_identities"))?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
-        for cert in certificates(&files.client_ca)? {
-            roots.add(cert).map_err(|_| "invalid_trust_anchor")?;
+        for cert in certificates(&files.client_ca).map_err(of_authority)? {
+            roots
+                .add(cert)
+                .map_err(|_| of_authority("invalid_trust_anchor"))?;
         }
-        let chain = certificates(&files.cert)?;
-        let now = certificate_time().ok_or("certificate_clock_unavailable")?;
-        let parsed =
-            ParsedCertificate::try_from(&chain[0]).map_err(|_| "invalid_server_certificate")?;
-        verify_server_cert_signed_by_trust_anchor(
-            &parsed,
-            &roots,
-            &chain[1..],
-            now,
-            provider.signature_verification_algorithms.all,
-        )
-        .map_err(|_| "server_certificate_chain_or_time")?;
+        let pair = Pair::read(&files.cert, &files.key)?;
+        certificate_time()
+            .ok_or("certificate_clock_unavailable")
+            .and_then(|now| {
+                pair.verified(&roots, now)
+                    .map_err(|_| "server_certificate_chain_or_time")
+            })
+            .map_err(TlsRefusal::of("certfile"))?;
         let standard =
             WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                 .build()
-                .map_err(|_| "invalid_client_ca")?;
+                .map_err(|_| of_authority("invalid_client_ca"))?;
         let verifier = Arc::new(AllowedClients {
             standard,
             pins: policy.by_cert.clone(),
@@ -813,10 +1012,9 @@ impl Security {
         });
         let mut config = ServerConfig::builder_with_details(provider, Arc::new(CertificateClock))
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|_| "tls_configuration")?
+            .map_err(|_| TlsRefusal::of("tls_version")("tls_configuration"))?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(chain, private_key(&files.key)?)
-            .map_err(|_| "server_certificate_key_mismatch")?;
+            .with_cert_resolver(pair.resolver());
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         config.max_early_data_size = 0;
@@ -824,6 +1022,7 @@ impl Security {
         Ok(Self {
             tls: Arc::new(config),
             policy,
+            pair,
         })
     }
 }
@@ -835,24 +1034,18 @@ impl Security {
 /// all ECDHE with an AEAD cipher (AES-GCM, ChaCha20-Poly1305): no CBC and
 /// no static key exchange. No session is resumed: no server-side session
 /// storage, no ticket, no early data.
-pub fn server_only(
-    cert: &Path,
-    key: &Path,
-    tls12: bool,
-) -> Result<Arc<ServerConfig>, &'static str> {
+fn server_only(pair: &Pair, tls12: bool) -> Result<Arc<ServerConfig>, &'static str> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions: &[&'static rustls::SupportedProtocolVersion] = if tls12 {
         &[&rustls::version::TLS13, &rustls::version::TLS12]
     } else {
         &[&rustls::version::TLS13]
     };
-    let chain = certificates(cert)?;
     let mut config = ServerConfig::builder_with_details(provider, Arc::new(CertificateClock))
         .with_protocol_versions(versions)
         .map_err(|_| "tls_configuration")?
         .with_no_client_auth()
-        .with_single_cert(chain, private_key(key)?)
-        .map_err(|_| "server_certificate_key_mismatch")?;
+        .with_cert_resolver(pair.resolver());
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
     config.max_early_data_size = 0;

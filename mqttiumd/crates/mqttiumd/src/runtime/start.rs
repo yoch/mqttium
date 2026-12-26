@@ -346,16 +346,20 @@ impl Endpoint {
     }
 }
 
-/// The endpoints of the configured listeners: their TLS loaded, their
-/// host names resolved.
+/// The endpoints of the listeners, the identities of the one with client
+/// certificates, and what to warn of.
+type Prepared = (Vec<Endpoint>, Option<Security>, Vec<String>);
+
+/// Prepares the configured `listeners`: loads their TLS files and resolves
+/// their host names.
 fn prepare_listeners(
     listeners: &[crate::config::ParsedListener],
     auth: &[crate::auth::gate::ListenerAuth],
     access: bool,
     client_chain: security::ClientChain,
     room: security::PolicyRoom,
-) -> Result<(Vec<Endpoint>, Option<Security>), Failure> {
-    use crate::config::{BindTo, ListenerTransport, TlsFloor};
+) -> Result<Prepared, Failure> {
+    use crate::config::BindTo;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
     if let Err(reason) = pinned_alone(listeners, auth, access) {
         crate::console::err(format_args!("mqttiumd: {reason}"));
@@ -363,6 +367,7 @@ fn prepare_listeners(
     }
     let mut endpoints = Vec::with_capacity(listeners.len());
     let mut pinned = None;
+    let mut warnings = Vec::new();
     for (index, listener) in listeners.iter().enumerate() {
         let id = security::ListenerId(
             u16::try_from(index).map_err(|_| Failure::plain("listener_count"))?,
@@ -402,42 +407,32 @@ fn prepare_listeners(
                 (addresses, false)
             }
         };
-        let (mode, tls, min_tls_version) = match &listener.transport {
-            ListenerTransport::Plain => {
-                (SecurityMode::Open, None, rustls::ProtocolVersion::TLSv1_3)
-            }
-            ListenerTransport::ServerOnly { cert, key, floor } => {
-                let tls12 = *floor == TlsFloor::Tls12;
-                let config = security::server_only(cert, key, tls12).map_err(Failure::plain)?;
-                let min = if tls12 {
-                    rustls::ProtocolVersion::TLSv1_2
-                } else {
-                    rustls::ProtocolVersion::TLSv1_3
-                };
-                (SecurityMode::Open, Some(config), min)
-            }
-            ListenerTransport::Pinned(files) => {
-                let loaded = Security::load_with(files, client_chain, room).map_err(|cause| {
-                    let mut failure = Failure::plain(cause);
-                    if cause == "policy_capacity_exceeded" {
-                        failure.names = vec![("setting", "global_max_clients".to_owned())];
-                    }
+        let tls = security::ListenerTls::load(&listener.transport, client_chain, room).map_err(
+            |refusal| {
+                let file = refusal.file(&listener.transport).display().to_string();
+                let mut failure = Failure::plain(refusal.cause);
+                failure.names.push((refusal.directive, file));
+                if refusal.cause == "policy_capacity_exceeded" {
                     failure
-                })?;
-                let config = loaded.tls.clone();
-                pinned = Some(loaded);
-                (
-                    SecurityMode::PinnedMtls,
-                    Some(config),
-                    rustls::ProtocolVersion::TLSv1_3,
-                )
-            }
+                        .names
+                        .push(("setting", "global_max_clients".to_owned()));
+                }
+                failure
+            },
+        )?;
+        warnings.extend(tls.as_ref().and_then(|tls| tls.warning(listener)));
+        let (tls, min_tls_version, security) = match tls {
+            Some(tls) => (Some(tls.config), tls.min_version, tls.security),
+            None => (None, rustls::ProtocolVersion::TLSv1_3, None),
         };
-        let mode = if mode == SecurityMode::Open && listener.security.password_file.is_some() {
+        let mode = if security.is_some() {
+            SecurityMode::PinnedMtls
+        } else if listener.security.password_file.is_some() {
             SecurityMode::Credential
         } else {
-            mode
+            SecurityMode::Open
         };
+        pinned = pinned.or(security);
         endpoints.push(Endpoint {
             runtime: ListenerRuntime {
                 id,
@@ -459,7 +454,7 @@ fn prepare_listeners(
             },
         });
     }
-    Ok((endpoints, pinned))
+    Ok((endpoints, pinned, warnings))
 }
 
 /// One listening socket: IPv6 sockets are IPv6-only, so that a listener on
@@ -722,7 +717,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
     }
-    let (endpoints, security) = match prepare_listeners(
+    let (endpoints, security, out_of_date) = match prepare_listeners(
         &config.listeners,
         &config.auth,
         config.access.is_some(),
@@ -735,7 +730,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             return Err(failure);
         }
     };
-    if let Some(warning) = fewer {
+    for warning in fewer.into_iter().chain(out_of_date) {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
         events
             .emit("startup_warning", json!({"details": {"warning": warning}}))
