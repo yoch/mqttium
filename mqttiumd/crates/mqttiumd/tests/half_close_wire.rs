@@ -7,6 +7,8 @@
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -319,7 +321,9 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds() {
         subscriber.write_all(&subscribe(b"flood")).unwrap();
         let (first, _) = read_packet(&mut subscriber);
         assert_eq!(first, 0x90, "{mode:?}: SUBACK");
-        let opened = broker.opened();
+        let opened = recorded::recorded("the connections", || {
+            Some(broker.opened()).filter(|opened| !opened.is_empty())
+        });
         assert_eq!(opened.len(), 1, "{mode:?}: set-up: one connection");
         let slow = opened[0].clone();
         let mut publisher = broker.connected(b"publisher");

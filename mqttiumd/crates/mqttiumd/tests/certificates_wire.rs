@@ -8,6 +8,8 @@ mod certificates;
 mod journal;
 #[path = "support/passwords.rs"]
 mod passwords;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -323,12 +325,15 @@ fn a_start_warns_of_a_certificate_out_of_its_dates() {
     let broker = Broker::start(&files, 2);
     assert_eq!(served(broker.at[0]), files.certificate("good"));
     assert_eq!(served(broker.at[1]), files.certificate("ended"));
-    let warned: Vec<Value> = files
-        .records("startup_warning")
-        .into_iter()
-        .map(|record| record["details"]["warning"].clone())
-        .filter(|warning| warning.as_str().unwrap().contains(".crt"))
-        .collect();
+    let warned = recorded::recorded("the warning", || {
+        let warned: Vec<Value> = files
+            .records("startup_warning")
+            .into_iter()
+            .map(|record| record["details"]["warning"].clone())
+            .filter(|warning| warning.as_str().unwrap().contains(".crt"))
+            .collect();
+        (!warned.is_empty()).then_some(warned)
+    });
     let ended = files.path("ended.crt");
     assert_eq!(
         warned,

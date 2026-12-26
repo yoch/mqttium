@@ -8,6 +8,8 @@
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -636,19 +638,18 @@ fn a_reserved_will_qos_is_closed_without_a_connack_and_recorded_as_malformed() {
     text("offline", &mut body);
     stream.write_all(&packet(0x10, &body)).unwrap();
     assert_eq!(read_until_close(&mut stream), [0u8; 0], "no CONNACK");
-    let refusals = broker.refusals();
-    let refused: serde_json::Value = refusals
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|event| event["kind"] == "packet_refused")
-        .unwrap_or_else(|| panic!("no packet_refused event\n{refusals}"));
+    let refused = recorded::recorded("the refusal", || {
+        (broker.refusals().lines())
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["kind"] == "packet_refused")
+    });
     assert_eq!(
         (
             refused["details"]["code"].as_str(),
             refused["details"]["reason"].as_u64()
         ),
         (Some("ReservedWillQos"), Some(0x81)),
-        "{refusals}"
+        "{refused}"
     );
 }
 

@@ -18,6 +18,8 @@
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -154,12 +156,13 @@ impl Broker {
     /// `details.<field>` of this run's `session_clock_anchor` event. The
     /// journal is written anew by each run.
     fn clock(&self, field: &str) -> String {
-        let journal = journal::journal_file_text(&self.events);
-        let line = journal
-            .lines()
-            .find(|line| line.contains("\"session_clock_anchor\""))
-            .unwrap_or_else(|| panic!("no session_clock_anchor in {journal}"));
-        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        let line = recorded::recorded("session_clock_anchor", || {
+            journal::journal_file_text(&self.events)
+                .lines()
+                .find(|line| line.contains("\"session_clock_anchor\""))
+                .map(str::to_owned)
+        });
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
         event["details"][field].as_str().unwrap().to_owned()
     }
 }

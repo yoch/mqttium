@@ -17,6 +17,9 @@
 //! publication or Will CONNECT.
 #![cfg(target_os = "linux")]
 
+#[path = "support/recorded.rs"]
+mod recorded;
+
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -2018,13 +2021,12 @@ fn references_at_their_limit() {
         "a publication short of references"
     );
     // The store refused the admission whole, certainly.
-    let refused = broker.events_after(mark);
-    assert!(
-        refused.iter().any(|e| kind(e) == "store_result"
+    broker.wait_event("certain refusal", Duration::from_secs(10), |e| {
+        seq(e) > mark
+            && kind(e) == "store_result"
             && e["command_kind"] == "Admission"
-            && detail(e, "outcome") == "RejectedCertain"),
-        "no certain refusal of the admission"
-    );
+            && detail(e, "outcome") == "RejectedCertain"
+    });
     zero.silent_for(Duration::from_millis(200));
     for one in &mut ones {
         one.silent_for(Duration::from_millis(200));
@@ -2630,11 +2632,10 @@ fn a_cut_client_empties_the_store_it_fills(mode: &str) {
     }
     assert_eq!(producer.publish1("work/item", false, 1, None, b"m"), 0);
     // The journal says that the store refuses, not each refusal.
-    let said: Vec<_> = broker
-        .events()
-        .into_iter()
-        .filter(|e| kind(e) == "stored_messages_refused" && detail(e, "state") == "refusing")
-        .collect();
+    let refusing =
+        |e: &Value| kind(e) == "stored_messages_refused" && detail(e, "state") == "refusing";
+    broker.wait_event("the refusals", Duration::from_secs(10), refusing);
+    let said: Vec<_> = broker.events().into_iter().filter(refusing).collect();
     assert!(matches!(said.len(), 1 | 2), "{mode}: {said:?}");
     assert_eq!(detail(&said[0], "limit"), "message_bytes", "{mode}");
 }
@@ -3990,7 +3991,10 @@ fn the_tls_handshake_limit() {
             "a 65th handshake took a place while 64 were in progress"
         );
     });
-    assert_eq!(since_mark("tls_authenticated"), 1);
+    let authenticated = recorded::recorded("the 65th handshake", || {
+        Some(since_mark("tls_authenticated")).filter(|count| *count >= 1)
+    });
+    assert_eq!(authenticated, 1);
     assert_eq!(since_mark("connection_refused"), 0);
     // Each of the others is closed at its deadline, from its own place; a
     // handshake succeeds again.
@@ -4247,10 +4251,13 @@ fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
     });
     sender.send_sealed(rest).expect("closed while it sends");
     while sender.read().expect("closed while it sends").0 != 0x40 {}
-    let closed = broker.events().into_iter().filter(|event| {
-        kind(event) == "connection_closed" && detail(event, "code") == "write_room_needed"
+    let closed = recorded::recorded("the end of the two silent clients", || {
+        let closed = broker.count(|event| {
+            kind(event) == "connection_closed" && detail(event, "code") == "write_room_needed"
+        });
+        (closed >= 2).then_some(closed)
     });
-    assert_eq!(closed.count(), 2, "the two silent clients");
+    assert_eq!(closed, 2, "the two silent clients");
     drop((silent, little, sender, source, broker));
     let _ = std::fs::remove_dir_all(&dir);
 }

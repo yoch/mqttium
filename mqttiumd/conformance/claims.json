@@ -4724,13 +4724,7 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe.",
-      "reviewed": {
-        "by": "independent review, the rows of the Wills",
-        "at": "bdda198b4",
-        "witness": "5c42ac20f5e2b5ad201fac244791e249afeb957e1e2201efc7f8a09881882071",
-        "mutant": "9fa1562284bd7d600bd9a388a845e30e3c92b79979495208bb1b58a10fba61d2"
-      }
+      "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe."
     },
     {
       "version": "5.0",

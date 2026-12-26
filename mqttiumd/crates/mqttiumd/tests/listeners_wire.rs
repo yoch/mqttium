@@ -7,6 +7,8 @@
 mod certificates;
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/recorded.rs"]
+mod recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1108,7 +1110,10 @@ fn late_clients_that_all_speak_at_once_leave_room_for_the_others() {
     assert!(took < Duration::from_secs(4), "served after {took:?}");
     assert!(served.iter().all(still_open));
     assert_eq!(open(&flood).iter().filter(|&&open| open).count(), 8);
-    assert_eq!(closed_for(&dir, "connection_limit"), 4);
+    let closed = recorded::recorded("the four closed for room", || {
+        Some(closed_for(&dir, "connection_limit")).filter(|closed| *closed >= 4)
+    });
+    assert_eq!(closed, 4);
 }
 
 /// A TLS listener at its own limit, with hundreds of silent clients in its

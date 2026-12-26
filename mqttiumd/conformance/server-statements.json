@@ -5467,7 +5467,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_connection_without_a_will_publishes_none_when_lost`, level 4): a control connection with a Will, lost, shows its Will within 40 marker rounds (guard); a connection without the Will Flag, lost the same way, leaves 40 rounds of markers only (`no-will-no-publication`). Runtime mutant `legacy-will-without-flag`. The absence is bounded by the rounds the control needed, not proven for all time. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:finish_close) Without a Will no Will operation is opened for the connection; no test asserts the absence of a publication at its end."
       },
       {
