@@ -6,6 +6,9 @@ repository owner's delegation on the advice of the independent audit of
 increment, not full P1/P2 reception, complete MQTT conformance or acceptance
 of historical proposed decisions.
 
+Amended 26 December 2026, by the project owner (the answer of the store
+to the end of a delivery that it no longer has).
+
 Amendment of acceptance (21 November 2026).
 A QoS 1 or 2 delivery whose PUBLISH would exceed the Maximum Packet Size of
 the receiving client is not sent and is discarded as a completed delivery
@@ -141,9 +144,14 @@ new connection with a larger limit, is sent with DUP 0. After the commit
 there is neither obligation nor claim, and a repeated finish returns its
 receipt without a second observation. An unknown outcome is resolved under
 the same OperationId and the delivery is not sent meanwhile. A fenced discard
-closes nothing and is decided again at the next work turn; any other certain
-refusal keeps the rule of a refused finish, which closes the connection and
-keeps the claim.
+closes nothing and is decided again at the next work turn.
+
+The store can refuse a finish, a discard or the step of a PUBREC because it
+no longer has the delivery, or because the session has ended
+(`PreconditionFailed`). There is then no claim to keep: the connection stays
+open, and the delivery leaves the memory, after its PUBREL and its PUBCOMP
+if the client sent a PUBREC. Any other certain refusal of a finish or a
+discard closes the connection and keeps the claim.
 
 ## Bounded work and storage
 
