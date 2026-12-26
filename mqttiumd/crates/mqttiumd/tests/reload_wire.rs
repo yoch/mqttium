@@ -486,11 +486,16 @@ fn parse_failure_keeps_old_policy() {
 }
 
 /// A changed directive that a reload cannot apply is left as it was and
-/// named; the broker keeps serving where it listened.
+/// named; the broker keeps serving where it listened. The port of a
+/// listener that runs is not one of them: the file no longer says what its
+/// rules are, and is refused.
 #[test]
 fn non_reloadable_change_journals_restart_required() {
     let broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
     broker.write_conf(1, TAIL);
+    let record = broker.hup_until("policy_reload_failed", 1);
+    assert!(record.contains("listener port 0"), "{record}");
+    broker.write_conf(0, &format!("{TAIL}listener 1 127.0.0.1\n"));
     let record = broker.hup_until("restart_required", 1);
     assert!(record.contains("\"listener\""), "{record}");
     broker.wait_for("policy_reload_completed", 1);

@@ -77,7 +77,7 @@ impl ListenerAuth {
     #[must_use]
     pub fn admits(&self, principal: Option<&[u8]>, claimed: bool) -> bool {
         let Some(name) = principal else {
-            return self.allow_anonymous;
+            return !self.offered || self.allow_anonymous;
         };
         if !self.offered {
             return false;
@@ -98,7 +98,7 @@ impl ListenerAuth {
     /// The listener of a broker started from its command line: anonymous,
     /// no credentials offered.
     #[must_use]
-    pub fn native() -> Self {
+    pub const fn native() -> Self {
         Self {
             offered: false,
             allow_anonymous: true,
@@ -426,14 +426,10 @@ impl AuthState {
         &self.scopes
     }
 
-    /// The settings of `listener` (a listener without its own: the first).
+    /// The settings of `listener` (`scope_in`).
     #[must_use]
     pub fn scope(&self, listener: usize) -> &ListenerAuth {
-        static OPEN: std::sync::OnceLock<ListenerAuth> = std::sync::OnceLock::new();
-        self.scopes
-            .get(listener)
-            .or_else(|| self.scopes.first())
-            .unwrap_or_else(|| OPEN.get_or_init(ListenerAuth::native))
+        scope_in(&self.scopes, listener)
     }
 
     /// The decision on a CONNECT before any hash.
@@ -1011,6 +1007,22 @@ impl AccessCheck for ScopedPolicy {
             .iter()
             .any(|scope| scope.admits(principal, claimed))
     }
+}
+
+/// The settings of `listener` in `scopes`. No scope at all is the listener
+/// of a broker started from its command line (`ListenerAuth::native`); a
+/// listener without its own among others refuses everybody.
+pub(crate) fn scope_in(scopes: &[ListenerAuth], listener: usize) -> &ListenerAuth {
+    static NATIVE: ListenerAuth = ListenerAuth::native();
+    static CLOSED: ListenerAuth = ListenerAuth {
+        offered: true,
+        allow_anonymous: false,
+        passwords: None,
+    };
+    if scopes.is_empty() {
+        return &NATIVE;
+    }
+    scopes.get(listener).unwrap_or(&CLOSED)
 }
 
 fn max_iterations(scopes: &[ListenerAuth]) -> u32 {

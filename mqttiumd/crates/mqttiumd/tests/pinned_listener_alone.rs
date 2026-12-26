@@ -8,9 +8,11 @@
 #[path = "support/journal.rs"]
 mod journal;
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mqttiumd::config::{BindTo, ListenerTransport, ParsedListener, SecurityScope};
@@ -280,5 +282,188 @@ fn a_library_run_refuses_the_pinned_listener_with_another_way_in() {
         Some(Err("pinned_listener_not_alone")),
         "the pinned listener served offering credentials"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// A TLS client of `address` with the certificate `name` of `files`' PKI,
+/// past its CONNACK (MQTT 3.1.1, Clean Session 0): its Session Present flag
+/// and the connection.
+fn client(files: &TlsFiles, address: SocketAddr, name: &str, id: &str) -> (u8, Tls) {
+    let pki = files.identities.parent().unwrap();
+    let pem = |name: &str| BufReader::new(std::fs::File::open(pki.join(name)).unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut pem("ca.crt")) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let certs = rustls_pemfile::certs(&mut pem(&format!("{name}.crt")))
+        .map(Result::unwrap)
+        .collect();
+    let key = rustls_pemfile::private_key(&mut pem(&format!("{name}.key")))
+        .unwrap()
+        .unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_client_auth_cert(certs, key)
+    .unwrap();
+    let socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server = address.ip().to_string().try_into().unwrap();
+    let session = rustls::ClientConnection::new(Arc::new(config), server).unwrap();
+    let mut stream = rustls::StreamOwned::new(session, socket);
+    let mut connect = b"\x00\x04MQTT\x04\x00\x00\x3c".to_vec();
+    connect.extend(string(id));
+    let connack = exchange(&mut stream, 0x10, &connect);
+    assert_eq!((connack[0], connack[3]), (0x20, 0), "{connack:02x?}");
+    (connack[2], stream)
+}
+
+fn string(text: &str) -> Vec<u8> {
+    let mut out = u16::try_from(text.len()).unwrap().to_be_bytes().to_vec();
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+fn send(stream: &mut Tls, first: u8, body: &[u8]) {
+    let mut packet = vec![first, u8::try_from(body.len()).unwrap()];
+    packet.extend_from_slice(body);
+    stream.write_all(&packet).unwrap();
+}
+
+/// The next packet, of less than 128 bytes.
+fn receive(stream: &mut Tls) -> Vec<u8> {
+    let mut packet = vec![0; 2];
+    stream.read_exact(&mut packet).unwrap();
+    packet.resize(2 + usize::from(packet[1]), 0);
+    stream.read_exact(&mut packet[2..]).unwrap();
+    packet
+}
+
+fn exchange(stream: &mut Tls, first: u8, body: &[u8]) -> Vec<u8> {
+    send(stream, first, body);
+    receive(stream)
+}
+
+/// A client with a certificate and a kept session, on a broker with a
+/// configuration file: neither a restart nor a reload of the same file
+/// takes from it the QoS 1 message published while it was away, and the
+/// reload leaves the connected client connected. With the certificates
+/// asked for by the file or by the command line, in the store of
+/// `persistence true` and in the log.
+#[test]
+fn a_restart_and_a_reload_keep_what_a_client_with_a_certificate_waits_for() {
+    let dir = scratch("kept");
+    let files = pki(&dir);
+    let policy = std::fs::read_to_string(&files.identities).unwrap();
+    let mut policy: serde_json::Value = serde_json::from_str(&policy).unwrap();
+    policy["principals"][1]["publish"] = serde_json::json!(["atelier"]);
+    std::fs::write(&files.identities, policy.to_string()).unwrap();
+    let topic = string("atelier/capteur-1/command");
+    for (name, by_file, store) in [
+        ("file", true, "persistence true"),
+        ("log", true, "mqttiumd_storage_mode log"),
+        ("command-line", false, "persistence true"),
+    ] {
+        let conf = dir.join(format!("{name}.conf"));
+        let journal_path = dir.join(format!("{name}.jsonl"));
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        let mut body = format!(
+            "listener 0 127.0.0.1\nallow_anonymous false\n{store}\npersistence_location {}\nlog_dest file {}\n",
+            dir.join(name).display(),
+            journal_path.display()
+        );
+        if by_file {
+            body.push_str(&format!(
+                "certfile {}\nkeyfile {}\ncafile {}\nrequire_certificate true\nmqttiumd_identities {}\n",
+                files.cert.display(),
+                files.key.display(),
+                files.client_ca.display(),
+                files.identities.display()
+            ));
+        }
+        std::fs::write(&conf, body).unwrap();
+        let start = || -> (Child, SocketAddr) {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+            command.args(["-c", conf.to_str().unwrap()]);
+            if !by_file {
+                command.args(tls_args(&files));
+            }
+            let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let address = line
+                .strip_prefix("mqttiumd ready ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|address| address.parse().ok())
+                .unwrap_or_else(|| panic!("{name}: {line:?}"));
+            (child, address)
+        };
+        let signal = |child: &Child, signal| {
+            let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+            nix::sys::signal::kill(pid, signal).unwrap();
+        };
+        let publish = |dashboard: &mut Tls, text: &[u8]| {
+            let body = [&topic[..], b"\x00\x01", text].concat();
+            assert_eq!(exchange(dashboard, 0x32, &body), [0x40, 2, 0, 1], "{name}");
+        };
+        // The sensor comes back: its session, and the message in it.
+        let waited_for = |address, text: &[u8]| {
+            let (present, mut sensor) = client(&files, address, "sensor", "capteur-1");
+            assert_eq!(present, 1, "{name}: the session is gone");
+            let message = receive(&mut sensor);
+            assert_eq!(message[0] & 0xf6, 0x32, "{name}: {message:02x?}");
+            assert!(message.ends_with(text), "{name}: {message:02x?}");
+            let id = 4 + usize::from(message[3]);
+            send(&mut sensor, 0x40, &message[id..id + 2]);
+            send(&mut sensor, 0xe0, &[]);
+        };
+
+        let (mut child, address) = start();
+        let (present, mut sensor) = client(&files, address, "sensor", "capteur-1");
+        assert_eq!(present, 0, "{name}");
+        let filter = [b"\x00\x01", &topic[..], b"\x01"].concat();
+        assert_eq!(exchange(&mut sensor, 0x82, &filter), [0x90, 3, 0, 1, 1]);
+        send(&mut sensor, 0xe0, &[]);
+        let (_, mut dashboard) = client(&files, address, "dashboard", "dashboard");
+        publish(&mut dashboard, b"over a restart");
+        signal(&child, nix::sys::signal::Signal::SIGTERM);
+        assert!(child.wait().unwrap().success(), "{name}");
+
+        let (mut child, address) = start();
+        waited_for(address, b"over a restart");
+        let (_, mut dashboard) = client(&files, address, "dashboard", "dashboard");
+        publish(&mut dashboard, b"over a reload");
+        signal(&child, nix::sys::signal::Signal::SIGHUP);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let done = loop {
+            let journal = journal::journal_file_text(&journal_path);
+            if let Some(line) = journal
+                .lines()
+                .find(|line| line.contains("\"policy_reload_completed\""))
+            {
+                break line.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{name}: no reload in:\n{journal}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(done.contains("\"closed_connections\":0"), "{name}: {done}");
+        assert!(done.contains("\"closed_sessions\":0"), "{name}: {done}");
+        assert_eq!(exchange(&mut dashboard, 0xc0, &[]), [0xd0, 0], "{name}");
+        waited_for(address, b"over a reload");
+        signal(&child, nix::sys::signal::Signal::SIGTERM);
+        assert!(child.wait().unwrap().success(), "{name}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

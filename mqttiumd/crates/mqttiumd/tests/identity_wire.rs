@@ -170,16 +170,21 @@ impl Broker {
 
     /// Sends SIGHUP and waits for the `n`th `policy_reload_completed`.
     fn hup_until_reloaded(&self, n: usize) -> String {
+        self.hup_until("policy_reload_completed", n)
+    }
+
+    /// Sends SIGHUP and waits for the `n`th record of `kind`.
+    fn hup_until(&self, kind: &str, n: usize) -> String {
         let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
-        let pattern = "\"kind\":\"policy_reload_completed\"";
+        let pattern = format!("\"kind\":\"{kind}\"");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let journal = self.journal();
-            if let Some(line) = journal.lines().filter(|l| l.contains(pattern)).nth(n - 1) {
+            if let Some(line) = journal.lines().filter(|l| l.contains(&pattern)).nth(n - 1) {
                 return line.to_owned();
             }
-            assert!(Instant::now() < deadline, "no reload #{n} in:\n{journal}");
+            assert!(Instant::now() < deadline, "no {kind} #{n} in:\n{journal}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -354,7 +359,7 @@ const MIXED: &str = "per_listener_settings true\n\
                      listener 0 127.0.0.1\n\
                      allow_anonymous true\n\
                      acl_file @ACL@\n\
-                     listener 0 127.0.0.1\n\
+                     listener 0 ::1\n\
                      allow_anonymous false\n\
                      password_file @PASSWD@\n\
                      acl_file @ACL@\n";
@@ -649,7 +654,7 @@ fn names_become_refused_where_unverified_when_a_reload_verifies_names() {
     let before = "per_listener_settings true\n\
                   listener 0 127.0.0.1\n\
                   allow_anonymous true\n\
-                  listener 0 127.0.0.1\n\
+                  listener 0 ::1\n\
                   allow_anonymous true\n";
     let broker = Broker::start(before, &USERS, 2);
     let open_l = broker.sockets[0];
@@ -661,7 +666,7 @@ fn names_become_refused_where_unverified_when_a_reload_verifies_names() {
         "per_listener_settings true\n\
          listener 0 127.0.0.1\n\
          allow_anonymous true\n\
-         listener 0 127.0.0.1\n\
+         listener 0 ::1\n\
          allow_anonymous false\n\
          password_file @PASSWD@\n",
     );
@@ -678,4 +683,101 @@ fn names_become_refused_where_unverified_when_a_reload_verifies_names() {
     }
     let (_, ack) = open(open_l, &connect(V311, "n2", true, None, None));
     assert_eq!(ack, ACCEPTED);
+}
+
+/// A listener with passwords beside one for everybody: a file read again
+/// with the two blocks in the other order, or with another block above
+/// them, moves the rules of neither. A file without the block of a
+/// listener that runs is refused whole: nobody enters by the rules of
+/// another listener, and a user removed in the same edit stays until the
+/// file is corrected.
+#[test]
+fn a_reload_never_gives_a_listener_the_rules_of_another() {
+    let closed = "listener 0 127.0.0.1\nallow_anonymous false\npassword_file @PASSWD@\n";
+    let open_to_all = "listener 0 ::1\nallow_anonymous true\n";
+    let own = "per_listener_settings true\n";
+    let broker = Broker::start(&format!("{own}{closed}{open_to_all}"), &USERS, 2);
+    let (closed_l, open_l) = (broker.sockets[0], broker.sockets[1]);
+    let alice = || {
+        open(
+            closed_l,
+            &connect(V311, "a", true, Some("alice"), Some("a-pw")),
+        )
+    };
+    let (mut unnamed, ack) = open(open_l, &connect(V311, "n", true, None, None));
+    assert_eq!(ack, ACCEPTED);
+    let (mut named, ack) = alice();
+    assert_eq!(ack, ACCEPTED);
+    let as_started = |file: &str| {
+        for version in [V311, V5] {
+            let refusal = if version == V5 { 0x87 } else { 5 };
+            let stranger = connect(version, "stranger", true, None, None);
+            assert_eq!(connack(closed_l, &stranger).0, refusal, "{file}");
+            assert_eq!(connack(open_l, &stranger).0, 0, "{file}");
+        }
+    };
+    as_started("the start");
+    for (n, (file, body)) in [
+        ("other order", format!("{own}{open_to_all}{closed}")),
+        (
+            "one added above",
+            format!("{own}listener 1 127.0.0.1\nallow_anonymous true\n{closed}{open_to_all}"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        broker.rewrite(&body);
+        let done = broker.hup_until_reloaded(n + 1);
+        assert!(done.contains("\"closed_connections\":0"), "{file}: {done}");
+        as_started(file);
+        assert!(alive(&mut unnamed) && alive(&mut named), "{file}");
+    }
+    broker.write_users(&USERS[1..]);
+    for (n, (file, body)) in [
+        ("closed one removed", format!("{own}{open_to_all}")),
+        ("open one removed", format!("{own}{closed}")),
+        (
+            "port changed",
+            format!("{own}{}{open_to_all}", closed.replace(" 0 ", " 1 ")),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        broker.rewrite(&body);
+        let failed = broker.hup_until("policy_reload_failed", n + 1);
+        assert!(failed.contains("listener port 0"), "{file}: {failed}");
+        assert!(failed.contains("a removed user included"), "{failed}");
+        as_started(file);
+        assert!(alive(&mut unnamed) && alive(&mut named), "{file}");
+        named = alice().0;
+    }
+    // Corrected, the file takes effect: `alice` is removed.
+    broker.rewrite(&format!("{own}{open_to_all}{closed}"));
+    broker.hup_until_reloaded(3);
+    assert!(closed_within(&mut named, Duration::from_secs(2)));
+    as_started("corrected");
+}
+
+/// A listener that asks for passwords, its block rewritten to ask for
+/// client certificates: the listener that runs asks for none, so the file
+/// is refused at a reload and nobody enters without a password.
+#[test]
+fn a_reload_does_not_open_a_listener_rewritten_for_certificates() {
+    let block = "listener 0 127.0.0.1\nallow_anonymous false\n";
+    let broker = Broker::start(&format!("{block}password_file @PASSWD@\n"), &USERS, 1);
+    let addr = broker.sockets[0];
+    broker.rewrite(&format!(
+        "{block}certfile s.crt\nkeyfile s.key\ncafile ca.crt\nrequire_certificate true\nmqttiumd_identities ids.json\n"
+    ));
+    let failed = broker.hup_until("policy_reload_failed", 1);
+    assert!(failed.contains("`require_certificate`"), "{failed}");
+    for version in [V311, V5] {
+        let refusal = if version == V5 { 0x87 } else { 5 };
+        let stranger = connect(version, "stranger", true, None, None);
+        assert_eq!(connack(addr, &stranger).0, refusal, "v{version}");
+        let alice = connect(version, "a", true, Some("alice"), Some("a-pw"));
+        assert_eq!(connack(addr, &alice).0, 0, "v{version}");
+    }
 }
