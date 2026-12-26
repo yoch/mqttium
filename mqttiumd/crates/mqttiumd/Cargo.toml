@@ -14,7 +14,7 @@ mqttiumd-store-api = { path = "../mqttiumd-store-api" }
 mqttiumd-store-sqlite = { path = "../mqttiumd-store-sqlite" }
 mqttiumd-store-volatile = { path = "../mqttiumd-store-volatile" }
 serde_json = "1"
-socket2 = "=0.6.0"
+socket2 = { version = "=0.6.0", features = ["all"] }
 getrandom = "=0.3.4"
 # The process-wide stop handler of an embedding program that does not block
 # the signals (src/signals.rs). The binding holds the `unsafe`.
