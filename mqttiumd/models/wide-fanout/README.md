@@ -115,8 +115,8 @@ in `writer/stepped_tests.rs`.
 | `Done` | Nothing is left to do | none |
 
 `MWideTurns`: the unit tests are in `runtime_tests/wide_turns.rs`. The limit of
-one group is also seen on the executable, with 4,000 receivers and twenty
-clients that connect without a pause
+one group is also seen on the executable, with twenty clients that connect
+without a pause; in memory with eight, whose packets are read in the time they have
 (`a_flow_of_wide_messages_holds_nobody_for_more_than_one`).
 
 | Model action | Code | Replay |
