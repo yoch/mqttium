@@ -1,11 +1,11 @@
 diff --git a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
-index 63e3ef44f..4766ef3ef 100644
+index 24ab6adf0..71bde8ff4 100644
 --- a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
 +++ b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
-@@ -88,8 +88,9 @@ pub fn replays<E>(
-     let mut replays = Vec::with_capacity(changes.len());
+@@ -93,8 +93,9 @@ pub fn replays<E>(
      for (step, change) in changes.iter().enumerate() {
          let owed = match change.options.retain_handling() {
+             _ if shared(change.topic.as_slice()).is_some() => false,
 -            0 => true,
 -            1 => !match changes[..step].iter().rfind(|c| c.topic == change.topic) {
 +            // MUTANT MQTT-3.8.4-3: an identical filter already held is not
