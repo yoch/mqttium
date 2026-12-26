@@ -4865,12 +4865,17 @@ fn a_slow_transport_holds_its_acks_while_an_independent_exchange_progresses() {
 }
 
 fn fill_ordinary_inputs(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
+    share_ordinary_inputs(runtime, &[generation]);
+}
+
+/// `fill_ordinary_inputs` with a PINGREQ of each of `connections` in turn.
+fn share_ordinary_inputs(runtime: &mut Runtime<'_>, connections: &[ConnectionGeneration]) {
     let lane = runtime.limits.ordinary_inputs;
     let count = (0..=lane)
         .take_while(|order| {
             runtime
                 .queue(Input::Packet {
-                    connection: generation,
+                    connection: connections[*order % connections.len()],
                     ingress_order: 100 + *order as u64,
                     packet: InboundPacket::Pingreq,
                 })
@@ -12168,7 +12173,12 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             let (replay, ready) = crate::wake::bounded(1);
             replay.try_send(reply).unwrap();
             let writer = std::mem::replace(&mut runtime.writer.threaded_mut().receiver, ready);
-            fill_ordinary_inputs(runtime, publisher);
+            // Two clients share the lane, which one alone never fills in a run:
+            // a turn takes at most 32 such packets of it, after its receipts.
+            // Here no receipt is taken before the last PINGREQ is answered, and
+            // a transport whose receipts fill their lane ends its connection.
+            const { assert!(ORDINARY_INPUTS.div_ceil(2) < net::WRITTEN_SLOTS) };
+            share_ordinary_inputs(runtime, &[publisher, subscriber]);
             assert_eq!(runtime.ordinary_room(), 0);
             assert_eq!(runtime.inputs.len(), ORDINARY_INPUTS);
             let progress_started = Instant::now();
@@ -12185,8 +12195,13 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             });
             // The order and content of the output are what is asserted;
             // how many frames the passes above had already queued is not.
-            for _ in 0..ORDINARY_INPUTS {
-                assert_eq!(served_frame(runtime, &mut source), (0xd0, vec![]));
+            for order in 0..ORDINARY_INPUTS {
+                let client = if order % 2 == 0 {
+                    &mut source
+                } else {
+                    &mut receiver_b
+                };
+                assert_eq!(served_frame(runtime, client), (0xd0, vec![]));
             }
             assert_eq!(served_frame(runtime, &mut source), (0x40, vec![0, 7]));
             let (first, body) = served_frame(runtime, &mut receiver_b);
