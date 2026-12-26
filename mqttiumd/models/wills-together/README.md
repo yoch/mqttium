@@ -12,6 +12,10 @@ code and replace none of its tests.
 | `MWillsBesidePublications` | Do the Wills and the publications share one lane without holding each other for long? |
 | `MWillsBesideChanges` | The same for subscription changes and session commands, which may move the routes that a Will was planned on. |
 
+Here a session command is the end of a session with subscriptions, also as a
+CONNECT asks for a new session. The other session commands move no route: they
+wait for no page and no change, and hold none.
+
 ## The rule
 
 1. **A Will is a command as a PUBLISH is.** The owner reads a page of the Wills
@@ -31,8 +35,9 @@ code and replace none of its tests.
 5. **One page at a time.** The next read is asked for once every Will of the
    last page has a first answer, and stands in the line behind what waits
    already, but behind one subscription change at most. Its page goes at the head
-   of the line. So a page waits for five commits of subscription changes at most,
-   however many wait. If the first of the line lacks an exchange, the read goes
+   of the line. So a page waits for seven commits at most, however many changes
+   and session commands wait: five of changes at most, and five of session
+   commands at most. If the first of the line lacks an exchange, the read goes
    past the line: a client may keep one as long as it likes, and a Will takes none.
 6. **The passes.** A pass goes through the Wills that were due when it began,
    the oldest first, page after page. A Will that comes due meanwhile owes the
@@ -192,7 +197,8 @@ goes would then cost one more commit (`mut-opens-again`).
 
 A commit is counted for a group. The store takes 64 commands in one, as many as
 a group has changes, and 256 with the log. If other commands stand between the
-changes of a full group, it may take one commit more.
+changes of a full group, or if session commands take their half of a commit, it
+may take one commit more.
 
 An answer of the store wakes the line: each of those that wait is tried in its
 turn, until one must wait. Some need no command, as a SUBSCRIBE that the broker
@@ -302,9 +308,9 @@ The last column names the tests, and the mutant that each catches.
 | `PageGoes` | 9 | the page is admitted once no change and no session command is with the store | `a_will_waits_for_the_session_that_ended_while_it_was_read` (`mut-page-passes-sessions`); `a_subscription_during_the_read_of_a_will_refuses_neither_the_will_nor_its_client` (`mut-page-passes-a-change`) |
 | `GivesWay`, `ChangesGo`, `ChangePasses` | 9 | the first change of a group lets the session commands that wait go once (`Runtime::head_lets_others_go`), then goes with those for which there is a place; none joins them once a page or a session command waits | `clients_that_subscribe_without_pause_hold_no_open` (`mut-never-gives-way`); `a_subscription_is_not_passed_by_session_commands_without_end` (`mut-always-gives-way`); `no_change_joins_a_group_that_a_page_waits_for` (`mut-changes-pass-the-page`) |
 | `TriesTheRest`, `FirstWaits` | 9 | the line is tried until it is empty or its head must wait (`Runtime::pop_selected_input`, `Runtime::defer`) | `the_read_of_a_will_goes_after_a_packet_that_needs_no_command` (`mut-the-tries-are-counted`) |
-| `SessionsGo` | 9 | session commands go, unless a page or a change waits | `a_page_is_not_passed_by_new_sessions` (`mut-sessions-join-before-the-page`) |
+| `SessionsGo` | 9 | session commands that change the routes go, unless a page or a change waits. The others wait for neither, and are not in this model | `a_page_is_not_passed_by_the_ends_of_sessions_with_subscriptions` (`mut-sessions-join-before-the-page`) |
 | `StoreTakes`, `StoreAnswers` | 1 | the writer takes the first command of its lane, or all the changes that it finds there, in one commit | none |
-| `SessionIsServed` | 9 | the store answers a session command; one that came behind Wills is held until they are answered | `a_session_command_waits_for_the_wills_before_it` (`mut-session-passes-wills`) |
+| `SessionsAreTaken`, `SessionsAreServed` | 9 | a pass of the writer begins with one commit of the session commands that it finds, then serves its lane; one that came behind Wills is held until they are answered | `a_session_command_waits_for_the_wills_before_it` (`mut-session-passes-wills`) |
 
 ## What is not here
 

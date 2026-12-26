@@ -36,6 +36,8 @@
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
         "AWillWaitsForFiveCommits",
+        "AWillWaitsForFiveCommitsOfSessions",
+        "AWillWaitsForSevenInAll",
         "ASessionWaitsForTwoPages"
       ],
       "property": "EveryChangeGoes",
@@ -53,6 +55,8 @@
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
         "AWillWaitsForFiveCommits",
+        "AWillWaitsForFiveCommitsOfSessions",
+        "AWillWaitsForSevenInAll",
         "ASessionWaitsForTwoPages"
       ],
       "property": "EverySessionGoes",
@@ -72,6 +76,8 @@
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
         "AWillWaitsForFiveCommits",
+        "AWillWaitsForFiveCommitsOfSessions",
+        "AWillWaitsForSevenInAll",
         "ASessionWaitsForTwoPages"
       ],
       "property": "ThePagesGoOn",
@@ -89,11 +95,15 @@
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
         "AWillWaitsForFiveCommits",
+        "AWillWaitsForFiveCommitsOfSessions",
+        "AWillWaitsForSevenInAll",
         "ASessionWaitsForTwoPages"
       ],
       "disabled_actions": {
         "GivesWay": "no session here: tested in repaired-two-sessions",
-        "SessionsGo": "no session here: tested in repaired-two-sessions"
+        "SessionsGo": "no session here: tested in repaired-two-sessions",
+        "SessionsAreServed": "no session here: tested in repaired-two-sessions",
+        "SessionsAreTaken": "no session here: tested in repaired-two-sessions"
       }
     },
     {
@@ -108,6 +118,8 @@
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
         "AWillWaitsForFiveCommits",
+        "AWillWaitsForFiveCommitsOfSessions",
+        "AWillWaitsForSevenInAll",
         "ASessionWaitsForTwoPages"
       ],
       "disabled_actions": {}
@@ -120,7 +132,9 @@
         "NoWillIsRefused",
         "NoChangeBesideSessions",
         "NobodyIsLeft",
-        "AWillWaitsForFiveCommits"
+        "AWillWaitsForFiveCommits",
+        "AWillWaitsForFiveCommitsOfSessions",
+        "AWillWaitsForSevenInAll"
       ],
       "disabled_actions": {}
     },
@@ -169,7 +183,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs",
-          "test": "a_page_is_not_passed_by_new_sessions"
+          "test": "a_page_is_not_passed_by_the_ends_of_sessions_with_subscriptions"
         }
       ]
     },
@@ -320,6 +334,18 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoWillBehindFiveCommitsWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-will-behind-five-commits-of-sessions.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillBehindFiveCommitsOfSessionsWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-will-behind-seven-in-all.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillBehindSevenInAllWitness"
     },
     {
       "config": "MWillsBesideChanges-reach-commit-of-two.cfg",

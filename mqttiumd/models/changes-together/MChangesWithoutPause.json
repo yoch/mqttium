@@ -106,7 +106,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
-          "test": "a_connect_goes_among_changes_without_pause"
+          "test": "a_connect_that_ends_a_session_goes_among_changes_without_pause"
         }
       ]
     },
@@ -149,7 +149,7 @@
         },
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
-          "test": "a_connect_goes_among_changes_without_pause"
+          "test": "a_connect_that_ends_a_session_goes_among_changes_without_pause"
         }
       ]
     },

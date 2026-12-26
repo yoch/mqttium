@@ -1,0 +1,425 @@
+{
+  "acceptance": 2,
+  "module": "MLifecycleGate.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "Which session command starts next when only the ends of sessions with subscriptions wait for the messages and hold them: clients come again and again, a packet always waits, and nobody waits without end. Planted defects ask for an empty lifecycle, take a held command for a ready one, choose before what waits was tried, put a fenced end behind the packets that came meanwhile, or let a message that cannot be written hold the session commands of its group.",
+  "issues": [
+    685
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime/lifecycle_queue/tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/commands_that_change_no_route.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_end.rs",
+    "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryCommandIsDone": [
+      "MLifecycleGate-reach-a-command-waits.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MLifecycleGate-repaired-messages.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd"
+      ],
+      "property": "EveryCommandIsDone"
+    },
+    {
+      "config": "MLifecycleGate-repaired-messages-go-on.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd"
+      ],
+      "property": "PacketsGoOn"
+    },
+    {
+      "config": "MLifecycleGate-repaired-subscriptions.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd"
+      ],
+      "property": "EveryCommandIsDone"
+    },
+    {
+      "config": "MLifecycleGate-repaired-subscriptions-go-on.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd"
+      ],
+      "property": "PacketsGoOn"
+    },
+    {
+      "config": "MLifecycleGate-repaired-a-message-too-big.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd"
+      ],
+      "property": "EveryCommandIsDone",
+      "disabled_actions": {
+        "Send": "no command changes routes; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-every-place-taken.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd"
+      ],
+      "property": "EveryCommandIsDone",
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-more-expiries-than-places.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd"
+      ],
+      "property": "EveryCommandIsDone",
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-subscriptions"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-an-opening.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-an-end.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-an-expiry.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-a-message.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-a-subscribe.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-an-opening-twice-the-places.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-an-end-twice-the-places.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-an-expiry-twice-the-places.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-a-message-twice-the-places.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-repaired-bound-of-a-subscribe-twice-the-places.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoPacketBesideAChange",
+        "WithinThePlaces",
+        "AnOpeningPassesAnEnd",
+        "WaitsWithinTheBound"
+      ],
+      "disabled_actions": {
+        "TryAnEnd": "the store writes every group; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MLifecycleGate-mut-gate-asks-for-an-empty-lifecycle.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryCommandIsDone",
+      "allow_deadlock": "the property that is violated is the liveness one; no state of the model is a deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/commands_that_change_no_route.rs",
+          "test": "an_end_with_subscriptions_goes_while_the_store_is_full_and_clients_connect"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-mut-packet-asks-for-an-empty-lifecycle.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "PacketsGoOn",
+      "allow_deadlock": "the property that is violated is the liveness one; no state of the model is a deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/commands_that_change_no_route.rs",
+          "test": "a_client_comes_and_one_leaves_beside_a_message_and_a_subscription"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-mut-held-command-is-ready.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AnOpeningPassesAnEnd",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/commands_that_change_no_route.rs",
+          "test": "a_client_goes_past_an_end_that_waits_for_a_subscription"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-mut-tried-first-on-an-empty-lifecycle-only.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "PacketsGoOn",
+      "allow_deadlock": "the property that is violated is the liveness one; no state of the model is a deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/commands_that_change_no_route.rs",
+          "test": "a_message_that_waited_for_an_end_goes_before_the_next_one"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-mut-expiries-take-every-place.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryCommandIsDone",
+      "allow_deadlock": "the property that is violated is the liveness one; no state of the model is a deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/lifecycle_queue/tests.rs",
+          "test": "the_class_that_leads_leaves_a_place_to_an_end_of_the_other"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-mut-fenced-end-goes-behind.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryCommandIsDone",
+      "allow_deadlock": "the property that is violated is the liveness one; no state of the model is a deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_end.rs",
+          "test": "a_fenced_end_with_subscriptions_goes_again_while_clients_subscribe"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-mut-subscribe-gives-way-once.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryCommandIsDone",
+      "allow_deadlock": "the property that is violated is the liveness one; no state of the model is a deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/commands_that_change_no_route.rs",
+          "test": "an_end_with_subscriptions_goes_while_clients_subscribe_and_connect"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-mut-failed-group-goes-together-again.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryCommandIsDone",
+      "allow_deadlock": "the property that is violated is the liveness one; no state of the model is a deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs",
+          "test": "a_message_that_cannot_be_written_does_not_hold_the_session_commands"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-mut-failed-group-then-alone-once.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryCommandIsDone",
+      "allow_deadlock": "the property that is violated is the liveness one; no state of the model is a deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs",
+          "test": "a_message_that_cannot_be_written_does_not_hold_the_session_commands"
+        }
+      ]
+    },
+    {
+      "config": "MLifecycleGate-reach-a-command-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCommandWaitsWitness"
+    },
+    {
+      "config": "MLifecycleGate-reach-an-end-waits-for-a-packet.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndWaitsForAPacketWitness"
+    },
+    {
+      "config": "MLifecycleGate-reach-an-opening-beside-a-message.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOpeningBesideAPacketWitness"
+    },
+    {
+      "config": "MLifecycleGate-reach-an-opening-beside-an-end.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOpeningBesideAChangeWitness"
+    },
+    {
+      "config": "MLifecycleGate-reach-a-group-fails.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGroupFailsWitness"
+    },
+    {
+      "config": "MLifecycleGate-reach-a-subscribe-gives-way.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubscribeGivesWayWitness"
+    },
+    {
+      "config": "MLifecycleGate-reach-an-end-goes-again.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndGoesAgainWitness"
+    }
+  ]
+}

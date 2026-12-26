@@ -54,22 +54,25 @@ VARIABLES
     lane,     \* the lane of the writer: a client of Subs, Read or Wills
     taken,    \* how many of them, the first ones, are in the commit under way
     closed,   \* something waits, or has waited, for the end of the changes in flight
-    sess,     \* the command of each client of Sess: "idle", "asks" or "sent"
+    sess,     \* the command of each client of Sess: "idle", "asks", "sent", or "taken" by the commit under way
     moved,    \* the routes have changed since the Wills of the lane were planned
     over,     \* the pages that went since each change came in the line
     place,    \* where it was among the changes of the line when it came
     passed,   \* the changes of the line that went since the next read was asked for
     commits,  \* those that the store has made since then, until the page goes
-    before    \* the pages that went since each session command was asked for
+    before,   \* the pages that went since each session command was asked for
+    ends,     \* the commits of session commands since the next read was asked for, until its page goes
+    turn      \* what the lane holds is served before the next commit of session commands
 
-vars == <<line, page, tries, gave, lane, closed, taken, sess, moved, over, place, passed, commits, before>>
+vars == <<line, page, tries, gave, lane, closed, taken, sess, moved, over, place, passed, commits, before, ends, turn>>
 counts == <<over, place, passed, commits>>
 
 Read == 0
 Wills == 100
 In(seq, what) == \E k \in 1..Len(seq) : seq[k] = what
 Asking == {s \in Sess : sess[s] = "asks"}
-Busy == \E s \in Sess : sess[s] = "sent"
+InCommit == \E s \in Sess : sess[s] = "taken"
+Busy == InCommit \/ \E s \in Sess : sess[s] = "sent"
 Flying == {c \in Subs : In(lane, c)}
 Changing == Flying # {}
 AtHead == line # <<>> /\ Head(line) \in Subs
@@ -86,23 +89,24 @@ More(n) == IF n < Most THEN n + 1 ELSE n
 MayGo(k) == /\ Cardinality(Flying) + k <= Together
             /\ \A i \in 1..k : line[i] \in Subs \ Flying
 Run == CHOOSE k \in 0..Len(line) : MayGo(k) /\ (k = Len(line) \/ ~MayGo(k + 1))
-\* Part of each step.
-Closes == closed' = (Changing' /\ (page' \/ Asking' # {} \/ (closed /\ Mutation # "OpensAgain")))
 Changes == SelectSeq(line, LAMBDA x : x \in Subs)
 \* A read has been asked for, and its page has not gone.
 Awaited == In(line, Read) \/ In(lane, Read) \/ page
+\* Part of each step.
+Closes == /\ closed' = (Changing' /\ (page' \/ Asking' # {} \/ (closed /\ Mutation # "OpensAgain")))
+          /\ ends' = IF ~Awaited' THEN 0 ELSE IF InCommit /\ ~InCommit' THEN More(ends) ELSE ends
 Waiting == Len(line) + (IF page THEN 1 ELSE 0)
 \* The first n of the line have gone: all the others are tried, whenever they
 \* came.
 TriesTheRest(n) == tries' = IF Mutation # "TheTriesAreCounted" THEN Len(line')
                             ELSE IF n < tries THEN tries - n ELSE 0
 \* An answer wakes the line, but not a change that waits for more session commands.
-Wakes == tries' = IF ~page /\ AtHead /\ \E s \in Sess : sess'[s] = "sent" THEN tries ELSE Waiting
+Wakes == tries' = IF ~page /\ AtHead /\ Busy' THEN tries ELSE Waiting
 
 Init == /\ line = <<>> /\ page = FALSE /\ tries = 0 /\ gave = FALSE /\ lane = <<>> /\ closed = FALSE /\ taken = 0 /\ moved = FALSE
         /\ sess = [s \in Sess |-> "idle"] /\ over = [c \in Subs |-> 0]
         /\ place = [c \in Subs |-> 1] /\ passed = 0 /\ commits = 0
-        /\ before = [s \in Sess |-> 0]
+        /\ before = [s \in Sess |-> 0] /\ ends = 0 /\ turn = FALSE
 
 ---------------------------------------------------------------------------
 \* What comes, when it wants or never. More Wills are always due. Who finds
@@ -110,22 +114,22 @@ Init == /\ line = <<>> /\ page = FALSE /\ tries = 0 /\ gave = FALSE /\ lane = <<
 ChangeComes(c) == /\ ~In(line, c) /\ line' = Append(line, c) /\ over' = [over EXCEPT ![c] = 0]
                   /\ tries = 0 /\ tries' = IF Waiting = 0 THEN 1 ELSE 0
                   /\ place' = [place EXCEPT ![c] = Len(Changes) + 1]
-                  /\ UNCHANGED <<page, gave, lane, taken, sess, moved, passed, commits, before>>
+                  /\ UNCHANGED <<page, gave, lane, taken, sess, moved, passed, commits, before, turn>>
                   /\ Closes
 \* Its client is gone before the command is sent.
 SessionLeaves(s) == /\ sess[s] = "asks" /\ sess' = [sess EXCEPT ![s] = "idle"]
-                    /\ UNCHANGED <<line, page, tries, gave, lane, taken, moved, counts, before>>
+                    /\ UNCHANGED <<line, page, tries, gave, lane, taken, moved, counts, before, turn>>
                     /\ Closes
 \* The first of the line has been tried, and waits for something that closes no
 \* group: a change of a client that has nothing there goes at once.
 ChangePasses(c) == /\ tries = 0 /\ line # <<>> /\ ~In(line, c) /\ c \notin Flying
                    /\ Cardinality(Flying) < Together /\ ~Busy /\ ~page /\ ~closed
                    /\ lane' = Append(lane, c)
-                   /\ UNCHANGED <<line, page, tries, gave, taken, sess, moved, counts, before>>
+                   /\ UNCHANGED <<line, page, tries, gave, taken, sess, moved, counts, before, turn>>
                    /\ Closes
 SessionAsks(s) == /\ sess[s] = "idle" /\ sess' = [sess EXCEPT ![s] = "asks"]
                   /\ before' = [before EXCEPT ![s] = 0]
-                  /\ UNCHANGED <<line, page, tries, gave, lane, taken, moved, counts>>
+                  /\ UNCHANGED <<line, page, tries, gave, lane, taken, moved, counts, turn>>
                   /\ Closes
 
 ---------------------------------------------------------------------------
@@ -139,7 +143,7 @@ AsksToRead ==
                        ELSE <<Head(line), Read>> \o Tail(line)
             /\ tries' = IF line = <<>> THEN 1 ELSE tries
             /\ UNCHANGED lane
-    /\ UNCHANGED <<page, gave, taken, sess, moved, over, place, before>>
+    /\ UNCHANGED <<page, gave, taken, sess, moved, over, place, before, turn>>
     /\ Closes
 PageGoes ==
     /\ page /\ page' = FALSE /\ lane' = Append(lane, Wills) /\ tries > 0 /\ tries' = tries - 1
@@ -148,18 +152,18 @@ PageGoes ==
     /\ moved' = Changing
     /\ over' = [c \in Subs |-> IF In(line, c) THEN More(over[c]) ELSE over[c]]
     /\ before' = [s \in Sess |-> IF sess[s] = "asks" THEN More(before[s]) ELSE before[s]]
-    /\ UNCHANGED <<line, gave, taken, sess, place, passed, commits>>
+    /\ UNCHANGED <<line, gave, taken, sess, place, passed, commits, turn>>
     /\ Closes
 \* The session commands that may go are handed over before a read is asked
 \* for: its page would hold them again.
 ReadGoes == /\ ~page /\ line # <<>> /\ Head(line) = Read
             /\ line' = Tail(line) /\ lane' = Append(lane, Read) /\ tries > 0 /\ TriesTheRest(1)
             /\ IF CanJoin /\ Mutation # "ReadsBeforeTheSessions" THEN Join ELSE UNCHANGED sess
-            /\ UNCHANGED <<page, gave, taken, moved, counts, before>>
+            /\ UNCHANGED <<page, gave, taken, moved, counts, before, turn>>
             /\ Closes
 GivesWay == /\ ~page /\ AtHead /\ CanJoin /\ Join /\ Mutation # "NeverGivesWay"
             /\ ~gave /\ gave' = (Mutation # "AlwaysGivesWay") /\ tries > 0
-            /\ UNCHANGED <<line, page, tries, lane, taken, moved, counts, before>>
+            /\ UNCHANGED <<line, page, tries, lane, taken, moved, counts, before, turn>>
             /\ Closes
 ChangesGo == /\ AtHead /\ Run > 0 /\ ~Busy /\ tries > 0 /\ gave' = FALSE
              /\ (~page /\ ~closed) \/ Mutation = "ChangesPassThePage"
@@ -170,16 +174,17 @@ ChangesGo == /\ AtHead /\ Run > 0 /\ ~Busy /\ tries > 0 /\ gave' = FALSE
                                 ELSE IF passed + Run < Most THEN passed + Run ELSE Most
                 \/ /\ line' = Tail(line) /\ TriesTheRest(1)  \* the first one needs no command
                    /\ UNCHANGED <<lane, passed>>
-             /\ UNCHANGED <<page, taken, sess, moved, over, place, commits, before>>
+             /\ UNCHANGED <<page, taken, sess, moved, over, place, commits, before, turn>>
              /\ Closes
-\* Nothing waits that needs the last of them to end.
-SessionsGo == /\ ~AtHead /\ CanJoin /\ Join
-              /\ UNCHANGED <<line, page, tries, gave, lane, taken, moved, counts, before>>
+\* Nothing waits that needs the last of them to end, and what waits has been
+\* tried first.
+SessionsGo == /\ ~AtHead /\ CanJoin /\ Join /\ tries = 0
+              /\ UNCHANGED <<line, page, tries, gave, lane, taken, moved, counts, before, turn>>
               /\ Closes
 \* The first one must wait: so do those behind it.
 FirstWaits == /\ tries > 0 /\ tries' = 0
               /\ ~ENABLED (PageGoes \/ ReadGoes \/ GivesWay \/ ChangesGo)
-              /\ UNCHANGED <<line, page, gave, lane, taken, sess, moved, counts, before>>
+              /\ UNCHANGED <<line, page, gave, lane, taken, sess, moved, counts, before, turn>>
               /\ Closes
 
 \* The first one is tried in one step, with what waits at that moment: sessions
@@ -187,45 +192,56 @@ FirstWaits == /\ tries > 0 /\ tries' = 0
 IsTried == PageGoes \/ ReadGoes \/ GivesWay \/ ChangesGo \/ FirstWaits
 
 ---------------------------------------------------------------------------
-\* What the store does. The lane is served in order. A commit takes all the
+\* What the store does. The writer goes by passes: one commit takes the session
+\* commands that it finds, unless Wills are in the lane; then what the lane held
+\* when it began is served, before the next one. The lane is served in order. A commit takes all the
 \* changes that it finds at the head of the lane. The answer to a read is a page,
 \* which is tried at once; the others wake the line.
 Found == CHOOSE k \in 1..Len(lane) :
              /\ k > 1 => \A i \in 1..k : lane[i] \in Subs
              /\ (Head(lane) \in Subs /\ k < Len(lane)) => lane[k + 1] \notin Subs
+MayBeTaken == /\ \E s \in Sess : sess[s] = "sent"
+              /\ ~In(lane, Wills) \/ Mutation \in {"SessionPassesWills", "PagePassesSessions"}
 StoreTakes ==
-    /\ lane # <<>> /\ taken = 0 /\ taken' = Found
-    /\ UNCHANGED <<line, page, tries, gave, lane, sess, moved, counts, before>>
+    /\ lane # <<>> /\ taken = 0 /\ taken' = Found /\ ~InCommit
+    /\ turn \/ ~MayBeTaken
+    /\ UNCHANGED <<line, page, tries, gave, lane, sess, moved, counts, before, turn>>
     /\ Closes
 StoreAnswers ==
-    /\ taken > 0 /\ taken' = 0 /\ lane' = SubSeq(lane, taken + 1, Len(lane))
+    /\ taken > 0 /\ taken' = 0 /\ turn' = FALSE /\ lane' = SubSeq(lane, taken + 1, Len(lane))
     /\ page' = (page \/ Head(lane) = Read)
     /\ commits' = IF Awaited /\ Head(lane) \in Subs THEN More(commits) ELSE commits
     /\ UNCHANGED <<line, gave, sess, moved, over, place, passed, before>>
     /\ IF Head(lane) = Read THEN tries' = tries + 1 ELSE Wakes
     /\ Closes
-SessionIsServed(s) ==
-    /\ sess[s] = "sent" /\ sess' = [sess EXCEPT ![s] = "idle"] /\ Wakes
-    /\ ~In(lane, Wills) \/ Mutation \in {"SessionPassesWills", "PagePassesSessions"}
+SessionsAreTaken ==
+    /\ MayBeTaken /\ ~InCommit /\ taken = 0 /\ ~turn /\ turn' = (lane # <<>>)
+    /\ sess' = [s \in Sess |-> IF sess[s] = "sent" THEN "taken" ELSE sess[s]]
+    /\ UNCHANGED <<line, page, tries, gave, lane, taken, moved, counts, before>>
+    /\ Closes
+SessionsAreServed ==
+    /\ InCommit /\ sess' = [s \in Sess |-> IF sess[s] = "taken" THEN "idle" ELSE sess[s]] /\ Wakes
     /\ moved' = (moved \/ In(lane, Wills))
-    /\ UNCHANGED <<line, page, gave, lane, taken, counts, before>>
+    /\ UNCHANGED <<line, page, gave, lane, taken, counts, before, turn>>
     /\ Closes
 
 Next == \/ AsksToRead \/ PageGoes \/ ReadGoes \/ GivesWay \/ ChangesGo \/ SessionsGo
         \/ FirstWaits \/ StoreTakes \/ StoreAnswers
-        \/ \E s \in Sess : SessionAsks(s) \/ SessionLeaves(s) \/ SessionIsServed(s)
+        \/ \E s \in Sess : SessionAsks(s) \/ SessionLeaves(s)
+        \/ SessionsAreTaken \/ SessionsAreServed
         \/ \E c \in Subs : ChangeComes(c) \/ ChangePasses(c)
 Spec == Init /\ [][Next]_vars
         /\ WF_vars(AsksToRead) /\ WF_vars(IsTried) /\ WF_vars(SessionsGo)
         /\ WF_vars(StoreTakes) /\ WF_vars(StoreAnswers)
-        /\ \A s \in Sess : WF_vars(SessionIsServed(s))
+        /\ WF_vars(SessionsAreTaken) /\ WF_vars(SessionsAreServed)
 
 ---------------------------------------------------------------------------
-TypeOK == /\ sess \in [Sess -> {"idle", "asks", "sent"}] /\ taken <= Len(lane)
+TypeOK == /\ sess \in [Sess -> {"idle", "asks", "sent", "taken"}] /\ taken <= Len(lane)
           /\ Len(lane) <= Together + 1 /\ Cardinality(Flying) <= Together
           /\ Len(line) <= Cardinality(Subs) + 1 /\ tries \in 0..Waiting
           /\ over \in [Subs -> 0..Most] /\ place \in [Subs -> 1..Cardinality(Subs)]
-          /\ passed \in 0..Most /\ commits \in 0..Most /\ before \in [Sess -> 0..Most]
+          /\ passed \in 0..Most /\ commits \in 0..Most /\ ends \in 0..Most
+          /\ turn \in BOOLEAN /\ before \in [Sess -> 0..Most]
 \* The store refuses a Will planned on routes that have changed.
 NoWillIsRefused == In(lane, Wills) => ~moved
 NoChangeBesideSessions == Changing => ~Busy
@@ -237,6 +253,9 @@ AChangeWaitsForAPageEach == \A c \in Subs : In(line, c) => over[c] <= place[c]
 AReadWaitsForOneChange == In(line, Read) => passed <= 1
 \* What it comes to for a Will, with the changes that pass.
 AWillWaitsForFiveCommits == Awaited => commits <= 5
+\* The same for the commits of session commands, and for the two kinds together.
+AWillWaitsForFiveCommitsOfSessions == Awaited => ends <= 5
+AWillWaitsForSevenInAll == Awaited => commits + ends <= 7
 ASessionWaitsForTwoPages == \A s \in Sess : sess[s] = "asks" => before[s] <= 2
 
 EveryChangeGoes == \A c \in Subs : In(line, c) ~> ~In(line, c)
@@ -254,10 +273,12 @@ NoCommitOfTwoWitness == taken < 2
 \* The bounds are reached: none can be lower.
 NoChangeBehindAPageEachWitness == ~(\E c \in Subs : In(line, c) /\ place[c] = 2 /\ over[c] = 2)
 NoWillBehindFiveCommitsWitness == ~(Awaited /\ commits = 5)
+NoWillBehindFiveCommitsOfSessionsWitness == ~(Awaited /\ ends = 5)
+NoWillBehindSevenInAllWitness == ~(Awaited /\ commits + ends = 7)
 NoReadBehindAChangeWitness == ~(In(line, Read) /\ passed = 1)
 \* Two situations that differ only in what has been counted, or in who is who, are
 \* one: for the invariants that read no counter but the commits.
-WithoutCounts == <<line, page, tries, gave, lane, closed, taken, sess, moved, commits>>
+WithoutCounts == <<line, page, tries, gave, lane, closed, taken, sess, moved, commits, ends, turn>>
 Alike == Permutations(Subs) \cup Permutations(Sess)
 NoSessionBehindTwoPagesWitness == ~(\E s \in Asking : before[s] = 2)
 =============================================================================

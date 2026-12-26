@@ -34,7 +34,8 @@ so that the trace check below can take the step a record names.
   (`AtMostOneFlightPerClient`)
 - Can an exclusive lifecycle transition (`Close`, `Detach`, `Expire`, takeover,
   or destructive `CleanStart`) ever overlap another flight?
-  (`NoExclusiveOverlap`)
+  (`NoExclusiveOverlap`. The rule of the design that this model describes: the
+  broker has no exclusive transition any more, `../lifecycle-batch/`.)
 - Once all flights settle, does the owner's session set always equal the store's?
   (`OwnerStoreConsistentWhenIdle`)
 - Are multiple distinct opens actually committed together in one `apply_group`?
@@ -140,7 +141,7 @@ no flight.
 | - | - | - | - | - |
 | `SubmitOpen` | coordinator | `Sink::submit_lifecycle`, the Persist of a session open taken by the control lane | `SubmitBatchOpenOf(c)`; only a fresh batch-safe open (a resume or an exclusive open is refused, not accepted) | operation, client, `creates` (the recipe names no expected session), `member` (the coordinator's session cache), `sessions` (its size), `capacity`, `close_followup` (no Will, expiry on disconnect) |
 | `GroupTaken` | writer | the writer's turn, the lifecycle commands it took from the coordinator's lane for one store call, before a test fault takes one out (and `control_response` for an open served alone) | a stutter: every member submitted, in submission order; the group's members are then each committed in its `GroupCommit` or withheld from it | the members in lane order |
-| `GroupCommit` | writer | `lifecycle_group_responses_into` once the store answered the group (and `control_response` for an open served alone) | `CommitGroup(batch, answered)` of exactly the flights named; which were answered is chosen by TLC and decided by the owner's later records | the members in lane order (required in submission order), each member's durable receipt read from the store after the commit (`DurableStore::established`), the store's sessions (`snapshot`), each as its client, session id and opening operation, which must be the member the group committed for that client |
+| `GroupCommit` | writer | `commit_pass` once the store answered the group (and `control_response` for an open served alone) | `CommitGroup(batch, answered)` of exactly the flights named; which were answered is chosen by TLC and decided by the owner's later records | the members in lane order (required in submission order), each member's durable receipt read from the store after the commit (`DurableStore::established`), the store's sessions (`snapshot`), each as its client, session id and opening operation, which must be the member the group committed for that client |
 | `Withheld` | writer | `lifecycle_answered` (the test fault `withhold`) | a stutter: the flight undecided and unanswered; only an open of the group the writer took last, once | operation, its receipt read from the store (none) |
 | `Answer` | writer | the writer's turn, where the owner's lane accepted an answer of a lifecycle command, on its first try or a later one after a full lane | a stutter. An operation's first answer, once, in the order the writer took the operations: unknown only for the fault's client and then unanswered in the model, known equal to the owner's knowledge in the model. Otherwise the answer of a resolution served | operation and reply of the response the lane took (a lost answer reads unknown) |
 | `OwnerResult` | coordinator | `Runtime::drain_inputs`, the owner's step of a store result of an open it holds, applied | a known reply: `ApplyResultOf(f)`, the reply equal to the owner's knowledge in the model; unknown: a stutter, the flight unanswered | operation, the reply the owner stepped (after the runtime received it), whether the operation is still in flight, the owner's session count (`session_status`) |
@@ -199,13 +200,13 @@ real-thread runs.
 
 | Model action | Code | Replay |
 | - | - | - |
-| `SubmitBatchOpen` | `Owner::plan_session_open` (batchable fresh/non-destructive open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
-| `SubmitExclusiveOpen` | `Owner::plan_session_open` (exclusive takeover / destructive clean-start / at-capacity open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
-| `SubmitExclusiveClose` | `Owner::plan_session_end`, `Owner::plan_session_detach`, `Owner::plan_session_expire` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
+| `SubmitBatchOpen` | `Owner::plan_session_open` (batchable fresh/non-destructive open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
+| `SubmitExclusiveOpen` | `Owner::plan_session_open` (exclusive takeover / destructive clean-start / at-capacity open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
+| `SubmitExclusiveClose` | `Owner::plan_session_end`, `Owner::plan_session_detach`, `Owner::plan_session_expire` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
 | `GroupCommitBatch` | `writer.rs` batching consecutive `ControlRequest::Lifecycle(Persist)` via `StoreBackend::apply_group`; unanswered: `SqliteStore::apply_group` answering `PendingOrUnknown` for a durable commit, or one member's answer lost (replay R1) | `burst_of_distinct_session_opens_batches_into_fewer_log_commits`, `a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records` (mixed at-capacity group, a replay), `at_capacity_fresh_open_and_detached_resume_share_one_log_group` (its wire answers and reopen), `a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts` (unanswered), `r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt` (one answer lost, a replay) |
 | `GroupRollback` | `SqliteStore::apply_group` whose transaction rolls back, every member answered `PendingOrUnknown` | none deterministic (sidecar, `not_replayed`) |
-| `CommitExclusive` | `writer.rs` `control_response` single exclusive lifecycle commit | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
-| `TimeoutAndResolve` | `Owner::plan_session_deadline` emitting `ResolveAndFence` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives`, `a_mixed_batch_answered_unknown_is_resolved_from_each_receipt` |
+| `CommitExclusive` | `writer.rs` `control_response` single exclusive lifecycle commit | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
+| `TimeoutAndResolve` | `Owner::plan_session_deadline` emitting `ResolveAndFence` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts`, `a_mixed_batch_answered_unknown_is_resolved_from_each_receipt` |
 | `ResolveIndeterminate` | store `resolve_and_fence` answering from the receipt, or fencing; `Owner::plan_session_result` applying it | `a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts` (store), `a_mixed_batch_answered_unknown_is_resolved_from_each_receipt` (owner) |
-| `ApplyResult` | `Owner::plan_session_result`, `Owner::apply_session` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
+| `ApplyResult` | `Owner::plan_session_result`, `Owner::apply_session` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
 | `Done` | quiescent state (`flights = {}`) | `burst_of_distinct_session_opens_batches_into_fewer_log_commits` |

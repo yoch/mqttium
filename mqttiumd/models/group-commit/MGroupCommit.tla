@@ -4,7 +4,7 @@
 (* as written in crates/mqttiumd-store-sqlite/src/group.rs                 *)
 (* (`SqliteStore::apply_group`, `member`, `savepoint`; decision record     *)
 (* 0045) and delivered by the store worker of                              *)
-(* crates/mqttiumd/src/writer.rs (`group_responses_into`). One caller:     *)
+(* crates/mqttiumd/src/writer.rs (`commit_pass`). One caller:              *)
 (* the worker of the default runtime, with one request lane and one reply  *)
 (* lane. The log and volatile stores, and a group made of the commands of  *)
 (* several owners (`--delivery-shards K >= 1`), are not this model.        *)

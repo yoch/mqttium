@@ -12,6 +12,10 @@ extended from batch-safe opens to operations of disjoint entities) and 0030
 replay R1) refines the open-only model, and its exclusive transitions are
 the `released` design here.
 
+Every session here has subscriptions, so its end, or the open that replaces
+it, changes the routes. Which command starts next when only some of them do,
+and that none waits without end, is `../lifecycle-gate/`.
+
 ## The two designs
 
 `Design = "released"` is the owner's global exclusion at the base of this
@@ -23,8 +27,6 @@ newcomer while it is.
 
 `Design = "batched"` admits an operation beside the live flights when:
 
-- no flight is exclusive and the newcomer is not (a live takeover, a
-  destructive clean start, an expired replacement: `XOpen`, alone);
 - fewer than `MaxConcurrent` flights are live;
 - no live flight and no fenced end belongs to its client (the client
   identifies the session and the connection in the model);
@@ -32,20 +34,28 @@ newcomer while it is.
   below `Capacity`, an uncommitted expiry or close counting as nothing
   freed; alone (no flight live), a fresh open at capacity is admitted and
   the store refuses it, as released;
-- an operation that may leave a fenced end (an end, or an open with expiry
-  on disconnect whose close follow-up joins without admission): the fenced
-  ends plus the live operations that may leave one are below `MaxFenced`;
-- no subscription change is pending (route quiescence).
+- an operation that may leave a fenced end (an end, or an open that an end
+  may follow without an admission: that of the session it opened, with expiry
+  on disconnect, or, once the open is refused, that of the session it was to
+  replace): the fenced ends plus the live operations that may leave one are
+  below `MaxFenced`;
+- it does not change the routes, or no subscription change is pending
+  (route quiescence). An open or a detachment starts beside one.
+
+An open that replaces a session (a live takeover, a destructive clean start,
+an expired replacement: `XOpen`) is admitted by the same rule. Until step A of
+the session commands it started alone.
 
 and, the rule chosen for progress (below):
 
 - while a route admission (a SUBSCRIBE, an UNSUBSCRIBE, a PUBLISH that is
   given to the store: not one at QoS 0 without RETAIN, or a Will) waits for
-  the lifecycle (`BarrierOnRoute`), nothing joins a live lifecycle: it
-  drains (the drain barrier);
+  the lifecycle (`BarrierOnRoute`), nothing that changes the routes joins the
+  live operations: those that change them drain (the drain barrier);
 - a group formed with no flight live takes all that fits, the barrier raised
   or not (`WholeGroup`): what waits is tried before it, and again as soon as
-  it has ended;
+  it has ended. An open does not depend on it any more; without it the ends
+  that change the routes would take one commit each;
 - operations other than opens take at most `MaxConcurrent - OpenReserve`
   places (`OpenReserve`, the places reserved for opens).
 
@@ -53,8 +63,8 @@ and, the rule chosen for progress (below):
 
 | Constant | Code | Shipped |
 | - | - | - |
-| `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step | yes |
-| `WholeGroup` | `LifecycleQueue::decide`, whose set ends at an exclusive operation, not at the barrier; the owner's barrier is raised only for an operation that joins without a plan, a fenced end issued again | yes |
+| `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step (`LifecycleBarrier::RouteChanges`) | yes |
+| `WholeGroup` | `LifecycleQueue::decide`, whose set does not end at the barrier; the owner's barrier is raised only for an operation that joins without a plan, a fenced end issued again | yes |
 | `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins`, and in the set the runtime's lifecycle choice forms (`LifecycleQueue::decide`) | yes |
 | `ExpiryPerPass` | none since the lifecycle choice: no budget of expiries is offered per pass. `SESSION_EXPIRY_PER_TURN` (16) now bounds only how many due expiries `Runtime::expire_sessions` queues per pass; they are admitted by the choice (below) | no |
 | `BarrierOnOpen` | none: a waiting open raising the barrier, explored and not kept | no |
@@ -75,7 +85,10 @@ resolved after its operation in the lane: from its receipt, or fenced and
 refused. A fenced end is kept and issued again under a fresh operation when
 still owed (`Reissue`). An open with expiry on disconnect whose transport
 closed in flight is replaced, once its commit is applied, by its close
-follow-up, which joins the live flights without a new admission.
+follow-up, which joins the live flights without a new admission. So is a
+refused open that was to replace a session with such an expiry, by the end of
+that session. The command of a follow-up stays with the owner while a
+subscription change is with the store.
 
 ## Invariants
 
@@ -83,7 +96,7 @@ follow-up, which joins the live flights without a new admission.
 | - | - |
 | `CapacityRespected` | the store's and the owner's sessions never exceed `Capacity` (an owner over capacity is `CoreFault::ContradictoryOutcome` in the code) |
 | `AtMostOneFlightPerClient` | entity disjointness |
-| `ExclusiveAlone` | an exclusive open is the only flight |
+| `ExclusiveAlone` | (released) an open that replaces a session is the only flight |
 | `NoFlightBesideItsFencedEnd` | a session whose end is fenced admits nothing else |
 | `OwnerStoreConsistentWhenIdle` | no flight live: owner and store hold the same sessions, expiry kinds and route revision |
 | `KnowledgeMatchesDecision` | what the owner knows never contradicts the store's receipt |
@@ -91,7 +104,7 @@ follow-up, which joins the live flights without a new admission.
 | `RouteRevisionMonotonic` | the owner's route revision never decreases and never passes the store's |
 | `NoContradictoryOutcome` | the owner's check of an answer's revision never refuses a true answer |
 | `FencedEndsBounded` | the fenced ends never exceed `MaxFenced` |
-| `RouteQuiescence` | no lifecycle flight beside a pending subscription change |
+| `RouteQuiescence` | beside a pending subscription change the store has no operation that changes the routes |
 | `OpenServedWithin` | (SpecProgress) the unrelated open commits within `Bound` group commits |
 | `PublicationServedWithin` | (SpecProgress) the held PUBLISH is admitted within `PubBound` group commits |
 
@@ -102,10 +115,13 @@ submitted operations (follow-ups and reissues add up to 6 more).
 Progress: 4 detached sessions due and queued, 1 fresh client, capacity 5,
 2 concurrent flights, fenced bound 2, no faults, `Bound = 1`,
 `PubBound = 2` (= `MaxConcurrent`: the operations live when the PUBLISH is
-held may take one group each). The PUBLISH is tried when it arrives and
+held may take one group each). The three configurations with the reserve and
+both the open and the PUBLISH have 3 concurrent flights, `Bound = 2` and
+`PubBound = 3`: with 2 flights the reserve leaves one place to the ends, and a
+PUBLISH passes between two of them whatever the barrier. The PUBLISH is tried when it arrives and
 again right after each answer the owner applies, as the runtime retries
 its deferred packets first after a store result; it is admitted only with
-no flight live.
+no operation live that changes the routes.
 
 | Configuration | Design, mutation | Expected | Counterexample in one line | Test that replays it |
 | - | - | - | - | - |
@@ -114,11 +130,15 @@ no flight live.
 | `reach-mixed-group` | batched | `NeverMixedLifecycleGroup` violated | an expiry, a detachment and an open of distinct sessions in one group | `expiries_detaches_and_opens_of_distinct_sessions_share_one_store_group` (runtime) |
 | `reach-followup-grouped` | batched | `NeverFollowupGrouped` violated | the close follow-up of an open closed in flight commits beside another operation | `an_open_closed_in_flight_has_its_close_follow_up_batched_beside_other_operations` (core) |
 | `reach-revisions-out-of-order` | batched | `NeverRevisionsOutOfOrder` violated | answers applied against their revision order | see the two revision mutants |
+| `reach-replacement-beside-another` | batched | `NeverReplacementBesideAnother` violated | the open that replaces a session starts beside the operation of another client | `clients_that_start_anew_go_together` (core) |
+| `reach-beside-a-subscription` | batched | `NeverBesideASubscription` violated | an open starts while a subscription change is with the store | `a_client_comes_and_one_leaves_beside_a_message_and_a_subscription` (runtime) |
 | `mut-no-disjointness` | `NoDisjointness` | `AtMostOneFlightPerClient` violated | two opens of one client admitted together | `lifecycle_batch_admits_one_flight_per_client` |
 | `mut-expiry-counts-free` | `ExpiryCountsFree` | `CapacityRespected` violated | owner full, a close in flight, a fresh open admitted behind it; the store commits both, the owner applies the open first and holds 3 sessions | `lifecycle_batch_fresh_open_does_not_count_an_uncommitted_close_as_free` |
 | `mut-overwrite-revision` | `OverwriteRevision` | `RouteRevisionMonotonic` violated | a fresh open (revision 0) and a close (revision 1) in one group; close applied, then the open: the owner's revision goes back to 0 | `lifecycle_batch_out_of_order_answers_keep_the_highest_route_revision` |
 | `mut-current-revision-check` | `CurrentRevisionCheck` | `NoContradictoryOutcome` violated | the same group: the open's answer (0) checked against the owner's current revision (1) is refused as contradictory | `lifecycle_batch_an_earlier_revision_answered_after_a_later_one_is_no_contradiction` |
 | `mut-no-fenced-bound` | `NoFencedBound`, `Faults` | `FencedEndsBounded` violated | two detachments in one group, the group rolls back, both resolved fenced: two fenced ends, bound 1 | `lifecycle_batch_fenced_ends_stay_within_their_bound` |
+| `mut-replacement-not-counted` | `ReplacementNotCounted`, `Faults` | `FencedEndsBounded` violated | a client starts anew over a session that ends with its connection, beside an end; the group rolls back, the end that follows the refused open is fenced too: two fenced ends, bound 1 | `lifecycle_batch_an_open_that_replaces_a_session_counts_against_the_bound` |
+| `mut-follow-up-not-held` | `FollowupNotHeld` | `RouteQuiescence` violated | an open and a subscription change go together, the transport of the open closes, and its close follow-up reaches the store before the change is answered | `the_end_that_follows_an_opening_waits_for_what_was_admitted_beside_it` (core) |
 | `progress-released` | released, open | `OpenServedWithin` violated | each pass admits a due expiry first, which excludes the open: the open waits for every expiry | `an_unrelated_open_joins_the_groups_of_queued_expiries` (runtime; fails on the released code) |
 | `progress-released-publication` | released, PUBLISH | pass: the baseline | the lifecycle empties after each operation and the PUBLISH is retried first | |
 | `progress-batched` | batched, 1 expiry per pass, open | pass | | |
@@ -126,9 +146,8 @@ no flight live.
 | `progress-batched-publication-starved` | batched, no rule, PUBLISH | `PublicationServedWithin` violated | the lifecycle is refilled after each answer before it empties: the PUBLISH waits for the whole expiry | `a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains` (runtime) |
 | `progress-batched-barrier-without-reserve` | barrier only, both | `OpenServedWithin` violated | as `full-budget`: the barrier does not stop expiries taking every place | `lifecycle_batch_leaves_places_to_opens` |
 | `progress-batched-reserve-without-barrier` | reserve only, both | `PublicationServedWithin` violated | the reserve leaves the lifecycle refilled: the PUBLISH starves | `lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle` |
-| `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, `WholeGroup`, reserve 1), open and PUBLISH, `Bound = 1` | pass, with every safety invariant | | the tests above |
-| `progress-store-full-one-by-one` | `StoreFull`, groups of one operation under the barrier | `OpenServedWithin` violated | messages wait for a place and another waits as soon as one goes: the barrier never falls, and the open waits for one group commit per expiry | `clients_go_in_together_while_a_message_waits_for_a_place` (runtime) |
-| `progress-store-full` | `StoreFull`, `WholeGroup` | pass, with every safety invariant | | `a_message_goes_after_one_group_of_clients_at_most` (runtime) |
+| `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, `WholeGroup`, reserve 1), open and PUBLISH, `Bound = 2` | pass, with every safety invariant | | the tests above |
+| `progress-store-full` | `StoreFull`, `WholeGroup` | pass, with every safety invariant | | `a_message_goes_after_one_group_of_ends_at_most`, `clients_go_in_together_while_a_message_waits_for_a_place` (runtime) |
 
 `StoreFull` stands for a store whose places are all taken by messages while
 others wait for one. Such a message raises the barrier as one that waits for
@@ -143,13 +162,13 @@ the open but not the PUBLISH.
 ### The rule and its cost
 
 Barrier and reserve only add conditions to an admission, so every safety
-configuration covers them. In the product: `OPEN_RESERVE = 4` of the 16
-places; expiries, detachments, closes and Will ends take at most 12 per
-group, so 4 095 simultaneous expiries need 342 group commits instead of
-256 (one per expiry in the released design). The barrier costs one drain
-per wave of held route admissions: while one waits nothing joins a live
+configuration covers them. In the product: `LIFECYCLE_OPEN_RESERVE = 8` of
+the 16 places; expiries, detachments, closes and Will ends take at most 12 per
+group, so 4 095 simultaneous expiries need 171 group commits instead of
+128 (one per expiry in the released design). The barrier costs one drain
+per wave of held route admissions: while one waits, no end joins a live
 group. A held route admission waits for one group commit, whatever the size
-of the group.
+of the group: up to 12 ends of sessions with subscriptions.
 
 The sidecar lists the same tests under `counterexample_tests` and `replays`;
 the core tests are in `crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`,

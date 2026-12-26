@@ -76,7 +76,7 @@ mutant stands for all of them.
 | `BoxEmpties` | what fills the box is handed on | `a_will_without_room_in_the_box_goes_once_it_empties` (`mut-the-box-that-empties-wakes-nobody`) |
 | `Visits` | the visit of a connection that has ended | none |
 | `Settles` | a session whose release is not settled is looked at again | `direct_a_protocol_close_waits_for_a_requested_release` (`mut-a-release-settles-nothing`) |
-| `Plans` | the plan of the session commands | `a_page_is_not_passed_by_new_sessions` (`mut-a-held-plan-is-not-made-again`) |
+| `Plans` | the plan of the session commands, here those that change the routes | `a_page_is_not_passed_by_the_ends_of_sessions_with_subscriptions` (`mut-a-held-plan-is-not-made-again`) |
 | `StoreEnds`, `StoreWill`, `StoreReads`, `StoreChanges`, `StoreFrees` | the store does a command, or a read, and answers | none |
 | `Dies`, `ChangeComes`, `ConnectionEnds` | what the clients do | none |
 | `Begins`, `ReloadEnds` | a message goes to the store, the box fills, a reload begins, then ends | none |

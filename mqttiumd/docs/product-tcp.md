@@ -973,19 +973,29 @@ sixteen connections of the limit; the effect box stops at 4,096 and the commands
 TCP and closes nothing; the store worker commits the commands waiting in
 its queue as one transaction (record 0045). Maintenance and up to sixteen
 session lifecycle operations in flight share the writer's reserved control
-lanes of 32 places; consecutive lifecycle commands are committed as one
-transaction (record 0069), which the question of a CONNECT about the Will of
-its client does not divide: it is answered after the commit. The lifecycle
+lanes of 32 places; the lifecycle commands that wait are committed with those
+commands, in one transaction of which they are the first and take at most half
+(record 0069). The question of a CONNECT about the Will of its client does not
+divide it: it is answered after the commit. When the store cannot commit such a
+transaction, the lifecycle commands and the others are presented again, apart:
+a message too large for the disk does not hold the end of a session.
+
+Only the end of a session with subscriptions, or the CONNECT that replaces it,
+changes what a message leans on. Such an operation starts when no message and
+no subscription change is waiting for the store's answer, and those that wait
+go first; several start together. Every other one, a client that connects or
+one that leaves its session behind, starts beside them. The lifecycle
 operations that wait for a place
 (session opens, the close, Will-end and detach intents, due session
 expiries) wait in one queue: the connections' operations in the order their
 CONNECT or intent arrived, the expiries in the order they fell due. The
-coordinator admits a set of them when the lifecycle is empty, the kind that
+coordinator admits a set of them when none is in flight, the kind that
 leads it first: while both kinds wait, a set led by the connections'
 operations is followed by one led by the expiries, and the reverse.
-Operations other than opens take at most twelve of the sixteen places.
-While a set is in flight, nothing joins it if an operation of the other
-kind could be admitted. No two operations of one Client Identifier,
+Operations other than opens take at most twelve of the sixteen places,
+and the kind that leads leaves one of these to the other. While a set is in
+flight, nothing joins it if an operation of the other kind could be admitted:
+a CONNECT waits for the end of a set of expiries, and no longer. No two operations of one Client Identifier,
 session or connection are in flight together; among the connections'
 operations a later one sharing any of them with an earlier one waits
 behind it, and an expiry waits behind a waiting close, Will end or detach
