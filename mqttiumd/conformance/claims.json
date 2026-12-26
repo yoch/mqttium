@@ -4750,13 +4750,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Re-read at the stated commit: the test is unchanged, and the planted defect has the same two lines. They now stand after the check that a message may go to the store. A message that this check holds back is planned again from the start, so each non-retained message that is admitted still passes them, and its command says that it is retained: the test then reads it in place of the retained message, and finds it stored on the topic that had none."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
+        "by": "independent review, messages to many receivers",
+        "at": "db7b22d81",
         "witness": "6417e776a39b4f0fdb92d3b62321f63d269f6fbbed2cd1a52e0339a6a2568a72",
-        "mutant": "8dfb380f2673f0662ee78660106503295ab42734586aab5cab2cb3d166ed307b"
+        "mutant": "14bc33506c7d9d31e3b22416f878c8ecbcb9b571474bfb7ba744d330aa33f57c"
       },
       "excludes": "Excludes replacing or removing the seeded retained value with a RETAIN=0 publication, and creating a retained row or replay for that publication on a previously empty topic."
     },
@@ -4779,13 +4779,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Re-read at the stated commit: the test is unchanged, and the planted defect has the same two lines. They now stand after the check that a message may go to the store. A message that this check holds back is planned again from the start, so each non-retained message that is admitted still passes them, and its command says that it is retained: the test then reads it in place of the retained message, and finds it stored on the topic that had none."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
+        "by": "independent review, messages to many receivers",
+        "at": "db7b22d81",
         "witness": "99804838e45b22d76f6c01a9bc7838314776e7e395d69f4d84118f2d8df0196a",
-        "mutant": "abcbf14d1798bbe2aa03d7e7d738b8d11d0966b94ad757bbbb291e97093831ae"
+        "mutant": "61083aaf6d70e18c6176e771b555aa6680294dde4080d03ff9e713752c17a76e"
       },
       "excludes": "Excludes losing the old retained value after a RETAIN=0 publication or storing and replaying the ordinary publication on a previously empty topic."
     },
