@@ -656,11 +656,16 @@ pub fn run(config: Config) -> Result<(), Failure> {
         .limits
         .with_settings(settings)
         .within_sessions(&settings.capacities);
+    let quiet = config.settings.quiet;
     let journal = crate::events::Journal {
-        file: config.events.clone(),
-        sinks: config.sinks.clone(),
+        file: config.events.clone().filter(|_| !quiet),
+        sinks: if quiet {
+            Vec::new()
+        } else {
+            config.sinks.clone()
+        },
         max_bytes: usize::try_from(config.settings.events_max_bytes).unwrap_or(usize::MAX),
-        none: config.settings.log_dest_none,
+        none: quiet || config.settings.log_dest_none,
         timestamps: config.settings.log_timestamp,
     };
     let events = Events::start(&journal, config.event_level)

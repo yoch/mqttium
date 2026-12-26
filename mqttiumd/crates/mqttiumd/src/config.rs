@@ -3298,7 +3298,19 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     if let Err(err) = parse_file(&mut acc, path, 0) {
         acc.errors.push(err);
     }
+    Ok(resolve(acc))
+}
 
+/// The configuration of a broker without a file: that of an empty one, as
+/// for Mosquitto. Anonymous clients of this machine on port 1883, the store
+/// in memory, the journal on standard error.
+#[must_use]
+pub fn without_a_file() -> Option<ParsedConfig> {
+    resolve(Accumulator::default()).1
+}
+
+/// The configuration that the lines read say.
+fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
     let listeners = resolve_listeners(&mut acc);
     resolve_security(&mut acc, &listeners);
     let storage_by_persistence = acc.explicit_storage_mode.is_none()
@@ -3360,7 +3372,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     if let Some(parsed) = &parsed {
         report.launch_requires = parsed.launch_requires();
     }
-    Ok((report, parsed))
+    (report, parsed)
 }
 
 #[cfg(test)]

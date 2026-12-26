@@ -3,8 +3,10 @@
 A broker started from a `mosquitto.conf` serves its listeners: plain TCP on
 any interface, TLS 1.2 and 1.3 without client certificate, password files
 and access rules; the [migration guide](migration-from-mosquitto.md) states what it reads and how it differs from
-Mosquitto 2.1.4. Started from its command line alone, it serves one
-anonymous plain TCP listener (`--listen`, 127.0.0.1:1883 by default). The
+Mosquitto 2.1.4. Started from its command line alone, with a store (`--db`)
+or a `--storage-mode`, it serves one anonymous plain TCP listener (`--listen`,
+127.0.0.1:1883 by default); with neither, see
+[Mosquitto's command line](#mosquittos-command-line). The
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
 ClientID ownership and static topic grants; for setup, see the [secure preview guide](../preview/SECURE.md)
 and [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
@@ -84,6 +86,27 @@ cargo build --locked -p mqttiumd
   --listen 127.0.0.1:1883 --events /tmp/mqttiumd.events.jsonl
 python -m pip install -r tests/system/requirements.txt
 ```
+
+### Mosquitto's command line
+
+The options of `mosquitto` mean what they mean there; `-h` lists them with this
+broker's own.
+
+| Option | What it does |
+| - | - |
+| `-c PATH`, `--config-file PATH` (or `--config`) | Reads the configuration file |
+| `-p PORT`, `--port PORT` | The port on 127.0.0.1 and ::1, instead of 1883, of a broker whose file names no listener or that has no file; it may be repeated. When the file names a listener the option has no effect, and a warning says so |
+| `-v`, `--verbose` | Every record in the journal, whatever the file's `log_type` (`--event-level audit`) |
+| `-q`, `--quiet` | No journal, whatever the file and `-v` say. The warnings of the start and a refusal to start are still printed |
+| `-d`, `--daemon` | In the background (Linux only): the command ends with status 0 once the configuration is read, before the broker serves; a later refusal is in the journal alone. Standard output and standard error are closed, and a warning says so when the journal goes nowhere else |
+| `--test-config` | Reads and checks the file that `-c` names, starts nothing, and ends with status 0 when the broker would accept it. `check-config PATH` gives the decision on every line |
+| `-h`, `--help`; `--version` | On standard output; nothing starts |
+
+Without a file and without any option of its own, as `mqttiumd`, `mqttiumd -v`
+or `mqttiumd -p 1884`, the broker starts as `mosquitto` does: anonymous
+clients of this machine alone, and a store in memory, which the start says.
+
+### The options of this broker
 
 Five options size and observe the executable (records 0044, 0046, 0051
 and 0066):

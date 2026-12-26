@@ -91,6 +91,8 @@ pub struct Settings {
     /// `log_dest none`: the journal has no destination but those written
     /// after it, neither the file beside the store nor standard error.
     pub log_dest_none: bool,
+    /// `-q`: no journal, whatever its destinations.
+    pub quiet: bool,
     /// `log_timestamp`: every journal record carries `time`, the wall
     /// clock in RFC 3339 UTC; on by default, as in Mosquitto.
     pub log_timestamp: bool,
@@ -136,6 +138,7 @@ impl Default for Settings {
             persistent_client_expiration: None,
             max_keepalive: 0,
             log_dest_none: false,
+            quiet: false,
             log_timestamp: true,
         }
     }
