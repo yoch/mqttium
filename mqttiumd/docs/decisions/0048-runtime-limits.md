@@ -14,6 +14,16 @@ registrations per connection. The derivation rule of this record is unchanged;
 `docs/product-tcp.md` has the current values beside those of the frozen
 profile.
 
+Amended 26 December 2026, by the project owner (the numbers are
+settings). What a broker holds at most, sessions, connections, subscriptions,
+stored and retained messages, Wills and receivers, is set in the configuration
+file. The number of connections may be 1 to 1,000,000. By default it is that
+of the sessions, 4,096, or less if the open files that the system allows, or
+an eighth of the memory, hold fewer: `Limits::new` no longer brings a value to
+a bound of 128 or 4,096. More connections than sessions are never served. What
+derives from the connection limit still does, by the rule below;
+`docs/product-tcp.md` has each setting, its default and its range.
+
 ## Context
 
 Eight records (0022, 0025, 0026, 0029, 0033, 0034, 0035 and 0043) state

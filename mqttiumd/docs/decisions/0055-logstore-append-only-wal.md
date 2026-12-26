@@ -8,6 +8,8 @@ Amended 22 December 2026, by the project owner (the record tags of today, what t
 
 Note (21 December 2026, by the project owner). The formats named in this record are those of its date. Today the SQLite checkpoint is Schema 16 (17 with the access policy) and the log's header is the 44-byte version 2.
 
+Amended 26 December 2026, by the project owner (the formats of today). The SQLite checkpoint is Schema 20 (21 with the access policy) and the log's header is version 3. A file of another version is refused, and left as it is.
+
 ## Context
 
 In `--storage-mode durable`, every group commit executes SQLite B-tree insertions, secondary index updates, WAL page framing, and `synchronous=FULL` fsyncs on SQLite pages. On real single-disk ARM64 storage (`ext4`), SQLite's per-command write amplification caps durable QoS 1 throughput near 2,400–3,400 msg/s regardless of CPU headroom, whereas `--storage-mode volatile` trades away per-commit crash durability for RAM throughput.

@@ -7,7 +7,9 @@ identifier, not by a singleton owner flight; expired sessions are discarded in
 bounded batches. Amended on 19 December 2026 by the project owner: three
 sentences aligned with the lifecycle choice of decision 0069, section 3.
 Amended 23 December 2026, by the project owner (where the evidence of the
-clock's origin is read).
+clock's origin is read). Amended 26 December 2026, by the project owner
+(the broker's one time, across a restart of the machine too; the receipts that
+new work may take).
 Message Expiry, Will, finite-session eviction and general migration are separate.
 
 ## Profile and authority
@@ -80,12 +82,17 @@ is still full.
 ## Time outside the pure core
 
 The product's small safe provider uses Linux CLOCK_BOOTTIME through nix. There
-is no serialized Instant and no UTC-based deletion. Logical ticks are checked
+is no serialized Instant. As long as the broker runs, its time is this clock
+alone: a civil clock that is set, forwards or backwards, moves no deadline.
+Logical ticks are checked
 u64 nanoseconds. Negative/backward readings, mismatched domains, arithmetic
 overflow and invalid durable metadata refuse safely; they never become an
 immediate expiration or an empty inventory.
 
-One durable clock row stores `(domain, boot_tick, logical_progress)`. A
+One durable clock row stores `(domain, boot_tick, civil, logical_progress)`:
+the monotonic clock and its identity, the civil clock read with it, and the
+broker's time at that instant. A civil time of zero says that it was not
+known. A
 recognized domain encodes boot UUID and effective BOOTTIME namespace offset.
 Linux exposes `timens_offsets` for a process only, not for a thread, and it
 holds the offsets of the namespace that the process's first thread gives its
@@ -97,16 +104,48 @@ Missing/unverifiable evidence uses a random process domain and reports why.
 
 Within one domain, logical time is committed progress plus checked boot-tick
 difference. Startup commits its new anchor before temporal cleanup/readiness.
-A changed or unproven domain preserves committed progress and counts no unknown
-downtime; existing logical deadlines stay fixed. This can delay expiry, never
-invent elapsed time. An already detached session retains its deadline across
+Across a changed or unproven domain, logical time advances by what the civil
+clock did since the row was written, if it was known then and is known now,
+and never goes backwards; existing logical deadlines stay fixed. With a civil
+clock that is right, and known to be, at both ends, every deadline falls at
+its second whatever restarted; one that passes during the stop is applied at
+the start. Otherwise the stop is not counted, and deadlines are late by its
+length; after a crash they are also late by the time since the row was last
+written, about 30 s while something can expire, more if the store defers the
+write. They are never early: the error of a clock is never taken for a stop.
+An already detached session retains its deadline across
 all restarts. A finite session attached at crash is detached atomically at the
 first reliable startup observation, since the exact lost-connection time is
 unknown. Repeating the same OpenEpoch does not repeat this transition.
 
+The civil clock is known when it is not before 2026 and one of these holds:
+systemd-timesyncd says that it synchronized it since the machine started (no
+other time service is asked); it changed by half a second or more against the
+monotonic clock while the broker started or ran; the row was written on the
+same monotonic clock and knew it; at the start, a hardware clock agrees with
+it and it is not behind the row, if the row knew its own or the store is new;
+the administrator declares it right (`mqttiumd_clock_trusted`). Once known it
+stays so until the machine restarts, or until the broker does where the
+monotonic clock is not recognized across that. No sign is required: one that
+is absent, unreadable or absurd is no sign.
+
+A start across a changed or unproven domain waits until the civil clock is
+known, if the row knew its own, and no longer than until the machine has been
+up for a time that is a setting, sixty seconds by default
+(`mqttiumd_clock_timeout`). The wait counts as progress of the start and hears
+a stop. A start that cannot count the stop says so, with the reason.
+
+A clean stop writes the row once more, after the last session has ended, if
+the civil clock no longer says what the row says. If the store refuses it, the
+stop goes on.
+
+A clock that is known and yet wrong can still end deadlines early, by the
+error of each such start, added up.
+
 Temporal lifecycle commits coalesce their observed progress into the clock row.
-With finite offline sessions, otherwise-idle maintenance requests a checkpoint
-every30s, with at most one request/reply outstanding. It uses expected-anchor
+With a finite offline session or a stored message that can expire,
+otherwise-idle maintenance requests a checkpoint every30s, with at most one
+request/reply outstanding. It uses expected-anchor
 CAS, absolute results and no operation receipt/history. A stale CAS response
 updates knowledge; it does not reset the checkpoint age unless the returned
 anchor covers the requested observation. No row accumulates per tick or session.
@@ -134,8 +173,9 @@ the queue. Socket, closure, writer
 result and ordinary-input budgets remain independent; an empty/blocked timer
 does not accumulate historical heap entries.
 
-The1024-position receipt window now admits business below512, reserving512
-positions for128 inbound,128 outgoing and up to256 detach/expiry continuations.
+The receipt window and what new work may take of it are those of record 0027:
+4,096 positions, of which 512 are kept for the inbound, outgoing and
+detach/expiry continuations.
 The physical512 control reserve remains unchanged. Resolution and checkpoint
 allocate no receipt; collection keeps its existing bounded maintenance lane.
 Known certain Detach/Expire failure stops observably instead of silently losing

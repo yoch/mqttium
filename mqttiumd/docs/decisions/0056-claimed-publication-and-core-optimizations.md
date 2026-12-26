@@ -4,7 +4,7 @@ Status: **Accepted with amendments** (27 November 2026, by the repository owner 
 
 Amended 22 December 2026, by the project owner (the hash of the exact routes has a secret).
 
-Amended 26 December 2026, by the project owner (a message with RETAIN or an expiry, and a Will, can be claimed with its commit too).
+Amended 26 December 2026, by the project owner (a message with RETAIN or an expiry, and a Will, can be claimed with its commit too; `ScopedMap` removed).
 
 ## Context
 
@@ -32,7 +32,7 @@ In the received exact-delivery pipeline, a single online 1-to-1 QoS 1 publicatio
    - A provisional delivery enters `Phase::InlineClaimPending(op)`, reserving its `OutboundPacketId` (`MPacketReuse`) and window slot while `d.in_flight()` remains `None` (routing `StoreResult` and `Deadline` through `Owner::slots`) and `waiting_to_send()` remains `true` (preserving strict MQTT-4.6.0-1 wire order across pipelined claims).
    - On `StoreResult(Committed(PublicationAdmitted))`, `Owner` transitions the inline delivery to `AwaitPuback` and emits `EmitPublish` in the **same** transition when `draft.effects.count + 1 < MAX_TRANSITION_EFFECTS` and `plan_delivery_emit` returns `Frame` (leaving `Held` and `TooLarge` to `WorkAvailable`). On `RejectedCertain`, the provisional delivery is removed and its `PacketId` and window slot are released. On subscriber session retirement while in flight, the delivery is kept retired (`retired_flights` counted) until the owning `Slot` resolves.
 3. **Pure-Rust `bbtree` / Redis / FlashMQ-inspired data-structure and runtime optimizations**:
-   - `ScopedMap<K, V>` (`crates/mqttiumd-contract/src/scoped_map.rs`, `#![forbid(unsafe_code)]`, `no_std + alloc`) prefix-strips active-scope 32-byte IDs to `u64` local keys with canonical `Ord` merge iteration across hot and cold scopes.
+   - `ScopedMap<K, V>` (`crates/mqttiumd-contract/src/scoped_map.rs`, `#![forbid(unsafe_code)]`, `no_std + alloc`) prefix-strips active-scope 32-byte IDs to `u64` local keys with canonical `Ord` merge iteration across hot and cold scopes. It has since been removed: its last table, the older receipts, moved to the store's `OrderedMap` (ADR 0075). The trait `ScopedKey` stays.
    - Prefix-stripped 88-byte `Answers` in `Owner`, a `FrozenRecipe` that shares the decoded recipe (`Arc<Recipe>`) and encodes its canonical bytes only when a durable medium or a snapshot needs them, single-pass `AdmitPublication::encode_body`, and zero-copy `VolatileStore` operation receipts.
    - Redis-inspired compact structures: inline 8-slot `Receiving` table, `SmallIndexSet` sorted `Vec<usize>`, `u64` bitmask `free_packet_id()`, `pubrec_pending_count` fast skip, 1-slot inline `LaneState` without `Condvar` outside tests, and demand-allocated TLS/read/write buffers (reducing idle footprint from 71.1 KiB → 8.6 KiB plain and 50.2 KiB → 19.7 KiB mTLS per connection).
    - O(1) `Outbox` `ControlCounts` (`u32`) and `Runtime::drain_inputs` dispatch-block gating eliminating the 54 % CPU quadratic spin, plus hash-indexed exact `RouteIndex` (`crates/mqttiumd-core/src/owner/routing.rs`) with exact byte verification. The 64-bit hash is SipHash-1-3 under a secret the runtime draws at each start (`OwnerConfig::filter_key`): a client cannot choose filters that land in one place, and no effect of the core depends on the secret.

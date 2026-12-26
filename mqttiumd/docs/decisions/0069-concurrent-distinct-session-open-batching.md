@@ -1,6 +1,6 @@
 # 0069 — Concurrent distinct-client session open batching
 
-Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; section 3 amended 19 December 2026, by the project owner: the choice of the lifecycle operations to admit, what is guaranteed and how it is done; section 3 amended 21 December 2026, by the project owner: three precisions of how it is done, and the delay of an owed Will read, which has no bound while lifecycle operations overlap; amended 26 December 2026, by the project owner: the read of the Wills waits for no empty lifecycle, which ends that delay, and publications change no bound of what is guaranteed). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
+Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; section 3 amended 19 December 2026, by the project owner: the choice of the lifecycle operations to admit, what is guaranteed and how it is done; section 3 amended 21 December 2026, by the project owner: three precisions of how it is done, and the delay of an owed Will read, which has no bound while lifecycle operations overlap; amended 26 December 2026, by the project owner: the read of the Wills waits for no empty lifecycle, which ends that delay, publications change no bound of what is guaranteed, an operation that finds none of the receipts it may take does not hold those of the other kind, and a message at QoS 0 without RETAIN waits for no lifecycle operation). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
 
 ## Context
 
@@ -53,8 +53,10 @@ opening throughput was capped at one client per `fsync` round-trip.
    - In `writer.rs`, consecutive `ControlRequest::Lifecycle(Effect::Persist)`
      items on the coordinator lane (when `group > 1`, i.e. outside single-step
      test-hook mode) coalesce into one atomic `store.apply_group(&commands)`
-     transaction, preserving per-command `record_applied`, `record_result`, and
-     FIFO `ControlResponse::Lifecycle` ordering.
+     transaction, preserving per-command `record_applied`, `record_result`,
+     and FIFO `ControlResponse::Lifecycle` ordering. A question whether a
+     client still has a Will (`ControlRequest::WillBarrier`) between them does
+     not end the group: it is answered after its commit.
    - `Runtime` tracks out-of-order completions within an active batch in a
      bounded `batch_session_changes` vector alongside `last_session_change`,
      preserving stale-replay fencing across epochs and past batches without
@@ -99,7 +101,9 @@ opening throughput was capped at one client per `fsync` round-trip.
      (`PreconditionFailed`, the Will retried at its deadline), no longer by
      the revision. Any future reader of the route table during a live
      lifecycle must likewise check each target; PUBLISH and SUBSCRIBE
-     admissions need an empty lifecycle, when every answer is applied.
+     admissions need an empty lifecycle, when every answer is applied. A
+     PUBLISH at QoS 0 without RETAIN has no admission: no command of the store
+     carries it, and it waits for no lifecycle operation.
    - **Progress** (the rule chosen from the model). The drain barrier
      (`Owner::set_lifecycle_barrier`, set by the runtime before each
      lifecycle step): nothing joins a live lifecycle while a PUBLISH,
@@ -128,9 +132,10 @@ opening throughput was capped at one client per `fsync` round-trip.
      admitted together onto an empty lifecycle, with any admitted beside
      them before it is empty again.
 
-     Under normal service (the store answers, no subscription change
-     pending, room for the answers, no earlier operation of the same session
-     waiting, no unsettled close of its generation or session ahead of it,
+     Under normal service (the store answers, no subscription change pending,
+     room for the answers, a receipt free for the operation, no earlier
+     operation of the same session waiting, no unsettled close of its
+     generation or session ahead of it,
      no fenced end), counted from the moment the operation is in the
      lifecycle queue (a CONNECT enters it once its Will check has answered
      and its predecessor's close intent is in the lifecycle order):
@@ -167,9 +172,10 @@ opening throughput was capped at one client per `fsync` round-trip.
         timeout is refused.
      6. Within a class, the older goes first: among interactive operations,
         the older CONNECT or intent (a close before the open of the CONNECT
-        waiting for it); among expiries, the one due first. At 12 ends (16 less the 4
-        kept for opens) only eligible opens can join: a younger open then goes
-        before an older close.
+        waiting for it); among expiries, the one due first. Two exceptions. At 12
+        ends (16 less the 4 kept for opens) only eligible opens can join: a younger
+        open then goes before an older close. And an operation that finds none of the
+        receipts it may take is passed over by a younger one of the other kind.
      7. Within the bounds of its exhaustive exploration (3 places, 3
         clients, one or two waiters per class; with unsettled closes,
         parking, connections and a room of 0 to 3, 3 clients to depth 4 and
@@ -216,7 +222,13 @@ opening throughput was capped at one client per `fsync` round-trip.
      - **One decision** (`plan`, the pure function of `runtime/lifecycle_queue.rs`
        explored exhaustively, walked over the real containers by
        `LifecycleQueue::decide`): hold while a subscription change is pending, no
-       answer room, no receipt, no box room or the fenced ends are full; on an empty
+       answer room, no receipt left for any lifecycle operation, no box room or the
+       fenced ends are full; an operation that finds none of the receipts it may
+       take (record 0027) is passed over, and those behind it go on: the closes,
+       Will ends, detachments and expiries past an open, the opens past one of
+       these. An open also finds no receipt when those of the opens hold their bytes
+       (record 0027): it waits for the next collection, and is not refused; on an
+       empty
        lifecycle, hold while a deferred route packet or the page of a Will can be
        retried; on a live one, hold under a barrier,
        at 16 places, beside an exclusive flight, or while the other class has an

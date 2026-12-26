@@ -3,8 +3,10 @@
 Status: **Accepted** (13 December 2026, by the project owner; proposed
 8 December 2026); point 5 amended 13 December 2026, again 19 December 2026
 (what decides a close) and 21 December 2026 (nothing after the first valid DISCONNECT is judged), by the
-project owner; the write budget and the two
-settable bounds stated 19 December 2026, by the project owner. Amends the first rule of
+project owner; the write budget and the two settable bounds stated 19 December
+2026, by the project owner; point 5 (the end of the client's input takes its
+turn) and the write deadline amended 26 December 2026, by the project
+owner. Amends the first rule of
 [ADR 0058](0058-client-disconnect-reasons-and-tls-close-notify.md), section
 "close_notify on an orderly TLS close". Applies to `mqttiumd` (`net.rs`:
 `Incoming::InputEnded`, `Parser::end`, `ConnCore::ended_input_turn`,
@@ -49,7 +51,8 @@ The end of the peer's input is no end of the transport.
    the core, behind every packet it decoded before; a full lane holds it in
    order like any packet. The codes are those the transport used to end
    with: `eof`, `truncated_packet`, `partial_packet_timeout`, `tls_eof`,
-   `tls_close_notify`. After a refused header the end adds no item: the
+   `tls_close_notify`, and `packet_room_needed` (record 0022). After a refused
+   header the end adds no item: the
    refusal already ended the core's reading of packets.
 2. The transport then serves only its output, through the ordinary output
    turn: every reply leaves with its receipt, its write budget and its
@@ -105,7 +108,7 @@ The end of the peer's input is no end of the transport.
    *Amendment (what decides a close).* Every packet that a connection's transport received
    whole before the connection's close is decided counts, in the order received; nothing
    received after that decision does. When the broker decides a close on a failure of the
-   transport, on the end of the client's input, or for one of these reasons of its own: a
+   transport, or for one of these reasons of its own: a
    connection deadline (Keep Alive), the wire progress deadline, the receive look-ahead bound,
    a take-over, the shutdown, a delivery or frame the client cannot accept, a fault in
    attaching a delivery shard; and no close facts are latched yet, it first judges those
@@ -114,10 +117,19 @@ The end of the peer's input is no end of the transport.
    and admits none of them. The first protocol error among them before any valid DISCONNECT decides the close, as a loss;
    otherwise the first valid DISCONNECT decides it, with its own reason, session expiry and Will
    decision; nothing after that DISCONNECT is judged; otherwise the broker's own reason decides. This judgement adds no wait, no
-   timer and no second close decision. It admits no publication, SUBSCRIBE or UNSUBSCRIBE that
-   was still pending: a client that needs certainty about an unacknowledged subscription change
-   must reconcile its desired subscriptions on resume, by issuing fresh requests and checking
-   their acknowledgements.
+   timer and no second close decision. The end of the client's input takes its turn, as a
+   DISCONNECT does: every packet received before it is processed first, as if the client had
+   stayed. They are waited for as long as something moves: one of them is taken, the client
+   takes some of the answers being written, or, for a packet in the line of the core, the head
+   of that line moves. After `mqttiumd_credit_timeout` (5 seconds by default) without any of
+   these, the publications, SUBSCRIBEs and UNSUBSCRIBEs left are given up, and a DISCONNECT
+   behind them still counts. A publication that waits for its window when every place waits
+   for a PUBREL is given up at once, with those at QoS 1 and 2 behind it: no PUBREL can come
+   any more. For the other reasons, a failure of the transport included, the judgement admits
+   no publication, SUBSCRIBE or UNSUBSCRIBE that still waited in the connection. What the core
+   had put aside is processed before the session ends, within the same limit. A client that
+   needs certainty about an unacknowledged subscription change must reconcile its desired
+   subscriptions on resume, by issuing fresh requests and checking their acknowledgements.
 6. **The flush, by a per-transport watermark.** Every frame admitted to a
    transport's output lane, of the coordinator or of a delivery shard,
    whether it asks for a receipt or not (`WriteReport::None`), has a
@@ -165,9 +177,10 @@ the connection when the end is queued.
 - The end taken, frames owed (a reply the same pass queued, a closing
   reply, an acknowledgement, a publication, a delivery shard's frame): the
   closing fallback (`CLOSE_FLUSH_FALLBACK`, 2 s) from the decision; a frame
-  the peer does not read fails sooner at its write budget (`WRITE_TIMEOUT`,
-  250 ms, judged after an attempt that leaves bytes outstanding; a frame the
-  socket takes whole, however late, completes), which closes the connection
+  the peer does not read may fail sooner, 2 s after the last byte the peer
+  took (`SHORT_WRITE_TIMEOUT`, judged after an attempt that leaves bytes
+  outstanding; a frame the socket takes whole, however late, completes), which
+  closes the connection
   under the latched facts; that final attempt neither extends the closing
   fallback nor changes the latched facts.
 - The end queued behind a closing reply (the core no longer reads a closing

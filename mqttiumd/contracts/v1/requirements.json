@@ -132,7 +132,7 @@
     {
       "decision": "0022",
       "path": "docs/decisions/0022-product-tcp-qos2.md",
-      "sha256": "e36756f7b17e81d40f4267f7790a07b05c61cf496a172b9e18cee67aa0301738"
+      "sha256": "8346bb6730087badffd1cb94471000cf5c097746097d6f17d1fe46ad114c060b"
     },
     {
       "decision": "0023",
@@ -142,7 +142,7 @@
     {
       "decision": "0024",
       "path": "docs/decisions/0024-receive-wire-progress.md",
-      "sha256": "f62529a9634cda6a305acb805118b63f378b262300aeee03df0eb8bfcc8d9ef0"
+      "sha256": "ff201ddca5d1e39271a21dc730b613712b7ca3927e5f39c58c1ce324425be4dd"
     },
     {
       "decision": "0025",
@@ -157,7 +157,7 @@
     {
       "decision": "0027",
       "path": "docs/decisions/0027-live-receipt-retirement.md",
-      "sha256": "9b9e95d4c70cd3a51aa02af75e5b3d97581372169bd9ef5d6687705ff4d0d6c5"
+      "sha256": "71cda0c1ef53041fafdcc8e161634b0c64a53d6dc946262ca6693265a1c86ced"
     },
     {
       "decision": "0028",
@@ -167,12 +167,12 @@
     {
       "decision": "0029",
       "path": "docs/decisions/0029-explicit-session-lifecycle.md",
-      "sha256": "34f8cae7294255488e9111c640084295feacfc055039c1e81471b7cbb0c59225"
+      "sha256": "ed498a6664405a2bdfb01876d5e0ab9678fbe4dfae630782500476322ce8460e"
     },
     {
       "decision": "0030",
       "path": "docs/decisions/0030-finite-session-expiry.md",
-      "sha256": "daba9f53e0d3fbfbea90e19a59bb86b61b463ee595962c14ca3253533aa0518b"
+      "sha256": "37570a5a4605f48e6fb10b153f707e107fce7bab72de938c89842cb3d9401b72"
     },
     {
       "decision": "0031",
@@ -182,27 +182,27 @@
     {
       "decision": "0032",
       "path": "docs/decisions/0032-durable-retained.md",
-      "sha256": "8915688d8f6c44c79ad176b8cb522e9596b566983304cb76b293f92834b77937"
+      "sha256": "34e60867fc9f574c2dd93e8cd5b049c831f0e9a589b2e3e5cfcba13d9ec65a32"
     },
     {
       "decision": "0033",
       "path": "docs/decisions/0033-message-expiry.md",
-      "sha256": "a9327913722e031c163843c43b864157bfeb7bb383d6546b7cba2571d9fa6eb9"
+      "sha256": "3e576ac2fa45d2bd077e0d05ff246820c7d07175e2cc549c0b18042ade036e70"
     },
     {
       "decision": "0034",
       "path": "docs/decisions/0034-durable-will.md",
-      "sha256": "249bc0e9e67218c404113a61752de6acb5c1f859d8f98f06458ae99ff380637b"
+      "sha256": "df1e535c3601b5c041cd23aaeccd8a5ed0fc088aa23270137988188c71047a0a"
     },
     {
       "decision": "0035",
       "path": "docs/decisions/0035-private-mtls-profile.md",
-      "sha256": "e737c94c7d536afb70b6a3faac222d79fdc7d1c4a4fc222b593ea233a6f152c8"
+      "sha256": "acd11a38d08f9d55ec6865e1500d116a581e23acd815b049175918d8979e5bc1"
     },
     {
       "decision": "0036",
       "path": "docs/decisions/0036-offline-monotone-policy.md",
-      "sha256": "ae0a2118e47d60651da15eba8aea0e460b638e186ac8d3f62c48192fcc577768"
+      "sha256": "e9cdf5a4c52e2e8d9e909cc18bd4862f7899d6016cc6733cf6e89c290e2f4e06"
     },
     {
       "decision": "0037",
@@ -212,7 +212,7 @@
     {
       "decision": "0038",
       "path": "docs/decisions/0038-mqtt311-wire-profile.md",
-      "sha256": "6d2aa3866519b86355ef43f32120f11e312e8e424c5a0d548b7c9dcf1ecafc3a"
+      "sha256": "213020d2657ccb28bc3b7aff896b8ca512d5d2e01807a7398a6cc14fe042a711"
     },
     {
       "decision": "0039",
@@ -242,7 +242,7 @@
     {
       "decision": "0044",
       "path": "docs/decisions/0044-reactor-runtime-and-evidence-tiers.md",
-      "sha256": "b757d1ccf6829c24ccc5ea7aaee45f2bb43a0f883e96083ed95ca92033b06a75"
+      "sha256": "2204e1fc572eadfa6592eb5d3076e0af5368637d9c47580d85a2bb387ca0c12c"
     },
     {
       "decision": "0045",
@@ -252,7 +252,7 @@
     {
       "decision": "0046",
       "path": "docs/decisions/0046-input-backpressure.md",
-      "sha256": "39035f45cb71deb84589bbc79190d68f27fdac5c33ab882bb1f006ee5907e864"
+      "sha256": "9244d69f5fd4e4c97f2618e836fc33940d7508dcd1862efd6de951bec0efcd26"
     },
     {
       "decision": "0047",
@@ -262,7 +262,7 @@
     {
       "decision": "0048",
       "path": "docs/decisions/0048-runtime-limits.md",
-      "sha256": "59afb7349df7c7276ecef532f59f7ec02d3816ce51bfb877a7d733a25b1f4975"
+      "sha256": "e9255f9a4896c635289f654512f48c93809a37cc3c43908f99a98efebd5edb98"
     },
     {
       "decision": "0049",
@@ -277,7 +277,7 @@
     {
       "decision": "0051",
       "path": "docs/decisions/0051-core-scaling-indexed-routing-and-credits.md",
-      "sha256": "f2319eb54f6e6fdec1a874e317e36d483ff9cb31c1be7a7e7d9c778caee13f75"
+      "sha256": "96471c444f3eb2e399c46146915e8b6aefcaeb56de18e3a0e473643613aa8bd0"
     },
     {
       "decision": "0052",
@@ -287,27 +287,27 @@
     {
       "decision": "0053",
       "path": "docs/decisions/0053-publish-properties.md",
-      "sha256": "ebc7ade8162ad03c610e0a605af7fcceacbe22abfe52fa5743f9a4bd5642266c"
+      "sha256": "d05502749a92e02e2f493e44d0a1635c7abc7d63c48a662093fb528b725d34c5"
     },
     {
       "decision": "0054",
       "path": "docs/decisions/0054-mosquitto-config-subset.md",
-      "sha256": "3c8fa330c1fdc80f07709ce49d3055c6b869496676d4a0f2fb10ba61c495d95f"
+      "sha256": "1b95137b18ec8a03779412481bda845c10b70d3e74d9d7969403e84ffcf87e31"
     },
     {
       "decision": "0055",
       "path": "docs/decisions/0055-logstore-append-only-wal.md",
-      "sha256": "4d39b2b1892e2dc66bf111ce34527841373f502ab7fa044fefc30ba34f2d6d8d"
+      "sha256": "7049e1af8032140d3e0faff4987f96eec319902a59d326ef3e234dfac1d8c017"
     },
     {
       "decision": "0056",
       "path": "docs/decisions/0056-claimed-publication-and-core-optimizations.md",
-      "sha256": "7295ee567822337d7e68efa0390c45a617014d8820c923fc7f33eb5811f5b40f"
+      "sha256": "12b2e89bb39ba01abc9fdc0968ebd1f53b70b67383a5c9507e00ef6f1ec19428"
     },
     {
       "decision": "0057",
       "path": "docs/decisions/0057-flatmap-direct-volatile-and-zero-alloc-framing.md",
-      "sha256": "08d1ca66df51e581cc0866b00e0ad51e8a156fc2fba3c9b29cf8a883caab12ae"
+      "sha256": "c5a5250119286e694089f29148f1eee6adabbfc3c263441c8a2aa8263d53cf82"
     },
     {
       "decision": "0058",
@@ -327,7 +327,7 @@
     {
       "decision": "0061",
       "path": "docs/decisions/0061-session-exchange-bound.md",
-      "sha256": "71dd0116d6a4bfc4defd3762a10007dd19ded2d5ade810ac3fe5d041339cf855"
+      "sha256": "0b3718d3312eab1a9aa10f02366559ee335c738df36004eb93e1d4c3675c3ebf"
     },
     {
       "decision": "0062",
@@ -337,7 +337,7 @@
     {
       "decision": "0063",
       "path": "docs/decisions/0063-qos0-paced-per-connection.md",
-      "sha256": "874ea749abcfb755e91317d44a43611441cfc78080a698299fedfa5b7e9a0073"
+      "sha256": "91c11a60dcc81c08df8129633299f1113e6587e8a17851336b04b13d04050261"
     },
     {
       "decision": "0064",
@@ -352,7 +352,7 @@
     {
       "decision": "0069",
       "path": "docs/decisions/0069-concurrent-distinct-session-open-batching.md",
-      "sha256": "6004a4158f01f83e88f22bb8c88a135a0a2627fe8e7a26ac6f754ea684450043"
+      "sha256": "78572688d2922a8f72bc2df3bbff81cd473f41b1c9fc793d0d08872ac9a1f847"
     },
     {
       "decision": "0070",
@@ -362,7 +362,7 @@
     {
       "decision": "0071",
       "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
-      "sha256": "43412056a94847963e0526603fe2011e9123f5e05e4b4e12584ecde6515e4d9d"
+      "sha256": "22ebc739a7f30714f7b39efc6c25266aa9e23f43a2e2cb1978846f5aa1ccf582"
     },
     {
       "decision": "0072",
@@ -382,17 +382,17 @@
     {
       "decision": "0075",
       "path": "docs/decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md",
-      "sha256": "3478d955a6ce86bef2e7e53009407c4aa126c8bb62c7b6238bd59fc7e73bfc24"
+      "sha256": "784df3e56f88a8670dc506f3dc5fbe782bc9bc22234a2b61b8be693e8beb3f83"
     },
     {
       "decision": "0076",
       "path": "docs/decisions/0076-half-closed-transport.md",
-      "sha256": "cca2b8be2321a8d267113e84431c2b3941eeba6c9940ab8f5a2199ae860ed939"
+      "sha256": "2276ffae857690b56c8e604603d2fde4913bec0450d70b1a8fea20acabf90537"
     },
     {
       "decision": "0077",
       "path": "docs/decisions/0077-ready-single-owner-and-resolve-command-kind.md",
-      "sha256": "84c1c704b1555a3a2e7fa3ca372d4856f4dc42ac41923006f162149a2f1395ce"
+      "sha256": "1c0ffc8636917db23b1cc771d80a71f5852dbe56f34e37f650856c76b6c6e039"
     },
     {
       "decision": "0078",
@@ -407,7 +407,7 @@
     {
       "decision": "0080",
       "path": "docs/decisions/0080-session-owner-will-qos-and-revocation-in-the-stores.md",
-      "sha256": "30fd7f3eaec39876fcb39992baf2da0f6acdc39e2575c0e8803c33164d284b0f"
+      "sha256": "9e2eb61aee5d580f5fae6d66e56907af0c090a91cad7b94f6904dc5dda77ad58"
     },
     {
       "decision": "0081",
@@ -417,7 +417,7 @@
     {
       "decision": "0082",
       "path": "docs/decisions/0082-tls-handshake-budget-backlog.md",
-      "sha256": "83aa8656883f95b9e299d9c62186e027dfc462ec04c867983ba1855fc8ec5cb3"
+      "sha256": "f90dbb75f645db8dd1021ffbd66ab5fa98aff657ead670f2ed62b8274451d2c7"
     },
     {
       "decision": "0083",

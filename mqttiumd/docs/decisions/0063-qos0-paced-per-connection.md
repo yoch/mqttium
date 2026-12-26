@@ -13,7 +13,8 @@ order. The packet format, durable representation and QoS 0 handshake are
 unchanged. The requirement register includes this decision.
 
 Amended 26 December 2026, by the project owner (the owner asks how far the output
-has gone, and no report says that a live message has left).
+has gone, and no report says that a live message has left; which messages are lost
+when a client does not keep up, and the window in bytes).
 
 ## Context
 
@@ -46,6 +47,18 @@ QoS 0 frames emitted and not yet written, failed or refused. The output
 queue of a connection grows to 256 places (`net::OUTPUT_SLOTS`), so
 thirty-two stay for acknowledgements and QoS 1 and 2 publications.
 
+A connection has at most 256 KiB of volatile QoS 0 messages being written, and
+the message that passes them. When it was given as much as its limit, and the
+system has taken it all while others waited for it, it may have twice as much.
+What goes past 256 KiB each stays, for all connections together, within half
+of the QoS 0 part of `mqttiumd_transit_messages_limit` (with delivery shards,
+of the share of the shard). One connection gets no more of it than it leaves
+to the others: a quarter of the part if it is alone. Each connection may pass
+these limits by one message. It is back at 256 KiB when nothing is left for
+it. For a client that stops reading, the broker has at most 256 KiB and one
+message more being written than what the system keeps for it: together, about
+twice what the system keeps.
+
 The sizes come from a measurement (report 0038). The ends of writes reach
 the owner once in a turn of the runtime, and one publisher adds up to
 thirty-two publications in a turn. A window of thirty-two on a queue of
@@ -74,22 +87,35 @@ be several times what a turn adds.
 
 ### What still drops, and with which reason
 
-- A connection keeps at most `QOS0_PARKED` = 1,024 deliveries waiting. Past
-  it the newest is dropped with `output_saturated`; those that wait keep
-  their place.
-- Deliveries that wait never hold more than half of the volatile queue or
-  of its payload, whatever the number of connections: the publications of
-  clients whose subscribers read are not refused for those that do not.
-- A whole fan-out that does not fit the volatile queue is dropped with
-  `capacity_exceeded`, as before.
-- A subscriber that does not read is closed by the 250 ms write budget of
-  its oldest unfinished write, judged after an attempt that leaves bytes
-  outstanding, as before; a write its socket takes whole, however late,
-  completes. What waited for it ends with
+- A connection keeps at most `QOS0_PARKED` = 1,024 deliveries waiting. Past it
+  the oldest is dropped with `output_saturated`; the others keep their order.
+- Deliveries that wait may fill the volatile queue. When a message has no room
+  there, those that wait at the connections that hold the most are dropped
+  with `output_saturated`, the oldest of each first, until it has some. A
+  message asks them for half of the queue at most, or for the place of one
+  receiver if that is more, and up to a sixteenth of the queue leaves with it.
+  So the publications of clients whose subscribers read are not refused for
+  those that do not.
+- When that does not make enough room, because what is being written fills the
+  volatile queue or because the message has very many receivers, it reaches
+  the receivers it has room for and is lost for the others, with
+  `capacity_exceeded`. A connection that takes and sends less than 1 KiB in 2
+  s while messages are lost for want of room is ended (`write_room_needed`,
+  record 0022).
+- A subscriber that does not read is closed by the write deadline of record
+  0022: after 60 seconds by default without a byte taken, or sooner when
+  others need the memory it holds; a write its socket takes whole, however
+  late, completes. What waited for it ends with
   `connection_closed`.
 - The runtime may drop an ordinary live QoS 0 frame when other kinds of
   traffic fill the output queue. The retained replay required on a new
   subscription follows the rule below.
+
+- A connection also keeps its deliveries waiting while the store holds a
+  message published at QoS 0 for its session (record 0026). The same bounds
+  apply: the wait does not end because the queue is full.
+- The payload of a message is charged once to the volatile queue, whatever the
+  number of its receivers: they share its bytes.
 
 ### Consumed deliveries
 
@@ -104,8 +130,9 @@ the output of a subscriber, up to a bound).
 
 ## Consequences
 
-- A connection can have 224 volatile QoS 0 frames outstanding and 1,024
-  waiting. The aggregate fanout and payload budgets still apply. Report
+- A connection can have 224 volatile QoS 0 frames outstanding, within the
+  bytes said above, and 1,024 waiting. The aggregate fanout and payload
+  budgets still apply. Report
   0038 records the bursts observed within those limits.
 - In the six shapes report 0038 measured, nothing was lost and the rate is
   that of the broker before this record or higher.
@@ -113,8 +140,9 @@ the output of a subscriber, up to a bound).
   where it had 64, until its write deadline closes it. The queue is
   allocated when it is used: an idle connection costs what it did.
 - The readiness event reports `output_slots` 256.
-- Connections that do not read can hold up to half of the volatile queue
-  until their write deadline closes them; they held nothing before.
+- Connections that do not read can hold the volatile queue until a message of
+  another needs the room, and for about 2 s then. Those that take 1 KiB or
+  more every 2 s keep theirs: the messages lost meanwhile are counted.
 - The compatibility scenario `publish/burst-qos0-v4` compares its count
   again.
 

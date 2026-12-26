@@ -9,9 +9,10 @@ Amended by 0058 (accepted): every client DISCONNECT whose reason code is not
 0x00 leads to Pending publication, not only DISCONNECT4.
 Amended 23 December 2026, by the project owner (the message of a Will takes
 the place its Will had; see "Capacity and progress").
-Amended 26 December 2026, by the project owner (a Will goes to the store with the
-publications, and one of unknown outcome holds its own client and
-the readers it was claimed for; see "Capacity and progress").
+Amended 26 December 2026, by the project owner (a Will goes to the store
+with the publications, and one of unknown outcome holds its own client and the
+readers it was claimed for; the limits are settings; see "Capacity and
+progress").
 Amended by 0037. The zero-delay QoS 1 Will supports both Retain values. Size
 durable intentions and their payloads independently of the number of
 connected transports. Record 0048 states the capacities of the runtime and
@@ -110,10 +111,14 @@ had.** It replaces the separate reserve of Will bytes of this section, as
 raised by record 0051, and what the section says of a Will refused for message
 capacity.
 
-The stored messages have one limit in bytes and one in number, one for each
-receiver. Of each, seven eighths are for the ordinary messages and an eighth
-for the Wills, armed or pending. A Will counts its payload, its topic and
-1,024 bytes, and one in number.
+The stored messages have one limit in bytes (eight ninths of
+`mqttiumd_stored_messages_limit`; the last ninth is set apart for the retained
+messages that are replaced while a new subscriber has yet to receive them) and
+one in number (`mqttiumd_max_stored_messages`), one for each receiver. Of
+each, seven eighths are for the ordinary messages and an eighth
+for the Wills, armed or pending. A Will counts its payload (65,535 bytes at
+most), its topic, the ClientID and the user of its client, and 1,024 bytes,
+and one in number.
 
 | Command | Compared with |
 | - | - |
@@ -152,13 +157,16 @@ stopped all the others.
 
 What follows from it:
 - The number of Wills a store keeps, armed or pending, has a limit of its own
-  (1,024 today), beside their eighth of the bytes and their eighth of the
-  number of messages. The lowest of the three decides.
+  (`mqttiumd_max_wills`: by default one for each client that
+  `global_max_clients` allows, 4,096 at least, and never more than an eighth
+  of `mqttiumd_max_stored_messages`), beside their eighth of the bytes and
+  their eighth of the number of messages. The lowest of the three decides.
 - While the store stays full, the messages of Wills that no receiver has
   acknowledged use the last eighth. Once it is used up, a CONNECT with a Will
   is refused as said above. A CONNECT without a Will is accepted, and the
   client that returns so empties its queue.
 - A CONNECT still waits behind its Will in three cases: the retained inventory
-  has no room for it; it has more than 1,024 receivers; or it has several
+  has no room for it; it has more receivers than `mqttiumd_max_receivers`
+  allows (1,024 at most); or it has several
   absent receivers and the last eighth has no room for the 256 bytes, and the
   one in number, of each after the first.

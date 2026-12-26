@@ -3,8 +3,8 @@
 Status: **Accepted** (21 November 2026, by the repository owner).
 
 Amended 26 December 2026, by the project owner (a retained QoS0 message
-goes to the connected sessions from memory; what the store keeps when it
-lacks room).
+goes to the connected sessions from memory; what the store keeps when it lacks
+room; several retained QoS0 operations at once).
 
 ## Decision
 
@@ -39,8 +39,13 @@ The mutation, these obligations and the receipt commit atomically, in each
 of these cases; unknown outcomes retain the exact operation and canonical
 bytes.
 
-One retained QoS0 operation (at most32768payload bytes and16targets) may be
-held by the owner while uncertain; no second such operation is admitted then.
+The owner gives the store at once as many retained QoS0 operations as one
+commit takes (64 with `durable`, 256 with `log` and `volatile`), and holds 256
+at most with the fenced ones that it keeps; at most half of the commands the
+store is given at once are theirs. What they carry has one quarter of the room
+of the messages being accepted; the publications at QoS 1 and 2 have the three
+others, so that a fenced one, which is kept until its second issue, holds none
+of them back. None waits for the answer of another, whatever its outcome.
 Replay uses at most256metadata plans and existing eight-item work pages.
 
 Inventory: 32 exact topics, 1 MiB current retained bytes; existing 4 MiB payload,
