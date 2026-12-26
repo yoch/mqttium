@@ -2194,6 +2194,7 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "stderr" => Some(Target::Stderr),
                 // The facility is resolved once the whole file is read.
                 "syslog" => Some(Target::syslog(FACILITY_DAEMON)),
+                "topic" => Some(Target::Topic),
                 _ => None,
             };
             if kind == "file" && !target.is_empty() {
@@ -2215,9 +2216,12 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     line_no,
                     directive,
                     DirectiveStatus::Translated,
-                    format!(
-                        "JSONL journal records to {kind}, through a bounded queue that never waits for a reader (records it cannot hold are dropped, counted and announced)"
-                    ),
+                    if kind == "topic" {
+                        "journal records on the topics $SYS/broker/log/E, W, N and I, at QoS 0, for the clients that subscribe to them: what happens to the broker and its clients, without a record for each message whatever log_type says".to_owned()
+                    } else {
+                        format!("JSONL journal records to {kind}, through a bounded queue that never waits for a reader (records it cannot hold are dropped, counted and announced)")
+                    },
+
                 );
             } else if kind == "none" && target.is_empty() {
                 // As Mosquitto: the destinations written before it are
@@ -2239,7 +2243,7 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     directive,
                     DirectiveStatus::Blocking,
                     format!(
-                        "log_dest `{rest}` is unsupported (supported: file PATH, stdout, stderr, syslog, none)"
+                        "log_dest `{rest}` is unsupported (supported: file PATH, stdout, stderr, syslog, topic, none)"
                     ),
                 );
             }
@@ -4415,7 +4419,7 @@ log_dest file ./events.jsonl
             "max_packet_size 19",
             "max_packet_size 2000000",
             "message_size_limit 2000000",
-            "log_dest topic",
+            "log_dest dlt",
             "max_inflight_messages 70000",
             // Mosquitto bounds queued bytes; this version does not.
             "max_queued_bytes 1",

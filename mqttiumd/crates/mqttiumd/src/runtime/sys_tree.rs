@@ -8,10 +8,16 @@
 //! them; a new subscription is given the values as they were last read, with
 //! RETAIN 1. While nobody subscribes, the broker does not wake for them: they
 //! are read by the first pass after their time.
+//!
+//! The records of the journal are published in the same way, each once, for the
+//! clients that subscribe to them as it is written (`log_dest topic`).
 use super::wait_bound::{DeadlineSource, OwedInstant};
 use super::{Failure, Runtime, event_failure};
 use crate::codec::Packet;
+use crate::events::sink::{self, ForTopics, QUEUE_LINES};
+use crate::events::{Events, LocalTallies};
 use crate::net::Traffic;
+use crate::wake::Wake;
 use crate::writer::StoredMessages;
 use mqttiumd_contract::packet::{InboundPacket, SharedBytes};
 use mqttiumd_contract::pubsub::{LiveOrigin, Qos0DropReason, Qos0Origin};
@@ -145,6 +151,22 @@ impl Load {
     }
 }
 
+/// `message`, unless its receivers are too many: nobody is given it then, and
+/// the journal counts them.
+fn allowed(
+    message: Result<Option<DelegatedQos0Batch>, u32>,
+    events: &Events,
+    tallies: &LocalTallies,
+) -> Result<Option<DelegatedQos0Batch>, Failure> {
+    message.or_else(|receivers| {
+        let origin = Qos0Origin::Live(LiveOrigin::Broker { present: false });
+        let events = events.counted(tallies);
+        let counted =
+            events.qos0_dropped(origin, None, receivers, Qos0DropReason::CapacityExceeded);
+        counted.map(|()| None).map_err(event_failure)
+    })
+}
+
 /// A topic, with its value as it was last read.
 struct Topic {
     name: SharedBytes,
@@ -173,6 +195,21 @@ pub(crate) struct SysTree {
     topics: BTreeMap<String, Topic>,
     /// The messages that go to the clients, in order.
     leaving: VecDeque<DelegatedQos0Batch>,
+    /// The records of `log_dest topic`.
+    log: Option<ForTopics>,
+}
+
+/// How many records of the journal are published in one pass.
+const RECORDS: usize = 64;
+
+/// Mosquitto's topic for a record of this severity.
+fn topic_of(severity: u8) -> &'static str {
+    match severity {
+        sink::SEVERITY_ERROR => "$SYS/broker/log/E",
+        sink::SEVERITY_WARNING => "$SYS/broker/log/W",
+        sink::SEVERITY_NOTICE => "$SYS/broker/log/N",
+        _ => "$SYS/broker/log/I",
+    }
 }
 
 impl SysTree {
@@ -191,7 +228,18 @@ impl SysTree {
             loads: [Load::default(); FLOWS],
             topics: BTreeMap::new(),
             leaving: VecDeque::new(),
+            log: None,
         }
+    }
+
+    /// The same, with the records of `log_dest topic` if there is one. `wake`
+    /// is that of the coordinator.
+    pub(crate) fn with_log(mut self, log: Option<ForTopics>, wake: &Wake) -> Self {
+        if let Some(log) = &log {
+            log.some.install(wake);
+        }
+        self.log = log;
+        self
     }
 
     /// Tests: `time` has passed since the last reading.
@@ -266,7 +314,38 @@ impl Runtime<'_> {
             self.read_sys_topics(now)?;
             self.give_sys_messages()?;
         }
+        let waits = !self.sys.leaving.is_empty() && self.owner.broker_subscriptions() != 0;
+        if !waits && self.sys.log.as_ref().is_some_and(|log| log.some.take()) {
+            self.publish_records()?;
+        }
         Ok(())
+    }
+
+    /// The records written since the last pass go to the clients that read
+    /// their topics; without one, they are for nobody.
+    #[cold]
+    fn publish_records(&mut self) -> Result<(), Failure> {
+        let Some(log) = &self.sys.log else {
+            return Ok(());
+        };
+        let read = self.owner.broker_subscriptions() != 0;
+        let most = if read { RECORDS } else { QUEUE_LINES };
+        let mut published = 0;
+        for record in log.lines.try_iter().take(most) {
+            published += 1;
+            if read {
+                let line = record.line.strip_suffix(b"\n").unwrap_or(&record.line);
+                let line = SharedBytes::copy_from(line, line.len()).expect("its own length");
+                let message =
+                    (self.owner).broker_message(&shared(topic_of(record.severity)), &line);
+                let message = allowed(message, &self.events, &self.local_tallies)?;
+                self.sys.leaving.extend(message);
+            }
+        }
+        if published == most {
+            log.some.raise();
+        }
+        self.give_sys_messages()
     }
 
     /// When the wait has to end for `sys_topics_at`: only while somebody
@@ -299,18 +378,9 @@ impl Runtime<'_> {
             if !std::mem::take(&mut topic.changed) {
                 continue;
             }
-            match self.owner.broker_message(&topic.name, &topic.text) {
-                Ok(message) => self.sys.leaving.extend(message),
-                Err(receivers) => (self.events)
-                    .counted(&self.local_tallies)
-                    .qos0_dropped(
-                        Qos0Origin::Live(LiveOrigin::Broker { present: false }),
-                        None,
-                        receivers,
-                        Qos0DropReason::CapacityExceeded,
-                    )
-                    .map_err(event_failure)?,
-            }
+            let message = self.owner.broker_message(&topic.name, &topic.text);
+            let message = allowed(message, &self.events, &self.local_tallies)?;
+            self.sys.leaving.extend(message);
         }
         Ok(())
     }

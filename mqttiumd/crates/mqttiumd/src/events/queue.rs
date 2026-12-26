@@ -424,7 +424,7 @@ impl Outputs {
     fn offer_or_stderr(&self, log: &mut Log, kind: &str, line: &[u8]) {
         offer(&self.sinks, kind, line);
         #[cfg(not(all(loom, test)))]
-        if self.sinks.is_empty() && log.stderr.is_none() {
+        if self.sinks.iter().all(sink::Sink::is_for_topics) && log.stderr.is_none() {
             log.stderr = sink::Sink::spawn(sink::Target::Stderr).ok();
         }
         if let Some(stderr) = &log.stderr {

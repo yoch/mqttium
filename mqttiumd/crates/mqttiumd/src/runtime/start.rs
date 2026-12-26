@@ -3359,11 +3359,13 @@ pub(super) fn runtime_on_boot<'a>(
         .collect();
     let ready_peers = net::ReadyQueue::new();
     ready_peers.live.count_in(events.frames_written());
+    let sys = super::sys_tree::SysTree::new(limits.settings.sys_interval, crate::mono::now())
+        .with_log(events.take_for_topics(), &wake);
     Ok(Runtime {
         progress: 0,
         wake,
         counters_due: super::wait_bound::OwedInstant::NONE,
-        sys: super::sys_tree::SysTree::new(limits.settings.sys_interval, crate::mono::now()),
+        sys,
         manager: ServiceManager::default(),
         alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),

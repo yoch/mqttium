@@ -26,7 +26,7 @@ pub(crate) use queue::QUEUE_BYTES;
 use queue::{Others, Queue, Writer, Writing};
 use segment::Segment;
 pub(crate) use shorten::insert_text;
-use sink::{Sink, Target};
+use sink::{ForTopics, Sink, Target};
 pub(crate) use wall_time::day;
 
 /// Where a run's records go: a file, the sinks of `log_dest`, or both.
@@ -212,6 +212,12 @@ const OPS_KINDS: &[&str] = &[
     "will_capabilities",
     "will_deferred",
 ];
+
+/// Whether the records of `kind` tell the broker's life: those of
+/// [`Level::Ops`], without the counts of the others.
+fn is_of_the_broker(kind: &str) -> bool {
+    kind != "counters" && OPS_KINDS.binary_search(&kind).is_ok()
+}
 
 /// Distinct suppressed kinds a `counters` record can carry.
 const MAX_TALLIES: usize = 96;
@@ -741,6 +747,8 @@ impl Clock {
 struct Outputs {
     file: Option<Arc<JournalFile>>,
     sinks: Vec<Sink>,
+    /// Until the coordinator takes it (`log_dest topic`).
+    for_topics: Mutex<Option<ForTopics>>,
     /// The last sequence of a journal without a file.
     seq: AtomicU64,
     /// Without a file and with the clock on: the sequence and the clock are
@@ -1241,17 +1249,32 @@ impl Events {
                 log.queue_bytes = journal.queue_bytes;
                 log
             });
-        let sinks = journal
-            .effective_sinks()
-            .into_iter()
-            .map(Sink::spawn)
-            .collect::<io::Result<Vec<_>>>()?;
+        let (mut sinks, mut for_topics) = (Vec::new(), None);
+        for target in journal.effective_sinks() {
+            sinks.push(if target == Target::Topic {
+                let (sink, lines) = Sink::for_topics();
+                for_topics = Some(lines);
+                sink
+            } else {
+                Sink::spawn(target)?
+            });
+        }
         let clock = if journal.timestamps {
             Clock::System
         } else {
             Clock::Off
         };
-        Self::from_outputs(file, sinks, level, clock).writing()
+        let events = Self::from_outputs(file, sinks, level, clock);
+        *(events.out.for_topics.lock()).unwrap_or_else(std::sync::PoisonError::into_inner) =
+            for_topics;
+        events.writing()
+    }
+
+    /// The records of `log_dest topic`, for the one who publishes them.
+    pub(crate) fn take_for_topics(&self) -> Option<ForTopics> {
+        let mut for_topics =
+            (self.out.for_topics.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        for_topics.take()
     }
 
     fn from_outputs(file: Option<Log>, sinks: Vec<Sink>, level: Level, clock: Clock) -> Self {
@@ -1271,6 +1294,7 @@ impl Events {
             out: Arc::new(Outputs {
                 file,
                 sinks,
+                for_topics: Mutex::new(None),
                 seq: AtomicU64::new(0),
                 stamp: Mutex::new(()),
                 clock,
@@ -1614,9 +1638,9 @@ impl Events {
     /// A journal without a file: the record takes the next sequence and its
     /// time, under a lock held for these two reads alone, and is formatted
     /// into a line of its own, which the sinks take. A journal with no
-    /// output at all (`log_dest none`) writes nothing.
+    /// output for its `kind` (`log_dest none`) writes nothing.
     fn write_to_sinks(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
-        if self.out.sinks.is_empty() {
+        if !self.out.sinks.iter().any(|sink| sink.takes(kind)) {
             return Ok(());
         }
         let next = || {
@@ -1645,10 +1669,12 @@ impl Events {
             .sinks
             .split_last()
             .ok_or_else(|| io::Error::other("journal without output"))?;
-        for sink in others {
+        for sink in others.iter().filter(|sink| sink.takes(kind)) {
             sink.offer(severity, line.clone());
         }
-        last.offer(severity, line);
+        if last.takes(kind) {
+            last.offer(severity, line);
+        }
         Ok(())
     }
 }
@@ -1829,7 +1855,7 @@ fn offer(sinks: &[Sink], kind: &str, line: &[u8]) {
         return;
     }
     let severity = sink::severity(kind);
-    for sink in sinks {
+    for sink in sinks.iter().filter(|sink| sink.takes(kind)) {
         sink.offer(severity, line.to_vec());
     }
 }

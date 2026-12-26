@@ -121,11 +121,17 @@ impl Client {
         self.stream.peek(&mut first[..1]).ok()?;
         self.stream.set_read_timeout(Some(PATIENCE)).unwrap();
         self.stream.read_exact(&mut first).unwrap();
-        assert!(first[1] < 128, "a short packet");
-        let mut body = vec![0; usize::from(first[1])];
+        let (mut length, mut head) = (usize::from(first[1] & 127), 2);
+        if first[1] >= 128 {
+            let mut more = [0];
+            self.stream.read_exact(&mut more).unwrap();
+            assert!(more[0] < 128, "at most 16 KiB");
+            (length, head) = (length + usize::from(more[0]) * 128, 3);
+        }
+        let mut body = vec![0; length];
         self.stream.read_exact(&mut body).unwrap();
         self.read[0] += 1;
-        self.read[1] += 2 + body.len() as u64;
+        self.read[1] += head + body.len() as u64;
         Some((first[0], body))
     }
 
@@ -268,4 +274,39 @@ fn a_broker_without_an_interval_has_no_topics() {
     let mut reader = Client::connect(broker.addr, "reader");
     reader.subscribe("$SYS/#");
     assert_eq!(reader.packet(Duration::from_millis(500)), None);
+}
+
+/// `log_dest topic`: a client reads on its topic each record of the broker's
+/// life, as the file has it, and none for the messages sent, its own among them:
+/// it would be sent them without end.
+#[test]
+fn the_records_of_the_journal_are_published() {
+    for shards in ["", "mqttiumd_delivery_shards 1\n"] {
+        let dir = Dir::new(if shards.is_empty() {
+            "log"
+        } else {
+            "log-shards"
+        });
+        let settings = format!("log_dest topic\nlog_type all\nsys_interval 0\n{shards}");
+        let broker = Broker::start(&dir.0, &settings, &[]);
+        let mut watcher = Client::connect(broker.addr, "watcher");
+        watcher.subscribe("$SYS/broker/log/#");
+        drop(Client::connect(broker.addr, "visitor"));
+        let mut read = Vec::new();
+        while let Some((retain, topic, line)) = watcher.value(Duration::from_secs(2)) {
+            assert!(!retain, "{line}");
+            assert!(read.len() < 100, "without end: {line}");
+            read.push((topic, line));
+        }
+        let file = std::fs::read_to_string(dir.0.join("events.jsonl")).unwrap();
+        for kind in ["connection_opened", "connection_closed"] {
+            let of_kind = format!("\"kind\":\"{kind}\"");
+            let known =
+                (read.iter()).any(|(topic, line)| topic == "log/I" && line.contains(&of_kind));
+            assert!(known, "{kind}: {read:?}");
+        }
+        for (_, line) in &read {
+            assert!(file.lines().any(|filed| filed == line), "{line}");
+        }
+    }
 }

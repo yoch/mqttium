@@ -1516,6 +1516,18 @@ publish on them. The access rules say who reads them, as for any topic; a rule
 for `#` does not include them, one for `$SYS/#` does. Without an access file,
 every client may read them.
 
+With `log_dest topic`, the records of the event journal are published too, each
+once, as the JSON line that the other destinations get, for the clients that
+subscribe to them at that moment: on `$SYS/broker/log/E` those of a fault, on `W`
+those of a refusal, a failure or a loss, on `N` those of the start and the stop,
+on `I` the others. They tell what happens to the broker and to its clients.
+Whatever `log_type` says, there is no record for each message there, nor the
+`counters` record: one sent to a client that reads these topics would make
+another. They name clients, users and addresses: where not every client may know
+them, an access file must keep `$SYS/broker/log/#` for those who may. A broker
+whose only destination is `topic` keeps its journal nowhere, and what happens
+while nobody subscribes is lost.
+
 ## Durable obligations delivered at QoS 0
 
 QoS 1/2 admissions atomically include all recipient obligations at QoS 1 and 2,
