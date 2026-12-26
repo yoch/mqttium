@@ -147,12 +147,12 @@
     {
       "decision": "0025",
       "path": "docs/decisions/0025-exact-pubsub.md",
-      "sha256": "5f730e52f5100e94f624587e7b7b949f93937b1fee54c83850586c6ffd291337"
+      "sha256": "7220279d52c9925732d8ff392e89e3155d1d0c1cbf1f8ab42839a7330a44c87d"
     },
     {
       "decision": "0026",
       "path": "docs/decisions/0026-qos0-volatile-and-consumed.md",
-      "sha256": "c1ce5beaadd040b71e04e0778e91f0de895220341d0c5e2dcc6e29c1fdb751d9"
+      "sha256": "7256cb074e50ae9777f663aeb77890d293e7422e1c8577665af0c2b7f5486937"
     },
     {
       "decision": "0027",
@@ -182,7 +182,7 @@
     {
       "decision": "0032",
       "path": "docs/decisions/0032-durable-retained.md",
-      "sha256": "126dcbc0f7447c1f4fa9e4cbe0ff770d4c3a4d19558d8a6e05231ccc78d80f13"
+      "sha256": "8915688d8f6c44c79ad176b8cb522e9596b566983304cb76b293f92834b77937"
     },
     {
       "decision": "0033",
@@ -297,12 +297,12 @@
     {
       "decision": "0055",
       "path": "docs/decisions/0055-logstore-append-only-wal.md",
-      "sha256": "9983da1a9687b39cbac0e4ea2084c6feb8d3bdaf7a1287d574beea894337d71f"
+      "sha256": "4d39b2b1892e2dc66bf111ce34527841373f502ab7fa044fefc30ba34f2d6d8d"
     },
     {
       "decision": "0056",
       "path": "docs/decisions/0056-claimed-publication-and-core-optimizations.md",
-      "sha256": "c8afc2807b0a8ad58a99d06e2f6987c78c668ae9e487ca1b98786ed64aaa31ec"
+      "sha256": "7295ee567822337d7e68efa0390c45a617014d8820c923fc7f33eb5811f5b40f"
     },
     {
       "decision": "0057",
