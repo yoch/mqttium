@@ -1,0 +1,332 @@
+{
+  "module": "MStorePlaces.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The places at the store while the publishers have more messages than it takes, and a client that is behind acknowledges what it gets. One owner, one box, one store that answers commit by commit. Safety: the messages leave places to the rest; an acknowledgement has its answer within a number of commits, and the line gives a message within a number of commits. Not promised, each with its trace: a client that is behind catches up while the line is never empty; an acknowledgement keeps its place while the Wills of many clients go to the store.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/way_back_in_a_flow.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "the_messages_leave_room_at_the_store_for_what_ends_work"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/way_back_in_a_flow.rs",
+      "test": "a_client_that_is_behind_is_served_while_a_line_waits"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/way_back_in_a_flow.rs",
+      "test": "a_client_is_served_while_nothing_waits_in_the_box"
+    }
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MStorePlaces-repaired-small-one-ack.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "ClientsAreLost": "nobody is lost here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-small-unknown.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "ClientsAreLost": "nobody is lost here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-small-fenced.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "ClientsAreLost": "nobody is lost here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-large-one-ack.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "ClientsAreLost": "nobody is lost here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-large-unknown.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "ClientsAreLost": "nobody is lost here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-large-fenced.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "ClientsAreLost": "nobody is lost here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-small-many-acks.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "ClientsAreLost": "nobody is lost here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-large-many-acks.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "ClientsAreLost": "nobody is lost here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-small-wills.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-large-wills.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait",
+        "TheLineMoves"
+      ],
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-repaired-small-all.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait"
+      ],
+      "property": "TheLineGoesOn"
+    },
+    {
+      "config": "MStorePlaces-repaired-large-all.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait"
+      ],
+      "property": "TheLineGoesOn"
+    },
+    {
+      "config": "MStorePlaces-repaired-fewer-messages.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MessagesLeaveRoom",
+        "AcksDoNotWait"
+      ],
+      "property": "TheClientComesBack",
+      "disabled_actions": {
+        "Ask": "every outcome is known here",
+        "ClientsAreLost": "nobody is lost here",
+        "GoAgain": "no message is fenced here"
+      }
+    },
+    {
+      "config": "MStorePlaces-comparison-a-client-that-is-behind.cfg",
+      "kind": "comparison",
+      "expect": "liveness",
+      "property": "TheClientComesBack",
+      "allow_deadlock": "the property is about runs without an end",
+      "non_product": "what the rule does not promise: a client that is behind catches up while the line is never empty"
+    },
+    {
+      "config": "MStorePlaces-comparison-an-acknowledgement-beside-the-wills.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "AcksDoNotWait",
+      "non_product": "what the rule does not promise: an acknowledgement waits no longer while the Wills of many clients go to the store"
+    },
+    {
+      "config": "MStorePlaces-mut-no-limit-small.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AcksDoNotWait",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "the_messages_leave_room_at_the_store_for_what_ends_work"
+        }
+      ]
+    },
+    {
+      "config": "MStorePlaces-mut-no-limit-large.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AcksDoNotWait",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "the_messages_leave_room_at_the_store_for_what_ends_work"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/way_back_in_a_flow.rs",
+          "test": "a_client_is_served_while_nothing_waits_in_the_box"
+        }
+      ]
+    },
+    {
+      "config": "MStorePlaces-mut-fenced-goes-past-the-limit.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "MessagesLeaveRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "the_messages_leave_room_at_the_store_for_what_ends_work"
+        }
+      ]
+    },
+    {
+      "config": "MStorePlaces-mut-limit-for-all.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AcksDoNotWait",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "the_messages_leave_room_at_the_store_for_what_ends_work"
+        }
+      ]
+    },
+    {
+      "config": "MStorePlaces-mut-a-place-is-lost.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "the_messages_leave_room_at_the_store_for_what_ends_work"
+        }
+      ]
+    },
+    {
+      "config": "MStorePlaces-reach-limit-reached.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLimitReachedWitness"
+    },
+    {
+      "config": "MStorePlaces-reach-ack-without-place.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoAckWithoutPlaceWitness"
+    },
+    {
+      "config": "MStorePlaces-reach-ack-beside-the-wills.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoAckBesideTheWillsWitness"
+    },
+    {
+      "config": "MStorePlaces-reach-queue-in-the-box.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoQueueInTheBoxWitness"
+    },
+    {
+      "config": "MStorePlaces-reach-question-at-the-limit.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoQuestionAtTheLimitWitness"
+    }
+  ]
+}
