@@ -1437,14 +1437,14 @@ impl<F: Framing> Task<F> {
             return Ok(true);
         }
         let completed = output.take().expect("the frame written");
-        if completed.batch.is_empty() {
-            if let Some(kept) = Kept::alone::<F>(completed.frame) {
-                kept.written(
-                    &mut scratch.reports_batch,
-                    &mut scratch.left,
-                    &mut scratch.traffic,
-                );
-            }
+        if completed.batch.is_empty()
+            && let Some(kept) = Kept::alone::<F>(completed.frame)
+        {
+            kept.written(
+                &mut scratch.reports_batch,
+                &mut scratch.left,
+                &mut scratch.traffic,
+            );
         }
         for kept in completed.batch {
             kept.written(
