@@ -3,6 +3,8 @@ use nix::errno::Errno;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
@@ -33,6 +35,37 @@ impl Faults {
     pub(crate) fn refuse(&mut self, calls: &[Call], errno: Errno, taken: usize) {
         self.refused = calls.iter().map(|call| (*call, errno as i32)).collect();
         self.taken = taken;
+    }
+}
+
+/// A call that neither ends nor fails as long as this value lives.
+pub(crate) struct Held {
+    reached: Receiver<()>,
+    _release: Sender<()>,
+}
+
+impl Held {
+    /// Holds the next `call`.
+    pub(crate) fn next(faults: &Mutex<Faults>, call: Call) -> Self {
+        let (reaching, reached) = channel();
+        let (release, released) = channel();
+        let hold = move || {
+            let _ = reaching.send(());
+            // Its sender is dropped, never used.
+            let _: Result<(), _> = released.recv();
+        };
+        faults.lock().unwrap().meanwhile = Some((call, Box::new(hold)));
+        Self {
+            reached,
+            _release: release,
+        }
+    }
+
+    /// Waits until a thread is in the call.
+    pub(crate) fn wait_until_reached(&self) {
+        self.reached
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the call that is held is made");
     }
 }
 

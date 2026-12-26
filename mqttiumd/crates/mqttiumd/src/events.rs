@@ -865,6 +865,14 @@ impl Events {
             .refuse(&[], nix::errno::Errno::EIO, 0);
     }
 
+    /// Holds the next write to the file, which neither ends nor fails until
+    /// the value is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_file_for_test(&self) -> suspension::faults::Held {
+        let log = self.log_for_test().lock().unwrap();
+        suspension::faults::Held::next(&log.faults, suspension::faults::Call::Append)
+    }
+
     /// Makes the next append of a record of `kind` to the file fail, once.
     #[cfg(test)]
     pub(crate) fn fail_next_append_for_test(&self, kind: &'static str) {
