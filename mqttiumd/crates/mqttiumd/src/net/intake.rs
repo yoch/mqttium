@@ -28,9 +28,14 @@
 //! plaintext then counts.
 
 use super::room::{ConnectPart, Held, Holder, OWN, Room, Verdict};
-use super::{ConnCore, Incoming, Parser, READ_BUFFER, StalledState, TURN_BYTES, epoch_mark};
+use super::{
+    ConnCore, Incoming, Parser, READ_BUFFER, StalledState, TURN_BYTES, epoch_mark, retryable,
+};
 use crate::codec;
 use crate::sync::{AtomicBool, AtomicU32, AtomicU64, Mutex, Ordering};
+use nix::libc;
+use socket2::SockRef;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use std::time::Instant;
@@ -483,6 +488,7 @@ impl ConnCore {
             counts,
             ..
         } = parser.coming();
+        let input_ended = parser.input_ended();
         let reading = &mut parser.reading;
         let (connect, read) = if allowed.connect {
             // Nothing opened is behind a CONNECT that is not whole.
@@ -530,7 +536,7 @@ impl ConnCore {
                 (intake.whole).fetch_add(allowed.whole as u32, Ordering::Relaxed);
             }
         };
-        reading.waits = allowed.asks.is_some();
+        let waited = std::mem::replace(&mut reading.waits, allowed.asks.is_some());
         if let Some(Need { length, what }) = allowed.asks.filter(|_| reading.open) {
             reading.record = what == What::Record;
             let new_time = what == What::Packet;
@@ -538,7 +544,10 @@ impl ConnCore {
             reading.waits = !has_room;
             return Ok(has_room);
         }
-        if ended
+        if waited && input_ended {
+            reading.looks_at = None;
+            room.wait_no_more(self, Instant::now(), change);
+        } else if ended
             || allowed.whole != 0
             || read != intake.read.load(Ordering::Relaxed)
             || came != intake.came.load(Ordering::Relaxed)
@@ -562,11 +571,70 @@ impl ConnCore {
         if parser.input_ended() || self.held().waits_for_client() {
             return Err(ROOM_NEEDED);
         }
-        batch.clear();
-        batch.extend(parser.end(ROOM_NEEDED));
         if let Some(stalled) = stalled {
             stalled.unpaid_ack = None;
         }
+        self.end_input(parser, batch, stalled, ROOM_NEEDED, failure)
+    }
+
+    /// While the transport waits for room, its client having ended its input:
+    /// ends that input if the packet in progress can never be whole. What the
+    /// socket has is then all that comes, and with the bytes that the transport
+    /// has in its hands (`held`) it is less than the packet lacks, or less than
+    /// the `rest` of the TLS record that has begun. Whether it has ended.
+    ///
+    /// Otherwise what the socket has is read once there is room: the last of it
+    /// may be a DISCONNECT, which takes the Will of the client back.
+    pub(super) fn end_input_cut_short(
+        self: &Arc<Self>,
+        parser: &mut Parser,
+        batch: &mut Vec<Incoming>,
+        stalled: &mut Option<Box<StalledState>>,
+        (held, rest): (usize, usize),
+        failure: &'static str,
+    ) -> Result<bool, &'static str> {
+        let Coming {
+            arrived, length, ..
+        } = parser.coming();
+        let lacks = length.saturating_sub(arrived + held).max(rest);
+        // An acknowledgement that waits for credit comes before that end.
+        if lacks == 0 || stalled.is_some() {
+            return Ok(false);
+        }
+        match self.has_less_than(lacks) {
+            Ok(false) => Ok(false),
+            Ok(true) => self.end_input(parser, batch, stalled, "truncated_packet", failure),
+            Err(error) if retryable(&error) || error.kind() == io::ErrorKind::OutOfMemory => {
+                Ok(false)
+            }
+            // The socket tells its error only once it has no byte.
+            Err(_) => Err(failure),
+        }
+    }
+
+    /// Whether the socket has less than `count` bytes. They stay there, and are
+    /// not copied: Linux counts them without a write to the memory given, which
+    /// takes no page then.
+    fn has_less_than(&self, count: usize) -> io::Result<bool> {
+        let mut space = Vec::<u8>::new();
+        space.try_reserve_exact(count)?;
+        let flags = libc::MSG_PEEK | libc::MSG_TRUNC;
+        let space = &mut space.spare_capacity_mut()[..count];
+        let found = SockRef::from(&self.stream).recv_with_flags(space, flags)?;
+        Ok(found < count)
+    }
+
+    /// The input has ended for `code`, behind what was read of it.
+    fn end_input(
+        self: &Arc<Self>,
+        parser: &mut Parser,
+        batch: &mut Vec<Incoming>,
+        stalled: &mut Option<Box<StalledState>>,
+        code: &'static str,
+        failure: &'static str,
+    ) -> Result<bool, &'static str> {
+        batch.clear();
+        batch.extend(parser.end(code));
         let allowed = self.allowance(parser);
         self.count_input(parser, Behind::default(), allowed)?;
         self.push_incoming_batch(batch, stalled, None)?;

@@ -1662,7 +1662,9 @@ impl Loop {
         if (!self.due.is_empty() || !self.ready.is_empty()) && self.has_runnable() {
             Some(Instant::now())
         } else {
-            self.next_deadline()
+            let next = self.next_deadline()?;
+            // It ends early enough to see a stop before that deadline.
+            Some(crate::gaps::sleep_until(next, Instant::now()))
         }
     }
 
@@ -1720,6 +1722,7 @@ impl Loop {
         // The one clock reading after the poll serves the deadlines and the
         // caller (the single-owner pass).
         let now = Instant::now();
+        crate::gaps::look(now);
         for event in &self.events {
             let slot = event.token().0;
             if let Some(Some(entry)) = self.slots.get_mut(slot) {

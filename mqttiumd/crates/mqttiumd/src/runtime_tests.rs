@@ -1090,6 +1090,7 @@ fn until_within(
 /// Reads the next frame, serving the runtime while it has not arrived: a
 /// four-slot output lane is refilled by dispatches, and a wait for output
 /// must not depend on how the transport's thread was scheduled.
+#[track_caller]
 fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u8>) {
     let deadline = Instant::now() + PATIENCE;
     let mut first = [0u8; 1];
@@ -1106,7 +1107,11 @@ fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                assert!(Instant::now() < deadline, "no frame arrived");
+                assert!(
+                    Instant::now() < deadline,
+                    "no frame arrived; {}",
+                    runtime.rest_report()
+                );
                 pump(runtime);
             }
             Err(err) => panic!("peek failed waiting for frame: {err:?}"),
@@ -8125,7 +8130,9 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
                         ..
                     }
                 );
-                assert!(admission || matches!(&response, Response::Work { .. }));
+                // The page of the Wills that are due is read every 100 ms.
+                let read = matches!(&response, Response::Work { .. } | Response::Wills { .. });
+                assert!(admission || read, "{:?}", std::mem::discriminant(&response));
                 if let Response::Store {
                     effect, operation, ..
                 } = &response
@@ -13157,6 +13164,8 @@ mod startup_stop;
 mod stop_progress;
 #[path = "runtime_tests/stop_wake.rs"]
 mod stop_wake;
+#[path = "runtime_tests/stopped_broker.rs"]
+mod stopped_broker;
 #[path = "runtime_tests/stored_receivers.rs"]
 mod stored_receivers;
 #[path = "runtime_tests/sys_topics.rs"]

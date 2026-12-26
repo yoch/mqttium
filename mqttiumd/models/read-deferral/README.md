@@ -10,7 +10,7 @@ its tests.
 | Module | Status | Question |
 | - | - | - |
 | `MReadDeferral` | refinement | Can the coordinator close a peer whose packet arrived in time, spin at zero time on a deferred deadline, defer for longer than its grace, or wait past the deadline? |
-| `MStoppedReading` | refinement | While the transport has stopped reading, its lane towards the core full: can Keep Alive close a client whose bytes wait there, or miss one that is gone? |
+| `MStoppedReading` | refinement | While the transport has stopped reading, for want of room: can Keep Alive close a client that the broker keeps from sending, or miss one that is gone? |
 
 The repaired configurations are the code with the read grace counted from
 when its first deferral is recorded (`3065f3fc0`), an interrupted peek
@@ -58,9 +58,9 @@ judges the deadline as `Peer::keep_alive_at` / `Peer::connect_at` give it
 (`Peer::read_deferred_at`: the instant, or the deferral's recheck when
 later). Past it, the code's predicates:
 
-- Keep Alive defers iff `may_have_heard_since(mark) && (read_grace(last heard) || heard_mark() != mark)`,
-  the grace begins anew while the transport leaves the input unread
-  (`MStoppedReading`);
+- Keep Alive defers iff `may_have_heard_since(mark) && (read_grace(last heard)
+  || heard_mark() != mark)`, while the transport reads; when it leaves the input
+  unread, the system judges (`MStoppedReading`);
 - the CONNECT deadline defers iff `!connect_taken && (mark != 0 || may_have_heard_since(mark)) && (read_grace(acceptance) || heard_mark() != mark)`;
 
 where `Connection::may_have_heard_since` is three observations, three
@@ -382,28 +382,110 @@ the pass's `now`, and the deadline judged from it is not yet due.
 ## A transport that has stopped reading
 
 `MStoppedReading` is one client under Keep Alive and a transport that reads no
-more once the packets that it framed have filled the lane towards the core
-(`ConnCore::note_input`). A client whose bytes wait then, in the socket or in
-the hands of the transport, has spoken, and only the broker has not listened:
-past its deadline the grace of the read begins anew at each judgement
-(`Connection::leaves_unread`, `Peer::read_grace`). The turn that takes these
-bytes records them heard, even when they end no packet
-(`ConnCore::record_read`), so the clock starts again there.
+more, for want of room in the lane towards the core or for its packet
+(`ConnCore::note_input`). What such a client sends is not read, so its silence
+is not that of its packets. The system knows more (`Connection::judge_unread`):
 
-The core empties the lane when it pleases, and the client may send no more at
-any point. In the `on-time` configurations no time passes inside a turn nor
-before a judgement that is due: the bound on a dead client is stated there.
+- **Its bytes came less than one and a half Keep Alive ago:** it is judged again
+  one and a half Keep Alive after them.
+- **None came, its window is open and none of its segments was ever refused:**
+  it could have sent more. It is closed, unless a turn of the transport is under
+  way: it may have opened that window itself, by a read that it has not recorded
+  yet. The client is then judged again a second later.
+- **None came, and the broker or its system may be the reason:** the machine of
+  the client is asked, unless it has just shown itself, for half a Keep Alive.
+  It is closed without an answer. With one it is judged again one and a half
+  Keep Alive after it. A client that the broker reads survives a link that is
+  cut for less than that, and so must this one.
+- **It has ended its input:** it is closed at once if its packet can never be
+  whole (`ConnCore::end_input_cut_short`). If not it is not judged, since the
+  last of what waits may be a DISCONNECT.
+
+The turn that takes bytes that had waited records them heard, even when they end
+no packet (`ConnCore::record_read`), so the clock starts again there.
+
+**A broker that was stopped.** A machine that is overloaded, or paused, stops
+the broker for a time. Its clock has gone on when it wakes, so clients are late
+that could not send, or that nobody read. The coordinator sees a gap between two
+of its passes. A wait that a gap has cut ends nobody until the coordinator has
+run for one grace, 5 s, since that gap. Meanwhile the transport reads what
+waits, and the client can send the rest.
+
+- **One gap counts for a wait:** the first one that ended after its basis and
+  still gave time at its deadline. A gap whose 5 s were over by then has cost
+  the client nothing at the end. If it counted, one short gap early in a wait
+  would leave nothing for a long one at its deadline (`mut-first-gap-decides`).
+- **Each wait has its own time.** The coordinator lists the gaps that still give
+  time, and keeps the last one that does not: when its time was over, and its
+  end. A wait that it counts for is judged, whatever comes later
+  (`mut-gap-that-ran-out-is-forgotten`). The deadline of the wait is the instant
+  at which this very judgement was due. The instant of the next one would be the
+  same defect: every gap has run out by then.
+- **A gap counts for half a second of running time**, so that waits end on a
+  broker that is always late.
+
+The room comes when it pleases. At any point the client may hang, end, or have
+its link cut, for less than half a Keep Alive or for ever. In the `on-time`
+configurations no time passes inside a turn nor before what is due: the bounds
+are stated there. In the others the broker is stopped at any point: once in the
+`one-stop` ones, two or three times in the others. The wait is shorter than the
+grace in `two-stops`, and longer in `two-stops-apart` and `three-stops`, as in
+the broker. The transport always has room in `two-stops` and `three-stops`. In
+`one-stop`, `one-stop-refused`, `two-stops-apart` and `three-stops` the client
+writes only bytes that end no packet: nothing of it is heard but by the turn
+that takes up a stopped input.
+
+The broker "does not read" a client from the turn that stops its input until the
+one that takes it up again has taken what waited.
 
 | Property | Statement | How it can fail |
 | - | - | - |
-| `NotJudgedUnheard` | A client is not closed when, at the start of the pass, its bytes waited and the input was stopped. | `mut-judged-unheard`: the code before the rule, which closed it once the grace of a late read was over. `mut-hand-forgotten`: the transport does not say that it holds bytes |
-| `AWholeSpanFromTheReading` | Whoever is closed was silent for one and a half Keep Alive since the transport took up its reading, when its judgement began. | `mut-never-restarts`: the clock does not start again when a stopped input is read. `mut-part-not-recorded`: it does not for bytes that end no packet, and a client stopped in the middle of a long packet is closed as soon as it is read again |
-| `ADeadClientIsFound` | A client that sends no more is closed one and a half Keep Alive after its last byte was taken, and the grace, at most. | `mut-any-stop`: every client of a full lane is spared, the silent ones too. `mut-stop-kept`: an input once stopped stays so for the coordinator, and a client that is gone after its bytes were read is never found |
+| `ABlockedClientIsSpared` | A client that lives is not closed when it had bytes that could not come as the pass began: its window was shut, or the system had refused them. This holds whether or not the broker reads it. A stop of the broker changes nothing of it, if the coordinator runs for one grace before the next. One that is not read lives too if its link is cut for less than half a Keep Alive. | `mut-last-bytes-alone`: the last bytes decide alone. `mut-refused-not-seen`: an open window is enough, whatever was refused. `mut-judged-unheard`: the grace of a late read is all that it has. `mut-turn-not-seen`: a turn takes its bytes between the peek and the look, which finds an open window, and has not recorded them when it is closed. `mut-gap-gives-nothing`: the broker is stopped, and its turns end before the pass. `mut-first-gap-decides`: a gap early in the wait counts. `mut-one-time-for-every-wait`: there is one time for all, and a gap in it moves its end |
+| `WhoIsClosedHadItsTime` | If two stops come closer together, whoever lives, could not send as the pass began and is closed had one and a half Keep Alive in which it could, or the coordinator has run for one grace since the first of them. | `mut-time-runs-in-a-gap`: all of a gap counts as running time |
+| `AStopGivesOneGrace` | However often the broker is stopped, a wait that is due ends once the coordinator has run for one grace. | `mut-gap-that-ran-out-is-forgotten`: a wait that had its time gets it again from the next gap |
+| `WhoKeepsItIsSpared` | Nor is one that writes a packet in each Keep Alive, read or not, with a link that is cut now and then for less than half of it. | `mut-half-the-time-to-answer`: the machine has less than half a Keep Alive to answer |
+| `WhoSpokeIsSpared` | Nor is one whose bytes came within one and a half Keep Alive, before the pass, and wait. | `mut-last-bytes-not-seen`: the age of its last bytes is not looked at |
+| `WhatIsWholeIsRead` | What a client wrote before it ended is read, if it is whole and came while the broker did not read it. | `mut-hand-forgotten`: the transport does not say that it holds bytes. `mut-end-is-judged`: Keep Alive closes a client that has ended. `mut-end-is-not-compared`: every client that ends is closed at once |
+| `AWholeSpanFromTheReading` | Whoever is closed was silent for one and a half Keep Alive since the transport took up its reading, when its judgement began. | `mut-never-restarts`: the clock does not start again when a stopped input is read. `mut-part-not-recorded`: it does not for bytes that end no packet. `mut-asked-though-it-reads`: a question goes on for a client that was read meanwhile. `mut-mark-not-read-again`: a client that the system finds silent is closed though it was read during the judgement |
+| `AWaitEndsLater` | A judgement that is put off is for a later instant, unless the transport has stored since a mark that is itself too old: that one is judged at once. | `mut-question-kept`: a client is read while it is judged after a question, and the instant of that judgement stays |
+| `QuestionsEnd` | The system asks nothing once nobody waits for the answer. | `mut-questions-go-on` |
+| `WhoCouldWriteIsFound` | With the broker on time, a client that could have sent more is closed one and a half Keep Alive after its last bytes, or after they were taken. | `mut-end-waits-for-its-turn`: one that ends in the middle of a packet waits for its turn |
+| `AGoneClientIsFound` | One that is gone is closed one and a half Keep Alive after the last sign of its machine, and the time of an answer. | `mut-no-question`: its machine is never asked. `mut-time-from-the-judgement`: one that has just shown itself is judged again as late as if it had done so now |
 
-The four `reach-` configurations show a client spared, one closed after it was
-spared, a clock started again by a part of a packet, and a silent client closed
-behind a full lane. How long the input may stay stopped is not in the model: the
-store, the write of the answers and the wait for a credit have their own limits.
+Four comparisons say what the rule does not cover, and what it takes from the
+system:
+
+- `comparison-a-client-that-hangs`: behind a shut window, one that hangs and
+  whose machine answers looks as a blocked one. It is found after its turn.
+- `comparison-a-crowd-of-stops`: a second stop less than one grace after the
+  first gives no more time, so a client that it blocks can be closed.
+- `comparison-a-late-transport`: if only the thread of the transport is late,
+  for longer than the grace of a late read, the coordinator meets no gap.
+- `comparison-an-empty-socket-refuses`: Linux takes a segment for a socket where
+  nothing waits, whatever the memory left. If it did not, a client could be
+  refused and nothing would show it.
+
+Linux also counts what is sent to a shut window among the refused segments. The
+rule does not need it (`repaired-on-time-probes-that-are-not-counted`,
+`repaired-one-stop-refused`).
+
+A wait that was cut gets the 5 s, not what was left of its own time. With a Keep
+Alive of 60 s, a client that needs 30 s for a packet on a slow link is closed if
+the broker is stopped for 100 s in the middle of it.
+
+What the system refused is sent again at once when the socket is empty. In fact
+the machine of the client tries at longer and longer intervals: if it waits
+longer than the grace, its client is closed.
+
+The model takes what the system counts for the time since the last sign of the
+machine. It does not say how the count of the questions, or of what the broker
+had to send again, tells that time (`Unanswered::is_gone`). Linux asks nothing
+while some output waits for the client: it sends that again, at intervals that
+double, so a client that is gone may be found some looks later than
+`AGoneClientIsFound` says.
+
+How long the input may stay stopped is not in the model: the store, the write of
+the answers and the wait for a credit have their own limits.
 
 ## Running
 
@@ -414,11 +496,12 @@ python models/check_models.py
 python ../tools/formal/run_tlc.py --models-dir models/read-deferral
 ```
 
-42 configurations. Of `MReadDeferral` the largest explores 1,036,698 distinct
+76 configurations. Of `MReadDeferral` the largest explores 1,036,698 distinct
 states (`repaired-ka-two-packets`, about eight minutes with coverage on an idle
 machine), the others at most 379,395 (`repaired-ka-held`). Of `MStoppedReading`
-the two that pass explore 3,688,073 (`repaired`) and 2,222,075
-(`repaired-on-time`), in seven and three minutes with coverage on a busy one.
+the largest two that pass explore 1,243,280 (`repaired-two-stops-apart`) and
+1,156,107 (`repaired-one-stop-ended`), in nine minutes each with coverage on a
+busy machine. The others explore at most 303,846, in two and a half minutes.
 
 ## Correspondence
 
@@ -449,14 +532,20 @@ the two that pass explore 3,688,073 (`repaired`) and 2,222,075
 
 | Model action | Code | Replay |
 | - | - | - |
-| `Send` | the client writes packets, or the start of one | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
-| `Room` | the coordinator takes the lane of the connection | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
-| `Begin`, `Take` | `Task::input_turn` (`net.rs`, `net/tls.rs`): `ConnCore::reading` set, then the bytes in its hands or those of the socket | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
-| `Record` | `ConnCore::record_read` | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
-| `Clear` | `ConnCore::reading` cleared after the record | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
-| `Note` | `ConnCore::push_incoming_batch` leaves a packet without room, then `ConnCore::note_input` | `keep_alive_does_not_judge_a_client_whose_bytes_the_transport_holds` |
+| `Write` | the client writes packets, or the start of one; its bytes come, or its own system keeps them | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
+| `SendAgain` | its system sends what did not come | none |
+| `Cut`, `Return` | its link is cut, for a time or for ever | `a_client_that_falls_silent_while_it_waits_is_found_at_its_keep_alive` |
+| `End`, `NoticeEnd` | the client ends its input; `Driven::input_closed` | `a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it` |
+| `Take` | `Task::input_turn` (`net.rs`, `net/tls.rs`): `ConnCore::reading` set, then the bytes in its hands or those of the socket; of a stopped input, once the coordinator has taken the lane of the connection or the room of a packet has come | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read`, `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
+| `ReadClock`, `Record` | `ConnCore::record_read`: the clock, then the mark | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
+| `Note`, `Clear` | `ConnCore::push_incoming_batch` leaves a packet without room, then `ConnCore::note_input`: the input, then `ConnCore::reading` | `keep_alive_does_not_judge_a_client_whose_bytes_the_transport_holds` |
+| `CutShort` | `ConnCore::end_input_cut_short` | `a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it` |
+| `EndRead` | the end of the input is read behind all that came | `a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it` |
 | `Judge` | `Runtime::peer_deadline_check`: `Connection::heard_mark`, `Peer::keep_alive_at` | `a_silent_client_is_closed_although_its_lane_is_full` |
-| `Load` | `Connection::leaves_unread` | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
+| `Load` | `Peer::keep_alive_waits`: `Connection::leaves_unread`, and the end of a question | `a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer` |
 | `Peek`, `Flag` | `Connection::may_have_heard_since` | `keep_alive_does_not_judge_a_client_whose_bytes_the_transport_holds` |
-| `Decide` | `Peer::read_grace`, `Runtime::close_decided` | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
-| `Tick` | time | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
+| `Grace` | `Peer::read_grace`, `Runtime::close_decided` | `a_stop_inside_a_pass_does_not_spend_the_read_grace` |
+| `Look` | `Connection::judge_unread`, `Look::judged` | `a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone`, `a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer` |
+| `Mark` | `Connection::judge_unread`: a turn under way (`ConnCore::reading`); `Peer::keep_alive_waits`: the mark again, `Runtime::close_decided` | `a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer`, `a_client_whose_bytes_are_being_read_is_not_silent`, `loom_a_look_sees_the_turn_that_opened_the_window` |
+| `Tick` | time, the answers of the machine of the client, and what it sends to a shut window; a stop of the broker, and the gap that the coordinator sees | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
+| `Quiescent` | the end of the connection | none |

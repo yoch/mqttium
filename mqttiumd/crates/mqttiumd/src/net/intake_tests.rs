@@ -96,6 +96,19 @@ impl Side {
         }
     }
 
+    /// The client sends no more, or `resets` its connection. The poll says both.
+    fn ends_its_input(&mut self, resets: bool) {
+        if resets {
+            let peer = std::mem::replace(&mut self.peer, socket_pair().1);
+            let now = Some(Duration::ZERO);
+            socket2::SockRef::from(&peer).set_linger(now).unwrap();
+        } else {
+            self.peer.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        self.task.readable(true);
+        self.task.input_closed();
+    }
+
     fn holds(&self) -> Held {
         self.task.core.held()
     }
@@ -255,6 +268,75 @@ fn a_packet_without_room_is_read_no_further_until_it_has_some() {
     assert_eq!(waits.takes(), [0x30]);
     assert_eq!(room.count(), 30_004 - OWN);
     assert!(!room.is_short());
+}
+
+/// A client that ends while its packet waits for room is known at once, and the
+/// others keep theirs, if that packet can never be whole. If all of it has come,
+/// it waits as before, and is read to its end once there is room: what is behind
+/// it may be a DISCONNECT.
+#[test]
+fn a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it() {
+    // What has come of the packet is in the socket, or in the hands of the transport.
+    let ends = [1, 20_000].into_iter().flat_map(|lacks| {
+        let sent = announced(30_000, 30_000 - lacks);
+        [
+            (OWN, false),
+            (OWN, true),
+            (sent.len(), false),
+            (sent.len(), true),
+        ]
+        .map(|(read, resets)| (lacks, sent.clone(), read, resets))
+    });
+    for (lacks, sent, read, resets) in ends {
+        let (_first, mut waits, room) = one_waits_for_the_other(&sent, read);
+        waits.ends_its_input(resets);
+        let end = loop {
+            match waits.task.turn(&mut waits.scratch) {
+                Ok(turn) if turn.progress => {}
+                Ok(_) => break None,
+                Err(code) => break Some(code),
+            }
+        };
+        assert_eq!(end, resets.then_some("read_io"), "{lacks}, {read}");
+        if resets {
+            // The transport ends, and leaves the room.
+            continue;
+        }
+        input_ended(&waits.connection, "truncated_packet");
+        assert_eq!((waits.holds().read, waits.holds().room), (0, 0));
+        assert!(!room.is_short());
+        assert_eq!(room.count(), 45_004 - OWN);
+    }
+    let bytes = [whole(30_000), vec![0xe0, 0]].concat();
+    let (first, mut waits, room) = one_waits_for_the_other(&bytes, OWN);
+    waits.ends_its_input(false);
+    waits.runs();
+    assert_eq!(waits.connection.queued_incoming(), 0);
+    assert!(room.is_short());
+    first.connection.settle_input(45_004, Owes::Nothing);
+    waits.runs();
+    let mut lane = VecDeque::new();
+    waits.connection.drain_incoming(&mut lane, INPUT_SLOTS);
+    let firsts = lane.iter().map(|item| match item {
+        Incoming::Packet { first, .. } => Ok(*first),
+        Incoming::InputEnded { code } => Err(*code),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(firsts.collect::<Vec<_>>(), [Ok(0x30), Ok(0xe0), Err("eof")]);
+}
+
+/// A client that has a packet of 45,000 bytes in a room of 50,000, and one that
+/// has sent `bytes`, which wait for it. Its transport has `read` some.
+fn one_waits_for_the_other(bytes: &[u8], read: usize) -> (Side, Side, Arc<InputRoom>) {
+    let (limits, room) = limits(50_000);
+    let mut first = Side::new(&limits);
+    first.sends(&whole(45_000));
+    let mut waits = Side::new(&limits);
+    waits.sends(&bytes[..read]);
+    assert!(room.is_short());
+    waits.sends(&bytes[read..]);
+    assert_eq!((waits.read(), waits.holds().room), (read, 0));
+    (first, waits, room)
 }
 
 /// Whatever the room, the shortest packets are read, one that waits included

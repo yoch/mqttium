@@ -15,15 +15,17 @@ fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
     super::accepted_peer(runtime)
 }
 
-/// The 20 ms tick removed and the message-expiry sweeps skipped while the
-/// store holds no expiring message, for this thread until dropped.
-pub(super) struct Untick(bool, bool);
+/// The 20 ms tick removed, the message-expiry sweeps skipped while the store
+/// holds no expiring message, and each sleep whole until the next deadline, for
+/// this thread until dropped.
+pub(super) struct Untick(bool, bool, bool);
 
 impl Untick {
     pub(super) fn on() -> Self {
         Self(
             UNCAPPED_IDLE.with(|uncapped| uncapped.replace(true)),
             SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.replace(true)),
+            crate::gaps::WHOLE_SLEEPS.with(|whole| whole.replace(true)),
         )
     }
 }
@@ -32,6 +34,7 @@ impl Drop for Untick {
     fn drop(&mut self) {
         UNCAPPED_IDLE.with(|uncapped| uncapped.set(self.0));
         SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.set(self.1));
+        crate::gaps::WHOLE_SLEEPS.with(|whole| whole.set(self.2));
     }
 }
 

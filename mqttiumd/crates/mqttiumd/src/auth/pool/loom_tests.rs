@@ -342,6 +342,7 @@ fn pool_stop(stop: Stop, job: bool) {
                     table: std::sync::Arc::new(AtOnce),
                     user: kept("alice"),
                     password: kept(Zeroizing::new(b"alice-pw".to_vec())),
+                    since: crate::mono::now(),
                     deadline: crate::mono::now() + Duration::from_secs(60),
                     cancel: Arc::new(AtomicBool::new(false)),
                 })
@@ -398,6 +399,7 @@ fn job(n: u64, cancel: &Arc<AtomicBool>) -> Job<AtOnce> {
         table: std::sync::Arc::new(AtOnce),
         user: kept("alice"),
         password: kept(Zeroizing::new(b"alice-pw".to_vec())),
+        since: crate::mono::now(),
         deadline: crate::mono::now() + Duration::from_secs(60),
         cancel: Arc::clone(cancel),
     }

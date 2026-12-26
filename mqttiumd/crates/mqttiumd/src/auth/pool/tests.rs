@@ -53,6 +53,7 @@ fn job(table: &Arc<Counting>, n: u64, user: &str, deadline: Instant) -> Job<Coun
         table: Arc::clone(table),
         user: kept(user),
         password: kept(Zeroizing::new(b"pw".to_vec())),
+        since: crate::mono::now(),
         deadline,
         cancel: Arc::new(AtomicBool::new(false)),
     }
@@ -315,6 +316,7 @@ fn served(jobs: Vec<Timed>) -> (Vec<(usize, bool)>, Vec<usize>) {
             table: Arc::clone(&table),
             user: kept(n.to_string()),
             password: kept(Zeroizing::new(b"pw".to_vec())),
+            since: start,
             deadline: start + Duration::from_millis(one.due),
             cancel: Arc::new(AtomicBool::new(false)),
         });
@@ -388,5 +390,18 @@ fn a_pause_does_not_make_a_check_too_slow() {
     };
     let (checks, unchecked) = served(vec![paused]);
     assert_eq!(checks, [(0, true)]);
+    assert!(unchecked.is_empty());
+}
+
+/// The broker is stopped for 6 s as a check begins, 200 ms before its deadline
+/// and that of the next one: both have the time, and end.
+#[test]
+fn a_stop_of_the_broker_does_not_make_a_check_too_late() {
+    let stopped = Timed {
+        pause: 6_000,
+        ..timed(16, 200)
+    };
+    let (checks, unchecked) = served(vec![stopped, timed(16, 200)]);
+    assert_eq!(checks, [(0, true), (1, true)]);
     assert!(unchecked.is_empty());
 }

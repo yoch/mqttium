@@ -32,6 +32,8 @@ use crate::wake::Wake;
 #[cfg(all(loom, test))]
 mod activity_loom_tests;
 mod arrival;
+#[cfg(target_os = "linux")]
+pub(crate) mod diag;
 mod framing;
 #[cfg(test)]
 mod half_close_tests;
@@ -55,11 +57,13 @@ mod tls;
 mod traffic;
 #[cfg(test)]
 mod turn_tests;
+mod unread;
 mod ws;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
 use framing::{Framing, Plain};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
+pub(crate) use unread::JudgedAgain;
 
 use crate::config::WebSocket;
 use intake::Reads;
@@ -1378,6 +1382,11 @@ impl OutgoingHandle {
     }
 }
 
+/// What `ConnCore::reading` says.
+const NOT_READING: u8 = 0;
+const READING: u8 = 1;
+const HOLDING: u8 = 2;
+
 /// Single shared allocation holding all cross-thread connection state: socket,
 /// reactor link, control flags, optional TLS principal, and both directional
 /// bounded queues (replacing 7 separate `Arc` allocations per connection).
@@ -1389,11 +1398,12 @@ pub(super) struct ConnCore {
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     pub(super) heard: crate::sync::AtomicU64,
-    /// The transport may have taken bytes from the socket whose packets are
-    /// not yet recorded in `heard`, or not yet in the lane: set before a turn
-    /// that may read, and at the end of every turn as long as it leaves such
-    /// bytes in its hands (`note_input`, `Connection::may_have_heard_since`).
-    pub(super) reading: crate::sync::AtomicBool,
+    /// Whether the transport may have taken bytes from the socket whose packets
+    /// are not yet recorded in `heard`, or not yet in the lane: `READING` from
+    /// before a turn that may read, then `HOLDING` as long as its end leaves such
+    /// bytes in its hands (`note_input`, `Connection::may_have_heard_since`), and
+    /// `NOT_READING`.
+    pub(super) reading: crate::sync::AtomicU8,
     /// The watermark: every frame admitted up to this sequence number
     /// (`OutgoingState::admitted`) finished on the wire, written or expired
     /// before its first byte, and the receipt it asked for is in its
@@ -1425,7 +1435,7 @@ pub(super) struct ConnCore {
     input_ended: AtomicBool,
     /// The socket's input has an end, which the transport may not have read
     /// yet (`reactor::Driven::input_closed`): the connection is going to
-    /// close. Only the transport's task writes and reads it.
+    /// close. Only the transport's task writes it.
     input_closed: AtomicBool,
     /// The frames and the bytes of `end_for_room`: zero frames, nothing is
     /// asked.
@@ -1480,6 +1490,9 @@ pub(super) struct ConnCore {
     /// of the socket's answer, for the tests of the read deferral.
     #[cfg(test)]
     scripted_peeks: Mutex<VecDeque<io::ErrorKind>>,
+    /// What the system says from now on (`look`).
+    #[cfg(test)]
+    scripted_look: Mutex<Option<unread::Look>>,
     /// How many of the next socket writes fail with `Interrupted`, writing
     /// nothing, for the tests of the write turn.
     #[cfg(test)]
@@ -1949,8 +1962,9 @@ impl ConnCore {
         if open != was_open {
             (self.input_changes).store(changes.wrapping_add(1), Ordering::Release);
         }
-        if self.reading.load(Ordering::Relaxed) != holding {
-            self.reading.store(holding, Ordering::Release);
+        let left = if holding { HOLDING } else { NOT_READING };
+        if self.reading.load(Ordering::Relaxed) != left {
+            self.reading.store(left, Ordering::Release);
         }
         open
     }
@@ -2101,7 +2115,7 @@ impl ConnCore {
             wake,
             ready,
             heard: crate::sync::AtomicU64::new(0),
-            reading: crate::sync::AtomicBool::new(false),
+            reading: crate::sync::AtomicU8::new(NOT_READING),
             published_seq: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             output: live::Output::new(),
@@ -2175,6 +2189,8 @@ impl ConnCore {
             scripted_reads: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             scripted_peeks: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            scripted_look: Mutex::new(None),
             #[cfg(test)]
             interrupted_writes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -2462,6 +2478,18 @@ impl ConnCore {
     #[inline]
     pub(super) fn has_pending_wire_progress(&self) -> bool {
         self.progress_pending.load(Ordering::Acquire)
+    }
+
+    /// What the system says of the socket, if it does.
+    fn look(&self) -> Option<unread::Look> {
+        #[cfg(test)]
+        if let Some(look) = *self.scripted_look.lock().unwrap() {
+            return Some(look);
+        }
+        #[cfg(target_os = "linux")]
+        return diag::look(&self.stream);
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 
     /// One non-blocking peek of the socket: how many bytes it holds, at
@@ -3371,7 +3399,8 @@ impl ConnCore {
         if let Some(code) = full_code {
             let st = stalled.as_mut().expect("first blocked report retained");
             st.reports.extend(fresh);
-            if st.stalled_since.get_or_insert_with(Instant::now).elapsed() >= RESULT_WAIT {
+            let since = *st.stalled_since.get_or_insert_with(Instant::now);
+            if Instant::now() >= given_up_at(since) {
                 return Err(code);
             }
         }
@@ -5767,11 +5796,19 @@ fn store_heard(heard: &crate::sync::AtomicU64, since: u64) {
 /// at least Acquire), and with it the record.
 #[inline]
 fn reading_or_heard_since(
-    reading: &crate::sync::AtomicBool,
+    reading: &crate::sync::AtomicU8,
     heard: &crate::sync::AtomicU64,
     mark: u64,
 ) -> bool {
-    reading.load(Ordering::SeqCst) || heard.load(Ordering::Acquire) != mark
+    reading.load(Ordering::SeqCst) != NOT_READING || heard.load(Ordering::Acquire) != mark
+}
+
+/// Whether a turn may have taken bytes that `heard` does not say yet. For a look at the
+/// socket that finds its window open: if a turn has opened it, the load sees that turn,
+/// or its end, and with it the record.
+#[inline]
+fn turn_under_way(reading: &crate::sync::AtomicU8) -> bool {
+    reading.load(Ordering::SeqCst) == READING
 }
 
 /// The peeks of a socket `peeked_or_heard_since` makes while each is
@@ -5793,7 +5830,7 @@ const PEEK_ATTEMPTS: u32 = 4;
 fn peeked_or_heard_since(
     mut peek: impl FnMut() -> io::Result<usize>,
     notify: impl FnOnce(),
-    reading: &crate::sync::AtomicBool,
+    reading: &crate::sync::AtomicU8,
     heard: &crate::sync::AtomicU64,
     mark: u64,
 ) -> bool {
@@ -5848,6 +5885,11 @@ pub(super) struct StalledState {
     pub(super) unpaid_ack: Option<Incoming>,
 }
 
+/// When the receipts that the core has not taken since `since` are given up.
+fn given_up_at(since: Instant) -> Instant {
+    crate::gaps::judged_at(since, since + RESULT_WAIT)
+}
+
 impl StalledState {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
@@ -5861,7 +5903,7 @@ impl StalledState {
         if self.reports.is_empty() {
             return None;
         }
-        self.stalled_since.map(|since| since + RESULT_WAIT)
+        self.stalled_since.map(given_up_at)
     }
 
     /// Whether the next input turn reaches the parser: no packet waits for
@@ -7451,6 +7493,21 @@ impl<F: Framing> Task<F> {
             }
         }
         if reads == Reads::Not {
+            if self.core.input_closed.load(Ordering::Relaxed) {
+                let held = self.leftover.as_deref().map_or(0, Leftover::len);
+                let ended = self.core.end_input_cut_short(
+                    &mut self.parser,
+                    &mut scratch.incoming_batch,
+                    &mut self.stalled,
+                    (held, 0),
+                    "read_io",
+                )?;
+                if ended {
+                    self.leftover = None;
+                    self.read_owed = false;
+                }
+                progressed |= ended;
+            }
             return Ok(progressed);
         }
         scratch.incoming_batch.clear();
@@ -7464,7 +7521,7 @@ impl<F: Framing> Task<F> {
         // Bytes this turn takes from the socket are not yet recorded heard,
         // nor their packets in the lane (`Connection::may_have_heard_since`).
         if self.read_owed {
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
         }
         let mut heard_packet = false;
         // The packets of one read were received together.
@@ -11759,10 +11816,10 @@ mod tests {
     }
 
     /// A partial packet whose peer goes silent ends the connection at its
-    /// time, two seconds here, and its loop is not woken before: it sleeps until the
-    /// deadline, in both I/O modes.
+    /// time, two seconds here, and its loop wakes no oftener than it needs to see a
+    /// stop of the broker (`gaps::sleep_until`), in both I/O modes.
     #[test]
-    fn a_silent_partial_packet_is_closed_at_its_deadline_and_not_woken_for_before() {
+    fn a_silent_partial_packet_is_closed_at_its_deadline_and_seldom_woken_for_before() {
         const TIMEOUT: Duration = Duration::from_secs(2);
         for driver in Driver::both() {
             let (server, mut peer) = socket_pair();
@@ -11797,7 +11854,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(TIMEOUT) + 1,
                 "{}: {timed} timed wake-ups for one deadline",
                 driver.name()
             );
@@ -11805,9 +11862,9 @@ mod tests {
     }
 
     /// A write the peer does not read fails at the end of its budget, and
-    /// the loop is not woken for it before, in both I/O modes.
+    /// the loop is seldom woken for it before, in both I/O modes.
     #[test]
-    fn a_stalled_write_fails_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_stalled_write_fails_at_its_deadline_and_is_seldom_woken_for_before() {
         for driver in Driver::both() {
             let (server, peer) = socket_pair();
             socket2::SockRef::from(&peer)
@@ -11851,7 +11908,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(TEST_WRITE_TIMEOUT) + 1,
                 "{}: {timed} timed wake-ups for one write deadline",
                 driver.name()
             );
@@ -11860,9 +11917,9 @@ mod tests {
     }
 
     /// A receipt the core leaves no room for ends the transport after its
-    /// wait, and the loop is not woken for it before, in both I/O modes.
+    /// wait, and the loop is seldom woken for it before, in both I/O modes.
     #[test]
-    fn a_full_report_lane_ends_the_transport_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_full_report_lane_ends_the_transport_at_its_deadline_and_is_seldom_woken_for_before() {
         for driver in Driver::both() {
             let (server, _peer) = socket_pair();
             let connection = driver.spawn(server);
@@ -11889,7 +11946,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(RESULT_WAIT) + 1,
                 "{}: {timed} timed wake-ups for one receipt deadline",
                 driver.name()
             );

@@ -528,6 +528,55 @@ fn a_silent_client_is_closed_and_a_slow_one_is_kept() {
     }
 }
 
+/// The broker is stopped while others wait for the room of a client. Its time is
+/// that of a broker that runs, when it is judged and when it stops being: a
+/// client that goes on is kept, and a silent one is closed.
+#[test]
+fn a_stop_of_the_broker_is_not_the_time_of_a_client() {
+    use crate::gaps::look;
+    let mut now = Instant::now();
+    for goes_on in [false, true] {
+        // What the stop before gave is used up.
+        for _ in 0..30 {
+            now += Duration::from_millis(500);
+            look(now);
+        }
+        let mut bench = Bench::new(2 * MIB, 4);
+        bench.now = now;
+        assert!(bench.ask(0, MIB) && bench.ask(1, MIB));
+        assert!(bench.ask(2, MIB) && !bench.ask(3, MIB));
+        for _ in 0..9 {
+            bench.now += Duration::from_millis(500);
+            look(bench.now);
+        }
+        // 500 ms before its end.
+        bench.pass(120);
+        look(bench.now);
+        for index in [1, 2] {
+            bench.change(index, |held| held.came += MIB as u64);
+        }
+        assert_eq!(bench.look_at(3), Some(crate::gaps::GRACE));
+        assert_eq!(bench.told(0), []);
+        if goes_on {
+            // Its bytes come, and its next packet waits for its answer.
+            bench.ends(0);
+            bench.answers(0, MIB, MIB);
+            bench.look_at(3);
+            assert_eq!(bench.told(0), [], "closed for the time of the stop");
+        }
+        for _ in 0..10 {
+            bench.now += Duration::from_millis(500);
+            look(bench.now);
+            bench.look_at(3);
+        }
+        // The time of the two others ended in the stop too. They are before it
+        // if it went on, and what they hold is then enough.
+        let expected = if goes_on { vec![] } else { vec![Over] };
+        assert_eq!(bench.told(0), expected, "it goes on: {goes_on}");
+        now = bench.now;
+    }
+}
+
 /// In a shortage, a client that does not read its long answers is closed after
 /// its time, and one that has read them is not.
 #[test]

@@ -166,9 +166,6 @@ pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// over its grace, and a packet recorded meanwhile is served at the
 /// signal of its lane, not at the step.
 pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
-/// The same while the transport leaves unread what the peer sent, whose end the
-/// step does not decide.
-pub(crate) const UNREAD_DEFER_STEP: Duration = Duration::from_secs(1);
 /// How long a deadline charged to the peer, past its instant, may wait
 /// for the transport to read what the peer sent (`Peer::read_grace`),
 /// from its first deferral. Fixed, and independent of the partial-packet
@@ -886,7 +883,7 @@ impl EndWait {
     fn limit(&self, line: Instant, credit: Duration) -> Option<Instant> {
         let since = self.since?;
         let since = if self.in_line { since.max(line) } else { since };
-        peer_deadlines::fire_instant(since, credit, true)
+        peer_deadlines::end_instant(since, credit, true)
     }
 }
 
@@ -902,6 +899,15 @@ struct ConnackValues {
 }
 
 impl PeerCold {
+    /// When `takeover_look` ends, a gap of the broker counted
+    /// (`gaps::judged_at`).
+    #[inline]
+    fn takes_over_at(&self) -> Option<Instant> {
+        let until = self.takeover_look?;
+        let since = until.checked_sub(READ_DEFER_STEP).unwrap_or(until);
+        Some(crate::gaps::judged_at(since, until))
+    }
+
     /// Nothing of the cold part is owed: the end's reserved facts
     /// (`input_end`) included, which a collection during the end's drain
     /// (the last credit wait cleared there) would otherwise free before
@@ -1101,7 +1107,9 @@ struct Peer {
 struct ReadDeferral {
     /// The instant the deferred deadline runs from; `u64::MAX` for none.
     basis: u64,
-    /// The first deferral past it, from which the grace runs.
+    /// The first deferral past it, from which the grace runs. `u64::MAX`: the
+    /// system of the peer is asked whether it is there, until `recheck`,
+    /// whatever is heard meanwhile.
     first: u64,
     /// The instant the deadline is judged again: later than the last
     /// deferral, and never earlier than before it.
@@ -1114,6 +1122,10 @@ impl ReadDeferral {
         first: 0,
         recheck: 0,
     };
+
+    const fn asks(self) -> bool {
+        self.first == u64::MAX
+    }
 }
 
 /// `at` in nanoseconds since `started`.
@@ -1373,9 +1385,9 @@ impl Peer {
     /// is later than `now` and never moves earlier: the coordinator's wait
     /// ends there, not at once.
     ///
-    /// The grace starts when the broker reads: a deferral has no end while it
-    /// leaves `unread` what the peer sent, and is judged again a second later.
-    /// The standard counts from the last packet that the server receives
+    /// The grace starts when the broker reads. While it leaves unread what the
+    /// peer sent, it has no end, and `keep_alive_waits` judges the deadline. The
+    /// standard counts from the last packet that the server receives
     /// (MQTT-3.1.2-22). One that the broker holds and has not read, in the
     /// socket or in the transport, is received.
     ///
@@ -1384,10 +1396,10 @@ impl Peer {
     /// process may have stopped, and a grace counted from it could be spent
     /// before the broker runs again to read. Whether the deferral is within
     /// the grace is judged at `now`, the instant the pass read what it saw.
-    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant, unread: bool) -> bool {
+    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
         let (basis, now) = (ns_since(started, basis), ns_since(started, now));
         let mut from = now;
-        if unread || self.read_deferred.basis != basis {
+        if self.read_deferred.basis != basis {
             from = now.max(ns_since(started, crate::mono::now()));
             self.read_deferred = ReadDeferral {
                 basis,
@@ -1400,16 +1412,58 @@ impl Peer {
             .first
             .saturating_add(span_ns(READ_DEFER_GRACE))
             .saturating_add(1);
-        let step = if unread {
-            UNREAD_DEFER_STEP
-        } else {
-            READ_DEFER_STEP
-        };
-        let step = from.saturating_add(span_ns(step));
+        let step = from.saturating_add(span_ns(READ_DEFER_STEP));
         let within = now < grace_end;
         let recheck = if within { step.min(grace_end) } else { step };
         self.read_deferred.recheck = self.read_deferred.recheck.max(recheck);
         within
+    }
+
+    /// Whether Keep Alive, running from `basis` and past its instant at `now`,
+    /// waits: for the transport to read (`read_grace`), or, while this one leaves
+    /// unread what waits in its socket, for what the system says of that
+    /// (`Connection::judge_unread`). `mark` is the `heard_mark` read before.
+    fn keep_alive_waits(
+        &mut self,
+        basis: Instant,
+        mark: u64,
+        now: Instant,
+        started: Instant,
+    ) -> bool {
+        let unread = self.io.leaves_unread();
+        let mut asked = self.read_deferred.asks();
+        if asked && !(unread && self.read_deferred.basis == ns_since(started, basis)) {
+            self.io.ask_no_more();
+            self.read_deferred = ReadDeferral::NONE;
+            asked = false;
+            if (self.keep_alive_at(basis, started)).is_some_and(|at| now < at) {
+                return true;
+            }
+        }
+        if !self.io.may_have_heard_since(mark) {
+            return false;
+        }
+        if !unread {
+            return self.read_grace(basis, now, started) || self.io.heard_mark() != mark;
+        }
+        let span = Duration::from_millis(keep_alive_ms(self.keep_alive));
+        let (after, asks) = match self.io.judge_unread(span, asked) {
+            None => {
+                // Read meanwhile: its clock starts again with these bytes.
+                self.read_deferred = ReadDeferral::NONE;
+                return self.io.heard_mark() != mark;
+            }
+            Some(net::JudgedAgain::After(after)) => (after, false),
+            Some(net::JudgedAgain::Asked(after)) => (after, true),
+        };
+        let from = ns_since(started, now.max(crate::mono::now()));
+        let recheck = from.saturating_add(span_ns(after));
+        self.read_deferred = ReadDeferral {
+            basis: ns_since(started, basis),
+            first: if asks { u64::MAX } else { recheck },
+            recheck,
+        };
+        true
     }
 
     /// The instant a deadline charged to the peer, counted from `basis`
@@ -1419,10 +1473,14 @@ impl Peer {
     #[inline]
     fn read_deferred_at(&self, basis: Instant, fire: Instant, started: Instant) -> Instant {
         let deferral = self.read_deferred;
+        let recheck = started + Duration::from_nanos(deferral.recheck);
+        if deferral.asks() {
+            return recheck;
+        }
         if deferral.basis == u64::MAX || deferral.basis != ns_since(started, basis) {
             return fire;
         }
-        fire.max(started + Duration::from_nanos(deferral.recheck))
+        fire.max(recheck)
     }
 
     /// Whether its TLS handshake is not over (`Runtime::authenticated`).
@@ -1452,10 +1510,12 @@ impl Peer {
             } else {
                 span
             };
-            return peer_deadlines::fire_instant(self.connect_since(started), span, true);
+            return peer_deadlines::end_instant(self.connect_since(started), span, true);
         }
-        let fire = peer_deadlines::fire_instant(self.connect_since(started), span, true)?;
-        Some(self.read_deferred_at(self.created_instant(started), fire, started))
+        let since = self.connect_since(started);
+        let fire = peer_deadlines::fire_instant(since, span, true)?;
+        let at = self.read_deferred_at(self.created_instant(started), fire, started);
+        Some(crate::gaps::judged_at(since, at))
     }
 
     /// The instant Keep Alive, running from `basis` (the last packet heard
@@ -1479,7 +1539,8 @@ impl Peer {
             Duration::from_millis(keep_alive_ms(self.keep_alive)),
             true,
         )?;
-        Some(self.read_deferred_at(basis, fire, started))
+        let at = self.read_deferred_at(basis, fire, started);
+        Some(crate::gaps::judged_at(basis, at))
     }
 
     /// Whether the queues of this connection are shrunk once it has been
@@ -5306,7 +5367,7 @@ impl Runtime<'_> {
     /// checks that act on it (tests).
     #[cfg(test)]
     fn scan_peer_deadlines(&self, peer: &Peer, owed: &mut Vec<(PeerDeadline, Instant)>) {
-        use peer_deadlines::fire_instant;
+        use peer_deadlines::{end_instant, fire_instant};
         let cold = peer.cold.as_deref();
         let mut owe = |kind, at: Option<Instant>| {
             if let Some(at) = at {
@@ -5328,12 +5389,12 @@ impl Runtime<'_> {
         if let Some((_, since)) = peer.closing() {
             owe(
                 PeerDeadline::CloseFlush,
-                fire_instant(since, CLOSE_FLUSH_FALLBACK, true),
+                end_instant(since, CLOSE_FLUSH_FALLBACK, true),
             );
             if cold.is_some_and(|c| c.grace_entered) {
                 owe(
                     PeerDeadline::TlsGrace,
-                    fire_instant(since, peer_deadlines::TLS_TERMINAL_GRACE, false),
+                    end_instant(since, peer_deadlines::TLS_TERMINAL_GRACE, false),
                 );
             }
             return;
@@ -5347,14 +5408,17 @@ impl Runtime<'_> {
         if let Some(since) = cold.and_then(|c| c.capacity_wait) {
             owe(
                 PeerDeadline::CapacityWait,
-                fire_instant(
+                end_instant(
                     since.max(self.progress_at.credit),
                     self.limits.settings.bounds.credit,
                     true,
                 ),
             );
         }
-        owe(PeerDeadline::Takeover, cold.and_then(|c| c.takeover_look));
+        owe(
+            PeerDeadline::Takeover,
+            cold.and_then(PeerCold::takes_over_at),
+        );
         owe(
             PeerDeadline::KeepAlive,
             peer.keep_alive_at(peer.last_heard_or_packet(self.started), self.started),
@@ -15349,8 +15413,12 @@ impl Runtime<'_> {
                                 .get_mut(&generation)
                                 .expect("live peer")
                                 .cold_mut();
-                            if now.saturating_duration_since(since)
-                                < peer_deadlines::TLS_TERMINAL_GRACE
+                            if peer_deadlines::end_instant(
+                                since,
+                                peer_deadlines::TLS_TERMINAL_GRACE,
+                                false,
+                            )
+                            .is_some_and(|at| now < at)
                             {
                                 cold.tls_grace = true;
                                 #[cfg(test)]
@@ -15523,7 +15591,7 @@ impl Runtime<'_> {
         };
         let closing = p.closing();
         if closing.is_none()
-            && let Some(until) = p.cold.as_deref().and_then(|c| c.takeover_look)
+            && let Some(until) = p.cold.as_deref().and_then(PeerCold::takes_over_at)
             && (now >= until || !p.io.may_hold_input())
         {
             return self.take_over(generation);
@@ -15534,16 +15602,21 @@ impl Runtime<'_> {
         let heard_mark = p.io.heard_mark();
         let last_heard_or_pkt = p.last_heard_or_packet(self.started);
         let expired = if let Some((code, since)) = closing {
-            (now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK).then_some(code)
+            peer_deadlines::end_instant(since, CLOSE_FLUSH_FALLBACK, true)
+                .is_some_and(|at| now >= at)
+                .then_some(code)
         } else if (p.pending || !p.connected)
             && p.connect_at(self.started, self.limits.settings.bounds.connect)
                 .is_some_and(|at| now >= at)
         {
             Some("connect_deadline")
-        } else if capacity_wait.is_some_and(|since| {
-            now.saturating_duration_since(since.max(self.progress_at.credit))
-                > self.limits.settings.bounds.credit
-        }) {
+        } else if capacity_wait
+            .and_then(|since| {
+                let since = since.max(self.progress_at.credit);
+                peer_deadlines::end_instant(since, self.limits.settings.bounds.credit, true)
+            })
+            .is_some_and(|at| now >= at)
+        {
             Some("input_capacity")
         } else if p
             // The clock runs from the last complete packet the transport
@@ -15591,10 +15664,10 @@ impl Runtime<'_> {
         // The deferral lets the broker read; it lasts the grace of
         // `Peer::read_grace` unless a packet is recorded: bytes that frame
         // no packet (TLS records without application data) do not hold it.
-        // A transport that has stopped reading, its lane full, may take
-        // longer: while bytes wait there (`Connection::leaves_unread`), a
-        // packet has reached the server and only the broker has not looked at
-        // it, so the grace has not begun.
+        // A transport that has stopped reading may take longer: while bytes wait
+        // there (`Connection::leaves_unread`), only the broker has not looked at
+        // them, so the grace has not begun. When they came, and whether more
+        // could have, the system says (`Connection::judge_unread`).
         // A deferred deadline is judged again a step later
         // (`READ_DEFER_STEP`), not at the next pass: its instant, the same
         // here and in the index (`Peer::keep_alive_at`, `Peer::connect_at`),
@@ -15609,16 +15682,14 @@ impl Runtime<'_> {
         #[cfg(any(test, feature = "test-hooks"))]
         let judged = expired;
         let expired = expired.filter(|&code| match code {
-            "keep_alive" => !self.peers.get_mut(&generation).is_some_and(|p| {
-                let unread = p.io.leaves_unread();
-                p.io.may_have_heard_since(heard_mark)
-                    && (p.read_grace(last_heard_or_pkt, now, started, unread)
-                        || p.io.heard_mark() != heard_mark)
-            }),
+            "keep_alive" => !self
+                .peers
+                .get_mut(&generation)
+                .is_some_and(|p| p.keep_alive_waits(last_heard_or_pkt, heard_mark, now, started)),
             "connect_deadline" => !self.peers.get_mut(&generation).is_some_and(|p| {
                 !p.connect_taken()
                     && (heard_mark != 0 || p.io.may_have_heard_since(heard_mark))
-                    && (p.read_grace(p.created_instant(started), now, started, false)
+                    && (p.read_grace(p.created_instant(started), now, started)
                         || p.io.heard_mark() != heard_mark)
             }),
             _ => true,

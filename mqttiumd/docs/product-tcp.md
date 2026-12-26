@@ -1138,27 +1138,47 @@ arrives meanwhile is served at once, as any packet is; a peer whose bytes have
 all been read, a byte of a packet and silence included, is not deferred and is
 closed at its deadline.
 
-Keep Alive does not judge a client that the broker has stopped reading while
-its bytes wait, in the socket or in the transport: its messages wait for the
-store, for room, for a place in its window or for a credit, and its PINGREQ behind
-them. The clock starts again when these bytes are read, and with each 256 KiB that
-the broker reads at once of a longer packet, so a client that is gone
-meanwhile is found one and a half Keep Alive after its last byte is read, and
-5 seconds at most if the broker was reading as it was judged. The write of its
-answers has its own limit (`mqttiumd_write_timeout`). A client
-whose bytes have all been read is judged, although its later packets would find
-no room.
+When the broker has stopped reading a client whose bytes wait, for the store, for
+room, for a place in its window or for a credit, Keep Alive runs from the last bytes
+that its socket has received, read or not. Past it, on Linux, the broker looks at the
+socket:
 
-A client that is gone and waits for room is found one and a half Keep Alive after
-its turn comes. No single time bounds that turn: it depends on those that wait
-before it. Each of them has 5 seconds, and 1 second more for each 32 KiB that it
-sends: 39 seconds at most for the longest packet. As many have theirs at once as
-three quarters of the part hold, about twenty of the longest packets on a machine
-of 1 GiB. So a hundred clients before it, each in the middle of such a packet, take
-half a minute if they are gone too, and three minutes at most if they send as
-slowly as the broker allows. All the 4,096 of the default would take twenty minutes,
-and two hours at most. Meanwhile it keeps its connection and about 34 KiB, and its
-Will is not published; its own next connection takes its place at once.
+- the client could have sent more, since at least half of the memory of its socket is
+  free and the system refused nothing of what it sent: it is silent, and is closed;
+- it may be blocked, since the broker does not read it: its system is asked whether it
+  is there, for a little more than half a Keep Alive, 6 seconds at least. A link that is
+  cut for less than half a Keep Alive ends no client. Without an answer it is closed,
+  at 2.1 Keep Alive, or a little later if some output waited for it. With one it is
+  not, and is judged again one and a half Keep Alive after it.
+
+A client that only waits for a PINGRESP, and sends nothing meanwhile, is silent too: the
+answer to its PINGREQ may wait behind packets that the broker does not read yet.
+
+Linux answers through its module `tcp_diag`, which it loads by itself. Where it is not
+there, the start says so (`startup_warning`), and the broker does as on another system.
+
+A client that ends its connection, or whose system resets it, in the middle of a packet
+that waits for room is known at once. In two cases a client that waits for room is
+found only when its turn comes: its program hangs while its system answers, its socket
+being full; or it ended behind whole packets that the broker has not read, where a
+DISCONNECT may be. On other systems than Linux, every silent client is found then only.
+
+No single time bounds that turn: it depends on those that wait before it. Each of them
+has 5 seconds, and 1 second more for each 32 KiB that it sends: 39 seconds at most for
+the longest packet. As many have theirs at once as three quarters of the part hold,
+about twenty of the longest packets on a machine of 1 GiB. Meanwhile such a client keeps
+its connection and about 34 KiB, and its Will is not published; its own next connection
+takes its place at once.
+
+When the broker reads again, the clock starts with what it reads, and with each 256 KiB
+that it reads at once of a longer packet; a client is then found 5 seconds late at most,
+if the broker was reading as it was judged. The write of its answers has its own limit
+(`mqttiumd_write_timeout`).
+
+The time in which the broker does not run counts against no client. After a stop of more
+than half a second (a paused container, a machine that swaps), a wait that began before it
+has 5 seconds more, counted while the broker runs and given once, before it ends a
+connection. Message Expiry, Session Expiry and Will Delay go on. A slow disk is no stop.
 
 The CONNECT deadline has two parts. The
 peer's: its CONNECT received within the CONNECT timeout (3 s by default) of

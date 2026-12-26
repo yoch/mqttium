@@ -1020,7 +1020,7 @@ impl<F: Framing> Task<F> {
         let carried =
             turn.is_ok() && matches!(self.machine.phase, Phase::Active) && !self.state.wants_read();
         if !carried {
-            self.core.reading.store(false, Ordering::Release);
+            self.core.reading.store(NOT_READING, Ordering::Release);
         }
         #[cfg(test)]
         if turn.is_ok() && matches!(self.machine.phase, Phase::Active) {
@@ -1041,6 +1041,7 @@ impl<F: Framing> Task<F> {
         // The deadline is judged once the bytes available have been read
         // (`sent == 0 && read == 0` below): a handshake whose bytes arrived
         // in time and are read late, after a stall of the broker, goes on.
+        let end = crate::gaps::judged_at(start, start + self.machine.handshake_timeout);
         while self.state.is_handshaking() || self.state.wants_write() {
             if received >= HANDSHAKE_BYTES {
                 return Err("tls_handshake_bytes");
@@ -1052,12 +1053,12 @@ impl<F: Framing> Task<F> {
                 Flush::Interrupted => {
                     return Ok(Turn {
                         progress: true,
-                        deadline: Some(start + self.machine.handshake_timeout),
+                        deadline: Some(end),
                         settled: false,
                     });
                 }
             };
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
             let read = match self.read_ciphertext(HANDSHAKE_BYTES - received, true)? {
                 CipherRead::Bytes { count, .. } => count,
                 CipherRead::Drained => 0,
@@ -1066,7 +1067,7 @@ impl<F: Framing> Task<F> {
                 CipherRead::Retry => {
                     return Ok(Turn {
                         progress: true,
-                        deadline: Some(start + self.machine.handshake_timeout),
+                        deadline: Some(end),
                         settled: false,
                     });
                 }
@@ -1074,12 +1075,12 @@ impl<F: Framing> Task<F> {
             received += read;
             self.machine.phase = Phase::Handshake { start, received };
             if sent == 0 && read == 0 {
-                if start.elapsed() >= self.machine.handshake_timeout {
+                if Instant::now() >= end {
                     return Err("tls_handshake_deadline");
                 }
                 return Ok(Turn {
                     progress,
-                    deadline: Some(start + self.machine.handshake_timeout),
+                    deadline: Some(end),
                     settled: false,
                 });
             }
@@ -1497,6 +1498,19 @@ impl<F: Framing> Task<F> {
         if reads == Reads::Not {
             // Its client has the time of a record again once it is read.
             self.machine.record_since = None;
+            if self.core.input_closed.load(Ordering::Relaxed) {
+                // A record is longer than the plaintext that it brings.
+                let held = held(&mut self.state) + self.machine.records.came();
+                let ended = self.core.end_input_cut_short(
+                    &mut self.machine.parser,
+                    &mut scratch.incoming_batch,
+                    &mut self.stalled,
+                    (held, self.machine.records.rest()),
+                    "tls_read_io",
+                )?;
+                self.machine.read_owed &= !ended;
+                progressed |= ended;
+            }
             return Ok(progressed);
         }
         scratch.incoming_batch.clear();
@@ -1512,7 +1526,7 @@ impl<F: Framing> Task<F> {
         // nor their packets in the lane (`Connection::may_have_heard_since`).
         let reading = self.machine.read_owed;
         if reading {
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
         }
         let mut heard_packet = false;
         let in_hand = !self.state.wants_read();
@@ -2229,9 +2243,9 @@ pub(super) mod tests {
     }
 
     /// A client that sends nothing is closed at the end of the handshake
-    /// budget, and the reactor is not woken for it before.
+    /// budget, and the reactor is seldom woken for it before.
     #[test]
-    fn a_silent_handshake_ends_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_silent_handshake_ends_at_its_deadline_and_is_seldom_woken_for_before() {
         let pki = pki();
         let pool = Reactors::new(1).unwrap();
         let (server, _client) = socket_pair();
@@ -2245,7 +2259,7 @@ pub(super) mod tests {
             "closed after {took:?}"
         );
         assert!(
-            timed <= 2,
+            timed <= crate::gaps::sleeps(HANDSHAKE_TIMEOUT) + 1,
             "{timed} timed wake-ups for one handshake deadline"
         );
     }
@@ -3870,6 +3884,67 @@ pub(super) mod tests {
         holds.settle_input(2 * packet.len() as u32, Owes::Nothing);
         runs(&mut task, &mut scratch, &|_| waits.queued_incoming() == 1);
         runs(&mut full, &mut scratch, &|_| holds.queued_incoming() > 10);
+    }
+
+    /// A client that ends while it waits for room is known at once if what came
+    /// of its packet, or of the record that it began, can never be whole
+    /// (`intake_tests::a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it`).
+    /// A record that is whole may bring the last packets of the client: it is
+    /// opened once it has room, and what follows it is known then.
+    #[test]
+    fn a_client_that_ends_in_a_record_without_room_does_not_wait_for_it() {
+        let pki = pki();
+        // The packet, the bytes that never come of its records, and whether the
+        // first of them is whole.
+        for (length, lacks, opens) in [
+            (16_000, 1, false),
+            (30_000, 16_000, false),
+            (30_000, 1, true),
+            (30_000, 0, true),
+        ] {
+            let room = Arc::new(InputRoom::new(50_000, PACKET_ROOM));
+            let limits = TransportLimits {
+                room: Some(Arc::clone(&room)),
+                ..TransportLimits::DEFAULT
+            };
+            let (mut full, holds, mut holder, mut scratch) = direct_with(&pki, &limits);
+            let (mut task, waits, mut waiter, _) = direct_with(&pki, &limits);
+            holds.open_input(0);
+            waits.open_input(0);
+            let packet = whole(9_000);
+            for _ in 0..4 {
+                let record = sealed(&mut holder, &packet);
+                takes(&mut full, &holder, &mut scratch, &record);
+            }
+            let held = room.count();
+            let records = sealed(&mut waiter, &whole(length));
+            let sent = &records[..records.len() - lacks];
+            (&waiter.sock).write_all(sent).unwrap();
+            waiter.sock.shutdown(std::net::Shutdown::Write).unwrap();
+            let runs = |task: &mut Task, scratch: &mut ReactorScratch, done: &dyn Fn() -> bool| {
+                let end = Instant::now() + SET_UP;
+                while !done() {
+                    assert!(Instant::now() < end, "{length}, {lacks}");
+                    task.readable(true);
+                    task.input_closed();
+                    while task.turn(scratch).unwrap().progress {}
+                }
+            };
+            if opens {
+                runs(&mut task, &mut scratch, &|| room.is_short());
+                assert!(!task.turn(&mut scratch).unwrap().progress);
+                assert!(!waits.input_ended());
+                holds.settle_input(4 * packet.len() as u32, Owes::Nothing);
+            }
+            runs(&mut task, &mut scratch, &|| waits.input_ended());
+            assert!(!room.is_short());
+            if lacks == 0 {
+                assert_eq!(waits.queued_incoming(), 2, "the packet, and the end");
+                continue;
+            }
+            assert_eq!(room.count(), if opens { 0 } else { held });
+            assert_eq!(input_ended(&waits), Some("truncated_packet"));
+        }
     }
 
     /// Each byte counts once, whether the parser takes a packet in one look, in
