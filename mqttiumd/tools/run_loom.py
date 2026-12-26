@@ -11,7 +11,8 @@ Enforces four fail-closed checks:
    guard in ``crates/mqttiumd/src/sync.rs``.
 2. The compiled test binary's ``--list`` inventory for
    ``delivery_shard::loom_tests::``, ``wake::loom_tests::``,
-   and ``events::loom_tests::`` must match the explicit manifest below
+   ``events::loom_tests::`` and ``events::queue::loom_tests::`` must
+   match the explicit manifest below
    (no silently unverified or missing harnesses).
 3. Each named harness executes explicitly with ``--exact`` and its output
    must confirm exactly ``1 passed; 0 failed; 0 ignored`` (and
@@ -47,6 +48,16 @@ HARNESSES: tuple[tuple[str, bool], ...] = (
     ("events::loom_tests::loom_counters_no_signal_mutant_fails", True),
     ("events::loom_tests::loom_counters_late_clear_mutant_fails", True),
     ("events::loom_tests::loom_counters_first_counter_only_mutant_fails", True),
+    ("events::queue::loom_tests::loom_queue_two_records_race_the_exchange", False),
+    ("events::queue::loom_tests::loom_queue_late_clear_mutant_fails", True),
+    ("events::queue::loom_tests::loom_queue_the_segment_changes_among_the_lines", False),
+    ("events::queue::loom_tests::loom_queue_a_full_queue_and_its_return", False),
+    ("events::queue::loom_tests::loom_queue_early_count_mutant_fails", True),
+    ("events::queue::loom_tests::loom_queue_a_record_is_waited_for", False),
+    ("events::queue::loom_tests::loom_queue_silent_line_mutant_fails", True),
+    ("events::queue::loom_tests::loom_queue_a_stop_waits_for_the_last_lines", False),
+    ("events::queue::loom_tests::loom_queue_a_stop_asks_for_a_try", False),
+    ("events::queue::loom_tests::loom_queue_silent_stop_mutant_fails", True),
 )
 
 # The modules whose harnesses `--list` must show exactly as listed above.
@@ -54,6 +65,7 @@ MODULES: tuple[str, ...] = (
     "delivery_shard::loom_tests::",
     "wake::loom_tests::",
     "events::loom_tests::",
+    "events::queue::loom_tests::",
 )
 
 # Every variable of Loom 0.7.3 (`loom::model::Builder::new`) that bounds,

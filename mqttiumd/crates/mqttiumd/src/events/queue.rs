@@ -30,6 +30,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+#[cfg(all(loom, test))]
+mod loom_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;
 
