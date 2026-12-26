@@ -2078,7 +2078,8 @@ SIGHUP. If the path no longer leads to the file in use, the broker leaves
 that file, whose last line is whole, and opens the path again: every record
 that follows the signal is in the new file, and the sequence goes on. An empty
 file which that program put there is used as it is, with its owner and its
-mode; any other becomes the `.previous` segment, as at a start. When the path
+mode; any other becomes the `.previous` segment, as at a start,
+unless another run writes it. When the path
 cannot be opened, the file in use stays in use, and a `log_reopen_failed`
 record gives the `cause`; the next SIGHUP tries again. Without a signal the
 broker writes to the moved file until its next change of segment, which opens

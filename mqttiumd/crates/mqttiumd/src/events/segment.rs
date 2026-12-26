@@ -31,7 +31,7 @@ pub(super) struct Segment {
 fn locked_elsewhere(_: std::fs::TryLockError) -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
-        "event file is locked by another process",
+        "event file is locked by another run",
     )
 }
 
@@ -145,24 +145,29 @@ impl Segment {
     /// program that rotates logs moved it, or a change of segment stopped
     /// halfway. Whether it did. An empty file there is used as it is, with
     /// the owner and the mode that program gave it; any other becomes the
-    /// previous segment, as at the start of a run. After an error the open
-    /// file is still in use.
+    /// previous segment, as at the start of a run, unless another run writes
+    /// it. After an error the open file is still in use.
     pub(super) fn reopen(&mut self) -> io::Result<bool> {
         if self.is_at_its_path()? {
             return Ok(false);
         }
-        match regular(&self.path, NOT_REGULAR)? {
-            Some(there) if there.len() == 0 => {
+        // Its lock is held until the new file has its own, as at the start.
+        let found = match regular(&self.path, NOT_REGULAR)? {
+            Some(there) => {
                 let file = OpenOptions::new().append(true).open(&self.path)?;
                 file.try_lock().map_err(locked_elsewhere)?;
-                self.file = file;
-                self.bytes = 0;
-                return Ok(true);
+                if there.len() == 0 {
+                    self.file = file;
+                    self.bytes = 0;
+                    return Ok(true);
+                }
+                self.set_aside()?;
+                Some(file)
             }
-            Some(_) => self.set_aside()?,
-            None => {}
-        }
+            None => None,
+        };
         self.create()?;
+        drop(found);
         Ok(true)
     }
 

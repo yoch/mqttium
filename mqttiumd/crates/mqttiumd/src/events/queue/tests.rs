@@ -676,6 +676,31 @@ fn a_path_opened_again_is_the_change_of_segment_that_waits() {
     }
 }
 
+/// A file at the path that another run writes is not this one's to move.
+#[test]
+fn a_file_that_another_run_writes_is_left_where_it_is() {
+    for level in LEVELS {
+        let bench = Bench::open(level);
+        bench.emit("starting").unwrap();
+        bench.file().written_for_test();
+        let moved = bench.directory.join("events.jsonl.1");
+        std::fs::rename(bench.path(), &moved).unwrap();
+        std::fs::write(bench.path(), "another\n").unwrap();
+        let other = std::fs::File::open(bench.path()).unwrap();
+        other.try_lock().unwrap();
+        bench.events.reopen_file().unwrap();
+        until("the failure is told", || lines(&moved).len() == 2);
+        bench.stop().unwrap();
+        assert_eq!(
+            kinds(&lines(&moved)),
+            ["starting", "log_reopen_failed", "stopped"]
+        );
+        assert_eq!(std::fs::read_to_string(bench.path()).unwrap(), "another\n");
+        std::fs::remove_file(bench.path()).unwrap();
+        assert!(bench.end().previous.is_empty());
+    }
+}
+
 /// The path still leads to the file: nothing is opened, and nothing written.
 #[test]
 fn a_file_that_nobody_moved_stays_in_use() {
