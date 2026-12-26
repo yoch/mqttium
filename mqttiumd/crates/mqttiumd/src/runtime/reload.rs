@@ -4,8 +4,10 @@
 //!
 //! As Mosquitto, a reload applies what can be reloaded and leaves the rest
 //! as it was, naming each such directive (`restart_required`). Here the
-//! reloadable directives are the access ones: `allow_anonymous`,
-//! `password_file` and `acl_file`. Who a reload affects:
+//! reloadable directives are the access ones, `allow_anonymous`,
+//! `password_file` and `acl_file`, and `certfile` and `keyfile`, which
+//! are read apart (`certificates`): neither waits for the other. Who a reload
+//! affects:
 //! - removed: a principal no listener of the new file admits (no line in
 //!   the new password file; anonymous access turned off everywhere; a user
 //!   name once its listener's file is dropped with anonymous access off).
@@ -71,6 +73,8 @@ pub(super) struct Reload {
     /// Incremented by each reload that parsed.
     pub(super) generation: u64,
     pub(super) event: Option<Box<Event>>,
+    /// The thread that reads the certificates, while it has some to read.
+    pub(super) reading: Option<super::reading::Reading>,
     /// The access rules in force, as read with the configuration in force
     /// (the basis of the next reload's `narrowed`).
     pub(super) rules: Option<Arc<AclPolicy>>,
@@ -294,8 +298,10 @@ impl Runtime<'_> {
     /// is journalled (`policy_reload_failed`); a changed directive that
     /// cannot be reloaded is left as it was and named (`restart_required`).
     /// A broker started from its command line has no file to read again.
-    /// During an event, a SIGHUP is kept for its end.
+    /// During an event, a SIGHUP is kept for its end. The certificates are
+    /// read again whatever becomes of the file.
     pub(super) fn reload_if_asked(&mut self) -> Result<(), Failure> {
+        self.certificates_found()?;
         if !self.reload.request.take() {
             return Ok(());
         }
@@ -311,6 +317,7 @@ impl Runtime<'_> {
     /// no event began.
     fn reload_read(&mut self, carried: Vec<Held>) -> Result<Vec<Held>, Failure> {
         let Some(source) = self.reload.source.as_ref() else {
+            self.certificates_ask(None)?;
             return Ok(carried);
         };
         let generation = self.reload.generation.wrapping_add(1);
@@ -322,10 +329,12 @@ impl Runtime<'_> {
                     report.errors.len().max(1),
                     report.errors.first(),
                 )?;
+                self.certificates_ask(None)?;
                 return Ok(carried);
             }
             Err(error) => {
                 self.reload_failed(generation, 1, Some(&error))?;
+                self.certificates_ask(None)?;
                 return Ok(carried);
             }
         };
@@ -337,6 +346,7 @@ impl Runtime<'_> {
             Ok(parsed) => parsed,
             Err(error) => {
                 self.reload_failed(generation, 1, Some(&error))?;
+                self.certificates_ask(None)?;
                 return Ok(carried);
             }
         };
@@ -349,6 +359,7 @@ impl Runtime<'_> {
                 )
                 .map_err(event_failure)?;
         }
+        self.certificates_ask(Some(&parsed.listeners))?;
         self.reload_begin(generation, parsed, carried)
     }
 
@@ -1396,7 +1407,8 @@ const TLS_DIRECTIVES: [(&str, Admission, TlsField); 6] = [
 /// The directives whose change a reload cannot apply, as the families the
 /// file sets them by: each is left as it was and named in a
 /// `restart_required` record. Everything but `allow_anonymous`,
-/// `password_file` and `acl_file`.
+/// `password_file` and `acl_file`, and `certfile` and `keyfile`: whether a
+/// listener has them at all is another matter (`for_running`).
 #[must_use]
 pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'static str> {
     let mut changed = Vec::new();
@@ -1419,7 +1431,11 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         &crate::config::ParsedListener,
     ) -> bool| { pairs().any(|(a, b)| differs(a, b)) };
     check(listeners_differ, "listener");
-    for (name, _, field) in TLS_DIRECTIVES {
+    let of_the_start = |name: &str| !matches!(name, "certfile" | "keyfile");
+    for (name, _, field) in TLS_DIRECTIVES
+        .into_iter()
+        .filter(|(name, ..)| of_the_start(name))
+    {
         check(
             any(&|a, b| field(&a.transport) != field(&b.transport)),
             name,

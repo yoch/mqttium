@@ -45,7 +45,7 @@ impl Authority {
         ));
         std::fs::write(
             self.0.join(format!("{name}.ext")),
-            "subjectAltName=IP:127.0.0.1,IP:::1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n",
+            "subjectAltName=IP:127.0.0.1,IP:::1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\n",
         )
         .unwrap();
     }

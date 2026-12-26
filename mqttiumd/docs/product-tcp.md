@@ -1657,7 +1657,7 @@ something of it while it serves, as they do of Mosquitto:
 
 | Signal | What the broker does |
 | - | - |
-| SIGHUP | Reads its configuration file again (see the migration guide) |
+| SIGHUP | Reads its configuration file again, and the [certificate and key](migration-from-mosquitto.md#certificates-read-again) of each TLS listener |
 | SIGUSR1 | Writes what its store has not written yet. In `volatile` mode with snapshots, an image, whatever the interval: `volatile_snapshot_saved`, with `forced` true, says that the file is whole and holds everything acknowledged before the signal. Otherwise nothing waits, and `save_without_effect` says why in `cause`: `each_change_is_on_disk` (`durable` and `log`), `store_in_memory_only` (no file to write), `snapshot_is_current` (nothing changed since the last image) |
 | SIGUSR2 | Nothing but the record `signal_not_served`. Mosquitto prints its subscriptions and retained topics for its developers |
 

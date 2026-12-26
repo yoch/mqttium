@@ -52,7 +52,7 @@ in a path or a name.
 | Logging | `log_dest file\|stdout\|stderr\|syslog\|none`, `log_type`, `log_facility`, `log_timestamp`, `log_timestamp_format`, `connection_messages`, `sys_interval` | Without `log_dest`, standard error. `log_dest none` removes the destinations written before it and those written after it are used, as in Mosquitto; with no destination after it, no record is written anywhere, the journal beside the store included (the start-up report on standard error stays). `log_dest file PATH` is the journal file (created 0600); `stdout`, `stderr` and `syslog` (a datagram to `/dev/log`, facility `daemon`, or `local0` to `local7` from `log_facility`) receive it through a bounded queue of 4,096 lines that never makes the broker wait: what it cannot hold is dropped, counted and announced. `log_type error\|warning\|notice\|information` is the `ops` level, `debug\|all` the `audit` level; `subscribe\|unsubscribe\|websockets` is the `ops` level too, with a warning at the start, since no record is about them. `log_type none` takes back the `log_type` lines above it: with none below it, no record is written anywhere. `connection_messages false` counts connections instead of writing them. `log_timestamp` (on by default, as in Mosquitto) gives every record a `time` member, the wall clock in RFC 3339 UTC with microseconds; `log_timestamp false` removes it. `log_timestamp_format` is accepted and not applied, with a warning at the start. The records are [JSON lines](#stated-differences) |
 | Process | `user`, `pid_file`, `include_dir` | Started as root, the broker clears its supplementary groups, sets the group, then the user (`user`, by default `mosquitto`), and checks that root cannot be regained, before it opens anything; not started as root, `user` has no effect. `pid_file` is written after that drop, as the user it left, once the listeners are bound, and removed at exit if it still holds the broker's process identifier; a directory that user cannot write refuses the start, and so does a `pid_file` naming a file the broker manages (the store or one of its files, the journal or its previous segment, the password or access file, a Mosquitto database found beside the store). The configuration file and the files it names must be readable by the account the broker drops to, otherwise a reload fails and is reported (`policy_reload_failed`). `include_dir` reads the directory's `*.conf` files in lexicographic order (one level, at most 64 files); `per_listener_settings` scoping continues across them |
 | Persistence | `persistence` (or `retained_persistence`, its other name), `persistence_location`, `persistence_file`, `autosave_interval` | No `persistence` line (or `persistence false`): the store is in memory and no file is written. `persistence true`: a durable store that commits each change before it is acknowledged (`autosave_interval` is accepted and has no effect). Its file is `mqttiumd.sqlite`, or `<persistence_file>.mqttiumd.sqlite` with `persistence_file`, in `persistence_location` or, without one, in the working directory. The journal goes beside it (the store's name with `.events.jsonl` in place of `.sqlite`) unless `log_dest file` names one or `log_dest none` is written. `--db` and `--existing-db` on the command line name a durable store and take precedence, whatever `persistence` says; an existing store (`--existing-db`) with the volatile store without snapshots is refused, as it would be read and never saved. The journal, either of its segments, may not take the name of the store's files, the password or access file or a Mosquitto database found beside the store, nor the store that of the last three: the start is refused before anything is written. The store creates its files 0600 (database, write-ahead and shared-memory files, lock, log and next log); at start-up, as the user the broker runs as, an existing one with a wider mode is made 0600 again, as Mosquitto makes `mosquitto.db` 0600 again at its next save, and the start-up report and a `store_file_mode_tightened` journal record name each file changed and its former mode; a file the broker cannot change (not its owner) keeps its mode and, when others can read it, a start-up warning. See [the store](#stated-differences) |
-| Reload | SIGHUP | The file is read again. `allow_anonymous`, `listener_allow_anonymous`, `password_file` and `acl_file` take effect; a changed directive of any other family is left as it was and named in a `restart_required` journal record (see [gaps](#gaps)); a file that cannot be read changes nothing (`policy_reload_failed`). An added user connects. A removed user's connections close without their Will. A connection whose user's password line changed closes without its Will, its session kept. A user whose rules narrowed stays connected and no longer receives what it lost: when the rules change, every stored message its target may no longer read is purged, and a live QoS 0 message that waits is judged again as it leaves; those already being sent finish (at most 240 messages at QoS 0), and so does every QoS 1 or 2 message that has its Packet Identifier, sent or not: at most the session's outgoing window and as many more, 8 at least and 256 at most. A CONNECT whose user the reload removes or may narrow waits for the end of the reload, at most until its 3 s deadline, then is answered 3 / 0x89. Start-up applies the same rules to every stored session |
+| Reload | SIGHUP | The file is read again. `allow_anonymous`, `listener_allow_anonymous`, `password_file` and `acl_file` take effect, and the certificate and key of each TLS listener are [read again](#certificates-read-again); a changed directive of any other family is left as it was and named in a `restart_required` journal record (see [gaps](#gaps)); a file that cannot be read changes nothing (`policy_reload_failed`). An added user connects. A removed user's connections close without their Will. A connection whose user's password line changed closes without its Will, its session kept. A user whose rules narrowed stays connected and no longer receives what it lost: when the rules change, every stored message its target may no longer read is purged, and a live QoS 0 message that waits is judged again as it leaves; those already being sent finish (at most 240 messages at QoS 0), and so does every QoS 1 or 2 message that has its Packet Identifier, sent or not: at most the session's outgoing window and as many more, 8 at least and 256 at most. A CONNECT whose user the reload removes or may narrow waits for the end of the reload, at most until its 3 s deadline, then is answered 3 / 0x89. Start-up applies the same rules to every stored session |
 | Bridges of another Mosquitto | None here: that broker has the `connection` lines, with or without `try_private` and at any `bridge_protocol_version` but `mqttv31` | Its bridge connects as any client does. At MQTT 3.1.1 it says that it is a bridge (`try_private`, on by default) and gets what Mosquitto gives it: the messages it publishes do not come back to it, and a live message keeps its RETAIN flag, so that both brokers hold the same retained messages. This broker opens no bridge itself ([gaps](#gaps)) |
 | Command line | `-c`, `-d`, `-h`, `-p`, `-q`, `-v`, `--test-config`, `--version`, and their long names | As there, with or without a file ([details](product-tcp.md#mosquittos-command-line)). `-v` is the `audit` level |
 | Other signals | SIGUSR1, SIGUSR2 | SIGUSR1, on which Mosquitto writes its database, writes an image of the store where one waits (`mqttiumd_storage_mode volatile` with snapshots); with `persistence true` each change is already on the disk and the journal says so (`save_without_effect`). SIGUSR2, on which Mosquitto prints its subscriptions, leaves one record (`signal_not_served`). See [the product guide](product-tcp.md#signals), and what may be copied after SIGUSR1 |
@@ -109,7 +109,7 @@ behind it. Each refusal is quoted under [refusals to start](#refusals-to-start).
 | Long ClientID | Up to 65,535 bytes | Up to `mqttiumd_max_client_id_bytes`, 1,024 by default and 65,535 at most; a longer one refuses the CONNECT (MQTT 5 0x85, MQTT 3.1.1 return code 2) |
 | Long topic or filter | Up to 65,535 bytes | Up to `mqttiumd_max_topic_bytes`, 1,024 by default and 65,535 at most. A PUBLISH with a longer topic closes the connection (MQTT 5: DISCONNECT 0x90), a longer Will topic refuses the CONNECT (MQTT 5 0x90, MQTT 3.1.1 return code 3), and a longer filter is refused in the SUBACK (MQTT 5 0x97, MQTT 3.1.1 0x80), the others of the SUBSCRIBE served |
 | Client certificates | `require_certificate true` with `cafile`; `use_identity_as_username`, `use_subject_as_username`; beside other listeners, password files and access files | `require_certificate true` needs `mqttiumd_identities` (pinned certificates with their own topic grants, records [0035](decisions/0035-private-mtls-profile.md), [0036](decisions/0036-offline-monotone-policy.md)), TLS 1.3 only, and must be the only listener, without `allow_anonymous true`, `password_file` or `acl_file`. There each client is identified by its certificate: `use_identity_as_username true` or `use_subject_as_username true` says so; either written `false` with neither `true` would identify clients by their User Name and refuses to start. On a TLS listener without client certificates, `true` (with which Mosquitto identifies clients by an optional certificate and refuses those without one) refuses to start. On a plain listener both are accepted and change nothing, as in Mosquitto; `false`, Mosquitto's default, is accepted on any listener but the pinned one. Written before the first `listener` line without `port`, either, `true` or `false`, is refused as the other settings written there are: Mosquitto opens a default listener on port 1883 of every address for it, which the file does not name |
-| Reload of other directives | Its manual marks these reloaded: `max_queued_messages`, `max_queued_bytes`, `message_size_limit`, `max_inflight_messages`, `persistent_client_expiration`, `connection_messages`, `log_type`, `log_dest`, `persistence*`, `autosave_interval`, `check_retain_source`, `retain_available`, `sys_interval`, and the certificate and key files | Only `allow_anonymous`, `listener_allow_anonymous`, `password_file` and `acl_file` reload. Any other change waits for a restart and is named in `restart_required`, compared with what the running broker uses (named at every reload until a restart; a return to the running value names nothing): `listener` (one added), `certfile`, `keyfile`, `tls_version`, `persistence`, `log_dest`, `log_type`, `max_connections` (the broker's or a listener's), `accept_protocol_versions`, `allow_zero_length_clientid`, `auto_id_prefix`, `max_inflight_messages`, `max_queued_messages`, `message_size_limit`, `connection_messages`, `pid_file`, `user`, `max_packet_size`, `check_retain_source`, `persistent_client_expiration`, `max_keepalive` (Mosquitto 2.1.4 does not reload it either, whatever its manual says), and every other `mqttiumd_*` setting. A change of the listeners that run refuses the file: see [what a reload takes](#what-a-reload-takes) ([#676](https://github.com/yoch/mqttium/issues/676)) |
+| Reload of other directives | Its manual marks these reloaded: `max_queued_messages`, `max_queued_bytes`, `message_size_limit`, `max_inflight_messages`, `persistent_client_expiration`, `connection_messages`, `log_type`, `log_dest`, `persistence*`, `autosave_interval`, `check_retain_source`, `retain_available`, `sys_interval`, and the certificate and key files | Only `allow_anonymous`, `listener_allow_anonymous`, `password_file`, `acl_file`, `certfile` and `keyfile` reload. Any other change waits for a restart and is named in `restart_required`, compared with what the running broker uses (named at every reload until a restart; a return to the running value names nothing): `listener` (one added), `tls_version`, `persistence`, `log_dest`, `log_type`, `max_connections` (the broker's or a listener's), `accept_protocol_versions`, `allow_zero_length_clientid`, `auto_id_prefix`, `max_inflight_messages`, `max_queued_messages`, `message_size_limit`, `connection_messages`, `pid_file`, `user`, `max_packet_size`, `check_retain_source`, `persistent_client_expiration`, `max_keepalive` (Mosquitto 2.1.4 does not reload it either, whatever its manual says), and every other `mqttiumd_*` setting. A change of the listeners that run refuses the file: see [what a reload takes](#what-a-reload-takes) ([#676](https://github.com/yoch/mqttium/issues/676)) |
 | A session stored before `persistent_client_expiration` was set | Bounded at start-up | Bounded at its next connection |
 | Fixed limits | Configurable or larger | Payload 1,048,576 bytes (`message_size_limit` above it, or `max_packet_size` above 1,048,584, refuses to start); a window of at most 256 in each direction; Topic Alias Maximum 0 (an alias is DISCONNECT 0x94); 4,096 retained topics ([#675](https://github.com/yoch/mqttium/issues/675)); 200 `/` in a topic name and in a filter, as in Mosquitto: a PUBLISH with more closes the connection (DISCONNECT 0x90 in MQTT 5), a Will with more refuses the CONNECT (0x90, MQTT 3.1.1 return code 3), and a filter with more is refused for itself (0x97 in the SUBACK, 0x80 in MQTT 3.1.1) where Mosquitto closes the connection; 1,024 QoS 0 messages waiting for one subscriber (past that the oldest is dropped and counted); as many inbound QoS 2 exchanges per session as that window (record [0061](decisions/0061-session-exchange-bound.md)); one stored Will for each client of `global_max_clients` and 4,096 at least, past which a CONNECT with a Will is refused (`mqttiumd_max_wills`); ten stored messages for each and 65,536 at least, one for each receiver (`mqttiumd_max_stored_messages`); the stored messages take at most 25 % of the memory, or of the file system of a `durable` store (`mqttiumd_stored_messages_limit`), the retained ones half of that and the Wills an eighth |
 | Shared subscriptions | Served | MQTT 5 `$share/…`: DISCONNECT 0x9E (announced unavailable); MQTT 3.1.1: an ordinary filter, refused in the SUBACK (0x80) |
@@ -203,8 +203,9 @@ of a listener by its port and address, wherever it stands in the file.
 | Changed in the file | What the reload does |
 | - | - |
 | `allow_anonymous`, `password_file`, `acl_file`, and what these two files say | In force at once |
+| `certfile` and `keyfile` of a TLS listener, another file or other contents | [Taken when they are whole](#certificates-read-again), whatever becomes of the rest of the file |
 | For a running listener: its port or address, its block removed or written twice, TLS or not (`certfile`), `require_certificate`, and `cafile` or `mqttiumd_identities` where certificates are required | **The whole file is refused** |
-| Any other directive, among them another file for `certfile` or `keyfile`, `tls_version`, `max_connections`, `allow_zero_length_clientid`, `auto_id_prefix`, or a listener added | Named in `restart_required` until a restart; the rest of the file is in force |
+| Any other directive, among them `tls_version`, `max_connections`, `allow_zero_length_clientid`, `auto_id_prefix`, or a listener added | Named in `restart_required` until a restart; the rest of the file is in force |
 
 `policy_reload_failed` names the listener and what changed. Until the file is
 corrected and read again, or the broker restarted, **nothing of it applies, a
@@ -222,10 +223,74 @@ verified](#stated-differences).
 
 With the TLS options of the command line, a file that gives the listener
 `allow_anonymous true`, `password_file` or `acl_file` is refused at a reload,
-as at the start. What the certificates, their keys and
-`mqttiumd_identities` contain is read at the start only, and a change inside
-one of these files is not named: a client certificate is withdrawn by a
-restart.
+as at the start.
+
+### Certificates read again
+
+SIGHUP reads `certfile` and `keyfile` again, for each TLS listener apart. A
+listener always serves one whole pair, the last good one:
+
+- A new certificate and its key are given to the connections that come from
+  then on, once two readings, a second apart, have found the same bytes. The
+  connections that are open stay.
+- Otherwise the pair in force stays: a key that is not that of the
+  certificate, a file that is missing, cut or unreadable, a certificate out of
+  its dates while the one in force is within them. The broker reads the files
+  again each second for ten seconds, so that a signal sent in the middle of a
+  renewal is enough. Mosquitto takes a new certificate beside the old key, and
+  then nobody can connect until the next good signal.
+- The access rules do not wait for the certificates, nor the reverse: a
+  configuration that is refused does not stop the renewal of the files in
+  force.
+
+One record says how it ended, for each pair: `certificate_reloaded`, written
+once the pair is served, with its ports, `changed`, the SHA-256 of the
+certificate and its last day; or `certificate_reload_failed`, with the file, the
+`cause` and the last day of the certificate that stays.
+
+What `cafile` and `mqttiumd_identities` contain decides who may enter, and is
+read at the start only: a client certificate is withdrawn by a restart. A
+SIGHUP names them in `restart_required` when their contents changed.
+
+The files must be readable by the account of the broker, which is no longer
+root when it reads them, at the start and later. With certbot, whose files only
+root reads, put this script in `/etc/letsencrypt/renewal-hooks/deploy/`, make it
+executable, and change its first three lines:
+
+```sh
+#!/bin/sh
+name=example.com            # the certificate: the name of its directory under live/
+to=/etc/mosquitto/certs     # where the broker reads server.pem and server.key
+account=mosquitto           # the account of the broker (`user`)
+
+set -eu
+[ "$(basename "$RENEWED_LINEAGE")" = "$name" ] || exit 0
+install -o "$account" -g "$account" -m 0600 "$RENEWED_LINEAGE/fullchain.pem" "$to/server.pem.new"
+install -o "$account" -g "$account" -m 0600 "$RENEWED_LINEAGE/privkey.pem" "$to/server.key.new"
+mv "$to/server.pem.new" "$to/server.pem"
+mv "$to/server.key.new" "$to/server.key"
+systemctl reload mqttiumd
+```
+
+It follows what certbot documents (`RENEWED_LINEAGE`). It was run with that
+variable set by hand, not by certbot itself. A site that keeps the script that
+comes with Mosquitto must change its last line: `pkill -HUP -x mosquitto` does
+not find this broker.
+
+To know from outside that a listener serves a certificate, with any broker:
+
+```sh
+#!/bin/sh
+# served.sh CERTFILE HOST:PORT
+new=$(openssl x509 -in "$1" -noout -fingerprint -sha256)
+for i in $(seq 15); do
+    served=$(openssl s_client -connect "$2" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
+    [ "$served" = "$new" ] && exit 0
+    sleep 1
+done
+echo "$2 does not serve $1" >&2
+exit 1
+```
 
 ## Start-up report
 

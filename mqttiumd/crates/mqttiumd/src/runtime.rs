@@ -16927,6 +16927,7 @@ fn nz(v: u32) -> NonZeroU32 {
 
 mod arrived;
 mod behind;
+mod certificates;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
 // check of every test build recomputes each decision with them, and the
@@ -16935,6 +16936,7 @@ mod lane;
 #[allow(dead_code)]
 mod lifecycle_queue;
 mod peer_deadlines;
+mod reading;
 pub mod reload;
 mod retiring;
 pub(crate) mod room;

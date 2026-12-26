@@ -288,6 +288,17 @@ pub enum ListenerTransport {
     Pinned(TlsFiles),
 }
 
+impl ListenerTransport {
+    /// The files of the server's certificate and key.
+    pub(crate) fn pair(&self) -> Option<(&Path, &Path)> {
+        match self {
+            Self::Plain => None,
+            Self::ServerOnly { cert, key, .. } => Some((cert, key)),
+            Self::Pinned(files) => Some((&files.cert, &files.key)),
+        }
+    }
+}
+
 /// The prefix of an assigned ClientID when `auto_id_prefix` is not given.
 pub const DEFAULT_AUTO_ID_PREFIX: &str = "auto-";
 /// The longest `auto_id_prefix`: an assigned ClientID (the prefix and 36

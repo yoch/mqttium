@@ -350,10 +350,11 @@ impl Endpoint {
 /// certificates, and what to warn of.
 type Prepared = (Vec<Endpoint>, Option<Security>, Vec<String>);
 
-/// Prepares the configured `listeners`: loads their TLS files and resolves
-/// their host names.
+/// Prepares the configured `listeners`, of which `file` gave what the command
+/// line did not change: loads their TLS files and resolves their host names.
 fn prepare_listeners(
     listeners: &[crate::config::ParsedListener],
+    file: Option<&crate::config::ParsedConfig>,
     auth: &[crate::auth::gate::ListenerAuth],
     access: bool,
     client_chain: security::ClientChain,
@@ -421,6 +422,17 @@ fn prepare_listeners(
             },
         )?;
         warnings.extend(tls.as_ref().and_then(|tls| tls.warning(listener)));
+        let served = tls.as_ref().zip(listener.transport.pair());
+        let served = served.map(|(tls, (cert, key))| security::Served {
+            pair: tls.pair.clone(),
+            cert: cert.to_owned(),
+            key: key.to_owned(),
+            port,
+            by_file: file
+                .and_then(|file| file.listeners.get(index))
+                .is_some_and(|of_file| of_file.transport == listener.transport),
+            authority: tls.security.as_ref().map(|s| s.authority.clone()),
+        });
         let (tls, min_tls_version, security) = match tls {
             Some(tls) => (Some(tls.config), tls.min_version, tls.security),
             None => (None, rustls::ProtocolVersion::TLSv1_3, None),
@@ -439,6 +451,7 @@ fn prepare_listeners(
                 mode,
                 tls,
                 min_tls_version,
+                served,
                 scope: listener.security.clone(),
                 versions: listener.versions,
                 max_connections: listener.max_connections,
@@ -719,6 +732,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     }
     let (endpoints, security, out_of_date) = match prepare_listeners(
         &config.listeners,
+        config.reload.as_ref().map(|source| &source.loaded),
         &config.auth,
         config.access.is_some(),
         config.settings.client_chain,
