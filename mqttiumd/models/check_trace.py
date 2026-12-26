@@ -131,8 +131,6 @@ class Label:
 
     actor: str | re.Pattern  # "coord", "writer", "shard", an actor or a pattern
     obs: frozenset[str]
-    shard: bool = False
-    kind: bool = False
     send: str | re.Pattern | None = None  # "lane", "exit", a fixed name or a pattern
     recv: str | re.Pattern | None = None
     # Real threads: the locks whose sections a record may run in.
@@ -146,7 +144,6 @@ def _label(actor: str, obs: str = "", **rest) -> Label:
     return Label(actor, frozenset(obs.split()), **rest)
 
 
-_SHARD_OBS = "inflight stopping"
 
 
 @dataclass(frozen=True)
@@ -242,240 +239,6 @@ def _count(where: str, value) -> int:
         raise Malformed(f"{where}: not a count: {value!r}")
     return value
 
-
-# The family shard-stop.
-
-
-def _shard_stop_obs(family: Family, where: str, action: str, obs: dict) -> None:
-    shards = family.scope["shards"]
-    for key, value in obs.items():
-        here = f"{where}: {action}.{key}"
-        if key == "inflight":
-            _count(here, value)
-        elif key in ("stopping", "stop", "cancel_flag", "left_running", "stopped_journalled"):
-            _bool(here, value)
-        elif key == "debts":
-            if not isinstance(value, dict) or set(value) != family.debts:
-                raise Malformed(f"{here}: not the debts {sorted(family.debts)}")
-            for debt, amount in value.items():
-                if debt.endswith("_empty"):
-                    _bool(f"{here}.{debt}", amount)
-                else:
-                    _count(f"{here}.{debt}", amount)
-        elif key == "joined":
-            if not isinstance(value, list) or any(
-                type(item) is not int or item not in shards for item in value
-            ):
-                raise Malformed(f"{here}: {value!r}")
-        elif key == "closed":
-            if not isinstance(value, list) or any(
-                not isinstance(item, list)
-                or len(item) != 2
-                or type(item[0]) is not int
-                or item[0] not in shards
-                or item[1] not in ("request", "control")
-                for item in value
-            ):
-                raise Malformed(f"{here}: {value!r}")
-        elif key == "exit_path":
-            if value not in ("drained", "cancelled"):
-                raise Malformed(f"{here}: {value!r}")
-        elif key in ("exit", "result"):
-            if value not in ("ok", "err"):
-                raise Malformed(f"{here}: {value!r}")
-        elif key == "outcome":
-            if value not in ("clean", "incomplete"):
-                raise Malformed(f"{here}: {value!r}")
-        else:
-            raise Malformed(f"{here}: unknown observation")
-    if action == "CoordReport":
-        clean = obs["stopped_journalled"] and obs["result"] == "ok"
-        if (obs["outcome"] == "clean") != clean:
-            raise Malformed(f"{where}: outcome {obs['outcome']} with {obs}")
-    if action == "CoordJoinsDone" and obs["left_running"] != (set(obs["joined"]) != set(shards)):
-        raise Malformed(f"{where}: left_running contradicts joined {obs['joined']}")
-
-
-def _shard_stop_trace(trace: Trace) -> None:
-    for shard in trace.family.scope["shards"]:
-        if f"shard{shard}" not in trace.actors:
-            raise Malformed(f"shard{shard}: no record of a shard of the scope")
-    for shard in trace.family.scope["shards"]:
-        for actor, side in (("coord", "send"), (f"shard{shard}", "recv")):
-            numbers = [
-                int(row[side].split(":")[1])
-                for row in trace.actors.get(actor, [])
-                if side in row and row[side].startswith(f"lane{shard}:")
-            ]
-            if numbers != list(range(1, len(numbers) + 1)):
-                raise Malformed(f"{actor}: lane {shard} messages numbered {numbers}")
-            if side == "send" and len(numbers) > trace.family.scope["max_sent"]:
-                raise Malformed(f"lane {shard}: {len(numbers)} messages, beyond the scope")
-
-
-def _shard_stop_record(row: dict, sends: dict[str, tuple[str, int]]) -> str:
-    obs = row["obs"]
-
-    def flag(key: str) -> int:
-        return int(obs[key]) if key in obs else -1
-
-    debts = -1
-    if "debts" in obs:
-        debts = sum(
-            int(not amount) if debt.endswith("_empty") else amount
-            for debt, amount in obs["debts"].items()
-        )
-    fields = {
-        "label": row["action"],
-        "byShard": row["actor"].startswith("shard"),
-        "ord": row["ord"],
-        "shard": row.get("shard", 0),
-        "kind": row.get("kind", ""),
-        "after": {sends[row["recv"]]} if "recv" in row else set(),
-        "inflight": obs.get("inflight", -1),
-        "stopping": flag("stopping"),
-        "stop": flag("stop"),
-        "exitPath": obs.get("exit_path", ""),
-        "debts": debts,
-        "exit": obs.get("exit", ""),
-        "leftRunning": flag("left_running"),
-        "joined": set(obs.get("joined", [])),
-        "closed": {tuple(item) for item in obs.get("closed", [])},
-        "result": obs.get("result", ""),
-        "outcome": obs.get("outcome", ""),
-        "journalled": flag("stopped_journalled"),
-    }
-    return "[" + ", ".join(f"{key} |-> {_tla(value)}" for key, value in fields.items()) + "]"
-
-
-def _shard_stop_data(trace: Trace, coverage: bool) -> str:
-    sends = {
-        row["send"]: (actor, index)
-        for actor, rows in trace.actors.items()
-        for index, row in enumerate(rows, 1)
-        if "send" in row
-    }
-    coord = trace.actors["coord"]
-    outcome = coord[-1]["obs"]["outcome"]
-    # The joined shards as the join phase observed them, not the join labels.
-    joined = next(set(r["obs"]["joined"]) for r in coord if r["action"] == "CoordJoinsDone")
-    return (
-        _recs(trace, lambda row: _shard_stop_record(row, sends))
-        + f"TOutcome == {_tla(outcome)}\n"
-        f"TJoined == {_tla(joined)}\n"
-        + _coverage(trace, coverage)
-    )
-
-
-def _shard_stop_constants(trace: Trace) -> str:
-    scope = trace.family.scope
-    return (
-        f"    Shards = {_tla(set(scope['shards']))}\n"
-        f"    LaneCap = {scope['lane_cap']}\n"
-        f"    MaxSent = {scope['max_sent']}\n"
-        "    AllowPanic = FALSE\n"
-        '    Mutation = "None"\n'
-    )
-
-
-_SHARD_OBS = "inflight stopping"
-
-# The actions an accepted shard-stop trace must show, "ReDrain" being a
-# message received in the pass where the shard, after an Empty, loaded its
-# stop as true.
-_SHARD_STOP_MANDATORY = frozenset(
-    {
-        "CoordSend",
-        "CoordRequestStop",
-        "ShardObserveEmpty",
-        "ShardCheckStop",
-        "ShardRecvMsg",
-        "ReDrain",
-        "ShardObserveStopDirect",
-        "ShardConfirmEmptyAfterStop",
-        "ShardExitOk",
-        "CoordJoin",
-        "CoordJoinsDone",
-        "WriterRequestStop",
-        "CloseLane",
-        "WriterAcceptStop",
-        "WriterConsumeStop",
-        "WriterJoin",
-        "CoordReport",
-    }
-)
-
-SHARD_STOP = Family(
-    directory=MODELS / "shard-stop",
-    model="MShardStop",
-    trace_module="MShardStopTrace",
-    # Every value of the header's scope but the planted defect.
-    scope={
-        "shards": [1, 2],
-        "lane_cap": 4096,
-        "max_sent": 2,
-        "replay": "r2-shard-stop-trace",
-        "from": "both shards registered, the coordinator listening",
-        "to": "finish_threaded decided the outcome",
-        "order": "one thread: emission order",
-    },
-    variants=tuple(
-        {"planted": planted} for planted in ("none", "skip-redrain", "stopped-write-fails")
-    ),
-    labels={
-        "CoordSend": _label("coord", shard=True, send="lane"),
-        "CoordRequestStop": _label("coord", "stop", shard=True),
-        "StopLoadEntry": _label("shard", _SHARD_OBS + " stop", shard=True),
-        "LaneEmpty": _label("shard", _SHARD_OBS, shard=True),
-        "StopLoad": _label("shard", _SHARD_OBS + " stop", shard=True),
-        "LaneRecv": _label("shard", _SHARD_OBS, shard=True, recv="lane"),
-        "ShardStopping": _label("shard", _SHARD_OBS, shard=True),
-        "ShardExitOk": _label(
-            "shard", _SHARD_OBS + " exit_path cancel_flag debts", shard=True, send="exit"
-        ),
-        "CoordJoin": _label("coord", "exit", shard=True, recv="exit"),
-        "CoordJoinsDone": _label("coord", "left_running joined"),
-        "WriterRequestStop": _label("coord", "closed"),
-        "CloseLane": _label("coord", "closed", shard=True, kind=True),
-        "WriterAcceptStop": _label("coord", "closed", send="writer-stop"),
-        "WriterConsumeStop": _label("writer", recv="writer-stop", send="writer-stopped"),
-        "StoppedRead": _label("coord", recv="writer-stopped"),
-        "WriterJoin": _label("coord", "result"),
-        "CoordReport": _label("coord", "outcome stopped_journalled result"),
-    },
-    unsupported={
-        "CoordWriterIncomplete": "its outcome (writer_deadline) is not checked yet",
-        "LaneDisconnected": "MShardStop has no disconnected lane",
-    },
-    terminal="CoordReport",
-    terminal_actor="coord",
-    mandatory=lambda _scope: _SHARD_STOP_MANDATORY,
-    invariants=(
-        "TypeOK",
-        "StopNeverLost",
-        "CleanExitDrainedAll",
-        "PanicAlwaysReported",
-        "WriterStopsAfterJoins",
-        "NoSubmitAfterStopAccepted",
-        "CleanOnlyWhenAllJoined",
-        "LanesClosedBeforeStopAccepted",
-    ),
-    check_obs=_shard_stop_obs,
-    check_trace=_shard_stop_trace,
-    data=_shard_stop_data,
-    constants=_shard_stop_constants,
-    debts=frozenset(
-        {
-            "work_reads",
-            "control_inputs",
-            "outbox_empty",
-            "retained_output_empty",
-            "pending_inline",
-            "pending_qos0",
-        }
-    ),
-    diagnostic=frozenset({"cancel_flag"}),
-)
 
 
 # The family session-open-batch.
@@ -781,7 +544,7 @@ SESSION_OPEN_BATCH = Family(
     constants=_sob_constants,
 )
 
-FAMILIES = {"shard-stop": SHARD_STOP, "session-open-batch": SESSION_OPEN_BATCH}
+FAMILIES = {"session-open-batch": SESSION_OPEN_BATCH}
 
 
 def parse(text: str) -> Trace:
@@ -867,8 +630,6 @@ def _check_record(family: Family, where: str, row: dict, real: bool = False) -> 
         raise Malformed(f"{where}: no model action for label {action!r}")
     expected = set(RECORD_KEYS | (REAL_KEYS if real else frozenset()))
     for key, present in (
-        ("shard", label.shard),
-        ("kind", label.kind),
         ("send", label.send),
         ("recv", label.recv),
     ):
@@ -891,23 +652,13 @@ def _check_record(family: Family, where: str, row: dict, real: bool = False) -> 
             locks.append(found.group(1))
         if len(set(locks)) != len(locks):
             raise Malformed(f"{where}: {action} in two sections of one lock: {sync!r}")
-    if label.actor == "shard":
-        found = re.fullmatch(r"shard([1-9][0-9]*)", str(actor))
-        if not found or int(found.group(1)) != row["shard"]:
-            raise Malformed(f"{where}: {action} of actor {actor!r} for shard {row['shard']!r}")
-    elif isinstance(label.actor, re.Pattern):
+    if isinstance(label.actor, re.Pattern):
         if not isinstance(actor, str) or not label.actor.fullmatch(actor):
             raise Malformed(f"{where}: {action} is not a record of {actor!r}")
     elif actor != label.actor:
         raise Malformed(f"{where}: {action} is a record of {label.actor}, not {actor!r}")
     _count(f"{where}: seq", row["seq"])
     _count(f"{where}: ord", row["ord"])
-    if label.shard and (
-        type(row["shard"]) is not int or row["shard"] not in family.scope["shards"]
-    ):
-        raise Malformed(f"{where}: shard {row['shard']!r} outside the scope")
-    if label.kind and row["kind"] not in ("request", "control"):
-        raise Malformed(f"{where}: lane kind {row['kind']!r}")
     obs = row["obs"]
     if not isinstance(obs, dict) or set(obs) != label.obs:
         raise Malformed(f"{where}: {action} observes {sorted(obs)}, not {sorted(label.obs)}")
@@ -919,10 +670,6 @@ def _check_record(family: Family, where: str, row: dict, real: bool = False) -> 
         cause = row[side]
         if isinstance(expected_cause, re.Pattern):
             pattern = expected_cause.pattern
-        elif expected_cause == "lane":
-            pattern = rf"lane{row['shard']}:[1-9][0-9]*"
-        elif expected_cause == "exit":
-            pattern = rf"exit{row['shard']}"
         else:
             pattern = re.escape(expected_cause)
         if not isinstance(cause, str) or not re.fullmatch(pattern, cause):
@@ -1218,17 +965,6 @@ class Fixture:
     credit: Callable[[str], str | None] | None = None
 
 
-TRACE_DIR = SHARD_STOP.directory / "trace"
-_R2 = "r2-shard-stop-trace"
-RECORDED = {
-    "r2.ndjson": Fixture("shard-stop", {"replay": _R2, "planted": "none"}, "accepted"),
-    "r2-skip-redrain.ndjson": Fixture(
-        "shard-stop", {"replay": _R2, "planted": "skip-redrain"}, "model-refused"
-    ),
-    "r2-stopped-fails.ndjson": Fixture(
-        "shard-stop", {"replay": _R2, "planted": "stopped-write-fails"}, "model-refused"
-    ),
-}
 SOB_TRACE_DIR = SESSION_OPEN_BATCH.directory / "trace"
 _LOST = {"replay": "r1-lost-open-answer", "fault": "lose-answer"}
 SOB_RECORDED = {
@@ -1243,8 +979,8 @@ SOB_RECORDED = {
     ),
 }
 # Every family's kept traces, and the replay tests that record them.
-ALL_RECORDED = ((TRACE_DIR, RECORDED), (SOB_TRACE_DIR, SOB_RECORDED))
-RECORDING_TESTS = ("r2_records", "r1_records")
+ALL_RECORDED = ((SOB_TRACE_DIR, SOB_RECORDED),)
+RECORDING_TESTS = ("r1_records",)
 
 # Families kept in their own modules: each registers its family, its kept
 # traces and the tests that record them.
@@ -1254,8 +990,6 @@ for _module in (
     "trace_group_commit",
     "trace_disconnect_queue",
     "trace_transport_credit",
-    "trace_inline_lease",
-    "trace_shard_detach",
     "trace_takeover",
     "trace_policy_reload",
 ):
@@ -1275,7 +1009,7 @@ def judge_recorded(
 ) -> int:
     """Judge the traces recorded in ``fresh``; compare them with ``kept``,
     or, with ``update``, replace those once every fixture got its verdict."""
-    return judge_all_recorded(fresh, ((kept, RECORDED if recorded is None else recorded),), update)
+    return judge_all_recorded(fresh, ((kept, SOB_RECORDED if recorded is None else recorded),), update)
 
 
 def _run_of(text: str, fixture: Fixture) -> tuple[str | None, dict]:

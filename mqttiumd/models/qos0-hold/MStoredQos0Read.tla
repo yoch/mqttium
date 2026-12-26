@@ -1,11 +1,11 @@
---------------------------- MODULE MShardQos0Hold ---------------------------
+--------------------------- MODULE MStoredQos0Read ---------------------------
 (***************************************************************************)
 (* The rule of MQos0Hold when the deliveries of a session belong to a      *)
-(* shard: the coordinator takes the messages, gives the commands to the    *)
-(* store and learns their answers; the shard has the lane, reads the rows  *)
+(* reader: the coordinator takes the messages, gives the commands to the    *)
+(* store and learns their answers; the reader has the lane, reads the rows  *)
 (* and sends.                                                              *)
 (*                                                                         *)
-(* The coordinator tells the shard, in one queue and in this order, what   *)
+(* The coordinator tells the reader, in one queue and in this order, what   *)
 (* it knows:                                                               *)
 (* - `hold`, in the step that applies the answer of a command: whether it  *)
 (*   stored a row, and whether a command that may store one for this       *)
@@ -14,19 +14,19 @@
 (* - `dirty`, which asks for a read of the rows: with the answer, or for a *)
 (*   SUBSCRIBE once its SUBACK is queued;                                  *)
 (* - `attach`, which says whether such a command is open, and not whether  *)
-(*   there is a row: the shard keeps that by session;                      *)
+(*   there is a row: the reader keeps that by session;                      *)
 (* - each live message, with the connection it is for; `detach`.           *)
 (* For the choice between the lane and the store, the session is connected *)
 (* from the step that sends `attach`: a message with RETAIN accepted while *)
-(* its connection is open and the shard does not know it yet is stored, as *)
-(* while the session is absent. It is connected until the shard has let the*)
+(* its connection is open and the reader does not know it yet is stored, as *)
+(* while the session is absent. It is connected until the reader has let the*)
 (* connection go.                                                          *)
 (*                                                                         *)
-(* The shard ends the hold, from what it has read and sent. The rows are   *)
-(* read in the order of their commits, and nobody tells the shard the      *)
+(* The reader ends the hold, from what it has read and sent. The rows are   *)
+(* read in the order of their commits, and nobody tells the reader the      *)
 (* revision of a row: it has to pass the revision of the store at the first*)
 (* page of a read begun after it was told, which is not before the row. A  *)
-(* read takes several pages, and keeps that bound. The shard keeps the live*)
+(* read takes several pages, and keeps that bound. The reader keeps the live*)
 (* messages it received apart until it steps them, so a `hold` can catch a *)
 (* message that was received before it and has not left.                    *)
 (*                                                                         *)
@@ -39,9 +39,9 @@
 (* A SUBSCRIBE commits its copy, or opens a replay stream: the copy is a   *)
 (* row at a later commit, and takes the place of the stream. Until then the*)
 (* reads stop before what is behind the stream, and such a read has passed *)
-(* nothing. The shard is told of the opening and of the end.               *)
+(* nothing. The reader is told of the opening and of the end.               *)
 (*                                                                         *)
-(* Without shards the owner does all this itself, and what it is told asks *)
+(* Without readers the owner does all this itself, and what it is told asks *)
 (* for the read in its own step.                                           *)
 (*                                                                         *)
 (* The bounds: four items, or three with Wills, fenced commands, a stream, *)
@@ -62,7 +62,6 @@ CONSTANTS
     AllowFence,     \* BOOLEAN: a command may be fenced and issued again, once
     Leave,          \* "never", "cut": a connection ends once and another comes;
                     \* "restart": the process does
-    Shards,         \* BOOLEAN: `dirty` asks for a read; if not, `hold` does
     Mutation        \* "none", or the one rule left out
 
 Mutations == {
@@ -74,7 +73,7 @@ Mutations == {
     "attach-says-nothing",
     "live-before-the-attach",
     "refusal-is-not-told",
-    "recovery-tells-no-shard",
+    "recovery-tells-no-reader",
     "read-in-flight-counts",
     "raise-keeps-the-read",
     "raise-asks-for-no-read",
@@ -98,8 +97,8 @@ VARIABLES
     retained,       \* the last message with RETAIN that is committed
     conn,           \* the connection of the session, or 0
     given,          \* the last connection given out
-    attached,       \* the shard was told of it, and has not let it go
-    closing,        \* it ended, and the shard has not let it go yet
+    attached,       \* the reader was told of it, and has not let it go
+    closing,        \* it ended, and the reader has not let it go yet
     owed,           \* a SUBACK is not queued yet
     left,           \* a connection, or the process, ended once
     \* The store
@@ -107,11 +106,11 @@ VARIABLES
     answered,       \* the commands whose answer the coordinator has
     turn,           \* [Items -> the order in which its command was given, or 0]
     rev,            \* [Items -> the revision of its commit, or 0]
-    \* The queue, and the shard
-    queue,          \* from the coordinator to the shard, in order
+    \* The queue, and the reader
+    queue,          \* from the coordinator to the reader, in order
     live,           \* the live messages received and not stepped yet
     lane,           \* the lane, first to leave first
-    here,           \* the connection the shard knows, or 0
+    here,           \* the connection the reader knows, or 0
     hold,           \* the hold of the session: [on; stored: there may be a row;
                     \* asked: a read has begun since; upTo: its bound, or 0;
                     \* passed: the reads have passed it; awaits]
@@ -135,9 +134,9 @@ coordVars == <<next, kind, value, retained, conn, given, attached, closing, owed
                left>>
 storeVars == <<store, answered, turn, rev>>
 readVars == <<dirty, page, seen, more, stopped, reading, cursor, table>>
-shardVars == <<live, lane, here, hold, held, readVars>>
+readerVars == <<live, lane, here, hold, held, readVars>>
 outVars == <<sent, caught, disorder>>
-vars == <<coordVars, storeVars, queue, shardVars, outVars>>
+vars == <<coordVars, storeVars, queue, readerVars, outVars>>
 
 NoHold == [on |-> FALSE, stored |-> FALSE, asked |-> FALSE, upTo |-> 0, passed |-> FALSE,
            awaits |-> FALSE]
@@ -159,9 +158,9 @@ Init ==
 -----------------------------------------------------------------------------
 \* The messages of the queue
 
-\* The shard is told that there is a row, or none; which one is for the witnesses.
+\* The reader is told that there is a row, or none; which one is for the witnesses.
 Close(row, awaits) == [type |-> "hold", stored |-> row # 0, row |-> row, awaits |-> awaits]
-Dirty == IF Shards THEN <<[type |-> "dirty"]>> ELSE <<>>
+Dirty == <<>>
 Message(i, c) == [type |-> "live", item |-> i, for |-> c]
 AttachTo(c, awaits) == [type |-> "attach", for |-> c, awaits |-> awaits]
 Detach == [type |-> "detach"]
@@ -194,7 +193,7 @@ ReceiveLive ==
     /\ \/ UNCHANGED retained
        \/ Waiting("row") = {} /\ retained' = next
     /\ Tell(<<Message(next, conn)>>)
-    /\ UNCHANGED <<conn, given, attached, closing, owed, left, storeVars, shardVars, outVars>>
+    /\ UNCHANGED <<conn, given, attached, closing, owed, left, storeVars, readerVars, outVars>>
 
 \* One with RETAIN while it is absent, or a SUBSCRIBE of a connected session.
 ReceiveCommand ==
@@ -208,7 +207,7 @@ ReceiveCommand ==
     /\ value' = [value EXCEPT ![next] = next]
     /\ store' = [store EXCEPT ![next] = "open"] /\ turn' = [turn EXCEPT ![next] = NewTurn]
     /\ UNCHANGED <<rev, retained, conn, given, attached, closing, owed, left, answered, queue,
-                   shardVars, outVars>>
+                   readerVars, outVars>>
 
 -----------------------------------------------------------------------------
 \* The store
@@ -230,7 +229,7 @@ Commit ==
                 /\ UNCHANGED retained
            ELSE retained' = i /\ UNCHANGED <<value, caught>>
         /\ UNCHANGED <<next, kind, conn, given, attached, closing, owed, left, answered, turn, queue,
-                       shardVars, sent, disorder>>
+                       readerVars, sent, disorder>>
 
 \* The page that ends a stream commits its copy, or finds nothing to copy.
 Page ==
@@ -239,19 +238,19 @@ Page ==
         /\ \E s \in {"stored", "gone"} : store' = [store EXCEPT ![i] = s]
         /\ kind' = [kind EXCEPT ![i] = "page"] /\ answered' = answered \ {i}
         /\ UNCHANGED <<next, value, retained, conn, given, attached, closing, owed, left, turn,
-                       rev, queue, shardVars, outVars>>
+                       rev, queue, readerVars, outVars>>
 
 \* A command stays without an answer: it is fenced, and issued again behind what was
 \* given to the store since.
 Fence ==
     /\ AllowFence /\ NewTurn <= Cardinality({i \in Items : turn[i] # 0}) + 1
     /\ \E i \in Open : turn' = [turn EXCEPT ![i] = NewTurn]
-    /\ UNCHANGED <<coordVars, store, answered, rev, queue, shardVars, outVars>>
+    /\ UNCHANGED <<coordVars, store, answered, rev, queue, readerVars, outVars>>
 
 Refuse ==
     /\ AllowRefusal
     /\ \E i \in Open : store' = [store EXCEPT ![i] = "refused"]
-    /\ UNCHANGED <<coordVars, answered, turn, rev, queue, shardVars, outVars>>
+    /\ UNCHANGED <<coordVars, answered, turn, rev, queue, readerVars, outVars>>
 
 -----------------------------------------------------------------------------
 \* The coordinator learns the answers
@@ -274,7 +273,7 @@ Answer ==
            IN Tell(close \o IF read THEN Dirty ELSE <<>>)
         /\ owed' = (owed \/ (kind[i] = "copy" /\ conn # 0 /\ ~closing))
         /\ UNCHANGED <<next, kind, value, retained, conn, given, attached, closing, left, store,
-                       turn, rev, shardVars, outVars>>
+                       turn, rev, readerVars, outVars>>
 
 \* The SUBACK finds a place in the output of the connection.
 Suback ==
@@ -284,42 +283,42 @@ Suback ==
        IN Tell(IF Mutation = "close-with-the-suback" /\ last # 0
                THEN <<Close(last, RowOpen(answered))>> \o Dirty ELSE Dirty)
     /\ UNCHANGED <<next, kind, value, retained, conn, given, attached, closing, left, storeVars,
-                   shardVars, outVars>>
+                   readerVars, outVars>>
 
 -----------------------------------------------------------------------------
 \* The connections, and the process
 
 \* The session is open on a connection. It gets the messages by the lane once the
-\* shard is told.
+\* reader is told.
 Connect ==
     /\ conn = 0 /\ Waiting("copy") = {}
     /\ conn' = given + 1 /\ given' = given + 1 /\ attached' = FALSE
     /\ UNCHANGED <<next, kind, value, retained, closing, owed, left, storeVars, queue,
-                   shardVars, outVars>>
+                   readerVars, outVars>>
 
-\* Its CONNACK is queued: the shard learns it.
+\* Its CONNACK is queued: the reader learns it.
 Attach ==
     /\ conn # 0 /\ ~attached /\ ~closing
     /\ attached' = TRUE
     /\ Tell(<<AttachTo(conn, RowOpen(answered) /\ Mutation # "attach-says-nothing")>>)
     /\ UNCHANGED <<next, kind, value, retained, conn, given, closing, owed, left, storeVars,
-                   shardVars, outVars>>
+                   readerVars, outVars>>
 
-\* Its transport has ended, perhaps before the shard knew it. If it did, the session
-\* is absent only when the shard has let the connection go: until then it gets live
+\* Its transport has ended, perhaps before the reader knew it. If it did, the session
+\* is absent only when the reader has let the connection go: until then it gets live
 \* messages, and they are lost.
 Disconnect ==
     /\ Leave = "cut" /\ conn # 0 /\ ~closing /\ ~left
     /\ closing' = TRUE /\ owed' = FALSE /\ left' = TRUE
     /\ Tell(<<Detach>>)
-    /\ UNCHANGED <<next, kind, value, retained, conn, given, attached, storeVars, shardVars,
+    /\ UNCHANGED <<next, kind, value, retained, conn, given, attached, storeVars, readerVars,
                    outVars>>
 
 Closed ==
     /\ closing /\ \A x \in 1..Len(queue) : queue[x].type # "detach"
     /\ closing' = FALSE /\ attached' = FALSE /\ conn' = 0
     /\ UNCHANGED <<next, kind, value, retained, given, owed, left, storeVars, queue,
-                   shardVars, outVars>>
+                   readerVars, outVars>>
 
 NoReads ==
     /\ dirty' = FALSE /\ page' = {} /\ seen' = 0 /\ more' = FALSE /\ stopped' = FALSE
@@ -333,23 +332,23 @@ Restart ==
     /\ store' = [i \in Items |-> IF store[i] = "open" THEN "refused" ELSE store[i]]
     /\ answered' = {i \in Items : store[i] # "none"}
     /\ LET last == MaxOf({i \in Items : store[i] \in {"stored", "stream"}})
-       IN queue' = IF last = 0 \/ Mutation = "recovery-tells-no-shard" THEN <<>>
+       IN queue' = IF last = 0 \/ Mutation = "recovery-tells-no-reader" THEN <<>>
                    ELSE <<Close(last, FALSE)>>
     /\ live' = <<>> /\ lane' = <<>> /\ here' = 0 /\ hold' = NoHold /\ held' = FALSE
     /\ NoReads
     /\ UNCHANGED <<next, kind, value, retained, given, turn, rev, outVars>>
 
 -----------------------------------------------------------------------------
-\* The shard takes the messages of the queue
+\* The reader takes the messages of the queue
 
 \* What the reads have passed does not count for a row told after they began.
-\* Without shards the hold asks for a read from the first row; the mutant asks for
+\* Without readers the hold asks for a read from the first row; the mutant asks for
 \* none while a page is in flight.
 TakeHold(m) ==
     LET on == hold.on \/ m.stored
         lost == Mutation = "close-needs-a-connection" /\ here = 0
         again == m.stored /\ Mutation # "raise-keeps-the-read"
-        asks == /\ ~Shards /\ here # 0 /\ m.stored
+        asks == /\ here # 0 /\ m.stored
                 /\ Mutation = "raise-asks-for-no-read" => ~reading
     IN /\ IF lost \/ ~on THEN UNCHANGED <<hold, held>>
           ELSE /\ hold' = [on |-> TRUE, awaits |-> m.awaits,
@@ -399,7 +398,7 @@ Take ==
     /\ UNCHANGED <<coordVars, storeVars, outVars>>
 
 -----------------------------------------------------------------------------
-\* The shard sends
+\* The reader sends
 
 \* A Will is published when it commits: between it and another row, nothing says
 \* which came first.
@@ -430,7 +429,7 @@ Drain ==
     /\ Send(Head(lane))
     /\ UNCHANGED <<coordVars, storeVars, queue, live, here, hold, held, readVars>>
 
-\* What the shard has is sent before it reads again.
+\* What the reader has is sent before it reads again.
 BeginRead ==
     /\ here # 0 /\ (dirty \/ cursor # 0) /\ ~reading /\ table = {}
     /\ dirty' = FALSE /\ reading' = TRUE /\ seen' = Revision
@@ -466,7 +465,7 @@ SendRow ==
     /\ UNCHANGED <<coordVars, answered, turn, rev, queue, live, lane, here, hold, held, dirty,
                    page, seen, more, stopped, reading, cursor>>
 
-\* The end of the hold is work of the shard.
+\* The end of the hold is work of the reader.
 EndHold ==
     /\ held /\ ~hold.awaits /\ (hold.stored => hold.passed /\ table = {})
     /\ hold' = NoHold /\ held' = FALSE
@@ -512,8 +511,8 @@ InOrder == disorder # "yes"
 
 \* A row of an attached session, whose answer the coordinator has, is in memory, or
 \* the read in progress will come to it, or another read is owed. One behind a stream
-\* waits until the shard is told of its end.
-Asks(m) == m.type \in {"dirty", "attach"} \/ (~Shards /\ m.type = "hold" /\ m.stored)
+\* waits until the reader is told of its end.
+Asks(m) == m.type \in {"dirty", "attach"} \/ (m.type = "hold" /\ m.stored)
 Comes(i) ==
     IF reading THEN more /\ \A j \in page : rev[i] > rev[j] ELSE cursor # 0 /\ rev[i] > cursor
 EveryRowIsRead ==
@@ -526,13 +525,13 @@ EveryRowIsRead ==
 \* The lane is closed only by a hold, and only for a connection.
 HeldByAHold == held => hold.on /\ here # 0
 
-\* A bound that the reads have to pass is not before a row the shard was told of.
+\* A bound that the reads have to pass is not before a row the reader was told of.
 \* (The rows the coordinator has not told yet close the lane when they are.)
 Told(i) == i \in answered /\ \A x \in 1..Len(queue) : queue[x].type = "hold" => queue[x].row # i
 BoundIsAfterTheRows ==
     hold.upTo # 0 => \A i \in Items : Told(i) /\ store[i] = "stored" => rev[i] <= hold.upTo
 
-\* No live message goes before the attach of its connection, which the shard would
+\* No live message goes before the attach of its connection, which the reader would
 \* not know: it is lost only with a connection that ends.
 AttachGoesFirst ==
     \A x \in 1..Len(queue) : queue[x].type = "live" =>
@@ -543,7 +542,7 @@ AttachGoesFirst ==
 -----------------------------------------------------------------------------
 \* Reach witnesses
 
-\* A copy leaves before the hold of its SUBSCRIBE has reached the shard.
+\* A copy leaves before the hold of its SUBSCRIBE has reached the reader.
 NoCopyBeforeItsHoldWitness ==
     ~\E x \in 1..Len(queue) : queue[x].type = "hold" /\ queue[x].row \in sent
         /\ kind[queue[x].row] = "copy"
@@ -556,7 +555,7 @@ NoHoldForAnAbsentSessionWitness ==
 NoHeldByACommandWitness ==
     ~(lane # <<>> /\ held /\ hold.awaits /\ (hold.stored => hold.passed /\ table = {}))
 
-\* A live message of a connection that ended is still with the shard when the next
+\* A live message of a connection that ended is still with the reader when the next
 \* one is attached.
 NoOldMessageWitness == ~(here # 0 /\ live # <<>> /\ Head(live).for # here)
 

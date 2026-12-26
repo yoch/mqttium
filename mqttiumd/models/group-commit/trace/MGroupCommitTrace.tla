@@ -26,12 +26,12 @@
 (* the model idle.                                                         *)
 (*                                                                         *)
 (* Stutters (no model state changes; each checks its observation):         *)
-(* - Submit, ShardSubmit: an owner's request taken by its lane;            *)
+(* - Submit: an owner's request taken by its lane;            *)
 (* - GroupFormed: the members are exactly the submissions, each once, each *)
 (*   lane's in its submission order, and two members share an operation    *)
 (*   iff the model's OpOf does;                                            *)
 (* - StoreReturned (above);                                                *)
-(* - Received, ShardReceived: the head of the owner's lane, as released.   *)
+(* - Received: the head of the owner's lane, as released.   *)
 (* Reopened is Finish, with the store read from its file once the writer   *)
 (* is gone: each operation's decision is the model's durable state, each   *)
 (* session was opened by an operation submitted for its client, each      *)
@@ -76,7 +76,7 @@ Receipt(s) == CASE s = "applied" -> "committed" [] s = "rejected" -> "rejected"
 Effs(r) == [i \in 1..Len(r.members) |-> r.members[i][2]]
 
 Step(r) ==
-    CASE r.label \in {"Submit", "ShardSubmit"} ->
+    CASE r.label = "Submit" ->
              /\ ~formed
              /\ subLane[r.effect] = -1
              /\ \A e \in Effects : subLane[e] # -1 /\ subOp[e] = r.op => subClient[e] = r.client
@@ -113,7 +113,7 @@ Step(r) ==
              /\ subOp[r.effect] = r.op
              /\ Release(memberOf[r.effect])
              /\ Said(released'[memberOf[r.effect]]) = r.reply
-      [] r.label \in {"Received", "ShardReceived"} ->
+      [] r.label = "Received" ->
              /\ inLane[r.lane] # << >>
              /\ Head(inLane[r.lane]) = << memberOf[r.effect], r.reply >>
              /\ subOp[r.effect] = r.op
@@ -147,7 +147,7 @@ Witness(r) ==
     CASE r.label = "StoreCall" -> {"Begin"}
       [] r.label = "Release" -> {"Release"}
       [] r.label = "Reopened" ->
-             {"Finish"} \cup (IF Cardinality(lanesUsed) >= 2 THEN {"TwoOwners"} ELSE {})
+             {"Finish"}
       [] OTHER -> {}
 
 TraceInit ==
@@ -173,7 +173,7 @@ RecordStep ==
            /\ r.ord = consumed + 1
            /\ Step(r)
            /\ witnessed' = witnessed \cup Witness(r)
-           /\ IF r.label \in {"Submit", "ShardSubmit"}
+           /\ IF r.label = "Submit"
               THEN /\ submitted' = [submitted EXCEPT ![r.lane] = Append(@, r.effect)]
                    /\ subLane' = [subLane EXCEPT ![r.effect] = r.lane]
                    /\ subOp' = [subOp EXCEPT ![r.effect] = r.op]
@@ -195,7 +195,7 @@ RecordStep ==
                           [] OTHER -> window
            /\ inLane' = CASE r.label = "Release" ->
                                [inLane EXCEPT ![r.lane] = Append(@, << memberOf[r.effect], r.reply >>)]
-                          [] r.label \in {"Received", "ShardReceived"} ->
+                          [] r.label = "Received" ->
                                [inLane EXCEPT ![r.lane] = Tail(@)]
                           [] OTHER -> inLane
            /\ lanesUsed' = IF r.label = "Release" THEN lanesUsed \cup {r.lane} ELSE lanesUsed

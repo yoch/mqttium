@@ -438,14 +438,8 @@ jobs:
           grep -q '^test result: ok. 7 passed' "$RUNNER_TEMP/capped-replays.log"
       - name: The distribution profile builds
         run: cargo build -p mqttiumd --profile dist --locked
-      # ADR 0072: R2 and R1 recorded again under the test-only feature
-      # model-trace must give the kept traces byte for byte: R2 accepted by
-      # MShardStop, its planted missing re-drain and its failed stopped
-      # record refused by the model; R1 and its refused control accepted by
-      # MSessionOpenBatch, R1 under the runtime that takes an undecided
-      # answer as refused refused by the model. The runner image provides a
-      # JDK; run_tlc.py pins and hash-checks TLC.
-      - name: The traces recorded from R2 and R1 refine their models
+      # Compare every recorded execution and planted defect with its kept verdict.
+      - name: The recorded traces refine their models
         run: python3 -B models/check_trace.py --record
       # The tests of the same build that record no kept trace, so that the
       # step above does not name them. Each must execute.

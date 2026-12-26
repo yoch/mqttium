@@ -38,18 +38,17 @@ VARIABLES
 
 traceVars == << cursor, consumed, witnessed, running, closed, read, reported >>
 
-ProducerOf(label) ==
-    IF label \in {"Admit", "Refused"} THEN "Coordinator" ELSE "Shard"
+ProducerOf(frame) == IF frame = Disconnect THEN "Coordinator" ELSE "Publish"
 
 Step(r) ==
-    CASE r.label \in {"Admit", "ShardAdmit"} ->
-             LET p == ProducerOf(r.label) IN
+    CASE r.label = "Admit" ->
+             LET p == ProducerOf(r.frame) IN
              /\ ~running
              /\ pending[p] # << >> /\ Head(pending[p]) = r.frame
              /\ Admit(p)
              /\ Len(out') = r.queued
-      [] r.label \in {"Refused", "ShardRefused"} ->
-             LET p == ProducerOf(r.label) IN
+      [] r.label = "Refused" ->
+             LET p == ProducerOf(r.frame) IN
              /\ ~running
              /\ pending[p] # << >> /\ Head(pending[p]) = r.frame
              /\ RejectSealed(p)
@@ -78,11 +77,10 @@ Step(r) ==
              /\ reported = Len(wire)
 
 Witness(r) ==
-    CASE r.label = "Admit" -> {"AdmitCoordinator"}
-      [] r.label = "ShardAdmit" -> {"AdmitShard"}
-      [] r.label \in {"Refused", "ShardRefused"} -> {"RejectSealed"}
+    CASE r.label = "Admit" -> IF r.frame = Disconnect THEN {"AdmitCoordinator"} ELSE {"AdmitPublish"}
+      [] r.label = "Refused" -> {"RejectSealed"}
       [] r.label = "TaskEnded" ->
-             IF wire = << "PUBLISH1", Disconnect >> /\ pending["Shard"] = << >>
+             IF wire = << "PUBLISH1", Disconnect >> /\ pending["Publish"] = << >>
              THEN {"DrainedPrefix"} ELSE {}
       [] OTHER -> {}
 

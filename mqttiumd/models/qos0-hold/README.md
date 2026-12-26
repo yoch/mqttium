@@ -248,15 +248,15 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `ExpireInLane` | A message of the lane expires. | `message_expiry_volatile_qos0_drops_expired_work_without_durable_identity_or_mqtt_credit` |
 | `Cut` | The connection ends and its lane with it; the rows not consumed stay stored, and the key stays. | `a_connection_that_ends_drops_what_waits_in_its_closed_lane` |
 | `Restart` | The process ends; recovery gives the rows and the key of the session. | `a_qos0_message_does_not_pass_the_one_stored_before_a_restart` |
-| `Attach` | The session comes back; its reads start again from the first row, and the question of the open commands is asked (`Runtime::attach_ready_shards` with shards, `Owner::shard_attached`). | `a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command`, `a_message_beside_a_return_is_stored_or_sent_and_never_both` |
-| `ReceiveCommand` | `MShardQos0Hold`: a message with RETAIN for an absent session, or a SUBSCRIBE, given to the store. | `a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe` |
-| `Answer` | `MShardQos0Hold`: the coordinator applies the answer of a command, and tells the shard (`ShardPool::send_to`). | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
-| `Suback` | `MShardQos0Hold`: the SUBACK is queued, and the shard is asked to read (`ShardPool::notify_dirty`). | `a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback` |
-| `Connect` | `MShardQos0Hold`: the session is open on a connection that its shard does not know yet (`Owner::settled_connection` has none). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `Disconnect` | `MShardQos0Hold`: the transport of the connection has ended, and the shard is told (`ShardPool::detach_session`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `Closed` | `MShardQos0Hold`: the shard has let the connection go, and only then is the session absent (`Runtime::finish_close`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `Take` | `MShardQos0Hold`: the shard takes the next message of the queue (`DeliveryShardWorker::handle_coord_message`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `StepLive` | `MShardQos0Hold`: the shard steps a live message it received (`DeliveryShardWorker::drain_waiting`, `Owner::step_shard_qos0`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `SendRow` | `MShardQos0Hold`: a row is consumed and sent. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `EndHold` | `MShardQos0Hold`: the hold ends (`Owner::plan_work`). | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |
+| `Attach` | The session comes back; its reads start again from the first row, and the question of the open commands is asked (`Owner::hand_discovery_owed`). | `a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command` |
+| `ReceiveCommand` | `MStoredQos0Read`: a message with RETAIN for an absent session, or a SUBSCRIBE, given to the store. | `a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe` |
+| `Answer` | `MStoredQos0Read`: the owner applies the answer of a command (`Owner::plan_queue_answer`). | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
+| `Suback` | `MStoredQos0Read`: the SUBACK is queued and the owner schedules a work read (`Runtime::notify_work`). | `a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback` |
+| `Connect` | `MStoredQos0Read`: the session opens on a connection. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
+| `Disconnect` | `MStoredQos0Read`: the transport of the connection has ended (`Runtime::finish_close`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
+| `Closed` | `MStoredQos0Read`: disabled in single-owner configurations. | none |
+| `Take` | `MStoredQos0Read`: disabled in single-owner configurations. | none |
+| `StepLive` | `MStoredQos0Read`: disabled in single-owner configurations. | none |
+| `SendRow` | `MStoredQos0Read`: a row is consumed and sent. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
+| `EndHold` | `MStoredQos0Read`: the hold ends (`Owner::plan_work`). | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |
 | `Done` | Nothing is left to do | every configuration |

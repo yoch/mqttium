@@ -12,16 +12,8 @@ and `finish_close` in `runtime.rs`. It is not a proof of that code.
 
 ## Scope
 
-One connection. Three switches select what is in a run:
+One connection. Two switches select what is in a run:
 
-- `WithShard`: a delivery shard is a second producer on another thread
-  (`OutgoingHandle::try_send_outgoing`). Its tracked frames hold a
-  reservation (`ShardIoRoute::reserve_write`) until their terminal receipt
-  reaches its inbox (`ShardIoRoute::written_event`); it is refused once the
-  connection is closing; `finish_close` waits for the task and for the
-  shard's detach, here for the shard to have read its inbox. The second
-  bound of a shard (its slots) is not modelled: its refusal is a
-  submission that does not happen;
 - `WithFlush`: a producer may submit a frame that asks for no receipt
   (`WriteReport::None`, no correlation: the product's QoS 1 or 2 PUBLISH
   without expiry, a PINGRESP), and the core may begin a closing flush (the
@@ -441,8 +433,8 @@ the runtime's frame table and close.
 | `CoreClose` | `Runtime::close`, `Connection::close` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more` (`net.rs`); `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`) |
 | `CoreObserveEnd` | `Incoming::Closed`, or `DrainStatus::Disconnected` from the input lane, in `connections_at` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) reads the fact from the lane; in `a_publish_retained_before_enqueue_reports_failure_and_resumes_the_same_claim` (`runtime_tests.rs`) the runtime removes a peer whose client shut its socket |
 | `CoreFinishClose` | `finish_close`, from `Runtime::close` and from the retiring pass of `connections_at`. The frames it answers are found from the connection (`Runtime::waiting_frames`), and none outlives its peer | `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`), without `Preserve`. No test pins the path with a QoS 1 PUBLISH pending |
-| `ShardSubmit` | `OutgoingHandle::try_send_outgoing`, which is `ConnCore::try_send` for the shard: refused while `closing`, a tracked frame reserving its receipt (`ShardIoRoute::reserve_write`) under the output lock | `a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once` (`net.rs`) |
-| `ShardCollect` | `ShardInbox::drain_into`, the shard's reading of its inbox | `a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once` (`net.rs`), the test reading the inbox |
+| `ShardSubmit` | Disabled (`WithShard = FALSE`). | none |
+| `ShardCollect` | Disabled (`WithShard = FALSE`). | none |
 | `CoreBeginFlush` | `Runtime::begin_closing_flush`, from every closing reply the core queues (a refusal, its DISCONNECT, a take-over) in the step that queued it: `Runtime::latch_close_facts`, then `ConnCore::arm_flush` under the output lock; done at once, `Runtime::close` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`) |
 | `CoreSettleReply` | None: only the mutation `ReplyClockAtNextVisit` reaches it (`Runtime::settle_closing` at the visit after the decision) | No deterministic replay |
 | `CoreInputEndRead` | `Runtime::on_input_ended`: the end's facts latched before `drain_inputs` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
@@ -455,7 +447,7 @@ the runtime's frame table and close.
 | `TaskStart` | `write_attempt`; `output_turn` of the TLS task at its first ciphertext bytes | `a_peer_ack_precedes_the_local_completion_receipt` (`net.rs`) |
 | `TaskComplete` | `Kept::written`, from `output_turn` of both tasks | `output_is_confirmed_only_after_all_bytes_are_written` (`net.rs`); `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` for a write of two frames |
 | `TaskRelease` | None: only the mutant `DoubleReceipt` reaches it | No deterministic replay |
-| `TaskFlush` | `ConnCore::flush_reports`, the shard's receipts to its inbox first (`ConnCore::route_written`); the watermark at the end of the turn (`Watermark::advance`, `ConnCore::advance_published_seq`) | `fresh_reports_preserve_lane_capacity_and_retry_in_order` (`net.rs`): the refused receipts lead, in order; `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` |
+| `TaskFlush` | `ConnCore::flush_reports`, advancing the watermark at the end of the turn (`Watermark::advance`, `ConnCore::advance_published_seq`) | `fresh_reports_preserve_lane_capacity_and_retry_in_order` (`net.rs`): the refused receipts lead, in order; `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` |
 | `TaskCancelled` | `is_cancelled()` at the start of `turn` of both tasks, and before a write of the plain task (`output_turn`, `write_attempt`) | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more`, `cancellation_reports_every_accepted_output_frame` (`net.rs`) |
 | `TaskDeadline` | `ConnCore::write_limit` in `write_attempt`, judged after an attempt that leaves bytes outstanding, and in `Task::unfinished` of the TLS task; `StalledState::stalled_since` against `RESULT_WAIT` in `flush_reports` | `nonreading_peer_is_closed_at_its_write_timeout` (`net.rs`) for the write; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` (`net.rs`) for the receipt, with the start of the wait set by the test |
 | `TaskTransportError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |

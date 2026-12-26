@@ -1,7 +1,6 @@
 """The trace family ``disconnect-queue`` of ``check_trace.py`` (MDisconnectQueue).
 
-One plain connection's output, held while the shard's handle and the
-coordinator submit, then written by the real socket task and read by the
+One plain connection's output, held while the coordinator submits, then written by the real socket task and read by the
 client; recorded by fixture Q1's ``q1_records_*`` tests
 (``crates/mqttiumd/src/net.rs``). Its design is in
 ``models/takeover/README.md``, section "Trace check". ``register`` is given
@@ -17,7 +16,7 @@ _FRAMES = {"DISCONNECT": "DISCONNECT", "PUBLISH:1": "PUBLISH1", "PUBLISH:2": "PU
 _MANDATORY = frozenset(
     {
         "AdmitCoordinator",
-        "AdmitShard",
+        "AdmitPublish",
         "RejectSealed",
         "TakeBatch",
         "WriteOne",
@@ -82,8 +81,7 @@ def register(ct):
         model="MDisconnectQueue",
         trace_module="MDisconnectQueueTrace",
         scope={
-            "shards": [1],
-            "frames": {"coordinator": ["DISCONNECT"], "shard": ["PUBLISH:1", "PUBLISH:2"]},
+            "frames": ["PUBLISH:1", "PUBLISH:2", "DISCONNECT"],
             "transport": "plain",
             "replay": "q1-disconnect-queue",
             "from": "a connection's output held, nothing submitted",
@@ -93,9 +91,7 @@ def register(ct):
         variants=({"planted": "none"}, {"planted": "no-seal"}),
         labels={
             "Admit": ct._label("coord", "frame queued"),
-            "ShardAdmit": ct._label("shard", "frame queued", shard=True),
             "Refused": ct._label("coord", "frame queued"),
-            "ShardRefused": ct._label("shard", "frame queued", shard=True),
             "TaskRuns": ct._label("task"),
             "ClientRead": ct._label("client", "frame"),
             "Close": ct._label("coord"),
@@ -104,9 +100,7 @@ def register(ct):
         },
         unsupported={
             "RefusedClosing": "a refusal for a closing connection is not in the model",
-            "ShardRefusedClosing": "a refusal for a closing connection is not in the model",
             "RefusedFull": "a full queue is not in the scope",
-            "ShardRefusedFull": "a full queue is not in the scope",
         },
         terminal="TaskEnded",
         terminal_actor="task",

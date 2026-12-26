@@ -49,11 +49,10 @@ Invariants:
 - `TurnForReadyWork`, stronger, at every state: a session with a sendable
   row has a turn of its own, in the lane or in `pending_work`. A generic
   wake bit does not count: it would not say which session to serve. It
-  reads the queues, not the flag. `Runtime::stranded_work` and
-  `DeliveryShardWorker::stranded_work` accept the flag alone as a turn, so
-  they cannot see `mut-keep-flag-after-pop`: the flag stays set with no
-  turn behind it. A checker that is to replace the tick should read the
-  turn itself.
+  reads the queues, not the flag. `Runtime::stranded_work` accepts the flag
+  alone as a turn, so it cannot see `mut-keep-flag-after-pop`: the flag stays
+  set with no turn behind it. A checker that is to replace the tick should
+  read the turn itself.
 - `NoSleepOverWork`: asleep, the adapter has no turn, no parked session and
   no input published and not taken.
 
@@ -285,8 +284,7 @@ ones that do not exist yet; in short:
 Owed by the implementation stream (no test exists): `mut-keep-flag-after-pop`
 with a checker that reads the turn, not the flag; `reach-shared-slot` (one
 step makes two sessions ready with one slot of ordinary room; one returned
-slot serves both); the shard adapter (`DeliveryShardWorker::queue_reported_ready`,
-`DeliveryShardWorker::queue_work_front`, no `pending_work`) at K=2.
+slot serves both).
 
 `MDeadlineWait.json` names, per configuration, the tests that replay it
 (`replayed_by`), the Loom tests that verify it (`verified_by`), or why it

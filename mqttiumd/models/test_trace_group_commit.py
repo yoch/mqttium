@@ -108,7 +108,7 @@ def corrupted(key: str, value, records: list[dict]):
 
 
 class GroupCommit(unittest.TestCase):
-    """The family group-commit: R3's group of five members on three lanes,
+    """The family group-commit: R3's group of five members on one lane,
     and the same run under the writer mutant AnswerBeforeCommit."""
 
     def verdict(self, text: str) -> check_trace.Verdict:
@@ -129,57 +129,32 @@ class GroupCommit(unittest.TestCase):
         # The refused operation's client becomes gc-b and gc-b's opener
         # moves to the end of the group: the refusal comes before the open
         # that would justify it.
-        refused_op = "1:0:1:2"
+        refused_op = "1:0:1:4"
 
         def later(_, records):
-            find(records, "Submit", 1)["obs"]["client"] = "gc-b"
+            find(records, "Submit", 4)["obs"]["client"] = "gc-b"
             for decision in find(records, "Reopened")["obs"]["decisions"]:
                 if decision[0] == refused_op:
                     decision[2] = "gc-b"
             members = find(records, "GroupFormed")["obs"]["members"]
-            index = next(i for i, item in enumerate(members) if item[0] == 2)
+            index = 1
             members.append(members.pop(index))
             returned = find(records, "StoreReturned")["obs"]
             for key in ("answers", "wrote", "receipts"):
                 returned[key].append(returned[key].pop(index))
 
-        self.assertEqual(find(rows(R3)[1], "Submit", 1)["obs"]["op"], refused_op)
+        self.assertEqual(find(rows(R3)[1], "Submit", 4)["obs"]["op"], refused_op)
         # R3's inputs are bound: D's client is gc-a.
         self.malformed(edited(R3, later), "not R3's")
         # The model alone, past the checks before TLC, refuses it too.
         verdict = check_trace.model_check(past_checks(edited(R3, later)))
         self.assertEqual(verdict.kind, "model-refused", verdict.account)
 
-    def test_r3_without_shard2_is_refused(self):
-        def without(_, records):
-            gone = find(records, "ShardSubmit", 2)["obs"]["op"]
-            records[:] = [
-                row
-                for row in records
-                if row.get("shard") != 2
-                and not (row["action"] == "Release" and row["obs"]["lane"] == 2)
-            ]
-            members = find(records, "GroupFormed")["obs"]["members"]
-            index = next(i for i, item in enumerate(members) if item[0] == 2)
-            del members[index]
-            returned = find(records, "StoreReturned")["obs"]
-            for key in ("answers", "wrote", "receipts"):
-                del returned[key][index]
-            reopened = find(records, "Reopened")["obs"]
-            reopened["decisions"] = [d for d in reopened["decisions"] if d[0] != gone]
-            reopened["sessions"] = [s for s in reopened["sessions"] if s[2] != gone]
-            renumbered(records)
-
-        self.malformed(edited(R3, without), "not R3's")
-        # The model alone requires a release on each of R3's lanes.
-        verdict = check_trace.model_check(past_checks(edited(R3, without)))
-        self.assertEqual(verdict.kind, "model-refused", verdict.account)
-
     def test_r3s_inputs_are_compared_in_their_order(self):
-        # Shard 1's two effects exchanged everywhere they are named: the
+        # Two effects exchanged wherever named.
         # same set of inputs, which the model numbers alike, submitted in
         # the order the replay does not make.
-        swap = {"1:1:1": "1:1:2", "1:1:2": "1:1:1"}
+        swap = {"1:0:1": "1:0:3", "1:0:3": "1:0:1"}
 
         def walk(value):
             if isinstance(value, str):
@@ -232,7 +207,7 @@ class GroupCommit(unittest.TestCase):
             received = next(
                 r
                 for r in records
-                if r["action"] == "ShardReceived" and r["obs"]["reply"] == "unknown"
+                if r["action"] == "Received" and r["obs"]["reply"] == "unknown"
             )
             records.remove(release)
             records.remove(received)
@@ -290,7 +265,7 @@ class GroupCommit(unittest.TestCase):
                         self.malformed(text, "another")
                     elif key == "client" and record["action"].endswith("Submit"):
                         self.malformed(text, "not R3's")
-                    elif key == "members" or (
+                    elif key in ("members", "lane") or (
                         key in ("op", "effect", "lane") and record["action"].endswith("Submit")
                     ):
                         # The owner of a submission is its lane; member 1
@@ -371,20 +346,20 @@ class GroupCommit(unittest.TestCase):
     # The map's refusals: replies of two owners exchanged, totals kept; a
     # member moved out of its group.
 
-    def test_two_owners_replies_exchanged_are_refused(self):
-        # C's (lane 0) and B's (lane 2) committed releases exchange their
+    def test_two_members_replies_exchanged_are_refused(self):
+        # A and B exchange their committed releases.
         # identities: every total is the same.
         def exchanged(_, records):
             c = find(records, "Release", 0)
-            b = find(records, "Release", 4)
+            b = find(records, "Release", 1)
             for key in ("effect", "op"):
                 c["obs"][key], b["obs"][key] = b["obs"][key], c["obs"][key]
 
         self.refused_by_model(edited(R3, exchanged))
 
-    def test_a_refusal_and_a_commit_exchanged_between_owners_are_refused(self):
+    def test_a_refusal_and_a_commit_exchanged_between_members_are_refused(self):
         def exchanged(_, records):
-            d = find(records, "Release", 1)
+            d = find(records, "Release", 4)
             a = find(records, "Release", 2)
             d["obs"]["reply"], a["obs"]["reply"] = a["obs"]["reply"], d["obs"]["reply"]
             for row in records:
@@ -461,9 +436,9 @@ class GroupCommit(unittest.TestCase):
 
     def test_a_submission_of_another_owner_is_refused(self):
         def stranger(_, records):
-            find(records, "ShardSubmit", 2)["obs"]["op"] = "1:1:1:5"
+            find(records, "Submit", 2)["obs"]["op"] = "1:1:1:5"
 
-        self.malformed(edited(R3, stranger), "not of lane 2")
+        self.malformed(edited(R3, stranger), "not of lane 0")
 
     def test_non_canonical_identities_are_refused(self):
         for key, value in (("op", "1:0:1:01"), ("effect", "1:0:01")):

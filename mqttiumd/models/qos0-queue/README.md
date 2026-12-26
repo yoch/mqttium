@@ -200,9 +200,9 @@ The queue is `owner/qos0_queue.rs`.
 | `Commit` | The store takes the commands in the order of its ordinary lane. | `a_message_at_qos0_comes_after_the_one_before_it` |
 | `Answer` | The coordinator applies the answer of a command (`Owner::plan_queue_answer`): what leaves the queue goes to the lanes (`Owner::plan_queue_leave`); for a row, the hold (`Owner::stored_qos0_known`), then the request to read. | `a_message_known_early_waits_for_the_one_before_it`, `a_refused_message_leaves_its_queue` |
 | `Mark` | The end of a connection begins (`Runtime::no_longer_reads`): the coordinator marks it (`Owner::connection_leaves`), and its shared state. | `a_message_sent_while_the_end_waits_is_kept` |
-| `Leave` | The connection of the reader ends in the coordinator (`Owner::plan_closed_qos0`), once its shard has let it go. | `only_an_absent_reader_has_a_row` |
+| `Leave` | The connection of the reader ends in the owner (`Owner::plan_closed_qos0`). | `only_an_absent_reader_has_a_row` |
 | `Return` | The settings of the new connection are installed (`Owner::hand_discovery_owed`): it asks whether a command that owes it a row is open (`Owner::stored_qos0_open`). | `a_reader_that_comes_back_gets_its_row_first`, `a_reader_that_comes_back_waits_for_every_open_message` |
-| `Take` | The shard takes the next message of the queue (`DeliveryShardWorker::handle_coord_message`). | `a_message_at_qos0_comes_after_the_one_before_it` |
+| `Take` | Disabled in the single-owner runtime. | none |
 | `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_copy_ends_with_the_connection_of_its_reader` |
 | `ReadRows` | A read of the rows starts (`Owner::plan_work`). | `a_reader_that_comes_back_gets_its_row_first` |
 | `SendRow` | A row is consumed, unless the connection is marked, which a shard looks at before each turn of work, and sent (`Owner::plan_work`, `Owner::plan_qos0_consumed`). | `a_reader_that_comes_back_gets_all_in_order` |
@@ -222,12 +222,12 @@ Of `MStoredFirst`:
 
 | Model action | Code | Replay |
 | - | - | - |
-| `ReceiveCommand` | A PUBLISH at QoS 1 or 2 is given to the store (`Owner::plan_admission`), with a claim for each reader that can have one (`Owner::local_claims`, `Owner::delegated_claims`). | `a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0` |
+| `ReceiveCommand` | A PUBLISH at QoS 1 or 2 is given to the store (`Owner::plan_admission`), with a claim for each reader that can have one (`Owner::local_claims`). | `a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0` |
 | `ReceiveLive` | A PUBLISH at QoS 0 leaves, or waits behind the commands of its client on its topic that have no answer (`Owner::commands_ahead`), or behind what the queues hold (`Owner::waits_in_queue`). | the same, and `a_reader_at_qos1_gets_the_messages_of_one_order_in_it` |
 | `Leave` | The first message that nothing holds back leaves its queue (`Owner::plan_queue_leave`). | the same |
 | `Commit` | The store takes the commands in the order of its ordinary lane. | the same |
-| `Answer` | The coordinator applies the answer: a claimed copy is ready, or its shard is told. What may leave its queue leaves first (`Owner::queued_qos0_ready`). | `a_message_that_waits_leaves_between_two_answers_of_one_commit` |
-| `Take` | The shard gives its core what it was told, in the order it came (`DeliveryShardWorker::drain_waiting`): a copy once the messages at QoS 0 before it have left. | `what_waits_in_a_shard_leaves_in_the_order_it_came` |
+| `Answer` | The owner applies the answer: a claimed copy is ready. What may leave its queue leaves first (`Owner::queued_qos0_ready`). | `a_message_that_waits_leaves_between_two_answers_of_one_commit` |
+| `Take` | Disabled in the single-owner runtime. | none |
 | `ReadRows` | A page of the rows that no commit claimed (`Owner::plan_work`). | `a_message_at_qos0_passes_what_a_reader_at_qos1_cannot_get_yet` |
 | `SendCopy` | A stored message goes to its reader, in the step of its answer, in a turn of its session, or before a message at QoS 0 (`Owner::plan_ready_first`). | `a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0` |
 | `SendLive` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | the same |

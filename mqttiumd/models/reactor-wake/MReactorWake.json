@@ -6,8 +6,7 @@
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd/src/net/reactor.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs"
+    "mqttiumd/crates/mqttiumd/src/net/reactor.rs"
   ],
   "replays": [
     {
@@ -23,20 +22,12 @@
       "test": "a_task_runs_on_readiness_and_rests_between_events"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs",
-      "test": "an_idle_shard_waits_without_holding_the_reactors_wake_ups"
-    },
-    {
       "file": "mqttiumd/crates/mqttiumd/src/net/reactor.rs",
       "test": "a_hold_of_another_thread_does_not_defer_a_signal"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/net/reactor.rs",
       "test": "a_run_asked_under_another_threads_hold_does_not_absorb_a_signal"
-    },
-    {
-      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs",
-      "test": "a_puback_routed_before_a_disconnect_survives_a_later_failed_publish"
     }
   ],
   "not_replayed": "The lost-message counterexamples (mut-*) need a chosen schedule of two or three threads; no deterministic test replays them. The two debt mutants (mut-debt-read-before-release, mut-hold-read-before-debt) are mutants of the released global flag, checked with HoldScope global: with a per-thread hold the order of the debt and the hold is the program order of one thread. The premise of hold-kept-liveness, a holder that waits with its hold, is replayed by an_idle_shard_waits_without_holding_the_reactors_wake_ups, which fails on 9dfd568. The two released-behaviour counterexamples of NonHolderFrameTaken are replayed on real threads, a hold kept by one thread while another notifies: a_hold_of_another_thread_does_not_defer_a_signal (global flag, fails at 5d0f89ab) and a_run_asked_under_another_threads_hold_does_not_absorb_a_signal (boolean dirty, fails at 806cb1aa), and in the runtime by a_puback_routed_before_a_disconnect_survives_a_later_failed_publish (fails from fecd9445 to 5d0f89ab).",

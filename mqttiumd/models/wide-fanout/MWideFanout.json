@@ -60,15 +60,10 @@
     },
     {
       "config": "MWideFanout-mut-release-barrier-before-invalidation.cfg",
-      "kind": "guard",
+      "kind": "comparison",
       "expect": "violation",
       "invariant": "NoStaleLeaseAfterCommit",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd-core/src/owner/wide_commands.rs",
-          "test": "no_lease_survives_a_wide_commit"
-        }
-      ]
+      "non_product": "This comparison permits a separate reader with an independently published lease. The sole delivery owner never lends one."
     },
     {
       "config": "MWideFanout-mut-group-wide-with-ord.cfg",

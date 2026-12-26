@@ -83,10 +83,6 @@
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
-      "test": "an_oversized_delivery_notice_behind_a_disconnect_closes_as_the_client_decided"
-    },
-    {
-      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
       "test": "an_own_close_after_an_applied_pubrel_excuses_both_publications"
     },
     {

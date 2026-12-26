@@ -13,26 +13,12 @@ it. Neither is a proof of that code.
 ## Scope
 
 `MTakeoverInFlight` describes the product run with the single owner
-(`--delivery-shards 0`, the default): the coordinator is the only producer
+(the single-owner runtime): the coordinator is the only producer
 of frames and the only consumer of receipts, and `finish_close` is one
-step of its thread. With `--delivery-shards K`, `K >= 1`, the following
-exists in the code and is **not** in that model:
+step of its thread.
 
-- a delivery shard writes to the old connection from its own thread
-  (`OutgoingHandle::try_send_outgoing`), under a bound of its own
-  (`ShardIoRoute::reserve_write`), and stops when it reads
-  `OutgoingHandle::is_cancelled`;
-- the receipts of the writes a shard owns and the acknowledgements of a
-  subscriber go to a `ShardInbox`, not to the coordinator;
-- `finish_close` is no longer one step: it returns until
-  `Connection::is_finished` reads true, asks the shard to detach the
-  session (`ShardPool::detach_session`) and returns again until the shard
-  has done so. The peer stays in the table meanwhile, so the open of the
-  new generation waits longer; the model says nothing of that wait or of
-  what the shard does during it.
-
-`MDisconnectQueue` has two producers on one output queue and covers both
-modes for the one thing it states: see its section below.
+`MDisconnectQueue` covers the output queue admission and seal discipline: see
+its section below.
 
 ## Running
 
@@ -198,7 +184,7 @@ while another failed.
 | `TaskError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |
 | `TaskSeal`, `TaskFinish`, `TaskFlag` | `Driven::finish`: `ConnCore::stop`, then `ConnCore::finish_task` in its two critical sections; `retire` sets `Link::finished` (`TaskFlag`). A TLS task attempts close_notify first: `a_tls_client_reads_close_notify_after_its_disconnect` (`runtime_tests.rs`) | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame` (`net.rs`); `a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts` (`net/reactor.rs`) |
 | `Quiescent` | The end of a run of the model | Not an action of the code |
-| `Admit`, `RejectSealed` | `ConnCore::try_send_outgoing`, reached by the coordinator through `Connection::try_send_outgoing` (`start_takeover`) and by a shard through `OutgoingHandle::try_send_outgoing`. Under one mutex, `OutgoingState::enqueue` places DISCONNECT and closes admission to later submissions. | `a_queued_disconnect_is_terminal_for_every_outgoing_handle` (`net.rs`) submits on both handles. |
+| `Admit`, `RejectSealed` | `ConnCore::try_send_outgoing`, reached through `Connection::try_send_outgoing` (`start_takeover`). Under one mutex, `OutgoingState::enqueue` places DISCONNECT and closes admission to later submissions. | `a_queued_disconnect_is_terminal_for_every_outgoing_handle` (`net.rs`). |
 | `TakeBatch`, `WriteOne` | `ConnCore::pop_outgoing_batch` takes one frame or the first frames of the queue. The socket task writes them in order. | `a_queued_disconnect_is_terminal_for_every_outgoing_handle` reads the admitted PUBLISH followed by DISCONNECT on a TCP socket. |
 | `ReaderEnds` | `Driven::finish`: `ConnCore::stop` shuts the socket, then `ConnCore::finish_task` seals the queue and empties it under the output mutex. | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once` (`net.rs`): the queued frames never reach the socket and a later submission is refused. |
 | `Finished` | The finite scenario has exhausted both producers and drained the socket queue. | The end of the same tests. |
@@ -240,11 +226,7 @@ write to exhibit the wire-order violation.
 
 What this model leaves out:
 
-- the bound on the writes a shard owns (`ShardIoRoute::reserve_write`). Its
-  refusal answers Full, like a full queue: a submission that does not
-  happen;
-- what a producer does with a refusal. A shard keeps a refused PUBLISH and
-  submits it again, or drops a QoS 0 one; `start_takeover` does not submit
+- what a producer does with a refusal: `start_takeover` does not submit
   a refused DISCONNECT again, it closes the connection. The model lets
   any producer submit again, which is more than the coordinator does;
 - receipts, and a second DISCONNECT (the test shows it refused);
@@ -397,7 +379,7 @@ The new connection then also gets both deliveries again.
 (`model_trace::begin_thread`, component `takeover-core`, which no product
 thread records). Each task's reactor thread installs its own recorder on
 its first record of a connection recorded for this family
-(`OutgoingHandle::record_family`, `old` or `new`) and hands it over at
+(`Connection::record_family`, `old` or `new`) and hands it over at
 `retire`, after `finished`. `start_takeover` and `finish_close` hold
 certified mutant sites: their steps are recorded in their callees
 (`ensure_takeover_closing`, `Runtime::close`, `ConnCore::stop`,

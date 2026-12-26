@@ -9,7 +9,6 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
-    "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
     "mqttiumd/crates/mqttiumd/tests/qos0_order_wire.rs"
   ],
@@ -111,8 +110,8 @@
       "invariant": "InOrder",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
-          "test": "what_waits_in_a_shard_leaves_in_the_order_it_came"
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "stored_and_live_qos0_messages_keep_one_order"
         }
       ]
     },
@@ -121,12 +120,15 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrder",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
-          "test": "what_waits_in_a_shard_leaves_in_the_order_it_came"
-        }
-      ]
+      "neighbour": {
+        "tests": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+            "test": "a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback"
+          }
+        ],
+        "differs": "The subscriber waits for a SUBACK before its copy and the live message are released."
+      }
     },
     {
       "config": "MStoredFirst-known-limit-a-full-window.cfg",

@@ -9,7 +9,6 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
@@ -198,10 +197,6 @@
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
           "test": "a_claim_of_unknown_outcome_holds_the_claim_after_it"
-        },
-        {
-          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs",
-          "test": "no_delegated_claim_after_an_unknown_one"
         }
       ]
     },

@@ -85,8 +85,8 @@ class DisconnectQueue(unittest.TestCase):
 
         # The planted run with that admission refused instead is Q1.
         def refused(_, records):
-            late = find(records, "ShardAdmit", 1)
-            late["action"] = "ShardRefused"
+            late = find(records, "Admit", 2)
+            late["action"] = "Refused"
             late["obs"]["queued"] = 2
             records.remove(find(records, "ClientRead", 2))
             records.remove(find(records, "WriteReported", 2))
@@ -124,13 +124,13 @@ class DisconnectQueue(unittest.TestCase):
     def test_a_legal_run_without_the_drained_prefix_lacks_coverage(self):
         # DISCONNECT first: both PUBLISH refused, the wire holds DISCONNECT.
         def first(_, records):
-            p1, d = find(records, "ShardAdmit"), find(records, "Admit")
+            p1, d = find(records, "Admit"), find(records, "Admit", 1)
             records.remove(d)
             records.insert(0, d)
             d["obs"]["queued"] = 1
-            p1["action"] = "ShardRefused"
+            p1["action"] = "Refused"
             p1["obs"]["queued"] = 1
-            find(records, "ShardRefused", 1)["obs"]["queued"] = 1
+            find(records, "Refused", 1)["obs"]["queued"] = 1
             records.remove(find(records, "ClientRead"))
             records.remove(find(records, "WriteReported"))
             renumbered(records)
@@ -184,11 +184,8 @@ class DisconnectQueue(unittest.TestCase):
         self.malformed(edited(Q1, lambda _, records: records.pop(1)), "is not 0, 1, 2")
 
     def test_a_refusal_before_the_disconnect_was_admitted_is_refused(self):
-        # The emission order of the DISCONNECT's admission and the shard's
-        # refusal exchanged, each actor's sequence kept.
-        def exchanged(_, records):
-            admit, refused = find(records, "Admit"), find(records, "ShardRefused")
-            admit["ord"], refused["ord"] = refused["ord"], admit["ord"]
+            records[1], records[2] = records[2], records[1]
+            renumbered(records)
 
         self.refused_by_model(edited(Q1, exchanged))
 
@@ -236,8 +233,6 @@ class DisconnectQueue(unittest.TestCase):
             with self.subTest(key=key):
                 if isinstance(value, list):
                     changed = [*value, 2]
-                elif isinstance(value, dict):
-                    changed = {**value, "shard": ["PUBLISH:2", "PUBLISH:1"]}
                 else:
                     changed = value + "-other"
 
@@ -247,7 +242,7 @@ class DisconnectQueue(unittest.TestCase):
                 self.malformed(edited(Q1, change), "header")
 
     def test_a_scope_value_of_another_json_type_is_refused(self):
-        for key, value in (("shards", [True]), ("frames", "DISCONNECT")):
+        for key, value in (("frames", "DISCONNECT"),):
             with self.subTest(key=key):
 
                 def change(header, _, key=key, value=value):
@@ -256,11 +251,11 @@ class DisconnectQueue(unittest.TestCase):
                 self.malformed(edited(Q1, change), "header")
 
     def test_unsupported_refusals_are_refused(self):
-        for label in ("ShardRefusedClosing", "ShardRefusedFull"):
+        for label in ("RefusedClosing", "RefusedFull"):
             with self.subTest(label=label):
 
                 def other(_, records, label=label):
-                    find(records, "ShardRefused")["action"] = label
+                    find(records, "Refused")["action"] = label
 
                 self.malformed(edited(Q1, other), "unsupported")
 

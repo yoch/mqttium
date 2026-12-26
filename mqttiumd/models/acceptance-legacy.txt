@@ -9,7 +9,6 @@ flow-pressure/MReadBehind
 flow-pressure/MReadBehindEnd
 flow-pressure/MSessionQuota
 group-commit/MGroupCommit
-inline-lease/MInlineLease
 lifecycle-batch/MLifecycleBatch
 m1/M1Answers
 m1/M1a
@@ -25,9 +24,6 @@ scan-frontier/MScanFrontier
 session-expiry/MSessionExpiry
 session-lifecycle/MSessionLifecycle
 session-open-batch/MSessionOpenBatch
-shard-ack-route/MShardAckRoute
-shard-detach/MShardDetach
-shard-stop/MShardStop
 takeover/MDisconnectQueue
 takeover/MTakeoverInFlight
 transport-credit/MTransportCredit

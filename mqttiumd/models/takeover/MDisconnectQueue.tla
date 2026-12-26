@@ -26,7 +26,7 @@ EXTENDS Naturals, Sequences
 CONSTANT SealOnDisconnect
 ASSUME SealOnDisconnect \in BOOLEAN
 
-Producers == {"Coordinator", "Shard"}
+Producers == {"Coordinator", "Publish"}
 Disconnect == "DISCONNECT"
 Frames == {Disconnect, "PUBLISH1", "PUBLISH2"}
 Capacity == 2
@@ -116,7 +116,7 @@ TerminalWire ==
 
 \* Negation of the schedule exercised by the deterministic socket test.
 NoDrainedPrefixWitness ==
-    ~(wire = <<"PUBLISH1", Disconnect>> /\ pending["Shard"] = <<>>)
+    ~(wire = <<"PUBLISH1", Disconnect>> /\ pending["Publish"] = <<>>)
 
 \* Negation of a run that ends with no DISCONNECT on the wire: the task
 \* ended before it wrote the one that was queued, or before one was.

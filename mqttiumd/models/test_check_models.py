@@ -238,8 +238,8 @@ class CheckModels(unittest.TestCase):
 # A small module that meets every acceptance rule; each test below breaks one.
 OWNER_TESTS = "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs"
 OWNER_TEST = "resolutions_whose_answers_arrive_after_four_newer_ones_still_commit"
-LOOM_TESTS = "mqttiumd/crates/mqttiumd/src/delivery_shard/loom_tests.rs"
-LOOM_TEST = "loom_inline_lease_stale_publish_rejected"
+LOOM_TESTS = "mqttiumd/crates/mqttiumd/src/wake.rs"
+LOOM_TEST = "loom_indefinite_wait_sees_a_publication"
 
 ACCEPT_TLA = """\
 ------------------------------ MODULE MAccept ------------------------------

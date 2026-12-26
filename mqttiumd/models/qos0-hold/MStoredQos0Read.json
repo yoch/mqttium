@@ -1,0 +1,122 @@
+{
+  "module": "MStoredQos0Read.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "One owner with separate command and row-read steps. A stored QoS 0 hold requests a fresh read. Replay streams stop and restart reads. Checks order, progress, the cursor bound and attachment.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+    "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_beside_commands.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_waits_for_the_second_issue_of_a_fenced_one"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+      "test": "a_qos0_message_does_not_pass_the_one_stored_before_a_restart"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_read_begun_before_the_row_opens_no_lane"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_row_said_after_the_reads_keeps_the_lane_closed"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_row_said_between_two_pages_keeps_the_lane_closed"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_page_that_brings_the_row_opens_the_lane"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_beside_commands.rs",
+      "test": "a_message_goes_behind_the_copies_of_an_earlier_subscribe"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
+      "test": "a_message_served_with_the_answer_to_a_connect_reaches_the_session"
+    }
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MStoredQos0Read-repaired-one-owner.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
+      ],
+      "disabled_actions": {
+        "Disconnect": "Outside the stored-row and replay-stream scenarios of this model",
+        "Closed": "Outside the stored-row and replay-stream scenarios of this model",
+        "Restart": "Outside the stored-row and replay-stream scenarios of this model",
+        "Refuse": "Outside the stored-row and replay-stream scenarios of this model",
+        "Fence": "Outside the stored-row and replay-stream scenarios of this model",
+        "Page": "Outside the stored-row and replay-stream scenarios of this model"
+      }
+    },
+    {
+      "config": "MStoredQos0Read-repaired-stream-one-owner.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
+      ],
+      "disabled_actions": {
+        "Disconnect": "Outside the stored-row and replay-stream scenarios of this model",
+        "Closed": "Outside the stored-row and replay-stream scenarios of this model",
+        "Restart": "Outside the stored-row and replay-stream scenarios of this model",
+        "Refuse": "Outside the stored-row and replay-stream scenarios of this model",
+        "Fence": "Outside the stored-row and replay-stream scenarios of this model"
+      }
+    },
+    {
+      "config": "MStoredQos0Read-mut-raise-asks-for-no-read.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_page_that_brings_the_row_opens_the_lane"
+        }
+      ]
+    }
+  ]
+}

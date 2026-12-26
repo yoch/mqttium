@@ -1,6 +1,6 @@
 """The trace family ``group-commit`` of ``check_trace.py`` (MGroupCommit).
 
-One group of the writer with two delivery shard lanes on a fresh SQLite
+One group on the coordinator lane on a fresh SQLite
 store, recorded from replay R3's ``r3_records_*`` tests
 (``crates/mqttiumd/src/writer/stepped_tests.rs``); its design is in
 ``models/group-commit/README.md``, section "Trace check". ``register`` is
@@ -27,23 +27,19 @@ _MANDATORY = frozenset(
         "Decide",
         "Commit",
         "Release",
-        "TwoOwners",
         "Finish",
     }
 )
 _ONCE = ("GroupFormed", "StoreCall", "StoreReturned")
-# R3's inputs, each submission as (owner lane, effect owner:sequence,
-# operation owner:sequence, client): gc-c then gc-a on the coordinator, gc-a
-# twice by one operation on shard 1, gc-b on shard 2.
 # R3's submissions in the order the stepped replay makes them
 # (`writer::stepped_tests::r3_recorded`): (lane, (owner, effect sequence),
 # (owner, operation sequence), client).
 _R3_INPUTS = (
-    (0, (0, 1), (0, 1), "gc-c"),
-    (0, (0, 2), (0, 2), "gc-a"),
-    (1, (1, 1), (1, 1), "gc-a"),
-    (1, (1, 2), (1, 1), "gc-a"),
-    (2, (2, 1), (2, 1), "gc-b"),
+    (0, (0, 1), (0, 1), "gc-a"),
+    (0, (0, 2), (0, 2), "gc-b"),
+    (0, (0, 3), (0, 1), "gc-a"),
+    (0, (0, 4), (0, 3), "gc-c"),
+    (0, (0, 5), (0, 4), "gc-a"),
 )
 
 
@@ -127,12 +123,8 @@ def register(ct):
             raise ct.Malformed(f"{where}: answers, wrote and receipts of different lengths")
 
     def lane_of(row: dict) -> int:
-        """The owner lane of a record: 0 for the coordinator, the shard's
-        number for a shard, the observed lane for the writer's release."""
         if row["actor"] == "coord":
             return 0
-        if "shard" in row:
-            return row["shard"]
         return row["obs"].get("lane", -1)
 
     def operations(obs: dict) -> list[str]:
@@ -179,7 +171,7 @@ def register(ct):
                 if owner not in trace.family.scope["lanes"]:
                     raise ct.Malformed(f"{row['action']}: effect {named} of no owner lane")
             # An owner submits its own operations and effects, on its lane.
-            if row["action"] in ("Submit", "ShardSubmit"):
+            if row["action"] == "Submit":
                 owner = lane_of(row)
                 if int(obs["op"].split(":")[1]) != owner or int(obs["effect"].split(":")[1]) != owner:
                     raise ct.Malformed(
@@ -205,7 +197,7 @@ def register(ct):
                 row["obs"]["client"],
             )
             for row in rows
-            if row["action"] in ("Submit", "ShardSubmit")
+            if row["action"] == "Submit"
         ]
         if tuple(inputs) != _R3_INPUTS:
             raise ct.Malformed(f"submissions {inputs}, not R3's {list(_R3_INPUTS)} in its order")
@@ -298,8 +290,7 @@ def register(ct):
         model="MGroupCommit",
         trace_module="MGroupCommitTrace",
         scope={
-            "shards": [1, 2],
-            "lanes": [0, 1, 2],
+            "lanes": [0],
             "clients": ["gc-a", "gc-b", "gc-c"],
             "store": "sqlite",
             "group": 64,
@@ -311,13 +302,11 @@ def register(ct):
         variants=({"planted": "none"}, {"planted": "answer-before-commit"}),
         labels={
             "Submit": ct._label("coord", owner_obs),
-            "ShardSubmit": ct._label("shard", owner_obs, shard=True),
             "GroupFormed": ct._label("writer", "members"),
             "StoreCall": ct._label("writer"),
             "StoreReturned": ct._label("writer", "answers wrote receipts"),
             "Release": ct._label("writer", "lane effect op reply"),
             "Received": ct._label("coord", "effect op reply"),
-            "ShardReceived": ct._label("shard", "effect op reply", shard=True),
             "Reopened": ct._label("store", "decisions sessions incarnation epoch"),
         },
         unsupported={

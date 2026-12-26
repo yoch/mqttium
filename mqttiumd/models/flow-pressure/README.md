@@ -264,7 +264,7 @@ Notes on the replays:
   (`an_own_close_after_an_applied_pubrel_excuses_both_publications`,
   `an_own_close_before_the_pubrel_is_applied_refuses_the_second_publication`),
   where the stop stands for the failure; the oversized-delivery tests hand
-  the close to the sink's loop and to `Runtime::shard_close`, the owner
+  the close to the sink's loop, the owner
   discarding such a delivery before it is emitted.
 
 Abstracted away, and not modelled:

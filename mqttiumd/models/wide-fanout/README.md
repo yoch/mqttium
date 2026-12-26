@@ -101,17 +101,17 @@ in `writer/stepped_tests.rs`.
 
 | Model action | Code | Replay |
 | - | - | - |
-| `QueueOrd`, `StoreCommitOrd`, `ApplyOrdReply` | An ordinary command in front of the wide one (`Owner::plan_admission`; the group of the writer; `ShardPool::notify_dirty`) | `a_wide_commit_is_alone` |
+| `QueueOrd`, `StoreCommitOrd`, `ApplyOrdReply` | An ordinary command in front of the wide one (`Owner::plan_admission`; the group of the writer; `Runtime::notify_work`) | `a_wide_commit_is_alone` |
 | `AttemptOverCap` | More receivers than `mqttiumd_max_receivers` (`select_client_into`) | `a_small_limit_of_receivers`, on the executable |
 | `PlanWide` | `receivers::packed`, `Owner::room_for_receivers`; the claims wait: `pubsub.open_stored` | `a_message_to_1025_receivers_is_one_wide_command`, `the_second_wide_command_waits_for_the_answer` |
 | `SubmitWide` | The writer ends the group before it (`joins_a_group`) | `a_wide_commit_is_alone` |
 | `StoreCommitWide` | Each store commits it as one transaction, with a receipt that holds the digest of its receivers | `a_wide_publication_goes_to_every_target`, common to the stores |
-| `ApplyWideReply`, `ResolveWide` | The answer in `Owner::apply`: `close_stored`, and in the same step `mark_ineligible` and `mark_session_dirty_from` for each receiver; nothing on an unknown outcome | `an_unknown_wide_keeps_its_reservations`, `no_lease_survives_a_wide_commit` |
+| `ApplyWideReply`, `ResolveWide` | The answer in `Owner::apply`: `close_stored`, and in the same step `mark_session_dirty_from` for each receiver; nothing on an unknown outcome | `an_unknown_wide_keeps_its_reservations` |
 | `SubmitDupSame`, `SubmitDupMutated` | `WideReceipt` | `a_wide_publication_goes_to_every_target` |
 | `ExpireObligation`, `DeliverMessagesExpired` | The expiry sweep, then `Input::MessagesExpired` | `an_expired_wide_copy_is_released_once` |
-| `ShardScan` | The scan a shard begins at `CoordToShard::Stored` | `a_commit_tells_each_shard_once` |
+| `ShardScan` | The work scan begun for each notified receiver (`Runtime::notify_work`, `Owner::plan_work`) | `every_subscriber_of_one_filter_gets_the_message`, on the executable |
 | `ShardFinish` | The end of a delivery | `every_subscriber_of_one_filter_gets_the_message`, on the executable |
-| `ShardPublishLease` | `DeliveryShardWorker::try_publish_lease` | none of its own: the models of `inline-lease` |
+| `ShardPublishLease` | Disabled in the single-owner runtime. | none |
 | `Done` | Nothing is left to do | none |
 
 `MWideTurns`: the unit tests are in `runtime_tests/wide_turns.rs`. The limit of

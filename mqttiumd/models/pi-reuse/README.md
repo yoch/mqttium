@@ -159,24 +159,6 @@ made after a work read or carried by an admission
 (`Owner::plan_inline_claim`), comes from `Deliveries::free_packet_id` of
 the one owner.
 
-With `--delivery-shards K >= 1` (record 0066) a session has two
-allocators. The shard that owns the session uses the same
-`Deliveries::free_packet_id` in an `Owner` of its own. The Coordinator
-takes the identifier of a claim it carries in an admission from
-`InlineClaimLease::try_reserve`, a bitmap of 512 identifiers it shares with
-that shard, which clears a bit when the delivery ends. Which of the two may
-allocate at a given time is settled by the eligibility handshake of that
-record. The handshake did not keep the two apart: a shard could claim an
-identifier the Coordinator had reserved, and its publication of the lease
-could drop the identifier of a committed claim not yet applied. Since the
-validation of the lot 10 head a shard does not read a session from the
-store while the Coordinator may still owe it a claim
-(`Owner::shard_fence_scans`), so that it claims nothing while an
-identifier is reserved, and it publishes no lease while a committed claim
-waits (reports 0045 and 0046). The lease and the handshake are the subject
-of `models/inline-lease`; no configuration here says anything about an
-identifier taken through them.
-
 ## Correspondence
 
 The owner predicates and named core tests are in
