@@ -791,5 +791,10 @@ impl Drop for Writing {
         if !given_up && let Ok(done) = self.done.get_mut() {
             let _ = done.recv_timeout(CLOSE_WAIT);
         }
+        // A thread that was given up still holds the log, and may outlive the
+        // process: what standard error was told last leaves now. The drop
+        // waits for it, once the lock's guard is gone.
+        let stderr = (self.journal.lock().ok()).and_then(|mut log| log.stderr.take());
+        drop(stderr);
     }
 }
