@@ -222,6 +222,32 @@ fn left(runtime: &Runtime<'_>) -> usize {
         .count()
 }
 
+/// Serves the runtime until no SUBSCRIBE waits and the store has nothing left to
+/// answer. A slow store may take its time: this fails once nothing has moved for
+/// `PATIENCE`, and says whether an answer was still awaited then.
+#[track_caller]
+fn until_the_line_is_done(runtime: &mut Runtime<'_>) {
+    let line = left(runtime);
+    let mut rest = (line, runtime.inflight.len());
+    let mut moved = Instant::now();
+    while rest != (0, 0) {
+        pump(runtime);
+        thread::sleep(Duration::from_millis(1));
+        let now = (left(runtime), runtime.inflight.len());
+        if now != rest {
+            rest = now;
+            moved = Instant::now();
+        }
+        assert!(
+            moved.elapsed() < PATIENCE,
+            "nothing moved for {PATIENCE:?}: {} of {line} changes left the line, {} commands are with the store; {}",
+            line - rest.0,
+            rest.1,
+            runtime.rest_report()
+        );
+    }
+}
+
 /// Subscribers in a long line, each served as soon as the store has
 /// answered the one before: the client that waits for its Will is answered
 /// before the end of the line, and the line goes on to its end. The line
@@ -250,7 +276,7 @@ fn a_line_of_subscriptions(read: bool) {
             left(runtime) != 0,
             "the Will waited for the end of the line of subscriptions"
         );
-        until(runtime, |r| left(r) == 0 && r.inflight.is_empty());
+        until_the_line_is_done(runtime);
         let mut answered = 0;
         while answered < LINE {
             answered += u16::from(served_frame(runtime, &mut receiving).0 == 0x90);
@@ -303,7 +329,7 @@ fn the_read_of_a_will_waits_for_one_change_of_the_line() {
             let connect = will_connect(b"sensor", SessionExpiry::After(600));
             runtime.connect(again, connect).unwrap();
             accepted(runtime, &mut client);
-            until(runtime, |r| left(r) == 0 && r.inflight.is_empty());
+            until_the_line_is_done(runtime);
         });
     }
 }
@@ -491,7 +517,7 @@ fn beside_endless_subscriptions<T>(
         }
         let last = subscribing(runtime);
         between = last - before;
-        until(runtime, |r| left(r) == 0 && r.inflight.is_empty());
+        until_the_line_is_done(runtime);
         for id in 1..=last {
             let (first, body) = served_frame(runtime, &mut subscribers[turn(id)].1);
             assert_eq!((first, &body[..2]), (0x90, id.to_be_bytes().as_slice()));
