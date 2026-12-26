@@ -5636,6 +5636,12 @@ impl Connection {
         room::Holder::held(&*self.core).all()
     }
 
+    /// Those of them that are of whole packets, which the core has not admitted.
+    #[cfg(test)]
+    pub(crate) fn whole_input(&self) -> usize {
+        room::Holder::held(&*self.core).whole
+    }
+
     /// `ConnCore::open_input`.
     pub fn open_input(&self, own: u32) {
         self.core.open_input(own);
