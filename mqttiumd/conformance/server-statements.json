@@ -2414,7 +2414,7 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
             "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
           }
         ],
@@ -2431,7 +2431,7 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
             "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
           }
         ],
@@ -2448,15 +2448,24 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+            "test": "each_copy_of_a_client_has_its_own_identifiers"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+            "test": "the_stored_copies_of_a_client_have_their_own_identifiers"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
             "test": "a_retained_message_and_a_will_have_the_identifiers_too"
           }
         ],
         "code": [
-          "mqttiumd/crates/mqttiumd-contract/src/subscription_id.rs:SubscriptionIds"
+          "mqttiumd/crates/mqttiumd-contract/src/subscription_id.rs:SubscriptionIds",
+          "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "The broker sends one copy of a message to a client, whatever its subscriptions (MQTT-3.3.4-4): it has several PUBLISH packets for one message only when the client asks for a retained message by several SUBSCRIBE packets. Each has the identifier of that subscription alone. No claim.",
-        "evidence_kind": "partial"
+        "note": "A client gets several PUBLISH packets for one message when it subscribes for itself and is the member chosen in some groups, or when it asks for a retained message by several SUBSCRIBE packets. Each has the identifiers of its subscriptions alone (`identifiers-of-each-copy`), also once the broker was started again. Diff mutant `MQTT-3.3.4-5`: the copy of a group lacks its identifier. The claim waits for an independent reading.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.3.4-6",
@@ -2886,7 +2895,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::no_local_on_a_shared_filter_is_a_protocol_error`): a SUBSCRIBE of $share/g/t with No Local 1 gets DISCONNECT 0x82 or a close; under the mutant DISCONNECT 0x9E (shared subscriptions not supported) (`shared-no-local-protocol-error`). Runtime mutant `shared-no-local-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) No Local on a `$share/` filter is `InvalidSubscriptionOptions`, a Protocol Error. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::no_local_on_a_shared_filter_is_a_protocol_error`): a SUBSCRIBE of $share/g/t with No Local 1 gets DISCONNECT 0x82 or a close; under the mutant a SUBACK that grants it (`shared-no-local-protocol-error`). Runtime mutant `shared-no-local-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) No Local on a `$share/` filter is `InvalidSubscriptionOptions`, a Protocol Error. Not asserted."
       },
       {
         "id": "MQTT-3.8.3-5",
@@ -3194,7 +3203,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters`): every code of the SUBACK of three filters is a Subscribe Reason Code (`suback-reason-in-set`). Runtime mutant `suback-unsuback-code`. Previous note: The broker produces a granted QoS, 0x87, 0x8F or 0x97; the QoS and 0x97 results are asserted, the other two are not. The core's 0x9E for a `$share/` filter no longer reaches a MQTT 5 SUBACK since 81acd13: such a SUBSCRIBE is a Protocol Error."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters`): every code of the SUBACK of three filters is a Subscribe Reason Code (`suback-reason-in-set`). Runtime mutant `suback-unsuback-code`. Previous note: The broker produces a granted QoS, 0x87, 0x8F or 0x97; the QoS and 0x97 results are asserted, the other two are not."
       },
       {
         "id": "MQTT-3.10.1-1",
@@ -4587,7 +4596,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_empty_share_name_is_a_protocol_error`): $share//t, an empty ShareName, gets DISCONNECT 0x82 or a close, not the 0x9E of a well-formed shared filter (`share-name-empty-refused`). Runtime mutant `share-name-empty-accepted`. Reattributed from MQTT-4.8.2-2 after the batch-2 review (the claims of 4.8.2-1 and 4.8.2-2 were swapped)."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_empty_share_name_is_a_protocol_error`): $share//t, an empty ShareName, gets DISCONNECT 0x82 or a close, not the SUBACK of a well-formed shared filter (`share-name-empty-refused`). Runtime mutant `share-name-empty-accepted`. Reattributed from MQTT-4.8.2-2 after the batch-2 review (the claims of 4.8.2-1 and 4.8.2-2 were swapped)."
       },
       {
         "id": "MQTT-4.8.2-2",
@@ -4603,55 +4612,83 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_share_name_with_a_wildcard_is_a_protocol_error`): the well-formed $share/g/t gets DISCONNECT 0x9E (guard: shared subscriptions are refused); $share/g+/t and $share/#/t get DISCONNECT 0x82 or a close (`share-name-wildcard-refused`). Runtime mutant `share-name-wildcard-accepted`. Not exercised: a $share/ filter without a second /. Reattributed from MQTT-4.8.2-1 after the batch-2 review (the claims were swapped)."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_share_name_with_a_wildcard_is_a_protocol_error`): the well-formed $share/g/t is granted (guard `shared-subscription-granted`); $share/g+/t and $share/#/t get DISCONNECT 0x82 or a close (`share-name-wildcard-refused`). Runtime mutant `share-name-wildcard-accepted`. Not exercised: a $share/ filter without a second /. Reattributed from MQTT-4.8.2-1 after the batch-2 review (the claims were swapped)."
       },
       {
         "id": "MQTT-4.8.2-3",
         "feature": "shared-subscriptions",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+            "test": "a_member_gets_its_copies_at_its_granted_qos"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+            "test": "a_group_chooses_the_first_member_that_does_best"
+          }
         ],
-        "note": "Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists."
+        "code": [
+          "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
+        ],
+        "note": "Three members of one group, granted QoS 0, 1 and 2, each read their copies of messages at QoS 0, 1 and 2 at the lower of the two (`granted-qos-of-the-member`). Diff mutant `MQTT-4.8.2-3`: the copy has the QoS of the message. The claim waits for an independent reading.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-4.8.2-4",
         "feature": "shared-subscriptions",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+            "test": "a_started_qos2_delivery_stays_with_its_member"
+          }
         ],
-        "note": "Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists."
+        "code": [
+          "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
+        ],
+        "note": "A member closes after the PUBLISH of a QoS 2 delivery, or after its PUBREC. When it is back it gets that PUBLISH again, or its PUBREL, with the same Packet Identifier (`qos2-delivery-completed`), and the other member, connected all along, gets nothing. Diff mutant `MQTT-4.4.0-1`. The claim waits for an independent reading.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-4.8.2-5",
         "feature": "shared-subscriptions",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+            "test": "a_started_qos2_delivery_stays_with_its_member"
+          }
         ],
-        "note": "Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists."
+        "code": [
+          "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
+        ],
+        "note": "A member closes after the PUBLISH of a QoS 2 delivery and comes back with Clean Start 1: its session ends, and neither it nor the other member gets the message (`qos2-message-of-another-member`). The messages of a session go with it, whatever their QoS: nothing sends them elsewhere. No claim.",
+        "evidence_kind": "partial"
       },
       {
         "id": "MQTT-4.8.2-6",
         "feature": "shared-subscriptions",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+            "test": "a_message_refused_by_a_puback_goes_to_nobody_else"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+            "test": "a_message_refused_by_a_pubrec_goes_to_nobody_else"
+          }
         ],
-        "note": "Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists."
+        "code": [
+          "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
+        ],
+        "note": "A member answers a PUBLISH with PUBACK or PUBREC 0x80: the other member, connected all along, gets nothing, nor does this one when it is back (`refused-by-puback-discarded`, `refused-by-pubrec-discarded`). Diff mutants `MQTT-4.4.0-2-puback` and `MQTT-4.4.0-2-pubrec`. The claim waits for an independent reading.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-4.9.0-1",
@@ -6612,7 +6649,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/tests/mqtt311_codec.rs",
-            "test": "a_share_prefixed_filter_is_an_ordinary_filter_in_3_1_1"
+            "test": "a_share_prefixed_filter_is_answered_in_3_1_1"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/tests/mqtt311_codec.rs",
@@ -6633,7 +6670,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_subscribe_is_answered_with_a_suback`, level 4): a SUBSCRIBE of identifier 0x0102 is answered with a SUBACK of that identifier. The requests the profile cannot serve stay answered as the previous note says (`legacy-suback-sent`). Runtime mutant `legacy-suback-written-as-unsuback`. Previous note: The independent audit of 8e4303d, 21 November 2026, found a SUBSCRIBE to `$share/x`, a valid 3.1.1 filter, closed without a SUBACK, and the reading of this register then found the same for a filter longer than 1,024 bytes. The three valid requests the profile cannot serve are now answered: a `$share/` filter is an ordinary filter the core refuses in the SUBACK (0x80), a request with more than eight filters is served as unit requests and answered once, and a filter longer than the profile stores is answered 0x80 while its neighbours are granted. Partial: the tests decode the request and encode the SUBACK; the answer on a socket is asserted by the compatibility bench (`subscribe/share-literal-filter-v4`, `subscribe/twelve-filters-v4`) and, for the long filter, on an MQTT 5 connection only."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_subscribe_is_answered_with_a_suback`, level 4): a SUBSCRIBE of identifier 0x0102 is answered with a SUBACK of that identifier. The requests the profile cannot serve stay answered as the previous note says (`legacy-suback-sent`). Runtime mutant `legacy-suback-written-as-unsuback`. Previous note: The independent audit of 8e4303d, 21 November 2026, found a SUBSCRIBE to `$share/x`, a valid 3.1.1 filter, closed without a SUBACK, and the reading of this register then found the same for a filter longer than 1,024 bytes. The three valid requests the profile cannot serve are now answered: a `$share/` filter without a share name or a filter is refused in the SUBACK (0x80), and the others are granted, a request with more than eight filters is served as unit requests and answered once, and a filter longer than the profile stores is answered 0x80 while its neighbours are granted. Partial: the tests decode the request and encode the SUBACK; the answer on a socket is asserted by the compatibility bench (`subscribe/share-literal-filter-v4`, `subscribe/twelve-filters-v4`) and, for the long filter, on an MQTT 5 connection only."
       },
       {
         "id": "MQTT-3.8.4-2",
@@ -6799,7 +6836,7 @@
             "test": "versioned_subscription_acknowledgements_and_disconnect"
           }
         ],
-        "note": "Certified by the wire witness `subscribe/v311-failure-codes-v4` (`mqttiumd/conformance/witnesses/`), at level 4: a SUBSCRIBE of `$share/g/t`, which the core refuses (0x9e in MQTT 5), is answered SUBACK [0x80] through the 3.1.1 branch of `encode_frame_bytes` (`v311-refusal-is-0x80`); a SUBSCRIBE of that filter, a filter of 1100 bytes and `w/t` is answered [0x80, 0x80, 0x01], assembled from the parts' answers and the decoder's answer for the unstorable filter (`v311-unstorable-is-0x80`). The runtime mutants `suback-v311-reason-passthrough` and `suback-v311-unstorable-code` (`crates/mqttiumd-wire/src/mutant.rs`) each fail their own assertion. The encoder test stays as complementary evidence: it maps 0x97 to 0x80.",
+        "note": "Certified by the wire witness `subscribe/v311-failure-codes-v4` (`mqttiumd/conformance/witnesses/`), at level 4: a SUBSCRIBE of `$share/g`, a shared subscription without its filter, which the core refuses (0x8f), is answered SUBACK [0x80] through the 3.1.1 branch of `encode_frame_bytes` (`v311-refusal-is-0x80`); a SUBSCRIBE of that filter, a filter of 1100 bytes and `w/t` is answered [0x80, 0x80, 0x01], assembled from the parts' answers and the decoder's answer for the unstorable filter (`v311-unstorable-is-0x80`). The runtime mutants `suback-v311-reason-passthrough` and `suback-v311-unstorable-code` (`crates/mqttiumd-wire/src/mutant.rs`) each fail their own assertion. The encoder test stays as complementary evidence: it maps 0x97 to 0x80.",
         "evidence_kind": "direct",
         "certification": "certified"
       },

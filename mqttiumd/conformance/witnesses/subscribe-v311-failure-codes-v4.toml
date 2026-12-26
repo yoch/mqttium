@@ -2,8 +2,8 @@
 # other than 0x00, 0x01, 0x02 and 0x80.
 #
 # One MQTT 3.1.1 client subscribes twice. The first SUBSCRIBE has one filter
-# the core refuses (`$share/g/t`, an ordinary 3.1.1 filter it holds no
-# subscription for, refused 0x9e in MQTT 5): its SUBACK goes through the
+# the core refuses (`$share/g`, a shared subscription without its filter, which
+# 3.1.1 has no rule for; the core's reason is 0x8f): its SUBACK goes through the
 # 3.1.1 branch of the control-frame encoder, which maps every failure to
 # 0x80. The second has three filters: the same refused one, one longer than
 # the profile stores (1100 bytes, answered by the decoder) and an accepted
@@ -11,7 +11,7 @@
 # Loaded by conformance/wire_witness.py (its docstring is the format).
 
 scenario = "subscribe/v311-failure-codes-v4"
-doc = """An MQTT 3.1.1 client subscribes to `$share/g/t`, then to `$share/g/t`, a filter of
+doc = """An MQTT 3.1.1 client subscribes to `$share/g`, then to `$share/g`, a filter of
 1100 bytes and `w/t`. Both SUBACKs carry 0x80 for every refused filter and the
 granted QoS for the accepted one, never an MQTT 5 reason code."""
 
@@ -26,14 +26,14 @@ mark = "connack"
 do = "subscribe"
 conn = "c"
 packet_id = 3
-filters = [["$share/g/t", 1]]
+filters = [["$share/g", 1]]
 mark = "suback-refused"
 
 [[step]]
 do = "subscribe"
 conn = "c"
 packet_id = 4
-filters = [["$share/g/t", 1], [{ fill = "f", length = 1100 }, 1], ["w/t", 1]]
+filters = [["$share/g", 1], [{ fill = "f", length = 1100 }, 1], ["w/t", 1]]
 mark = "suback-assembled"
 
 [[assertion]]

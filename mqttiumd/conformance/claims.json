@@ -4240,7 +4240,7 @@
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
-        "note": "The guard reads this profile's refusal of shared subscriptions (0x9E); Mosquitto 2.1.4 supports them and grants `$share/g/t`, so the wildcard share names are not compared."
+        "note": "Compared while the guard read a refusal of shared subscriptions, which Mosquitto 2.1.4 grants. The guard reads a grant now: to be compared again."
       },
       "reviewed": {
         "by": "independent review, topic names beside filters, then extraction of mqttiumd-wire",
@@ -9369,10 +9369,10 @@
       "statement": "MQTT-3.3.4-3",
       "witness": {
         "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
         "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match",
         "package": "mqttiumd",
-        "target": "subscription_identifier_wire",
+        "target": "subscription_wire",
         "path": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
       },
       "assertion": "identifiers-of-the-copy",
@@ -9387,10 +9387,10 @@
       "statement": "MQTT-3.3.4-4",
       "witness": {
         "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
         "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match",
         "package": "mqttiumd",
-        "target": "subscription_identifier_wire",
+        "target": "subscription_wire",
         "path": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
       },
       "assertion": "identifiers-of-the-copy",
@@ -9399,6 +9399,96 @@
       },
       "mutant_does": "An outgoing PUBLISH has the first of its Subscription Identifiers only",
       "excludes": "Excludes a single copy with some only of the Subscription Identifiers of the subscriptions that match, with another one, or with two equal ones once."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.8.2-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+        "test": "a_member_gets_its_copies_at_its_granted_qos",
+        "package": "mqttiumd",
+        "target": "subscription_wire",
+        "path": "a_member_gets_its_copies_at_its_granted_qos"
+      },
+      "assertion": "granted-qos-of-the-member",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.8.2-3.mutant"
+      },
+      "mutant_does": "The member chosen gets its copy at the QoS of the message",
+      "excludes": "Excludes a copy at the QoS of the message, or of another member, for a member granted QoS 0, 1 or 2 and a message at each QoS."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.8.2-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+        "test": "a_started_qos2_delivery_stays_with_its_member",
+        "package": "mqttiumd",
+        "target": "subscription_wire",
+        "path": "a_started_qos2_delivery_stays_with_its_member"
+      },
+      "assertion": "qos2-delivery-completed",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-1.mutant"
+      },
+      "mutant_does": "A PUBLISH sent again takes a new Packet Identifier",
+      "excludes": "Excludes a member that comes back and does not get the rest of a QoS 2 delivery, from its PUBLISH or from its PUBREL, with the Packet Identifier it began with."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.8.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+        "test": "a_message_refused_by_a_puback_goes_to_nobody_else",
+        "package": "mqttiumd",
+        "target": "subscription_wire",
+        "path": "a_message_refused_by_a_puback_goes_to_nobody_else"
+      },
+      "assertion": "refused-by-puback-discarded",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-puback.mutant"
+      },
+      "mutant_does": "A PUBACK with a Reason Code of 0x80 or more is ignored",
+      "excludes": "Excludes a message refused by a PUBACK of 0x80 that goes to another member, at once or when the first one comes back, or to this one again."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.8.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+        "test": "a_message_refused_by_a_pubrec_goes_to_nobody_else",
+        "package": "mqttiumd",
+        "target": "subscription_wire",
+        "path": "a_message_refused_by_a_pubrec_goes_to_nobody_else"
+      },
+      "assertion": "refused-by-pubrec-discarded",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-pubrec.mutant"
+      },
+      "mutant_does": "A PUBREC with a Reason Code of 0x80 or more is ignored",
+      "excludes": "Excludes a message refused by a PUBREC of 0x80 that goes to another member, at once or when the first one comes back, or to this one again."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.4-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+        "test": "each_copy_of_a_client_has_its_own_identifiers",
+        "package": "mqttiumd",
+        "target": "subscription_wire",
+        "path": "each_copy_of_a_client_has_its_own_identifiers"
+      },
+      "assertion": "identifiers-of-each-copy",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-5.mutant"
+      },
+      "mutant_does": "The copy of a group lacks the identifier of its subscription",
+      "excludes": "Excludes three copies of a message for one client that do not each have the identifier of the subscription that asked for it, or none for that without one, at QoS 0, 1 and 2, with delivery threads and without."
     }
   ]
 }
