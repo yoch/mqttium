@@ -200,6 +200,7 @@ fn listener(transport: ListenerTransport, allow_anonymous: bool) -> ParsedListen
             allow_anonymous: Some(allow_anonymous),
             ..SecurityScope::default()
         },
+        versions: mqttiumd::codec::Versions::default(),
         max_connections: None,
     }
 }

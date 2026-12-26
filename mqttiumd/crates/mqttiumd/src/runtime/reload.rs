@@ -47,17 +47,21 @@ use super::{Failure, Request, Runtime, event_failure};
 use crate::auth::acl::{AclPolicy, AclRules};
 use crate::auth::gate::{ListenerAuth, ScopedPolicy};
 use crate::config::{ListenerTransport, ParsedConfig};
-use crate::signals::ReloadRequest;
+use crate::signals::{ReloadRequest, Request as Asked, Requests};
 
 #[cfg(feature = "model-trace")]
 pub(crate) mod trace;
 
 /// The coordinator's side of reloads: where a SIGHUP is read, the file it
 /// reads again, the generation of the configuration in force, and the
-/// event under way, if one is.
+/// event under way, if one is; and where the other signals that do not
+/// stop the run are read.
 #[derive(Default)]
 pub(super) struct Reload {
     pub(super) request: ReloadRequest,
+    /// SIGUSR1's and SIGUSR2's requests (`Requests`).
+    pub(super) save: Asked,
+    pub(super) tree: Asked,
     pub(super) source: Option<Source>,
     /// The configuration the run uses for what a reload does not apply:
     /// the file as read at start-up, taken at the first reload. A
@@ -252,7 +256,38 @@ type Held = (ConnectionGeneration, crate::codec::Connect);
 /// The pause before a page the store deferred is sent again.
 const PAGE_RETRY: Duration = Duration::from_millis(50);
 
+impl Reload {
+    /// Where the signals leave what they ask of this run.
+    pub(super) fn requests(&self) -> Requests {
+        Requests {
+            reload: self.request.clone(),
+            save: self.save.clone(),
+            tree: self.tree.clone(),
+        }
+    }
+}
+
 impl Runtime<'_> {
+    /// Answers the signals taken since the last turn that ask for something
+    /// else than a stop. SIGUSR1 is Mosquitto's order to write its database:
+    /// the store writes what it has not written yet, or says that nothing
+    /// waits. SIGUSR2 prints Mosquitto's subscriptions for its developers:
+    /// not done here, and the journal says so.
+    pub(super) fn answer_signals(&mut self) -> Result<(), Failure> {
+        if self.reload.save.take() {
+            self.writer.save_now();
+        }
+        if self.reload.tree.take() {
+            self.events
+                .emit(
+                    "signal_not_served",
+                    json!({"details": {"signal": "SIGUSR2"}}),
+                )
+                .map_err(event_failure)?;
+        }
+        self.reload_if_asked()
+    }
+
     /// Reads a SIGHUP raised since the last turn: the configuration file is
     /// read again. A file that cannot be read or parsed, or that does not
     /// say what the rules of each running listener are, changes nothing and
@@ -1401,7 +1436,11 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         old.events != new.events || old.sinks != new.sinks || log_dest_none,
         "log_dest",
     );
-    check(old.event_level != new.event_level, "log_type");
+    let log_type_none = old.settings.log_type_none != new.settings.log_type_none;
+    check(
+        old.event_level != new.event_level || log_type_none,
+        "log_type",
+    );
     // The broker's bound follows from these and from its sessions, which
     // have their own directive.
     check(
@@ -1417,6 +1456,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         "mqttiumd_delivery_shards",
     );
     check(
+        any(&|a, b| a.versions != b.versions),
+        "accept_protocol_versions",
+    );
+    check(
         any(&|a, b| a.security.allow_zero_length_clientid != b.security.allow_zero_length_clientid),
         "allow_zero_length_clientid",
     );
@@ -1426,8 +1469,8 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     check(old.user != new.user, "user");
     let (s, t) = (&old.settings, &new.settings);
-    // `log_dest none` is a setting named with `log_dest` above.
-    let mut named = log_dest_none;
+    // These two settings are named above, with the lines they come from.
+    let mut named = log_dest_none || log_type_none;
     named |= check(
         s.applied().window() != t.applied().window(),
         "max_inflight_messages",

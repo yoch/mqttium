@@ -490,6 +490,11 @@ fn a_change_is_named_by_its_own_directive() {
     let old = parsed(&dir, base);
     let prefixed = parsed(&dir, &format!("{base}auto_id_prefix pre-\n"));
     assert_eq!(restart_required(&old, &prefixed), vec!["auto_id_prefix"]);
+    let versions = parsed(&dir, &format!("{base}accept_protocol_versions 5\n"));
+    assert_eq!(
+        restart_required(&old, &versions),
+        vec!["accept_protocol_versions"]
+    );
     let zero = parsed(&dir, &format!("{base}allow_zero_length_clientid false\n"));
     assert_eq!(
         restart_required(&old, &zero),

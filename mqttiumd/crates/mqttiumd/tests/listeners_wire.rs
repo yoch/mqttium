@@ -406,6 +406,66 @@ fn per_listener_anonymous_scoped() {
     }
 }
 
+/// `listener_allow_anonymous` decides for its listener and leaves the others
+/// to `allow_anonymous`, wherever that line stands.
+#[test]
+fn a_listener_decides_for_itself_on_anonymous_clients() {
+    let listeners = "listener 0 127.0.0.1\nlistener_allow_anonymous true\nlistener 0 127.0.0.1\nlistener_allow_anonymous false\nlistener 0 127.0.0.1\n";
+    for (name, body, rest) in [
+        (
+            "own-before",
+            format!("allow_anonymous false\n{listeners}"),
+            false,
+        ),
+        (
+            "own-after",
+            format!("{listeners}allow_anonymous true\n"),
+            true,
+        ),
+    ] {
+        let broker = Broker::start(name, &body, 3);
+        for (socket, open) in broker.sockets.iter().zip([true, false, rest]) {
+            for (version, refusal) in [(5, 0x87), (4, 5)] {
+                assert_eq!(
+                    plain_connack(*socket, &connect_packet(version, "anyone", true, None)),
+                    Some((if open { 0 } else { refusal }, None)),
+                    "{name}, MQTT {version}"
+                );
+            }
+        }
+    }
+}
+
+/// `accept_protocol_versions`: a client of another version is refused with
+/// the code of its own version, whatever else its CONNECT says, and the
+/// other listeners serve it.
+#[test]
+fn a_listener_serves_the_versions_that_it_accepts() {
+    let broker = Broker::start(
+        "versions",
+        "allow_anonymous true\nlistener 0 127.0.0.1\naccept_protocol_versions 4\nlistener 0 127.0.0.1\naccept_protocol_versions 5\nlistener 0 127.0.0.1\n",
+        3,
+    );
+    for (socket, served) in broker.sockets.iter().zip([&[4][..], &[5], &[4, 5]]) {
+        for (version, refusal) in [(4, 1), (5, 0x84)] {
+            let packet = connect_packet(version, "anyone", true, None);
+            let code = if served.contains(&version) {
+                0
+            } else {
+                refusal
+            };
+            assert_eq!(plain_connack(*socket, &packet), Some((code, None)));
+            if code != 0 {
+                // The reserved flag, a malformed packet where it is read.
+                let mut malformed = packet;
+                malformed[9] |= 1;
+                assert_eq!(plain_connack(*socket, &malformed), Some((code, None)));
+            }
+        }
+    }
+    assert_eq!(journal_count(&broker.dir, "packet_refused"), 4);
+}
+
 /// A listener with neither password file nor anonymous access starts and
 /// refuses everybody, as Mosquitto does.
 #[test]

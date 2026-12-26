@@ -302,14 +302,14 @@ fn pinned_alone(
 }
 
 /// Routes the signals the broker answers to this run: SIGINT and SIGTERM
-/// stop it, SIGHUP reloads its configuration where the caller blocked the
-/// three signals (`crate::signals`).
+/// stop it, and the others ask what `Requests` names where the caller
+/// blocked them (`crate::signals`).
 fn install_signals(
     cancel: &Arc<AtomicBool>,
     stop: &crate::wake::StopWaiter,
-    reload: &crate::signals::ReloadRequest,
+    requests: &crate::signals::Requests,
 ) -> Result<crate::signals::Routed, Failure> {
-    crate::signals::install(cancel, stop, reload).map_err(Failure::plain)
+    crate::signals::install(cancel, stop, requests).map_err(Failure::plain)
 }
 
 /// A listener of the run: its runtime form, and the addresses it binds.
@@ -384,11 +384,12 @@ fn prepare_listeners(
                 true,
             ),
             BindTo::Address(ip) => (vec![SocketAddr::new(*ip, port)], false),
-            BindTo::Host(host) => {
+            BindTo::Host(host, family) => {
                 let mut addresses: Vec<SocketAddr> = (host.as_str(), port)
                     .to_socket_addrs()
                     .map(Iterator::collect)
                     .unwrap_or_default();
+                addresses.retain(|address| family.is_none_or(|only| only.has(address.ip())));
                 // IPv4 first, then IPv6, each once.
                 addresses.sort_by_key(|address| (matches!(address.ip(), IpAddr::V6(_)), *address));
                 addresses.dedup();
@@ -444,6 +445,7 @@ fn prepare_listeners(
                 tls,
                 min_tls_version,
                 scope: listener.security.clone(),
+                versions: listener.versions,
                 max_connections: listener.max_connections,
                 // As many as the settings say once the run has them.
                 open: 0,
@@ -630,7 +632,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         ..Default::default()
     };
     // Signalled until the run returns.
-    let _routed = install_signals(&cancel, &asked, &reload.request)?;
+    let _routed = install_signals(&cancel, &asked, &reload.requests())?;
     let disk_db_active = config.stores_on_disk();
     check_written_paths(&config, disk_db_active)?;
     // The store's existing files are made 0600 again, as the user the run
@@ -655,11 +657,16 @@ pub fn run(config: Config) -> Result<(), Failure> {
         .limits
         .with_settings(settings)
         .within_sessions(&settings.capacities);
+    let quiet = config.settings.log_type_none;
     let journal = crate::events::Journal {
-        file: config.events.clone(),
-        sinks: config.sinks.clone(),
+        file: config.events.clone().filter(|_| !quiet),
+        sinks: if quiet {
+            Vec::new()
+        } else {
+            config.sinks.clone()
+        },
         max_bytes: usize::try_from(config.settings.events_max_bytes).unwrap_or(usize::MAX),
-        none: config.settings.log_dest_none,
+        none: quiet || config.settings.log_dest_none,
         timestamps: config.settings.log_timestamp,
     };
     let events = Events::start(&journal, config.event_level)
@@ -2614,7 +2621,7 @@ pub(super) fn run_inner_with(
         _ => return Err(Failure::plain("startup_protocol")),
     };
     stop.install(&wake);
-    reload.request.install(&wake);
+    reload.requests().install(&wake);
     for over in &boot.over_budget {
         let details = crate::stored_memory::over_budget(over);
         if let Some(warning) = details["warning"].as_str() {

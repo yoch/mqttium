@@ -22,7 +22,7 @@ ctrlc = { version = "=3.4.7", features = ["termination"] }
 # Readiness notification for the I/O reactors (ADR 0044). The binding holds
 # the `unsafe`; this crate forbids it.
 mio = { version = "=1.2.5", default-features = false, features = ["os-poll", "os-ext"] }
-nix = { version = "=0.30.1", features = ["fs", "resource", "signal", "time", "user"] }
+nix = { version = "=0.30.1", features = ["fs", "process", "resource", "signal", "time", "user"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pemfile = "=2.2.0"
 serde = { version = "1", features = ["derive"] }

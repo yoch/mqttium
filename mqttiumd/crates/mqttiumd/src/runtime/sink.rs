@@ -345,6 +345,7 @@ impl EffectSink for Sink<'_, '_> {
                         payload,
                         *retain
                             && (version == Version::V5
+                                || peer.bridge
                                 || *cause == DeliveryCause::RetainedReplay
                                 || codec::legacy_live_retain_kept()),
                         expiry_val.map(|value| value.interval),
@@ -1139,6 +1140,7 @@ impl EffectSink for Sink<'_, '_> {
                 let version = peer.version.unwrap_or_default();
                 let retain = retain
                     && (version == Version::V5
+                        || peer.bridge
                         || *cause == DeliveryCause::RetainedReplay
                         || codec::legacy_live_retain_kept());
                 let expiry_val = expiry.as_deref().copied();

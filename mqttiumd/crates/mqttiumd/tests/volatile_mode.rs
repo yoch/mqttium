@@ -237,6 +237,54 @@ fn volatile_mode_reports_durability_saves_snapshot_and_reopens_in_durable_mode()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Sends `signal` to the broker, then waits for the record that answers it.
+fn signal_answered(child: &Child, signal: nix::sys::signal::Signal, events: &Path, record: &str) {
+    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    nix::sys::signal::kill(pid, signal).expect("the broker lives");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(events)
+        .expect("read events")
+        .contains(record)
+    {
+        assert!(Instant::now() < deadline, "{signal}: no {record}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// SIGUSR1, Mosquitto's order to write its database, writes the image at
+/// once in `volatile` mode, long before its interval, whether the store is
+/// on the coordinator's thread (no delivery shard) or on its own. In
+/// `durable` mode nothing waits to be written, and the journal says so.
+/// SIGUSR2, on which Mosquitto prints its subscriptions, is answered in the
+/// journal alone. The broker serves after each.
+#[test]
+fn sigusr1_writes_the_image_now_and_sigusr2_is_answered_in_the_journal() {
+    use nix::sys::signal::Signal::{SIGUSR1, SIGUSR2};
+    let volatile = ["volatile", "volatile_snapshot_saved"];
+    let durable = ["durable", "each_change_is_on_disk"];
+    for (shards, [mode, answer]) in [("0", volatile), ("1", volatile), ("0", durable)] {
+        let dir = temp_dir("sigusr");
+        let (db, events) = (dir.join("store.sqlite"), dir.join("events.jsonl"));
+        let mut options = vec!["--delivery-shards", shards, "--storage-mode", mode];
+        if mode == "volatile" {
+            options.extend(["--snapshot-interval", "3600"]);
+        }
+        let (child, addr, _) = spawn_broker(&db, &events, &options);
+        let mut client = connect_v5(addr, "client", true, 0);
+        publish_qos1(&mut client, 1, "kept", b"v1", true);
+        signal_answered(&child, SIGUSR1, &events, answer);
+        if mode == "volatile" {
+            let image = SqliteStore::inspect(&db).expect("the image is whole");
+            assert!(image.retained.contains_key(b"kept".as_slice()), "{shards}");
+        }
+        signal_answered(&child, SIGUSR2, &events, "signal_not_served");
+        publish_qos1(&mut client, 2, "kept", b"v2", true);
+        drop(client);
+        stop_broker_gracefully(child);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_final_volatile_snapshot_exits_nonzero_and_preserves_prior_snapshot() {

@@ -1470,6 +1470,67 @@ fn a_level_5_rap_route_resumed_at_level_4_gets_retain_0() {
     );
 }
 
+/// A Mosquitto bridge says what it is by its protocol level, 0x84, and is
+/// connected at once with what Mosquitto gives it: its own messages do not
+/// come back to it, whichever of its filters they match, and a live message
+/// keeps its RETAIN flag. A client of level 4 on the same broker has
+/// neither. The messages are delivered by the coordinator, then by a shard.
+#[test]
+fn a_mosquitto_bridge_gets_no_echo_and_the_retain_flag() {
+    const BRIDGE: u8 = 0x80 | V311;
+    for shards in ["0", "1"] {
+        let broker = Broker::start_with(&["--delivery-shards", shards]);
+        let mut client = connected(&broker, V5, b"client");
+        for (level, own, flag) in [(BRIDGE, false, 1), (V311, true, 0)] {
+            let name = format!("remote-{level}");
+            let mut remote = connected(&broker, level, name.as_bytes());
+            // More filters than one request of the core holds, in one packet.
+            let mut body = vec![0, 1];
+            for n in 0..40 {
+                bytes_field(format!("{level}/{n}").as_bytes(), &mut body);
+                body.push(1);
+            }
+            remote.send(&packet(0x82, &body));
+            let granted = [&[0, 1][..], &[1; 40]].concat();
+            assert_eq!(remote.read(), Read1::Packet(0x90, granted));
+            for (n, qos) in [(0, 1), (39, 1), (39, 0)] {
+                let topic = format!("{level}/{n}");
+                let topic = topic.as_bytes();
+                let place = format!("level {level:#x}, shards {shards}, qos {qos}");
+                let mut body = Vec::new();
+                bytes_field(topic, &mut body);
+                let id = body.len()..body.len() + 2;
+                body.extend_from_slice(b"\0\x02own");
+                remote.send(&packet(0x33, &body));
+                // Its PUBACK, and its message where it comes back to it.
+                let mut echoes = 0;
+                for _ in 0..1 + usize::from(own) {
+                    match remote.read() {
+                        Read1::Packet(0x40, ack) => assert_eq!(ack, [0, 2], "{place}"),
+                        Read1::Packet(0x32, echo) if echo.ends_with(b"own") => {
+                            remote.send(&packet(0x40, &echo[id.clone()]));
+                            echoes += 1;
+                        }
+                        other => panic!("{place}: {other:02x?}"),
+                    }
+                }
+                assert_eq!(echoes, usize::from(own), "{place}");
+                if qos == 1 {
+                    publish(&mut client, V5, 1, topic, 1, true, b"other");
+                } else {
+                    let mut body = Vec::new();
+                    bytes_field(topic, &mut body);
+                    body.extend_from_slice(b"\0other");
+                    client.send(&packet(0x31, &body));
+                }
+                let read = forwarded(&mut remote, V311);
+                assert_eq!(read.payload, b"other", "{place}");
+                assert_eq!(read.first, 0x30 | qos << 1 | flag, "{place}");
+            }
+        }
+    }
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

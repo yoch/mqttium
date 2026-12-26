@@ -666,6 +666,7 @@ const BOUNDS: Bounds = Bounds {
     max_topic: crate::writer::MAX_TOPIC,
     max_filters: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
     max_payload: crate::writer::MAX_PAYLOAD,
+    bridge: false,
 };
 // The announced Maximum Packet Size follows the payload limit.
 const _: () = assert!(codec::ANNOUNCED_PACKET_BYTES as usize == BOUNDS.max_payload + 8);
@@ -1053,6 +1054,8 @@ struct Peer {
     window: u16,
     keep_alive: u16,
     version: Option<Version>,
+    /// A Mosquitto bridge that says so (`codec::of_a_bridge`).
+    bridge: bool,
     connected: bool,
     pending: bool,
     will_managed: bool,
@@ -3035,7 +3038,7 @@ impl Runtime<'_> {
         if self.auth.lane_due() {
             self.drain_auth_results()?;
         }
-        self.reload_if_asked()?;
+        self.answer_signals()?;
         self.promote_checks_owed()?;
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;
@@ -3246,6 +3249,7 @@ impl Runtime<'_> {
                 continue;
             };
             let version = peer.version.unwrap_or_default();
+            let bridge = peer.bridge;
             let receive_maximum = peer.receive_maximum;
             let max_packet = peer.max_packet;
             let outgoing = peer.io.outgoing_handle();
@@ -3264,6 +3268,7 @@ impl Runtime<'_> {
                     receive_maximum,
                     max_packet,
                     version,
+                    bridge,
                     outgoing,
                     pending_inline,
                     self.owner.stored_qos0_open(connection.session),
@@ -5752,6 +5757,7 @@ impl Runtime<'_> {
                 window: self.limits.settings.window(),
                 keep_alive: 0,
                 version: None,
+                bridge: false,
                 connected: false,
                 pending: false,
                 will_managed: false,
@@ -12318,6 +12324,15 @@ impl Runtime<'_> {
         }
     }
 
+    /// The protocol versions that the listener of `generation` serves.
+    fn versions(&self, generation: ConnectionGeneration) -> codec::Versions {
+        self.peers
+            .get(&generation)
+            .and_then(|peer| self.listeners.get(peer.listener.index()))
+            .map(|listener| listener.versions)
+            .unwrap_or_default()
+    }
+
     /// Whether the listener of `generation` offers credentials
     /// (`ListenerAuth::offered`).
     fn credentials_offered(&self, generation: ConnectionGeneration) -> bool {
@@ -13939,13 +13954,17 @@ impl Runtime<'_> {
         observed: net::FrameObservation,
     ) -> Result<(), Failure> {
         let mut body = body.into();
-        let (has_wire_progress, version) = match self.peers.get(&generation) {
-            Some(peer) => (peer.io.has_pending_wire_progress(), peer.version),
+        let (has_wire_progress, version, bridge) = match self.peers.get(&generation) {
+            Some(peer) => (
+                peer.io.has_pending_wire_progress(),
+                peer.version,
+                peer.bridge,
+            ),
             None => {
                 if !self.admit_generation(generation)? {
                     return Ok(());
                 }
-                (false, None)
+                (false, None, false)
             }
         };
         if has_wire_progress {
@@ -13991,15 +14010,23 @@ impl Runtime<'_> {
         }
         // A CONNECT's credentials are read only on a listener that offers
         // them; elsewhere the decoder refuses them as outside the profile.
-        // Only the decoding of a CONNECT reads the flag.
+        // A listener serves the protocol versions of its settings. Only the
+        // decoding of a CONNECT reads the two.
         if first >> 4 == 1 {
             codec::offer_credentials(self.credentials_offered(generation));
+            codec::serve_versions(self.versions(generation));
+            if let Some(peer) = self.peers.get_mut(&generation) {
+                peer.bridge = codec::of_a_bridge(&body);
+            }
         }
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
             &mut body,
-            self.bounds(),
+            Bounds {
+                bridge,
+                ..self.bounds()
+            },
             Some(&mut self.topic_cache),
         ) {
             Ok(v) => v,

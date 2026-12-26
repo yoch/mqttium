@@ -30,6 +30,7 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
                 allow_anonymous: Some(true),
                 ..mqttiumd::config::SecurityScope::default()
             },
+            versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
         }],
         user: None,
