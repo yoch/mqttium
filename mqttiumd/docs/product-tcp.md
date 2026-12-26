@@ -94,7 +94,7 @@ and 0066):
 | `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
 | `--max-connections N` | 1 to 1,000,000; another value is refused. Each connection needs a session: a value above `global_max_clients` serves as many connections as that, with a start-up warning | That of `global_max_connections` below; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 25% |
-| `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record. A journal file that refuses its lines ends the run at `audit`, not at `ops` | `ops`; `audit` in a build with `test-hooks` |
+| `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record, and the broker goes no further without it: the thread whose record it is waits for the journal file, and a file that refuses it ends the run. At `ops` the file has a thread of its own: neither a slow file nor a full one holds the broker or ends the run | `ops`; `audit` in a build with `test-hooks` |
 
 Native settings with explicit bounds open values this version fixed
 before. Each defaults to the value it had; a value outside its bounds
@@ -106,6 +106,7 @@ in its `restart_required` record.
 | Setting | What it bounds | Default | Bounds | Raising or lowering it |
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
+| `mqttiumd_events_queue_bytes` | Records that wait for the event journal's file, while it is slow or refuses them, before it lacks the next ones and counts them. Not used at `mqttiumd_event_level audit`, where none waits | 1,048,576 bytes | 65,536 to 16,777,216 bytes, and `mqttiumd_events_max_bytes` at most | Raising keeps more records through a longer stall or a longer time without room, for up to twice as much memory while they wait; lowering loses some sooner |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the two segments may together reach four times the value, and the image comes on top) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_clock_timeout` | How long the machine has been up when the start waits no more for the civil clock to be set, after a restart of the machine and only if the store's last anchor knew that clock ([the broker's time](#the-brokers-time-record-0030)) | 60 s | 0 to 600 s; 0 never waits | Raising gives a slow network the time to set the clock of a machine without a battery; lowering opens the broker sooner, and a stop may then not be counted |
@@ -1797,8 +1798,9 @@ at a fixed width (`2026-12-19T21:57:45.161840Z`). Ordered by `seq` and by
 `time`, the records agree as long as the wall clock does not step back;
 `time` is what the clock read, and it can step, so order and gaps are read
 from `seq`. A clock set before 1970 is written as the epoch. Every record
-written successfully is offered to every destination as the same line, the
-marker included, and a destination keeps it unless it loses its own copy:
+is offered to every destination as the same line, the marker included (at
+`audit`, a marker once the file has it), and a destination keeps it unless
+it loses its own copy:
 standard output, standard error and syslog queue at most 4,096 lines each,
 and a line that finds the queue full or fails to be written is dropped and
 counted; while the run serves, the count is announced (`events_dropped`)
@@ -1808,9 +1810,10 @@ before `stopped`, the broker attempts once the announcement of each
 destination's outstanding count. Drops after that count was taken (the
 announcement itself, on a full destination, or a write that fails later)
 are counted and not necessarily announced. A gap in `seq` alone does not
-show that a destination lost a record: a change of segment that fails
-consumes the marker's number, which no destination receives (nor, at
-`audit`, the record that caused it). With a journal file, each
+show that a destination lost a record. At `audit`, a change of segment that
+fails consumes the marker's number, which no destination receives, nor the
+record that caused it; at the other levels, a `stopped` that the file did not
+take is given again under a later number. With a journal file, each
 destination receives the records in `seq` order; without one, two
 records written at once can reach two destinations in different orders,
 and each destination is put in order by `seq` once collected. The
@@ -1826,44 +1829,60 @@ the receipt reception use the normal build and its normal autocheckpoint.
 
 The journal's file can refuse a line: a full disk or quota (`ENOSPC`,
 `EDQUOT`), a medium that fails (`EIO`), a change of segment that finds no
-descriptor or no file to rename (`EMFILE`, `ENOENT`). What follows depends on
-the event level.
+descriptor (`EMFILE`). It can also neither take a line nor refuse it for a
+while: a disk that stalls. What follows depends on the event level.
 
-- At `ops` the run goes on without the file. Every record keeps taking its
-  sequence number and reaches the other destinations; the file lacks it. The
+- At `ops` the run goes on. A thread of the broker adds its record to a
+  queue and never waits for the file: the journal's own thread writes the
+  records, in the order of `seq`, as soon as the file takes them. The same
+  holds with `log_type debug` or `all`, which write every record.
+
+  When the file refuses lines, its thread keeps them, cuts off a line that
+  the refusal left unfinished, and tries again once a second, with room asked
+  for first; a change of segment that failed is finished in the same way. The
   other destinations are warned at once, and once for the whole suspension:
-  an `events_dropped` record of `sink: file` and `state: suspended`, with
-  the `cause` and the `step` that failed (`append` or `rotation`). Without
-  another destination the warning is written on standard error.
+  an `events_dropped` record of `sink: file` and `state: suspended`, with the
+  `cause` and the `step` that failed (`append` or `rotation`). Without another
+  destination the warning is written on standard error. A file removed,
+  replaced or shortened in the meantime, to make room for instance, is left,
+  and a new one opened at the path.
 
-  The journal's own thread tries the file again once a second; no other
-  thread waits for a try. It cuts off a line the refusal left unfinished,
-  finishes the change of segment, and asks for 64 KiB of room. A file
-  removed, replaced or shortened in the meantime, to make room for instance,
-  is left, and a new one opened at the path. The first record the file then
-  takes is an `events_dropped` of `state: resumed`, after the `log_rotated`
-  marker in a new segment: `dropped` lines are missing, from the number
-  `since_seq` on, the first of them refused `since_ms` milliseconds earlier.
-  `seq` keeps the hole, of exactly that size. The `counters` record that
-  follows, or more than one when the kinds are many, counts the missing
-  lines by kind, each as `<kind>_lost`.
+  The queue holds 1 MiB of records (`mqttiumd_events_queue_bytes`), of which
+  one of a connection takes about 300 bytes. A record that finds it full keeps
+  its sequence number and reaches the other destinations; the file lacks it,
+  and every later one until the queue is at most half full. If the file had
+  refused nothing, the warning is given then, with `cause: queue_full`.
 
-  At the stop the file is tried once more, for one second at most. The run
-  ends well, and `stopped` says in `events_lost` how many lines the file
-  lacked in all; when the file is still suspended, `stopped` goes to the
-  other destinations, or to standard error.
-- At `audit` every record is owed. The file is written no more: what it
+  Once the file takes its lines again, an `events_dropped` of `state: resumed`
+  says how many are missing: `dropped`, from the number `since_seq` on, the
+  suspension having begun `since_ms` milliseconds earlier. `seq` keeps the
+  hole, of exactly that size, right before this record; `dropped` is `0` when
+  the queue had room for them all. The `counters` record that follows a loss,
+  or more than one when the kinds are many, counts the missing lines by kind,
+  each as `<kind>_lost`.
+
+  At the stop, and when a start is refused, the file has one second to take
+  what waits, a file that refuses being tried once more. The run ends well,
+  and `stopped` says in `events_lost` how many lines the file lacked in all,
+  if any; when the file does not take that record, it goes to the other
+  destinations, or to standard error. A broker that is killed, or that
+  crashes, loses the records that were still in the queue.
+- At `audit` every record is owed: the thread whose record it is writes it
+  before it goes on. A medium that neither takes nor refuses a line holds that
+  thread until it does. A file that refuses a line is written no more: what it
   holds is no longer known, so no sequence number can be written to it twice.
   The other destinations keep receiving the records, each write of a record
   is reported as failed, and the run ends as for any lost record, without a
   clean stop and with `events_unavailable`, unless an earlier refusal is
   already the run's result: a `stopped` the file failed to take reaches no
   destination, and the destinations still accepting lines receive the refusal
-  (`startup_or_runtime_refused`) instead; the file itself receives neither.
+  (`startup_or_runtime_refused`) instead; the file itself receives neither. A
+  file that someone removed is a refusal too, at the next change of segment.
 
-At both levels a journal file that cannot be opened refuses the start. A
-write is made by the thread whose record it is: a medium that neither takes
-nor refuses a line holds that thread until it does.
+  Only `mqttiumd_event_level audit` and `--event-level audit` ask for it;
+  `log_type` never does.
+
+At every level a journal file that cannot be opened refuses the start.
 
 A record's line is at most 2,048 bytes, 2,085 with `time`. A text that
 comes from outside the broker (a ClientID, a path, the error of a
