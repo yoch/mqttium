@@ -1140,6 +1140,11 @@ that it reads at once of a longer packet; a client is then found 5 seconds late 
 if the broker was reading as it was judged. The write of its answers has its own limit
 (`mqttiumd_write_timeout`).
 
+The time in which the broker does not run counts against no client. After a stop of more
+than half a second (a paused container, a machine that swaps), a wait that began before it
+has 5 seconds more, counted while the broker runs and given once, before it ends a
+connection. Message Expiry, Session Expiry and Will Delay go on. A slow disk is no stop.
+
 The CONNECT deadline has two parts. The
 peer's: its CONNECT received within the CONNECT timeout (3 s by default) of
 the acceptance, judged the same

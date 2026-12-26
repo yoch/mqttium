@@ -3355,7 +3355,8 @@ impl ConnCore {
         if let Some(code) = full_code {
             let st = stalled.as_mut().expect("first blocked report retained");
             st.reports.extend(fresh);
-            if st.stalled_since.get_or_insert_with(Instant::now).elapsed() >= RESULT_WAIT {
+            let since = *st.stalled_since.get_or_insert_with(Instant::now);
+            if Instant::now() >= given_up_at(since) {
                 return Err(code);
             }
         }
@@ -5782,6 +5783,11 @@ pub(super) struct StalledState {
     pub(super) unpaid_ack: Option<Incoming>,
 }
 
+/// When the receipts that the core has not taken since `since` are given up.
+fn given_up_at(since: Instant) -> Instant {
+    crate::gaps::judged_at(since, since + RESULT_WAIT)
+}
+
 impl StalledState {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
@@ -5795,7 +5801,7 @@ impl StalledState {
         if self.reports.is_empty() {
             return None;
         }
-        self.stalled_since.map(|since| since + RESULT_WAIT)
+        self.stalled_since.map(given_up_at)
     }
 
     /// Whether the next input turn reaches the parser: no packet waits for
@@ -11645,10 +11651,10 @@ mod tests {
     }
 
     /// A partial packet whose peer goes silent ends the connection at its
-    /// time, two seconds here, and its loop is not woken before: it sleeps until the
-    /// deadline, in both I/O modes.
+    /// time, two seconds here, and its loop wakes no oftener than it needs to see a
+    /// stop of the broker (`gaps::sleep_until`), in both I/O modes.
     #[test]
-    fn a_silent_partial_packet_is_closed_at_its_deadline_and_not_woken_for_before() {
+    fn a_silent_partial_packet_is_closed_at_its_deadline_and_seldom_woken_for_before() {
         const TIMEOUT: Duration = Duration::from_secs(2);
         for driver in Driver::both() {
             let (server, mut peer) = socket_pair();
@@ -11683,7 +11689,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(TIMEOUT) + 1,
                 "{}: {timed} timed wake-ups for one deadline",
                 driver.name()
             );
@@ -11691,9 +11697,9 @@ mod tests {
     }
 
     /// A write the peer does not read fails at the end of its budget, and
-    /// the loop is not woken for it before, in both I/O modes.
+    /// the loop is seldom woken for it before, in both I/O modes.
     #[test]
-    fn a_stalled_write_fails_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_stalled_write_fails_at_its_deadline_and_is_seldom_woken_for_before() {
         for driver in Driver::both() {
             let (server, peer) = socket_pair();
             socket2::SockRef::from(&peer)
@@ -11737,7 +11743,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(TEST_WRITE_TIMEOUT) + 1,
                 "{}: {timed} timed wake-ups for one write deadline",
                 driver.name()
             );
@@ -11746,9 +11752,9 @@ mod tests {
     }
 
     /// A receipt the core leaves no room for ends the transport after its
-    /// wait, and the loop is not woken for it before, in both I/O modes.
+    /// wait, and the loop is seldom woken for it before, in both I/O modes.
     #[test]
-    fn a_full_report_lane_ends_the_transport_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_full_report_lane_ends_the_transport_at_its_deadline_and_is_seldom_woken_for_before() {
         for driver in Driver::both() {
             let (server, _peer) = socket_pair();
             let connection = driver.spawn(server);
@@ -11775,7 +11781,7 @@ mod tests {
             );
             let timed = driver.timed_wakes() - before;
             assert!(
-                timed <= 2,
+                timed <= crate::gaps::sleeps(RESULT_WAIT) + 1,
                 "{}: {timed} timed wake-ups for one receipt deadline",
                 driver.name()
             );

@@ -236,7 +236,8 @@ fn a_silent_connection_is_closed_at_its_time_and_looked_at_once() {
         let (reason, took, timed) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_handshake_deadline"));
         assert!(took >= SECOND && took < 2 * SECOND, "closed after {took:?}");
-        assert!(timed <= 3, "{timed} timed wake-ups for two instants");
+        let sleeps = crate::gaps::sleeps(SECOND) + 2;
+        assert!(timed <= sleeps, "{timed} timed wake-ups for two instants");
         let looks = connection.socket_reads();
         // At the accept, for the byte, before it is late, and before the end.
         // The poll may report twice a byte that comes while it reports the

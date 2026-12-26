@@ -961,6 +961,7 @@ impl Task {
         // The deadline is judged once the bytes available have been read
         // (`sent == 0 && read == 0` below): a handshake whose bytes arrived
         // in time and are read late, after a stall of the broker, goes on.
+        let end = crate::gaps::judged_at(start, start + self.machine.handshake_timeout);
         while self.state.is_handshaking() || self.state.wants_write() {
             if received >= HANDSHAKE_BYTES {
                 return Err("tls_handshake_bytes");
@@ -972,7 +973,7 @@ impl Task {
                 Flush::Interrupted => {
                     return Ok(Turn {
                         progress: true,
-                        deadline: Some(start + self.machine.handshake_timeout),
+                        deadline: Some(end),
                         settled: false,
                     });
                 }
@@ -986,7 +987,7 @@ impl Task {
                 CipherRead::Retry => {
                     return Ok(Turn {
                         progress: true,
-                        deadline: Some(start + self.machine.handshake_timeout),
+                        deadline: Some(end),
                         settled: false,
                     });
                 }
@@ -994,12 +995,12 @@ impl Task {
             received += read;
             self.machine.phase = Phase::Handshake { start, received };
             if sent == 0 && read == 0 {
-                if start.elapsed() >= self.machine.handshake_timeout {
+                if Instant::now() >= end {
                     return Err("tls_handshake_deadline");
                 }
                 return Ok(Turn {
                     progress,
-                    deadline: Some(start + self.machine.handshake_timeout),
+                    deadline: Some(end),
                     settled: false,
                 });
             }
@@ -2117,9 +2118,9 @@ pub(super) mod tests {
     }
 
     /// A client that sends nothing is closed at the end of the handshake
-    /// budget, and the reactor is not woken for it before.
+    /// budget, and the reactor is seldom woken for it before.
     #[test]
-    fn a_silent_handshake_ends_at_its_deadline_and_is_not_woken_for_before() {
+    fn a_silent_handshake_ends_at_its_deadline_and_is_seldom_woken_for_before() {
         let pki = pki();
         let pool = Reactors::new(1).unwrap();
         let (server, _client) = socket_pair();
@@ -2133,7 +2134,7 @@ pub(super) mod tests {
             "closed after {took:?}"
         );
         assert!(
-            timed <= 2,
+            timed <= crate::gaps::sleeps(HANDSHAKE_TIMEOUT) + 1,
             "{timed} timed wake-ups for one handshake deadline"
         );
     }

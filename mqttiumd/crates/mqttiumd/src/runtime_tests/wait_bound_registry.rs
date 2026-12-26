@@ -48,6 +48,8 @@ fn a_connection_deadline_bounding_the_wait_is_named_by_the_census() {
             .peer_deadlines
             .earliest()
             .expect("no deadline armed");
+        // It ends in time to see a stop of the broker before that deadline.
+        let until = crate::gaps::sleep_until(until, now);
         assert_eq!(runtime.wait_until(now), Some(until));
         assert_eq!(runtime.wait_source(now, until), "peers");
     });

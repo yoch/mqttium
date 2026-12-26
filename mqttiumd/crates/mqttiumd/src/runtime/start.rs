@@ -3122,6 +3122,7 @@ pub(super) fn run_inner_with(
                 // (the counters summary included): each is at most one pass
                 // late.
                 let now = Instant::now();
+                crate::gaps::look(now);
                 runtime.turn_at(now)?;
                 let idle = runtime.progress == before;
                 // A pass that made progress but left nothing behind needs no

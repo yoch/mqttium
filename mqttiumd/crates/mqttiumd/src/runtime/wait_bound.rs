@@ -421,10 +421,7 @@ impl Runtime<'_> {
         LIVE_READS.with(|reads| reads.set(Some((sessions, tick))));
         let hot = HotBound {
             core_timers: read_source(DeadlineSource::CoreTimers, self.timers_due(now)),
-            peer_deadlines: read_source(
-                DeadlineSource::PeerDeadlines,
-                self.peer_deadlines.earliest(),
-            ),
+            peer_deadlines: read_source(DeadlineSource::PeerDeadlines, self.peer_wait_until(now)),
             counters_summary: read_source(DeadlineSource::CountersSummary, self.counters_due.get()),
             queue_dropped: read_source(DeadlineSource::QueueDropped, self.queue_dropped.due.get()),
             session_expiry: read_source(DeadlineSource::SessionExpiry, sessions),
@@ -436,6 +433,15 @@ impl Runtime<'_> {
         #[cfg(any(test, feature = "test-hooks"))]
         self.check_wait_bound(now, bound, &hot);
         bound
+    }
+
+    /// Until when a wait at `now` may last for the connections' deadlines:
+    /// it ends early enough to see a stop of the broker before the next one
+    /// (`gaps::sleep_until`).
+    #[inline]
+    fn peer_wait_until(&self, now: Instant) -> Option<Instant> {
+        let next = self.peer_deadlines.earliest()?;
+        Some(crate::gaps::sleep_until(next, now))
     }
 
     /// The instant `source` owes after a pass at `now`, read again from
@@ -455,7 +461,7 @@ impl Runtime<'_> {
                 .iter()
                 .next()
                 .and_then(|(_, earliest)| self.timers_due_from(earliest, now)),
-            DeadlineSource::PeerDeadlines => self.peer_deadlines.earliest(),
+            DeadlineSource::PeerDeadlines => self.peer_wait_until(now),
             DeadlineSource::CountersSummary => self.counters_due.get(),
             DeadlineSource::QueueDropped => self.queue_dropped.due_recomputed(),
             DeadlineSource::SessionExpiry => self.session_wait_until(now),

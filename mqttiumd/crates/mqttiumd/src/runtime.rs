@@ -880,7 +880,7 @@ impl EndWait {
     fn limit(&self, line: Instant, credit: Duration) -> Option<Instant> {
         let since = self.since?;
         let since = if self.in_line { since.max(line) } else { since };
-        peer_deadlines::fire_instant(since, credit, true)
+        peer_deadlines::end_instant(since, credit, true)
     }
 }
 
@@ -896,6 +896,15 @@ struct ConnackValues {
 }
 
 impl PeerCold {
+    /// When `takeover_look` ends, a gap of the broker counted
+    /// (`gaps::judged_at`).
+    #[inline]
+    fn takes_over_at(&self) -> Option<Instant> {
+        let until = self.takeover_look?;
+        let since = until.checked_sub(READ_DEFER_STEP).unwrap_or(until);
+        Some(crate::gaps::judged_at(since, until))
+    }
+
     /// Nothing of the cold part is owed: the end's reserved facts
     /// (`input_end`) included, which a collection during the end's drain
     /// (the last credit wait cleared there) would otherwise free before
@@ -1496,10 +1505,12 @@ impl Peer {
             } else {
                 span
             };
-            return peer_deadlines::fire_instant(self.connect_since(started), span, true);
+            return peer_deadlines::end_instant(self.connect_since(started), span, true);
         }
-        let fire = peer_deadlines::fire_instant(self.connect_since(started), span, true)?;
-        Some(self.read_deferred_at(self.created_instant(started), fire, started))
+        let since = self.connect_since(started);
+        let fire = peer_deadlines::fire_instant(since, span, true)?;
+        let at = self.read_deferred_at(self.created_instant(started), fire, started);
+        Some(crate::gaps::judged_at(since, at))
     }
 
     /// The instant Keep Alive, running from `basis` (the last packet heard
@@ -1523,7 +1534,8 @@ impl Peer {
             Duration::from_millis(keep_alive_ms(self.keep_alive)),
             true,
         )?;
-        Some(self.read_deferred_at(basis, fire, started))
+        let at = self.read_deferred_at(basis, fire, started);
+        Some(crate::gaps::judged_at(basis, at))
     }
 
     /// Whether the queues of this connection are shrunk once it has been
@@ -5357,7 +5369,7 @@ impl Runtime<'_> {
     /// checks that act on it (tests).
     #[cfg(test)]
     fn scan_peer_deadlines(&self, peer: &Peer, owed: &mut Vec<(PeerDeadline, Instant)>) {
-        use peer_deadlines::fire_instant;
+        use peer_deadlines::{end_instant, fire_instant};
         let cold = peer.cold.as_deref();
         let mut owe = |kind, at: Option<Instant>| {
             if let Some(at) = at {
@@ -5379,12 +5391,12 @@ impl Runtime<'_> {
         if let Some((_, since)) = peer.closing() {
             owe(
                 PeerDeadline::CloseFlush,
-                fire_instant(since, CLOSE_FLUSH_FALLBACK, true),
+                end_instant(since, CLOSE_FLUSH_FALLBACK, true),
             );
             if cold.is_some_and(|c| c.grace_entered) {
                 owe(
                     PeerDeadline::TlsGrace,
-                    fire_instant(since, peer_deadlines::TLS_TERMINAL_GRACE, false),
+                    end_instant(since, peer_deadlines::TLS_TERMINAL_GRACE, false),
                 );
             }
             return;
@@ -5398,14 +5410,17 @@ impl Runtime<'_> {
         if let Some(since) = cold.and_then(|c| c.capacity_wait) {
             owe(
                 PeerDeadline::CapacityWait,
-                fire_instant(
+                end_instant(
                     since.max(self.progress_at.credit),
                     self.limits.settings.bounds.credit,
                     true,
                 ),
             );
         }
-        owe(PeerDeadline::Takeover, cold.and_then(|c| c.takeover_look));
+        owe(
+            PeerDeadline::Takeover,
+            cold.and_then(PeerCold::takes_over_at),
+        );
         owe(
             PeerDeadline::KeepAlive,
             peer.keep_alive_at(peer.last_heard_or_packet(self.started), self.started),
@@ -15341,8 +15356,12 @@ impl Runtime<'_> {
                                 .get_mut(&generation)
                                 .expect("live peer")
                                 .cold_mut();
-                            if now.saturating_duration_since(since)
-                                < peer_deadlines::TLS_TERMINAL_GRACE
+                            if peer_deadlines::end_instant(
+                                since,
+                                peer_deadlines::TLS_TERMINAL_GRACE,
+                                false,
+                            )
+                            .is_some_and(|at| now < at)
                             {
                                 cold.tls_grace = true;
                                 #[cfg(test)]
@@ -15515,7 +15534,7 @@ impl Runtime<'_> {
         };
         let closing = p.closing();
         if closing.is_none()
-            && let Some(until) = p.cold.as_deref().and_then(|c| c.takeover_look)
+            && let Some(until) = p.cold.as_deref().and_then(PeerCold::takes_over_at)
             && (now >= until || !p.io.may_hold_input())
         {
             return self.take_over(generation);
@@ -15526,16 +15545,21 @@ impl Runtime<'_> {
         let heard_mark = p.io.heard_mark();
         let last_heard_or_pkt = p.last_heard_or_packet(self.started);
         let expired = if let Some((code, since)) = closing {
-            (now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK).then_some(code)
+            peer_deadlines::end_instant(since, CLOSE_FLUSH_FALLBACK, true)
+                .is_some_and(|at| now >= at)
+                .then_some(code)
         } else if (p.pending || !p.connected)
             && p.connect_at(self.started, self.limits.settings.bounds.connect)
                 .is_some_and(|at| now >= at)
         {
             Some("connect_deadline")
-        } else if capacity_wait.is_some_and(|since| {
-            now.saturating_duration_since(since.max(self.progress_at.credit))
-                > self.limits.settings.bounds.credit
-        }) {
+        } else if capacity_wait
+            .and_then(|since| {
+                let since = since.max(self.progress_at.credit);
+                peer_deadlines::end_instant(since, self.limits.settings.bounds.credit, true)
+            })
+            .is_some_and(|at| now >= at)
+        {
             Some("input_capacity")
         } else if p
             // The clock runs from the last complete packet the transport
