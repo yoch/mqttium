@@ -939,15 +939,14 @@ the configuration gives and that has no room draws a warning on standard error
 and in the journal (`startup_warning`, with both numbers). The start also
 gives the kernel's table of the process's descriptors the size of the run, so
 that it does not grow while the clients come: 8,192 places and 66 KiB for
-4,096 connections, 131,072 places and 1 MiB for 100,000. Raise the hard
-limit of the service then, for example with systemd:
+4,096 connections, 131,072 places and 1 MiB for 100,000. systemd gives a
+service a hard limit of 524,288, so its unit needs no `LimitNOFILE`, and a
+lower one there would take connections away. For more connections than that:
 
 ```ini
 [Service]
-LimitNOFILE=8192
+LimitNOFILE=1048576
 ```
-
-(["Stopping the broker"](#stopping-the-broker) has the whole unit.)
 
 The kernel setting `net.core.somaxconn` bounds the clients that may arrive at
 the same instant on a listening socket, 4,096 by default on current kernels:
@@ -1685,33 +1684,38 @@ publishes the Will of each client whose end was not committed.
 
 Under systemd, the broker says when it is ready, when it stops, and that it
 still advances, so the two timeouts of the unit only bound a broker that says
-nothing:
+nothing. [`service/mqttiumd.service`](../service/mqttiumd.service) is a whole
+unit, with the restrictions that the broker bears: no privilege, no
+capability, and a system that it can only read, but for its own folders. A
+reload checks the configuration first (`mqttiumd check-config`), so
+`systemctl reload` fails on a mistake and the broker keeps what it has. The
+unit starts the broker as its own account, and the drop of privileges
+(`user`) then has nothing to do. For a port under 1024 it needs the capability
+that the unit names. In a unit of a user's own session (`systemctl --user`),
+leave out `ProtectHome`: it hides the socket on which the broker says that it
+is ready.
 
-```ini
-[Service]
-Type=notify
-ExecStart=/usr/local/bin/mqttiumd --config /etc/mqttiumd/mqttiumd.conf
-ExecReload=/bin/kill -HUP $MAINPID
-TimeoutStartSec=90
-TimeoutStopSec=90
-LimitNOFILE=8192
-```
+The other files of [`service/`](../service/) are the account
+(`sysusers.conf`), the configuration that a new installation starts with
+(`mqttiumd.conf`), and what to add to the unit to keep the configuration and
+the folders of Mosquitto (`mosquitto-paths.conf`).
 
-Keep both above `mqttiumd_startup_timeout` and `mqttiumd_stop_timeout`. A
-container runtime hears nothing of this and kills the broker a fixed time
-after its signal, 10 s for Docker and 30 s for Kubernetes: raise it
-(`--stop-timeout`, `terminationGracePeriodSeconds`) above the time a stop
-takes with your clients and your store. In `volatile` mode that time must
-cover one whole image of the store, and in `log` mode two: the one under way
-at the signal is finished, and another follows if anything was committed
-since. The journal of a stop shows how
-long it took: from the `shutdown_step` before the image's record
-(`log_checkpoint_saved` or `volatile_snapshot_saved`, with `forced` true) to
-that record. A broker killed before its end is found in `durable` and `log`
-modes as after any loss of the process; in `volatile` mode everything since
-the last whole snapshot is lost. A periodic snapshot under way at the signal
-is given up and none starts after it, since the last one holds all of it: a
-broker killed during the last one goes back to the snapshot before both.
+systemd waits 90 s for a start and for a stop unless `TimeoutStartSec` and
+`TimeoutStopSec` say more. Keep both above `mqttiumd_startup_timeout` and
+`mqttiumd_stop_timeout`. A container runtime hears nothing of this and kills
+the broker a fixed time after its signal, 10 s for Docker and 30 s for
+Kubernetes: raise it (`--stop-timeout`, `terminationGracePeriodSeconds`) above
+the time a stop takes with your clients and your store. In `volatile` mode that
+time must cover one whole image of the store, and in `log` mode two: the one
+under way at the signal is finished, and another follows if anything was
+committed since. The journal of a stop shows how long it took: from the
+`shutdown_step` before the image's record (`log_checkpoint_saved` or
+`volatile_snapshot_saved`, with `forced` true) to that record. A broker killed
+before its end is found in `durable` and `log` modes as after any loss of the
+process; in `volatile` mode everything since the last whole snapshot is lost. A
+periodic snapshot under way at the signal is given up and none starts after it,
+since the last one holds all of it: a broker killed during the last one goes
+back to the snapshot before both.
 
 **Changing the storage mode.** A start in another mode finds what a start in
 the same mode would find, after a clean stop and after a kill. After a kill in
