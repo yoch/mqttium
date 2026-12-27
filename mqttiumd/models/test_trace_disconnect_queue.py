@@ -184,7 +184,10 @@ class DisconnectQueue(unittest.TestCase):
         self.malformed(edited(Q1, lambda _, records: records.pop(1)), "is not 0, 1, 2")
 
     def test_a_refusal_before_the_disconnect_was_admitted_is_refused(self):
-            records[1], records[2] = records[2], records[1]
+        def exchanged(_, records):
+            admit = records.index(find(records, "Admit", 1))
+            refused = records.index(find(records, "Refused"))
+            records[admit], records[refused] = records[refused], records[admit]
             renumbered(records)
 
         self.refused_by_model(edited(Q1, exchanged))

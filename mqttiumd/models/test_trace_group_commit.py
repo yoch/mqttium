@@ -151,9 +151,9 @@ class GroupCommit(unittest.TestCase):
         self.assertEqual(verdict.kind, "model-refused", verdict.account)
 
     def test_r3s_inputs_are_compared_in_their_order(self):
-        # Two effects exchanged wherever named.
-        # same set of inputs, which the model numbers alike, submitted in
-        # the order the replay does not make.
+        # The two effects of the operation that is repeated, exchanged wherever
+        # they are named: the same set of inputs, which the model numbers alike,
+        # submitted in an order that the replay does not make.
         swap = {"1:0:1": "1:0:3", "1:0:3": "1:0:1"}
 
         def walk(value):
@@ -182,7 +182,7 @@ class GroupCommit(unittest.TestCase):
         self.assertEqual(header["family"], "group-commit")
         self.assertEqual(header["scope"]["planted"], "none")
         group = find(records, "GroupFormed")["obs"]["members"]
-        self.assertEqual([item[0] for item in group], [1, 2, 1, 0, 0])
+        self.assertEqual([item[0] for item in group], [0] * 5)
         self.assertEqual(group[0][2], group[2][2], "member 3 repeats member 1")
         returned = find(records, "StoreReturned")["obs"]
         self.assertEqual(returned["answers"][-1], "rejected")
@@ -343,17 +343,16 @@ class GroupCommit(unittest.TestCase):
     def test_a_trace_with_only_its_header_is_refused(self):
         self.malformed(R3.splitlines()[0] + "\n", "projection onto the model is empty")
 
-    # The map's refusals: replies of two owners exchanged, totals kept; a
+    # The map's refusals: replies of two members exchanged, totals kept; a
     # member moved out of its group.
 
     def test_two_members_replies_exchanged_are_refused(self):
-        # A and B exchange their committed releases.
-        # identities: every total is the same.
+        # The committed releases of A and B exchange their identities: every
+        # total is the same.
         def exchanged(_, records):
-            c = find(records, "Release", 0)
-            b = find(records, "Release", 1)
+            a, b = find(records, "Release", 0), find(records, "Release", 1)
             for key in ("effect", "op"):
-                c["obs"][key], b["obs"][key] = b["obs"][key], c["obs"][key]
+                a["obs"][key], b["obs"][key] = b["obs"][key], a["obs"][key]
 
         self.refused_by_model(edited(R3, exchanged))
 
@@ -396,7 +395,7 @@ class GroupCommit(unittest.TestCase):
 
     def test_a_store_operation_not_in_the_trace_is_refused(self):
         def extra(_, records):
-            find(records, "Reopened")["obs"]["decisions"].append(["1:0:1:3", "committed", "gc-c"])
+            find(records, "Reopened")["obs"]["decisions"].append(["1:0:1:5", "committed", "gc-c"])
 
         self.refused_by_model(edited(R3, extra))
 
@@ -404,18 +403,18 @@ class GroupCommit(unittest.TestCase):
         # D's client changed in its submission and in its stored recipe: a
         # legal run (gc-b is open too), but not R3's inputs.
         def moved(_, records):
-            d = records[1]["obs"]
+            d = find(records, "Submit", 4)["obs"]
             d["client"] = "gc-b"
             for item in find(records, "Reopened")["obs"]["decisions"]:
                 if item[0] == d["op"]:
                     item[2] = "gc-b"
-            self.assertEqual(find(records, "Reopened")["obs"]["decisions"][1][2], "gc-b")
+            self.assertEqual(find(records, "Reopened")["obs"]["decisions"][3][2], "gc-b")
 
         self.malformed(edited(R3, moved), "not R3's")
 
     def test_a_stored_recipe_of_another_client_is_refused(self):
         def moved(_, records):
-            find(records, "Reopened")["obs"]["decisions"][1][2] = "gc-b"
+            find(records, "Reopened")["obs"]["decisions"][3][2] = "gc-b"
 
         self.refused_by_model(edited(R3, moved))
 
@@ -429,8 +428,8 @@ class GroupCommit(unittest.TestCase):
     def test_an_operation_of_a_foreign_incarnation_is_refused(self):
         def foreign(_, records):
             for row in records:
-                if row["obs"].get("op") == "1:2:1:1":
-                    row["obs"]["op"] = "2:2:1:1"
+                if row["obs"].get("op") == "1:0:1:2":
+                    row["obs"]["op"] = "2:0:1:2"
 
         self.malformed(edited(R3, foreign), "another store incarnation")
 
@@ -438,7 +437,7 @@ class GroupCommit(unittest.TestCase):
         def stranger(_, records):
             find(records, "Submit", 2)["obs"]["op"] = "1:1:1:5"
 
-        self.malformed(edited(R3, stranger), "not of lane 0")
+        self.malformed(edited(R3, stranger), "of no owner lane")
 
     def test_non_canonical_identities_are_refused(self):
         for key, value in (("op", "1:0:1:01"), ("effect", "1:0:01")):
@@ -496,7 +495,7 @@ class GroupCommit(unittest.TestCase):
                 self.malformed(edited(R3, change), "header")
 
     def test_a_scope_value_of_another_json_type_is_refused(self):
-        for key, value in (("lanes", [0, True, 2]), ("group", 64.0), ("shards", "1,2")):
+        for key, value in (("lanes", [False]), ("group", 64.0), ("store", ["sqlite"])):
             with self.subTest(key=key):
 
                 def change(header, _, key=key, value=value):
