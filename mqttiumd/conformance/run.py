@@ -41,7 +41,7 @@ missing, not certified by these rules, or stale against the tree. The
 checkout's `mqttiumd/` must be clean: a receipt names committed content only.
 
 Exit status 0 when every selected claim is certified, 1 otherwise, 2 for a
-wrong command line. Builds run one at a time.
+wrong command line. Builds run one at a time in a target directory.
 """
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ import hashlib
 import itertools
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -57,6 +58,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -303,17 +305,17 @@ MUTANTS_TARGET = "-runtime-mutants"
 
 
 class Builder:
-    """Runs cargo commands one at a time, each once per label, and keeps the
-    log and the seconds of each."""
+    """Runs cargo commands, one at a time in a target directory and each once
+    per label, and keeps the log and the seconds of each."""
 
     def __init__(self, out: Path, target: Path):
         self.out, self.base_target = out, target
         self.log: list[dict] = []
         self.done: dict = {}
-        self.one_at_a_time = threading.Lock()
+        self.one_at_a_time: defaultdict = defaultdict(threading.Lock)
 
     def target(self, tree: Path, features: list[str]) -> Path:
-        """The checkout and a mutant worktree never share a target directory:
+        """The checkout and the mutant worktrees never share a target directory:
         cargo names a workspace crate's artifacts without its path, so a
         build in one tree can leave the other's fingerprint fresh over the
         other's artifact (seen on 30 November 2026: a core baseline that ran
@@ -321,13 +323,13 @@ class Builder:
         cargo puts the executable of both at one path, where a witness of one
         would find that of the other."""
         if tree != REPO:
-            return self.base_target.with_name(self.base_target.name + "-mutant")
+            return self.base_target.with_name(f"{self.base_target.name}-{tree.name}")
         if "mutants" in features:
             return self.base_target.with_name(self.base_target.name + MUTANTS_TARGET)
         return self.base_target
 
     def run(self, label: str, tree: Path, argv: list[str], features: list[str]) -> tuple[bool, float]:
-        with self.one_at_a_time:
+        with self.one_at_a_time[self.target(tree, features)]:
             return self._run(label, tree, argv, features)
 
     def _run(self, label: str, tree: Path, argv: list[str], features: list[str]) -> tuple[bool, float]:
@@ -481,6 +483,12 @@ class Gate:
         self.args, self.out = args, out
         self.builder = Builder(out, (args.target_dir or out / "target").resolve())
         self.base = out / "worktrees"
+        # Two builds of the broker at a time, for four witnesses.
+        self.trees: queue.SimpleQueue = queue.SimpleQueue()
+        for number in range(max(args.jobs // 2, 1)):
+            self.trees.put(self.base / f"mutant-{number}")
+        self.patched: dict[Path, tuple[Path, dict]] = {}
+        self.adding = threading.Lock()
         self.defined = runtime_mutants()
         self.dirty = bool(git("status", "--porcelain", "--untracked-files=no", "--", "mqttiumd"))
 
@@ -495,12 +503,15 @@ class Gate:
         return play_native(claim, tree, f"{build}-{claim['witness']['package']}", self.builder, work, features,
                            mutant) | {"label": label}
 
-    def mutant_tree(self, patch: Path) -> tuple[Path, dict]:
-        """One detached worktree of HEAD, reset and patched for each diff mutant."""
-        tree = self.base / "mutant"
-        if not tree.exists():
-            self.base.mkdir(parents=True, exist_ok=True)
-            git("worktree", "add", "--detach", str(tree), "HEAD")
+    def mutant_tree(self, tree: Path, patch: Path) -> dict:
+        """Makes `tree` the checkout of HEAD with `patch`, unless it is."""
+        held, info = self.patched.get(tree, (None, {}))
+        if held == patch:
+            return info
+        with self.adding:
+            if not tree.exists():
+                self.base.mkdir(parents=True, exist_ok=True)
+                git("worktree", "add", "--detach", str(tree), "HEAD")
         git("reset", "--hard", "-q", git("rev-parse", "HEAD"), cwd=tree)
         applied = subprocess.run(["git", "apply", "--index", str(patch)], cwd=tree, capture_output=True, text=True)
         info = {"applied": applied.returncode == 0}
@@ -508,9 +519,20 @@ class Gate:
             info["apply_error"] = applied.stderr.strip()
         else:
             info["numstat"] = git("diff", "--cached", "--numstat", cwd=tree).splitlines()
-        return tree, info
+        self.patched[tree] = (patch, info)
+        return info
 
-    def certify(self, claim) -> dict:
+    def certify_each(self, claims: list[dict]) -> list[dict]:
+        """Those of one patch, in a worktree that nobody else has meanwhile."""
+        if "diff" not in claims[0]["mutant"]:
+            return [self.certify(claim, REPO) for claim in claims]
+        tree = self.trees.get()
+        try:
+            return [self.certify(claim, tree) for claim in claims]
+        finally:
+            self.trees.put(tree)
+
+    def certify(self, claim, tree: Path) -> dict:
         kind = mutant_kind(claim)
         receipt = {"schema": SCHEMA, "claim": claim_key(claim), "version": claim["version"],
                    "statement": claim["statement"], "witness": witness_id(claim), "assertion": claim["assertion"],
@@ -539,8 +561,7 @@ class Gate:
             text = patch.read_text(encoding="utf-8")
             mutant.update(patch=claim["mutant"]["diff"], files=mutant_paths(text), scope_errors=check_mutant(text))
             if self.args.verify_mutants and not mutant["scope_errors"]:
-                tree, info = self.mutant_tree(patch)
-                mutant.update(info)
+                mutant.update(self.mutant_tree(tree, patch))
                 if mutant["applied"]:
                     witness_file = claim["witness"]["file"]
                     if sha256(tree / witness_file) != sha256(REPO / witness_file):
@@ -554,18 +575,25 @@ class Gate:
         return receipt
 
     def close(self):
-        tree = self.base / "mutant"
-        if tree.exists() and not self.args.keep_worktrees:
-            subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=REPO, capture_output=True)
+        for tree in self.base.glob("mutant-*"):
+            if not self.args.keep_worktrees:
+                subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=REPO, capture_output=True)
 
 
 def shares_nothing(claim: dict) -> bool:
     """Whether a claim can be certified beside others: a wire witness is played
-    with the environment of this process, the diff mutants have one worktree,
-    and a build with a feature of its own puts its executable where the
-    others' is."""
-    return (claim["witness"]["kind"] == "native" and mutant_kind(claim) == "runtime"
-            and not witness_features(claim))
+    with the environment of this process, and a build with a feature of its
+    own puts its executable where the others' is."""
+    return claim["witness"]["kind"] == "native" and not witness_features(claim)
+
+
+def by_patch(claims: list[dict]) -> list[list[dict]]:
+    """A claim alone, or those that one diff mutant shows, for one build. These
+    are the last: who waits for a worktree keeps nobody else waiting."""
+    groups: dict[str, list[dict]] = {}
+    for claim in claims:
+        groups.setdefault(claim["mutant"].get("diff", claim_key(claim)), []).append(claim)
+    return sorted(groups.values(), key=lambda group: "diff" in group[0]["mutant"])
 
 
 def main(argv=None) -> int:
@@ -599,7 +627,9 @@ def main(argv=None) -> int:
     apart = [claim for claim in selected if not shares_nothing(claim)]
     try:
         with ThreadPoolExecutor(max(args.jobs, 1)) as pool:
-            for receipt in itertools.chain(pool.map(gate.certify, together), map(gate.certify, apart)):
+            beside = pool.map(gate.certify_each, by_patch(together))
+            alone = map(gate.certify_each, by_patch(apart))
+            for receipt in itertools.chain.from_iterable(itertools.chain(beside, alone)):
                 results.append(receipt)
                 print(f"{receipt['claim']}: {'CERTIFIED' if receipt['certified'] else 'NOT CERTIFIED'} "
                       f"({receipt['why']}); baseline {receipt['baseline'].get('result')}, "
