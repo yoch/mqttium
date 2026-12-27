@@ -395,6 +395,10 @@ jobs:
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        crates: [command durable-ack lease-lighten log-frame window, recipe wire]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -408,12 +412,9 @@ jobs:
       - name: Install the pinned Kani
         run: tools/install-tools.sh kani
       - name: The runner refuses a proof or a mutant that shows nothing
+        if: startsWith(matrix.crates, 'recipe')
         run: python3 proofs/selftest.py
-      - run: python3 proofs/prove.py command
-      - run: python3 proofs/prove.py durable-ack
-      - run: python3 proofs/prove.py lease-lighten
-      - run: python3 proofs/prove.py window
-      - run: python3 proofs/prove.py wire
+      - run: for crate in ${{ matrix.crates }}; do python3 proofs/prove.py "$crate"; done
 
   # The product executable: its unit and white-box runtime tests in the
   # normal and the instrumented (`test-hooks`) configurations.
