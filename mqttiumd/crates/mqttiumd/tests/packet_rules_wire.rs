@@ -300,11 +300,13 @@ fn not_refused<C>(answers: Vec<(C, Read1)>, refusal: fn(&Read1) -> bool) -> Vec<
 
 /// A connected client (both wildcard filters granted first, so the same
 /// characters are shown valid in a Topic Filter) that sends a QoS 1 PUBLISH
-/// of `topic`; returns the first packet read after it.
+/// of `topic`; returns the first packet read after it. The filters match none
+/// of the topics: a broker that accepted one would answer it, and not read
+/// back a name that its store refuses, which stops it before the answer.
 fn publish_answer(level: u8, topic: &[u8]) -> Read1 {
     let broker = Broker::start();
     let mut client = connected(&broker, level, b"topic-names");
-    subscribe(&mut client, level, 1, &[b"t/+", b"t/#", b"#"]);
+    subscribe(&mut client, level, 1, &[b"filter/+", b"filter/#"]);
     client.send(&publish_qos1(level, topic, 7));
     client.read()
 }
