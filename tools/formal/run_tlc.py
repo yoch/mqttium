@@ -367,7 +367,10 @@ def run_check(check: Check, jar: Path, java: str) -> Outcome:
         except subprocess.TimeoutExpired as expired:
             # An interrupted exploration is inconclusive: it matches no
             # declared outcome, and the other configurations still run.
-            output = expired.output if isinstance(expired.output, str) else ""
+            # What it had printed comes as bytes, whatever `text` says.
+            output = expired.output or ""
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
             return Outcome("timeout", None, None, output)
     return classify(completed.stdout + completed.stderr, check.module.stem)
 
@@ -424,7 +427,7 @@ def run_campaign(
             f"{status} {check.model}/{check.config.name}: "
             f"expected {expected}, got {_describe(outcome)}, {seconds:.1f} s"
         )
-        if not ok and (verbose or outcome.kind == "error"):
+        if not ok and (verbose or outcome.kind in ("error", "timeout")):
             print(outcome.output, file=sys.stderr)
         if outcome.coverage is not None:
             print(f"     coverage (generated/distinct): {_counts(outcome.coverage)}")

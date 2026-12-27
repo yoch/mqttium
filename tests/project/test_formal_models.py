@@ -460,7 +460,7 @@ def test_configuration_that_does_not_end_is_a_failed_check_and_the_campaign_goes
 
     def run(command: list[str], **_kwargs: object) -> object:
         if "Slow.cfg" in command[-2]:
-            raise run_tlc.subprocess.TimeoutExpired(command, 900, output="partial", stderr="")
+            raise run_tlc.subprocess.TimeoutExpired(command, 900, output=b"partial", stderr=b"")
         passed = "Model checking completed. No error has been found.\n"
         return run_tlc.subprocess.CompletedProcess(command, 0, stdout=passed, stderr="")
 
@@ -469,11 +469,14 @@ def test_configuration_that_does_not_end_is_a_failed_check_and_the_campaign_goes
     monkeypatch.setattr(run_tlc.subprocess, "run", run)
     assert run_tlc.main(["--models-dir", str(tmp_path)]) == 1
     # Each line ends with the configuration's time, which is not compared.
-    lines = [re.sub(r", \d+\.\d s$", "", line) for line in capsys.readouterr().out.splitlines()]
+    printed = capsys.readouterr()
+    lines = [re.sub(r", \d+\.\d s$", "", line) for line in printed.out.splitlines()]
     assert lines == [
         "FAIL Model/Slow.cfg: expected pass, got timeout",
         "ok   Model/Quick.cfg: expected pass, got pass",
     ]
+    # What it had found by then is all there is to understand it.
+    assert "partial" in printed.err
     # An interrupted exploration never matches, whatever was declared.
     interrupted = run_tlc.Outcome("timeout", None, None, "")
     for expect in sorted(run_tlc.EXPECTATIONS):
