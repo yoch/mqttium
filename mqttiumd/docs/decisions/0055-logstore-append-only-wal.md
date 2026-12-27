@@ -12,6 +12,9 @@ Amended 26 December 2026, by the project owner (the formats of today). The SQLit
 
 An exchange at QoS 2 is stored with a digest of its message, 8 bytes that tell a copy of it from another message under the same Packet Identifier (record 0001). The log's frames do not have it: it is made again from the message when they are read. Its function belongs to both formats, and a change of it needs a new number for each. It is SipHash-1-3 under the key 0, of eight words absorbed in this order: the hash of the topic, the hash of the payload, RETAIN (0 or 1), the Payload Format Indicator plus one, then the hashes of the Content Type, of the Response Topic, of the Correlation Data and of the User Properties as they are in the packet. A part that the message does not have is 0. The hash of a part is SipHash-1-3 of its bytes under the key 0. The digest is stored most significant byte first.
 
+Amended by 0087 (accepted): the publications, claims and finishes of the
+consequences below are those that leave something to store.
+
 ## Context
 
 In `--storage-mode durable`, every group commit executes SQLite B-tree insertions, secondary index updates, WAL page framing, and `synchronous=FULL` fsyncs on SQLite pages. On real single-disk ARM64 storage (`ext4`), SQLite's per-command write amplification caps durable QoS 1 throughput near 2,400–3,400 msg/s regardless of CPU headroom, whereas `--storage-mode volatile` trades away per-commit crash durability for RAM throughput.

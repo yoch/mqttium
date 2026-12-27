@@ -5,6 +5,9 @@ Status: **Accepted** (21 November 2026, by the repository owner).
 Amended by 0041 (record 0047): outgoing deliveries reach QoS 2; "Outgoing
 deliveries remain QoS 0 or 1" below no longer holds.
 
+Amended by 0087 (accepted): a PUBLISH that leaves nothing to store, its
+exchange included, has no admission commit, and its PUBREC waits for none.
+
 This extends ADR 0038 with level-4 incoming QoS 2 according to MQTT 3.1.1
 with Errata 01, sections 3.3, 3.5–3.7, 4.3.3 and 4.4, and chapter 1
 requirements ADM-004 through ADM-006. The adapter uses the existing

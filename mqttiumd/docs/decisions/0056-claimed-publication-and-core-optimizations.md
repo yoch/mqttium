@@ -6,6 +6,9 @@ Amended 22 December 2026, by the project owner (the hash of the exact routes has
 
 Amended 26 December 2026, by the project owner (a message with RETAIN or an expiry, and a Will, can be claimed with its commit too; `ScopedMap` removed; how a client that fell behind comes back to the claims made with the commit).
 
+Amended by 0087 (accepted): the claims are those of the messages that the store
+has.
+
 ## Context
 
 In the received exact-delivery pipeline, a single online 1-to-1 QoS 1 publication required three separate durable commands (`AdmitPublication`, `ClaimDelivery`, `FinishDelivery`), one durable store read (`LoadWork` → `WorkPage`), two synchronous disk `fdatasync` hops on the publish-to-deliver critical path, and roughly nine `Owner::step()` transitions. Under high concurrency (64–256 connections) on ARM64, profiling (`perf`) additionally identified structural overhead in:

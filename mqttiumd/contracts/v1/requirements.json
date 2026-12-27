@@ -137,7 +137,7 @@
     {
       "decision": "0023",
       "path": "docs/decisions/0023-incoming-qos1.md",
-      "sha256": "670061551e0f7cdb7f20b73815118106c1ffa9d299d2112b349fdc1f0d18d6e7"
+      "sha256": "92003cbc59a7bde0b57037c93b25ca0737301685939d84149c5f60aa611930e8"
     },
     {
       "decision": "0024",
@@ -147,12 +147,12 @@
     {
       "decision": "0025",
       "path": "docs/decisions/0025-exact-pubsub.md",
-      "sha256": "88b4c361f19eab26443bc3d123eb057606c79def1396e9707725bdf8a788c83e"
+      "sha256": "6ca0f55a1fd3e54aaafa8f50ceeb91d71614cf7fb4c9477ed22324000c763524"
     },
     {
       "decision": "0026",
       "path": "docs/decisions/0026-qos0-volatile-and-consumed.md",
-      "sha256": "b7856717334c43ba3457a3ba3a939b4ca7f18a568191cda37ddbf503930c7975"
+      "sha256": "2683d7d6ee98ebe31893edbc90de7f001aa4d3479ec18d18291295aedf2bac34"
     },
     {
       "decision": "0027",
@@ -222,12 +222,12 @@
     {
       "decision": "0040",
       "path": "docs/decisions/0040-mqtt311-incoming-qos2.md",
-      "sha256": "b84f7f205a0cee800d5dcd688fe0cdfcba022e53f35e20629eec4eea5b52b0c9"
+      "sha256": "59b23279701342733b1a954187d0c330372c1f47048d52edcb679cb4d3bcf373"
     },
     {
       "decision": "0041",
       "path": "docs/decisions/0041-outgoing-qos2.md",
-      "sha256": "435b0d11b1a20b3b1925492fb9c97f3c2149a254e99d2a1c5df66a4008b2fbe4"
+      "sha256": "2424c10b7ca0de778b2932cfadb6fc8ea56f254e33cd6382adc1f0179a082fa7"
     },
     {
       "decision": "0042",
@@ -252,7 +252,7 @@
     {
       "decision": "0046",
       "path": "docs/decisions/0046-input-backpressure.md",
-      "sha256": "0d87d61d3e3e3f94a42839f107682915a384aba2855dacdd04f6476b141ac93c"
+      "sha256": "0299c3fbf126e98ba9357bab362298cd37500834a5103111c7680f6417ad70dd"
     },
     {
       "decision": "0047",
@@ -262,7 +262,7 @@
     {
       "decision": "0048",
       "path": "docs/decisions/0048-runtime-limits.md",
-      "sha256": "7b0140e9e2e3a89fa9a481deb19518500beea94cf580ad6fd7932e67b8d112de"
+      "sha256": "369654de013ec4b91cd66fb548105906d9d3b4dd8d439e025aba8e18743d711e"
     },
     {
       "decision": "0049",
@@ -297,12 +297,12 @@
     {
       "decision": "0055",
       "path": "docs/decisions/0055-logstore-append-only-wal.md",
-      "sha256": "a6afd2e402db5bdd1ab5598e4da5c7a3c922be77f51c23228be3052a2feadd14"
+      "sha256": "9b09969c0d7d6ed90e9d0fce28f9b014d827d52be78f80d099e70d41f99d0e03"
     },
     {
       "decision": "0056",
       "path": "docs/decisions/0056-claimed-publication-and-core-optimizations.md",
-      "sha256": "72af7f8647bcbf23629acdb955b39bb9722698029d7b0729bff7d14dfa7823ec"
+      "sha256": "43230a31540b6aeb401c18d4357c74846369f31c5a154cc7ad470124ee3b7061"
     },
     {
       "decision": "0057",
@@ -322,7 +322,7 @@
     {
       "decision": "0060",
       "path": "docs/decisions/0060-reading-behind-a-waiting-publication.md",
-      "sha256": "098fb54602ba3451a42eab75ef943ca652ef2075384a243f36456c4f50c519a7"
+      "sha256": "c9bc47f4e3f920a57156b05bbfc5dffd2e4e6fac29c789b023899707ce90f61d"
     },
     {
       "decision": "0061",
@@ -438,6 +438,11 @@
       "decision": "0086",
       "path": "docs/decisions/0086-statistics-topics.md",
       "sha256": "92a1c3d39a7e5096874131287edec104bbcba89087474a3ec7eaf4fb3de535d1"
+    },
+    {
+      "decision": "0087",
+      "path": "docs/decisions/0087-messages-in-memory-for-sessions-that-end.md",
+      "sha256": "9becbfbb427ee1abc9522b6a7736b900a70049c0cae0bb6b8320271ccbe6a3e1"
     }
   ],
   "entries": [

@@ -6,6 +6,9 @@ qualify the product as a complete MQTT broker.
 Amended 26 December 2026, by the project owner (the connection that gets
 the PUBACK).
 
+Amended by 0087 (accepted): a PUBLISH that leaves nothing to store has no
+admission commit, and its PUBACK waits for none.
+
 ## One admission, one occurrence
 
 An incoming non-retained QoS 1 PUBLISH uses the existing owner admission

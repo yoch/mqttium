@@ -52,6 +52,10 @@ longer follow the results of the store. The paragraph of "Left open" that
 records the later acknowledgement leaving first describes the product
 before that record.
 
+Amended by 0087 (accepted): a PUBLISH can wait for the memory of the messages
+that no store has, too. The acknowledgements of its client and its PINGREQ pass
+it.
+
 ## Context
 
 Two bounded waits of the first product adapter ended a connection under

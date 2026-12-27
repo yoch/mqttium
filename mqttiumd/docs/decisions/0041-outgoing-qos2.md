@@ -2,6 +2,9 @@
 
 Status: **Accepted** (21 November 2026, by the repository owner).
 
+Amended by 0087 (accepted): for a session that ends with its connection, the
+connection runs the exchange, without a claim nor a commit.
+
 On both protocol levels an authorized SUBSCRIBE grants its requested QoS.
 The effective QoS is the smaller of the subscription and publication QoS.
 Requests consume route capacity in packet order. A refused filter leaves

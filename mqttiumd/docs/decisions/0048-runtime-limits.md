@@ -28,6 +28,10 @@ bindings are now as many as the stored messages. What derives from the
 connection limit still does, by the rule below;
 `docs/product-tcp.md` has each setting, its default and its range.
 
+Amended by 0087 (accepted): the outgoing identifier bindings are those of the
+stored messages. A connection gives the others their identifiers itself, within
+its window.
+
 ## Context
 
 Eight records (0022, 0025, 0026, 0029, 0033, 0034, 0035 and 0043) state

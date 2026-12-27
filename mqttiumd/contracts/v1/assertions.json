@@ -35,7 +35,7 @@
     },
     {
       "name": "no_positive_ack_before_confirmed_commit",
-      "meaning": "No positive acknowledgement is eligible before the core received a confirmation or recovered a sufficient durable fact, even if the store had committed.",
+      "meaning": "No positive acknowledgement is eligible before the core received a confirmation or recovered a sufficient durable fact, even if the store had committed. A PUBLISH that leaves nothing to store has no commit to wait for (record 0087).",
       "every_run": false,
       "requirements": [
         "ACK-001",

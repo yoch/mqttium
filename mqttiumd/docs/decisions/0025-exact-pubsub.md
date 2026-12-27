@@ -39,6 +39,10 @@ the bounded profile of `runtime::Limits`. The connection limit is an option
 since record 0046 (proposed), and the queues sized for sixteen connections
 grow with it.
 
+Amended by 0087 (accepted): the obligations, claims, finishes and outgoing
+identifiers below are those of the messages that the store has. A session that
+ends with its connection has none there.
+
 ## Profile and ordering
 
 The existing single logical owner and FIFO SQLite writer add exact SUBSCRIBE

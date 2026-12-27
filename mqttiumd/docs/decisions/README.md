@@ -101,6 +101,7 @@ its source; a test fails when the register and the records drift apart.
 | [0084](0084-claim-reading-follows-the-witness-code.md) | Accepted | The reading of a conformance claim is bound to the code of its witness, not to its comments or layout, and to its mutant as written; present digests only, no history | Conformance register |
 | [0085](0085-message-contents-by-number.md) | Accepted | The content of a message is stored once, under a number (SQLite schema 22/23) | `mqttiumd-store-sqlite` |
 | [0086](0086-statistics-topics.md) | Accepted | The broker publishes its statistics under `$SYS`, from memory, with the names and the forms of Mosquitto | Core, runtime |
+| [0087](0087-messages-in-memory-for-sessions-that-end.md) | Accepted | The messages at QoS 1 and 2 of a session that ends with its connection stay in memory, within a limit; a PUBLISH that leaves nothing to store waits for no commit (completes 0023, 0025, 0026, 0040, 0041, 0046, 0048, 0055, 0056, 0060) | Core, runtime |
 
 What each record leaves open is tracked in
 [`../reception/open-conditions.md`](../reception/open-conditions.md).

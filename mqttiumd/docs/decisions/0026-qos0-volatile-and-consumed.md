@@ -33,6 +33,9 @@ the bounded profile of `runtime::Limits`. The connection limit is an option
 since record 0046 (proposed), and the queues sized for sixteen connections
 grow with it.
 
+Amended by 0087 (accepted): the obligations at QoS 1 and 2 are those of the
+recipients whose session outlives its connection.
+
 Initially QoS 0, non-retained publications use VolatilePublicationId
 (source ConnectionKey and ingress order), immutable shared payloads and
 bounded owner fanout. No MQTT identifier, store recipe/receipt, receive

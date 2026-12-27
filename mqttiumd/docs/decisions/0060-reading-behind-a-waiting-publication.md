@@ -14,6 +14,9 @@ have open and the table is sized for the sessions. Amended 26
 December 2026, by the project owner (one exchange too many waits in MQTT 5 too;
 twenty exchanges and 1,024 packets: last section).
 
+Amended by 0087 (accepted): a PUBACK, a PUBREC and a PUBCOMP of a message that
+the client was sent go ahead too, and a PINGREQ.
+
 ## Context
 
 A connection has a window of eight inbound exchanges (`receiving::MAXIMUM`).
