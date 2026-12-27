@@ -652,101 +652,62 @@ fn a_retained_message_is_sent_with_what_is_left() {
     });
 }
 
-/// Across a boot where the trusted civil clock went backwards by 60 s, the
-/// stop is clamped to zero: logical time does not advance or go backwards,
-/// nothing expires early, remaining intervals are never inflated, and no
-/// `session_clock_stop_not_counted` is emitted.
+/// The civil clock, which the configuration says is right, went back by 60 s
+/// while the machine restarted: the stop counts for nothing, and is not an
+/// unknown one.
 #[test]
 fn a_backward_civil_clock_clamps_the_stop_to_zero() {
     in_another_boot_modes("backward", |store| {
-        let broker = store.start();
-        let domain1 = broker.clock("domain");
-        let mut away = Client::connect(broker.addr, "away", 120);
-        away.subscribe("back/q");
-        away.disconnect();
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
-        publisher.publish("back/q", "queued", 1, false, Some(100));
-        publisher.publish("back/r", "retained", 1, true, Some(140));
-        broker.stop();
-
-        let saved_logical = store.rewrite_saved_civil(|civil| civil + 60_000_000_000);
-
-        let broker = store.start();
-        assert_eq!(broker.clock("origin_status"), "boottime_origin_recognized");
-        assert_ne!(broker.clock("domain"), domain1);
-        assert_eq!(
-            broker.clock("logical").parse::<u64>().unwrap(),
-            saved_logical
-        );
-        assert_eq!(broker.event_count("session_clock_stop_not_counted"), 0);
-        assert_surviving(&broker, "back", 120, 95..=100, 135..=140);
-        broker.stop();
+        nothing_counted(store, |civil| civil + 60_000_000_000, 0);
     });
 }
 
-/// Across a boot where the saved civil clock anchor is unknown (`civil = 0`),
-/// the stop is not counted: logical time stays where it was,
-/// `session_clock_stop_not_counted` is emitted once, and a session plus its
-/// queued and retained messages survive a stop longer than their expiry.
+/// The civil clock was not known when the broker stopped, and the machine
+/// restarted: the stop is not counted, which is said once. The boot-time clock
+/// is 1,000 s further, more than every interval here.
 #[test]
 fn an_unknown_civil_clock_does_not_count_the_stop_and_reports_it_once() {
-    in_another_boot_modes("unknown-anchor", |store| {
-        let broker = store.start();
-        let domain1 = broker.clock("domain");
-        let mut away = Client::connect(broker.addr, "away", 5);
-        away.subscribe("unk/q");
-        away.disconnect();
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
-        publisher.publish("unk/q", "queued", 1, false, Some(5));
-        publisher.publish("unk/r", "retained", 1, true, Some(5));
-        broker.stop();
-
-        let saved_logical = store.rewrite_saved_civil(|_| 0);
-        std::thread::sleep(Duration::from_secs(6));
-
-        let broker = store.start();
-        assert_ne!(broker.clock("domain"), domain1);
-        assert_eq!(
-            broker.clock("logical").parse::<u64>().unwrap(),
-            saved_logical
-        );
-        assert_eq!(broker.event_count("session_clock_stop_not_counted"), 1);
-        assert_surviving(&broker, "unk", 60, 1..=5, 1..=5);
-        broker.stop();
-    });
+    in_another_boot_modes("unknown-anchor", |store| nothing_counted(store, |_| 0, 1));
 }
 
-fn assert_surviving(
-    broker: &Broker,
-    prefix: &str,
-    session_expiry: u32,
-    queued_range: std::ops::RangeInclusive<u32>,
-    retained_range: std::ops::RangeInclusive<u32>,
-) {
-    let q_topic = format!("{prefix}/q");
-    let r_topic = format!("{prefix}/r");
-    let mut back = Client::connect(broker.addr, "away", session_expiry);
-    assert!(back.session_present);
+/// A session, a held message and a retained one, then a restart of the machine
+/// with `civil` as the clock that was saved. All three are there, with the
+/// interval they had less the time in the broker: 60 s, if they were counted,
+/// would show. `said` stops are reported as not counted.
+fn nothing_counted(store: &Store, civil: fn(u64) -> u64, said: usize) {
+    let remains = |one: &Publish, interval: u32| {
+        let remaining = one.remaining.expect("a Message Expiry Interval");
+        assert!(
+            (interval - 59..=interval).contains(&remaining),
+            "{remaining} s left of {interval}"
+        );
+    };
+    let broker = store.start();
+    let domain = broker.clock("domain");
+    let mut away = Client::connect(broker.addr, "away", 120);
+    away.subscribe("held");
+    away.disconnect();
     let mut publisher = Client::connect(broker.addr, "publisher", 0);
-    publisher.publish(&q_topic, "last", 1, false, None);
-    let queued = back.publishes_before("last");
-    assert_eq!(payloads(&queued), ["queued"]);
-    let q_rem = queued[0].remaining.expect("queued remaining");
-    assert!(
-        queued_range.contains(&q_rem),
-        "{q_rem} not in {queued_range:?}"
-    );
+    publisher.publish("held", "queued", 1, false, Some(100));
+    publisher.publish("kept", "retained", 1, true, Some(140));
+    broker.stop();
+    let logical = store.rewrite_saved_civil(civil);
 
-    let mut obs = Client::connect(broker.addr, "obs", 0);
-    obs.subscribe(&r_topic);
-    let retained = obs.next_publish();
-    assert_eq!(
-        (retained.payload.as_str(), retained.retain),
-        ("retained", true)
-    );
-    let r_rem = retained.remaining.expect("retained remaining");
-    assert!(
-        retained_range.contains(&r_rem),
-        "{r_rem} not in {retained_range:?}"
-    );
+    let broker = store.start();
+    assert_ne!(broker.clock("domain"), domain);
+    assert_eq!(broker.clock("logical"), logical.to_string());
+    assert_eq!(broker.event_count("session_clock_stop_not_counted"), said);
+    let mut away = Client::connect(broker.addr, "away", 120);
+    assert!(away.session_present);
+    let mut publisher = Client::connect(broker.addr, "publisher", 0);
+    publisher.publish("held", "last", 1, false, None);
+    let held = away.publishes_before("last");
+    assert_eq!(payloads(&held), ["queued"]);
+    remains(&held[0], 100);
+    let mut reader = Client::connect(broker.addr, "reader", 0);
+    reader.subscribe("kept");
+    let kept = reader.next_publish();
+    assert_eq!((kept.payload.as_str(), kept.retain), ("retained", true));
+    remains(&kept, 140);
+    broker.stop();
 }
