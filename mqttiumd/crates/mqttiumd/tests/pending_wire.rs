@@ -1990,37 +1990,47 @@ fn all_distinct(ids: &[u16]) -> bool {
 
 #[test]
 fn outgoing_identifiers_are_non_zero_and_unused() {
-    let broker = Broker::start();
-    let mut subscriber = connected(&broker, V5, b"identifiers");
-    let sent = outstanding_deliveries(&broker, &mut subscriber, V5);
-    let ids: Vec<u16> = sent.iter().map(|(_, id, _)| *id).collect();
-    // Two consecutive unacknowledged QoS 1 deliveries with no QoS 2 between
-    // them: catches an allocator that advances QoS 1 only on a QoS 2 send.
-    let mut qos1_subscriber = connected(&broker, V5, b"identifiers-qos1");
-    subscribe(&mut qos1_subscriber, V5, 1, b"pi/q1", 1, 1);
-    let mut qos1_publisher = connected(&broker, V5, b"identifiers-qos1-publisher");
-    publish_at(&mut qos1_publisher, 1, 1, b"pi/q1", b"first");
-    publish_at(&mut qos1_publisher, 1, 2, b"pi/q1", b"second");
-    let qos1 = [
-        unanswered(&mut qos1_subscriber, V5),
-        unanswered(&mut qos1_subscriber, V5),
-    ];
-    assert!(
-        qos1.iter().all(|d| (d.first >> 1) & 3 == 1) && qos1[0].payload != qos1[1].payload,
-        "conformance-guard: consecutive-qos1-deliveries ({qos1:?})"
-    );
-    let qos1_ids: Vec<u16> = qos1
-        .iter()
-        .map(|d| d.packet_id.expect("conformance-guard: qos1-packet-id"))
-        .collect();
-    assert!(
-        ids.iter().chain(&qos1_ids).all(|id| *id != 0),
-        "conformance-assert: identifiers-non-zero (mixed {sent:02x?}, qos1 {qos1_ids:?})"
-    );
-    assert!(
-        all_distinct(&ids) && all_distinct(&qos1_ids),
-        "conformance-assert: identifiers-unused (mixed {sent:02x?}, qos1 {qos1_ids:?})"
-    );
+    // From memory, then from the store.
+    for kept in [false, true] {
+        let broker = Broker::start();
+        let subscriber = |client_id: &[u8]| {
+            if kept {
+                session(&broker, 0x02, client_id).0
+            } else {
+                connected(&broker, V5, client_id)
+            }
+        };
+        let mut mixed_subscriber = subscriber(b"identifiers");
+        let sent = outstanding_deliveries(&broker, &mut mixed_subscriber, V5);
+        let ids: Vec<u16> = sent.iter().map(|(_, id, _)| *id).collect();
+        // Two consecutive unacknowledged QoS 1 deliveries with no QoS 2 between
+        // them: catches an allocator that advances QoS 1 only on a QoS 2 send.
+        let mut qos1_subscriber = subscriber(b"identifiers-qos1");
+        subscribe(&mut qos1_subscriber, V5, 1, b"pi/q1", 1, 1);
+        let mut qos1_publisher = connected(&broker, V5, b"identifiers-qos1-publisher");
+        publish_at(&mut qos1_publisher, 1, 1, b"pi/q1", b"first");
+        publish_at(&mut qos1_publisher, 1, 2, b"pi/q1", b"second");
+        let qos1 = [
+            unanswered(&mut qos1_subscriber, V5),
+            unanswered(&mut qos1_subscriber, V5),
+        ];
+        assert!(
+            qos1.iter().all(|d| (d.first >> 1) & 3 == 1) && qos1[0].payload != qos1[1].payload,
+            "conformance-guard: consecutive-qos1-deliveries ({qos1:?})"
+        );
+        let qos1_ids: Vec<u16> = qos1
+            .iter()
+            .map(|d| d.packet_id.expect("conformance-guard: qos1-packet-id"))
+            .collect();
+        assert!(
+            ids.iter().chain(&qos1_ids).all(|id| *id != 0),
+            "conformance-assert: identifiers-non-zero (mixed {sent:02x?}, qos1 {qos1_ids:?})"
+        );
+        assert!(
+            all_distinct(&ids) && all_distinct(&qos1_ids),
+            "conformance-assert: identifiers-unused (mixed {sent:02x?}, qos1 {qos1_ids:?})"
+        );
+    }
 }
 
 #[test]

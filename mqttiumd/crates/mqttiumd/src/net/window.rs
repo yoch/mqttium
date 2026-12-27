@@ -87,8 +87,13 @@ impl OutgoingState {
     }
 
     fn enqueue_with(&mut self, id: OutboundPacketId, mut frame: Write) {
+        let id = id.get();
+        #[cfg(feature = "mutants")]
+        let id = (self.exchanges.as_deref()).map_or(id, |exchanges| {
+            crate::mutant::outgoing_identifier(exchanges.version, id)
+        });
         if let Some(identifier) = frame.identifier() {
-            identifier.copy_from_slice(&id.get().to_be_bytes());
+            identifier.copy_from_slice(&id.to_be_bytes());
         }
         self.enqueue(frame);
         if let Some(exchanges) = self.exchanges.as_deref_mut() {
@@ -126,6 +131,8 @@ impl OutgoingState {
                 let Ok(bytes) = codec::encode_frame_bytes(exchanges.version, frame) else {
                     continue;
                 };
+                #[cfg(feature = "mutants")]
+                let bytes = crate::mutant::after_size_check(exchanges.version, frame, bytes);
                 self.enqueue(Write {
                     correlation: None,
                     bytes,

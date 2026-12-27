@@ -498,12 +498,31 @@ fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
     let broker = Broker::start();
     // Test at the smallest admitted cap (24) and across the exact size
     // boundaries of a User Property diagnostic (36 / 37) and a Reason String
-    // diagnostic (38 / 39).
-    for cap in [CAP, 36, 37, 38, 39] {
-        let sub_id = format!("small-sub-{cap}");
+    // diagnostic (38 / 39), for a subscriber whose messages are in memory, then
+    // for one whose session is kept.
+    let caps = [CAP, 36, 37, 38, 39];
+    for (cap, kept) in (caps.map(|cap| (cap, false)).into_iter()).chain(caps.map(|cap| (cap, true)))
+    {
+        let sub_id = format!("small-sub-{cap}-{}", u8::from(kept));
         let pub_id = format!("small-pub-{cap}");
         let topic = format!("d/{cap}");
-        let mut subscriber = connected(&broker, V5, sub_id.as_bytes(), Some(cap));
+        let mut subscriber = if kept {
+            let mut body = Vec::new();
+            bytes_field(b"MQTT", &mut body);
+            body.extend_from_slice(&[V5, 0x02, 0, 60, 10, 0x11, 0, 0, 1, 44, 0x27]);
+            body.extend_from_slice(&cap.to_be_bytes());
+            bytes_field(sub_id.as_bytes(), &mut body);
+            let mut client = Client::open(&broker);
+            client.send(&packet(0x10, &body));
+            let read = client.read();
+            assert!(
+                matches!(&read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0),
+                "conformance-guard: connected ({read:02x?})"
+            );
+            client
+        } else {
+            connected(&broker, V5, sub_id.as_bytes(), Some(cap))
+        };
         let mut publisher = connected(&broker, V5, pub_id.as_bytes(), Some(cap));
         subscriber.send(&packet(
             0x82,
