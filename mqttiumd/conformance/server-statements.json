@@ -1973,7 +1973,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_hash_in_a_topic_name_is_refused`): a connected MQTT 5 client, whose SUBSCRIBE of t/+, t/# and # was granted, sends a QoS 1 PUBLISH to t/#; the first packet after it is a DISCONNECT >= 0x80 or a close, never the PUBACK an accepted PUBLISH gets (`hash-topic-name-refused`). Runtime mutant `topic-name-hash-accepted` (`codec::publish_topic`). Previous note: A PUBLISH to `a/+` is a Protocol Error (reason 0x90)."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_hash_in_a_topic_name_is_refused`): a connected MQTT 5 client, whose SUBSCRIBE of filter/+ and filter/# was granted, sends a QoS 1 PUBLISH to t/#; the first packet after it is a DISCONNECT >= 0x80 or a close, never the PUBACK an accepted PUBLISH gets (`hash-topic-name-refused`). Runtime mutant `topic-name-hash-accepted` (`codec::publish_topic`). Previous note: A PUBLISH to `a/+` is a Protocol Error (reason 0x90)."
       },
       {
         "id": "MQTT-3.3.2-3",
@@ -4403,7 +4403,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_plus_in_a_topic_name_is_refused_while_filters_hold_it`): the same client has the Topic Filters t/+, t/# and # granted (guard), then its QoS 1 PUBLISH to t/+ is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`plus-topic-name-refused`). Runtime mutant `topic-name-plus-accepted`. The # case is the 3.3.2-2 row's witness. Previous note: A Topic Name containing a wildcard is refused."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_plus_in_a_topic_name_is_refused_while_filters_hold_it`): the same client has the Topic Filters filter/+ and filter/# granted (guard), then its QoS 1 PUBLISH to t/+ is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`plus-topic-name-refused`). Runtime mutant `topic-name-plus-accepted`. The # case is the 3.3.2-2 row's witness. Previous note: A Topic Name containing a wildcard is refused."
       },
       {
         "id": "MQTT-4.7.1-1",
@@ -7459,7 +7459,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::legacy_wildcards_in_a_topic_name_are_closed`): a level-4 client has the Topic Filters t/+, t/# and # granted (guard), then a QoS 1 PUBLISH to t/# and, on another connection, to t/+ are each closed without any packet, not a PUBACK (`legacy-wildcard-topic-name-closed`). Runtime mutant `legacy-topic-name-wildcard-accepted`. Previous note: A Topic Name containing a wildcard is refused."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::legacy_wildcards_in_a_topic_name_are_closed`): a level-4 client has the Topic Filters filter/+ and filter/# granted (guard), then a QoS 1 PUBLISH to t/# and, on another connection, to t/+ are each closed without any packet, not a PUBACK (`legacy-wildcard-topic-name-closed`). Runtime mutant `legacy-topic-name-wildcard-accepted`. Previous note: A Topic Name containing a wildcard is refused."
       },
       {
         "id": "MQTT-4.7.1-2",

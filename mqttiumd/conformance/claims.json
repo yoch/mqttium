@@ -2100,9 +2100,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "b3a04cb4b475c8a0dca11b21240c9929f57d006328cd594b6e1d5b0d7dda04e6",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "3d51ae13dda8832c05bf32c3dc16fd1b1788cafb94d66785cea4eedb43f87fe3",
         "mutant": "fea0945c215d60441381b30c29db0a17cc00440f7ee495ff75df0a85ef92375e"
       },
       "excludes": "Excludes accepting either # or + in a QoS 1 PUBLISH Topic Name when it stands alone, forms a final or interior level, or appears within a level."
@@ -2129,9 +2129,9 @@
       },
       "excludes": "Excludes accepting an MQTT 5 PUBLISH Topic Name containing + as a whole or partial level, or # as the final level in t/#.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "3adfba33a92d81f30cb13419143998b522cc00bfacdc9b588357c2831206ff3e",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "91b7a2b776d8254c602200b5e9b41fd3f7bfb42bafc83dc64807feef98e0792b",
         "mutant": "4af3c9140ba624d672502e1b46a8c1d8c8cfb4e652aa00b2bd71c696f3c197c4"
       }
     },
@@ -2156,9 +2156,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "2b5f907ec638ce9b4c42301f4fb9c11f806b3ea680d0cb726bc3ed95a81bb46d",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "34c6bf1497b9ca17ca279c220e47a7581db242ff7c2679fe461d60667a408e17",
         "mutant": "e59039166bdf3c9a843441f1b4611e30cf6e9cfca5318013e3cce78a8a182468"
       },
       "excludes": "Excludes accepting an embedded U+0000 in a PUBLISH Topic Name, a SUBSCRIBE Topic Filter, or an UNSUBSCRIBE Topic Filter."
@@ -2184,9 +2184,9 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
-        "witness": "6d02a2ccd8194469dafbe04d78541febe9aacd05dbfcb6b9bc51c8b8bda4c593",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "e7d4fb0fe2bdddb8d33d273b0dd459f110561d16adce16f5b222e6ca2899495e",
         "mutant": "b9232c1cceb644b29bff064a20c13baf541c357a878086f16ab6d797e361a92d"
       },
       "excludes": "Excludes accepting the malformed UTF-8 (0xFF, or a surrogate) or identifier-first QoS 1 PUBLISH and forwarding either tested ASCII or multibyte Topic Name anywhere other than the first length-prefixed field."
@@ -2213,9 +2213,9 @@
       },
       "excludes": "Excludes keeping an MQTT 3.1.1 connection open after a PUBLISH uses t/# or t/+ as its Topic Name.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "bae90b913b2d94569f8f4a5fbf7d080a16648da1f77d3e231e5feb66cc19dff2",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "271fe786afa4078dfe17a47940b3566c5072b6d5f0166f2c5257872ff0fe5a94",
         "mutant": "587fa4174572d51534a788aa635089e0f524cc4e91d0c58eb8e8a1e69994490f"
       }
     },
@@ -2241,9 +2241,9 @@
       },
       "excludes": "Excludes accepting any of the 15 invalid PUBREL flag values, reporting a reason other than 0x81 if a DISCONNECT is sent, or leaving the connection open.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "1063b42a1698455e162897c526f8b1e9343df2938bc10dee56c2e934aaecc4c6",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "faaad269528647a4f312e1583fd2f483fe30ae1e58fd882468fbe05cb3981028",
         "mutant": "8c5d102617e9f8ce3cae7537109feaf1f3d34b6beb2123796d73b2b9cc3d3af1"
       }
     },
@@ -2269,9 +2269,9 @@
       },
       "excludes": "Excludes keeping an MQTT 3.1.1 connection open after a PUBREL with fixed-header flags 0x0, 0x3, 0x6, 0xA, or 0xE.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "1b59594a2f18b18443f5992d88fd0a6043a8255dfef37681a03bf763aac6f15d",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "330622b9422d3ea542feeb4eee59ecc3815ef4b28a45834afa12f77a6f96bc94",
         "mutant": "00a387e9389b74d4b964f0f335b5f03fb2a2d11858de8d41f495b9ef6e626e13"
       }
     },
@@ -2297,9 +2297,9 @@
       },
       "excludes": "Excludes keeping an MQTT 3.1.1 connection open after a SUBSCRIBE with fixed-header flags 0x0, 0x3, 0x6, 0xA, or 0xE.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "13bc34a2125bc1b4134cfdfca480dc12f7c24689d8973f86c55bc22b11f1155f",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "c7b0367b383bd6d1f1ff601e7fc946f4f071fc3fdd665bff2322118d68d769f6",
         "mutant": "84c19514e879c04dc3ae54b9a430ce1aa43f416db6e2fe427a1f227c6688579e"
       }
     },
@@ -2325,9 +2325,9 @@
       },
       "excludes": "A broker that writes PUBREL with reserved flags 0000 during the outgoing QoS 2 exchange would fail this.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "ab02fc752b87d81e3f5b40db58b5d0d8f8645dfc5b0972cf8be14300aea29428",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "1a1f69600709de057f1a218052045596912913235f42e29887bd26f67286b69b",
         "mutant": "ebee51e86ff25509b60ef66233043f7cf227831b336031add5bd507aebb21fd5"
       },
       "reference": {
@@ -2359,9 +2359,9 @@
       },
       "excludes": "Excludes incorrect fixed-header flags on the nine server packet types observed in the MQTT 3.1.1 exchange.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "4b8bce31e840d3d64e496d1401770b0563798cf7b612925f11645ccd4efa4067",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "a1e908c9e5ea34d97e55997d8ad87ec55f2d13cd9596f3523954d2c0de7001a7",
         "mutant": "79f5f9b0d7a847525ffc529f71f6a1ac3ba4ae325e59ddb018bf055ea1aac822"
       }
     },
@@ -3648,9 +3648,9 @@
       },
       "excludes": "A broker that accepts QoS bits 11 as QoS 1 and acknowledges the PUBLISH would fail this.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "14437886561b3e8bcc4acf2e67fafc160bb268f78ca979ee829f1dccf774fe69",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "7ad52405f5a9563192a7213c55cce61e7b2c5ee66281235c5f9e3489f673fbc4",
         "mutant": "3cc2f74f3dca3c1dd0d349607a7c8e39706752abbb75d0343ae67f9c382bf588"
       }
     },
@@ -3676,9 +3676,9 @@
       },
       "excludes": "Excludes keeping an MQTT 3.1.1 connection open after a PUBLISH with both QoS bits set.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "d9b8e59696e889c3597f169e9e5806ee8d3720fa1dad3b797aaf784a59a37fc8",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "47ba093b1f45a46d2a8c839e59388000f2cda6638c02b79145169d9898a089e8",
         "mutant": "cfaae3cdd326c47ce711490444e9a11c8568f73fb7f494d3b7265092e3eb3a52"
       }
     },
@@ -3704,9 +3704,9 @@
       },
       "excludes": "Excludes accepting any invalid SUBSCRIBE flag nibble, reporting a reason other than 0x81 if a DISCONNECT is sent, or leaving the connection open.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "5c4ff11e7c52e5f034406204cbc6f212a0eab84a113d52c91d1df628532247fb",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "769b399d72f31dd09c26f8cd9754795b92bb0500d3f6a454053dc6dc029869c8",
         "mutant": "aebfe4c583cad0160d7170b7fe4f9883b3b395016d99731504a4039478d82b92"
       }
     },
@@ -3732,9 +3732,9 @@
       },
       "excludes": "Excludes accepting an MQTT 3.1.1 SUBSCRIBE with fixed-header flags 0x0, 0x3, 0x6, 0xA, or 0xE.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "4a61de9a453180607478f12afec453fd746823acd083f90ac94e35f55a148d30",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "3edbafd5f0ada3af80171876583de65b9e78e6178f4eeb027b945148b0c013e1",
         "mutant": "ceab359e871495b40a526f374a910390956af3a390ebe477237776a51ccb5754"
       }
     },
@@ -3760,9 +3760,9 @@
       },
       "excludes": "Excludes accepting any invalid UNSUBSCRIBE flag nibble, reporting a reason other than 0x81 if a DISCONNECT is sent, or leaving the connection open.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "4fe67350d6e7d6b48a0dc2319fced39e70082fa422ef0100550a231c437f162b",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "5c4a3c419f7ac3cd1bce99f8dbe13f42ff853ffe5426c9ad3069df9d39130267",
         "mutant": "7e94f8a2ede9a3d8dbb17cfd22bae94de8111c1ff16bc305c479e459e32d892c"
       }
     },
@@ -3788,9 +3788,9 @@
       },
       "excludes": "Excludes accepting an MQTT 3.1.1 UNSUBSCRIBE with fixed-header flags 0x0, 0x3, 0x6, 0xA, or 0xE.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "dcfa44e6848c1e7c35ed4da6b7017b5235b3627060d0097d61bf114bc6a14dd5",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "7c832b5f7440db9c4c438803d53d5ec0134ad6cbdcce607619696ac428cde830",
         "mutant": "fc786f7a5306e6d35ff8b157e23f3d95bfe11387edfde316a0fa160837e01ed4"
       }
     },
@@ -3816,9 +3816,9 @@
       },
       "excludes": "Excludes handling any nonzero AUTH flag nibble as an unsolicited well-formed AUTH: the zero-flag control yields 0x82, while every nonzero nibble must yield 0x81 followed by closure in this witness.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "f8a4ac52f1755e44f2b411fd2138f2dc19a6699f6396c9883c697d553dc16709",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "2e91694c177030aa0297cf150b2cc170bd5c67066d5d40f637ca24f6d795153f",
         "mutant": "0a0425472e3887cbca772b233a7890d02a11e59dac09194a4fa22a836f71884a"
       },
       "reference": {
@@ -3849,9 +3849,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, filters read as they are served",
-        "at": "bf3089a47",
-        "witness": "fbaed5691da646c45a9d66ad283585e0f12cc24f27340be95ad028f7ca8ea3cc",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "46c59b88e671a9938ecd354ee1e2764d3f46721709888a54626308ff70a50ffe",
         "mutant": "571b2bef8b147e11d2c1b747406114bce34a17baccaa6b46e8251b17a7f304e0"
       },
       "excludes": "Excludes answering SUBSCRIBE with SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
@@ -3877,9 +3877,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, filters read as they are served",
-        "at": "bf3089a47",
-        "witness": "8e93b1d0098eb736e4b104125f105d14ca2fb5c0e9a1363192377f371d6aac8b",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "708f3466dc3eef4c8ad0d124d56f8ae44f0253bd1c82fa268f51bfb88730bb89",
         "mutant": "53f2f3eee51f96011d0356049340669138d613e20d7be3a1cdea36a0bc9d3998"
       },
       "excludes": "Excludes answering UNSUBSCRIBE with UNSUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
@@ -3905,9 +3905,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, filters read as they are served",
-        "at": "bf3089a47",
-        "witness": "34cd7ddf462fa4f45692bfe98ac193252d29c19df54bc939e3d41d340cc8d626",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "d4fb8e84fa0c75dbff836f3b135b9cd6ec270da0e9e4112c56087fc5eff72214",
         "mutant": "ce96abce704714b6c6a87c2d3d04f63c43d988e064d391cf5943146eff9ac493"
       },
       "excludes": "Excludes keeping the connection open or returning a complete SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
@@ -3933,9 +3933,9 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, filters read as they are served",
-        "at": "bf3089a47",
-        "witness": "68ef4c06aebfc3e42bdb54f5dd9e2b3fc3626dbded1cf955c7e09a18add8a37a",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "5eb8e2705f833d48005d85db7d4974723b683ec9558daf0d742b50afda8e5c5e",
         "mutant": "b1095424f2e7943e2e66d818d3c94aaadd58cee061793463f4e2dc80dc32df21"
       },
       "excludes": "Excludes acknowledging an UNSUBSCRIBE with malformed UTF-8 (0xFF in its sole or second filter, or a surrogate in its sole one), or with a padding byte between two valid filters, while accepting the contiguous control."
@@ -3967,9 +3967,9 @@
         "note": "Mosquitto 2.1.4 answers a SUBSCRIBE without a filter with DISCONNECT 0x81; MQTT 5.0 3.8.3 calls it a Protocol Error (0x82)."
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
-        "witness": "15e9270c49590ff5cc8340c6fb2549c34bd91b974b377162fbf4bd433b152ab9",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "f109b462f5f420750e5518176645ed3c34de45552cd9e9a2e4d0db689882b908",
         "mutant": "9557e1223dc7b94baa8be04ef12eb2cbd7b299fc219d9958f5f01a1c32c54270"
       },
       "excludes": "Excludes accepting an empty SUBSCRIBE payload or supplying missing Subscription Options, while requiring a matching one-result SUBACK for one complete pair."
@@ -3996,9 +3996,9 @@
       },
       "excludes": "A broker that accepts an UNSUBSCRIBE containing its identifier and property length but zero filters and answers with UNSUBACK would fail this.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "378c4cead2cd2f7f6c9832583c04d2f13f20fc01fc13595c1da39b013a821318",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "1c7c1905f78589ac951e109088caa6ad99c15bf891450a8383578736dfab3330",
         "mutant": "18132b455d06c90ee4ae704917a9b62d336be00847491a78e0277987a0a98ccb"
       },
       "reference": {
@@ -4029,9 +4029,9 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
-        "witness": "1b723c3cb7189911545faa7f0459ef201ab1f300ad0bec4fa41dee265069730b",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "3ae02989df5af7d91944025eae52b4e41ac80cda1a8c3dfef3f71f2b91223109",
         "mutant": "a4127f618441af4b247566120bc98925ce423c561f09bf331840baa779e0068c"
       },
       "excludes": "Excludes accepting an empty SUBSCRIBE payload or a lone filter missing its requested QoS, while accepting the same filter with its QoS byte present."
@@ -4058,9 +4058,9 @@
       },
       "excludes": "A broker that accepts an identifier-only level-4 UNSUBSCRIBE and acknowledges it would fail this.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "c63d3e30521b629064244846484c23300220632f520d5c6a8d73f72734ea7956",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "69fcd4cb1ce84c431166d011bde20c10e47d15f0d38a1ce6a07ee4e5f0314b13",
         "mutant": "11edff23dc08fb3ae24fee62ce2d274bcf6f4a280c898c8a60b4f87d5eb1a6b8"
       }
     },
@@ -4086,9 +4086,9 @@
       },
       "excludes": "Excludes granting an MQTT 5 shared subscription with the No Local bit set.",
       "reviewed": {
-        "by": "independent review, filters read as they are served",
-        "at": "bf3089a47",
-        "witness": "5b64236e1a59f73f5cf80c7ad4d9eeee639497bf9bd578f5054aafae3e92108a",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "4ab1b317d499332d875a3c1c1b76e0492478e54aab1181ac739b620b4d66a6ea",
         "mutant": "3ab05bec6ec7accfebaa4e0c272de1d91ce778624b4260a4a8983b36b494745d"
       }
     },
@@ -4119,9 +4119,9 @@
         "note": "Mosquitto 2.1.4 refuses the filter with DISCONNECT 0x81 (Malformed Packet); the witness also pins the reason to 0x82 (Protocol Error) or a bare close. The statement names no reason code; the 0x81/0x82 boundary for a misplaced wildcard is a reading (MQTT 5.0 1.2), which this witness fixes."
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "648067393199e3b78fe4a803c20564238b233464ec882b13fe07a60b0f0ef491",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "3170fb68e95dfdf4269c77aa520d8ca383350c510c0c756ec4d5dda42d9ecd14",
         "mutant": "36ce81ffa2867997bd2c584e4123d8611f91226f070fb5157893f83881fa31cf"
       },
       "excludes": "Excludes accepting # attached to preceding text, followed by text in the same level, or followed by another level, while granting # and a/#."
@@ -4148,9 +4148,9 @@
       },
       "excludes": "Excludes granting an MQTT 5 Topic Filter in which + shares its first, middle, or last level with another character.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "3648d333eb8887d4b852444cf6ece4c7f1daaab46bfb58fd08cf2d9f29dd1372",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "cdb7343e80ae0e0b13b066be93f7e29b7692616e1affd15118b6214311c1f791",
         "mutant": "5f6fe88605a307a74d2dc2e9f6a225bf5c2b88b032e826a3d65c351774521c1c"
       },
       "reference": {
@@ -4181,9 +4181,9 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "e35a4757ada0ca1da86f373e4ec2d8fb3dc391f6a210a894fea0374478ad573b",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "7c41788e483c540f44a7b2eed17fc4eb76993ad8b821fb575ed0f63ab4d0a2ca",
         "mutant": "a78d9f2783ff3d572d141a9ae26f4581bebedf68a9ff2b12a7ab02242ace7a51"
       },
       "excludes": "Excludes returning SUBACK or keeping the connection open for the six misplaced # filters, including #x and a/#x, while granting # and a/#."
@@ -4210,9 +4210,9 @@
       },
       "excludes": "Excludes granting an MQTT 3.1.1 Topic Filter in which + shares its first, middle, or last level with another character.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "37087d195b08c451c179aa28337e8989263dd683da1d85e269c0de2d6e1ab1cf",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "84a8ee55870eed821be6b518b54e8743a35cda28dec48bca1f66d5e8807de718",
         "mutant": "6835ba431008be2523a2b885ffa9b8ebc848c0575cf6d25e799697c04c6ffd34"
       }
     },
@@ -4243,9 +4243,9 @@
         "note": "The guard reads this profile's refusal of shared subscriptions (0x9E); Mosquitto 2.1.4 supports them and grants `$share/g/t`, so the wildcard share names are not compared."
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "cfaed5d80042e4c4714f6a16fbba47286a59bb5831295c717ce7db076d3f10a5",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "6de583baa2c39be4f0bea349d776bcb743a3a59c0c0c944b43d24d19a11593fb",
         "mutant": "2820945dcfc54e08c44a980a2691181388442036630e25f0189a1eb6c5201abb"
       },
       "excludes": "Excludes classifying a wildcard ShareName, missing separator, empty suffix, or malformed a/#/b suffix as a well-formed shared subscription."
@@ -4277,9 +4277,9 @@
         "note": "Mosquitto 2.1.4 grants `$share//t` (SUBACK 0x01): an empty ShareName, which the statement forbids."
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "194eaf0fb4f3ef5c9d415412bf75b6055dcb312281605614cd60520e58a8d971",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "18a10249a0ec9d07b779a8a75ffde077db3e41b394a0784c26b7419e900270b1",
         "mutant": "57155da85359591cdd60eb5413f86601cd3e3af37e3067eb9b9a0915f6929482"
       },
       "excludes": "Excludes accepting an empty ShareName, treating the one-character g as malformed, or interpreting $Share/ as the shared-subscription prefix."
@@ -4305,9 +4305,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "0f0b343ceffe9cb84fa0c3fc6a8ebbb26579842e1f95a7763d9fab58dd9944bd",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "5e174569624750ab1277b25d2156609dc49d90d889c1b9b96db311396bca35ab",
         "mutant": "b8543934d565347e96d4a7f53544894e878c791875a669a96b9d62e18382aac1"
       },
       "excludes": "Excludes accepting a SUBSCRIBE User Property containing either 0xFF or embedded U+0000 in its name or value, with the other string valid."
@@ -8676,9 +8676,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "8f7a70ab621365782853bfa16d52995ada2674c05c9e1c1f4e6f8eb152d7920f",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "ade307c288d36e1d08cdd70d7dbd901ccd1fd0bfdc4f0718950f571a3b527f75",
         "mutant": "6c716754c7e2dce6343cc8c7d3547d929e07719edecf8e71a0bc9d865e8a300a"
       },
       "excludes": "Excludes keeping the connection open or returning a complete acknowledgement for an embedded U+0000 in a PUBLISH Topic Name or a SUBSCRIBE or UNSUBSCRIBE Topic Filter."
@@ -8705,9 +8705,9 @@
       },
       "excludes": "A broker that accepts and answers a PINGREQ whose zero Remaining Length uses two bytes, or a QoS 1 PUBLISH whose Remaining Length 127 uses two bytes or 128 three, would fail this.",
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
-        "witness": "efa1931707733092fab2847d5138ab05553c4dacd8a4f79a7b697d7ef5805fc9",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "6317c57fbc559d4da1d3fe7b67e48bef93fdad951b0ee7a85f951e7325980264",
         "mutant": "64976ea1d99e90f2bcc1fcb70e79130dca7d236cb8049c9a4f01ec0494a92e1d"
       }
     },
@@ -8733,9 +8733,9 @@
       },
       "excludes": "A broker that accepts and acknowledges a QoS 1 PUBLISH whose Property Length 0 or 127 uses two bytes, or 128 three, would fail this.",
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
-        "witness": "c7357a41b87ff1af5f1f384e495a1401710181a5e209f166c6d111802e738cfa",
+        "by": "independent review, topic names beside filters",
+        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "witness": "da8278ec94e733e0e7725094b3f9df404e920c805dfd7b0e35014ab5cab8a634",
         "mutant": "8c91b7b7c1eee0be20666980f865d1c461c7fc695dab5a2f136111c902ff1b05"
       }
     },
