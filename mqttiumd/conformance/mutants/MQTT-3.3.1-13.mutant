@@ -1,3 +1,17 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
+index f1fe860bc2d4577b3dc21e558bc2c393158a8d7e..f1db4ba9dae66a1bde89b1c9be9b80c3273e966e 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
+@@ -525,7 +525,8 @@ impl Owner {
+                         generation,
+                     },
+                     qos: target.qos,
+-                    retain: retain && target.rap,
++                    // MUTANT MQTT-3.3.1-13: the same for a message in memory.
++                    retain: retain && false,
+                 });
+             }
+             false
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
 index f609d6529..76306a715 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs

@@ -527,33 +527,45 @@ fn a_content_type_is_forwarded_unaltered_to_a_live_subscriber() {
 
 #[test]
 fn retain_as_published_decides_the_forwarded_retain_flag() {
-    let broker = Broker::start();
-    let mut subscriber = connected(&broker, V5, b"rap-sub");
-    // QoS 1, Retain As Published 0 on rap/0 and 1 on rap/1.
-    subscribe(&mut subscriber, V5, &[(b"rap/0", 0x01), (b"rap/1", 0x09)]);
-    let mut publisher = connected(&broker, V5, b"rap-pub");
-    publish(&mut publisher, V5, 5, b"rap/0", true, &[]);
-    publish(&mut publisher, V5, 6, b"rap/0", false, &[]);
-    publish(&mut publisher, V5, 7, b"rap/1", true, &[]);
-    publish(&mut publisher, V5, 8, b"rap/1", false, &[]);
-    let reads: Vec<_> = (0..4).map(|_| forwarded(&mut subscriber, V5)).collect();
-    let retain = |topic: &[u8]| -> Vec<bool> {
-        reads
-            .iter()
-            .filter(|read| read.topic == topic)
-            .map(|read| read.first & 1 == 1)
-            .collect()
-    };
-    assert_eq!(
-        retain(b"rap/0"),
-        [false, false],
-        "conformance-assert: rap0-retain-cleared ({reads:02x?})"
-    );
-    assert_eq!(
-        retain(b"rap/1"),
-        [true, false],
-        "conformance-assert: rap1-retain-as-published ({reads:02x?})"
-    );
+    // A session that ends with its connection has its messages in memory, one
+    // that is kept has them in the store.
+    for session in [&[][..], &[0x11, 0, 0, 1, 44]] {
+        let broker = Broker::start();
+        let mut subscriber = Client::open(&broker);
+        let mut connect = connect_body(V5, 0x02, b"rap-sub", &[]);
+        // Its properties, none until here, follow the ten bytes of the start.
+        connect.splice(10..11, [&[session.len() as u8], session].concat());
+        subscriber.send(&packet(0x10, &connect));
+        assert!(
+            is_success(&subscriber.read()),
+            "conformance-guard: connected"
+        );
+        // QoS 1, Retain As Published 0 on rap/0 and 1 on rap/1.
+        subscribe(&mut subscriber, V5, &[(b"rap/0", 0x01), (b"rap/1", 0x09)]);
+        let mut publisher = connected(&broker, V5, b"rap-pub");
+        publish(&mut publisher, V5, 5, b"rap/0", true, &[]);
+        publish(&mut publisher, V5, 6, b"rap/0", false, &[]);
+        publish(&mut publisher, V5, 7, b"rap/1", true, &[]);
+        publish(&mut publisher, V5, 8, b"rap/1", false, &[]);
+        let reads: Vec<_> = (0..4).map(|_| forwarded(&mut subscriber, V5)).collect();
+        let retain = |topic: &[u8]| -> Vec<bool> {
+            reads
+                .iter()
+                .filter(|read| read.topic == topic)
+                .map(|read| read.first & 1 == 1)
+                .collect()
+        };
+        assert_eq!(
+            retain(b"rap/0"),
+            [false, false],
+            "conformance-assert: rap0-retain-cleared ({reads:02x?})"
+        );
+        assert_eq!(
+            retain(b"rap/1"),
+            [true, false],
+            "conformance-assert: rap1-retain-as-published ({reads:02x?})"
+        );
+    }
 }
 
 #[test]

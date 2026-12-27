@@ -1,3 +1,16 @@
+diff --git a/mqttiumd/crates/mqttiumd-contract/src/window.rs b/mqttiumd/crates/mqttiumd-contract/src/window.rs
+index 9d0a9a6a7d706adac6abfc272a5fd6729ec881d3..9860b3827a81d32c46b6bf0bd488572ce767b5fc 100644
+--- a/mqttiumd/crates/mqttiumd-contract/src/window.rs
++++ b/mqttiumd/crates/mqttiumd-contract/src/window.rs
+@@ -120,7 +120,7 @@ impl Exchanges {
+     /// The lowest identifier that is free, for one message more. `None` when
+     /// the client holds all that it takes.
+     pub fn take(&mut self, exactly_once: bool) -> Option<OutboundPacketId> {
+-        let id = self.sent.first_free().filter(|id| id.get() <= self.size)?;
++        let id = self.sent.first_free().filter(|id| id.get() <= self.size.saturating_add(1))?; // MUTANT MQTT-4.9.0-2
+         self.sent.set(id, true);
+         self.exact.set(id, exactly_once);
+         self.released.set(id, false);
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 index a7157761c..1bf0fc55d 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs

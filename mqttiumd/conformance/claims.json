@@ -519,12 +519,12 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-25-sent.mutant"
       },
-      "mutant_does": "A PUBLISH above the client's Maximum Packet Size is emitted: the core's size test and the writer's are both lifted",
+      "mutant_does": "A PUBLISH above the client's Maximum Packet Size is emitted: the core's size test and the writer's are both lifted, and so is that of the messages in memory",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes sending a PUBLISH one byte over a cap of 128 or 300 bytes, or one of three times the cap, with an exact-fit delivery before them and a fitting QoS 1 delivery afterward.",
+      "excludes": "Excludes sending a PUBLISH one byte over a cap of 128 or 300 bytes, or one of three times the cap, with an exact-fit delivery before them and a fitting QoS 1 delivery afterward, to a session that ends with its connection and to one that is kept.",
       "reviewed": {
         "by": "independent review, wills corrections",
         "at": "3f8aea755",

@@ -1,3 +1,17 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
+index f1fe860bc2d4577b3dc21e558bc2c393158a8d7e..09c62d1352d5eb80d494cef12328cca9afd9a340 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
+@@ -513,7 +513,8 @@ impl Owner {
+             let Some((generation, line)) = row.connection.and_then(line) else {
+                 return false;
+             };
+-            if size > line.maximum_packet_size {
++            // MUTANT MQTT-3.1.2-25 (sent): the same for a message in memory.
++            if size > line.maximum_packet_size && size == 0 {
+                 let reason = DeliveryDiscardReason::PacketTooLarge;
+                 lose(draft, session, LineLoss::Discarded(reason));
+             } else if line.is_full() {
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 index 5758ff2b3..1a23166c3 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs

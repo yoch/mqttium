@@ -1,17 +1,17 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 3cef313a0..7c310c328 100644
+index c98574db390cd5a4b10d33f8836bc3ab12f585c1..6eaa67553dd39f00f4a6d1982d4ef9526be42885 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -979,6 +979,8 @@ struct Slot {
-     /// is in `slot_by_key` no more, and only waits for the answer of the store,
-     /// which it tells nobody.
-     replaced: bool,
+@@ -1018,6 +1018,8 @@ struct Slot {
+     /// The store has nothing of it (`Owner::plan_given`): its end needs no
+     /// command either.
+     in_memory: bool,
 +    /// MUTANT MQTT-4.3.3-13: original message expiry recorded for this exchange.
 +    expiry: Option<MessageExpiry>,
  }
  
  impl Slot {
-@@ -5705,7 +5707,19 @@ impl Owner {
+@@ -5642,7 +5644,19 @@ impl Owner {
                          }
                      }
                      Some(frame) => {
@@ -32,7 +32,7 @@ index 3cef313a0..7c310c328 100644
                          Change::End {
                              slot: index,
                              finished,
-@@ -6493,13 +6507,13 @@ impl Owner {
+@@ -6381,13 +6395,13 @@ impl Owner {
                  let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                  let op = in_flight.operation;
                  let Some(Input::Packet {
@@ -48,19 +48,31 @@ index 3cef313a0..7c310c328 100644
                  // Committed, it ends the older ones of its topic.
                  if retain {
                      self.pubsub.retained.admitted_behind(&in_flight, &topic);
-@@ -6523,6 +6537,7 @@ impl Owner {
+@@ -6411,6 +6425,7 @@ impl Owner {
                      retired: false,
                      digest,
                      replaced: false,
 +                    expiry,
+                     in_memory: false,
                  })?;
                  let Unclaimed { read, kept } =
-                     unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
-@@ -7058,6 +7073,7 @@ impl Owner {
+@@ -6946,6 +6961,7 @@ impl Owner {
+                     state: SlotState::AwaitPubrel,
                      retired: false,
                      digest: Some(*digest),
-                     replaced: false,
 +                    expiry: None,
+                     replaced: false,
+                     in_memory: false,
                  })?;
-             }
-             // What an older epoch established about its operations
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
+index f1fe860bc2d4577b3dc21e558bc2c393158a8d7e..a01405f6b378dea2b5f84d4faaf79fac4b8ff62a 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
+@@ -793,6 +793,7 @@ impl Owner {
+             digest,
+             replaced: false,
+             in_memory: true,
++            expiry: None,
+         })?;
+         self.lines.enters(given.bytes);
+         self.apply_live(given.live)?;

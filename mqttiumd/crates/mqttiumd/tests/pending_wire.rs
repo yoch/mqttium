@@ -1319,12 +1319,24 @@ fn a_session_whose_expiry_passed_is_discarded() {
     }
 }
 
+/// The properties of a CONNECT for a session that ends with its connection,
+/// whose messages are in memory, and for one that is kept, whose messages are
+/// in the store.
+fn sessions() -> [&'static [u8]; 2] {
+    [&[], &[0x11, 0, 0, 1, 44]]
+}
+
 /// A subscriber of Receive Maximum `maximum`, subscribed to `rm/t` at QoS 2
 /// and `rm/marker` at QoS 0.
-fn receive_maximum_subscriber(broker: &Broker, maximum: u16, client_id: &[u8]) -> Client {
+fn receive_maximum_subscriber(
+    broker: &Broker,
+    maximum: u16,
+    client_id: &[u8],
+    session: &[u8],
+) -> Client {
     let mut subscriber = Client::open(broker);
-    let mut properties = vec![0x21];
-    properties.extend_from_slice(&maximum.to_be_bytes());
+    let mut properties = [&[0x21][..], session].concat();
+    properties.splice(1..1, maximum.to_be_bytes());
     subscriber.send(&connect_v5(0x02, &properties, client_id));
     assert!(
         is_success(&subscriber.read()),
@@ -1341,9 +1353,13 @@ fn receive_maximum_subscriber(broker: &Broker, maximum: u16, client_id: &[u8]) -
 /// answering none (a QoS 1 or 2 delivery may follow a marker sent after
 /// it). Once it completes those exchanges, every other publication must
 /// follow: the deliveries held were held, not lost.
-fn within_receive_maximum(maximum: u16, publications: &[u8], client_id: &[u8]) -> usize {
+fn within_receive_maximum(maximum: u16, publications: &[u8], client_id: &[u8]) -> [usize; 2] {
+    sessions().map(|session| within_maximum_of(session, maximum, publications, client_id))
+}
+
+fn within_maximum_of(session: &[u8], maximum: u16, publications: &[u8], client_id: &[u8]) -> usize {
     let broker = Broker::start();
-    let mut subscriber = receive_maximum_subscriber(&broker, maximum, client_id);
+    let mut subscriber = receive_maximum_subscriber(&broker, maximum, client_id, session);
     let mut publisher = connected(&broker, V5, b"rm-publisher");
     for (id, qos) in (1..).zip(publications) {
         publish_at(&mut publisher, *qos, id, b"rm/t", b"q");
@@ -1388,9 +1404,14 @@ fn within_receive_maximum(maximum: u16, publications: &[u8], client_id: &[u8]) -
 /// PUBCOMPs were sent.
 #[test]
 fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
-    for (maximum, completed) in [(1u16, 0usize), (2, 1)] {
+    for (maximum, completed, session) in [
+        (1u16, 0usize, sessions()[0]),
+        (2, 1, sessions()[0]),
+        (1, 0, sessions()[1]),
+        (2, 1, sessions()[1]),
+    ] {
         let broker = Broker::start();
-        let mut subscriber = receive_maximum_subscriber(&broker, maximum, b"rm-qos2");
+        let mut subscriber = receive_maximum_subscriber(&broker, maximum, b"rm-qos2", session);
         let mut publisher = connected(&broker, V5, b"rm-qos2-publisher");
         for id in 1..=maximum + 2 {
             publish_completed(&mut publisher, id, b"rm/t", b"q");
@@ -1450,13 +1471,19 @@ fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
 /// Maximum, and a following short message arrives.
 #[test]
 fn a_too_large_delivery_is_discarded_as_if_completed() {
-    for (maximum, exact_fit) in [(128u16, 117), (300, 288)] {
+    for (maximum, exact_fit, session) in [
+        (128u16, 117, sessions()[0]),
+        (300, 288, sessions()[0]),
+        (128, 117, sessions()[1]),
+        (300, 288, sessions()[1]),
+    ] {
         let broker = Broker::start();
         let mut subscriber = Client::open(&broker);
         let [high, low] = maximum.to_be_bytes();
+        let limits = [0x21, 0, 1, 0x27, 0, 0, high, low];
         subscriber.send(&connect_v5(
             0x02,
-            &[0x21, 0, 1, 0x27, 0, 0, high, low],
+            &[&limits, session].concat(),
             b"too-large",
         ));
         assert!(
@@ -1539,18 +1566,24 @@ fn unacknowledged_publishes_stay_within_the_receive_maximum() {
     for publications in [[1, 2], [2, 1]] {
         let count = within_receive_maximum(1, &publications, b"rm-one");
         assert!(
-            count == 1,
-            "conformance-assert: within-receive-maximum ({count} of QoS {publications:?} sent unanswered, maximum 1)"
+            count == [1, 1],
+            "conformance-assert: within-receive-maximum ({count:?} of QoS {publications:?} sent unanswered, maximum 1)"
         );
     }
     // At the maximum of 2, one delivery of each QoS fills the window. A
     // negative PUBREC (tested at the 0x80 boundary and at 0x97) ends the
     // QoS 2 exchange alone: while the QoS 1 delivery stays unanswered, one
     // of the two publications queued may follow, not both.
-    for reason in [0x80u8, 0x97u8] {
+    for (reason, session) in [
+        (0x80u8, sessions()[0]),
+        (0x97, sessions()[0]),
+        (0x80, sessions()[1]),
+        (0x97, sessions()[1]),
+    ] {
         let broker = Broker::start();
         let subscriber_id = format!("rm-negative-{reason:02x}");
-        let mut subscriber = receive_maximum_subscriber(&broker, 2, subscriber_id.as_bytes());
+        let mut subscriber =
+            receive_maximum_subscriber(&broker, 2, subscriber_id.as_bytes(), session);
         let mut publisher = connected(&broker, V5, b"rm-publisher");
         for (id, qos) in (1..).zip([1, 2, 1, 2]) {
             publish_at(&mut publisher, qos, id, b"rm/t", b"q");
@@ -1602,8 +1635,8 @@ fn the_initial_send_quota_does_not_exceed_the_receive_maximum() {
     for (maximum, publications) in [(1, &[1, 2][..]), (2, &[1, 2, 1])] {
         let count = within_receive_maximum(maximum, publications, b"rm-quota");
         assert!(
-            (1..=usize::from(maximum)).contains(&count),
-            "conformance-assert: initial-quota-within-receive-maximum ({count} of QoS {publications:?} sent unanswered, maximum {maximum})"
+            (count.iter()).all(|count| (1..=usize::from(maximum)).contains(count)),
+            "conformance-assert: initial-quota-within-receive-maximum ({count:?} of QoS {publications:?} sent unanswered, maximum {maximum})"
         );
     }
 }
@@ -1616,8 +1649,8 @@ fn a_send_quota_at_zero_sends_no_qos1_publish() {
     for publications in [&[1, 1][..], &[1, 2], &[2, 1, 2], &[2, 2]] {
         let count = within_receive_maximum(1, publications, b"rm-zero");
         assert!(
-            count == 1,
-            "conformance-assert: quota-zero-stops ({count} of QoS {publications:?} sent with one unanswered, maximum 1)"
+            count == [1, 1],
+            "conformance-assert: quota-zero-stops ({count:?} of QoS {publications:?} sent with one unanswered, maximum 1)"
         );
     }
 }

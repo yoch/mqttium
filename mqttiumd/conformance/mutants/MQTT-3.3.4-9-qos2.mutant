@@ -1,3 +1,16 @@
+diff --git a/mqttiumd/crates/mqttiumd-contract/src/window.rs b/mqttiumd/crates/mqttiumd-contract/src/window.rs
+index 9d0a9a6a7d706adac6abfc272a5fd6729ec881d3..64d402e02aa57caf6d5453e3c3b8d84a6297df7d 100644
+--- a/mqttiumd/crates/mqttiumd-contract/src/window.rs
++++ b/mqttiumd/crates/mqttiumd-contract/src/window.rs
+@@ -148,6 +148,8 @@ impl Exchanges {
+             Acknowledged::Ignored
+         } else if said == Acknowledgement::Pubrec && reason < 0x80 {
+             self.released.set(id, true);
++            // MUTANT MQTT-3.3.4-9 (qos2): the same for a message in memory.
++            self.size = self.size.saturating_add(1);
+             Acknowledged::Release
+         } else {
+             self.give_back(id);
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 index fadce19f..55c01059 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs

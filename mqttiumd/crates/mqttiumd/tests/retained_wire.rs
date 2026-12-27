@@ -1347,25 +1347,32 @@ fn a_first_qos2_delivery_has_dup_0() {
 
 #[test]
 fn a_legacy_live_delivery_has_retain_0() {
-    let broker = Broker::start();
-    let mut subscriber = connected(&broker, V311, b"live-subscriber");
-    subscribe(&mut subscriber, V311, 1, b"r/l", 1, 1);
-    let mut publisher = connected(&broker, V311, b"live-publisher");
-    publish(&mut publisher, V311, 1, b"r/l", 1, true, b"retained-live");
-    publish(&mut publisher, V311, 2, b"r/l", 1, false, b"plain-live");
-    let reads = [
-        forwarded(&mut subscriber, V311),
-        forwarded(&mut subscriber, V311),
-    ]
-    .map(|read| (read.first, read.payload));
-    assert_eq!(
-        reads,
-        [
-            (0x32, b"retained-live".to_vec()),
-            (0x32, b"plain-live".to_vec())
-        ],
-        "conformance-assert: legacy-live-retain-0 ({reads:02x?})"
-    );
+    // From memory, then from the store.
+    for kept in [false, true] {
+        let broker = Broker::start();
+        let mut subscriber = if kept {
+            persistent(&broker, V311, b"live-subscriber").0
+        } else {
+            connected(&broker, V311, b"live-subscriber")
+        };
+        subscribe(&mut subscriber, V311, 1, b"r/l", 1, 1);
+        let mut publisher = connected(&broker, V311, b"live-publisher");
+        publish(&mut publisher, V311, 1, b"r/l", 1, true, b"retained-live");
+        publish(&mut publisher, V311, 2, b"r/l", 1, false, b"plain-live");
+        let reads = [
+            forwarded(&mut subscriber, V311),
+            forwarded(&mut subscriber, V311),
+        ]
+        .map(|read| (read.first, read.payload));
+        assert_eq!(
+            reads,
+            [
+                (0x32, b"retained-live".to_vec()),
+                (0x32, b"plain-live".to_vec())
+            ],
+            "conformance-assert: legacy-live-retain-0 ({reads:02x?})"
+        );
+    }
 }
 
 /// A QoS 1 PUBLISH received with `incoming_dup`, forwarded to a subscriber
