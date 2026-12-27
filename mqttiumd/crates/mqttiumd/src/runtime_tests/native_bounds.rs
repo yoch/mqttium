@@ -531,11 +531,14 @@ fn late_connections_lose_their_room_on_a_full_broker_only() {
 /// listeners `flooded`, and the next one is always there. A client of the
 /// plain listener comes: how many of those silent ones are taken before it.
 fn taken_before_a_plain_client(flooded: &[u16]) -> usize {
-    let mut before = 0;
+    let mut before = None;
     with_runtime(128, |runtime, directory| {
         // A client is late after a quarter of a second.
         twelve_rooms(runtime, directory, Duration::from_secs(2));
         let clients = &mut Vec::new();
+        let (lanes, _senders): (Vec<_>, Vec<_>) = (flooded.iter())
+            .map(|&listener| accepted_on(listener, 8, clients))
+            .unzip();
         for _ in flooded.len()..12 {
             assert!(taken_at_once(runtime, clients, 2));
         }
@@ -544,22 +547,20 @@ fn taken_before_a_plain_client(flooded: &[u16]) -> usize {
         }
         let first = runtime.generation;
         assert!(!taken_at_once(runtime, clients, 2));
+        let cancel = AtomicBool::new(false);
         let deadline = Instant::now() + PATIENCE;
-        while runtime.accept_waits(crate::security::ListenerId(2)) {
-            for &listener in flooded {
-                if !runtime.accept_waits(crate::security::ListenerId(listener)) {
-                    taken_at_once(runtime, clients, listener);
-                }
-            }
+        while before.is_none() {
+            assert!(Instant::now() < deadline, "never served");
             pump(runtime);
-            runtime.accept_newcomers().unwrap();
-            before = usize::try_from(runtime.generation.get() - first.get()).unwrap();
-            assert!(before <= 8 && Instant::now() < deadline, "never served");
+            start::accept_some(runtime, &lanes, &cancel).unwrap();
+            let plain = |(at, peer): (&ConnectionGeneration, &Peer)| {
+                (*at > first && peer.listener.0 == 2).then(|| at.get() - first.get() - 1)
+            };
+            before = runtime.peers.iter().find_map(plain);
             thread::sleep(Duration::from_millis(1));
         }
     });
-    // It is the last of those counted.
-    before - 1
+    usize::try_from(before.expect("the plain client is served")).unwrap()
 }
 
 /// The room of a late connection goes to the newcomer it was taken for: a

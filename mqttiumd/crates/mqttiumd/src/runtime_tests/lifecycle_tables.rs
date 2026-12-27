@@ -119,10 +119,13 @@ pub(super) fn group(runtime: &mut Runtime<'_>) -> bool {
         runtime.dispatch().unwrap();
         runtime.writer_results().unwrap();
         if runtime.lifecycle_inflight.is_empty()
-            && runtime.owner.outbox_is_empty()
             && runtime.will_connects.values().all(|w| !w.awaiting)
         {
-            break;
+            if runtime.owner.outbox_is_empty() {
+                break;
+            }
+            // What is left there may wait for the room of answers not applied.
+            runtime.drain_inputs().unwrap();
         }
         assert!(Instant::now() < deadline, "an answer did not come");
         thread::sleep(Duration::from_millis(1));
