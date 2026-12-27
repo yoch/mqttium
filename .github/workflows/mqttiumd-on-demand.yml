@@ -103,6 +103,9 @@ jobs:
       - name: Install the oracle
         if: env.BENCH == 'true'
         run: python -m pip install --disable-pip-version-check -r tests/oracle/requirements.txt
+      # The tests of the time across a restart give their broker another clock.
+      - name: Allow time namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run cargo
         env:
           ACTION: ${{ inputs.action }}
