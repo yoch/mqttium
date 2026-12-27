@@ -6,6 +6,7 @@ use crate::contract::access::AccessCheck;
 use crate::contract::live::{LivePlace, RECEIVER_BYTES};
 use crate::contract::pubsub::DeliveryDiscardReason;
 use crate::owner::lines::AHEAD;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod shortage;
 
@@ -203,6 +204,55 @@ fn a_message_without_a_command_waits_behind_one_that_has_one() {
     }
     assert_eq!(taken(&flow), 0);
     assert!(flow.world.owner.qos0_queues.is_settled());
+}
+
+/// Counts the rights to read that are asked: one for each receiver selected.
+#[derive(Default)]
+struct Asked(AtomicUsize);
+
+impl AccessCheck for Asked {
+    fn can_read(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+        true
+    }
+    fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+}
+
+/// While the store has all the messages that it may have, one that needs no
+/// command goes. One that needs one waits, for one selection of its receivers
+/// however often it is tried again.
+#[test]
+fn a_message_without_a_command_does_not_wait_for_the_store() {
+    let mut flow = readers(ROOM);
+    flow.world.owner.set_messages_in_flight(1);
+    let asked = std::sync::Arc::new(Asked::default());
+    flow.world
+        .owner
+        .set_access(std::sync::Arc::<Asked>::clone(&asked));
+    assert!(flow.publish(Qos::AtLeastOnce, TOPIC, b"value"));
+    assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"apart"));
+    assert!(!flow.send(Qos::ExactlyOnce, false, ASKED, b"its exchange"));
+    in_memory(&mut flow, 1, CONN);
+    let kept = SessionId::new(3);
+    let &index = flow.world.owner.session_by_id.get(&kept).expect("open");
+    flow.world.owner.sessions.as_mut_slice()[index].in_memory = false;
+    let (order, packets) = (flow.order, flow.packets);
+    let tried = |flow: &mut Flow| {
+        (flow.order, flow.packets) = (order, packets);
+        let before = asked.0.load(Ordering::Relaxed);
+        let goes = flow.send(Qos::AtLeastOnce, false, TOPIC, b"for one that is kept");
+        (goes, asked.0.load(Ordering::Relaxed) - before)
+    };
+    assert_eq!(tried(&mut flow), (false, 2));
+    assert_eq!(tried(&mut flow), (false, 0));
+    flow.commit();
+    assert_eq!(tried(&mut flow), (true, 2));
+    assert_eq!(flow.lane.len(), 1);
 }
 
 /// Its publisher goes meanwhile: what was accepted reaches the readers.

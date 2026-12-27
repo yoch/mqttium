@@ -1507,6 +1507,8 @@ struct Draft {
     page_refused: bool,
     /// Whether only the subscription changes in flight hold it.
     changes_awaited: bool,
+    /// Whether only the messages at the store hold it (`Owner::message_goes`).
+    message_held: bool,
     /// What the step does to the queues of the QoS 0 receivers.
     qos0_queues: Option<alloc::boxed::Box<qos0_queue::Step>>,
     /// What it does to the messages of the sessions in memory.
@@ -1577,6 +1579,7 @@ impl Draft {
         self.effects.pubrel = None;
         self.page_refused = false;
         self.changes_awaited = false;
+        self.message_held = false;
     }
 
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
@@ -1768,6 +1771,9 @@ pub struct Owner {
     /// How many messages may be with the store at once
     /// (`Owner::set_messages_in_flight`).
     messages_most: usize,
+    /// The last PUBLISH that was refused a place there: it asks for one before
+    /// its receivers are selected again.
+    message_held: Option<(ConnectionGeneration, u64)>,
     /// Set when the last applied `Input::ObservedPuback` did not match a live
     /// delivery on the connection, so the runtime can emit `puback_ignored`
     /// without a redundant pre-step `puback_target` lookup.
@@ -2119,6 +2125,7 @@ impl Owner {
             unanswered_slots: 0,
             unanswered_admissions: 0,
             messages_most: usize::MAX,
+            message_held: None,
             last_observed_puback_ignored: false,
             last_step_may_unblock_work: true,
             last_step_absorbed: false,
@@ -3239,6 +3246,7 @@ impl Owner {
             queue_planned: None,
             page_refused: false,
             changes_awaited: false,
+            message_held: false,
             qos0_queues: None,
             lines: None,
         }
@@ -3372,6 +3380,15 @@ impl Owner {
                 self.last_step_page_refused = draft.page_refused;
                 if draft.changes_awaited {
                     self.close_changes();
+                }
+                if draft.message_held
+                    && let &Input::Packet {
+                        connection,
+                        ingress_order,
+                        ..
+                    } = input
+                {
+                    self.message_held = Some((connection, ingress_order));
                 }
                 return (stopped(*stop), 0);
             }
@@ -4566,11 +4583,23 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
-        if !self.message_goes() {
-            return Err(pubsub::blocked());
-        }
         let (qos, packet_id) = (*qos, *packet_id);
         let (connection, _) = publish_origin;
+        let source = &self.sessions.as_slice()[session];
+        // Nobody could find its exchange again after a restart, whoever its
+        // receivers are.
+        let light = self.lines.is_on() && !*retain && (qos == Qos::AtLeastOnce || source.in_memory);
+        let place = |draft: &mut Draft| {
+            draft.message_held = !self.message_goes();
+            if draft.message_held {
+                Err(pubsub::blocked())
+            } else {
+                Ok(())
+            }
+        };
+        if !light || self.message_held == Some(publish_origin) {
+            place(draft)?;
+        }
         let (Some(limits), Some(route_revision)) = (self.limits, self.route_revision) else {
             return Err(IMPOSSIBLE);
         };
@@ -4582,7 +4611,6 @@ impl Owner {
                 draft,
             )
         };
-        let source = &self.sessions.as_slice()[session];
         let length = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         let fits = |len: usize, max: u32| u32::try_from(len).is_ok_and(|len| len <= max);
         let mut selected = routing::Selection::empty();
@@ -4610,13 +4638,11 @@ impl Owner {
         let queue = self.plan_queue(&mut selected);
         let connected = self.take_connected(&mut selected, *retain);
         let targets = selected.len();
-        // Nobody could find it again after a restart: neither its receivers,
-        // nor its publisher at QoS 2.
-        let given = self.lines.is_on()
-            && targets == 0
-            && !*retain
-            && queue.is_empty()
-            && (qos == Qos::AtLeastOnce || source.in_memory);
+        // Nor could its receivers find it.
+        let given = light && targets == 0 && queue.is_empty();
+        if !given {
+            place(draft)?;
+        }
         if !fits(topic.len(), limits.max_topic_bytes)
             || length > limits.max_payload_bytes.get()
             || !fits(targets, limits.max_targets)

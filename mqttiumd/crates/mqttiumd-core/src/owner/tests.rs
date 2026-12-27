@@ -71,6 +71,7 @@ impl Owner {
             queue_planned: None,
             page_refused: false,
             changes_awaited: false,
+            message_held: false,
             qos0_queues: None,
             lines: None,
         };
