@@ -14,7 +14,8 @@
 //! packet waits. The others go on past it too.
 //!
 //! Every state reachable from the empty one within the depth is explored
-//! breadth first; the cycle search then looks for a reachable cycle, every
+//! breadth first, once for all those that differ only by the names of their
+//! clients and connections; the cycle search looks for a reachable cycle, every
 //! answer of which includes the oldest live flight, along which an eligible
 //! operation waits while the other class is admitted.
 
@@ -258,6 +259,63 @@ impl D {
             }
             v.sort();
         }
+    }
+    /// The state's representative among those that differ only by names.
+    ///
+    /// The rules compare clients, sessions and connections for equality and
+    /// nothing else (`plan` knows only that these types are `PartialEq`), so
+    /// two states are the same up to an exchange of the two connections of
+    /// a client, or of two clients that both have subscriptions, or both
+    /// none. The names are given again in the order in which the waiting
+    /// operations came, then that of the live ones. A cycle over
+    /// representatives is a cycle of the states: followed again as many
+    /// times as its exchange needs, it comes back to the names it left.
+    fn canonical(mut self) -> Self {
+        self.normalize();
+        let mut order: Vec<Op> = self.waiting().copied().collect();
+        order.sort_unstable_by_key(|o| o.seq);
+        order.extend(&self.live);
+        let mut clients: Vec<(u8, u8)> = Vec::new();
+        let mut generations: Vec<(u8, u8)> = Vec::new();
+        for o in &order {
+            if !clients.iter().any(|&(from, _)| from == o.client) {
+                let same = clients.iter().filter(|c| c.0 % 2 == o.client % 2).count();
+                clients.push((o.client, o.client % 2 + 2 * same as u8));
+            }
+            if o.connection().is_some() && !generations.iter().any(|&(c, _)| c == o.client) {
+                generations.push((o.client, o.generation));
+            }
+        }
+        for v in [
+            &mut self.closes,
+            &mut self.opens,
+            &mut self.unsettled,
+            &mut self.bg,
+            &mut self.parked,
+            &mut self.live,
+        ] {
+            for o in v.iter_mut() {
+                if o.connection().is_some() {
+                    let first = generations
+                        .iter()
+                        .find(|g| g.0 == o.client)
+                        .expect("named")
+                        .1;
+                    o.generation = u8::from(o.generation != first);
+                }
+                o.client = clients.iter().find(|c| c.0 == o.client).expect("named").1;
+            }
+        }
+        for v in [
+            &mut self.closes,
+            &mut self.opens,
+            &mut self.unsettled,
+            &mut self.bg,
+            &mut self.parked,
+        ] {
+            v.sort();
+        }
+        self
     }
     /// Promotes the parked operations of `session` once no close blocks it.
     fn promote(&mut self, session: Option<u8>) {
@@ -720,6 +778,20 @@ fn settle(mut d: D) -> Result<D, Violation> {
 
 const QI: usize = 2;
 
+/// Whether the names of an arrival are the first of those that it could
+/// have: a client, or the connection of a client, that no operation has
+/// is the same as any other that none has (`D::canonical`).
+fn first_of_its_names(d: &D, client: u8, generation: u8) -> bool {
+    let mut held = d
+        .waiting()
+        .chain(&d.live)
+        .filter(|o| o.client % 2 == client % 2);
+    if generation == 1 {
+        return held.any(|o| o.client == client && o.connection().is_some());
+    }
+    client < 2 || held.any(|o| o.client == client - 2)
+}
+
 fn events(d: &D, clients: u8) -> Vec<Ev> {
     let mut v = Vec::new();
     let interactive =
@@ -728,7 +800,9 @@ fn events(d: &D, clients: u8) -> Vec<Ev> {
         for k in [K::OpenFresh, K::OpenResume, K::OpenReplaces] {
             for c in 0..clients {
                 for g in 0..2 {
-                    v.push(Ev::Open(k, c, g));
+                    if first_of_its_names(d, c, g) {
+                        v.push(Ev::Open(k, c, g));
+                    }
                 }
             }
         }
@@ -737,9 +811,10 @@ fn events(d: &D, clients: u8) -> Vec<Ev> {
         for c in 0..clients {
             for g in 0..2 {
                 // A connection with its CONNECT waiting holds no session yet.
-                if !d
-                    .waiting()
-                    .any(|o| o.opens() && o.client == c && o.generation == g)
+                if first_of_its_names(d, c, g)
+                    && !d
+                        .waiting()
+                        .any(|o| o.opens() && o.client == c && o.generation == g)
                 {
                     v.push(Ev::Close(c, g));
                 }
@@ -747,7 +822,7 @@ fn events(d: &D, clients: u8) -> Vec<Ev> {
         }
     }
     if !d.waiting().any(|o| o.kind == K::Expire) {
-        for c in 0..clients {
+        for c in (0..clients).filter(|&c| first_of_its_names(d, c, 0)) {
             v.push(Ev::Expire(c));
         }
     }
@@ -1006,6 +1081,7 @@ fn explore(cfg: &Cfg) -> (Report, Vec<(D, usize, Option<Ev>)>) {
                 match step(&d, ev, cfg) {
                     Ok((_, mut next)) => {
                         next.hit = false;
+                        let next = next.canonical();
                         if !index.contains_key(&next) {
                             index.insert(next.clone(), nodes.len());
                             nodes.push((next, id, Some(ev)));
@@ -1097,6 +1173,7 @@ fn lasso(nodes: &[(D, usize, Option<Ev>)], cfg: &Cfg, reach: usize) -> (usize, O
             }
             let hit = next.hit;
             next.hit = false;
+            let next = next.canonical();
             let to = if let Some(&t) = index.get(&next) {
                 t
             } else {
@@ -1218,56 +1295,57 @@ fn bound(default: (u8, usize)) -> (u8, usize) {
         .unwrap_or(default)
 }
 
-fn run(rules: Rules, clients: u8, depth: usize, cycles: bool) -> (Option<String>, Option<String>) {
-    let cfg = Cfg {
+fn run(rules: Rules, clients: u8, depth: usize) -> Option<String> {
+    let (report, _) = explore(&Cfg {
         rules,
         depth,
         clients,
-    };
-    let (report, _) = explore(&cfg);
+    });
     println!("detail {rules:?}, {clients} clients: {report}");
-    let found = report.violation.clone();
-    let cycle = if cycles && found.is_none() {
-        let start = Instant::now();
-        // The search starts from the states of the first two events and
-        // follows its events four more from them.
-        let seeds = explore(&Cfg { depth: 2, ..cfg }).1;
-        let (states, c) = lasso(&seeds, &cfg, 4);
-        println!(
-            "detail {rules:?} cycles: states {states}, {:.1} s{}",
-            start.elapsed().as_secs_f64(),
-            c.as_ref()
-                .map(|t| format!("\nUNBOUNDED WAIT\n{t}"))
-                .unwrap_or_default()
-        );
-        c
-    } else {
-        None
-    };
-    (found, cycle)
+    report.violation
 }
 
 /// The set-forming rules with unsettled closes, re-keying, parking,
 /// connections, a room of 0 to 3, one receipt kept for opens and 0 to 3
-/// others free: every sequence from the empty state up to the depth, and
-/// the cycle search over what it reaches.
+/// others free: every sequence from the empty state up to the depth.
 #[test]
 fn the_set_forming_function_with_closes_parking_and_room() {
-    // Three clients to depth 4; two clients deeper, and the cycle search
-    // over the states two clients reach.
+    // Three clients to depth 4, two clients deeper.
     let (clients, depth) = bound((3, 4));
-    let (found, _) = run(Rules::Specified, clients, depth, false);
+    let found = run(Rules::Specified, clients, depth);
     assert!(found.is_none(), "{found:?}");
-    let (found, cycle) = run(Rules::Specified, 2, 5, true);
-    assert!(found.is_none() && cycle.is_none(), "{found:?} {cycle:?}");
+    let found = run(Rules::Specified, 2, 5);
+    assert!(found.is_none(), "{found:?}");
+}
+
+/// No eligible operation of two clients waits for ever while the other class
+/// is admitted: the search starts from the states of the first two events and
+/// follows its events four more from them.
+#[test]
+fn no_operation_waits_through_a_cycle_of_the_set_forming_function() {
+    let cfg = Cfg {
+        rules: Rules::Specified,
+        depth: 2,
+        clients: 2,
+    };
+    let start = Instant::now();
+    let (states, cycle) = lasso(&explore(&cfg).1, &cfg, 4);
+    println!(
+        "detail cycles: states {states}, {:.1} s",
+        start.elapsed().as_secs_f64()
+    );
+    assert!(
+        cycle.is_none(),
+        "UNBOUNDED WAIT\n{}",
+        cycle.unwrap_or_default()
+    );
 }
 
 /// Promotion forgotten when an unsettled close leaves without store work:
 /// the parked operation is ineligible for ever.
 #[test]
 fn finds_a_parked_operation_never_promoted() {
-    let (found, _) = run(Rules::PromoteFromSettledOnly, 3, 5, false);
-    let found = found.expect("found");
+    let found = run(Rules::PromoteFromSettledOnly, 3, 5).expect("found");
     assert!(found.contains("no hold for ever"), "{found}");
 }
 
@@ -1275,8 +1353,7 @@ fn finds_a_parked_operation_never_promoted() {
 /// close of its session wait for each other, or the open passes it.
 #[test]
 fn finds_a_blocked_operation_left_visible() {
-    let (found, _) = run(Rules::VisibleBlocked, 3, 5, false);
-    let found = found.expect("found");
+    let found = run(Rules::VisibleBlocked, 3, 5).expect("found");
     assert!(
         found.contains("causal order") || found.contains("no hold for ever"),
         "{found}"
@@ -1287,7 +1364,6 @@ fn finds_a_blocked_operation_left_visible() {
 /// the traffic takes every receipt.
 #[test]
 fn finds_an_open_kept_out_without_its_part() {
-    let (found, _) = run(Rules::NoOpenPart, 1, 4, false);
-    let found = found.expect("found");
+    let found = run(Rules::NoOpenPart, 1, 4).expect("found");
     assert!(found.contains("keeps an open out"), "{found}");
 }
