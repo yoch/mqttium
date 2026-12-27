@@ -10,7 +10,7 @@
 
 use crate::sync::{AtomicU64, Ordering, fence};
 use mqttiumd_contract::ids::{ConnectionKey, EffectId};
-use mqttiumd_contract::live::{Freed, Line, LiveFrame, OutputMark};
+use mqttiumd_contract::live::{Freed, Held, Line, LiveFrame, OutputMark};
 use mqttiumd_contract::pubsub::LiveOrigin;
 
 /// The end of the frame of a live message, for its record: it was lost, or the
@@ -77,7 +77,10 @@ impl Left {
 pub(crate) struct LiveTotals {
     memory: AtomicU64,
     writing: AtomicU64,
+    /// Those of `Freed::exchanges`.
     exchanges: AtomicU64,
+    messages: AtomicU64,
+    payload: AtomicU64,
     /// Where the frames written and the acknowledgements are counted.
     counts: std::sync::OnceLock<crate::events::LiveCounts>,
 }
@@ -88,6 +91,8 @@ impl LiveTotals {
             memory: AtomicU64::new(0),
             writing: AtomicU64::new(0),
             exchanges: AtomicU64::new(0),
+            messages: AtomicU64::new(0),
+            payload: AtomicU64::new(0),
             counts: std::sync::OnceLock::new(),
         }
     }
@@ -112,7 +117,9 @@ impl LiveTotals {
         };
         add(&self.memory, freed.memory);
         add(&self.writing, freed.writing);
-        add(&self.exchanges, freed.exchanges);
+        add(&self.exchanges, freed.exchanges.bytes);
+        add(&self.messages, freed.exchanges.messages);
+        add(&self.payload, freed.exchanges.payload);
     }
 
     /// `Owner::live_freed`.
@@ -121,7 +128,11 @@ impl LiveTotals {
         Freed {
             memory: self.memory.load(Ordering::Relaxed),
             writing: self.writing.load(Ordering::Relaxed),
-            exchanges: self.exchanges.load(Ordering::Relaxed),
+            exchanges: Held {
+                bytes: self.exchanges.load(Ordering::Relaxed),
+                messages: self.messages.load(Ordering::Relaxed),
+                payload: self.payload.load(Ordering::Relaxed),
+            },
         }
     }
 }
@@ -237,7 +248,7 @@ impl super::ConnCore {
         // fence of `Output::left`, that of `ReadyQueue::want_live` on the other
         // side: the core sees what came back, or is woken.
         let wanted = || (self.ready.as_ref()).is_some_and(|(ready, _)| ready.wanted());
-        if passed || left.freed.exchanges != 0 && wanted() {
+        if passed || left.freed.exchanges.bytes != 0 && wanted() {
             self.mark_active();
         }
     }

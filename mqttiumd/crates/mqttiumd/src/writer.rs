@@ -1379,7 +1379,7 @@ impl Hooks {
         Ok(())
     }
 }
-/// The messages a store holds.
+/// The messages held, in a store or, for `$SYS`, in memory as well.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoredMessages {
     /// Each once, whatever the number of its receivers, retained or not.

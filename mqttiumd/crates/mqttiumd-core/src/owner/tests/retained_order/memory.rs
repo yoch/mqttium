@@ -3,7 +3,7 @@
 //! outputs of the readers write when a test says so.
 use super::*;
 use crate::contract::access::AccessCheck;
-use crate::contract::live::{LivePlace, RECEIVER_BYTES};
+use crate::contract::live::{Held, LivePlace, RECEIVER_BYTES};
 use crate::contract::pubsub::DeliveryDiscardReason;
 use crate::owner::lines::AHEAD;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,7 +82,9 @@ pub(super) fn writes_all(flow: &mut Flow, connection: u64) -> Vec<Vec<u8>> {
 }
 
 pub(super) fn taken(flow: &Flow) -> u64 {
-    flow.world.owner.memory_lines_taken()
+    let taken = flow.world.owner.memory_lines_taken();
+    assert!(taken.bytes > 0 || taken == Held::default(), "{taken:?}");
+    taken.bytes
 }
 
 /// The producer sends the values of `range`, and the readers on `connections`

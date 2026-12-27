@@ -141,8 +141,8 @@ impl Lines {
     /// What has to come back before `bytes` have room.
     fn missing(&self, bytes: u64) -> u64 {
         let MemoryRoom { limit, taken, .. } = self.room;
-        let above = taken.saturating_sub(limit / 2);
-        above.min(taken.saturating_add(bytes).saturating_sub(limit))
+        let above = taken.bytes.saturating_sub(limit / 2);
+        above.min(taken.bytes.saturating_add(bytes).saturating_sub(limit))
     }
 }
 
@@ -179,7 +179,7 @@ impl Owner {
         let bytes = payload.len() as u64 + targets.len() as u64 * part;
         let has_room = room.has_room(bytes);
         if let Some(publisher) = publisher {
-            if waits.passes(publisher) && room.taken <= room.limit {
+            if waits.passes(publisher) && room.taken.bytes <= room.limit {
                 return Ok(());
             }
             let has_turn = waits.line.is_empty() || waits.is_first(publisher);
@@ -267,7 +267,7 @@ impl Owner {
             let held = line.held.drain(..).map(|(_, place)| place);
             let mut count = empties(generation);
             for place in line.waiting.drain(..).chain(held) {
-                self.lines.room.comes_back(place.content.leave());
+                self.lines.room.comes_back(place.content.leave_exchanges());
                 count += 1;
             }
             if count != 0 {
@@ -295,10 +295,10 @@ impl Owner {
         let holders: Vec<_> = self.line_holders(gone).filter(keeps).collect();
         let kept = holders.iter().map(|holder| holder.room.bytes).sum::<u64>();
         let Lines { room, waits, .. } = &mut self.lines;
-        if room.has_beside(kept.min(room.taken), bytes) {
+        if room.has_beside(kept.min(room.taken.bytes), bytes) {
             return None;
         }
-        if waits.passes.is_none() && room.taken <= room.limit {
+        if waits.passes.is_none() && room.taken.bytes <= room.limit {
             let of = |holder: &Holder| holder.connection.generation;
             let holders: BTreeSet<_> = holders.iter().map(of).collect();
             let mut line = waits.line.iter().map(|(publisher, _)| *publisher);

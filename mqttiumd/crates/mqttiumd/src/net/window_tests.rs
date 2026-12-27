@@ -3,12 +3,21 @@
 
 use super::live_tests::{Bench, KEY, ORIGIN, alone, effect, whole};
 use super::*;
-use mqttiumd_contract::live::{Freed, Line, LiveContent, LiveMessage};
+use mqttiumd_contract::live::{Freed, Held, LiveContent, LiveMessage};
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECOND};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::window::MOST_SENT;
 use std::collections::BTreeMap;
 use std::io::Read as _;
+
+/// What three messages of `bytes` give back.
+fn three(bytes: u64) -> Held {
+    Held {
+        bytes: 3 * bytes,
+        messages: 3,
+        payload: 3 * 4,
+    }
+}
 
 /// The message `number`, on a topic of `topic` letters. It is received at 100 and
 /// expires two seconds later if `expires`.
@@ -37,7 +46,7 @@ pub(super) fn message(number: u32, qos: Qos, topic: usize, expires: bool) -> Wri
                 expiry: None,
                 properties: None,
             };
-            LiveFrame::Shared(Arc::new(LiveContent::new(message, Line::Exchanges)))
+            LiveFrame::Shared(Arc::new(LiveContent::of_exchanges(message, false)))
         }
     };
     Write {
@@ -284,7 +293,7 @@ fn what_waits_ends_with_its_connection() {
     bench.connection.close();
     bench.task.finish("cancelled");
     let freed = Freed {
-        exchanges: 3 * whole(4),
+        exchanges: three(whole(4)),
         ..Freed::default()
     };
     assert_eq!(bench.ready.live.freed(), freed);
@@ -309,7 +318,7 @@ fn a_client_gets_nothing_that_waited_and_that_it_may_no_longer_read() {
     assert_eq!(connection.judge_exchanges(|topic| topic == b"t"), 2);
     // The one that was sent and the two others have a topic of two letters.
     let freed = Freed {
-        exchanges: 3 * (whole(4) + 1),
+        exchanges: three(whole(4) + 1),
         ..Freed::default()
     };
     assert_eq!(side.bench.ready.live.freed(), freed);

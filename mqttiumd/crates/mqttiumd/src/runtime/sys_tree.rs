@@ -429,9 +429,14 @@ impl Runtime<'_> {
             // read a time later.
             return Ok(());
         }
+        // Those that wait in memory for the clients are messages held too.
+        let mut stored = self.writer.stored();
+        let waiting = self.owner.memory_lines_taken();
+        stored.count += waiting.messages;
+        stored.payload_bytes += waiting.payload;
         let figures = Figures {
             owner: self.owner.population(),
-            stored: self.writer.stored(),
+            stored,
             carried: crate::net::carried().since(self.sys.before),
             counts: self.sys.counts,
             dropped: self.events.copies_dropped(),

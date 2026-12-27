@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use super::deliveries::Consumes;
 use super::pubsub::LiveMessage;
 use super::*;
-use crate::contract::live::{Line, LiveContent, LivePlace, OutputMark, heading_bytes};
+use crate::contract::live::{Held, LiveContent, LivePlace, OutputMark, heading_bytes};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{DeliveryDiscardReason, LiveOrigin, WorkCursor};
 
@@ -174,14 +174,16 @@ impl MemoryLine {
 #[derive(Debug, Default)]
 struct MemoryRoom {
     limit: u64,
-    taken: u64,
+    /// The messages and their payloads are counted once they have left for their
+    /// receivers.
+    taken: Held,
     /// All that the connections have given back, as they last said it.
-    freed: u64,
+    freed: Held,
 }
 
 impl MemoryRoom {
     fn has_room(&self, bytes: u64) -> bool {
-        self.has_beside(self.taken, bytes)
+        self.has_beside(self.taken.bytes, bytes)
     }
 
     /// Whether `bytes` have room once only `taken` are.
@@ -189,9 +191,19 @@ impl MemoryRoom {
         taken <= self.limit / 2 || taken.saturating_add(bytes) <= self.limit
     }
 
-    fn comes_back(&mut self, bytes: u64) {
-        debug_assert!(bytes <= self.taken, "more comes back than was taken");
-        self.taken = self.taken.saturating_sub(bytes);
+    fn comes_back(&mut self, held: Held) {
+        let Held {
+            bytes,
+            messages,
+            payload,
+        } = &mut self.taken;
+        debug_assert!(
+            held.bytes <= *bytes && held.messages <= *messages && held.payload <= *payload,
+            "more comes back than was taken"
+        );
+        *bytes = bytes.saturating_sub(held.bytes);
+        *messages = messages.saturating_sub(held.messages);
+        *payload = payload.saturating_sub(held.payload);
     }
 }
 
@@ -212,9 +224,19 @@ pub(super) struct Lines {
 struct Leaves {
     message: LiveMessage,
     targets: Vec<LineTarget>,
-    /// It is a copy that has left the store. It has not been counted.
-    copy: bool,
+    from: LeavesFrom,
     effect: Option<EffectId>,
+}
+
+/// Where a message that leaves comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LeavesFrom {
+    /// Its publisher. No store has it.
+    Publisher,
+    /// A command that has stored it, for others or as a retained message.
+    Command,
+    /// It is a copy that has left the store. It has not been counted.
+    Copy,
 }
 
 /// What a step does here.
@@ -263,12 +285,15 @@ impl Lines {
 
     /// A message of `bytes` is accepted.
     pub(super) fn enters(&mut self, bytes: u64) {
-        self.room.taken = self.room.taken.saturating_add(bytes);
+        self.room.taken.bytes = self.room.taken.bytes.saturating_add(bytes);
     }
 
     /// It goes to nobody.
     pub(super) fn is_refused(&mut self, bytes: u64) {
-        self.room.comes_back(bytes);
+        self.room.comes_back(Held {
+            bytes,
+            ..Held::default()
+        });
     }
 
     /// A message for `targets` begins to wait behind the store, or ends.
@@ -285,12 +310,12 @@ impl Lines {
     }
 
     /// The connections have given back `freed` since the start.
-    pub(super) fn freed(&mut self, freed: u64) {
+    pub(super) fn freed(&mut self, freed: Held) {
         let before = core::mem::replace(&mut self.room.freed, freed);
-        self.room.comes_back(freed.wrapping_sub(before));
+        self.room.comes_back(freed.since(before));
     }
 
-    pub(super) const fn know(&self, freed: u64) -> bool {
+    pub(super) fn know(&self, freed: Held) -> bool {
         self.room.freed == freed
     }
 
@@ -300,7 +325,7 @@ impl Lines {
         if let Some(line) = self.of.remove(&generation) {
             let held = line.held.into_iter().map(|(_, place)| place);
             for place in line.waiting.into_iter().chain(held) {
-                self.room.comes_back(place.content.leave());
+                self.room.comes_back(place.content.leave_exchanges());
             }
         }
     }
@@ -356,7 +381,7 @@ impl Lines {
                 Some(line) if line.holds && !copy => line.held.push_back((line.copies, place)),
                 Some(line) if line.opens_at(line.gone) => places.push(line.give(generation, place)),
                 Some(line) => line.waiting.push_back(place),
-                None => self.room.comes_back(place.content.leave()),
+                None => self.room.comes_back(place.content.leave_exchanges()),
             }
         }
         places
@@ -400,7 +425,7 @@ impl Owner {
 
     /// What the messages of these sessions take.
     #[must_use]
-    pub const fn memory_lines_taken(&self) -> u64 {
+    pub const fn memory_lines_taken(&self) -> Held {
         self.lines.room.taken
     }
 
@@ -514,10 +539,10 @@ impl Owner {
         &self,
         message: LiveMessage,
         targets: Vec<LineTarget>,
-        copy: bool,
+        from: LeavesFrom,
         draft: &mut Draft,
     ) -> Result<(), Stop> {
-        let effect = if self.lines.any_open(&targets, copy) {
+        let effect = if self.lines.any_open(&targets, from == LeavesFrom::Copy) {
             Some(draft.reserve()?)
         } else {
             None
@@ -525,7 +550,7 @@ impl Owner {
         draft.lines.get_or_insert_default().leaves = Some(Leaves {
             message,
             targets,
-            copy,
+            from,
             effect,
         });
         Ok(())
@@ -568,7 +593,7 @@ impl Owner {
             qos: d.qos,
             retain: d.retain,
         };
-        self.plan_leave(message, alloc::vec![target], true, draft)
+        self.plan_leave(message, alloc::vec![target], LeavesFrom::Copy, draft)
     }
 
     /// The commit up to which the copies made for `session` have left for its
@@ -723,7 +748,7 @@ impl Owner {
         } else {
             if !lines.is_empty() {
                 bytes = message.bytes(lines.len());
-                self.plan_leave(message.clone(), lines, false, draft)?;
+                self.plan_leave(message.clone(), lines, LeavesFrom::Publisher, draft)?;
             }
             let count = connected.len();
             self.plan_live(message, connected.into_iter(), count, draft)?
@@ -799,31 +824,38 @@ impl Owner {
         let Leaves {
             message,
             mut targets,
-            copy,
+            from,
             effect,
         } = leaves;
-        if copy {
+        if from == LeavesFrom::Copy {
             self.lines.enters(message.bytes(targets.len()));
         }
         let judged = message.access_revision == self.access_revision();
-        let content = Arc::new(LiveContent::new(message, Line::Exchanges));
+        let content = Arc::new(LiveContent::of_exchanges(
+            message,
+            from == LeavesFrom::Command,
+        ));
+        self.lines.room.taken += content.once(0);
         if !judged {
             targets.retain(|to| {
                 let session = to.connection.session;
                 let reads = self.may_read(session, content.message().topic.as_slice());
                 if !reads {
-                    self.lines.room.comes_back(Arc::clone(&content).leave());
+                    let part = Arc::clone(&content).leave_exchanges();
+                    self.lines.room.comes_back(part);
                     self.line_loses(session, REVOKED, 1);
                 }
                 reads
             });
         }
-        let places = self.lines.gives(&content, &targets, copy);
+        let places = self
+            .lines
+            .gives(&content, &targets, from == LeavesFrom::Copy);
         // The content was counted with its receivers. It comes back with the
         // last of them, or here if there is none left.
         if let Some(alone) = Arc::into_inner(content) {
             let payload = alone.message().payload.len() as u64;
-            self.lines.room.comes_back(payload);
+            self.lines.room.comes_back(alone.once(payload));
         }
         fill(draft, effect, places)
     }
@@ -879,7 +911,7 @@ impl Owner {
         if self.may_read(session, place.content.message().topic.as_slice()) {
             return Some(place);
         }
-        self.lines.room.comes_back(place.content.leave());
+        self.lines.room.comes_back(place.content.leave_exchanges());
         self.line_loses(session, REVOKED, 1);
         None
     }

@@ -6,7 +6,7 @@
 //! to the point. Whichever comes first, the core sees that the output has got
 //! there, or is woken for it.
 
-use mqttiumd_contract::live::{Freed, OutputMark};
+use mqttiumd_contract::live::{Freed, Held, OutputMark};
 
 use super::ReadyQueue;
 use super::live::{NONE, Output, PASSED};
@@ -66,7 +66,10 @@ fn waits_for_memory(looks: fn(&ReadyQueue) -> Freed) {
             let (ready, wake) = (std::sync::Arc::clone(&ready), wake.clone());
             loom::thread::spawn(move || {
                 ready.live.add(Freed {
-                    exchanges: 10,
+                    exchanges: Held {
+                        bytes: 10,
+                        ..Held::default()
+                    },
                     ..Freed::default()
                 });
                 Output::new().left(mark(1));
@@ -76,8 +79,8 @@ fn waits_for_memory(looks: fn(&ReadyQueue) -> Freed) {
             })
         };
         ready.want_room(true);
-        if looks(&ready).exchanges == 0 {
-            while ready.live.freed().exchanges == 0 {
+        if looks(&ready).exchanges == Held::default() {
+            while ready.live.freed().exchanges == Held::default() {
                 wake.wait_for(None);
             }
         }

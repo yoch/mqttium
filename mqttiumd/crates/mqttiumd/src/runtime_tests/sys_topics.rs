@@ -176,7 +176,9 @@ fn the_topics_of_the_broker_are_not_stored() {
     );
 }
 
-/// The figures the coordinator and the store make, read by a client.
+/// The figures the coordinator and the store make, read by a client. A message
+/// is counted once however many wait for it, whether the store has it, or the
+/// memory, or both.
 #[test]
 fn the_figures_follow_the_broker() {
     both_modes(|mode, runtime, _| {
@@ -187,18 +189,47 @@ fn the_figures_follow_the_broker() {
         for (topic, body) in [(b'a', b'1'), (b'b', b'2'), (b'a', b'3')] {
             super::qos0_order::publish(runtime, publisher, 0x33, topic, body);
         }
+        // Two clients take one message and acknowledge it not: two more wait
+        // for them in memory, and one for the first and in the store.
+        let kept = SessionExpiry::Never;
+        let (away, _) = super::settled_wait::connected(runtime, b"away", kept);
+        super::qos0_order::subscribe(runtime, away, b'd', 1);
+        runtime.close(away, "test_close").unwrap();
+        let mut takes_one = |client_id| {
+            let (generation, mut socket) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                receive_maximum: 1,
+                expiry: SessionExpiry::OnDisconnect,
+                ..connect_packet(client_id)
+            };
+            runtime.connect(generation, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut socket).0, 0x20);
+            (generation, socket)
+        };
+        let (first, _first) = takes_one(b"first");
+        let (second, _second) = takes_one(b"second");
+        for (reader, topic) in [(first, b'c'), (second, b'c'), (first, b'd')] {
+            super::qos0_order::subscribe(runtime, reader, topic, 1);
+        }
         super::qos0_order::settle(runtime);
+        for (topic, body) in [(b'c', b'4'), (b'c', b'5'), (b'c', b'6'), (b'd', b'7')] {
+            super::qos0_order::publish(runtime, publisher, 0x32, topic, body);
+        }
+        super::qos0_order::settle(runtime);
+        until(runtime, |r| r.owner.memory_lines_taken().messages == 2);
         runtime.turn_at(Instant::now()).unwrap();
         subscribe(runtime, reader, "$SYS/broker/#", 0);
         assert_eq!(frame(runtime, &mut socket, PATIENCE).unwrap().0, 0x90);
         let present = messages(runtime, &mut socket, ALL);
         for (topic, expected) in [
             ("retained messages/count", "2"),
-            ("messages/stored", "2"),
-            ("store/messages/bytes", "2"),
-            ("publish/messages/received", "3"),
-            ("publish/bytes/received", "3"),
-            ("clients/connected", "2"),
+            ("messages/stored", "5"),
+            ("store/messages/bytes", "5"),
+            ("publish/messages/received", "7"),
+            ("publish/bytes/received", "7"),
+            ("clients/connected", "4"),
             ("clients/expired", "0"),
         ] {
             let name = format!("$SYS/broker/{topic}");

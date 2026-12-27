@@ -41,7 +41,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BinaryHeap, VecDeque};
 use alloc::vec::Vec;
 
-use super::lines::LineTarget;
+use super::lines::{LeavesFrom, LineTarget};
 use super::pubsub::{LiveMessage, Lost};
 use super::*;
 use crate::contract::pubsub::{LiveOrigin, Qos0DropReason, VolatilePublicationId};
@@ -78,6 +78,8 @@ pub(super) struct Entry {
     /// never gives way: they have their room elsewhere (`lines`), and lose
     /// nothing that they were chosen for.
     lines: Vec<LineTarget>,
+    /// Whence `lines` get it.
+    from: LeavesFrom,
     state: State,
     /// What the message counts, for a command from its answer on.
     bytes: u64,
@@ -617,6 +619,7 @@ impl Owner {
         let entry = Entry {
             batch,
             lines,
+            from: LeavesFrom::Command,
             state: State::Submitted(operation),
             bytes,
             retained: retain.then_some(operation),
@@ -676,6 +679,7 @@ impl Owner {
         let entry = Entry {
             batch,
             lines,
+            from: LeavesFrom::Publisher,
             state: State::Live,
             bytes,
             retained,
@@ -728,6 +732,7 @@ impl Owner {
                         targets: Vec::new(),
                     },
                     lines: Vec::new(),
+                    from: LeavesFrom::Command,
                     state: State::Submitted(operation),
                     bytes: 0,
                     retained: None,
@@ -829,13 +834,16 @@ impl Owner {
     /// The first message that can leave a queue goes to the lanes of its
     /// receivers, once these have nothing before it.
     pub(super) fn plan_queue_leave(&self, draft: &mut Draft) -> Result<pubsub::Change, Stop> {
-        let Some(Entry { batch, lines, .. }) = self.qos0_queues.first() else {
+        let Some(Entry {
+            batch, lines, from, ..
+        }) = self.qos0_queues.first()
+        else {
             return Ok(pubsub::Change::Qos0Idle);
         };
         let targets = batch.targets.iter().copied();
         let live = self.plan_live(batch.message.clone(), targets, batch.targets.len(), draft)?;
         if !lines.is_empty() {
-            self.plan_leave(batch.message.clone(), lines.clone(), false, draft)?;
+            self.plan_leave(batch.message.clone(), lines.clone(), *from, draft)?;
         }
         let continuation = Some(self.qos0_continuation(draft)?);
         Ok(pubsub::Change::Qos0Leaves { live, continuation })

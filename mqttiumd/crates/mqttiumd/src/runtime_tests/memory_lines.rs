@@ -4,6 +4,7 @@ use super::*;
 use crate::auth::acl::{AclPolicy, AclRules};
 use crate::mono::Frozen;
 use crate::net::reactor::{InlinePool, Reactors};
+use mqttiumd_contract::live::Held;
 use std::io::ErrorKind;
 
 /// What a client is sent before it acknowledges some.
@@ -303,7 +304,7 @@ fn messages_reach_their_readers(served: Served, lasting: bool) {
                 assert_eq!(reader.takes(bench, *qos), number);
             }
         }
-        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == Held::default());
         let written = |bench: &Bench<'_, '_>| {
             let mut written = bench.records("frame_written");
             written.retain(|record| record["packet_kind"] == "PUBLISH");
@@ -385,7 +386,7 @@ fn the_copies_of_retained_messages_come_before_what_follows() {
         }
         let zero = reader.reads(bench, 0x31);
         assert_eq!((zero[2], &zero[4..]), (b'c', &b"c"[..]));
-        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == Held::default());
     });
 }
 
@@ -405,7 +406,7 @@ fn a_client_that_may_no_longer_read_loses_what_it_was_not_sent() {
         for number in 1..=WINDOW {
             assert_eq!(reader.takes(bench, 1), number);
         }
-        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == Held::default());
         reader.pings(bench);
         assert!(reader.packets.is_empty(), "{:?}", reader.packets);
         let lost = bench.records("delivery_discarded");
@@ -445,7 +446,7 @@ fn a_reader_that_acknowledges_nothing_misses_messages_when_memory_lacks() {
             assert_eq!(reader.takes(bench, 1), number);
         }
         reader.pings(bench);
-        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == Held::default());
     });
 }
 
@@ -474,7 +475,7 @@ fn puback_passes_a_room_waiting_publish_without_false_silence_drop() {
         }
         bench.runtime.flush_queue_dropped().unwrap();
         assert!(bench.records("session_queue_dropped").is_empty());
-        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == Held::default());
     });
 }
 
@@ -522,7 +523,7 @@ fn silent_non_reading_receiver_holding_room_is_closed_after_warning() {
         let closed = bench.records("connection_closed");
         assert_eq!(closed.last().unwrap()["code"], "write_room_needed");
         assert!(bench.records("session_queue_dropped").is_empty());
-        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == Held::default());
     });
 }
 

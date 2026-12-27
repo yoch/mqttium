@@ -110,7 +110,7 @@ and 0066):
 | `--io-threads N` | 0 to 32. `0` is the single-owner mode: the coordinator thread also does the network I/O, with no reactor thread; it serves plain TCP only, and is refused at start-up with TLS. `N >= 1` runs `N` reactor threads beside the coordinator (the threaded mode). The configuration file sets the same with `mqttiumd_io_threads N`; the command line wins | Single-owner for a plain TCP listener; otherwise the threaded mode, with as many reactor threads as the CPUs available, within 2 to 4 |
 | `--max-connections N` | 1 to 1,000,000; another value is refused. Each connection needs a session: a value above `global_max_clients` serves as many connections as that, with a start-up warning | That of `global_max_connections` below; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 19% in the `log` and `volatile` modes, 25% in the `durable` mode |
-| `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record, and the broker goes no further without it: the thread whose record it is waits for the journal file, and a file that refuses it ends the run. At `ops` the file has a thread of its own: neither a slow file nor a full one holds the broker or ends the run | `ops`; `audit` in a build with `test-hooks` |
+| `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record (the PUBACKs of messages in memory stay counts), and the broker goes no further without it: the thread whose record it is waits for the journal file, and a file that refuses it ends the run. At `ops` the file has a thread of its own: neither a slow file nor a full one holds the broker or ends the run | `ops`; `audit` in a build with `test-hooks` |
 
 Native settings with explicit bounds open values this version fixed
 before. Each defaults to the value it had; a value outside its bounds
@@ -1493,7 +1493,7 @@ readings, 10 by default, 0 for no such topic.
 | `clients/expired` | The sessions that ended by their Session Expiry Interval |
 | `subscriptions/count` | The subscriptions |
 | `retained messages/count` | The topics with a retained message |
-| `messages/stored`, `store/messages/count`, `store/messages/bytes` | The messages stored, each once however many receivers it has, and the bytes of their payloads |
+| `messages/stored`, `store/messages/count`, `store/messages/bytes` | The messages held, in the store and in memory for the sessions that end with their connection, each once however many receivers it has, and the bytes of their payloads. One in memory leaves the count once it is written to its last receiver, one that is stored once it is acknowledged |
 | `messages/received`, `messages/sent` | The MQTT packets of every kind |
 | `bytes/received`, `bytes/sent` | Their bytes, without those of TLS nor of the frames of WebSocket |
 | `publish/messages/received`, `publish/messages/sent` | The PUBLISH packets |
