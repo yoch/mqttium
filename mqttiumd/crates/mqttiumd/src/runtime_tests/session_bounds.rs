@@ -9,10 +9,10 @@ use super::*;
 use crate::session_time::testing::FakeClock;
 
 const DOMAIN: [u8; 32] = [0x5f; 32];
-const START: u64 = 1_000_000_000_000;
-const SECOND: u64 = 1_000_000_000;
+pub(super) const START: u64 = 1_000_000_000_000;
+pub(super) const SECOND: u64 = 1_000_000_000;
 
-fn reading(tick: u64) -> SessionClockReading {
+pub(super) fn reading(tick: u64) -> SessionClockReading {
     SessionClockReading {
         domain: DOMAIN,
         tick,
@@ -64,7 +64,7 @@ fn property(found: &[(u8, u64)], id: u8) -> Option<u64> {
 
 /// Sends `connect` on a new connection: the connection, its client end
 /// and the CONNACK's body.
-fn connected(
+pub(super) fn connected(
     runtime: &mut Runtime<'_>,
     connect: codec::Connect,
 ) -> (ConnectionGeneration, TcpStream, Vec<u8>) {
@@ -132,7 +132,7 @@ fn ended(runtime: &mut Runtime<'_>, sessions: Vec<SessionId>) {
 /// The expiry timers of the detached sessions the store recovered, armed
 /// as the product's start-up arms them (`runtime/start.rs`); the test
 /// runtime starts with none.
-fn arm_recovered(runtime: &mut Runtime<'_>) {
+pub(super) fn arm_recovered(runtime: &mut Runtime<'_>) {
     for s in runtime.sessions.values() {
         if let Some(detached) = s
             .detached

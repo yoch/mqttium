@@ -977,3 +977,48 @@ fn a_suback_that_waits_costs_no_message_of_a_reader() {
     }
     assert_eq!(read, own);
 }
+
+/// The store takes the message of another client and does not answer. Those that
+/// two sessions exchange that end with their connections go on: nothing is asked
+/// of the store for them.
+#[test]
+fn the_messages_of_clean_sessions_wait_for_no_store() {
+    let broker = Broker::start_with(&["--test-pause", PREPARED]);
+    let clean = |client_id: &[u8]| {
+        let mut client = Client {
+            stream: TcpStream::connect(broker.addr).expect("connect"),
+        };
+        let mut body = b"\0\x04MQTT\x04\x02\0\x3c".to_vec();
+        bytes_field(client_id, &mut body);
+        client.send(&packet(0x10, &body));
+        assert_eq!(client.resumed(Duration::from_secs(5)), Some(false));
+        client
+    };
+    let mut reader = clean(b"clean-reader");
+    reader.subscribe(V311, b"clean/t", 2);
+    let mut writer = clean(b"clean-writer");
+    let mut other = Client::connected(&broker, V311, b"clean-other");
+    other.send(&retained(publish(V311, 1, b"clean/other", 1, b"held")));
+    assert!(broker.held(PREPARED, 1).is_some(), "the store waits");
+    for id in 1..=100u16 {
+        let qos = 1 + (id % 2) as u8;
+        writer.send(&publish(V311, qos, b"clean/t", id, b"owned"));
+        let id = id.to_be_bytes().to_vec();
+        let answer = Read1::Packet(0x30 + 0x10 * qos, id.clone());
+        assert_eq!(writer.read(Duration::from_secs(5)), answer);
+        if qos == 2 {
+            writer.send(&packet(0x62, &id));
+            let end = Read1::Packet(0x70, id);
+            assert_eq!(writer.read(Duration::from_secs(5)), end);
+        }
+        let delivery = reader.read(Duration::from_secs(5));
+        assert!(delivered(&delivery, qos), "{delivery:02x?}");
+        if qos == 2 {
+            complete_qos2(&mut reader, &delivery);
+        } else {
+            let id = legacy_packet_id(&delivery).expect("its identifier");
+            reader.send(&packet(0x40, &id));
+        }
+    }
+    broker.release(PREPARED);
+}

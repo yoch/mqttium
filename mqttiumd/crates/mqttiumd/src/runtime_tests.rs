@@ -12281,6 +12281,8 @@ mod session_deadlines;
 mod session_debt;
 #[path = "runtime_tests/session_end_size.rs"]
 mod session_end_size;
+#[path = "runtime_tests/session_lifetimes.rs"]
+mod session_lifetimes;
 #[path = "runtime_tests/set_up_connect.rs"]
 mod set_up_connect;
 #[path = "runtime_tests/settings_relations.rs"]
