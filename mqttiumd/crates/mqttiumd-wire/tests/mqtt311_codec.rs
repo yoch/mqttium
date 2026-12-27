@@ -1,8 +1,8 @@
-use mqttiumd::codec::{self, Bounds, Packet, Version::V311};
 use mqttiumd_contract::ids::{InboundPacketId, OutboundPacketId};
 use mqttiumd_contract::packet::{AckReason, InboundPacket, OutboundFrame, PubackReason, Qos};
 use mqttiumd_contract::pubsub::FilterResults;
 use mqttiumd_contract::session::SessionExpiry;
+use mqttiumd_wire::codec::{self, Bounds, Packet, Version::V311};
 
 const BOUNDS: Bounds = Bounds {
     max_packet: 65536,
@@ -330,7 +330,7 @@ fn a_subscribe_with_a_filter_longer_than_the_profile_is_answered_in_3_1_1() {
 /// acknowledgement is the plain one, and the connection is kept.
 #[test]
 fn a_puback_without_a_matching_subscription_is_plain_in_3_1_1() {
-    use mqttiumd::codec::Version::V5;
+    use mqttiumd_wire::codec::Version::V5;
     let mid = InboundPacketId::new(7).unwrap();
     let puback = OutboundFrame::Puback {
         packet_id: mid,

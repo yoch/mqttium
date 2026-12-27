@@ -4,9 +4,9 @@
 //! MQTT 3.1.1 has no reason code, so the answer is the plain one and the
 //! QoS 2 flow goes on to its PUBCOMP, as Mosquitto 2.1.4 answers.
 
-use mqttiumd::codec::{self, Version};
 use mqttiumd_contract::ids::InboundPacketId;
 use mqttiumd_contract::packet::{AckReason, OutboundFrame, PubackReason};
+use mqttiumd_wire::codec::{self, Version};
 
 fn id() -> InboundPacketId {
     InboundPacketId::new(0x0102).unwrap()

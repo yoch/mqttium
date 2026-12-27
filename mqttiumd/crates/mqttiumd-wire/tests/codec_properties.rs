@@ -4,9 +4,9 @@
 //! not a fuzzing campaign; they keep the decoder total and its header
 //! reader consistent on a few hundred thousand inputs per run.
 
-use mqttiumd::codec::{self, Bounds, ErrorKind, Version};
-use mqttiumd::net::FrameBytes;
 use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_wire::FrameBytes;
+use mqttiumd_wire::codec::{self, Bounds, ErrorKind, Version};
 
 const BOUNDS: Bounds = Bounds {
     max_packet: 65536,
