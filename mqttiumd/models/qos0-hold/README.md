@@ -254,9 +254,9 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `Suback` | `MStoredQos0Read`: the SUBACK is queued and the owner schedules a work read (`Runtime::notify_work`). | `a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback` |
 | `Connect` | `MStoredQos0Read`: the session opens on a connection. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `Disconnect` | `MStoredQos0Read`: the transport of the connection has ended (`Runtime::finish_close`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `Closed` | `MStoredQos0Read`: disabled in single-owner configurations. | none |
-| `Take` | `MStoredQos0Read`: disabled in single-owner configurations. | none |
-| `StepLive` | `MStoredQos0Read`: disabled in single-owner configurations. | none |
+| `Closed` | `MStoredQos0Read`: the owner has applied that end, and only then is the session absent. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
+| `Take` | `MStoredQos0Read`: the owner applies the next thing that it was told, in the order of the telling. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
+| `StepLive` | `MStoredQos0Read`: a live message is sent, or put in the lane. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `SendRow` | `MStoredQos0Read`: a row is consumed and sent. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `EndHold` | `MStoredQos0Read`: the hold ends (`Owner::plan_work`). | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |
 | `Done` | Nothing is left to do | every configuration |

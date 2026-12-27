@@ -79,12 +79,12 @@
         "AttachGoesFirst"
       ],
       "disabled_actions": {
-        "Disconnect": "Outside the stored-row and replay-stream scenarios of this model",
-        "Closed": "Outside the stored-row and replay-stream scenarios of this model",
-        "Restart": "Outside the stored-row and replay-stream scenarios of this model",
-        "Refuse": "Outside the stored-row and replay-stream scenarios of this model",
-        "Fence": "Outside the stored-row and replay-stream scenarios of this model",
-        "Page": "Outside the stored-row and replay-stream scenarios of this model"
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-fenced",
+        "Fence": "tested in repaired-fenced",
+        "Page": "tested in repaired-stream-one-owner"
       }
     },
     {
@@ -100,11 +100,69 @@
         "AttachGoesFirst"
       ],
       "disabled_actions": {
-        "Disconnect": "Outside the stored-row and replay-stream scenarios of this model",
-        "Closed": "Outside the stored-row and replay-stream scenarios of this model",
-        "Restart": "Outside the stored-row and replay-stream scenarios of this model",
-        "Refuse": "Outside the stored-row and replay-stream scenarios of this model",
-        "Fence": "Outside the stored-row and replay-stream scenarios of this model"
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-fenced",
+        "Fence": "tested in repaired-fenced"
+      }
+    },
+    {
+      "config": "MStoredQos0Read-repaired-cut.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
+      ],
+      "disabled_actions": {
+        "Refuse": "tested in repaired-fenced",
+        "Fence": "tested in repaired-fenced",
+        "Restart": "tested in repaired-restart",
+        "Page": "tested in repaired-stream-one-owner"
+      }
+    },
+    {
+      "config": "MStoredQos0Read-repaired-fenced.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Page": "tested in repaired-stream-one-owner"
+      }
+    },
+    {
+      "config": "MStoredQos0Read-repaired-restart.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
+      ],
+      "disabled_actions": {
+        "Refuse": "tested in repaired-fenced",
+        "Fence": "tested in repaired-fenced",
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Page": "tested in repaired-stream-one-owner"
       }
     },
     {
