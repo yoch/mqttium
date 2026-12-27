@@ -832,7 +832,7 @@ impl Owner {
         let targets = batch.targets.iter().copied();
         let live = self.plan_live(batch.message.clone(), targets, batch.targets.len(), draft)?;
         if !lines.is_empty() {
-            self.plan_leave(batch.message.clone(), lines.clone(), draft)?;
+            self.plan_leave(batch.message.clone(), lines.clone(), false, draft)?;
         }
         let continuation = Some(self.qos0_continuation(draft)?);
         Ok(pubsub::Change::Qos0Leaves { live, continuation })

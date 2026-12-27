@@ -16543,6 +16543,9 @@ pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
             publication.ingress_order
         ),
         Qos0Origin::Live(LiveOrigin::Will { will }) => format!("will/{}", operation_text(will)),
+        Qos0Origin::Live(LiveOrigin::Copy { consumed }) => {
+            format!("copy/{}", operation_text(consumed))
+        }
         Qos0Origin::Live(LiveOrigin::Broker { .. }) => String::from("broker"),
         Qos0Origin::Consumed {
             delivery,

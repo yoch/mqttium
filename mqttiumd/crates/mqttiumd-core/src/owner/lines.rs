@@ -15,15 +15,21 @@
 //! A message counts from the step that accepts it: its content once, and a part
 //! for each receiver. What waits for the answer of the store is in the queue of
 //! its publisher and topic (`qos0_queue`), counted here all the same.
+//!
+//! The copies that a SUBSCRIBE makes of retained messages are rows all the same.
+//! They leave the store one by one, for the same connection, and what is
+//! published after that SUBSCRIBE waits behind them (`MemoryLine::held`,
+//! `models/held-live`).
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::deliveries::Consumes;
 use super::pubsub::LiveMessage;
 use super::*;
 use crate::contract::live::{Line, LiveContent, LivePlace, OutputMark, heading_bytes};
 use crate::contract::properties::PublishProperties;
-use crate::contract::pubsub::DeliveryDiscardReason;
+use crate::contract::pubsub::{DeliveryDiscardReason, LiveOrigin, WorkCursor};
 
 /// How many messages a connection is given before it has written some, and the
 /// bytes that end them before their number does. Below these one more goes,
@@ -69,6 +75,15 @@ struct MemoryLine {
     /// The point that it was asked for last, until it answers.
     asked: Option<OutputMark>,
     waiting: VecDeque<Place>,
+    /// What comes behind copies that the store may still have for its client,
+    /// each with `copies` as it was then.
+    held: VecDeque<(Revision, Place)>,
+    /// Whether the next message is held too.
+    holds: bool,
+    /// The commit of the last SUBSCRIBE that made copies.
+    copies: Revision,
+    /// The copies of the commits up to this one are in memory, or gone.
+    read: Revision,
     /// How many may be on their way to its client (`Owner::queue_cap`), and how
     /// many of them ahead: `AHEAD`, half of the former at most.
     most: usize,
@@ -86,7 +101,18 @@ impl MemoryLine {
     /// Whether as many wait for its client as may, given or not.
     fn is_full(&self) -> bool {
         let (ahead, _) = self.given.since(self.gone);
-        usize::from(ahead) + self.waiting.len() >= self.most
+        usize::from(ahead) + self.waiting.len() + self.held.len() >= self.most
+    }
+
+    /// Gives what waits, as far as there is room.
+    fn gives(&mut self, connection: ConnectionGeneration) -> Vec<LivePlace> {
+        let mut places = Vec::new();
+        while self.opens_at(self.gone)
+            && let Some(place) = self.waiting.pop_front()
+        {
+            places.push(self.give(connection, place));
+        }
+        places
     }
 
     fn give(&mut self, connection: ConnectionGeneration, place: Place) -> LivePlace {
@@ -164,6 +190,8 @@ pub(super) struct Lines {
 struct Leaves {
     message: LiveMessage,
     targets: Vec<LineTarget>,
+    /// It is a copy that has left the store. It has not been counted.
+    copy: bool,
     effect: Option<EffectId>,
 }
 
@@ -175,6 +203,9 @@ pub(super) struct Step {
     /// A connection has got so far, and what follows has its place if there is
     /// something.
     gone: Option<(ConnectionGeneration, OutputMark, Option<EffectId>)>,
+    /// The copies of the commits up to this one have left for a connection:
+    /// what was held behind them follows.
+    released: Option<(ConnectionGeneration, Revision, Option<EffectId>)>,
 }
 
 /// A PUBLISH whose exchange stays in this process.
@@ -228,22 +259,52 @@ impl Lines {
     /// A connection is over. If its session is in memory it ends too.
     pub(super) fn end(&mut self, generation: ConnectionGeneration) {
         if let Some(line) = self.of.remove(&generation) {
-            for place in line.waiting {
+            let held = line.held.into_iter().map(|(_, place)| place);
+            for place in line.waiting.into_iter().chain(held) {
                 self.room.comes_back(place.content.leave());
             }
         }
     }
 
-    /// Whether the connection of one of `targets` may be sent a message now.
-    fn any_open(&self, targets: &[LineTarget]) -> bool {
+    /// Whether the connection of one of `targets` may be sent a message now, a
+    /// `copy` or another one.
+    fn any_open(&self, targets: &[LineTarget], copy: bool) -> bool {
         let line = |to: &LineTarget| self.of.get(&to.connection.generation);
         let mut lines = targets.iter().filter_map(line);
-        lines.any(|line| line.opens_at(line.gone))
+        lines.any(|line| (copy || !line.holds) && line.opens_at(line.gone))
+    }
+
+    /// What may leave the store for `generation`, if there is `room` for what
+    /// does. The memory of the lines has no say: what is held there may wait for
+    /// a copy.
+    pub(super) fn consumes(&self, generation: ConnectionGeneration, room: bool) -> Consumes {
+        let line = self.of.get(&generation);
+        let held = line.and_then(|line| line.held.front());
+        Consumes {
+            room: room
+                && line.is_none_or(|line| line.waiting.is_empty() && line.opens_at(line.gone)),
+            all: line.is_some(),
+            last: held.map_or(Revision::new(u64::MAX), |&(copies, _)| copies),
+        }
+    }
+
+    /// What comes for `generation` waits, behind the copies of the commit
+    /// `copies` if there is one.
+    pub(super) fn holds(&mut self, generation: ConnectionGeneration, copies: Option<Revision>) {
+        if let Some(line) = self.of.get_mut(&generation) {
+            line.holds = true;
+            line.copies = copies.map_or(line.copies, |copies| line.copies.max(copies));
+        }
     }
 
     /// Gives `content` to each of its receivers: at once, or behind those that
     /// wait for it. A receiver that has gone gives its part back.
-    fn gives(&mut self, content: &Arc<LiveContent>, targets: &[LineTarget]) -> Vec<LivePlace> {
+    fn gives(
+        &mut self,
+        content: &Arc<LiveContent>,
+        targets: &[LineTarget],
+        copy: bool,
+    ) -> Vec<LivePlace> {
         let mut places = Vec::with_capacity(targets.len());
         for to in targets {
             let place = Place {
@@ -253,6 +314,7 @@ impl Lines {
             };
             let generation = to.connection.generation;
             match self.of.get_mut(&generation) {
+                Some(line) if line.holds && !copy => line.held.push_back((line.copies, place)),
                 Some(line) if line.opens_at(line.gone) => places.push(line.give(generation, place)),
                 Some(line) => line.waiting.push_back(place),
                 None => self.room.comes_back(place.content.leave()),
@@ -270,17 +332,23 @@ impl Lines {
 
     /// The connection `generation` has got to `gone`. Returns what goes to it.
     fn has_gone(&mut self, generation: ConnectionGeneration, gone: OutputMark) -> Vec<LivePlace> {
-        let mut places = Vec::new();
-        if let Some(line) = self.of.get_mut(&generation) {
+        self.of.get_mut(&generation).map_or_else(Vec::new, |line| {
             line.gone = gone;
             line.asked = line.asked.filter(|&point| !gone.reaches(point));
-            while line.opens_at(gone)
-                && let Some(place) = line.waiting.pop_front()
-            {
-                places.push(line.give(generation, place));
+            line.gives(generation)
+        })
+    }
+
+    /// The copies of the commits up to `last` have left for `generation`. Returns
+    /// what goes to it.
+    fn releases(&mut self, generation: ConnectionGeneration, last: Revision) -> Vec<LivePlace> {
+        self.of.get_mut(&generation).map_or_else(Vec::new, |line| {
+            while let Some((_, place)) = line.held.pop_front_if(|(copies, _)| *copies <= last) {
+                line.waiting.push_back(place);
             }
-        }
-        places
+            line.holds = !line.held.is_empty() || line.copies > last;
+            line.gives(generation)
+        })
     }
 }
 
@@ -344,6 +412,10 @@ impl Owner {
             gone: OutputMark::default(),
             asked: None,
             waiting: VecDeque::new(),
+            held: VecDeque::new(),
+            holds: false,
+            copies: Revision::new(0),
+            read: Revision::new(0),
             most: most as usize,
             own: (most / 2).clamp(1, u32::from(AHEAD)) as u16,
             maximum_packet_size: maximum_packet_size as usize,
@@ -419,9 +491,10 @@ impl Owner {
         &self,
         message: LiveMessage,
         targets: Vec<LineTarget>,
+        copy: bool,
         draft: &mut Draft,
     ) -> Result<(), Stop> {
-        let effect = if self.lines.any_open(&targets) {
+        let effect = if self.lines.any_open(&targets, copy) {
             Some(draft.reserve()?)
         } else {
             None
@@ -429,9 +502,107 @@ impl Owner {
         draft.lines.get_or_insert_default().leaves = Some(Leaves {
             message,
             targets,
+            copy,
             effect,
         });
         Ok(())
+    }
+
+    /// The copy `d` has left the store, by `operation`, for `connection`.
+    pub(super) fn plan_leave_copy(
+        &self,
+        d: &pubsub::Delivery,
+        (topic, payload): (&SharedBytes, &SharedBytes),
+        operation: OperationId,
+        connection: ConnectionKey,
+        draft: &mut Draft,
+    ) -> Result<(), Stop> {
+        let size = pubsub::publish_packet_size(
+            topic.len(),
+            payload.len(),
+            true,
+            d.expiry().is_some(),
+            (d.properties.as_deref()).map_or(0, PublishProperties::wire_len),
+        );
+        let line = self.lines.of.get(&connection.generation);
+        if line.is_none_or(|line| size.is_none_or(|size| size > line.maximum_packet_size)) {
+            let reason = DeliveryDiscardReason::PacketTooLarge;
+            lose(draft, d.target, LineLoss::Discarded(reason));
+            return Ok(());
+        }
+        let message = LiveMessage {
+            access_revision: self.access_revision(),
+            origin: LiveOrigin::Copy {
+                consumed: operation,
+            },
+            topic: topic.clone(),
+            payload: payload.clone(),
+            expiry: d.expiry(),
+            properties: d.properties.clone(),
+        };
+        let target = LineTarget {
+            connection,
+            qos: d.qos,
+            retain: d.retain,
+        };
+        self.plan_leave(message, alloc::vec![target], true, draft)
+    }
+
+    /// The commit up to which the copies made for `session` have left for its
+    /// connection, if something is held behind no other.
+    pub(super) fn held_goes(
+        &self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+    ) -> Option<Revision> {
+        let line = self.lines.of.get(&generation)?;
+        if !line.holds || self.pubsub.connections.suback_owed(generation) {
+            return None;
+        }
+        let first = (self.pubsub).next_send(session, generation, self.message_now, true);
+        let last = first.map_or(line.read, |(_, copy)| {
+            line.read.min(before(copy.cursor().order_rev))
+        });
+        let held = line.held.front().map_or(line.copies, |&(copies, _)| copies);
+        (held <= last).then_some(last)
+    }
+
+    /// What was held goes on, before the next copy leaves the store.
+    pub(super) fn plan_held(
+        &self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+        draft: &mut Draft,
+    ) -> Result<Option<Change>, Stop> {
+        let Some(last) = self.held_goes(session, generation) else {
+            return Ok(None);
+        };
+        let goes = (self.lines.of.get(&generation))
+            .is_some_and(|line| !line.held.is_empty() && line.opens_at(line.gone));
+        let effect = if goes { Some(draft.reserve()?) } else { None };
+        draft.lines.get_or_insert_default().released = Some((generation, last, effect));
+        Ok(Some(Change::Lines))
+    }
+
+    /// A page of the copies made for `session` is in memory. It showed all those
+    /// of the commits before `frontier` that the store had at `read`, or those up
+    /// to `more`.
+    pub(super) fn copies_read(
+        &mut self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+        (read, frontier, more): (Revision, Option<Revision>, Option<WorkCursor>),
+    ) {
+        let Some(line) = self.lines.of.get_mut(&generation) else {
+            return;
+        };
+        // Others of the commit where it ends may follow.
+        let ends = [frontier, more.map(|more| more.order_rev)];
+        let ends = ends.into_iter().flatten().map(before);
+        line.read = line.read.max(ends.fold(read, Ord::min));
+        if self.held_goes(session, generation).is_some() {
+            self.push_ready_target_once(session);
+        }
     }
 
     /// A PUBLISH of the session at `session` that nothing asks the store for:
@@ -529,7 +700,7 @@ impl Owner {
         } else {
             if !lines.is_empty() {
                 bytes = message.bytes(lines.len());
-                self.plan_leave(message.clone(), lines, draft)?;
+                self.plan_leave(message.clone(), lines, false, draft)?;
             }
             let count = connected.len();
             self.plan_live(message, connected.into_iter(), count, draft)?
@@ -589,6 +760,13 @@ impl Owner {
         }
         if let Some((generation, gone, effect)) = step.gone {
             fill(draft, effect, self.lines.has_gone(generation, gone))?;
+            // A copy may have waited for this.
+            if let Some(line) = self.lines.of.get(&generation).filter(|line| line.holds) {
+                self.push_ready_target_once(line.session);
+            }
+        }
+        if let Some((generation, last, effect)) = step.released {
+            fill(draft, effect, self.lines.releases(generation, last))?;
         }
         Ok(())
     }
@@ -598,8 +776,12 @@ impl Owner {
         let Leaves {
             message,
             mut targets,
+            copy,
             effect,
         } = leaves;
+        if copy {
+            self.lines.enters(message.bytes(targets.len()));
+        }
         let judged = message.access_revision == self.access_revision();
         let content = Arc::new(LiveContent::new(message, Line::Exchanges));
         if !judged {
@@ -613,7 +795,7 @@ impl Owner {
                 reads
             });
         }
-        let places = self.lines.gives(&content, &targets);
+        let places = self.lines.gives(&content, &targets, copy);
         // The content was counted with its receivers. It comes back with the
         // last of them, or here if there is none left.
         if let Some(alone) = Arc::into_inner(content) {
@@ -653,23 +835,40 @@ impl Owner {
             let Some(line) = self.lines.of.get_mut(&generation) else {
                 continue;
             };
-            for place in core::mem::take(&mut line.waiting) {
-                if self.may_read(session, place.content.message().topic.as_slice()) {
-                    if let Some(line) = self.lines.of.get_mut(&generation) {
-                        line.waiting.push_back(place);
-                    }
-                } else {
-                    self.lines.room.comes_back(place.content.leave());
-                    self.line_loses(session, REVOKED, 1);
-                }
+            let waiting = core::mem::take(&mut line.waiting).into_iter();
+            let held = core::mem::take(&mut line.held).into_iter();
+            let waiting = waiting.filter_map(|place| self.judged(session, place));
+            let waiting = waiting.collect();
+            let held = held.filter_map(|(copies, place)| {
+                let place = self.judged(session, place)?;
+                Some((copies, place))
+            });
+            let held = held.collect();
+            if let Some(line) = self.lines.of.get_mut(&generation) {
+                (line.waiting, line.held) = (waiting, held);
             }
         }
+    }
+
+    /// `place`, if the client of `session` may still read its topic.
+    fn judged(&mut self, session: SessionId, place: Place) -> Option<Place> {
+        if self.may_read(session, place.content.message().topic.as_slice()) {
+            return Some(place);
+        }
+        self.lines.room.comes_back(place.content.leave());
+        self.line_loses(session, REVOKED, 1);
+        None
     }
 }
 
 /// What an exchange that stays in this process takes of the account of the
 /// owner: the content of its message counts with its receivers.
 pub(super) const GIVEN_COST: Credits = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
+
+/// The commit before `revision`.
+fn before(revision: Revision) -> Revision {
+    Revision::new(revision.get().saturating_sub(1))
+}
 
 /// The plan of `draft` gives `session` nothing.
 fn lose(draft: &mut Draft, session: SessionId, reason: LineLoss) {

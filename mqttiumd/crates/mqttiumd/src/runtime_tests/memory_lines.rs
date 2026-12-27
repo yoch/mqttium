@@ -285,6 +285,58 @@ fn messages_in_memory_reach_their_readers_beside_a_session_that_lasts() {
     messages_reach_their_readers(Served::Threads, true);
 }
 
+/// The copies that a SUBSCRIBE makes come from the store, at the QoS of their
+/// message, before what is published after it.
+#[test]
+fn the_copies_of_retained_messages_come_before_what_follows() {
+    with_bench(Served::Threads, ROOM, |bench| {
+        let mut publisher = bench.client(b"publisher", ENDS);
+        let mut reader = bench.client(b"reader", ENDS);
+        for (qos, name) in [(1, b'b'), (0, b'c'), (2, b'd')] {
+            let id: &[u8] = if qos == 0 { &[] } else { &[0, 9] };
+            let head = [0x31 | qos << 1, 5 + id.len() as u8, 0, 1, name];
+            publisher.sends(&[&head[..], id, &[0, name]].concat());
+            if qos == 1 {
+                publisher.reads(bench, 0x40);
+            } else if qos == 2 {
+                publisher.reads(bench, 0x50);
+                publisher.sends(&[0x62, 2, 0, 9]);
+                publisher.reads(bench, 0x70);
+            }
+        }
+        reader.sends(&[0x82, 7, 0, 1, 0, 0, 1, b'#', 2]);
+        reader.reads(bench, 0x90);
+        for _ in 0..40 {
+            publisher.publishes(bench, 1, 2);
+        }
+        // With RETAIN, at QoS 1 and 2, then those that follow.
+        let one = reader.reads(bench, 0x33);
+        assert_eq!((one[2], &one[6..]), (b'b', &b"b"[..]));
+        let two = reader.reads(bench, 0x35);
+        assert_eq!((two[2], &two[6..]), (b'd', &b"d"[..]));
+        // Its connection runs the exchanges of both kinds, in one window.
+        let mut ids = vec![one[3..5].to_vec(), two[3..5].to_vec()];
+        for number in 1..=WINDOW - 2 {
+            let live = reader.reads(bench, 0x32);
+            assert_eq!(live[6..], number.to_be_bytes());
+            ids.push(live[3..5].to_vec());
+        }
+        for (at, id) in ids.iter().enumerate() {
+            assert!(!ids[..at].contains(id), "{ids:?}");
+            let kind = if at == 1 { 0x50 } else { 0x40 };
+            reader.sends(&[kind, 2, id[0], id[1]]);
+        }
+        reader.reads(bench, 0x62);
+        reader.sends(&[0x70, 2, two[3], two[4]]);
+        for number in WINDOW - 1..=40 {
+            assert_eq!(reader.takes(bench, 1), number);
+        }
+        let zero = reader.reads(bench, 0x31);
+        assert_eq!((zero[2], &zero[4..]), (b'c', &b"c"[..]));
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+    });
+}
+
 /// A client loses the right to read: it has the messages that it was sent, and
 /// one record says how many of the others it lost, those that its connection had
 /// and those that waited behind.

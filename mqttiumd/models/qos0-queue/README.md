@@ -205,7 +205,7 @@ The queue is `owner/qos0_queue.rs`.
 | `Take` | Disabled in the single-owner runtime. | none |
 | `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_copy_ends_with_the_connection_of_its_reader` |
 | `ReadRows` | A read of the rows starts (`Owner::plan_work`). | `a_reader_that_comes_back_gets_its_row_first` |
-| `SendRow` | A row is consumed, unless the connection is marked, which a shard looks at before each turn of work, and sent (`Owner::plan_work`, `Owner::plan_qos0_consumed`). | `a_reader_that_comes_back_gets_all_in_order` |
+| `SendRow` | A row is consumed, unless the connection is marked, which a shard looks at before each turn of work, and sent (`Owner::plan_work`, `Owner::plan_consumed`). | `a_reader_that_comes_back_gets_all_in_order` |
 | `Done` | Nothing is left to do. | none |
 
 Of `MQos0Room`:

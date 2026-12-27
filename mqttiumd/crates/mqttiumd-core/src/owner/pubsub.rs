@@ -13,6 +13,7 @@ use crate::contract::command::{
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
 pub use crate::contract::live::{Freed, LiveMessage, RECEIVER_BYTES};
 use crate::contract::live::{LiveContent, LiveFrame, OutputMark, Qos0Frame, heading_bytes};
+use crate::contract::outcome::ReplayOrder;
 use crate::contract::packet::Qos2Ack;
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{
@@ -1093,8 +1094,8 @@ pub(super) enum Change {
         session: SessionId,
         /// The number of all the subscriptions from then on.
         revision: Option<Revision>,
-        /// Where its replays that come in pages start.
-        cutoff: Option<Revision>,
+        /// The commit that orders the copies it made of retained messages.
+        replay: ReplayOrder,
         /// Whether its SUBSCRIBE copied messages published at QoS 0.
         copies: bool,
         finished: Finished,
@@ -1402,7 +1403,7 @@ impl State {
             && !self.connections.suback_owed(generation)
     }
 
-    fn next_send(
+    pub(super) fn next_send(
         &self,
         session: SessionId,
         generation: ConnectionGeneration,
@@ -1418,7 +1419,7 @@ impl State {
         generation: ConnectionGeneration,
         now: Option<MessageTime>,
         (room, receive_maximum): (bool, u16),
-        qos0_room: bool,
+        consumes: deliveries::Consumes,
         submitted: impl Fn(OperationId) -> bool,
     ) -> (Option<deliveries::PipelinedAction<'_>>, bool) {
         let active = self.active(generation);
@@ -1428,7 +1429,7 @@ impl State {
             generation,
             now,
             (room, most),
-            qos0_room,
+            consumes,
             submitted,
         )
     }
@@ -1682,7 +1683,10 @@ impl Owner {
         }
         let generation = generation?;
         let index = self.pubsub.connection(generation)?;
-        if self.replay_page_due(session).is_some() || self.qos0_hold_ends(session, generation) {
+        if self.replay_page_due(session).is_some()
+            || self.qos0_hold_ends(session, generation)
+            || self.held_goes(session, generation).is_some()
+        {
             return Some(generation);
         }
         let settings = self.pubsub.connections.as_slice()[index];
@@ -1709,10 +1713,10 @@ impl Owner {
                 self.pubsub
                     .next_send(session, generation, self.message_now, room)
             {
-                let qos0_room = self.pubsub.qos0_consume_room(session, generation);
+                let consumes = self.consumes(session, generation);
                 if matches!(delivery.phase, Phase::Queued)
-                    && delivery.qos == Qos::AtMostOnce
-                    && !qos0_room
+                    && (delivery.qos == Qos::AtMostOnce || consumes.all)
+                    && !consumes.room
                 {
                     // Held until a write of the connection ends (record 0063).
                     return None;
@@ -1737,7 +1741,7 @@ impl Owner {
                         generation,
                         self.message_now,
                         (room, settings.receive_maximum),
-                        qos0_room,
+                        consumes,
                         |operation| self.is_submitted(operation),
                     );
                     if candidate.is_some() {
@@ -1832,6 +1836,9 @@ impl Owner {
     pub fn owe_suback(&mut self, session: SessionId, owed: bool) {
         if let Some(generation) = self.connection_of(session) {
             self.pubsub.connections.set_suback_owed(generation, owed);
+            if owed {
+                self.lines.holds(generation, None);
+            }
             self.raise_qos0_hold(session, false, self.stored_qos0_open(session));
         }
     }
@@ -3726,6 +3733,9 @@ impl Owner {
         if let Some(page) = self.plan_replay_page(session, draft)? {
             return Ok(changed(Change::ReplayPage(alloc::boxed::Box::new(page))));
         }
+        if let Some(change) = self.plan_held(session, generation, draft)? {
+            return Ok(change);
+        }
         if self.qos0_hold_ends(session, generation) {
             return Ok(changed(Change::Qos0HoldEnds {
                 session,
@@ -3758,6 +3768,9 @@ impl Owner {
         let mut claim_target = None;
         let mut consume_target = None;
         let mut allow_prefetch = true;
+        // The connection of a session in memory runs the exchanges of its copies
+        // too: they leave the store as those at QoS 0 do.
+        let consumes = self.consumes(session, generation);
         if let Some((_, d)) = next
             && waits_for_others(d, generation, room)
         {
@@ -3765,7 +3778,6 @@ impl Owner {
             if sd.queued == 0 && (!room || !needs_scan || loading) {
                 return Ok(super::Change::Nothing);
             }
-            let qos0_room = self.pubsub.qos0_consume_room(session, generation);
             // A lost (Indeterminate) claim/consume result must be reconciled
             // before later deliveries proceed. Healthy Submitted claims
             // pipeline QoS 1/2 claims within Receive Maximum; healthy
@@ -3776,7 +3788,7 @@ impl Owner {
                 generation,
                 self.message_now,
                 (room, settings.receive_maximum),
-                qos0_room,
+                consumes,
                 |operation| self.is_submitted(operation),
             );
             match candidate {
@@ -3802,7 +3814,7 @@ impl Owner {
             && let Phase::Qos0Ready(finished, connection) = &d.phase
         {
             let (emission, _) =
-                self.plan_qos0_consumed(d, finished.operation, *connection, false, draft)?;
+                self.plan_consumed(d, finished.operation, *connection, false, draft)?;
             return Ok(changed(Change::Consumed {
                 slot,
                 finished: (**finished).clone(),
@@ -3840,7 +3852,7 @@ impl Owner {
             if claim_target.is_none() {
                 next.filter(|(_, d)| {
                     matches!(d.phase, Phase::Queued)
-                        && d.qos == Qos::AtMostOnce
+                        && (d.qos == Qos::AtMostOnce || consumes.all)
                         && d.payload.is_some()
                 })
             } else {
@@ -3853,7 +3865,7 @@ impl Owner {
             // are consumed (in flight or being written) than the connection
             // window allows (record 0063); the end of a write brings this
             // work back.
-            if !self.pubsub.qos0_consume_room(session, generation) {
+            if !consumes.room {
                 return Ok(super::Change::Nothing);
             }
             let operation = self.operation(draft)?;
@@ -4105,6 +4117,15 @@ impl Owner {
             })
     }
 
+    fn consumes(
+        &self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+    ) -> deliveries::Consumes {
+        let room = self.pubsub.qos0_consume_room(session, generation);
+        self.lines.consumes(generation, room)
+    }
+
     fn has_earlier_unsent(&self, delivery: &Delivery, generation: ConnectionGeneration) -> bool {
         let Some(sd) = self.pubsub.deliveries.session(delivery.target) else {
             return false;
@@ -4135,17 +4156,30 @@ impl Owner {
         }
     }
 
-    fn plan_qos0_consumed(
+    fn plan_consumed(
         &self,
         d: &Delivery,
         operation: OperationId,
         connection: ConnectionKey,
         may_hold: bool,
         draft: &mut Draft,
-    ) -> Result<Qos0ConsumedPlan, Stop> {
+    ) -> Result<ConsumedPlan, Stop> {
         let (Some(topic), Some(payload)) = (&d.topic, &d.payload) else {
             return Err(IMPOSSIBLE);
         };
+        if d.qos != Qos::AtMostOnce {
+            // Its session ends with its connection, and what is held behind it
+            // does not wait for one that has expired.
+            let goes = d.expiry_allows_send(self.message_now)
+                && self.connection_of(d.target) == Some(connection.generation);
+            if goes && may_hold && self.has_earlier_unsent(d, connection.generation) {
+                return Ok((None, Some(connection)));
+            }
+            if goes {
+                self.plan_leave_copy(d, (topic, payload), operation, connection, draft)?;
+            }
+            return Ok((None, None));
+        }
         let reason = if !d.expiry_allows_send(self.message_now) {
             Some(Qos0DropReason::MessageExpired)
         } else if self.connection_of(d.target) != Some(connection.generation) {
@@ -4378,7 +4412,7 @@ impl Owner {
                     // the change names, and the highest one is kept.
                     let held = self.route_revision.ok_or(IMPOSSIBLE)?;
                     let ahead = self.pubsub.changes.len() as u64;
-                    let (revision, cutoff, copies) = match facts {
+                    let (revision, replay, copies) = match facts {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
@@ -4391,11 +4425,7 @@ impl Owner {
                             && (replay_order.cutoff_rev().is_none()
                                 || self.owes_replay(session, c.changes.as_slice())) =>
                         {
-                            (
-                                held.max(route_revision),
-                                replay_order.cutoff_rev(),
-                                replayed_qos0 != 0,
-                            )
+                            (held.max(route_revision), replay_order, replayed_qos0 != 0)
                         }
                         _ => {
                             return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
@@ -4405,7 +4435,7 @@ impl Owner {
                     return Ok(Some(changed(Change::ControlEnd {
                         session: c.session,
                         revision: Some(revision),
-                        cutoff,
+                        replay,
                         copies,
                         finished: done,
                     })));
@@ -4497,7 +4527,7 @@ impl Owner {
                             reason: DeliveryDiscardReason::PacketTooLarge,
                         })?;
                     }
-                    if matches!(d.phase, Phase::ConsumePending(_, _)) {
+                    if matches!(d.phase, Phase::ConsumePending(_, _)) && d.qos == Qos::AtMostOnce {
                         draft.emit(|| Effect::Qos0Dropped {
                             origin: Qos0Origin::Consumed {
                                 delivery: d.id,
@@ -4523,7 +4553,7 @@ impl Owner {
                         return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                     }
                     let (emission, held_for) =
-                        self.plan_qos0_consumed(d, operation, connection, true, draft)?;
+                        self.plan_consumed(d, operation, connection, true, draft)?;
                     return Ok(Some(changed(Change::Consumed {
                         slot,
                         finished: done,
@@ -4603,7 +4633,7 @@ impl Owner {
                     return Ok(Some(changed(Change::ControlEnd {
                         session: c.session,
                         revision: None,
-                        cutoff: None,
+                        replay: ReplayOrder::None,
                         copies: false,
                         finished: done,
                     })));
@@ -6038,6 +6068,7 @@ impl Owner {
             || self.pubsub.connections.has_after(generation)
             || self.replay_step_due(session)
             || self.qos0_hold_ends(session, generation)
+            || self.held_goes(session, generation).is_some()
         {
             return false;
         }
@@ -6358,7 +6389,7 @@ impl Owner {
             Change::ControlEnd {
                 session,
                 revision,
-                cutoff,
+                replay,
                 copies,
                 finished,
             } => {
@@ -6370,7 +6401,10 @@ impl Owner {
                     let changes = control.changes.as_slice();
                     self.note_broker_readers(control.session, changes);
                     let replaying = self.replaying(control.session);
-                    self.replays_changed(control.session, changes, cutoff);
+                    self.replays_changed(control.session, changes, replay.cutoff_rev());
+                    if let Some(order) = replay.order_rev() {
+                        self.lines.holds(control.connection.generation, Some(order));
+                    }
                     let mut replaces = false;
                     for (i, change) in changes.iter().enumerate() {
                         // The last change of a filter is the one that holds.
@@ -6460,14 +6494,19 @@ impl Owner {
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && !changes
                     && !owed_retained;
-                let (page_items, left_out, frontier) = match input {
+                let (page_items, left_out, frontier, read) = match input {
                     Input::WorkPage {
                         items,
                         left_out,
                         frontier,
+                        read_rev,
+                        next,
                         ..
-                    } => (items.as_slice(), *left_out, *frontier),
-                    _ => (&[][..], 0, None),
+                    } => {
+                        let read = (*read_rev, *frontier, *next);
+                        (items.as_slice(), *left_out, *frontier, Some(read))
+                    }
+                    _ => (&[][..], 0, None, None),
                 };
                 // Without the end of the gap, what it lacks is not known.
                 let gap_ends = end.is_some()
@@ -6556,6 +6595,9 @@ impl Owner {
                             && self.pubsub.deliveries.close_gap(session, end)
                         {
                             self.pubsub.connections.mark_dirty(generation, true);
+                        }
+                        if let Some(read) = read {
+                            self.copies_read(session, generation, read);
                         }
                         self.give_back_unsendable(session);
                     }
@@ -6889,7 +6931,7 @@ impl Owner {
 /// What `plan_qos0_consumed` planned for a consumed QoS 0 delivery: the
 /// PUBLISH it emitted, or the connection on which it is held behind an
 /// earlier unsent delivery; neither when the delivery was dropped.
-type Qos0ConsumedPlan = (Option<(EffectId, ConnectionKey)>, Option<ConnectionKey>);
+type ConsumedPlan = (Option<(EffectId, ConnectionKey)>, Option<ConnectionKey>);
 
 #[cfg(test)]
 mod tests;

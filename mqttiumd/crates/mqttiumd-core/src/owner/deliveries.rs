@@ -2203,11 +2203,11 @@ impl Deliveries {
         generation: ConnectionGeneration,
         now: Option<MessageTime>,
         (room, most): (bool, usize),
-        qos0_room: bool,
+        consumes: Consumes,
         submitted: impl Fn(OperationId) -> bool,
     ) -> (Option<PipelinedAction<'_>>, bool) {
         let Some(sd) = self.by_session.get(&session) else {
-            return (None, room || qos0_room);
+            return (None, room || consumes.room);
         };
         let indices = sd.waiting_candidates(generation);
         let mut claim_blocker: Option<WorkCursor> = None;
@@ -2217,7 +2217,8 @@ impl Deliveries {
 
         let mut consume_blocker: Option<WorkCursor> = None;
         let mut best_consume: Option<(usize, &Delivery)> = None;
-        let mut consume_blocked_all = !qos0_room;
+        let mut consume_blocked_all = !consumes.room;
+        let consumed = |d: &Delivery| d.qos == Qos::AtMostOnce || consumes.all;
 
         for idx in indices {
             let d = &self.rows[idx];
@@ -2235,9 +2236,7 @@ impl Deliveries {
                         claim_blocker = Some(d.cursor());
                     }
                 }
-                Phase::Queued | Phase::StorePending(_)
-                    if d.qos != Qos::AtMostOnce && d.payload.is_some() =>
-                {
+                Phase::Queued | Phase::StorePending(_) if !consumed(d) && d.payload.is_some() => {
                     if best_claim.is_none_or(|(_, prev)| d.cursor() < prev.cursor()) {
                         best_claim = Some((idx, d));
                     }
@@ -2249,12 +2248,14 @@ impl Deliveries {
                     }
                 }
             }
-            if qos0_room {
+            if consumes.room {
                 match &d.phase {
                     Phase::ConsumePending(f, key)
                         if f.phase == CommandPhase::Submitted && key.generation == generation => {}
                     Phase::Qos0Ready(_, key) if key.generation == generation => {}
-                    Phase::Queued if d.qos == Qos::AtMostOnce && d.payload.is_some() => {
+                    Phase::Queued
+                        if consumed(d) && d.payload.is_some() && d.order_rev <= consumes.last =>
+                    {
                         if best_consume.is_none_or(|(_, prev)| d.cursor() < prev.cursor()) {
                             best_consume = Some((idx, d));
                         }
@@ -2285,6 +2286,18 @@ impl Deliveries {
         }
         (None, !claim_blocked_all || !consume_blocked_all)
     }
+}
+
+/// What of a session leaves the store to be sent.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Consumes {
+    /// One more may.
+    pub(super) room: bool,
+    /// At every QoS: its connection runs the exchanges.
+    pub(super) all: bool,
+    /// The last commit whose copies may, while an earlier one is with the store:
+    /// what is held behind that one goes before the later ones.
+    pub(super) last: Revision,
 }
 
 #[derive(Clone, Copy, Debug)]

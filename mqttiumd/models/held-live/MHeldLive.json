@@ -1,0 +1,267 @@
+{
+  "acceptance": 2,
+  "module": "MHeldLive.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "Retained rows consumed via ConsumeDelivery while live QoS 1/2 copies wait in held_live for an in_memory (OnDisconnect) session: commit-revision watermark merge across overlapping SUBSCRIBEs (inline and streamed), a RETAIN=1 at QoS 0 between them, partial WorkPage pagination, stale scans, MemoryRoom independence for ConsumeDelivery, and expired-row cleanup.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EverythingDrains": [
+      "MHeldLive-reach-overlapping-subscribe-with-retain0.cfg",
+      "MHeldLive-reach-held-fills-room-while-row-waits.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MHeldLive-repaired-overlapping-retain0.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PassedExact",
+        "MergeOrder",
+        "RetainedValuesMonotonic",
+        "RoomExact"
+      ],
+      "property": "EverythingDrains",
+      "disabled_actions": {
+        "ServeReplayPage": "inline SUBSCRIBEs open no replay_stream",
+        "ExpireRow": "row expiry is checked in repaired-expiry"
+      }
+    },
+    {
+      "config": "MHeldLive-repaired-overlapping-retain0-tight-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PassedExact",
+        "MergeOrder",
+        "RetainedValuesMonotonic",
+        "RoomExact"
+      ],
+      "property": "EverythingDrains",
+      "disabled_actions": {
+        "ServeReplayPage": "inline SUBSCRIBEs open no replay_stream",
+        "ExpireRow": "row expiry is checked in repaired-expiry"
+      }
+    },
+    {
+      "config": "MHeldLive-repaired-overlapping-stream.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PassedExact",
+        "MergeOrder",
+        "RetainedValuesMonotonic",
+        "RoomExact"
+      ],
+      "property": "EverythingDrains",
+      "disabled_actions": {
+        "ExpireRow": "row expiry is checked in repaired-expiry"
+      }
+    },
+    {
+      "config": "MHeldLive-repaired-two-rows-at-one-rev.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PassedExact",
+        "MergeOrder",
+        "RetainedValuesMonotonic",
+        "Qos1WireMonotonic",
+        "RoomExact"
+      ],
+      "property": "EverythingDrains",
+      "disabled_actions": {
+        "AdmitRetainQos0": "scenario exercises multi-row inline pagination at one order_rev",
+        "ServeReplayPage": "inline SUBSCRIBE opens no replay_stream",
+        "ExpireRow": "row expiry is checked in repaired-expiry"
+      }
+    },
+    {
+      "config": "MHeldLive-repaired-overlapping-qos1-wire.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PassedExact",
+        "MergeOrder",
+        "RetainedValuesMonotonic",
+        "Qos1WireMonotonic",
+        "RoomExact"
+      ],
+      "property": "EverythingDrains",
+      "disabled_actions": {
+        "AdmitRetainQos0": "both retained publishes are QoS 1 to check Qos1WireMonotonic",
+        "ServeReplayPage": "inline SUBSCRIBEs open no replay_stream",
+        "ExpireRow": "row expiry is checked in repaired-expiry"
+      }
+    },
+    {
+      "config": "MHeldLive-repaired-expiry.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PassedExact",
+        "MergeOrder",
+        "RetainedValuesMonotonic",
+        "RoomExact"
+      ],
+      "property": "EverythingDrains",
+      "disabled_actions": {
+        "AdmitRetainQos0": "scenario exercises row expiry before and during ConsumeDelivery",
+        "ServeReplayPage": "inline SUBSCRIBEs open no replay_stream"
+      }
+    },
+    {
+      "config": "MHeldLive-mut-bare-hold-without-watermark.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "MergeOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "overlapping_subscribes_with_qos0_retain_between_them_keep_order"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-mut-uses-route-rev.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "MergeOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "live_copy_is_stamped_with_store_commit_revision_not_route_revision"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-mut-ignores-qos0-replay.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "MergeOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "qos0_retained_replay_raises_live_mark_for_following_qos1_live_copies"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-mut-consume-passes-ready-held.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "MergeOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "ready_held_live_copies_flush_before_consuming_later_subscribe_row"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-mut-consume-waits-for-room.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EverythingDrains",
+      "allow_deadlock": "holding MemoryRoom while ConsumeDelivery waits for MemoryRoom is the deadlock under test",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "retained_consume_proceeds_when_held_live_fills_memory_room"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-mut-ignores-frontier.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PassedExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "held_live_waits_behind_open_replay_stream_frontier_and_flushes_earlier_rev"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-mut-partial-page-passes-same-rev.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PassedExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "partial_work_page_does_not_flush_live_before_second_row_at_same_order_rev"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-mut-stale-scan-passes-live-mark.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PassedExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "work_page_started_before_subscribe_cannot_release_held_live"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-mut-expired-row-keeps-hold.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EverythingDrains",
+      "allow_deadlock": "leaving an expired row in inMem stalls held_live for good",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/held_live.rs",
+          "test": "expired_retained_row_precondition_failed_releases_held_live"
+        }
+      ]
+    },
+    {
+      "config": "MHeldLive-reach-overlapping-subscribe-with-retain0.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOverlappingSubscribeWithRetain0Witness"
+    },
+    {
+      "config": "MHeldLive-reach-held-fills-room-while-row-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHeldFillsRoomWhileRowWaitsWitness"
+    },
+    {
+      "config": "MHeldLive-reach-live-flushes-while-later-stream-open.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLiveFlushesWhileLaterStreamOpenWitness"
+    },
+    {
+      "config": "MHeldLive-reach-stale-scan-overlap.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoStaleScanOverlapWitness"
+    },
+    {
+      "config": "MHeldLive-reach-expired-row-in-mem.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoExpiredRowInMemWitness"
+    }
+  ]
+}

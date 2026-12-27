@@ -35,6 +35,8 @@ pub(in crate::owner) struct Wire {
     outputs: BTreeMap<ConnectionKey, Output>,
     exchanges: BTreeMap<ConnectionKey, Exchanges>,
     freed: Freed,
+    /// The messages without a claim, as the connections were given them.
+    pub(in crate::owner) sent: Vec<(ConnectionGeneration, SharedBytes)>,
 }
 
 impl Wire {
@@ -45,6 +47,14 @@ impl Wire {
         id: EffectId,
         mut effect: Effect,
     ) -> (Option<Effect>, Option<Input>) {
+        if let Effect::EmitQos0 {
+            connection,
+            payload,
+            ..
+        } = &effect
+        {
+            self.sent.push((connection.generation, payload.clone()));
+        }
         match &mut effect {
             Effect::EmitQos0 {
                 connection,
@@ -54,7 +64,7 @@ impl Wire {
                 let connection = *connection;
                 let publication = match live.origin() {
                     LiveOrigin::Volatile { publication } => publication,
-                    LiveOrigin::Will { .. } | LiveOrigin::Broker { .. } => VolatilePublicationId {
+                    _ => VolatilePublicationId {
                         source: connection,
                         ingress_order: 0,
                     },
@@ -78,6 +88,8 @@ impl Wire {
             }
             Effect::GiveLive { places } => {
                 for place in core::mem::take(places) {
+                    let payload = place.content.message().payload.clone();
+                    self.sent.push((place.connection.generation, payload));
                     let output = self.exchanges.entry(place.connection).or_default();
                     output.point = place.tell.or(output.point);
                     output.waiting.push_back(place);

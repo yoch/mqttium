@@ -8,9 +8,9 @@ use crate::contract::pubsub::DeliveryDiscardReason;
 use crate::owner::lines::AHEAD;
 
 /// The memory of their messages, but where a test wants less.
-const ROOM: u64 = 1 << 20;
+pub(super) const ROOM: u64 = 1 << 20;
 
-fn key(session: u64, connection: u64) -> ConnectionKey {
+pub(super) fn key(session: u64, connection: u64) -> ConnectionKey {
     ConnectionKey {
         session: SessionId::new(session),
         generation: ConnectionGeneration::new(connection),
@@ -18,7 +18,7 @@ fn key(session: u64, connection: u64) -> ConnectionKey {
 }
 
 /// `session` is what an Open would have made of it on `connection`.
-fn in_memory(flow: &mut Flow, session: u64, connection: u64) {
+pub(super) fn in_memory(flow: &mut Flow, session: u64, connection: u64) {
     let owner = &mut flow.world.owner;
     let to = key(session, connection);
     let &index = owner.session_by_id.get(&to.session).expect("a session");
@@ -27,7 +27,12 @@ fn in_memory(flow: &mut Flow, session: u64, connection: u64) {
 }
 
 /// What the client on `connection` has said of itself.
-fn settles(flow: &mut Flow, connection: u64, receive_maximum: u16, maximum_packet_size: u32) {
+pub(super) fn settles(
+    flow: &mut Flow,
+    connection: u64,
+    receive_maximum: u16,
+    maximum_packet_size: u32,
+) {
     let connections = &mut flow.world.owner.pubsub;
     let at = connections.connection(ConnectionGeneration::new(connection));
     let row = &mut connections.connections.as_mut_slice()[at.expect("it is open")];
@@ -35,7 +40,7 @@ fn settles(flow: &mut Flow, connection: u64, receive_maximum: u16, maximum_packe
 }
 
 /// Sessions 2 and 3 are in memory.
-fn readers(room: u64) -> Flow {
+pub(super) fn readers(room: u64) -> Flow {
     readers_of(room, |_| {})
 }
 
@@ -62,7 +67,7 @@ fn writes(flow: &mut Flow, connection: u64, count: usize) -> Vec<Vec<u8>> {
 }
 
 /// The same until nothing is left.
-fn writes_all(flow: &mut Flow, connection: u64) -> Vec<Vec<u8>> {
+pub(super) fn writes_all(flow: &mut Flow, connection: u64) -> Vec<Vec<u8>> {
     let mut all = Vec::new();
     loop {
         let some = writes(flow, connection, usize::MAX);
@@ -73,7 +78,7 @@ fn writes_all(flow: &mut Flow, connection: u64) -> Vec<Vec<u8>> {
     }
 }
 
-fn taken(flow: &Flow) -> u64 {
+pub(super) fn taken(flow: &Flow) -> u64 {
     flow.world.owner.memory_lines_taken()
 }
 
@@ -297,7 +302,7 @@ fn a_full_room_refuses_the_copies_of_the_receivers() {
 }
 
 /// Everybody reads what he likes, except the client of session 2 on `TOPIC`.
-struct NotSessionTwo;
+pub(super) struct NotSessionTwo;
 
 impl AccessCheck for NotSessionTwo {
     fn can_read(&self, _: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool {

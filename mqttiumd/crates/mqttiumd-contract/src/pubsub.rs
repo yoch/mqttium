@@ -106,6 +106,11 @@ pub enum LiveOrigin {
     Will {
         will: OperationId,
     },
+    /// A copy of a retained message, which the operation `consumed` took out of
+    /// the store.
+    Copy {
+        consumed: OperationId,
+    },
     /// The broker, on a topic of its own (`$SYS`). `present`: the value that a
     /// new subscription is given, as it is given a retained message.
     Broker {

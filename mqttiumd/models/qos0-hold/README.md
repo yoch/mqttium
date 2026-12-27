@@ -241,7 +241,7 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `BeginRead` | A read of the rows starts, nothing being left to send and the Receive Maximum having room (`Owner::plan_work`). | `a_page_that_brings_the_row_opens_the_lane` |
 | `EndRead` | A work page is applied (`Connections::complete_page`). | `a_read_begun_before_the_row_opens_no_lane`, `a_page_that_brings_the_row_opens_the_lane` |
 | `Consume` | A row at QoS 0 is consumed in the store (`Recipe::ConsumeDelivery`). | `a_page_that_brings_the_row_opens_the_lane` |
-| `SendRow0` | The answer of the consumption: the row is sent (`Owner::plan_qos0_consumed`). | `a_page_that_brings_the_row_opens_the_lane` |
+| `SendRow0` | The answer of the consumption: the row is sent (`Owner::plan_consumed`). | `a_page_that_brings_the_row_opens_the_lane` |
 | `SendRow1` | A row at QoS 1 is sent (`Owner::plan_delivery_emit`). | `a_message_stored_at_qos1_closes_no_lane` |
 | `Acknowledge` | The PUBACK of a row sent at QoS 1. | `a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window` |
 | `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |

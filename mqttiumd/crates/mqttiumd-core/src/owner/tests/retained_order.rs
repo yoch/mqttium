@@ -7,6 +7,7 @@ use crate::contract::command::{
     ClaimDelivery, ConsumeDelivery, DeliveryCause, FinishDelivery, UpdateSubscriptions,
 };
 use crate::contract::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECOND};
+use crate::contract::outcome::ReplayOrder;
 use crate::contract::pubsub::{Qos0DropReason, WorkCursor, WorkItem};
 use crate::contract::replay_page::ReplayPage;
 use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
@@ -14,6 +15,7 @@ use crate::contract::wide::MIN_WIDE_TARGETS;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
 use std::collections::VecDeque;
 
+mod held_live;
 mod memory;
 
 const TOPIC: &[u8] = b"p1/example";
@@ -76,6 +78,15 @@ struct Flow {
     unwritten: Vec<(EffectId, ConnectionKey)>,
     /// The reading of the Wills that was asked for.
     wills: Option<EffectId>,
+    /// The copies of the retained messages are rows, at the QoS that each was
+    /// published at. By default those `in_pages` are at QoS 0, and the others
+    /// are sent.
+    in_rows: bool,
+    stored_qos: BTreeMap<Vec<u8>, Qos>,
+    /// How many rows a page shows.
+    longest_page: usize,
+    /// The pages asked for wait here, as the store made them.
+    late_pages: Option<VecDeque<(EffectId, Input)>>,
     /// The connection that publishes.
     from: u64,
     /// The lifetime of what is published.
@@ -118,6 +129,10 @@ impl Flow {
             stuck: false,
             unwritten: Vec::new(),
             wills: None,
+            in_rows: false,
+            stored_qos: BTreeMap::new(),
+            longest_page: usize::MAX,
+            late_pages: None,
             from: CONN,
             expiry: None,
             order: 0,
@@ -198,9 +213,12 @@ impl Flow {
                         after,
                         ..
                     } => {
-                        let page = self.work_page(id, session, limit as usize, after);
-                        self.applied(page);
-                        self.world.owner.page_gone(id);
+                        let limit = self.longest_page.min(limit as usize);
+                        let page = self.work_page(id, session, limit, after);
+                        match &mut self.late_pages {
+                            Some(late) => late.push_back((id, page)),
+                            None => self.page_comes((id, page)),
+                        }
                     }
                     Effect::EmitPublish {
                         connection,
@@ -265,6 +283,11 @@ impl Flow {
                 }
             }
         }
+    }
+
+    fn page_comes(&mut self, (effect, page): (EffectId, Input)) {
+        self.applied(page);
+        self.world.owner.page_gone(effect);
     }
 
     /// The rows of `session` behind `after`: while a replay lasts, no row
@@ -430,7 +453,7 @@ impl Flow {
                             .any(|change| change.granted.is_none() && change.topic == r.filter)
                 };
                 self.replays.retain(|replay| !gone(replay));
-                (None, subscribed(c, None))
+                (None, subscribed(c, ReplayOrder::None, [0; 2]))
             }
             Recipe::ReplayPage(c) => (None, self.serve(c)),
             Recipe::SessionLifecycle(c) => {
@@ -489,11 +512,16 @@ impl Flow {
                         exchange: c.source.exchange,
                     },
                 ),
-                (_, Some(c)) => (None, self.subscribe(&c.update)),
+                (_, Some(c)) => (None, self.subscribe(&c.update, c.first_publication)),
                 _ => panic!("{other:?}"),
             },
         };
         if let Some((topic, value)) = written {
+            let qos = match command.recipe.get().inner_publication() {
+                Recipe::RetainedQos0(_) => Qos::AtMostOnce,
+                _ => Qos::AtLeastOnce,
+            };
+            self.stored_qos.insert(topic.clone(), qos);
             self.stored_at.insert(topic.clone(), self.commits);
             if value.is_empty() {
                 self.stored.remove(&topic);
@@ -514,8 +542,9 @@ impl Flow {
 
     /// The commit of a SUBSCRIBE: its retained messages leave at once or,
     /// `in_pages`, a replay of its filter starts.
-    fn subscribe(&mut self, update: &UpdateSubscriptions) -> CommitFacts {
-        let mut cutoff = None;
+    fn subscribe(&mut self, update: &UpdateSubscriptions, first: PublicationId) -> CommitFacts {
+        let (mut order, mut copies) = (ReplayOrder::None, [0; 2]);
+        let to = (update.session, update.session_revision, self.commits);
         for change in update.changes.as_slice() {
             if change.options.retain_handling() != 0 {
                 continue;
@@ -525,16 +554,26 @@ impl Flow {
                 .retain(|r| (r.session, &r.filter) != (session, filter));
             let found = (self.stored.iter())
                 .filter(|(topic, _)| crate::contract::topic::matches(filter.as_slice(), topic))
-                .map(|(_, value)| value.clone());
-            if !self.in_pages {
+                .map(|(topic, value)| (topic.clone(), value.clone()));
+            if !self.in_pages && self.in_rows {
+                let found: Vec<_> = found.collect();
+                if !found.is_empty() {
+                    order = ReplayOrder::Inline(Revision::new(self.commits));
+                }
+                for (topic, _) in &found {
+                    copies[usize::from(self.stored_qos[topic] == Qos::AtMostOnce)] += 1;
+                }
+                self.copy(found, first, to);
+            } else if !self.in_pages {
                 let to = self.world.owner.connection_of(session);
                 let to = to.expect("connected").get();
                 let closed = self.world.owner.pubsub.qos0_holds.contains_key(&session);
                 let begin = self.frames.len();
-                self.frames.extend(found.map(|value| (to, value, true)));
+                self.frames
+                    .extend(found.map(|(_, value)| (to, value, true)));
                 self.asked.push((begin, self.frames.len(), closed));
             } else if found.count() > 0 {
-                cutoff = Some(Revision::new(self.commits));
+                order = ReplayOrder::Pages(Revision::new(self.commits));
                 self.replays.push(Replay {
                     session,
                     filter: filter.clone(),
@@ -543,7 +582,43 @@ impl Flow {
                 });
             }
         }
-        subscribed(update, cutoff)
+        subscribed(update, order, copies)
+    }
+
+    /// The rows of `found`, copied by the commit `order` for `session`.
+    fn copy(
+        &mut self,
+        found: Vec<(Vec<u8>, Vec<u8>)>,
+        first: PublicationId,
+        (session, session_revision, order): (SessionId, Revision, u64),
+    ) {
+        for (index, (topic, value)) in (0..).zip(found) {
+            let sequence = PublicationSeq::new(first.sequence().get() + index);
+            let publication =
+                PublicationId::new(first.incarnation(), first.epoch(), first.owner(), sequence);
+            self.rows.push(WorkItem {
+                order_rev: Revision::new(order),
+                delivery: DeliveryId {
+                    publication,
+                    index: 0,
+                },
+                target: session,
+                target_revision: session_revision,
+                qos: if self.in_rows {
+                    self.stored_qos[&topic]
+                } else {
+                    Qos::AtMostOnce
+                },
+                cause: DeliveryCause::RetainedReplay,
+                retain: true,
+                expiry: None,
+                properties: None,
+                topic: bytes(&topic),
+                payload: bytes(&value),
+                claim: None,
+            });
+        }
+        self.rows.sort_by_key(WorkItem::cursor);
     }
 
     /// Whether the replay that `asked` goes on with is the first of its
@@ -567,42 +642,18 @@ impl Flow {
                 && crate::contract::topic::matches(replay.filter.as_slice(), topic)
         });
         let found: Vec<_> = found.take(usize::from(asked.limit)).collect();
-        let reserved = asked.first_publication;
-        for (index, (topic, value)) in (0..).zip(&found) {
-            let sequence = PublicationSeq::new(reserved.sequence().get() + index);
-            let publication = PublicationId::new(
-                reserved.incarnation(),
-                reserved.epoch(),
-                reserved.owner(),
-                sequence,
-            );
-            self.rows.push(WorkItem {
-                order_rev: Revision::new(replay.cutoff),
-                delivery: DeliveryId {
-                    publication,
-                    index: 0,
-                },
-                target: asked.session,
-                target_revision: asked.session_revision,
-                qos: Qos::AtMostOnce,
-                cause: DeliveryCause::RetainedReplay,
-                retain: true,
-                expiry: None,
-                properties: None,
-                topic: bytes(topic),
-                payload: bytes(value),
-                claim: None,
-            });
-        }
-        self.rows.sort_by_key(WorkItem::cursor);
         let served = u32::try_from(found.len()).expect("a page");
         let exhausted = served < u32::from(asked.limit);
         if let Some((topic, _)) = found.last() {
             replay.after.clone_from(topic);
         }
+        let found = found.into_iter().map(|(t, v)| (t.clone(), v.clone()));
+        let (found, cutoff) = (found.collect(), replay.cutoff);
         if exhausted {
             self.replays.remove(first);
         }
+        let to = (asked.session, asked.session_revision, cutoff);
+        self.copy(found, asked.first_publication, to);
         CommitFacts::ReplayPageServed {
             session: asked.session,
             served,
@@ -836,16 +887,17 @@ fn claimed(recipe: &Recipe) -> Vec<SessionId> {
         .collect()
 }
 
-fn subscribed(update: &UpdateSubscriptions, cutoff_rev: Option<Revision>) -> CommitFacts {
+fn subscribed(
+    update: &UpdateSubscriptions,
+    replay_order: ReplayOrder,
+    [replayed, replayed_qos0]: [u32; 2],
+) -> CommitFacts {
     CommitFacts::SubscriptionsChanged {
         session: update.session,
         route_revision: update.route_revision.checked_next().expect("a revision"),
-        replayed: 0,
-        replayed_qos0: 0,
-        replay_order: cutoff_rev.map_or(
-            mqttiumd_contract::outcome::ReplayOrder::None,
-            mqttiumd_contract::outcome::ReplayOrder::Pages,
-        ),
+        replayed,
+        replayed_qos0,
+        replay_order,
     }
 }
 
