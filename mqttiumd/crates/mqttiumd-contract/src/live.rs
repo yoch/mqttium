@@ -6,9 +6,9 @@
 //! message frees it, and says what comes back ([`LiveFrame::end`]). Whoever
 //! writes to a connection says how far its output has got ([`OutputMark`]).
 
-use crate::ids::{DeliveryId, OperationId};
+use crate::ids::{ConnectionKey, DeliveryId, OperationId};
 use crate::message_expiry::MessageExpiry;
-use crate::packet::SharedBytes;
+use crate::packet::{Qos, SharedBytes};
 use crate::properties::PublishProperties;
 use crate::pubsub::{LiveOrigin, Qos0Origin, VolatilePublicationId};
 use alloc::sync::Arc;
@@ -245,6 +245,20 @@ impl LiveFrame {
     }
 }
 
+/// A message for one receiver at QoS 1 or 2 whose connection runs its exchanges
+/// (`Line::Exchanges`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LivePlace {
+    pub content: Arc<LiveContent>,
+    pub connection: ConnectionKey,
+    pub qos: Qos,
+    pub retain: bool,
+    /// The owner asks to be told once the output has got so far
+    /// (`Input::ExchangesGone`), at once if it has already. A newer point takes
+    /// the place of the one before.
+    pub tell: Option<OutputMark>,
+}
+
 /// Of which message a frame at QoS 0 is.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Qos0Frame {
@@ -365,7 +379,7 @@ impl OutputMark {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{ConnectionGeneration, ConnectionKey, SessionId};
+    use crate::ids::{ConnectionGeneration, SessionId};
     use crate::pubsub::VolatilePublicationId;
 
     /// Each part of a mark starts again by itself: when the bytes pass their

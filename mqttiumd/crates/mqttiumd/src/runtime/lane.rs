@@ -346,7 +346,8 @@ fn result_of(input: &Input) -> Option<ConnectionGeneration> {
         Input::FrameResult { connection, .. }
         | Input::Qos0EmitRefused { connection, .. }
         | Input::LiveRefused { connection, .. }
-        | Input::OutputGone { connection, .. } => Some(connection.generation),
+        | Input::OutputGone { connection, .. }
+        | Input::ExchangesGone { connection, .. } => Some(connection.generation),
         _ => None,
     }
 }

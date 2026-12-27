@@ -70,6 +70,7 @@ mod changes;
 mod connections;
 mod deliveries;
 mod filter_tree;
+mod lines;
 mod pubsub;
 mod qos0_queue;
 mod queue_bound;
@@ -416,6 +417,9 @@ struct Session {
     /// The session's durable QoS 1/2 obligations, committed and reserved
     /// when the per-session queue bound is set.
     queued_messages: u32,
+    /// It ends with its connection, and nothing was resumed: its messages at
+    /// QoS 1 and 2 stay in memory (`lines`).
+    in_memory: bool,
 }
 
 /// Where an exchange is listed for the close that ends it
@@ -1011,6 +1015,9 @@ struct Slot {
     /// is in `slot_by_key` no more, and only waits for the answer of the store,
     /// which it tells nobody.
     replaced: bool,
+    /// The store has nothing of it (`Owner::plan_given`): its end needs no
+    /// command either.
+    in_memory: bool,
 }
 
 impl Slot {
@@ -1334,6 +1341,15 @@ enum Change {
         inline_claims: InlineClaimPlans,
         unclaimed: Option<alloc::boxed::Box<Unclaimed>>,
     },
+    /// A PUBLISH whose message no session of the store gets: there is no
+    /// command, and its answer leaves in this step or waits for its turn.
+    Given(alloc::boxed::Box<lines::Given>),
+    /// The exchange of such a PUBLISH ends.
+    EndGiven {
+        slot: usize,
+    },
+    /// Only what `Draft::lines` says.
+    Lines,
     /// The admission of the exchange is known committed.
     Committed {
         slot: usize,
@@ -1493,6 +1509,8 @@ struct Draft {
     changes_awaited: bool,
     /// What the step does to the queues of the QoS 0 receivers.
     qos0_queues: Option<alloc::boxed::Box<qos0_queue::Step>>,
+    /// What it does to the messages of the sessions in memory.
+    lines: Option<alloc::boxed::Box<lines::Step>>,
 }
 
 impl Draft {
@@ -1555,6 +1573,7 @@ impl Draft {
         self.inline_outcome = None;
         self.non_inline_resolved = None;
         self.qos0_queues = None;
+        self.lines = None;
         self.effects.pubrel = None;
         self.page_refused = false;
         self.changes_awaited = false;
@@ -1843,6 +1862,7 @@ pub struct Owner {
     queue: queue_bound::QueueBound,
     /// The order of what a client publishes on a topic (`qos0_queue.rs`).
     qos0_queues: qos0_queue::Qos0Queues,
+    lines: lines::Lines,
     message_now: Option<MessageTime>,
     release_continuation: Option<ContinuationId>,
     release_continuations_started: bool,
@@ -2142,6 +2162,7 @@ impl Owner {
             wide_place: WidePlace::Anyone,
             queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
             qos0_queues: qos0_queue::Qos0Queues::new(max_exchanges),
+            lines: lines::Lines::new(max_sessions),
             message_now: None,
             release_continuation: None,
             release_continuations_started: false,
@@ -3219,6 +3240,7 @@ impl Owner {
             page_refused: false,
             changes_awaited: false,
             qos0_queues: None,
+            lines: None,
         }
     }
 
@@ -3808,6 +3830,9 @@ impl Owner {
                 gone,
                 waited,
             } => self.plan_output_gone(*connection, *gone, *waited, draft),
+            Input::ExchangesGone { connection, gone } => {
+                self.plan_exchanges_gone(*connection, *gone, draft)
+            }
             Input::ConnectionSettings {
                 connection,
                 receive_maximum,
@@ -4080,6 +4105,7 @@ impl Owner {
             session: alloc::boxed::Box::new(Session {
                 owner: None,
                 queued_messages: 0,
+                in_memory: false,
                 id: session,
                 client_id: client_id.clone(),
                 revision,
@@ -4577,19 +4603,30 @@ impl Owner {
         // a publication that matched receivers is not "unmatched", even
         // when the bound skipped every one of them.
         let matched = selected.len();
+        let message = (topic, payload, expiry.is_some(), properties.as_deref());
+        let in_memory = self.take_lines(&mut selected, *retain, message, draft);
         let queue = self.plan_queue(&mut selected);
         let connected = self.take_connected(&mut selected, *retain);
         let targets = selected.len();
+        // Nobody could find it again after a restart: neither its receivers,
+        // nor its publisher at QoS 2.
+        let given = self.lines.is_on()
+            && targets == 0
+            && !*retain
+            && queue.is_empty()
+            && (qos == Qos::AtLeastOnce || source.in_memory);
         if !fits(topic.len(), limits.max_topic_bytes)
             || length > limits.max_payload_bytes.get()
             || !fits(targets, limits.max_targets)
         {
             return never(draft);
         }
-        let cost = Credits::new(
-            PayloadBytes::new(pubsub::carried_bytes(topic, payload, properties.as_deref())),
-            ExchangeSlots::new(1),
-        );
+        let cost = if given {
+            lines::GIVEN_COST
+        } else {
+            let carried = pubsub::carried_bytes(topic, payload, properties.as_deref());
+            Credits::new(PayloadBytes::new(carried), ExchangeSlots::new(1))
+        };
         let lacking = |resource, amount| {
             Stop::Need(CapacityNeed {
                 resource,
@@ -4639,6 +4676,10 @@ impl Owner {
                 return Err(lacking(resource, missing));
             }
             Err(LeaseRefused::TableFull) => return Err(lacking(Resource::ExchangeSlots, 1)),
+        }
+        if given {
+            let receivers = (in_memory, connected);
+            return self.plan_given(session, publish_origin, packet, matched, receivers, draft);
         }
         if !self.qos0_queues.is_empty() {
             let no_room = |missing| lacking(Resource::PayloadBytes, missing);
@@ -4766,7 +4807,7 @@ impl Owner {
                 return Err(stop);
             }
         };
-        if *retain || !connected.is_empty() {
+        if *retain || !connected.is_empty() || !in_memory.is_empty() {
             let (generation, ingress_order) = publish_origin;
             let publisher = ConnectionKey {
                 session: source.id,
@@ -4783,7 +4824,7 @@ impl Owner {
             Self::plan_queue_admission(
                 &source.client_id,
                 message,
-                connected,
+                (connected, in_memory),
                 (operation, *retain),
                 draft,
             );
@@ -5185,6 +5226,11 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
         let held = &self.slots[slot];
+        if held.in_memory {
+            let (packet_id, reason) = (held.packet_id, AckReason::Success);
+            self.plan_answer(held, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
+            return Ok(Change::EndGiven { slot });
+        }
         let operation = self.operation(draft)?;
         let recipe = Recipe::ReleaseInbound(ReleaseInbound {
             operation,
@@ -5853,12 +5899,16 @@ impl Owner {
         // is still received (MQTT-4.3.2-3, MQTT-4.4.0-1).
         let current = self.connection_of(connection.session) == Some(connection.generation);
         if (failed || completed)
-            && let Some((slot, Some(finished))) = ended
+            && let Some((slot, admission)) = ended
         {
             if completed && current {
                 self.plan_held_release(connection.session, None, draft)?;
             }
-            return Ok(Change::End { slot, finished });
+            return match admission {
+                Some(finished) => Ok(Change::End { slot, finished }),
+                None if self.slots[slot].in_memory => Ok(Change::EndGiven { slot }),
+                None => Err(IMPOSSIBLE),
+            };
         }
         if current && !failed {
             self.plan_held_release(connection.session, None, draft)?;
@@ -6085,6 +6135,7 @@ impl Owner {
         // Of the command and of the slot.
         let digest = match &*change {
             Change::Admit { qos, .. } if *qos == Qos::ExactlyOnce => Self::digest_of(input),
+            Change::Given(given) if given.qos == Qos::ExactlyOnce => Self::digest_of(input),
             _ => None,
         };
         if let Some((persist, false)) = admitted {
@@ -6110,6 +6161,9 @@ impl Owner {
         }
         if let Some((operation, queue)) = draft.queue_planned.take() {
             self.apply_queue(operation, *queue);
+        }
+        if let Some(step) = draft.lines.take() {
+            self.apply_lines(*step, draft)?;
         }
         if let Some((effect, connection, frame)) = lent {
             Self::emit_lent_qos0(draft, effect, connection, frame, input)?;
@@ -6201,6 +6255,7 @@ impl Owner {
             for (_, _, done) in self.pubsub.close(connection, &*self.work) {
                 self.remember_finished(done)?;
             }
+            self.lines.end(connection);
             self.pubsub.start_continuation(draft.closed_continuation);
             if let Some(session) = self.session_of(connection) {
                 self.set_session_connection(session, None)?;
@@ -6292,12 +6347,7 @@ impl Owner {
                 inline_claims,
                 unclaimed,
             } => {
-                // The one that its client has forgotten, at QoS 1
-                // (`belongs_to`). Its command goes on, for its receivers.
-                if let Some(old) = self.slot_by_key.remove(&(session, packet_id)) {
-                    debug_assert_eq!(self.slots[old].qos, Qos::AtLeastOnce);
-                    self.slots[old].replaced = true;
-                }
+                self.replaces(session, packet_id);
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;
@@ -6332,6 +6382,7 @@ impl Owner {
                     retired: false,
                     digest,
                     replaced: false,
+                    in_memory: false,
                 })?;
                 let Unclaimed { read, kept } =
                     unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
@@ -6376,6 +6427,15 @@ impl Owner {
                         .insert(op, (publication, Unclaimed { read, kept }));
                 }
             }
+            Change::Given(given) => self.apply_given(*given, digest)?,
+            Change::EndGiven { slot } => {
+                if self.slots.get(slot).ok_or(STALE)?.state == SlotState::ReleaseRequested {
+                    self.release_cursor = slot.saturating_add(1);
+                    self.release_continuation = None;
+                }
+                self.end_slot(slot)?;
+            }
+            Change::Lines => {}
             Change::Committed { slot, admission } => {
                 if !matches!(
                     self.slots.get(slot).map(|h| &h.state),
@@ -6616,7 +6676,7 @@ impl Owner {
                 self.index_slot_state(released.slot);
             }
             Next::AwaitPubrel => self.await_pubrel(released.slot)?,
-            Next::End => self.end_held(released.slot)?,
+            Next::End => self.end_slot(released.slot)?,
         }
         Ok(())
     }
@@ -6644,22 +6704,31 @@ impl Owner {
         Ok(())
     }
 
-    /// Ends an exchange whose answer was held: its lease returns and the
-    /// operation its result ended stays visible to a late result.
-    fn end_held(&mut self, index: usize) -> Result<(), CoreFault> {
+    /// Ends an exchange that is answered: its lease returns, and the operation
+    /// its result ended, if it had one, stays visible to a late result.
+    fn end_slot(&mut self, index: usize) -> Result<(), CoreFault> {
         const STALE: CoreFault = CoreFault::StalePlan;
-        let lease = {
-            let held = self.slots.get(index).ok_or(STALE)?;
-            if held.admission.is_none() {
-                return Err(STALE);
-            }
-            held.lease
-        };
-        if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
+        let held = self.slots.get(index).ok_or(STALE)?;
+        if held.admission.is_none() && !held.in_memory {
             return Err(STALE);
         }
-        let finished = self.remove_slot_at(index)?.ok_or(STALE)?;
-        self.remember_finished(finished)
+        if self.leases.release(held.lease) != Ok(ReleaseOutcome::Released) {
+            return Err(STALE);
+        }
+        match self.remove_slot_at(index)? {
+            Some(finished) => self.remember_finished(finished),
+            None => Ok(()),
+        }
+    }
+
+    /// Another message takes this Packet Identifier. An exchange at QoS 1 that
+    /// its client has forgotten had it (`belongs_to`): its command goes on, for
+    /// its receivers.
+    fn replaces(&mut self, session: SessionId, packet_id: InboundPacketId) {
+        if let Some(old) = self.slot_by_key.remove(&(session, packet_id)) {
+            debug_assert_eq!(self.slots[old].qos, Qos::AtLeastOnce);
+            self.slots[old].replaced = true;
+        }
     }
 
     /// Ends the exchanges the close of `connection` ends, in slot order:
@@ -6715,21 +6784,13 @@ impl Owner {
                 ) {
                     self.await_pubrel(index)?;
                 } else {
-                    self.end_held(index)?;
+                    self.end_slot(index)?;
                 }
             }
             SlotState::AckPending {
                 connection: key, ..
             } if key.generation == connection => {
-                let lease = held.lease;
-                if held.admission.is_none() {
-                    return Err(CoreFault::StalePlan);
-                }
-                if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
-                    return Err(CoreFault::StalePlan);
-                }
-                let finished = self.remove_slot_at(index)?.ok_or(CoreFault::StalePlan)?;
-                self.remember_finished(finished)?;
+                self.end_slot(index)?;
             }
             _ => {}
         }
@@ -6804,6 +6865,7 @@ impl Owner {
                 let session = Session {
                     owner: owner.clone(),
                     queued_messages: 0,
+                    in_memory: false,
                     id: *session,
                     client_id: client_id.clone(),
                     revision: *revision,
@@ -6856,6 +6918,7 @@ impl Owner {
                     retired: false,
                     digest: Some(*digest),
                     replaced: false,
+                    in_memory: false,
                 })?;
             }
             // What an older epoch established about its operations

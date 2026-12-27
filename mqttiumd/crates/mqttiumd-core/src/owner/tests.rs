@@ -72,6 +72,7 @@ impl Owner {
             page_refused: false,
             changes_awaited: false,
             qos0_queues: None,
+            lines: None,
         };
         let change = match if self.revision.checked_next().is_ok() {
             self.plan_change(input, &mut draft)
@@ -454,6 +455,7 @@ fn kind(effect: &Effect) -> &'static str {
         Effect::EmitPublish { .. } => "EmitPublish",
         Effect::EmitQos0 { .. } => "EmitQos0",
         Effect::AwaitOutput { .. } => "AwaitOutput",
+        Effect::GiveLive { .. } => "GiveLive",
         Effect::Qos0Dropped { .. } => "Qos0Dropped",
         Effect::SessionQueueDropped { .. } => "SessionQueueDropped",
         Effect::DeliveryDiscarded { .. } => "DeliveryDiscarded",

@@ -1550,7 +1550,7 @@ pub(super) enum Emission {
 /// Expiry Interval when the message has one (MQTT-3.3.2-6), payload. No
 /// property is optional, so nothing can be left out to make a packet fit.
 /// `None` is an arithmetic overflow.
-fn publish_packet_size(
+pub(super) fn publish_packet_size(
     topic: usize,
     payload: usize,
     packet_identifier: bool,
@@ -2569,7 +2569,12 @@ impl Owner {
             return Ok(None);
         }
         let batch = super::LiveQos0Batch { message, targets };
-        let waits = self.plan_queue_wait(client_id, batch, (ahead, retained), draft)?;
+        let waits = self.plan_queue_wait(
+            client_id,
+            (batch, alloc::vec::Vec::new()),
+            (ahead, retained),
+            draft,
+        )?;
         Ok(Some(Live::Behind(alloc::boxed::Box::new(waits))))
     }
 
@@ -5388,6 +5393,7 @@ impl Owner {
     /// decides whether a message has room.
     pub fn live_freed(&mut self, freed: Freed) {
         self.pubsub.volatile.freed(freed);
+        self.lines.freed(freed.exchanges);
     }
 
     /// Room for `places` more deliveries of `bytes`, `one` for the first of

@@ -22,7 +22,7 @@ use crate::ids::{
     ExchangeId, InboundPacketId, LogicalDuration, LogicalOwnerId, LogicalTime, OperationId,
     OutboundPacketId, OutboxSerial, PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
-use crate::live::{OutputMark, Qos0Frame};
+use crate::live::{LivePlace, OutputMark, Qos0Frame};
 use crate::message_digest::MessageDigest;
 use crate::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use crate::outcome::{EpochGrant, Knowledge, StoreReply};
@@ -345,6 +345,13 @@ pub enum Input {
         gone: OutputMark,
         waited: bool,
     },
+    /// The messages that `connection` was given for its exchanges have got as
+    /// far as `gone`, the point that the owner asked for or further
+    /// (`LivePlace::tell`).
+    ExchangesGone {
+        connection: ConnectionKey,
+        gone: OutputMark,
+    },
     ConnectionSettings {
         connection: ConnectionGeneration,
         receive_maximum: u16,
@@ -500,6 +507,10 @@ pub enum Effect {
         connection: ConnectionKey,
         point: OutputMark,
     },
+    /// Messages at QoS 1 and 2 for connections that run the exchanges of their
+    /// session, in the order of each. The adapter takes them all: a connection
+    /// that has ended frees its own (`LiveFrame::end`).
+    GiveLive { places: alloc::vec::Vec<LivePlace> },
     /// An explicit bounded owner decision, including drops before any adapter transfer.
     Qos0Dropped {
         origin: Qos0Origin,
@@ -615,6 +626,7 @@ impl Effect {
             | Self::SessionChanged { .. }
             | Self::EmitQos0 { .. }
             | Self::AwaitOutput { .. }
+            | Self::GiveLive { .. }
             | Self::Qos0Dropped { .. }
             | Self::DeliveryDiscarded { .. }
             | Self::EmitPublish { .. }

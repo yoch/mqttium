@@ -1387,6 +1387,7 @@ impl Sink<'_, '_> {
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
+            Effect::GiveLive { .. } => unreachable!("no session is in memory"),
             Effect::Qos0Dropped {
                 origin,
                 target,

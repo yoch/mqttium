@@ -4,7 +4,7 @@
 //! model `models/retained-order`.
 use super::*;
 use crate::contract::command::{
-    ClaimDelivery, ConsumeDelivery, DeliveryCause, UpdateSubscriptions,
+    ClaimDelivery, ConsumeDelivery, DeliveryCause, FinishDelivery, UpdateSubscriptions,
 };
 use crate::contract::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECOND};
 use crate::contract::pubsub::{Qos0DropReason, WorkCursor, WorkItem};
@@ -13,6 +13,8 @@ use crate::contract::session::{SessionCancellations, SessionChange, SessionEndRe
 use crate::contract::wide::MIN_WIDE_TARGETS;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
 use std::collections::VecDeque;
+
+mod memory;
 
 const TOPIC: &[u8] = b"p1/example";
 
@@ -64,6 +66,10 @@ struct Flow {
     missed: u32,
     /// The target and the reason of each record.
     lost: Vec<(Option<SessionId>, Qos0DropReason)>,
+    /// The answers to the publications.
+    answers: Vec<OutboundFrame>,
+    /// The readers acknowledge what they are sent.
+    acknowledges: bool,
     /// The transport writes nothing, and what is sent holds its place until
     /// `writes_again`.
     stuck: bool,
@@ -107,6 +113,8 @@ impl Flow {
             dropped: 0,
             missed: 0,
             lost: Vec::new(),
+            answers: Vec::new(),
+            acknowledges: false,
             stuck: false,
             unwritten: Vec::new(),
             wills: None,
@@ -192,6 +200,28 @@ impl Flow {
                     } => {
                         let page = self.work_page(id, session, limit as usize, after);
                         self.applied(page);
+                        self.world.owner.page_gone(id);
+                    }
+                    Effect::EmitPublish {
+                        connection,
+                        packet_id,
+                        payload,
+                        retain,
+                        ..
+                    } if self.acknowledges => {
+                        let to = connection.generation;
+                        self.frames
+                            .push((to.get(), payload.as_slice().to_vec(), retain));
+                        self.applied(frame_written(id, connection));
+                        self.order += 1;
+                        self.applied(Input::Packet {
+                            connection: to,
+                            ingress_order: self.order,
+                            packet: InboundPacket::Puback {
+                                packet_id,
+                                reason: 0,
+                            },
+                        });
                     }
                     Effect::EmitPublish {
                         connection,
@@ -213,7 +243,10 @@ impl Flow {
                             self.applied(frame_written(id, connection));
                         }
                     }
-                    Effect::EmitFrame { connection, .. } => {
+                    Effect::EmitFrame {
+                        connection, frame, ..
+                    } => {
+                        self.answers.push(frame);
                         self.applied(frame_written(id, connection));
                     }
                     Effect::Qos0Dropped {
@@ -291,7 +324,7 @@ impl Flow {
         *at = qos;
         *retain = retained;
         *id = (qos != Qos::AtMostOnce).then(|| packet_id(self.packets));
-        *payload = bytes(value);
+        *payload = SharedBytes::copy_from(value, 1 << 20).expect("short");
         self.offer(packet, None)
     }
 
@@ -422,6 +455,15 @@ impl Flow {
                     target: c.target,
                     packet_id: c.packet_id,
                     claim: c.operation,
+                },
+            ),
+            Recipe::FinishDelivery(c) => (
+                None,
+                CommitFacts::DeliveryFinished {
+                    delivery: c.delivery,
+                    target: c.target,
+                    packet_id: c.packet_id,
+                    claim: c.claim,
                 },
             ),
             Recipe::ConsumeDelivery(c) => (
@@ -575,6 +617,7 @@ impl Flow {
         let recipe = command.recipe.get();
         let (topic, targets) = match recipe.inner_publication() {
             Recipe::ClaimDelivery(ClaimDelivery { delivery, .. })
+            | Recipe::FinishDelivery(FinishDelivery { delivery, .. })
             | Recipe::ConsumeDelivery(ConsumeDelivery { delivery, .. }) => {
                 self.rows.retain(|row| row.delivery != *delivery);
                 return;
@@ -707,6 +750,18 @@ impl Flow {
         done.1
     }
 
+    /// All that is with the store is executed and answered.
+    fn commit_all(&mut self) {
+        while !self.lane.is_empty() {
+            self.commit();
+        }
+    }
+
+    fn closes(&mut self, connection: u64) {
+        close_wide(&mut self.world, connection);
+        self.take(None);
+    }
+
     /// The deadline that `operation` waits for ends.
     fn deadline_of(&mut self, operation: OperationId) {
         let token = self.deadlines[&operation];
@@ -749,9 +804,7 @@ impl Flow {
     /// No more messages nor faults: what is in flight ends.
     fn settle(&mut self) {
         for _ in 0..100 {
-            while !self.lane.is_empty() {
-                self.commit();
-            }
+            self.commit_all();
             for operation in self.waiting() {
                 if self.waiting().contains(&operation) {
                     self.fire(operation);

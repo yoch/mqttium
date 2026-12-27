@@ -668,6 +668,7 @@ fn beyond(input: &Input) -> Option<u64> {
         | Input::Qos0EmitRefused { .. }
         | Input::LiveRefused { .. }
         | Input::OutputGone { .. }
+        | Input::ExchangesGone { .. }
         | Input::ConnectionSettings { .. }
         | Input::ConnectionClosed { .. }
         | Input::WorkAvailable { .. }
@@ -877,6 +878,10 @@ fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
             connection: key,
             gone: OutputMark::new(1, 1),
             waited: true,
+        },
+        Input::ExchangesGone {
+            connection: key,
+            gone: OutputMark::new(1, 1),
         },
         Input::ConnectionSettings {
             connection,

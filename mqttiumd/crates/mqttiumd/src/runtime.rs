@@ -6719,6 +6719,7 @@ impl Runtime<'_> {
                 | Input::Qos0EmitRefused { .. }
                 | Input::LiveRefused { .. }
                 | Input::OutputGone { .. }
+                | Input::ExchangesGone { .. }
         )
     }
     #[inline]
@@ -9977,7 +9978,7 @@ impl Runtime<'_> {
             Input::Qos0EmitRefused { connection, .. } => {
                 facts.ready_work = Some((connection.session, false));
             }
-            Input::LiveRefused { .. } | Input::OutputGone { .. } => {}
+            Input::LiveRefused { .. } | Input::OutputGone { .. } | Input::ExchangesGone { .. } => {}
             Input::WillPage { items, next, .. } => {
                 facts.will_progress = next.is_some();
                 // The Wills of a page go to the writer together: one commit

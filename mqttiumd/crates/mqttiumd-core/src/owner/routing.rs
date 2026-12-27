@@ -784,7 +784,7 @@ impl Owner {
     /// `order` has no answer yet (its admission pending or its answer
     /// held): an answer made now would overtake it. Unlike
     /// [`Owner::preceded`], the asker holds no exchange of its own.
-    fn answer_owed_before(&self, session: SessionId, order: u64) -> bool {
+    pub(super) fn answer_owed_before(&self, session: SessionId, order: u64) -> bool {
         if self.unanswered_slots == 0 {
             return false;
         }
@@ -812,6 +812,7 @@ impl Owner {
         self.route_index.access = Access::new(policy);
         self.route_index.access_revision += 1;
         self.recompute_coverage();
+        self.judge_lines();
     }
 
     /// The revision of the policy in force.
@@ -822,7 +823,8 @@ impl Owner {
 
     /// Whether `session` is held and may read `topic` under the policy in
     /// force.
-    pub(super) fn may_read(&self, session: SessionId, topic: &[u8]) -> bool {
+    #[must_use]
+    pub fn may_read(&self, session: SessionId, topic: &[u8]) -> bool {
         self.session_by_id
             .get(&session)
             .and_then(|&index| self.sessions.as_slice().get(index))
@@ -1300,6 +1302,7 @@ mod tests {
         Session {
             owner: None,
             queued_messages: 0,
+            in_memory: false,
             id: SessionId::new(id),
             client_id: bytes(alloc::string::ToString::to_string(&id).as_bytes()),
             revision: Revision::new(1),

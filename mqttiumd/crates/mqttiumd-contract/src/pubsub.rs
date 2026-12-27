@@ -160,17 +160,22 @@ impl Qos0DropReason {
 
 /// Why the owner ended a claimed QoS 1 or 2 delivery without sending it
 /// (ADR 0025, amendment of 21 November 2026). The obligation ends through
-/// its guarded `FinishDelivery`; no PUBLISH and no acknowledgement exist.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// its guarded `FinishDelivery`; no PUBLISH and no acknowledgement exist. One
+/// kept in memory for its session has none, and just goes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum DeliveryDiscardReason {
     /// The only encoding of its PUBLISH exceeds the Maximum Packet Size of
     /// the receiving connection (MQTT-3.1.2-25).
     PacketTooLarge,
+    /// The client of a session kept in memory has lost the right to read the
+    /// topic since the message was accepted.
+    AccessRevoked,
 }
 impl DeliveryDiscardReason {
     pub const fn code(self) -> &'static str {
         match self {
             Self::PacketTooLarge => "packet_too_large",
+            Self::AccessRevoked => "access_revoked",
         }
     }
 }

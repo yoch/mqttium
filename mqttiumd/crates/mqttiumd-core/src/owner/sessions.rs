@@ -2249,7 +2249,7 @@ impl Owner {
                         retired,
                         route_revision,
                         cancelled,
-                        ..
+                        session_present,
                     } => {
                         if let Some(old) = retired {
                             self.retire_session(old)?;
@@ -2267,7 +2267,12 @@ impl Owner {
                             .get(&session)
                             .and_then(|&index| self.sessions.as_slice().get(index))
                             .map_or(0, |held| held.queued_messages);
+                        // The one place that decides it.
+                        let in_memory = self.lines.is_on()
+                            && !session_present
+                            && expiry == SessionExpiry::OnDisconnect;
                         let value = Session {
+                            in_memory,
                             owner,
                             queued_messages,
                             id: session,
@@ -2292,6 +2297,9 @@ impl Owner {
                             self.replace_session(index, value)?;
                         } else {
                             self.push_session(value)?;
+                        }
+                        if in_memory && let Some(generation) = connection {
+                            self.begin_line(session, generation);
                         }
                         // The connection's settings came with its CONNECT:
                         // the scan owed to the session goes to them now.
@@ -2403,6 +2411,7 @@ impl Owner {
                 for (_, _, done) in self.pubsub.close(generation, &*self.work) {
                     self.remember_finished(done)?;
                 }
+                self.lines.end(generation);
             }
             let _ = self.remove_session_at(index)?;
         }

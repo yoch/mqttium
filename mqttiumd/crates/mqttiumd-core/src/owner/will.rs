@@ -724,10 +724,13 @@ impl Owner {
         };
         // A QoS 1/2 receiver at its queue bound is skipped, as for any
         // publication; the Will goes to the others.
+        let topic = &intent.spec.topic;
+        let message = (topic, &intent.spec.payload, false, None);
+        let in_memory = self.take_lines(&mut selected, retain, message, draft);
         let queue = self.plan_queue(&mut selected);
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let connected = self.take_connected(&mut selected, retain);
-        let received = selected.len() > 0 || !connected.is_empty();
+        let received = selected.len() > 0 || !connected.is_empty() || !in_memory.is_empty();
         // While Wills are behind this one, the page keeps the room of its own
         // answer.
         if matches!(to, GoesOn::Page(_))
@@ -752,7 +755,6 @@ impl Owner {
             draw(&mut draft.counters.payload, PayloadSeq::checked_next)?,
         );
         let route_revision = self.route_revision.ok_or(IMPOSSIBLE)?;
-        let topic = intent.spec.topic.clone();
         let length = PayloadBytes::new(intent.spec.payload.len() as u64);
         let payload = &intent.spec.payload;
         let carried = PayloadRef {
@@ -809,7 +811,7 @@ impl Owner {
                 // The copies of those that keep up leave with the commit, as those
                 // of a PUBLISH do. Read after it, they could come behind what the
                 // client says next (`models/wills-together`).
-                let bytes = || super::pubsub::carried_bytes(&topic, payload, None);
+                let bytes = || super::pubsub::carried_bytes(topic, payload, None);
                 let (claims, unclaimed) = self.local_claims(&selected, (retain, false), bytes());
                 (will, claims, unclaimed)
             };
@@ -824,7 +826,7 @@ impl Owner {
         };
         // Those that get it at QoS 0 get it once it is known committed. Sent
         // before, it could be sent again after a crash.
-        if retain || !connected.is_empty() {
+        if retain || !connected.is_empty() || !in_memory.is_empty() {
             let message = LiveMessage {
                 access_revision: self.access_revision(),
                 origin: LiveOrigin::Will { will: intent.id },
@@ -834,7 +836,8 @@ impl Owner {
                 properties: None,
             };
             let client_id = &intent.client_id;
-            Self::plan_queue_admission(client_id, message, connected, (operation, retain), draft);
+            let receivers = (connected, in_memory);
+            Self::plan_queue_admission(client_id, message, receivers, (operation, retain), draft);
         }
         let flight = Flight {
             will: intent.id,

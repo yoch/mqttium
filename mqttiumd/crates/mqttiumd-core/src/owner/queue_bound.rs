@@ -96,6 +96,11 @@ impl Owner {
         Some(self.sessions.as_slice()[index].queued_messages)
     }
 
+    /// How many times `session` was skipped since they were last taken.
+    pub(super) fn queue_drops(&mut self, session: SessionId) -> &mut u64 {
+        self.queue.dropped.get_or_insert_default(session)
+    }
+
     /// Moves out the receivers skipped since the last call, per session.
     pub fn take_queue_dropped(&mut self, out: &mut Vec<(SessionId, u64)>) {
         if self.queue.dropped.is_empty() {
@@ -107,7 +112,7 @@ impl Owner {
 
     /// The bound of the session at `index`: `limit + 2 × W`, or `None`
     /// without a bound.
-    fn queue_cap(&self, index: usize) -> Option<u32> {
+    pub(super) fn queue_cap(&self, index: usize) -> Option<u32> {
         if self.queue.limit == 0 {
             return None;
         }
@@ -153,7 +158,7 @@ impl Owner {
     /// Applies what `plan_queue` decided, for the operation `operation`.
     pub(super) fn apply_queue(&mut self, operation: OperationId, plan: QueuePlan) {
         for &session in &plan.skipped {
-            let n = self.queue.dropped.get_or_insert_default(session);
+            let n = self.queue_drops(session);
             *n = n.saturating_add(1);
         }
         if plan.counted.is_empty() {

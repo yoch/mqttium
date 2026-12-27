@@ -2,8 +2,9 @@
 //! does, they hold the share of each live message that they are given, end it
 //! with its frame, count how far they have got, and answer a lane that asks.
 use super::*;
-use crate::contract::live::{Freed, LiveFrame, OutputMark, Qos0Frame};
+use crate::contract::live::{Freed, LiveFrame, LivePlace, OutputMark, Qos0Frame};
 use crate::contract::pubsub::VolatilePublicationId;
+use std::collections::VecDeque;
 
 #[derive(Default)]
 struct Output {
@@ -12,6 +13,15 @@ struct Output {
     point: Option<OutputMark>,
     /// It has got there: the core is told when it next looks.
     passed: bool,
+}
+
+/// The messages at QoS 1 and 2 of a connection that runs the exchanges of its
+/// session: what it was given and has not written.
+#[derive(Default)]
+struct Exchanges {
+    waiting: VecDeque<LivePlace>,
+    gone: OutputMark,
+    point: Option<OutputMark>,
 }
 
 struct Frame {
@@ -23,6 +33,7 @@ struct Frame {
 pub(in crate::owner) struct Wire {
     frames: BTreeMap<EffectId, Frame>,
     outputs: BTreeMap<ConnectionKey, Output>,
+    exchanges: BTreeMap<ConnectionKey, Exchanges>,
     freed: Freed,
 }
 
@@ -65,6 +76,14 @@ impl Wire {
                 });
                 (None, answer)
             }
+            Effect::GiveLive { places } => {
+                for place in core::mem::take(places) {
+                    let output = self.exchanges.entry(place.connection).or_default();
+                    output.point = place.tell.or(output.point);
+                    output.waiting.push_back(place);
+                }
+                (None, None)
+            }
             _ => (Some(effect), None),
         }
     }
@@ -104,6 +123,31 @@ impl Wire {
         None
     }
 
+    /// The output of `connection` writes `count` of its messages at QoS 1 and 2,
+    /// or all that it has.
+    pub(in crate::owner) fn writes(
+        &mut self,
+        connection: ConnectionKey,
+        count: usize,
+    ) -> Vec<LivePlace> {
+        let Some(output) = self.exchanges.get_mut(&connection) else {
+            return Vec::new();
+        };
+        let count = count.min(output.waiting.len());
+        let written: Vec<_> = output.waiting.drain(..count).collect();
+        for place in &written {
+            output.gone = output.gone.plus(1, place.content.carried());
+        }
+        written
+    }
+
+    /// The transport is done with `places`: they are in memory no more.
+    pub(in crate::owner) fn frees(&mut self, places: Vec<LivePlace>) {
+        for place in places {
+            self.freed += LiveFrame::Shared(place.content).end();
+        }
+    }
+
     /// What the frames that have ended gave back.
     pub(in crate::owner) fn freed(&self) -> Freed {
         self.freed
@@ -113,14 +157,19 @@ impl Wire {
     /// finds them when it looks.
     pub(in crate::owner) fn passed(&mut self) -> Vec<Input> {
         let outputs = self.outputs.iter_mut();
-        outputs
-            .filter_map(|(connection, output)| {
-                core::mem::take(&mut output.passed).then_some(Input::OutputGone {
-                    connection: *connection,
-                    gone: output.gone,
-                    waited: true,
-                })
+        let passed = outputs.filter_map(|(connection, output)| {
+            core::mem::take(&mut output.passed).then_some(Input::OutputGone {
+                connection: *connection,
+                gone: output.gone,
+                waited: true,
             })
-            .collect()
+        });
+        let exchanges = self.exchanges.iter_mut();
+        let gone = exchanges.filter_map(|(&connection, output)| {
+            let gone = output.gone;
+            let reached = output.point.take_if(|point| gone.reaches(*point));
+            reached.map(|_| Input::ExchangesGone { connection, gone })
+        });
+        passed.chain(gone).collect()
     }
 }
