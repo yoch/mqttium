@@ -107,6 +107,9 @@ pub enum WakeCondition {
     /// free, and it is the turn of this message
     /// (`Owner::set_wide_place` in the core).
     WidePlaceFree,
+    /// There is memory for this message until its receivers have it, and it is
+    /// its turn (`Owner::next_woken_publisher` in the core).
+    ReceiversReady,
     /// An adapter accepted an effect and freed its slot.
     EffectAccepted,
     /// A result was delivered and its reserve returned.

@@ -109,7 +109,8 @@ deadline_sources! {
     SessionExpiry => "session",
     /// The tick and the boot-time timer's fallback (`Runtime::tick_bound`).
     Tick => "tick",
-    /// The next look for the room that a read of stored work waits for
+    /// The next look for the room that a read of stored work waits for, or a
+    /// message in memory
     /// (`RoomWatch::due`).
     PageRoom => "page-room",
     /// The next reading of the broker's own topics, while a client subscribes
@@ -443,7 +444,10 @@ impl Runtime<'_> {
             queue_dropped: read_source(DeadlineSource::QueueDropped, self.queue_dropped.due.get()),
             session_expiry: read_source(DeadlineSource::SessionExpiry, sessions),
             tick: read_source(DeadlineSource::Tick, tick),
-            page_room: read_source(DeadlineSource::PageRoom, self.room.due(&self.read_line)),
+            page_room: read_source(
+                DeadlineSource::PageRoom,
+                self.room.due(&self.read_line, &self.owner),
+            ),
             sys_topics: read_source(DeadlineSource::SysTopics, self.sys_topics_due()),
             scalars,
         };
@@ -485,7 +489,7 @@ impl Runtime<'_> {
             DeadlineSource::QueueDropped => self.queue_dropped.due_recomputed(),
             DeadlineSource::SessionExpiry => self.session_wait_until(now),
             DeadlineSource::Tick => self.tick_bound(now),
-            DeadlineSource::PageRoom => self.room.due(&self.read_line),
+            DeadlineSource::PageRoom => self.room.due(&self.read_line, &self.owner),
             DeadlineSource::SysTopics => self.sys_topics_due(),
             DeadlineSource::Maintenance => self.maintenance_due(now),
             DeadlineSource::WillDiscovery => self.will_discovery_due(),

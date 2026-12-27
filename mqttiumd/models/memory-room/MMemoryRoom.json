@@ -2,12 +2,16 @@
   "acceptance": 2,
   "module": "MMemoryRoom.tla",
   "status": "specification",
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "The messages kept in memory for sessions that end with their connection (D1: global byte room only, no late-receiver waits). A message waits at its own connection in one FIFO line only while global room lacks; acknowledgements behind it pass. A silent receiver gives up unsent queued messages when room lacks; if silent output still blocks the room, holders are warned, may pass one message past the limit so a send-blocked single-threaded client can read, and are closed if still silent.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/memory_lines.rs",
+    "mqttiumd/crates/mqttiumd/src/net/live_loom_tests.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {
     "WhoeverWaitsGoes": [
@@ -408,20 +412,24 @@
       "config": "MMemoryRoom-mut-an-acknowledgement-keeps-its-place.cfg",
       "kind": "guard",
       "expect": "violation",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test puback_passes_a_room_waiting_publish_without_false_silence_drop comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/memory_lines.rs",
+          "test": "puback_passes_a_room_waiting_publish_without_false_silence_drop"
+        }
+      ],
       "invariant": "NobodyMisses"
     },
     {
       "config": "MMemoryRoom-mut-a-silent-one-keeps-its-messages.cfg",
       "kind": "guard",
       "expect": "liveness",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test silent_non_acking_receiver_gives_up_unsent_queue_under_shortage comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "silent_non_acking_receiver_gives_up_unsent_queue_under_shortage"
+        }
+      ],
       "property": "WhoeverWaitsGoes",
       "allow_deadlock": "a wait that nothing ends is the violation itself"
     },
@@ -429,10 +437,12 @@
       "config": "MMemoryRoom-mut-a-silent-one-is-never-closed.cfg",
       "kind": "guard",
       "expect": "liveness",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test silent_non_reading_receiver_holding_room_is_closed_after_warning comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/memory_lines.rs",
+          "test": "silent_non_reading_receiver_holding_room_is_closed_after_warning"
+        }
+      ],
       "property": "WhoeverWaitsGoes",
       "allow_deadlock": "a wait that nothing ends is the violation itself"
     },
@@ -440,20 +450,24 @@
       "config": "MMemoryRoom-mut-one-that-keeps-the-room-waits-too.cfg",
       "kind": "guard",
       "expect": "violation",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test warned_single_threaded_holder_passes_one_message_past_room_limit comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "warned_single_threaded_holder_passes_one_message_past_room_limit"
+        }
+      ],
       "invariant": "OnlySilentOnesAreClosed"
     },
     {
       "config": "MMemoryRoom-mut-whoever-fits-passes.cfg",
       "kind": "guard",
       "expect": "liveness",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test short_publishes_do_not_pass_a_waiting_large_publish_in_room_line comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "short_publishes_do_not_pass_a_waiting_large_publish_in_room_line"
+        }
+      ],
       "property": "WhoeverWaitsGoes",
       "allow_deadlock": "a wait that nothing ends is the violation itself"
     },
@@ -461,10 +475,12 @@
       "config": "MMemoryRoom-mut-a-write-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "liveness",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test write_freeing_memory_room_wakes_the_waiting_room_line comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "write_freeing_memory_room_wakes_the_waiting_room_line"
+        }
+      ],
       "property": "WhoeverWaitsGoes",
       "allow_deadlock": "a wait that nothing ends is the violation itself"
     },
@@ -472,10 +488,12 @@
       "config": "MMemoryRoom-mut-a-silent-one-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "liveness",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test marking_a_receiver_silent_wakes_the_waiting_room_line comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "marking_a_receiver_silent_wakes_the_waiting_room_line"
+        }
+      ],
       "property": "WhoeverWaitsGoes",
       "allow_deadlock": "a wait that nothing ends is the violation itself"
     },
@@ -483,10 +501,12 @@
       "config": "MMemoryRoom-mut-an-end-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "liveness",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line"
+        }
+      ],
       "property": "WhoeverWaitsGoes",
       "allow_deadlock": "a wait that nothing ends is the violation itself"
     },
@@ -494,10 +514,12 @@
       "config": "MMemoryRoom-mut-what-is-given-up-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "liveness",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test silent_drop_waiting_reply_wakes_the_waiting_room_line comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "silent_drop_waiting_reply_wakes_the_waiting_room_line"
+        }
+      ],
       "property": "WhoeverWaitsGoes",
       "allow_deadlock": "a wait that nothing ends is the violation itself"
     },
@@ -505,10 +527,12 @@
       "config": "MMemoryRoom-mut-a-reload-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "liveness",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test acl_reload_freeing_memory_room_wakes_the_waiting_room_line comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "acl_reload_freeing_memory_room_wakes_the_waiting_room_line"
+        }
+      ],
       "property": "WhoeverWaitsGoes",
       "allow_deadlock": "a wait that nothing ends is the violation itself"
     },
@@ -516,10 +540,12 @@
       "config": "MMemoryRoom-mut-what-a-reload-took-keeps-room.cfg",
       "kind": "guard",
       "expect": "violation",
-      "pending": {
-        "date": "2026-12-27",
-        "reason": "test acl_reload_withdrawing_waiting_exchanges_releases_memory_room_bytes comes with D1 commit 5"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "acl_reload_withdrawing_waiting_exchanges_releases_memory_room_bytes"
+        }
+      ],
       "invariant": "KeptForItsReceivers"
     },
     {

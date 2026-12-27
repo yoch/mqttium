@@ -2431,12 +2431,13 @@ fn serve_single_owner(
         #[cfg(test)]
         census_pass(runtime.progress != pass_before);
         // An expiry scan that can go on has no producer to announce it, nor
-        // has the turn of a wide message.
+        // has the turn of a wide message, nor one for which there is memory.
         // A transport held for close credit is taken by the pass after the
         // one that returned the credit.
         leftover |= !accepts_drained
             || held.returned(runtime)
             || runtime.wide_line_moves()
+            || runtime.owner.publishers_are_woken()
             || runtime.message_scan_left
             || runtime.session_scan_left
             || crate::net::inline_has_work();
@@ -3282,6 +3283,7 @@ pub(super) fn runtime_on_boot<'a>(
         deferred_retries: 0,
         deferred_refusal: None,
         wide: Default::default(),
+        publishers: Default::default(),
         others_went: false,
         will_read_waits: false,
         progress_at: peer_deadlines::Progress {

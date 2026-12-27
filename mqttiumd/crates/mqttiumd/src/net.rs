@@ -178,6 +178,10 @@ pub(crate) struct OutputProgress {
     /// transport leaves it unread, for want of room towards the core
     /// (`ConnCore::note_input`).
     pub input_changes: u32,
+    /// The answers that the client has given to the messages of the exchanges
+    /// that its connection runs, while it has all those it was sent and owes
+    /// some.
+    pub unanswered: Option<u64>,
 }
 
 /// Bytes one reactor thread scratch read buffer holds per turn.
@@ -1132,13 +1136,16 @@ impl ConnCore {
     /// `Connection::output_progress`.
     fn output_progress(&self) -> OutputProgress {
         let written = self.published_seq.load(Ordering::SeqCst);
-        let queued = (self.outgoing.lock()).map_or(written, |state| state.admitted);
+        let (queued, unanswered) = (self.outgoing.lock()).map_or((written, None), |state| {
+            (state.admitted, state.unanswered(written))
+        });
         OutputProgress {
             queued,
             written,
             taken: self.taken(),
             received: self.received.load(Ordering::Relaxed),
             input_changes: self.input_changes.load(Ordering::Relaxed),
+            unanswered,
         }
     }
 
@@ -3215,6 +3222,13 @@ impl ReadyQueue {
         })
     }
 
+    /// What the live messages have given back, read once `want_room` has said
+    /// that one waits for it.
+    pub(crate) fn want_live(&self) -> mqttiumd_contract::live::Freed {
+        crate::sync::fence(Ordering::SeqCst);
+        self.live.freed()
+    }
+
     /// Tests: the publications that took the lock since the last call.
     #[cfg(test)]
     pub(crate) fn take_publications_for_test(&self) -> usize {
@@ -3901,6 +3915,13 @@ impl Connection {
         }
     }
 
+    /// Whether this transport has done all that it can do now. It may wait for
+    /// its peer to take the rest of a write.
+    #[cfg(test)]
+    pub(crate) fn sleeps_for_test(&self) -> bool {
+        self.core.link.ended_for_test() || self.core.link.sleeps()
+    }
+
     /// Holds this transport's reading of its socket while `hold`: what the
     /// peer sends stays in the kernel. Released, the task is asked to run,
     /// as the readiness it did not serve would run it.
@@ -4079,9 +4100,13 @@ impl Connection {
         self.core.output_of(line).passed()
     }
 
-    /// How far the output has got with the live messages.
-    pub(crate) fn live_gone(&self) -> OutputMark {
-        self.core.output.gone()
+    /// How far the output has got with the live messages of `line`. Those that
+    /// it gave up count.
+    pub(crate) fn live_gone(&self, line: Line) -> OutputMark {
+        match line {
+            Line::AtMostOnce => self.core.output.gone(),
+            Line::Exchanges => self.core.exchanges_left(),
+        }
     }
 
     #[inline]
@@ -8633,6 +8658,7 @@ mod tests {
             taken,
             received: 0,
             input_changes: 0,
+            unanswered: None,
         };
         assert_eq!(connection.output_progress(), progress(0, 0, 0));
         let ping = |sequence| tracked(sequence, &[0xd0, 0]);

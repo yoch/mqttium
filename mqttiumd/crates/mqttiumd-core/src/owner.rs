@@ -3304,7 +3304,9 @@ impl Owner {
         sink: Option<&mut S>,
     ) -> (StepResult, usize) {
         let mut draft = self.new_draft();
+        let waited = self.lines.waited(input.as_ref());
         let outcome = self.step_with_draft(&mut draft, input, grant, sink);
+        self.lines.stepped(waited, input.as_ref(), &outcome.0);
         self.return_scratch_effects(draft.effects);
         outcome
     }
@@ -4604,7 +4606,7 @@ impl Owner {
         // when the bound skipped every one of them.
         let matched = selected.len();
         let message = (topic, payload, expiry.is_some(), properties.as_deref());
-        let in_memory = self.take_lines(&mut selected, *retain, message, draft);
+        let mut in_memory = self.take_lines(&mut selected, *retain, message, draft);
         let queue = self.plan_queue(&mut selected);
         let connected = self.take_connected(&mut selected, *retain);
         let targets = selected.len();
@@ -4677,6 +4679,7 @@ impl Owner {
             }
             Err(LeaseRefused::TableFull) => return Err(lacking(Resource::ExchangeSlots, 1)),
         }
+        self.find_line_room(Some(publish_origin.0), &mut in_memory, message, draft)?;
         if given {
             let receivers = (in_memory, connected);
             return self.plan_given(session, publish_origin, packet, matched, receivers, draft);

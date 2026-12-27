@@ -6,13 +6,19 @@
 //! for room (`RoomWatch::everyone`). What it sends counts, and so does the time
 //! when the broker leaves it unread: it may read only once its own write is
 //! over.
+//!
+//! A message for sessions that end with their connection waits for memory too
+//! (`Owner::lines_lack_room`). There a client is silent if it takes nothing for
+//! 2 s, or has all and acknowledges nothing: it loses what it was not sent
+//! (`LineWatch`). What it sends does not count. If room lacks even then, it is
+//! asked for the rest as above.
 
 use super::turns::ReadLine;
 use crate::net::OutputProgress;
 use mqttiumd_contract::ids::{ConnectionGeneration, ConnectionKey};
-use mqttiumd_contract::live::OutputMark;
+use mqttiumd_contract::live::{Line, OutputMark};
 use mqttiumd_core::owner::{Holder, Owner, Room};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 /// How long a client has to take something of what it is given, and how long
@@ -39,8 +45,8 @@ const SILENT_BYTES: u64 = 1024;
 pub(crate) trait Outputs {
     /// How far `connection` has got. None if it is gone.
     fn progress(&self, connection: ConnectionKey) -> Option<OutputProgress>;
-    /// How far it has got with the live messages. None if it is gone.
-    fn live_gone(&self, connection: ConnectionKey) -> Option<OutputMark>;
+    /// How far it has got with the live messages of `line`. None if it is gone.
+    fn live_gone(&self, connection: ConnectionKey, line: Line) -> Option<OutputMark>;
     /// `connection` tries its write again. The system says that a socket takes
     /// bytes again only once a third of its buffer has left: a client that
     /// reads can be seen for seconds without one taken.
@@ -50,6 +56,9 @@ pub(crate) trait Outputs {
     /// judges by itself, when it can: the try is never an old one, nor one
     /// that did not take place.
     fn end(&self, connection: ConnectionKey, queued: u64, taken: u64);
+    /// `connection` drops its messages at QoS 1 and 2 that have no identifier
+    /// yet. Returns how many.
+    fn give_up_waiting(&self, connection: ConnectionGeneration) -> u64;
 }
 
 /// The two parts, and when the read that waits for room looks again.
@@ -57,6 +66,7 @@ pub(crate) trait Outputs {
 pub(crate) struct RoomWatch {
     pages: RoomNote,
     qos0: RoomNote,
+    lines: LineWatch,
     next: Option<Instant>,
     /// When the broker last went on after a stop.
     resumed: Option<Instant>,
@@ -68,9 +78,12 @@ impl RoomWatch {
         self.next = None;
     }
 
-    /// The next look, if the first read of `line` waits for room.
-    pub(crate) fn due(&self, line: &ReadLine) -> Option<Instant> {
-        line.lacks_room().and(self.next)
+    /// The next look, if the first read of `line` waits for room, or a message
+    /// in memory.
+    pub(crate) fn due(&self, line: &ReadLine, owner: &Owner) -> Option<Instant> {
+        let page = line.lacks_room().and(self.next);
+        let lines = owner.lines_lack_room().and(self.lines.next);
+        page.into_iter().chain(lines).min()
     }
 
     /// The next look is at `at`. Tests.
@@ -80,15 +93,19 @@ impl RoomWatch {
     }
 
     /// Looks for the room that a QoS 0 message lacked, or that the first read
-    /// of `line` waits for.
+    /// of `line` waits for, or a message in memory.
     #[inline]
     pub(crate) fn look(&mut self, owner: &mut Owner, line: &ReadLine, outputs: &impl Outputs) {
         if let Some(missing) = owner.take_qos0_lack() {
-            let holders = || owner.qos0_holders(|connection| outputs.live_gone(connection));
+            let holders =
+                || owner.qos0_holders(|connection| outputs.live_gone(connection, Line::AtMostOnce));
             (self.qos0).look(crate::mono::now(), missing, false, holders, outputs);
         }
         if let Some(bytes) = line.lacks_room() {
             self.look_for_page(owner, line, bytes, outputs);
+        }
+        if let Some(lacks) = owner.lines_lack_room() {
+            self.lines.look(lacks, owner, outputs);
         }
     }
 
@@ -135,6 +152,79 @@ impl RoomWatch {
         });
         self.next = Some(next.unwrap_or(now + ROOM_WAIT));
     }
+}
+
+/// Looks at the clients while a message in memory lacks room.
+#[derive(Debug, Default)]
+struct LineWatch {
+    /// All of them, to tell the silent ones, and the silent ones that keep the
+    /// room.
+    silent: RoomNote,
+    kept: RoomNote,
+    next: Option<Instant>,
+    /// How many messages had found room when none more did, and since when.
+    unserved: Option<(u64, Instant)>,
+}
+
+impl LineWatch {
+    /// The first message lacks `missing` bytes, and `served` others have found
+    /// room.
+    #[cold]
+    fn look(&mut self, (served, missing): (u64, u64), owner: &mut Owner, outputs: &impl Outputs) {
+        let now = crate::mono::now();
+        if self.next.is_some_and(|next| now < next) {
+            return;
+        }
+        let stopped = self.next.is_some_and(|next| now > next + STOPPED);
+        let (_, since) = (self.unserved)
+            .filter(|&(then, _)| then == served && !stopped)
+            .unwrap_or((served, now));
+        self.unserved = Some((served, since));
+        let everyone = now >= since + 2 * ROOM_WAIT;
+        let gone = |connection| outputs.live_gone(connection, Line::Exchanges);
+        let holders = owner.line_holders(gone).collect();
+        let seen = (self.silent).see(now, Judged::Line, everyone, holders, outputs);
+        let mut silent = BTreeSet::new();
+        let mut missing = missing;
+        for (advanced, holder) in seen.late {
+            // Of those that advance, as many as are needed.
+            if advanced.is_some_and(|bytes| bytes >= SILENT_BYTES)
+                && (!seen.settled || missing == 0)
+            {
+                break;
+            }
+            silent.insert(holder.connection.generation);
+            missing = missing.saturating_sub(holder.room.bytes);
+        }
+        let given = owner.lines_are_silent(silent, |one| outputs.give_up_waiting(one));
+        let done = crate::mono::now();
+        let next = done + pause(done.saturating_duration_since(now), seen.trying);
+        // What the connections gave up is read at the next pass, which is now.
+        self.next = Some(if given { done } else { next });
+        if !given && let Some((missing, holders)) = owner.line_shortage(gone) {
+            let kept = (self.kept).look(now, missing, everyone, || holders, outputs);
+            self.next = Some(next.min(kept));
+        }
+    }
+}
+
+/// How long after a look that `took` that long the next one begins. `trying`:
+/// some were asked to try their write again, or to end.
+fn pause(took: Duration, trying: bool) -> Duration {
+    if trying {
+        TRY_WAIT
+    } else {
+        (took * LOOKS).clamp(TRY_WAIT, ROOM_WAIT)
+    }
+}
+
+/// On what a look judges a client.
+#[derive(Clone, Copy, Debug)]
+enum Judged {
+    /// On what it takes and sends, while it has something to take.
+    Room,
+    /// On what it takes and, once it has taken all, on what it acknowledges.
+    Line,
 }
 
 /// The connections that hold the room of a part, as the looks saw them.
@@ -191,17 +281,13 @@ impl RoomNote {
         {
             return next;
         }
-        let seen = self.see(now, everyone, holders(), outputs);
+        let seen = self.see(now, Judged::Room, everyone, holders(), outputs);
         let trying = seen.trying;
         let asked = self.close(missing, seen, outputs);
         let done = crate::mono::now();
-        let pause = if trying || asked {
-            TRY_WAIT
-        } else {
-            (done.saturating_duration_since(now) * LOOKS).clamp(TRY_WAIT, ROOM_WAIT)
-        };
-        self.next = (!asked).then_some(done + pause);
-        done + pause
+        let next = done + pause(done.saturating_duration_since(now), trying || asked);
+        self.next = (!asked).then_some(next);
+        next
     }
 
     /// Notes what `holders` have taken, and asks the silent ones whose time is
@@ -209,6 +295,7 @@ impl RoomNote {
     fn see(
         &mut self,
         now: Instant,
+        judged: Judged,
         everyone: bool,
         holders: Vec<Holder>,
         outputs: &impl Outputs,
@@ -225,7 +312,11 @@ impl RoomNote {
                 seen.late.push((None, holder));
                 continue;
             };
-            if output.written == output.queued {
+            let unanswered = match judged {
+                Judged::Room => None,
+                Judged::Line => output.unanswered,
+            };
+            if unanswered.is_none() && output.written == output.queued {
                 continue;
             }
             let fresh = Noted {
@@ -234,17 +325,27 @@ impl RoomNote {
                 tried: false,
                 spared_at: None,
             };
-            // One that has written all it had then is judged on the rest.
-            let mut noted = (before.remove(&generation))
-                .filter(|noted| output.written < noted.output.queued)
-                .unwrap_or(fresh);
-            let taken = output.taken.saturating_sub(noted.output.taken);
-            let received = output.received.saturating_sub(noted.output.received);
-            let mut advanced = taken.saturating_add(received);
-            // Left unread, it may be held in its own write, then and since.
-            let changes = output.input_changes;
-            if changes != noted.output.input_changes || !changes.is_multiple_of(2) {
-                advanced = advanced.max(SILENT_BYTES);
+            // One that has written all it had then is judged on the rest, and
+            // one that has acknowledged some of it too.
+            let the_same = |noted: &Noted| match unanswered {
+                Some(_) => noted.output.unanswered == unanswered,
+                None => output.written < noted.output.queued,
+            };
+            let mut noted = before.remove(&generation).filter(the_same).unwrap_or(fresh);
+            let mut advanced = output.taken.saturating_sub(noted.output.taken);
+            match judged {
+                Judged::Line if unanswered.is_some() => advanced = 0,
+                Judged::Line => {}
+                Judged::Room => {
+                    let received = output.received.saturating_sub(noted.output.received);
+                    advanced = advanced.saturating_add(received);
+                    // Left unread, it may be held in its own write, then and
+                    // since.
+                    let changes = output.input_changes;
+                    if changes != noted.output.input_changes || !changes.is_multiple_of(2) {
+                        advanced = advanced.max(SILENT_BYTES);
+                    }
+                }
             }
             if noted.spared_at.is_some_and(|bytes| output.taken < bytes) {
                 seen.late.push((None, holder));
@@ -409,8 +510,12 @@ mod tests {
         }
 
         /// `Clients::holders` counts what is left.
-        fn live_gone(&self, _: ConnectionKey) -> Option<OutputMark> {
+        fn live_gone(&self, _: ConnectionKey, _: Line) -> Option<OutputMark> {
             None
+        }
+
+        fn give_up_waiting(&self, _: ConnectionGeneration) -> u64 {
+            0
         }
 
         fn try_again(&self, connection: ConnectionKey) {
@@ -760,6 +865,44 @@ mod tests {
             assert!(later <= begun + 2 * ROOM_WAIT + 2 * TRY_WAIT, "{closed:?}");
         }
         assert_eq!(closed, [2, 1]);
+    }
+
+    /// Those that a message in memory does not wait for: whoever takes nothing,
+    /// whatever it sends, and whoever has all and acknowledges none of it. The
+    /// others have their time again.
+    #[test]
+    fn a_message_waits_for_those_that_take_and_acknowledge() {
+        let world = World::new(&[64 * KIB; 4]);
+        let clients = &world.clients;
+        let has_all = |client: u64, answers| {
+            let mut held = clients.held.borrow_mut();
+            let output = &mut held.get_mut(&client).unwrap().1;
+            output.written = output.queued;
+            output.unanswered = Some(answers);
+        };
+        has_all(3, 5);
+        has_all(4, 5);
+        let mut note = RoomNote::default();
+        let mut silent = |later: Duration, everyone| -> Vec<u64> {
+            world.clock.advance(later);
+            let (now, holders) = (world.clock.now(), clients.holders());
+            let seen = note.see(now, Judged::Line, everyone, holders, clients);
+            let late = seen.late.iter();
+            late.map(|(_, holder)| holder.connection.session.get())
+                .collect()
+        };
+        assert!(silent(MS, false).is_empty());
+        clients.sends(1, 64 * KIB);
+        clients.input_changes(1, 1);
+        clients.takes(2, KIB);
+        has_all(4, 6);
+        clients.tried.take();
+        assert!(silent(ROOM_WAIT, false).is_empty());
+        assert_eq!(clients.tried.take(), [1, 3]);
+        assert_eq!(silent(TRY_WAIT, false), [1, 3]);
+        clients.takes(2, 2 * KIB);
+        assert_eq!(silent(ROOM_WAIT - TRY_WAIT, true), [1, 3, 2]);
+        assert_eq!(silent(TRY_WAIT, false), [1, 3, 4]);
     }
 
     /// The broker was stopped, and served no read meanwhile: those that

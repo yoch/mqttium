@@ -22,6 +22,8 @@ struct Exchanges {
     waiting: VecDeque<LivePlace>,
     gone: OutputMark,
     point: Option<OutputMark>,
+    /// Those that it gave up, which count with the next one that it writes.
+    removed: OutputMark,
 }
 
 struct Frame {
@@ -150,7 +152,34 @@ impl Wire {
         for place in &written {
             output.gone = output.gone.plus(1, place.content.carried());
         }
+        if !written.is_empty() {
+            let (messages, bytes) =
+                core::mem::take(&mut output.removed).since(OutputMark::default());
+            output.gone = output.gone.plus(messages, bytes);
+        }
         written
+    }
+
+    /// `connection` gives up all but the one that it is writing. Returns how
+    /// many.
+    pub(in crate::owner) fn gives_up(&mut self, connection: ConnectionKey) -> u64 {
+        let Some(output) = self.exchanges.get_mut(&connection) else {
+            return 0;
+        };
+        let dropped = output.waiting.split_off(output.waiting.len().min(1));
+        for place in &dropped {
+            output.removed = output.removed.plus(1, place.content.carried());
+        }
+        let count = dropped.len() as u64;
+        self.frees(dropped.into());
+        count
+    }
+
+    /// How far `connection` has got, with what it gave up.
+    pub(in crate::owner) fn exchanges_left(&self, connection: ConnectionKey) -> Option<OutputMark> {
+        let output = self.exchanges.get(&connection)?;
+        let (messages, bytes) = output.removed.since(OutputMark::default());
+        Some(output.gone.plus(messages, bytes))
     }
 
     /// The transport is done with `places`: they are in memory no more.

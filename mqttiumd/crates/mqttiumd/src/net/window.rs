@@ -24,6 +24,10 @@ pub(super) struct Exchanges {
     /// Those of its messages that are in the output. They take no place there
     /// that others need: the window of the client bounds them.
     queued: usize,
+    /// The number of the last one in the output (`OutgoingState::admitted`), and
+    /// how many answers its client has given.
+    last: u64,
+    answers: u64,
     /// The PUBRELs that found no place in the output, in the order of their
     /// PUBRECs.
     releases: VecDeque<OutboundPacketId>,
@@ -89,7 +93,15 @@ impl OutgoingState {
         self.enqueue(frame);
         if let Some(exchanges) = self.exchanges.as_deref_mut() {
             exchanges.queued += 1;
+            exchanges.last = self.admitted;
         }
+    }
+
+    /// `OutputProgress::unanswered`, once the output has written its first
+    /// `written` frames.
+    pub(super) fn unanswered(&self, written: u64) -> Option<u64> {
+        let exchanges = self.exchanges.as_deref()?;
+        (exchanges.window.held() != 0 && exchanges.last <= written).then_some(exchanges.answers)
     }
 
     /// `frames` have left the output for the socket.
@@ -141,16 +153,17 @@ impl OutgoingState {
             return false;
         };
         match exchanges.window.acknowledge(said, id, reason) {
-            Acknowledged::Over => true,
+            Acknowledged::Over => {}
             Acknowledged::Release => {
                 // One answers all the PUBRECs before it.
                 if !exchanges.releases.contains(&id) {
                     exchanges.releases.push_back(id);
                 }
-                true
             }
-            Acknowledged::Ignored | Acknowledged::Refused => false,
+            Acknowledged::Ignored | Acknowledged::Refused => return false,
         }
+        exchanges.answers += 1;
+        true
     }
 }
 
@@ -235,6 +248,16 @@ impl ConnCore {
         }
     }
 
+    /// How far the output has got with the messages of exchanges. What was taken
+    /// out of the line counts.
+    pub(super) fn exchanges_left(&self) -> OutputMark {
+        let removed = (self.outgoing.lock().ok())
+            .and_then(|state| Some(state.exchanges.as_deref()?.removed))
+            .unwrap_or_default();
+        let (messages, bytes) = removed.since(OutputMark::default());
+        self.exchanges_gone.gone().plus(messages, bytes)
+    }
+
     /// The rights to read have changed: the messages that wait for an identifier
     /// stay if `reads` says so of their topic. The others go to nobody. Returns
     /// how many.
@@ -291,6 +314,8 @@ impl Exchanges {
             version,
             window: Window::new(size),
             queued: 0,
+            last: 0,
+            answers: 0,
             releases: VecDeque::new(),
             removed: OutputMark::default(),
         }

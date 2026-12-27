@@ -118,7 +118,7 @@ fn retained_consume_proceeds_when_held_live_fills_memory_room() {
     retains(&mut flow, Qos::AtLeastOnce, A, b"copy");
     subscribes(&mut flow, A);
     live(&mut flow, A, &[b'x'; 2_000]);
-    live(&mut flow, A, b"without room");
+    assert!(!flow.send(Qos::AtLeastOnce, false, A, b"waits for room"));
     let all = sent(&mut flow);
     assert_eq!(all, [String::from("copy"), "x".repeat(2_000)]);
 }

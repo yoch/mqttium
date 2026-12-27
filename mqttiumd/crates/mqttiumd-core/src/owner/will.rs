@@ -726,7 +726,8 @@ impl Owner {
         // publication; the Will goes to the others.
         let topic = &intent.spec.topic;
         let message = (topic, &intent.spec.payload, false, None);
-        let in_memory = self.take_lines(&mut selected, retain, message, draft);
+        let mut in_memory = self.take_lines(&mut selected, retain, message, draft);
+        self.find_line_room(None, &mut in_memory, message, draft)?;
         let queue = self.plan_queue(&mut selected);
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let connected = self.take_connected(&mut selected, retain);

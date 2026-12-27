@@ -6,8 +6,9 @@
 //! to the point. Whichever comes first, the core sees that the output has got
 //! there, or is woken for it.
 
-use mqttiumd_contract::live::OutputMark;
+use mqttiumd_contract::live::{Freed, OutputMark};
 
+use super::ReadyQueue;
 use super::live::{NONE, Output, PASSED};
 use crate::loom_model::model;
 use crate::sync::{Arc, Ordering, fence};
@@ -53,6 +54,49 @@ fn waits(turns: &'static [u16], asked: &'static [u16], ask: Ask, left: Left) {
 fn loom_a_client_that_waits_is_served_or_wakes_the_core() {
     waits(&[1], &[1], Output::ask, Output::left);
     waits(&[1, 1], &[2], Output::ask, Output::left);
+}
+
+/// The core sleeps while a message waits for the memory of the others: the
+/// transport that gives some back wakes it, or it was seen before.
+fn waits_for_memory(looks: fn(&ReadyQueue) -> Freed) {
+    model(move || {
+        let (ready, wake) = (ReadyQueue::new(), Wake::new());
+        ready.want_room(false);
+        let transport = {
+            let (ready, wake) = (std::sync::Arc::clone(&ready), wake.clone());
+            loom::thread::spawn(move || {
+                ready.live.add(Freed {
+                    exchanges: 10,
+                    ..Freed::default()
+                });
+                Output::new().left(mark(1));
+                if ready.wanted() {
+                    wake.wake();
+                }
+            })
+        };
+        ready.want_room(true);
+        if looks(&ready).exchanges == 0 {
+            while ready.live.freed().exchanges == 0 {
+                wake.wait_for(None);
+            }
+        }
+        transport.join().unwrap();
+    });
+}
+
+#[test]
+fn loom_what_is_given_back_is_seen_or_wakes_the_core() {
+    waits_for_memory(ReadyQueue::want_live);
+}
+
+#[test]
+#[should_panic(expected = "lost signal")]
+fn loom_what_is_given_back_without_a_fence_mutant_fails() {
+    lost_signal(
+        "net::live_loom_tests::loom_what_is_given_back_without_a_fence_mutant_fails",
+        || waits_for_memory(|ready| ready.live.freed()),
+    );
 }
 
 /// `Output::ask`, with an exchange in place of its store, at the ordering of

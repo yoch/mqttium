@@ -232,7 +232,12 @@ impl super::ConnCore {
         let gone =
             |left: OutputMark, output: &Output| left != OutputMark::default() && output.left(left);
         // Both, whatever the first says.
-        if gone(left.gone, &self.output) | gone(left.exchanges, &self.exchanges_gone) {
+        let passed = gone(left.gone, &self.output) | gone(left.exchanges, &self.exchanges_gone);
+        // A message may wait for the memory of the others. Read behind the
+        // fence of `Output::left`, that of `ReadyQueue::want_live` on the other
+        // side: the core sees what came back, or is woken.
+        let wanted = || (self.ready.as_ref()).is_some_and(|(ready, _)| ready.wanted());
+        if passed || left.freed.exchanges != 0 && wanted() {
             self.mark_active();
         }
     }

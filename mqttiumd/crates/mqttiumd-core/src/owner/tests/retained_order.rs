@@ -325,6 +325,12 @@ impl Flow {
     }
 
     fn send(&mut self, qos: Qos, retained: bool, topic: &[u8], value: &[u8]) -> bool {
+        let packet = self.message(qos, retained, topic, value);
+        self.offer(packet, None)
+    }
+
+    /// The next message of the client on `from`.
+    fn message(&mut self, qos: Qos, retained: bool, topic: &[u8], value: &[u8]) -> Input {
         self.order += 1;
         self.packets += 1;
         let mut packet = qos0_packet(self.from, self.order, topic);
@@ -348,7 +354,7 @@ impl Flow {
         *retain = retained;
         *id = (qos != Qos::AtMostOnce).then(|| packet_id(self.packets));
         *payload = SharedBytes::copy_from(value, 1 << 20).expect("short");
-        self.offer(packet, None)
+        packet
     }
 
     /// The Will of the producer, at QoS 0 without RETAIN: its command.

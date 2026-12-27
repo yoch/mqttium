@@ -5430,6 +5430,12 @@ impl Owner {
         self.lines.freed(freed.exchanges);
     }
 
+    /// Whether `live_freed` was told as much of the messages in memory.
+    #[must_use]
+    pub fn lines_know(&self, freed: Freed) -> bool {
+        self.lines.know(freed.exchanges)
+    }
+
     /// Room for `places` more deliveries of `bytes`, `one` for the first of
     /// them, from what waits (`VolatileQueue::give_way`). What is still lacking
     /// is being written (`Self::take_qos0_lack`), unless deliveries are

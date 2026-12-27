@@ -249,7 +249,8 @@ fn park_released(releases: &Releases, free: usize, park: &Park) -> bool {
         WakeCondition::ResourceReleased | WakeCondition::WidePlaceFree => {
             releases.resources > seen.resources
         }
-        WakeCondition::TurnGranted => false,
+        // The core names the publisher (`Owner::next_woken_publisher`).
+        WakeCondition::ReceiversReady | WakeCondition::TurnGranted => false,
     }
 }
 
@@ -1921,8 +1922,12 @@ impl Outputs for PeerTable {
         Some(peer.io.output_progress())
     }
 
-    fn live_gone(&self, connection: ConnectionKey) -> Option<mqttiumd_contract::live::OutputMark> {
-        Some(self.get(&connection.generation)?.io.live_gone())
+    fn live_gone(
+        &self,
+        connection: ConnectionKey,
+        line: Line,
+    ) -> Option<mqttiumd_contract::live::OutputMark> {
+        Some(self.get(&connection.generation)?.io.live_gone(line))
     }
 
     fn try_again(&self, connection: ConnectionKey) {
@@ -1935,6 +1940,11 @@ impl Outputs for PeerTable {
         if let Some(peer) = self.get(&connection.generation) {
             peer.io.end_for_room(queued, taken);
         }
+    }
+
+    fn give_up_waiting(&self, connection: ConnectionGeneration) -> u64 {
+        let peer = self.get(&connection);
+        peer.map_or(0, |peer| peer.io.judge_exchanges(|_| false))
     }
 }
 
@@ -2417,6 +2427,9 @@ struct Runtime<'a> {
     /// The messages that wait for the wide command in flight, and the later
     /// packets of their connections.
     wide: wide_line::WideLine,
+    /// The packets that wait for the memory of the messages of sessions that end
+    /// with their connection.
+    publishers: publishers::WaitingPublishers,
     /// The operations that wait for the subscription changes went before the
     /// one at the head of `deferred_inputs`: that one goes next
     /// (`head_lets_others_go`).
@@ -3284,7 +3297,8 @@ impl Runtime<'_> {
         if let Some(runnable) = self.pass_runnable(idle, accepts_drained) {
             return PassEnd::Again(runnable);
         }
-        if self.wide_line_moves() || self.tell_if_room_waits() {
+        if self.wide_line_moves() || self.owner.publishers_are_woken() || self.tell_if_room_waits()
+        {
             return PassEnd::Again(Runnable::Progress);
         }
         self.settle_wait(now);
@@ -3297,15 +3311,20 @@ impl Runtime<'_> {
     /// they were told, for another pass.
     ///
     /// It gives back two things: the bytes of its content, which a read of
-    /// stored messages waits for, and its place among `frames`, which an
-    /// effect waits for in the box or in `retained_output`. An input that the
-    /// core refused waits for one of these effects, or for something else.
+    /// stored messages waits for, or a message for sessions in memory, and its
+    /// place among `frames`, which an effect waits for in the box or in
+    /// `retained_output`. An input that the core refused waits for one of these
+    /// effects, or for something else.
     pub(super) fn tell_if_room_waits(&mut self) -> bool {
-        let wanted = self.owner.reads_may_wait()
+        let line = self.owner.lines_lack_room().is_some();
+        let wanted = line
+            || self.owner.reads_may_wait()
             || !self.owner.outbox_is_empty()
             || !self.retained_output.is_empty();
         let told = std::mem::replace(&mut self.room_wanted, wanted);
+        // What a message in memory gave back before is in no report.
         told != wanted && self.ready_peers.want_room(wanted) && wanted
+            || line && !self.owner.lines_know(self.ready_peers.want_live())
     }
 
     /// How a pass of the served loop ends (`runtime/start.rs`; the
@@ -5316,7 +5335,10 @@ impl Runtime<'_> {
             self.lifecycle.all().map(|w| &w.input).collect::<Vec<_>>(),
             self.message_expiry_input,
             self.deferred_inputs,
-            self.wide.iter().collect::<Vec<_>>(),
+            self.wide
+                .iter()
+                .chain(self.publishers.iter())
+                .collect::<Vec<_>>(),
             self.deferred_retries,
             self.owner.releases_requested(),
             self.pending_work,
@@ -5897,6 +5919,7 @@ impl Runtime<'_> {
                 || self.ack_inputs.iter().any(of)
                 || self.deferred_inputs.iter().any(of)
                 || self.wide.iter().any(of)
+                || self.publishers.iter().any(of)
                 || self.owner.outbox().pending().any(|pending| {
                     matches!(
                         pending.effect(),
@@ -5994,7 +6017,9 @@ impl Runtime<'_> {
         else {
             return true;
         };
-        let mut waiting = self.deferred_inputs.iter().chain(self.wide.iter());
+        let mut waiting = (self.deferred_inputs.iter())
+            .chain(self.wide.iter())
+            .chain(self.publishers.iter());
         waiting.any(|deferred| {
             matches!(deferred, Input::Packet {
                 connection: waiting,
@@ -6712,7 +6737,7 @@ impl Runtime<'_> {
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
-            self.deferred_packets() + self.will_connects.len() + self.ack_inputs.len(),
+            self.places_of_deferred() + self.will_connects.len() + self.ack_inputs.len(),
             self.limits.ordinary_inputs,
         )
     }
@@ -8688,6 +8713,7 @@ impl Runtime<'_> {
     }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
         self.owner.live_freed(self.ready_peers.live.freed());
+        self.publishers_go();
         self.step_inputs()?;
         self.settle_admitted();
         Ok(())
@@ -10590,6 +10616,14 @@ impl Runtime<'_> {
                     self.defer(packet, need, from_retry)
                 }
             }
+            packet @ Input::Packet { connection, .. }
+                if need.wake == WakeCondition::ReceiversReady =>
+            {
+                self.waits_for_receivers(connection, packet);
+                if from_retry {
+                    self.wide_turn_ends(connection);
+                }
+            }
             Input::Packet { connection, .. } => {
                 // No transition applied and no effect was submitted for this packet.
                 // Close its transport rather than reorder its positive acknowledgements.
@@ -11625,8 +11659,8 @@ impl Runtime<'_> {
         self.check_page_permits("page disposition");
     }
 
-    /// Closes the connections that keep the room that a read of stored work or
-    /// a QoS 0 message lacks, and hardly advance.
+    /// Closes the connections that keep the room that a read of stored work, a
+    /// QoS 0 message or a message in memory lacks, and hardly advance.
     #[inline]
     fn look_for_room(&mut self) {
         (self.room).look(&mut self.owner, &self.read_line, &self.peers);
@@ -16594,6 +16628,7 @@ mod lane;
 #[allow(dead_code)]
 mod lifecycle_queue;
 mod peer_deadlines;
+mod publishers;
 mod reading;
 pub mod reload;
 mod retiring;

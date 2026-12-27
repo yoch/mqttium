@@ -2,6 +2,7 @@
 //! in memory (`Owner::set_memory_lines`), from a client to the others.
 use super::*;
 use crate::auth::acl::{AclPolicy, AclRules};
+use crate::mono::Frozen;
 use crate::net::reactor::{InlinePool, Reactors};
 use std::io::ErrorKind;
 
@@ -53,9 +54,29 @@ fn with_bench(served: Served, room: u64, test: impl FnOnce(&mut Bench<'_, '_>)) 
 impl Bench<'_, '_> {
     fn turn(&mut self) {
         pump(self.runtime);
+        self.runtime.look_for_room();
         if let Served::Owner(pool) = &self.served {
             pool.pass(Duration::ZERO);
         }
+    }
+
+    /// `time` passes for the coordinator, which goes on, while the transports do
+    /// all that they can.
+    fn passes(&mut self, clock: &Frozen, time: Duration) {
+        const STEP: Duration = Duration::from_millis(100);
+        for _ in 0..time.div_duration_f32(STEP) as u32 {
+            clock.advance(STEP);
+            self.turn();
+            self.until(|bench| {
+                let mut peers = bench.runtime.peers.values();
+                peers.all(|peer| peer.io.sleeps_for_test())
+            });
+        }
+    }
+
+    /// How many packets wait for the memory of the messages.
+    fn waiting(&self) -> usize {
+        self.runtime.publishers.len()
     }
 
     fn until(&mut self, condition: impl Fn(&Self) -> bool) {
@@ -104,6 +125,7 @@ impl Bench<'_, '_> {
             clean_start: true,
             expiry,
             receive_maximum: WINDOW,
+            keep_alive: 0,
             ..connect_packet(name)
         };
         runtime.connect(generation, connect).unwrap();
@@ -180,9 +202,9 @@ impl Client {
         }
     }
 
-    /// Publishes its next message, whose payload begins with its number, and
-    /// goes on once it is acknowledged.
-    fn publishes(&mut self, bench: &mut Bench<'_, '_>, qos: u8, length: usize) {
+    /// Sends its next message, whose payload begins with its number. Returns its
+    /// Packet Identifier.
+    fn sends_next(&mut self, qos: u8, length: usize) -> [u8; 2] {
         self.published += 1;
         let id = self.published.to_be_bytes();
         let mut payload = vec![0; length];
@@ -198,6 +220,12 @@ impl Client {
             0,
         ];
         self.sends(&[&head[..], &payload].concat());
+        id
+    }
+
+    /// Publishes its next message, and goes on once it is acknowledged.
+    fn publishes(&mut self, bench: &mut Bench<'_, '_>, qos: u8, length: usize) {
+        let id = self.sends_next(qos, length);
         if qos == 1 {
             assert_eq!(self.reads(bench, 0x40)[..2], id);
         } else {
@@ -205,6 +233,30 @@ impl Client {
             self.sends(&[0x62, 2, id[0], id[1]]);
             assert_eq!(self.reads(bench, 0x70)[..2], id);
         }
+    }
+
+    /// Publishes until a message of its own waits for memory.
+    fn fills(&mut self, bench: &mut Bench<'_, '_>) {
+        let before = bench.waiting();
+        while bench.waiting() == before {
+            assert!(self.published < 60, "the memory is never full");
+            let id = self.sends_next(1, 100);
+            let deadline = Instant::now() + PATIENCE;
+            while bench.waiting() == before && self.packets.is_empty() {
+                assert!(Instant::now() < deadline, "{}", bench.runtime.rest_report());
+                bench.turn();
+                self.takes_what_is_there();
+            }
+            if let Some((_, puback)) = self.packets.pop_front() {
+                assert_eq!(puback[..2], id);
+            }
+        }
+    }
+
+    /// The broker has taken all that it sent before, but what waits.
+    fn pings(&mut self, bench: &mut Bench<'_, '_>) {
+        self.sends(&[0xc0, 0]);
+        self.reads(bench, 0xd0);
     }
 
     /// Reads the next message, sent at `qos`, and ends its exchange. Returns its
@@ -354,8 +406,7 @@ fn a_client_that_may_no_longer_read_loses_what_it_was_not_sent() {
             assert_eq!(reader.takes(bench, 1), number);
         }
         bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
-        reader.sends(&[0xc0, 0]);
-        reader.reads(bench, 0xd0);
+        reader.pings(bench);
         assert!(reader.packets.is_empty(), "{:?}", reader.packets);
         let lost = bench.records("delivery_discarded");
         let count = |record: &serde_json::Value| {
@@ -366,27 +417,134 @@ fn a_client_that_may_no_longer_read_loses_what_it_was_not_sent() {
     });
 }
 
-/// No room is left for the messages of a reader that stops. Its publisher goes
-/// on, the reader is told to have missed some, though no `max_queued_messages`
-/// is set, and has the others.
+/// Room for a few messages of 100 bytes more than the window of a client.
+const FULL: u64 = 6 << 10;
+/// The time that a client has to take something, and a little more.
+const LONG: Duration = Duration::from_millis(2_500);
+
+/// A reader that acknowledges nothing gives up what it was not sent once a
+/// message has waited for memory, and is told so, though no `max_queued_messages`
+/// is set. It keeps its connection, and has the others.
 #[test]
-fn a_reader_without_room_is_told_to_have_missed_messages() {
-    with_bench(Served::Threads, 6 << 10, |bench| {
+fn a_reader_that_acknowledges_nothing_misses_messages_when_memory_lacks() {
+    let clock = Frozen::at(Instant::now());
+    with_bench(Served::Threads, FULL, |bench| {
         let mut reader = bench.reader(b"reader", ENDS, 1);
         let mut publisher = bench.client(b"publisher", ENDS);
-        for _ in 0..80 {
-            publisher.publishes(bench, 1, 100);
-        }
-        assert!(bench.runtime.queue_dropped.pending.len() == 1);
-        assert_eq!(bench.records("session_queue_dropped").len(), 1);
+        publisher.fills(bench);
+        bench.passes(&clock, LONG / 2);
+        assert_eq!(bench.waiting(), 1);
+        bench.passes(&clock, LONG);
+        publisher.reads(bench, 0x40);
         bench.runtime.flush_queue_dropped().unwrap();
         let records = bench.records("session_queue_dropped");
         let dropped = records.iter().map(|record| record["dropped"].as_u64());
-        let dropped = dropped.map(Option::unwrap).sum::<u64>() as u16;
-        assert!((1..80).contains(&dropped), "{dropped}");
-        for number in 1..=80 - dropped {
+        let lost = publisher.published - 1 - WINDOW;
+        assert_eq!(dropped.map(Option::unwrap).sum::<u64>(), u64::from(lost));
+        for number in (1..=WINDOW).chain([publisher.published]) {
             assert_eq!(reader.takes(bench, 1), number);
         }
+        reader.pings(bench);
         bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+    });
+}
+
+/// A reader publishes too, and its own message waits for memory. What it
+/// acknowledges meanwhile passes: it is not taken for silent, though it is slow,
+/// and gets all. Nobody is refused for having waited long.
+#[test]
+fn puback_passes_a_room_waiting_publish_without_false_silence_drop() {
+    let clock = Frozen::at(Instant::now());
+    with_bench(Served::Threads, FULL, |bench| {
+        let mut reader = bench.reader(b"reader", ENDS, 1);
+        let mut publisher = bench.client(b"publisher", ENDS);
+        publisher.fills(bench);
+        reader.sends_next(1, 100);
+        bench.until(|bench| bench.waiting() == 2);
+        publisher.pings(bench);
+        reader.pings(bench);
+        assert_eq!(bench.waiting(), 2);
+        for number in (1..=publisher.published).chain([1]) {
+            assert_eq!(reader.takes(bench, 1), number);
+            reader.pings(bench);
+            bench.passes(&clock, LONG / 2);
+        }
+        for client in [&mut reader, &mut publisher] {
+            client.reads(bench, 0x40);
+        }
+        bench.runtime.flush_queue_dropped().unwrap();
+        assert!(bench.records("session_queue_dropped").is_empty());
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+    });
+}
+
+/// A reader reads nothing, and what it was sent takes all the memory: it is
+/// closed, not before it had time to read twice. The message then goes to the
+/// other one.
+#[test]
+fn silent_non_reading_receiver_holding_room_is_closed_after_warning() {
+    let clock = Frozen::at(Instant::now());
+    // Its window, and no message more.
+    with_bench(Served::Threads, 3_700, |bench| {
+        let mut other = bench.reader(b"other", ENDS, 1);
+        let reader = bench.reader(b"reader", ENDS, 1);
+        let io = &bench.runtime.peers[&reader.generation].io;
+        // More than the socket buffers of both ends take.
+        for _ in 0..16 {
+            io.try_send_outgoing(net::Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from(vec![0x30; 1 << 20]),
+                payload: None,
+                report: net::WriteReport::None,
+                live: None,
+            })
+            .unwrap();
+        }
+        let mut publisher = bench.client(b"publisher", ENDS);
+        for number in 1..=WINDOW {
+            publisher.publishes(bench, 1, 100);
+            assert_eq!(other.takes(bench, 1), number);
+        }
+        other.pings(bench);
+        publisher.sends_next(1, 100);
+        bench.until(|bench| bench.waiting() == 1);
+        let open = |bench: &Bench<'_, '_>| {
+            let peer = bench.runtime.peers.get(&reader.generation);
+            peer.is_some_and(|peer| peer.closing().is_none())
+        };
+        bench.passes(&clock, LONG);
+        assert!(open(bench) && bench.waiting() == 1);
+        bench.passes(&clock, LONG);
+        bench.until(|bench| !open(bench));
+        publisher.reads(bench, 0x40);
+        assert_eq!(other.takes(bench, 1), WINDOW + 1);
+        let closed = bench.records("connection_closed");
+        assert_eq!(closed.last().unwrap()["code"], "write_room_needed");
+        assert!(bench.records("session_queue_dropped").is_empty());
+        bench.until(|bench| bench.runtime.owner.memory_lines_taken() == 0);
+    });
+}
+
+/// The connection of a publisher ends while its message waits: the message is
+/// not taken, and holds nobody.
+#[test]
+fn a_message_that_waits_goes_with_its_publisher() {
+    with_bench(Served::Threads, FULL, |bench| {
+        let credit = Duration::from_millis(50);
+        bench.runtime.limits.settings.bounds.credit = credit;
+        bench.runtime.peer_deadlines.bounds.credit = credit;
+        let mut reader = bench.reader(b"reader", ENDS, 1);
+        let mut publisher = bench.client(b"publisher", ENDS);
+        publisher.fills(bench);
+        publisher.sends(&[0xe0, 0]);
+        bench.until(|bench| !bench.runtime.peers.contains_key(&publisher.generation));
+        assert_eq!(bench.waiting(), 0);
+        for number in 1..publisher.published {
+            assert_eq!(reader.takes(bench, 1), number);
+        }
+        let mut next = bench.client(b"next", ENDS);
+        next.publishes(bench, 1, 100);
+        assert_eq!(reader.takes(bench, 1), 1);
     });
 }

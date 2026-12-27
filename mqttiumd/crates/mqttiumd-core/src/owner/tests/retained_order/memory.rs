@@ -7,6 +7,8 @@ use crate::contract::live::{LivePlace, RECEIVER_BYTES};
 use crate::contract::pubsub::DeliveryDiscardReason;
 use crate::owner::lines::AHEAD;
 
+mod shortage;
+
 /// The memory of their messages, but where a test wants less.
 pub(super) const ROOM: u64 = 1 << 20;
 
@@ -179,15 +181,21 @@ fn the_exchange_of_a_publisher_in_memory_stays_there() {
 #[test]
 fn a_message_without_a_command_waits_behind_one_that_has_one() {
     let mut flow = readers(ROOM);
+    asks(&mut flow, 2);
+    flow.commit();
     assert!(flow.publish(Qos::AtLeastOnce, TOPIC, b"value"));
     assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, b"second"));
     assert!(flow.send(Qos::AtMostOnce, false, TOPIC, b"third"));
+    assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"apart"));
     assert_eq!(flow.lane.len(), 1);
+    flow.answers
+        .retain(|answer| matches!(answer, OutboundFrame::Puback { .. }));
     assert!(flow.answers.is_empty() && flow.frames.is_empty());
     assert_eq!(writes_all(&mut flow, 11), [b""; 0]);
+    assert_eq!(writes_all(&mut flow, 12), [b"apart"]);
     assert!(taken(&flow) > 0);
     flow.commit();
-    let answers = [1, 2].map(|packet| puback(packet, PubackReason::Success));
+    let answers = [1, 2, 4].map(|packet| puback(packet, PubackReason::Success));
     assert_eq!(flow.answers, answers);
     for reader in [11, 12] {
         assert_eq!(writes_all(&mut flow, reader), [&b"value"[..], b"second"]);
@@ -195,6 +203,20 @@ fn a_message_without_a_command_waits_behind_one_that_has_one() {
     }
     assert_eq!(taken(&flow), 0);
     assert!(flow.world.owner.qos0_queues.is_settled());
+}
+
+/// Its publisher goes meanwhile: what was accepted reaches the readers.
+#[test]
+fn what_waits_behind_the_store_outlives_its_publisher() {
+    let mut flow = readers(ROOM);
+    assert!(flow.publish(Qos::AtLeastOnce, TOPIC, b"value"));
+    assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, b"second"));
+    flow.closes(CONN);
+    flow.commit_all();
+    for reader in [11, 12] {
+        assert_eq!(writes_all(&mut flow, reader), [&b"value"[..], b"second"]);
+    }
+    assert_eq!(taken(&flow), 0);
 }
 
 /// A refused message goes to nobody, and what it took comes back.
@@ -292,36 +314,6 @@ fn what_waits_behind_the_store_counts_for_the_bound() {
             assert!(got.len() >= usize::from(bound - short), "{}", got.len());
             assert_eq!(got, values(first..first + bound)[..got.len()]);
         }
-    }
-    assert_eq!(taken(&flow), 0);
-}
-
-/// Without room for a message none of its receivers in memory gets it, and its
-/// publisher is answered as usual. It enters again once they have written some.
-/// One that is longer than all the room enters when half of it is free.
-#[test]
-fn a_full_room_refuses_the_copies_of_the_receivers() {
-    let mut flow = readers(8 << 10);
-    let value = |n: u8| [n; 2_000];
-    for n in 0..5 {
-        assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, &value(n)));
-    }
-    let answers = [1, 2, 3, 4, 5].map(|packet| puback(packet, PubackReason::Success));
-    assert_eq!(flow.answers, answers);
-    let kept = [value(0), value(1), value(2)];
-    assert_eq!(writes_all(&mut flow, 11), kept);
-    assert_eq!(writes_all(&mut flow, 12), kept);
-    let mut dropped = Vec::new();
-    flow.world.owner.take_queue_dropped(&mut dropped);
-    dropped.sort_unstable();
-    assert_eq!(dropped, [2, 3].map(|session| (SessionId::new(session), 2)));
-    assert_eq!(taken(&flow), 0);
-
-    let longer = [9; 20_000];
-    assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, &longer));
-    assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, b"short"));
-    for reader in [11, 12] {
-        assert_eq!(writes_all(&mut flow, reader), [longer]);
     }
     assert_eq!(taken(&flow), 0);
 }

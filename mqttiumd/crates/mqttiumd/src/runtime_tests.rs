@@ -534,6 +534,7 @@ fn with_runtime_at(
         deferred_retries: 0,
         deferred_refusal: None,
         wide: Default::default(),
+        publishers: Default::default(),
         others_went: false,
         will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
@@ -11616,6 +11617,7 @@ fn direct_runtime<'a>(
         deferred_retries: 0,
         deferred_refusal: None,
         wide: Default::default(),
+        publishers: Default::default(),
         others_went: false,
         will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {

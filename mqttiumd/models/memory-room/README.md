@@ -10,9 +10,11 @@ room only; per-receiver late waits and the entry table are deferred to D2):
 - `MMemoryOrder`: one publisher, some of whose messages need a command at
   the store and others not.
 
-Nothing of this is in the tree yet (`applies_to: "proposed"`). These are
-TLA+ models of the rule, with four clients at most; they prove nothing of
-the Rust code and replace none of its tests.
+The rule is in `Owner::take_lines` and `owner/lines/shortage.rs` for the core,
+`runtime/publishers.rs` and `runtime/room.rs` (`LineWatch`) for the runtime.
+Only tests turn it on (`Owner::set_memory_lines`). These are TLA+ models of the
+rule, with four clients at most; they prove nothing of the Rust code and
+replace none of its tests.
 
 ## The D1 rule (`MMemoryRoom`)
 
@@ -47,16 +49,18 @@ the Rust code and replace none of its tests.
    still silent after the warning interval, the holder is closed
    (`mut-a-silent-one-is-never-closed`).
 
-## Rust tests to write in Commit 5 (`MMemoryRoom`)
+## Replays of `MMemoryRoom`
 
-Each planted defect of `MMemoryRoom` maps to one deterministic Rust test
-(listed as `pending` in `MMemoryRoom.json` until Commit 5 lands):
+Each planted defect has one deterministic Rust test. The two marked with a star
+are in `mqttiumd/crates/mqttiumd/src/runtime_tests/memory_lines.rs`, the others
+in
+`mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs`:
 
-| Guard config | Property violated | Rust test to write in Commit 5 |
+| Guard config | Property violated | Rust test |
 | --- | --- | --- |
-| `MMemoryRoom-mut-an-acknowledgement-keeps-its-place.cfg` | `NobodyMisses` | `puback_passes_a_room_waiting_publish_without_false_silence_drop` |
+| `MMemoryRoom-mut-an-acknowledgement-keeps-its-place.cfg` | `NobodyMisses` | `puback_passes_a_room_waiting_publish_without_false_silence_drop` * |
 | `MMemoryRoom-mut-a-silent-one-keeps-its-messages.cfg` | `WhoeverWaitsGoes` | `silent_non_acking_receiver_gives_up_unsent_queue_under_shortage` |
-| `MMemoryRoom-mut-a-silent-one-is-never-closed.cfg` | `WhoeverWaitsGoes` | `silent_non_reading_receiver_holding_room_is_closed_after_warning` |
+| `MMemoryRoom-mut-a-silent-one-is-never-closed.cfg` | `WhoeverWaitsGoes` | `silent_non_reading_receiver_holding_room_is_closed_after_warning` * |
 | `MMemoryRoom-mut-one-that-keeps-the-room-waits-too.cfg` | `OnlySilentOnesAreClosed` | `warned_single_threaded_holder_passes_one_message_past_room_limit` |
 | `MMemoryRoom-mut-whoever-fits-passes.cfg` | `WhoeverWaitsGoes` | `short_publishes_do_not_pass_a_waiting_large_publish_in_room_line` |
 | `MMemoryRoom-mut-a-write-wakes-nobody.cfg` | `WhoeverWaitsGoes` | `write_freeing_memory_room_wakes_the_waiting_room_line` |
@@ -98,27 +102,27 @@ all 19 actions, 11 guard mutants, 7 reach witnesses):
 
 | Model action | In the broker | Replay |
 | --- | --- | --- |
-| `Publishes`, `BeginsToSend`, `HasSent`, `Takes`, `Answers` | The client; taking a message is the write that its socket accepted. | none yet |
-| `Reads` | The broker reads a packet, including acknowledgements behind a message waiting for room. | none yet |
-| `Looks` | The core admits a message when room allows, or queues its connection in the FIFO room line. | none yet |
-| `FromTheLine`, `LookedAt` | The FIFO room line, examined whenever room or receiver silence changes. | none yet |
-| `Asks`, `GivesAllUp` | Under room shortage, the core asks a silent receiver's connection to drop unsent waiting exchanges, and wakes the line on reply. | none yet |
-| `Withdraws` | An ACL reload withdraws unauthorized unsent messages from a receiver's queue, freeing their room and waking the line. | none yet |
-| `SendsTo` | The connection assigns an identifier and writes a queued message when its window is open. | none yet |
-| `BecomesSilent` | The silence interval passes with no output progress while a publisher waits for room. | none yet |
-| `Warns`, `Passes`, `Closes` | Under persistent output shortage, holders are warned, may pass one message past the limit, and are closed if still silent. | none yet |
-| `EndsByItself` | A connection ends for any reason, releasing its room and waking the line. | none yet |
+| `Publishes`, `BeginsToSend`, `HasSent`, `Takes`, `Answers` | The client; taking a message is the write that its socket accepted. | `whoever_waits_goes_in_the_end` |
+| `Reads` | The broker reads a packet, including acknowledgements behind a message waiting for room (`ConnCore::end_exchanges`). | `puback_passes_a_room_waiting_publish_without_false_silence_drop` |
+| `Looks` | `Owner::find_line_room` admits a message when room allows, or its connection joins the line (`Waits::waits`). | `short_publishes_do_not_pass_a_waiting_large_publish_in_room_line` |
+| `FromTheLine`, `LookedAt` | `Owner::next_woken_publisher` names the first of the line, and `Runtime::publishers_go` tries its message again. | `write_freeing_memory_room_wakes_the_waiting_room_line` |
+| `Asks`, `GivesAllUp` | `Owner::lines_are_silent`: one act, on the thread of the core. | `silent_non_acking_receiver_gives_up_unsent_queue_under_shortage` |
+| `Withdraws` | `Owner::judge_lines` for what waits in the core, `ConnCore::judge_exchanges` for what waits at the connection. | `acl_reload_withdrawing_waiting_exchanges_releases_memory_room_bytes` |
+| `SendsTo` | The connection assigns an identifier and writes a queued message when its window is open (`OutgoingState::go_on`). | `messages_in_memory_reach_their_readers_through_the_io_threads` |
+| `BecomesSilent` | `LineWatch::look`: 2 s without a byte taken or, once it has all, without an acknowledgement. | `a_message_waits_for_those_that_take_and_acknowledge` |
+| `Warns`, `Passes`, `Closes` | `Owner::line_shortage`, then the looks of `RoomNote` at the holders. | `warned_single_threaded_holder_passes_one_message_past_room_limit`, `silent_non_reading_receiver_holding_room_is_closed_after_warning` |
+| `EndsByItself` | `Lines::end`. | `closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line` |
 | `Rests` | None: no publisher remains connected. | none |
 
 `MMemoryOrder`:
 
 | Model action | In the broker | Replay |
 | --- | --- | --- |
-| `Accept` | The core accepts a message that has room, and gives its command if it needs one. | none yet |
-| `Commits`, `Refuses` | The answer of the store to the first command. | none yet |
-| `Answers` | PUBACK or PUBREC. | none yet |
-| `Writes` | The output of a receiver. | none yet |
-| `Leaves`, `PublisherLeaves` | A connection ends, and with it a session in memory. | none yet |
+| `Accept` | The core accepts a message that has room, and gives its command if it needs one (`Owner::plan_given` otherwise). | `a_message_without_a_command_waits_behind_one_that_has_one` |
+| `Commits`, `Refuses` | The answer of the store to the first command. | the same, `a_refused_message_gives_its_memory_back` |
+| `Answers` | PUBACK or PUBREC. | `a_message_without_a_command_waits_behind_one_that_has_one` |
+| `Writes` | The output of a receiver. | `a_message_for_sessions_in_memory_has_no_command` |
+| `Leaves`, `PublisherLeaves` | A connection ends, and with it a session in memory. | `the_messages_of_a_connection_end_with_it`, `what_waits_behind_the_store_outlives_its_publisher` |
 | `Rests` | None: nothing is left to do. | none |
 
 ## What the models leave out
@@ -130,6 +134,9 @@ all 19 actions, 11 guard mutants, 7 reach witnesses):
 - **Retained vs live merge** (`held_live`), modelled separately in
   `models/held-live/` (`MHeldLive`).
 - **Output mark tracking** between core and connection, modelled in
-  `models/output-gone/`.
+  `models/output-gone/`; the wake for memory given back is a Loom harness
+  (`loom_what_is_given_back_is_seen_or_wakes_the_core`).
+- **Clients that are slow and never silent.** Once no message has found room for
+  4 s, the slowest are held to be silent too, as many as are needed.
 - **QoS 0**, which passes messages waiting on `Receive Maximum`.
 - **Store `unknown` outcomes**, after which the publisher's connection ends.

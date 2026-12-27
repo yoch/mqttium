@@ -20,6 +20,8 @@
 //! They leave the store one by one, for the same connection, and what is
 //! published after that SUBSCRIBE waits behind them (`MemoryLine::held`,
 //! `models/held-live`).
+//!
+//! A publisher whose message finds no memory waits (`shortage`).
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -37,6 +39,16 @@ use crate::contract::pubsub::{DeliveryDiscardReason, LiveOrigin, WorkCursor};
 pub(super) const AHEAD: u16 = 100;
 const AHEAD_BYTES: u64 = 128 * 1024;
 
+mod shortage;
+
+/// The topic of a message, its payload, whether it expires, its properties.
+type Message<'a> = (
+    &'a SharedBytes,
+    &'a SharedBytes,
+    bool,
+    Option<&'a PublishProperties>,
+);
+
 /// A receiver at QoS 1 or 2 whose connection runs the exchanges of its session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct LineTarget {
@@ -48,9 +60,9 @@ pub(super) struct LineTarget {
 /// Why a receiver loses a message kept in memory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LineLoss {
-    /// As many wait for it as `max_queued_messages` allows, or the memory of
-    /// these messages is full. It is told with those of the store
-    /// (`Owner::take_queue_dropped`).
+    /// As many wait for it as `max_queued_messages` allows, or it takes nothing
+    /// while the memory of these messages is full. It is told with those of the
+    /// store (`Owner::take_queue_dropped`).
     QueueFull,
     Discarded(DeliveryDiscardReason),
 }
@@ -156,7 +168,9 @@ impl MemoryLine {
 }
 
 /// The memory of these messages. One enters when at most half of it is taken,
-/// or when it fits: so the longest one always does in the end.
+/// or when it fits: so the longest one always does in the end. The copy of a
+/// retained message enters without room: a connection has `AHEAD` of them at
+/// most.
 #[derive(Debug, Default)]
 struct MemoryRoom {
     limit: u64,
@@ -167,7 +181,12 @@ struct MemoryRoom {
 
 impl MemoryRoom {
     fn has_room(&self, bytes: u64) -> bool {
-        self.taken <= self.limit / 2 || self.taken.saturating_add(bytes) <= self.limit
+        self.has_beside(self.taken, bytes)
+    }
+
+    /// Whether `bytes` have room once only `taken` are.
+    fn has_beside(&self, taken: u64, bytes: u64) -> bool {
+        taken <= self.limit / 2 || taken.saturating_add(bytes) <= self.limit
     }
 
     fn comes_back(&mut self, bytes: u64) {
@@ -184,6 +203,7 @@ pub(super) struct Lines {
     /// One for each connection whose session is in memory.
     of: SeqMap<ConnectionGeneration, MemoryLine>,
     room: MemoryRoom,
+    waits: shortage::Waits,
     /// How many were lost since they were last told (`Owner::take_lines_lost`).
     lost: BTreeMap<(SessionId, DeliveryDiscardReason), u64>,
 }
@@ -236,6 +256,7 @@ impl Lines {
             on: false,
             of: SeqMap::with_limit(max_sessions),
             room: MemoryRoom::default(),
+            waits: shortage::Waits::default(),
             lost: BTreeMap::new(),
         }
     }
@@ -273,8 +294,13 @@ impl Lines {
         self.room.comes_back(freed.wrapping_sub(before));
     }
 
+    pub(super) const fn know(&self, freed: u64) -> bool {
+        self.room.freed == freed
+    }
+
     /// A connection is over. If its session is in memory it ends too.
     pub(super) fn end(&mut self, generation: ConnectionGeneration) {
+        self.waits.ends(generation);
         if let Some(line) = self.of.remove(&generation) {
             let held = line.held.into_iter().map(|(_, place)| place);
             for place in line.waiting.into_iter().chain(held) {
@@ -443,18 +469,12 @@ impl Owner {
 
     /// Takes out of `selected` the receivers at QoS 1 and 2 whose session is in
     /// memory. One whose connection is over loses the message with its session.
-    /// One that has too many, or too short a Maximum Packet Size, loses it too,
-    /// and so do all without room for the message.
+    /// One that has too many, or too short a Maximum Packet Size, loses it too.
     pub(super) fn take_lines(
         &self,
         selected: &mut routing::Selection,
         retain: bool,
-        (topic, payload, expires, properties): (
-            &SharedBytes,
-            &SharedBytes,
-            bool,
-            Option<&PublishProperties>,
-        ),
+        (topic, payload, expires, properties): Message<'_>,
         draft: &mut Draft,
     ) -> Vec<LineTarget> {
         let mut targets = Vec::new();
@@ -493,13 +513,6 @@ impl Owner {
             }
             false
         });
-        let part = RECEIVER_BYTES + heading_bytes(topic, properties);
-        let bytes = payload.len() as u64 + targets.len() as u64 * part;
-        if !self.lines.room.has_room(bytes) {
-            for to in targets.drain(..) {
-                lose(draft, to.connection.session, LineLoss::QueueFull);
-            }
-        }
         targets
     }
 
@@ -845,6 +858,7 @@ impl Owner {
     /// the right to its topic goes to nobody. What its connection was given is
     /// judged there, in the same turn.
     pub(super) fn judge_lines(&mut self) {
+        self.lines.waits.look();
         for index in 0..self.sessions.as_slice().len() {
             let row = &self.sessions.as_slice()[index];
             let (session, Some(generation)) = (row.id, row.connection) else {
