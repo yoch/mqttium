@@ -1,0 +1,115 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/window.rs"
+harnesses = [
+    "an_acknowledgement_moves_its_own_exchange",
+    "drop_waiting_partitions_without_loss_or_reorder",
+    "new_and_give_back_keep_the_window_sound",
+    "qos2_identifier_waits_for_both_sides_before_next_message_leaves",
+    "take_gives_a_free_identifier",
+    "window_keeps_fifo_order_loses_none_and_delivers_none_twice",
+]
+
+# The window is not looked at.
+[[mutants]]
+name = "more-than-the-size"
+find = "self.sent.first_free().filter(|id| id.get() <= self.size)?;"
+replace = "self.sent.first_free()?;"
+fails = ["T2: within the size"]
+
+# The identifier is not held.
+[[mutants]]
+name = "given-twice"
+find = '''
+let id = self.sent.first_free().filter(|id| id.get() <= self.size)?;
+        self.sent.set(id, true);'''
+replace = '''
+let id = self.sent.first_free().filter(|id| id.get() <= self.size)?;'''
+fails = ["T4: its exchange begins"]
+
+# A PUBACK ends an exchange at QoS 2.
+[[mutants]]
+name = "puback-ends-qos2"
+find = "Acknowledgement::Puback => !exact,"
+replace = "Acknowledgement::Puback => true,"
+fails = ["A4: by the packet that ends its exchange"]
+
+# A PUBCOMP ends an exchange without a PUBREC.
+[[mutants]]
+name = "pubcomp-before-pubrec"
+find = "Acknowledgement::Pubcomp => released,"
+replace = "Acknowledgement::Pubcomp => exact,"
+fails = ["A4: by the packet that ends its exchange"]
+
+# A PUBREC that refuses the message ends an exchange that was released.
+[[mutants]]
+name = "refused-after-a-pubrec"
+find = "exact && !(released && reason >= 0x80)"
+replace = "exact"
+fails = ["A4: by the packet that ends its exchange"]
+
+# A positive PUBREC frees the identifier before PUBCOMP arrives.
+[[mutants]]
+name = "pubrec-frees-identifier"
+find = '''
+        } else if said == Acknowledgement::Pubrec && reason < 0x80 {
+            self.released.set(id, true);
+            Acknowledged::Release'''
+replace = '''
+        } else if said == Acknowledgement::Pubrec && reason < 0x80 {
+            self.give_back(id);
+            Acknowledged::Release'''
+fails = ["A6: it is released"]
+
+# A new message overtakes those waiting in line when a slot is free.
+[[mutants]]
+name = "enter-overtakes-waiting"
+find = '''
+        if self.line.is_empty()
+            && let Some(id) = self.exchanges.take(exactly_once)
+'''
+replace = '''
+        if let Some(id) = self.exchanges.take(exactly_once)
+'''
+fails = ["W6: a new message waits behind those already in line"]
+
+# A message that finds no free slot is dropped instead of queued.
+[[mutants]]
+name = "enter-drops-when-full"
+find = '''
+        self.line.push_back(Waiting {
+            exactly_once,
+            message,
+        });'''
+replace = "        let _ = (exactly_once, message);"
+fails = ["W3: no message is lost"]
+
+# Calling next_ready() while the window is full pops and loses the front waiting message.
+[[mutants]]
+name = "next-drops-when-full"
+find = '''
+        let id = self.exchanges.take(self.line.front()?.exactly_once)?;
+        self.line.pop_front().map(|first| (id, first.message))'''
+replace = '''
+        let first = self.line.pop_front()?;
+        let id = self.exchanges.take(first.exactly_once)?;
+        Some((id, first.message))'''
+fails = ["W3: no message is lost"]
+
+# A waiting QoS 2 message is sent as QoS 1 when leaving the line.
+[[mutants]]
+name = "next-uses-wrong-qos"
+find = "let id = self.exchanges.take(self.line.front()?.exactly_once)?;"
+replace = "let id = self.exchanges.take(self.line.front().map(|_| false)?)?;"
+fails = ["W5: a queued message keeps its QoS when leaving the line"]
+
+# drop_waiting drops kept messages instead of returning them to the line.
+[[mutants]]
+name = "drop-waiting-loses-kept"
+find = '''
+            if keep(&waiting.message) {
+                self.line.push_back(waiting);'''
+replace = '''
+            if keep(&waiting.message) {
+                let _ = waiting;'''
+fails = ["D1: drop_waiting partitions waiting messages without loss or reorder"]

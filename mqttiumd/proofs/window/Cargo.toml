@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-window"
+description = "Kani proof of the identifiers of a window, over all its states"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-core.workspace = true
+
+[lints]
+workspace = true

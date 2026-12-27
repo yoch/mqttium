@@ -14,6 +14,7 @@ use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, Sub
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::topic::{MAX_SEPARATORS, MAX_TOPIC_BYTES};
 use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
+use mqttiumd_contract::window::Acknowledgement;
 
 use crate::FrameBytes;
 
@@ -2116,10 +2117,7 @@ fn puback(version: Version, body: &[u8]) -> Result<Packet, Error> {
         }));
     }
     let reason = if input.is_empty() { 0 } else { input.byte()? };
-    if !matches!(
-        reason,
-        0 | 0x10 | 0x80 | 0x83 | 0x87 | 0x90 | 0x91 | 0x97 | 0x99
-    ) {
+    if !Acknowledgement::Puback.accepts(reason) {
         return Err(protocol("InvalidPubackReason"));
     }
     if !input.is_empty() {

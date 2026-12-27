@@ -7706,6 +7706,7 @@ mod fenced_delivery {
     }
 }
 
+mod acknowledged;
 mod any_order;
 mod broker_topics;
 mod full_output;

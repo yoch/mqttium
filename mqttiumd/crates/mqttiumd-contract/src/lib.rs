@@ -39,6 +39,7 @@ pub mod step;
 pub mod wide;
 pub mod wide_receipt;
 pub mod will;
+pub mod window;
 
 pub mod topic;
 

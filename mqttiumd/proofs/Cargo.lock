@@ -49,6 +49,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-window"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-core",
+]
+
+[[package]]
 name = "mqttiumd-proof-wire"
 version = "0.0.0"
 dependencies = [

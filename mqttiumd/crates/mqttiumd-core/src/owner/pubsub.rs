@@ -21,6 +21,7 @@ use crate::contract::pubsub::{
     WorkCursor, WorkItem,
 };
 use crate::contract::wide::WideRetainedQos0;
+use crate::contract::window::Acknowledgement;
 use alloc::collections::{BTreeSet, BinaryHeap, VecDeque};
 
 mod retained;
@@ -3273,10 +3274,7 @@ impl Owner {
         if self.connection_of(connection.session) != Some(connection.generation) {
             return Ok(super::Change::Nothing);
         }
-        if !matches!(
-            reason,
-            0 | 0x10 | 0x80 | 0x83 | 0x87 | 0x90 | 0x91 | 0x97 | 0x99
-        ) {
+        if !Acknowledgement::Puback.accepts(reason) {
             return Self::plan_close(
                 connection.generation,
                 self.session_of(connection.generation),
