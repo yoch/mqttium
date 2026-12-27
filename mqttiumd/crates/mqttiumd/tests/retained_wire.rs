@@ -667,7 +667,8 @@ fn identical_subscribe_replays_with(level: u8, first: u8, again: u8) -> Vec<(u8,
     let mut publisher = connected(&broker, level, b"rs-publisher");
     publish(&mut publisher, level, 1, b"r/s", 1, true, b"kept");
     let mut subscriber = connected(&broker, level, b"rs-subscriber");
-    subscribe(&mut subscriber, level, 1, b"r/f9", 1, 1);
+    // At the QoS of what it ends: no order holds between two QoS.
+    subscribe(&mut subscriber, level, 1, b"r/f9", 0, 0);
     subscribe(&mut subscriber, level, 2, b"r/s", first, 1);
     let read = forwarded(&mut subscriber, level);
     assert!(
@@ -880,7 +881,7 @@ fn a_legacy_identical_subscribe_replaces_and_replays() {
         publish(&mut publisher, level, 1, b"r/w/a", 1, true, b"first");
         publish(&mut publisher, level, 2, b"r/w/b", 1, true, b"second");
         let mut subscriber = connected(&broker, level, b"rw-subscriber");
-        subscribe(&mut subscriber, level, 1, b"r/f9", 1, 1);
+        subscribe(&mut subscriber, level, 1, b"r/f9", 0, 0);
         subscribe(&mut subscriber, level, 2, b"r/w/+", 1, 1);
         let mut initial: Vec<Vec<u8>> = (0..2)
             .map(|_| forwarded(&mut subscriber, level).payload)
@@ -965,7 +966,7 @@ fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() 
         publish(&mut publisher, level, 1, b"r/w/a", 1, true, b"first");
         publish(&mut publisher, level, 2, b"r/w/b", 1, true, b"second");
         let mut subscriber = connected(&broker, level, b"rw-subscriber");
-        subscribe(&mut subscriber, level, 1, b"r/f9", 1, 1);
+        subscribe(&mut subscriber, level, 1, b"r/f9", 0, 0);
         subscribe(&mut subscriber, level, 2, b"r/w/+", 1, 1);
         let mut initial: Vec<Vec<u8>> = (0..2)
             .map(|_| forwarded(&mut subscriber, level).payload)
