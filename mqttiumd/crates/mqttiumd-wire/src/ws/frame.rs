@@ -149,17 +149,21 @@ impl Reader {
         for word in words {
             *word = (u64::from_ne_bytes(*word) ^ mask).to_ne_bytes();
         }
-        for (byte, mask) in rest.iter_mut().zip(self.mask.iter().cycle()) {
-            *byte ^= mask;
+        for (i, byte) in rest.iter_mut().enumerate() {
+            *byte ^= self.mask[i & 3];
         }
-        self.mask.rotate_left(bytes.len() % 4);
+        self.mask = u32::from_be_bytes(self.mask)
+            .rotate_left(((bytes.len() & 3) as u32) * 8)
+            .to_be_bytes();
         self.left -= bytes.len() as u64;
     }
 
     /// The last `count` bytes unmasked, all of one frame, will come again as
     /// the client sent them.
     pub fn come_again(&mut self, count: usize) {
-        self.mask.rotate_right(count % 4);
+        self.mask = u32::from_be_bytes(self.mask)
+            .rotate_right(((count & 3) as u32) * 8)
+            .to_be_bytes();
         self.left += count as u64;
     }
 
