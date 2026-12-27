@@ -10,7 +10,7 @@
 //! `events::event_bytes`), copied verbatim, measured in this binary.
 //!
 //! The byte parity of the same records is tested in the product workspace
-//! (`crates/mqttiumd/tests/journal_lines.rs`).
+//! (`crates/mqttiumd/tests/wire/journal_lines.rs`).
 
 // The only `unsafe` of this workspace: a global allocator cannot be written
 // without it. It forwards every call to the system allocator.

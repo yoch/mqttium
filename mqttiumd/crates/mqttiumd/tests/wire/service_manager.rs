@@ -2,8 +2,7 @@
 //! a unit of `Type=notify`), and its watchdog, and what a second signal
 //! changes to its stop.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader};
 use std::os::linux::net::SocketAddrExt;

@@ -2,14 +2,10 @@
 //! and what SIGHUP does with their files, on real connections. A listener
 //! serves one whole pair at every moment, the last good one. Certificates are
 //! made by `openssl` in the test's own directory.
-#[path = "support/certificates.rs"]
-mod certificates;
-#[path = "support/journal.rs"]
-mod journal;
-#[path = "support/passwords.rs"]
-mod passwords;
-#[path = "support/recorded.rs"]
-mod recorded;
+use crate::certificates;
+use crate::journal;
+use crate::passwords;
+use crate::recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

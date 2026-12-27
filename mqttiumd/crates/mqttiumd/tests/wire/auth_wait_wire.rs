@@ -19,8 +19,7 @@ use std::time::{Duration, Instant};
 use mqttiumd::auth::passwd::pbkdf2_sha512;
 use nix::sys::signal::Signal;
 
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 

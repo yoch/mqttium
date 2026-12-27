@@ -13,8 +13,7 @@
 //! client written here, at QoS 1 and at QoS 2, and reads the broker's event
 //! file and its store beside the wire.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -46,7 +45,7 @@ impl Broker {
     fn start_with(name: &str, args: &[&str], directives: &str) -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-{name}-{}-{}",
+            "mqttiumd-packet-limit-{name}-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));

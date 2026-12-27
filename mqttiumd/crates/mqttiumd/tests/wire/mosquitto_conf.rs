@@ -1,7 +1,6 @@
 //! End-to-end tests for native `mosquitto.conf` subset loading (`-c` / `--config`)
 //! and static checking (`mqttiumd check-config PATH`, ADR 0054).
-#[path = "support/certificates.rs"]
-mod certificates;
+use crate::certificates;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -183,7 +182,7 @@ mqttiumd_io_threads 2
 }
 
 /// A listener without `allow_anonymous` starts, as Mosquitto's does: its
-/// anonymous clients are refused at CONNECT (`listeners_wire.rs`).
+/// anonymous clients are refused at CONNECT (`wire/listeners_wire.rs`).
 #[test]
 fn explicit_listener_without_allow_anonymous_starts_closed() {
     let dir = temp_dir("implicit-anon");

@@ -6,10 +6,8 @@
 //! they replace needed several one-millisecond sleeps per round trip and
 //! woke two threads a thousand times a second while idle.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
-#[path = "support/recorded.rs"]
-mod recorded;
+use crate::journal;
+use crate::recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -30,7 +28,7 @@ impl Broker {
 
     fn start_with(name: &str, options: &[&str]) -> Self {
         let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-{name}-{}-{}",
+            "mqttiumd-reactor-wake-{name}-{}-{}",
             std::process::id(),
             Instant::now().elapsed().as_nanos()
         ));

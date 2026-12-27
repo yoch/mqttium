@@ -3,12 +3,9 @@
 //! anonymous access scoped per listener, the start-up as a user, and the
 //! empty ClientID. Certificates are made by `openssl` in the test's own
 //! directory.
-#[path = "support/certificates.rs"]
-mod certificates;
-#[path = "support/journal.rs"]
-mod journal;
-#[path = "support/recorded.rs"]
-mod recorded;
+use crate::certificates;
+use crate::journal;
+use crate::recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

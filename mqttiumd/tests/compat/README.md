@@ -341,7 +341,7 @@ message. Its active evidence is:
   `publish/over-maximum-packet-size-qos2-v5`, each with the expectations
   `discarded` and `not-redelivered` on mqttiumd's transcript. Mosquitto
   2.1.4 answers the same packets the same way: both scenarios are `same`;
-- `crates/mqttiumd/tests/packet_limit.rs`, which plays the same story
+- `crates/mqttiumd/tests/wire/packet_limit.rs`, which plays the same story
   against the product executable at QoS 1 and QoS 2 and also reads what
   the wire does not show: the event `delivery_discarded` with the reason
   `packet_too_large`, and a store that holds no obligation and no claim

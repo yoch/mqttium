@@ -4,10 +4,8 @@
 //! was read before the end, the close is the client's, and the Will is not
 //! published. In both serving modes, against the executable.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
-#[path = "support/recorded.rs"]
-mod recorded;
+use crate::journal;
+use crate::recorded;
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};

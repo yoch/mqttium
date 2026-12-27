@@ -6,10 +6,8 @@
 //!
 //! A real executable over loopback TCP, with a minimal client written here.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
-#[path = "support/recorded.rs"]
-mod recorded;
+use crate::journal;
+use crate::recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

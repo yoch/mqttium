@@ -5,8 +5,7 @@
 //! not the DISCONNECT behind it. On the mTLS listener of the executable,
 //! at level 4, with the repository's demonstration PKI.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;

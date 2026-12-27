@@ -5,8 +5,7 @@
 //! reads the answer, in both serving modes (reactor threads, and the
 //! single owner).
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

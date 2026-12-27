@@ -4,8 +4,7 @@
 //! fails is ignored. Started with either stream closed, or a pipe nobody
 //! reads any more, the broker starts and serves.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};

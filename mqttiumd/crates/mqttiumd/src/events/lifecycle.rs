@@ -1,7 +1,7 @@
 //! The records of a connection's life, written without a `Value` tree.
 //!
 //! Each function writes the line its `serde_json` construction wrote,
-//! byte for byte (the journal is a contract: `tests/journal_lines.rs`
+//! byte for byte (the journal is a contract: `tests/wire/journal_lines.rs`
 //! compares both constructions). Members are written in key order.
 use super::{Events, Line};
 use crate::codec::Connect;

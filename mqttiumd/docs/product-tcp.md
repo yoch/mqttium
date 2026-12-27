@@ -923,7 +923,7 @@ client needs it: the broker is full, or its listener is at its own
   `listener_connection_limit`); when a connection ends, a new one is served.
 
 `crates/mqttiumd/tests/limits_wire.rs` and
-`crates/mqttiumd/tests/listeners_wire.rs` drive these limits.
+`crates/mqttiumd/tests/wire/listeners_wire.rs` drive these limits.
 
 Each connection takes a file descriptor, and the broker keeps some for
 itself, so that the store, the journal, a reload and the stop still open
@@ -966,7 +966,7 @@ previous record and `recovery: automatic`. The same happens while a rule of
 the system forbids the accept (`EPERM`). A network error of one connection
 is passed over: the listener takes the next one at once. An error of the
 listening socket itself ends the run (`accept_failed`).
-`crates/mqttiumd/tests/descriptor_limit_wire.rs` drives these cases.
+`crates/mqttiumd/tests/wire/descriptor_limit_wire.rs` drives these cases.
 
 Timers, ordinary inputs and the effect box are multiplied for every further
 sixteen connections of the limit; the effect box stops at 4,096 and the commands in flight at 512. A full input queue slows its peer through

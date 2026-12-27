@@ -1,9 +1,7 @@
 //! Delivery, wire order and crash recovery over TCP.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
-#[path = "support/recorded.rs"]
-mod recorded;
+use crate::journal;
+use crate::recorded;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};

@@ -14,8 +14,7 @@
 //! the broker verifies identities, and never silently downgraded.
 //!
 //! Users and passwords are made up for the tests.
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

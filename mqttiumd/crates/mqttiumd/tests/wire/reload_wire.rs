@@ -5,10 +5,8 @@
 //! same configurations; the differences are named where they are pinned.
 //!
 //! Users and passwords are made up for the tests.
-#[path = "support/journal.rs"]
-mod journal;
-#[path = "support/passwords.rs"]
-mod passwords;
+use crate::journal;
+use crate::passwords;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

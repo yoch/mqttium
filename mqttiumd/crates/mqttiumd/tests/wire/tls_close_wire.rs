@@ -7,10 +7,8 @@
 //! repository's demonstration PKI (`tests/pki/demo-pki.py`, which runs
 //! `openssl`).
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
-#[path = "support/recorded.rs"]
-mod recorded;
+use crate::journal;
+use crate::recorded;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};

@@ -8,4 +8,4 @@ which the product workspace forbids. Run it from this directory:
     cargo test --locked -- --nocapture
 
 The byte parity of the same records is tested in the product workspace
-(`crates/mqttiumd/tests/journal_lines.rs`).
+(`crates/mqttiumd/tests/wire/journal_lines.rs`).

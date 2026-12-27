@@ -13,8 +13,7 @@
 //!   broker too, or at an orderly stop;
 //! - the counts are rebuilt from the store after a restart.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

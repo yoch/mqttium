@@ -6,8 +6,7 @@
 //! A real executable over loopback TCP, with a minimal MQTT 5 client
 //! written here.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

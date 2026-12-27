@@ -160,7 +160,7 @@ but no `perf`.
   local workspace run right after a build; not in 248 runs since, nor with
   every `fsync` slowed to 300 ms (PR #684).
 - `secure::takeover_with_a_partially_written_tls_record`
-  (`crates/mqttiumd/tests/disconnect_durability.rs`, scenario
+  (`crates/mqttiumd/tests/wire/disconnect_durability.rs`, scenario
   `takeover` of `tests/disconnect_durability/recovery.py`): once, in the
   CI of #685 at `be5b361`; the old connection read a TLS end without
   close_notify where it expected the drained PUBLISH; 15 of 15 locally.

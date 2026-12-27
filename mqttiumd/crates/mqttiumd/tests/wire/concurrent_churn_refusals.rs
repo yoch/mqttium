@@ -1,8 +1,7 @@
 //! Wire-level regression tests for spurious publication refusals under
 //! concurrent session churn, subscription mutations, and asymmetric subscribers.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

@@ -330,7 +330,7 @@ tests under `crates/mqttiumd/tests/`.
 
 | Configuration | Replayed by |
 | - | - |
-| `released-judged-between-read-and-record` | `keep_alive_read_record.rs`: `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive`; on the wire, by chance, `stalled_reader_wire.rs`: `a_pingreq_sent_during_a_broker_stall_is_answered` |
+| `released-judged-between-read-and-record` | `keep_alive_read_record.rs`: `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive`; on the wire, by chance, `wire/stalled_reader_wire.rs`: `a_pingreq_sent_during_a_broker_stall_is_answered` |
 | `released-connect-judged-between-read-and-record` | `connect_read_record.rs`: `a_connect_read_and_not_yet_recorded_defers_the_connect_deadline`; on the wire, by chance, `a_connect_sent_during_a_broker_stall_is_answered` |
 | `released-tls-handshake-turn-without-flag` | `connect_tls_handshake.rs`: `a_connect_sent_with_the_last_handshake_flight_is_received_in_time` |
 | `released-burst-bound-before-parser` | `keep_alive_tls_turn.rs`: `a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn`, `a_tls_input_turn_reads_at_most_one_burst` |

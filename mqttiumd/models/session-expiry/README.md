@@ -212,14 +212,14 @@ no TLC-to-Rust trace refinement is registered.
 | `Open` | OpenAt decides due-before-resume without relying on prior timer execution and installs a new attachment token. | Before/exactly-at/after deadline and held-timer CONNECT tests; `mut-wait-for-timer`. |
 | `Checkpoint` | One CAS-protected clock anchor advances monotonically without generating receipt history. | Store clock-checkpoint CAS/repetition tests; `continuity` and `machine-restart` configurations. |
 | `Crash` | A process loss destroys transports and volatile close requests, retaining committed session/clock state. | Each product crash reception has its own SIGKILL/same-file witness; this action is only an abstract store cut. |
-| `Reboot` | Another boot identity or BOOTTIME origin (`recognize_domain`). | `tests/restart_time_wire.rs`, on another boot-time clock; `machine-restart`. |
-| `Restart` | `SessionClockAnchor::advance`, the one place that counts a stop (`MBrokerClock`), committed before temporal decisions or readiness; attached finite sessions get one first-recovery detachment. | The stores' common test of a stop, `tests/restart_time_wire.rs`; `continuity`, `machine-restart`, `mut-lose-progress`. |
+| `Reboot` | Another boot identity or BOOTTIME origin (`recognize_domain`). | `tests/wire/restart_time_wire.rs`, on another boot-time clock; `machine-restart`. |
+| `Restart` | `SessionClockAnchor::advance`, the one place that counts a stop (`MBrokerClock`), committed before temporal decisions or readiness; attached finite sessions get one first-recovery detachment. | The stores' common test of a stop, `tests/wire/restart_time_wire.rs`; `continuity`, `machine-restart`, `mut-lose-progress`. |
 | `Idle` | No implicit fairness, time or progress guarantee. | Every configuration; real capacity and public-client receptions remain separate system evidence. |
 | `MBrokerClock`: `Tick` | The clocks of the host go on, whether the broker runs or not. `BrokerClock::now` reads the monotonic one alone. | Clock tests of `session_time`; every configuration. |
 | `MBrokerClock`: `Pause` | A virtual machine stopped with its memory. | No test: `reach-pause` is a known limit. |
 | `MBrokerClock`: `ServerSets` | The mark of systemd-timesyncd (`SessionClock::synchronized`). | `the_start_waits_for_a_civil_clock_only_while_it_can_count_the_stop`. |
 | `MBrokerClock`: `SetClock` | A change of the civil clock against the monotonic one (`CivilClock::record`). | `a_clean_stop_anchors_a_clock_that_was_set`. |
-| `MBrokerClock`: `Reboot` | Another boot identity or BOOTTIME origin (`recognize_domain`). | `tests/restart_time_wire.rs`, on another boot-time clock. |
+| `MBrokerClock`: `Reboot` | Another boot identity or BOOTTIME origin (`recognize_domain`). | `tests/wire/restart_time_wire.rs`, on another boot-time clock. |
 | `MBrokerClock`: `Begin` | The first reading of `start_reading`, before its wait. | `the_start_waits_for_a_civil_clock_only_while_it_can_count_the_stop`; `reach-a-wait-that-helps`. |
 | `MBrokerClock`: `SameClock` | `SessionClockAnchor::advance` on the same monotonic clock. | `a_stop_is_counted_between_two_civil_times_that_are_known` (`mut-known-is-forgotten`, `mut-same-clock-by-the-civil-one`, `released-restart-of-the-broker`). |
 | `MBrokerClock`: `NewStore` | The same without an anchor. | `a_stop_is_counted_between_two_civil_times_that_are_known`. |

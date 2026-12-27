@@ -7,7 +7,7 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-    "mqttiumd/crates/mqttiumd/tests/reactor_wake.rs"
+    "mqttiumd/crates/mqttiumd/tests/wire/reactor_wake.rs"
   ],
   "replays": [
     {
@@ -15,11 +15,11 @@
       "test": "a_session_holds_a_bounded_number_of_exchanges_across_its_connections"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/tests/reactor_wake.rs",
+      "file": "mqttiumd/crates/mqttiumd/tests/wire/reactor_wake.rs",
       "test": "stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/tests/reactor_wake.rs",
+      "file": "mqttiumd/crates/mqttiumd/tests/wire/reactor_wake.rs",
       "test": "one_session_cannot_hold_the_inbound_exchanges_of_every_client"
     }
   ],

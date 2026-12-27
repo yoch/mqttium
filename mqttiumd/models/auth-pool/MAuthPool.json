@@ -21,7 +21,7 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/check_pool_schedules.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
-    "mqttiumd/crates/mqttiumd/tests/auth_wait_wire.rs",
+    "mqttiumd/crates/mqttiumd/tests/wire/auth_wait_wire.rs",
     "mqttiumd/crates/mqttiumd/src/auth/room/tests.rs"
   ],
   "replays": [
@@ -66,7 +66,7 @@
       "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/tests/auth_wait_wire.rs",
+      "file": "mqttiumd/crates/mqttiumd/tests/wire/auth_wait_wire.rs",
       "test": "the_fifth_connect_of_an_address_waits_and_is_accepted"
     },
     {

@@ -4,8 +4,7 @@
 //! a small room (`mqttiumd_transit_messages_limit`): a client that takes
 //! nothing keeps it for 60 s, or for 2 s once the message of another needs it.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use socket2::{Domain, Socket, Type};
 use std::io::{BufRead, BufReader, Read, Write};

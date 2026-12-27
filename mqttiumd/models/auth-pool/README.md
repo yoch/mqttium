@@ -575,7 +575,7 @@ The sidecar names the evidence of each configuration. In short:
   sends nothing), `full_queue_answers_busy`, `per_source_cap`,
   `a_cancelled_check_stops_while_running` (`auth/pool/tests.rs`);
   `the_fifth_connect_of_an_address_waits_and_is_accepted`
-  (`tests/auth_wait_wire.rs`) and
+  (`tests/wire/auth_wait_wire.rs`) and
   `a_flood_of_costly_connects_does_not_starve_a_good_one`
   (`tests/credentials_wire.rs`), the served loop end to end;
 - the waiting room and its turns, on the coordinator's own turns

@@ -8,7 +8,7 @@
 //! account of the limits to its end take minutes, most of them to write:
 //!
 //! ```text
-//! cargo test --release -p mqttiumd --test full_store_restart -- --ignored
+//! cargo test --release -p mqttiumd --test wire -- full_store_restart:: --ignored
 //! ```
 #![cfg(target_os = "linux")]
 

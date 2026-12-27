@@ -24,8 +24,7 @@
 //! A kill of the process says nothing about a power loss or about `fsync`:
 //! what was written survives in the page cache.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

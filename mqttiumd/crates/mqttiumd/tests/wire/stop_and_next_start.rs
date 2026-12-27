@@ -24,8 +24,7 @@
 //! The next start may be in another storage mode: it finds what a start in
 //! the same mode would.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

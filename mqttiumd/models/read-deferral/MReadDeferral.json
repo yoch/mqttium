@@ -16,7 +16,7 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
-    "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs"
+    "mqttiumd/crates/mqttiumd/tests/wire/stalled_reader_wire.rs"
   ],
   "replays": [
     {
@@ -24,7 +24,7 @@
       "test": "a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+      "file": "mqttiumd/crates/mqttiumd/tests/wire/stalled_reader_wire.rs",
       "test": "a_pingreq_sent_during_a_broker_stall_is_answered"
     },
     {
@@ -32,7 +32,7 @@
       "test": "a_connect_read_and_not_yet_recorded_defers_the_connect_deadline"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+      "file": "mqttiumd/crates/mqttiumd/tests/wire/stalled_reader_wire.rs",
       "test": "a_connect_sent_during_a_broker_stall_is_answered"
     },
     {
@@ -260,7 +260,7 @@
           "test": "a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive"
         },
         {
-          "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+          "file": "mqttiumd/crates/mqttiumd/tests/wire/stalled_reader_wire.rs",
           "test": "a_pingreq_sent_during_a_broker_stall_is_answered"
         }
       ]
@@ -283,7 +283,7 @@
           "test": "a_connect_read_and_not_yet_recorded_defers_the_connect_deadline"
         },
         {
-          "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+          "file": "mqttiumd/crates/mqttiumd/tests/wire/stalled_reader_wire.rs",
           "test": "a_connect_sent_during_a_broker_stall_is_answered"
         }
       ]

@@ -598,7 +598,7 @@ attempts) have no trace check.
 
 | Model action | Module | Code | Replay |
 | - | - | - | - |
-| `ProducerPublish` | `MWake`, `MReactorWake` | `Signalled::try_send` before its `wake` (`wake.rs`); the enqueue of `ConnCore::try_send_outgoing` before its `notify` (`net.rs`) | `no_published_item_waits_for_the_timeout` (`wake.rs`), a stress run; `a_publication_is_delivered_without_waiting_for_a_timer` (`tests/reactor_wake.rs`) on the executable |
+| `ProducerPublish` | `MWake`, `MReactorWake` | `Signalled::try_send` before its `wake` (`wake.rs`); the enqueue of `ConnCore::try_send_outgoing` before its `notify` (`net.rs`) | `no_published_item_waits_for_the_timeout` (`wake.rs`), a stress run; `a_publication_is_delivered_without_waiting_for_a_timer` (`tests/wire/reactor_wake.rs`) on the executable |
 | `ProducerSwap` | `MWake`, `MReactorWake` | `pending.swap(true)` in `Wake::wake`; `dirty.load()` and the decision on a marked link in `Link::notify` | `a_signal_raised_before_the_wait_is_consumed_without_waiting` (two signals, one consumed); `a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline` (two notifications, at most two turns); `a_run_asked_under_another_threads_hold_does_not_absorb_a_signal` (another producer's held mark) |
 | `ProducerCas` | `MReactorWake` | `dirty.compare_exchange(0, mark)` in `Link::notify`, the mark from `HOLDING` and `thread_mark` | `a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline`; `a_run_asked_under_another_threads_hold_does_not_absorb_a_signal` (the holder's mark) |
 | `ProducerNotify` | `MWake` | lock, `notify_one`, unlock in `Wake::wake` | `a_signal_from_another_thread_ends_the_wait_early` |
@@ -616,7 +616,7 @@ attempts) have no trace check.
 | `ReactorTake`, `ReactorHandle` | `MReactorWake` | `Shared::take` and the `Message::Run` arm of `run` | `a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline` |
 | `ReactorRun` | `MReactorWake` | The `ready` loop of `run` and `Driven::turn` | `a_task_runs_on_readiness_and_rests_between_events` |
 | `ReactorLateClear` | `MReactorWake` | None: only the mutant `ClearDirtyAfterRun` reaches it | No deterministic replay |
-| `ReactorSleep`, `ReactorRecheck`, `ReactorPoll`, `ReactorAwake` | `MReactorWake` | `Shared::sleep`: `sleeping.store(true)`, `pending`, `poll.poll`, `sleeping.store(false)` | `a_task_runs_on_readiness_and_rests_between_events` (an idle task is not run); `an_idle_broker_rests` (`tests/reactor_wake.rs`) on the executable |
+| `ReactorSleep`, `ReactorRecheck`, `ReactorPoll`, `ReactorAwake` | `MReactorWake` | `Shared::sleep`: `sleeping.store(true)`, `pending`, `poll.poll`, `sleeping.store(false)` | `a_task_runs_on_readiness_and_rests_between_events` (an idle task is not run); `an_idle_broker_rests` (`tests/wire/reactor_wake.rs`) on the executable |
 | `TaskProduce` | `MLaneOwed` | The packets framed by one input turn, handed to `ConnCore::push_incoming_batch`; the reports of one turn, handed to `ConnCore::flush_reports` | `input_saturation_is_backpressure_and_loses_no_packet` (`net.rs`) |
 | `TaskRun` | `MLaneOwed` | `Message::Run` after `Link::consumed` or `Connection::close`, or the tick of a task that reported `waiting`; `ConnCore::is_cancelled` at the start of the turn | `a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline`: a task that reported a deadline is run at it without an event (the tick of the model, since 4a776e2e a deadline); `consumed` runs the task only after `owe`. `cancellation_ends_idle_and_partial_socket_tasks` (`net.rs`) |
 | `TaskTry1`, `TaskOwe`, `TaskTry2` | `MLaneOwed` | The two attempts around `Link::owe` in `ConnCore::push_incoming_batch`, `ConnCore::flush_held_incoming`, `ConnCore::push_incoming_one` and `ConnCore::flush_reports` | `a_borrowed_ingress_batch_keeps_capacity_for_its_unconsumed_suffix`: a packet refused twice while the core holds a borrowed batch, and taken once the batch is finished; `input_saturation_is_backpressure_and_loses_no_packet`: the lane is full, what was read is held, and every packet arrives in order once the core takes values. The lost wake-up of `SingleAttempt` has no deterministic replay |
@@ -641,5 +641,5 @@ The sidecars list under `replays` only tests that exist in the files they
 name. The interleavings that lose a wake-up are not replayed by any
 deterministic test: they need a chosen schedule of two or three threads,
 which the crate has no harness for. `no_published_item_waits_for_the_timeout`
-and the two tests of `tests/reactor_wake.rs` observe the property on real
+and the two tests of `tests/wire/reactor_wake.rs` observe the property on real
 threads and on the executable; they would not reliably fail on a mutant.

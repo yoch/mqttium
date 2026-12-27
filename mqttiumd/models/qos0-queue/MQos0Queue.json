@@ -9,7 +9,7 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
-    "mqttiumd/crates/mqttiumd/tests/qos0_order_wire.rs",
+    "mqttiumd/crates/mqttiumd/tests/wire/qos0_order_wire.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs"
   ],
   "mutant_actions": {},
@@ -105,7 +105,7 @@
           "test": "a_message_waits_for_those_of_an_earlier_connection_of_its_publisher"
         },
         {
-          "file": "mqttiumd/crates/mqttiumd/tests/qos0_order_wire.rs",
+          "file": "mqttiumd/crates/mqttiumd/tests/wire/qos0_order_wire.rs",
           "test": "a_message_comes_after_those_of_the_connection_before"
         }
       ]

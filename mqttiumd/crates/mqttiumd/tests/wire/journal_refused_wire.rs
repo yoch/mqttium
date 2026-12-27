@@ -8,8 +8,7 @@
 //! full disk. The store is in memory: the journal is the only file the
 //! broker writes. Raising the limit gives the room back.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use nix::sys::signal::Signal;
 use serde_json::Value;

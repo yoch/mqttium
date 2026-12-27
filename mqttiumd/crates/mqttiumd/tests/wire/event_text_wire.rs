@@ -9,8 +9,7 @@
 //! - at a reload, a password file that does not exist under a long name,
 //!   and an included file that is not UTF-8 under a long path.
 #![cfg(target_os = "linux")]
-#[path = "support/journal.rs"]
-mod journal;
+use crate::journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
