@@ -121,11 +121,7 @@ impl RetainMask {
         }
     }
 
-    pub(crate) fn check(
-        &self,
-        target_count: usize,
-        field: &'static str,
-    ) -> Result<(), RecipeError> {
+    pub fn check(&self, target_count: usize, field: &'static str) -> Result<(), RecipeError> {
         if target_count > MAX_RETAIN_MASK_TARGETS {
             return Err(RecipeError::InvalidField(field));
         }

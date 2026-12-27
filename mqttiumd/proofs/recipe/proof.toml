@@ -1,0 +1,121 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/command.rs"
+harnesses = [
+    "header_checks_magic_format_and_kind",
+    "kind_2_release_inbound_decode_is_total_and_canonical",
+    "kind_2_release_inbound_roundtrips",
+    "kind_4_claim_delivery_decode_is_total_and_canonical",
+    "kind_4_claim_delivery_roundtrips",
+    "kind_6_consume_delivery_decode_is_total_and_canonical",
+    "kind_6_consume_delivery_roundtrips",
+    "kinds_5_and_19_finish_delivery_decode_is_total_and_canonical",
+    "kinds_5_and_19_finish_delivery_roundtrip",
+    "retain_mask_wide_is_canonical_and_unique",
+]
+
+# Header validation ignores the fourth magic byte ('R').
+[[mutants]]
+name = "header-accepts-bad-magic"
+harnesses = ["header_checks_magic_format_and_kind"]
+find = '''
+        if bytes[0] != MAGIC[0]
+            || bytes[1] != MAGIC[1]
+            || bytes[2] != MAGIC[2]
+            || bytes[3] != MAGIC[3]
+        {
+'''
+replace = '''
+        if bytes[0] != MAGIC[0] || bytes[1] != MAGIC[1] || bytes[2] != MAGIC[2] {
+'''
+fails = ["R1b: wrong magic fails with BadMagic"]
+
+# Header validation accepts kind tags above last_kind.
+[[mutants]]
+name = "header-accepts-kind-above-last-kind"
+harnesses = ["header_checks_magic_format_and_kind"]
+find = '''
+        if kind > last_kind {
+            return Err(RecipeError::UnknownKind(kind));
+        }
+'''
+replace = '''
+        let _ = last_kind;
+'''
+fails = ["R1f: kind above last_kind fails with UnknownKind"]
+
+# ReleaseInbound decoder accepts zero packet_id by substituting 1 instead of failing.
+[[mutants]]
+name = "release-inbound-accepts-zero-packet-id"
+harnesses = ["kind_2_release_inbound_decode_is_total_and_canonical"]
+find = '''
+        let source_session = SessionId::new(reader.u64()?);
+        let packet_id = reader.packet_id()?;
+'''
+replace = '''
+        let source_session = SessionId::new(reader.u64()?);
+        let raw_pid = reader.u16()?;
+        let packet_id = InboundPacketId::new(raw_pid.max(1)).unwrap();
+'''
+fails = ["R2b: ReleaseInbound rejects zero packet_id"]
+
+# ReleaseInbound encoder accepts a foreign exchange session instead of rejecting.
+[[mutants]]
+name = "release-inbound-accepts-foreign-exchange"
+harnesses = ["kind_2_release_inbound_roundtrips"]
+find = '''
+        if self.exchange.session != self.source_session {
+            return Err(RecipeError::ForeignExchange);
+        }
+'''
+replace = ""
+fails = ["R2h: ReleaseInbound rejects foreign exchange session"]
+
+# ClaimDelivery decoder ignores trailing bytes after the 86-byte body.
+[[mutants]]
+name = "claim-delivery-drops-trailing-check"
+harnesses = ["kind_4_claim_delivery_decode_is_total_and_canonical"]
+find = '''
+        let (operation, delivery, target, target_revision, packet_id) = reader.delivery()?;
+        if !reader.bytes.is_empty() {
+            return Err(RecipeError::TrailingBytes);
+        }
+'''
+replace = '''
+        let (operation, delivery, target, target_revision, packet_id) = reader.delivery()?;
+'''
+fails = ["R4c: ClaimDelivery rejects trailing bytes"]
+
+# PreparePubrel encoder writes kind 5 instead of kind 19.
+[[mutants]]
+name = "prepare-pubrel-writes-kind-5"
+harnesses = ["kinds_5_and_19_finish_delivery_roundtrip"]
+find = '''
+        buf.push(if prepare_pubrel {
+            19
+        } else {
+            KIND_FINISH_DELIVERY
+        });
+'''
+replace = '''
+        let _ = prepare_pubrel;
+        buf.push(KIND_FINISH_DELIVERY);
+'''
+fails = ["R5g: writes matching kind tag"]
+
+# RetainMask::check accepts non-canonical Wide slices of length <= 8.
+[[mutants]]
+name = "retain-mask-wide-accepts-inline-length"
+source = "crates/mqttiumd-contract/src/retained.rs"
+harnesses = ["retain_mask_wide_is_canonical_and_unique"]
+find = '''
+                if bytes.len() <= 8 {
+                    return Err(RecipeError::InvalidField(field));
+                }
+'''
+replace = '''
+                if bytes.is_empty() {
+                    return Err(RecipeError::InvalidField(field));
+                }
+'''
+fails = ["RM1a: RetainMask::Wide rejects len <= 8 and trailing zero bytes"]

@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-recipe"
+description = "Kani proofs of mqttiumd-contract Recipe canonical decoding, bounded allocation, and round-trip."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-contract.workspace = true
+
+[lints]
+workspace = true

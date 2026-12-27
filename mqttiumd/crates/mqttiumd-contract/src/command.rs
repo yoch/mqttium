@@ -980,12 +980,7 @@ impl Recipe {
             Self::AdmitPublication(admit) => admit.check_retained(),
             Self::ClaimedPublication(claimed) => claimed.check(),
             Self::MultiClaimedPublication(claimed) => claimed.check(),
-            Self::ReleaseInbound(release) => {
-                if release.exchange.session != release.source_session {
-                    return Err(RecipeError::ForeignExchange);
-                }
-                Ok(())
-            }
+            Self::ReleaseInbound(release) => release.check(),
             Self::WideAdmit(value) => value.check(),
             Self::WideRetainedQos0(value) => value.check(),
             Self::WideWill(value) => value.check(),
@@ -1029,12 +1024,7 @@ impl Recipe {
                 change.encode(out);
             }
             Self::ConsumeDelivery(consume) => {
-                out.push(KIND_CONSUME_DELIVERY);
-                out.extend_from_slice(&consume.operation.to_be_bytes());
-                out.extend_from_slice(&consume.delivery.publication.to_be_bytes());
-                out.extend_from_slice(&consume.delivery.index.to_be_bytes());
-                out.extend_from_slice(&consume.target.to_be_bytes());
-                out.extend_from_slice(&consume.target_revision.to_be_bytes());
+                out.extend_from_slice(&consume.encode_stack().as_slice()[6..]);
             }
             Self::UpdateSubscriptions(change) => {
                 let mut nested = Vec::new();
@@ -1055,31 +1045,11 @@ impl Recipe {
                 }
             }
             Self::ClaimDelivery(claim) => {
-                out.push(KIND_CLAIM_DELIVERY);
-                encode_delivery(
-                    out,
-                    claim.operation,
-                    claim.delivery,
-                    claim.target,
-                    claim.target_revision,
-                    claim.packet_id,
-                );
+                out.extend_from_slice(&claim.encode_stack().as_slice()[6..]);
             }
             Self::FinishDelivery(finish) | Self::PreparePubrel(finish) => {
-                out.push(if matches!(self, Self::PreparePubrel(_)) {
-                    19
-                } else {
-                    KIND_FINISH_DELIVERY
-                });
-                encode_delivery(
-                    out,
-                    finish.operation,
-                    finish.delivery,
-                    finish.target,
-                    finish.target_revision,
-                    finish.packet_id,
-                );
-                out.extend_from_slice(&finish.claim.to_be_bytes());
+                let buf = finish.encode_stack(matches!(self, Self::PreparePubrel(_)));
+                out.extend_from_slice(&buf.as_slice()[6..]);
             }
             Self::AdmitPublication(admit) => {
                 out.push(KIND_ADMIT_PUBLICATION);
@@ -1097,11 +1067,7 @@ impl Recipe {
                 encode_claims(claimed.claims.as_slice(), out);
             }
             Self::ReleaseInbound(release) => {
-                out.push(KIND_RELEASE_INBOUND);
-                out.extend_from_slice(&release.operation.to_be_bytes());
-                out.extend_from_slice(&release.source_session.to_be_bytes());
-                out.extend_from_slice(&release.packet_id.get().to_be_bytes());
-                put_exchange_generation(out, release.exchange);
+                out.extend_from_slice(&release.encode_stack().as_slice()[6..]);
             }
             Self::WideAdmit(value) => value.encode(out),
             Self::WideRetainedQos0(value) => value.encode(out),
@@ -1226,6 +1192,36 @@ impl Recipe {
         )
     }
 
+    /// Validates the 7-byte canonical recipe header (`[MAGIC:4][format:2][kind:1]`)
+    /// against `last_kind`, returning `(kind, body)`.
+    pub fn check_header(last_kind: u8, bytes: &[u8]) -> Result<(u8, &[u8]), RecipeError> {
+        if bytes.len() < 4 {
+            return Err(RecipeError::Truncated);
+        }
+        if bytes[0] != MAGIC[0]
+            || bytes[1] != MAGIC[1]
+            || bytes[2] != MAGIC[2]
+            || bytes[3] != MAGIC[3]
+        {
+            return Err(RecipeError::BadMagic);
+        }
+        if bytes.len() < 6 {
+            return Err(RecipeError::Truncated);
+        }
+        let format = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if format != RECIPE_FORMAT {
+            return Err(RecipeError::UnknownFormat(format));
+        }
+        if bytes.len() < 7 {
+            return Err(RecipeError::Truncated);
+        }
+        let kind = bytes[6];
+        if kind > last_kind {
+            return Err(RecipeError::UnknownKind(kind));
+        }
+        Ok((kind, &bytes[7..]))
+    }
+
     /// [`Recipe::decode_canonical`] for a reader that knows the kinds 1 to
     /// `last_kind`.
     pub fn decode_up_to(
@@ -1234,18 +1230,8 @@ impl Recipe {
         max_targets: usize,
         max_topic_len: usize,
     ) -> Result<Self, RecipeError> {
-        let mut reader = Reader { bytes };
-        if reader.take(4)? != MAGIC {
-            return Err(RecipeError::BadMagic);
-        }
-        let format = reader.u16()?;
-        if format != RECIPE_FORMAT {
-            return Err(RecipeError::UnknownFormat(format));
-        }
-        let kind = reader.u8()?;
-        if kind > last_kind {
-            return Err(RecipeError::UnknownKind(kind));
-        }
+        let (kind, body) = Self::check_header(last_kind, bytes)?;
+        let mut reader = Reader { bytes: body };
         let recipe = match kind {
             KIND_WITH_CLAIMS => Self::WithClaims(WithClaims::decode(
                 last_kind,
@@ -1300,21 +1286,8 @@ impl Recipe {
                 Self::SessionLifecycle(crate::session::SessionLifecycle::decode(&mut reader.bytes)?)
             }
             KIND_CONSUME_DELIVERY => {
-                let operation = reader.operation()?;
-                let publication = PublicationId::from_be_slice(reader.take(32)?)
-                    .map_err(|_| RecipeError::Truncated)?;
-                let delivery = DeliveryId {
-                    publication,
-                    index: reader.u32()?,
-                };
-                let target = SessionId::new(reader.u64()?);
-                let target_revision = Revision::new(reader.u64()?);
-                Self::ConsumeDelivery(ConsumeDelivery {
-                    operation,
-                    delivery,
-                    target,
-                    target_revision,
-                })
+                return ConsumeDelivery::decode_canonical_body(reader.bytes)
+                    .map(Self::ConsumeDelivery);
             }
             kind @ (KIND_UPDATE_SUBSCRIPTIONS | KIND_SUBSCRIPTION_OPTIONS) => {
                 let operation = reader.operation()?;
@@ -1412,33 +1385,15 @@ impl Recipe {
                 })
             }
             KIND_CLAIM_DELIVERY => {
-                let (operation, delivery, target, target_revision, packet_id) =
-                    reader.delivery()?;
-                Self::ClaimDelivery(ClaimDelivery {
-                    operation,
-                    delivery,
-                    target,
-                    target_revision,
-                    packet_id,
-                })
+                return ClaimDelivery::decode_canonical_body(reader.bytes).map(Self::ClaimDelivery);
             }
-            kind @ (KIND_FINISH_DELIVERY | 19) => {
-                let (operation, delivery, target, target_revision, packet_id) =
-                    reader.delivery()?;
-                let claim = reader.operation()?;
-                let delivery = FinishDelivery {
-                    operation,
-                    delivery,
-                    target,
-                    target_revision,
-                    packet_id,
-                    claim,
-                };
-                if kind == 19 {
-                    Self::PreparePubrel(delivery)
-                } else {
-                    Self::FinishDelivery(delivery)
-                }
+            KIND_FINISH_DELIVERY => {
+                return FinishDelivery::decode_canonical_body(reader.bytes)
+                    .map(Self::FinishDelivery);
+            }
+            19 => {
+                return FinishDelivery::decode_canonical_body(reader.bytes)
+                    .map(Self::PreparePubrel);
             }
             KIND_ADMIT_PUBLICATION => Self::AdmitPublication(AdmitPublication::decode_body(
                 &mut reader,
@@ -1466,19 +1421,8 @@ impl Recipe {
                 Self::MultiClaimedPublication(MultiClaimedPublication { admission, claims })
             }
             KIND_RELEASE_INBOUND => {
-                let operation = reader.operation()?;
-                let source_session = SessionId::new(reader.u64()?);
-                let packet_id = reader.packet_id()?;
-                let exchange = ExchangeId {
-                    session: source_session,
-                    generation: ExchangeGeneration::new(reader.u64()?),
-                };
-                Self::ReleaseInbound(ReleaseInbound {
-                    operation,
-                    source_session,
-                    packet_id,
-                    exchange,
-                })
+                return ReleaseInbound::decode_canonical_body(reader.bytes)
+                    .map(Self::ReleaseInbound);
             }
             KIND_WIDE_ADMIT => {
                 Self::WideAdmit(WideAdmit::decode(&mut reader, max_targets, max_topic_len)?)
@@ -1507,6 +1451,21 @@ pub(crate) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn delivery_target(
+        &mut self,
+    ) -> Result<(OperationId, DeliveryId, SessionId, Revision), RecipeError> {
+        let operation = self.operation()?;
+        let publication =
+            PublicationId::from_be_slice(self.take(32)?).map_err(|_| RecipeError::Truncated)?;
+        let delivery = DeliveryId {
+            publication,
+            index: self.u32()?,
+        };
+        let target = SessionId::new(self.u64()?);
+        let revision = Revision::new(self.u64()?);
+        Ok((operation, delivery, target, revision))
+    }
+
     pub(crate) fn delivery(
         &mut self,
     ) -> Result<
@@ -1519,15 +1478,7 @@ impl<'a> Reader<'a> {
         ),
         RecipeError,
     > {
-        let operation = self.operation()?;
-        let publication =
-            PublicationId::from_be_slice(self.take(32)?).map_err(|_| RecipeError::Truncated)?;
-        let delivery = DeliveryId {
-            publication,
-            index: self.u32()?,
-        };
-        let target = SessionId::new(self.u64()?);
-        let revision = Revision::new(self.u64()?);
+        let (operation, delivery, target, revision) = self.delivery_target()?;
         let packet = OutboundPacketId::new(self.u16()?)
             .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
         Ok((operation, delivery, target, revision, packet))
@@ -1682,6 +1633,176 @@ fn encode_delivery_stack<const N: usize>(
     out.extend(&packet_id.get().to_be_bytes());
 }
 
+impl ReleaseInbound {
+    fn check(&self) -> Result<(), RecipeError> {
+        if self.exchange.session != self.source_session {
+            return Err(RecipeError::ForeignExchange);
+        }
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-2 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(bytes: &[u8]) -> Result<Self, RecipeError> {
+        let mut reader = Reader { bytes };
+        let operation = reader.operation()?;
+        let source_session = SessionId::new(reader.u64()?);
+        let packet_id = reader.packet_id()?;
+        let exchange = ExchangeId {
+            session: source_session,
+            generation: ExchangeGeneration::new(reader.u64()?),
+        };
+        if !reader.bytes.is_empty() {
+            return Err(RecipeError::TrailingBytes);
+        }
+        Ok(Self {
+            operation,
+            source_session,
+            packet_id,
+            exchange,
+        })
+    }
+
+    fn encode_stack(&self) -> StackBuf<64> {
+        let mut buf = StackBuf::<64>::new();
+        buf.extend(MAGIC);
+        buf.extend(&RECIPE_FORMAT.to_be_bytes());
+        buf.push(KIND_RELEASE_INBOUND);
+        buf.extend(&self.operation.to_be_bytes());
+        buf.extend(&self.source_session.to_be_bytes());
+        buf.extend(&self.packet_id.get().to_be_bytes());
+        buf.extend(&self.exchange.generation.to_be_bytes());
+        buf
+    }
+
+    /// Appends the canonical kind-2 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
+        self.check()?;
+        out.extend_from_slice(self.encode_stack().as_slice());
+        Ok(())
+    }
+}
+
+impl ClaimDelivery {
+    /// Decodes a canonical kind-4 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(bytes: &[u8]) -> Result<Self, RecipeError> {
+        let mut reader = Reader { bytes };
+        let (operation, delivery, target, target_revision, packet_id) = reader.delivery()?;
+        if !reader.bytes.is_empty() {
+            return Err(RecipeError::TrailingBytes);
+        }
+        Ok(Self {
+            operation,
+            delivery,
+            target,
+            target_revision,
+            packet_id,
+        })
+    }
+
+    fn encode_stack(&self) -> StackBuf<96> {
+        let mut buf = StackBuf::<96>::new();
+        buf.extend(MAGIC);
+        buf.extend(&RECIPE_FORMAT.to_be_bytes());
+        buf.push(KIND_CLAIM_DELIVERY);
+        encode_delivery_stack(
+            &mut buf,
+            self.operation,
+            self.delivery,
+            self.target,
+            self.target_revision,
+            self.packet_id,
+        );
+        buf
+    }
+
+    /// Appends the canonical kind-4 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.encode_stack().as_slice());
+    }
+}
+
+impl FinishDelivery {
+    /// Decodes a canonical kind-5 or kind-19 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(bytes: &[u8]) -> Result<Self, RecipeError> {
+        let mut reader = Reader { bytes };
+        let (operation, delivery, target, target_revision, packet_id) = reader.delivery()?;
+        let claim = reader.operation()?;
+        if !reader.bytes.is_empty() {
+            return Err(RecipeError::TrailingBytes);
+        }
+        Ok(Self {
+            operation,
+            delivery,
+            target,
+            target_revision,
+            packet_id,
+            claim,
+        })
+    }
+
+    fn encode_stack(&self, prepare_pubrel: bool) -> StackBuf<128> {
+        let mut buf = StackBuf::<128>::new();
+        buf.extend(MAGIC);
+        buf.extend(&RECIPE_FORMAT.to_be_bytes());
+        buf.push(if prepare_pubrel {
+            19
+        } else {
+            KIND_FINISH_DELIVERY
+        });
+        encode_delivery_stack(
+            &mut buf,
+            self.operation,
+            self.delivery,
+            self.target,
+            self.target_revision,
+            self.packet_id,
+        );
+        buf.extend(&self.claim.to_be_bytes());
+        buf
+    }
+
+    /// Appends the canonical kind-5 (`prepare_pubrel == false`) or kind-19
+    /// (`prepare_pubrel == true`) recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, prepare_pubrel: bool, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.encode_stack(prepare_pubrel).as_slice());
+    }
+}
+
+impl ConsumeDelivery {
+    /// Decodes a canonical kind-6 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(bytes: &[u8]) -> Result<Self, RecipeError> {
+        let mut reader = Reader { bytes };
+        let (operation, delivery, target, target_revision) = reader.delivery_target()?;
+        if !reader.bytes.is_empty() {
+            return Err(RecipeError::TrailingBytes);
+        }
+        Ok(Self {
+            operation,
+            delivery,
+            target,
+            target_revision,
+        })
+    }
+
+    fn encode_stack(&self) -> StackBuf<96> {
+        let mut buf = StackBuf::<96>::new();
+        buf.extend(MAGIC);
+        buf.extend(&RECIPE_FORMAT.to_be_bytes());
+        buf.push(KIND_CONSUME_DELIVERY);
+        buf.extend(&self.operation.to_be_bytes());
+        buf.extend(&self.delivery.publication.to_be_bytes());
+        buf.extend(&self.delivery.index.to_be_bytes());
+        buf.extend(&self.target.to_be_bytes());
+        buf.extend(&self.target_revision.to_be_bytes());
+        buf
+    }
+
+    /// Appends the canonical kind-6 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.encode_stack().as_slice());
+    }
+}
+
 fn encode_admit_body_stack<const N: usize>(out: &mut StackBuf<N>, admit: &AdmitPublication) {
     out.extend(&admit.operation.to_be_bytes());
     out.extend(&admit.request.to_be_bytes());
@@ -1788,65 +1909,19 @@ fn encode_checked_into(recipe: &Recipe, out: &mut Vec<u8>) {
 
     match recipe {
         Recipe::FinishDelivery(finish) | Recipe::PreparePubrel(finish) => {
-            let mut buf = StackBuf::<128>::new();
-            buf.extend(MAGIC);
-            buf.extend(&RECIPE_FORMAT.to_be_bytes());
-            buf.push(if matches!(recipe, Recipe::PreparePubrel(_)) {
-                19
-            } else {
-                KIND_FINISH_DELIVERY
-            });
-            encode_delivery_stack(
-                &mut buf,
-                finish.operation,
-                finish.delivery,
-                finish.target,
-                finish.target_revision,
-                finish.packet_id,
-            );
-            buf.extend(&finish.claim.to_be_bytes());
-            out.extend_from_slice(buf.as_slice());
+            finish.encode_canonical(matches!(recipe, Recipe::PreparePubrel(_)), out);
             return;
         }
         Recipe::ClaimDelivery(claim) => {
-            let mut buf = StackBuf::<96>::new();
-            buf.extend(MAGIC);
-            buf.extend(&RECIPE_FORMAT.to_be_bytes());
-            buf.push(KIND_CLAIM_DELIVERY);
-            encode_delivery_stack(
-                &mut buf,
-                claim.operation,
-                claim.delivery,
-                claim.target,
-                claim.target_revision,
-                claim.packet_id,
-            );
-            out.extend_from_slice(buf.as_slice());
+            claim.encode_canonical(out);
             return;
         }
         Recipe::ConsumeDelivery(consume) => {
-            let mut buf = StackBuf::<96>::new();
-            buf.extend(MAGIC);
-            buf.extend(&RECIPE_FORMAT.to_be_bytes());
-            buf.push(KIND_CONSUME_DELIVERY);
-            buf.extend(&consume.operation.to_be_bytes());
-            buf.extend(&consume.delivery.publication.to_be_bytes());
-            buf.extend(&consume.delivery.index.to_be_bytes());
-            buf.extend(&consume.target.to_be_bytes());
-            buf.extend(&consume.target_revision.to_be_bytes());
-            out.extend_from_slice(buf.as_slice());
+            consume.encode_canonical(out);
             return;
         }
         Recipe::ReleaseInbound(release) => {
-            let mut buf = StackBuf::<64>::new();
-            buf.extend(MAGIC);
-            buf.extend(&RECIPE_FORMAT.to_be_bytes());
-            buf.push(KIND_RELEASE_INBOUND);
-            buf.extend(&release.operation.to_be_bytes());
-            buf.extend(&release.source_session.to_be_bytes());
-            buf.extend(&release.packet_id.get().to_be_bytes());
-            buf.extend(&release.exchange.generation.to_be_bytes());
-            out.extend_from_slice(buf.as_slice());
+            out.extend_from_slice(release.encode_stack().as_slice());
             return;
         }
         Recipe::AdmitPublication(admit) => {
@@ -1913,62 +1988,17 @@ fn encode_checked_arc(recipe: &Recipe) -> Arc<[u8]> {
 
     match recipe {
         Recipe::FinishDelivery(finish) | Recipe::PreparePubrel(finish) => {
-            let mut out = StackBuf::<128>::new();
-            out.extend(MAGIC);
-            out.extend(&RECIPE_FORMAT.to_be_bytes());
-            out.push(if matches!(recipe, Recipe::PreparePubrel(_)) {
-                19
-            } else {
-                KIND_FINISH_DELIVERY
-            });
-            encode_delivery_stack(
-                &mut out,
-                finish.operation,
-                finish.delivery,
-                finish.target,
-                finish.target_revision,
-                finish.packet_id,
-            );
-            out.extend(&finish.claim.to_be_bytes());
-            return Arc::from(out.as_slice());
+            let buf = finish.encode_stack(matches!(recipe, Recipe::PreparePubrel(_)));
+            return Arc::from(buf.as_slice());
         }
         Recipe::ClaimDelivery(claim) => {
-            let mut out = StackBuf::<96>::new();
-            out.extend(MAGIC);
-            out.extend(&RECIPE_FORMAT.to_be_bytes());
-            out.push(KIND_CLAIM_DELIVERY);
-            encode_delivery_stack(
-                &mut out,
-                claim.operation,
-                claim.delivery,
-                claim.target,
-                claim.target_revision,
-                claim.packet_id,
-            );
-            return Arc::from(out.as_slice());
+            return Arc::from(claim.encode_stack().as_slice());
         }
         Recipe::ConsumeDelivery(consume) => {
-            let mut out = StackBuf::<96>::new();
-            out.extend(MAGIC);
-            out.extend(&RECIPE_FORMAT.to_be_bytes());
-            out.push(KIND_CONSUME_DELIVERY);
-            out.extend(&consume.operation.to_be_bytes());
-            out.extend(&consume.delivery.publication.to_be_bytes());
-            out.extend(&consume.delivery.index.to_be_bytes());
-            out.extend(&consume.target.to_be_bytes());
-            out.extend(&consume.target_revision.to_be_bytes());
-            return Arc::from(out.as_slice());
+            return Arc::from(consume.encode_stack().as_slice());
         }
         Recipe::ReleaseInbound(release) => {
-            let mut out = StackBuf::<64>::new();
-            out.extend(MAGIC);
-            out.extend(&RECIPE_FORMAT.to_be_bytes());
-            out.push(KIND_RELEASE_INBOUND);
-            out.extend(&release.operation.to_be_bytes());
-            out.extend(&release.source_session.to_be_bytes());
-            out.extend(&release.packet_id.get().to_be_bytes());
-            out.extend(&release.exchange.generation.to_be_bytes());
-            return Arc::from(out.as_slice());
+            return Arc::from(release.encode_stack().as_slice());
         }
         Recipe::AdmitPublication(admit) => {
             let needed = ADMIT_FIXED
