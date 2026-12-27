@@ -4,118 +4,46 @@
 //! this one (report 0034).
 //!
 //! A real executable over loopback TCP, with a minimal MQTT 5 client
-//! written here.
+//! in the wire support.
 #![cfg(target_os = "linux")]
 use crate::journal;
+use crate::support::{Broker, Client, broker_command, packet, read_packet, text};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-struct Broker {
-    child: Child,
-    address: SocketAddr,
-    directory: PathBuf,
-}
-
-impl Broker {
-    fn start(name: &str) -> Self {
-        static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-session-{name}-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut child = broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
+fn start_broker(name: &str) -> Broker {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "mqttiumd-session-{name}-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    Broker::start(
+        broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
             .arg("--db")
             .arg(directory.join("store.sqlite"))
             .args(["--listen", "127.0.0.1:0"])
             .arg("--events")
             .arg(directory.join("events.jsonl"))
-            .args(["--max-connections", "128"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
-        Self {
-            child,
-            address,
-            directory,
-        }
-    }
+            .args(["--max-connections", "128"]),
+    )
+    .in_dir(directory, false)
+}
 
+impl Broker {
     fn closes(&self) -> String {
-        journal::journal_file_text(self.directory.join("events.jsonl"))
+        journal::journal_file_text(self.dir().join("events.jsonl"))
             .lines()
             .filter(|line| line.contains("refused") || line.contains("\"connection_closed\""))
             .take(12)
             .collect::<Vec<_>>()
             .join("\n")
     }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
-}
-
-fn text(value: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
-    out.extend_from_slice(value.as_bytes());
-}
-
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    let mut length = body.len();
-    loop {
-        let mut byte = (length % 128) as u8;
-        length /= 128;
-        if length > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if length == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(body);
-    out
-}
-
-fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first)?;
-    let mut length = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut byte = [0u8; 1];
-        stream.read_exact(&mut byte)?;
-        length |= usize::from(byte[0] & 0x7f) << shift;
-        if byte[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body)?;
-    Ok((first[0], body))
 }
 
 /// A PUBLISH an MQTT 5 client received.
@@ -129,15 +57,15 @@ struct Delivery {
     retain: bool,
 }
 
-struct Client {
-    stream: TcpStream,
-    session_present: bool,
-}
-
 impl Client {
     /// `session`: keep the session for an hour (Clean Start 0), or a clean
     /// one. `will`: a QoS 1 Will with this payload on `session/will`.
-    fn connect(address: SocketAddr, client_id: &str, session: bool, will: Option<&str>) -> Self {
+    fn connect_session(
+        address: SocketAddr,
+        client_id: &str,
+        session: bool,
+        will: Option<&str>,
+    ) -> Self {
         let mut stream = TcpStream::connect(address).unwrap();
         stream.set_nodelay(true).unwrap();
         stream
@@ -167,13 +95,14 @@ impl Client {
         assert_eq!((first, connack[1]), (0x20, 0), "CONNACK of {client_id}");
         Self {
             stream,
+            level: 5,
             session_present: connack[0] & 1 == 1,
         }
     }
 
     /// Subscribes one filter; `options` is the subscription options byte
     /// (QoS, and Retain Handling in bits 4 and 5).
-    fn subscribe(&mut self, id: u16, filter: &str, options: u8) {
+    fn subscribe_session(&mut self, id: u16, filter: &str, options: u8) {
         let mut body = id.to_be_bytes().to_vec();
         body.push(0);
         text(filter, &mut body);
@@ -184,7 +113,7 @@ impl Client {
         assert_eq!((first, suback), (0x90, vec![high, low, 0, options & 3]));
     }
 
-    fn unsubscribe(&mut self, id: u16, filter: &str) {
+    fn unsubscribe_session(&mut self, id: u16, filter: &str) {
         let mut body = id.to_be_bytes().to_vec();
         body.push(0);
         text(filter, &mut body);
@@ -194,7 +123,7 @@ impl Client {
         assert_eq!((first, unsuback), (0xb0, vec![high, low, 0, 0]));
     }
 
-    fn publish(&mut self, topic: &str, payload: &[u8], qos: u8, retain: bool, id: u16) {
+    fn publish_session(&mut self, topic: &str, payload: &[u8], qos: u8, retain: bool, id: u16) {
         let mut body = Vec::new();
         text(topic, &mut body);
         if qos > 0 {
@@ -333,16 +262,16 @@ fn a_session_taken_over_while_messages_flow_loses_none() {
         // The broker has taken the acknowledgements, and has nothing more.
         assert_eq!(client.synchronise(), []);
     }
-    let broker = Broker::start("takeover");
-    let mut publisher = Client::connect(broker.address, "takeover-publisher", false, None);
+    let broker = start_broker("takeover");
+    let mut publisher = Client::connect_session(broker.addr, "takeover-publisher", false, None);
     let mut publish = |range: std::ops::RangeInclusive<u16>| {
         for n in range {
-            publisher.publish("takeover/t", format!("message-{n}").as_bytes(), 1, false, n);
+            publisher.publish_session("takeover/t", format!("message-{n}").as_bytes(), 1, false, n);
         }
     };
-    let mut first = Client::connect(broker.address, "takeover-session", true, None);
+    let mut first = Client::connect_session(broker.addr, "takeover-session", true, None);
     assert!(!first.session_present);
-    first.subscribe(1, "takeover/t", 1);
+    first.subscribe_session(1, "takeover/t", 1);
 
     // Ten messages. The first connection reads them all and acknowledges
     // the first five.
@@ -353,7 +282,7 @@ fn a_session_taken_over_while_messages_flow_loses_none() {
     // open; five more messages are published. It receives what was not
     // acknowledged and nothing that was: 6 to 10 again, as redeliveries,
     // then 11 to 15. It acknowledges up to 12.
-    let mut second = Client::connect(broker.address, "takeover-session", true, None);
+    let mut second = Client::connect_session(broker.addr, "takeover-session", true, None);
     assert!(second.session_present);
     assert_eq!(
         read_packet(&mut first.stream).unwrap(),
@@ -369,7 +298,7 @@ fn a_session_taken_over_while_messages_flow_loses_none() {
     // it closes as taken over, long before the old one's Keep Alive (60 s)
     // could end it. 30 s is a watchdog only.
     let taking = std::time::Instant::now();
-    let mut third = Client::connect(broker.address, "takeover-session", true, None);
+    let mut third = Client::connect_session(broker.addr, "takeover-session", true, None);
     assert!(third.session_present);
     assert_eq!(
         read_packet(&mut second.stream).unwrap(),
@@ -392,11 +321,11 @@ fn a_session_taken_over_while_messages_flow_loses_none() {
 /// holds one place of its window; the deliveries of the other topics go on.
 #[test]
 fn a_delivery_that_is_never_released_does_not_stop_the_other_topics() {
-    let broker = Broker::start("unreleased");
-    let mut subscriber = Client::connect(broker.address, "unreleased-subscriber", false, None);
-    subscriber.subscribe(1, "unreleased/#", 2);
-    let mut publisher = Client::connect(broker.address, "unreleased-publisher", false, None);
-    publisher.publish("unreleased/held", b"held", 2, false, 1);
+    let broker = start_broker("unreleased");
+    let mut subscriber = Client::connect_session(broker.addr, "unreleased-subscriber", false, None);
+    subscriber.subscribe_session(1, "unreleased/#", 2);
+    let mut publisher = Client::connect_session(broker.addr, "unreleased-publisher", false, None);
+    publisher.publish_session("unreleased/held", b"held", 2, false, 1);
     let held = subscriber.delivery();
     assert_eq!((held.topic.as_str(), held.qos), ("unreleased/held", 2));
     // Never acknowledged. Twenty more on two other topics all arrive.
@@ -406,7 +335,7 @@ fn a_delivery_that_is_never_released_does_not_stop_the_other_topics() {
         } else {
             "unreleased/b"
         };
-        publisher.publish(topic, format!("message-{n}").as_bytes(), 2, false, n + 2);
+        publisher.publish_session(topic, format!("message-{n}").as_bytes(), 2, false, n + 2);
         let delivery = subscriber.delivery();
         assert_eq!(
             (delivery.topic.as_str(), delivery.payload.as_slice()),
@@ -425,11 +354,12 @@ fn a_delivery_that_is_never_released_does_not_stop_the_other_topics() {
 /// connection ([MQTT-3.1.4-3]). Each publishes the Will once.
 #[test]
 fn a_second_connect_and_a_takeover_each_publish_the_will_once() {
-    let broker = Broker::start("will");
-    let mut monitor = Client::connect(broker.address, "will-monitor", false, None);
-    monitor.subscribe(1, "session/will", 1);
+    let broker = start_broker("will");
+    let mut monitor = Client::connect_session(broker.addr, "will-monitor", false, None);
+    monitor.subscribe_session(1, "session/will", 1);
 
-    let mut twice = Client::connect(broker.address, "will-twice", false, Some("second-connect"));
+    let mut twice =
+        Client::connect_session(broker.addr, "will-twice", false, Some("second-connect"));
     let mut body = Vec::new();
     text("MQTT", &mut body);
     body.extend_from_slice(&[5, 0x02, 0, 60, 0]);
@@ -440,8 +370,8 @@ fn a_second_connect_and_a_takeover_each_publish_the_will_once() {
     monitor.acknowledge(&delivery);
     assert!(monitor.silent(), "once");
 
-    let _old = Client::connect(broker.address, "will-taken", true, Some("taken-over"));
-    let _new = Client::connect(broker.address, "will-taken", true, Some("of-the-new-one"));
+    let _old = Client::connect_session(broker.addr, "will-taken", true, Some("taken-over"));
+    let _new = Client::connect_session(broker.addr, "will-taken", true, Some("of-the-new-one"));
     let delivery = monitor.delivery();
     assert_eq!(
         delivery.payload, b"taken-over",
@@ -462,13 +392,13 @@ fn a_second_connect_and_a_takeover_each_publish_the_will_once() {
 #[test]
 fn a_burst_of_connections_with_wills_is_answered_whole() {
     const BURST: usize = 16;
-    let broker = Broker::start("will-burst");
-    let mut monitor = Client::connect(broker.address, "burst-monitor", false, None);
-    monitor.subscribe(1, "session/will", 1);
+    let broker = start_broker("will-burst");
+    let mut monitor = Client::connect_session(broker.addr, "burst-monitor", false, None);
+    monitor.subscribe_session(1, "session/will", 1);
 
     let mut streams: Vec<TcpStream> = Vec::new();
     for _ in 0..BURST {
-        let stream = TcpStream::connect(broker.address).unwrap();
+        let stream = TcpStream::connect(broker.addr).unwrap();
         stream.set_nodelay(true).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -524,12 +454,12 @@ fn a_burst_of_connections_with_wills_is_answered_whole() {
 /// subscription, Retain Handling 2 never.
 #[test]
 fn a_retained_message_is_sent_again_after_unsubscribe_and_resubscribe() {
-    let broker = Broker::start("resubscribe");
-    let mut publisher = Client::connect(broker.address, "resubscribe-publisher", false, None);
-    publisher.publish("resubscribe/t", b"kept", 1, true, 1);
-    let mut client = Client::connect(broker.address, "resubscribe-client", false, None);
+    let broker = start_broker("resubscribe");
+    let mut publisher = Client::connect_session(broker.addr, "resubscribe-publisher", false, None);
+    publisher.publish_session("resubscribe/t", b"kept", 1, true, 1);
+    let mut client = Client::connect_session(broker.addr, "resubscribe-client", false, None);
     for round in 0..3u16 {
-        client.subscribe(10 + round, "resubscribe/t", 1);
+        client.subscribe_session(10 + round, "resubscribe/t", 1);
         let delivery = client.delivery();
         assert_eq!(
             (delivery.payload.as_slice(), delivery.retain),
@@ -537,26 +467,26 @@ fn a_retained_message_is_sent_again_after_unsubscribe_and_resubscribe() {
         );
         client.acknowledge(&delivery);
         // A second SUBSCRIBE of the existing subscription sends it again.
-        client.subscribe(20 + round, "resubscribe/t", 1);
+        client.subscribe_session(20 + round, "resubscribe/t", 1);
         let delivery = client.delivery();
         assert_eq!(delivery.payload, b"kept", "round {round}");
         client.acknowledge(&delivery);
-        client.unsubscribe(30 + round, "resubscribe/t");
+        client.unsubscribe_session(30 + round, "resubscribe/t");
         assert!(client.silent(), "round {round}");
     }
     // Retain Handling 1: for a new subscription only.
-    client.subscribe(40, "resubscribe/t", 0x11);
+    client.subscribe_session(40, "resubscribe/t", 0x11);
     let delivery = client.delivery();
     assert_eq!(delivery.payload, b"kept");
     client.acknowledge(&delivery);
-    client.subscribe(41, "resubscribe/t", 0x11);
+    client.subscribe_session(41, "resubscribe/t", 0x11);
     assert!(
         client.silent(),
         "Retain Handling 1 on an existing subscription"
     );
-    client.unsubscribe(42, "resubscribe/t");
+    client.unsubscribe_session(42, "resubscribe/t");
     // Retain Handling 2: never.
-    client.subscribe(43, "resubscribe/t", 0x21);
+    client.subscribe_session(43, "resubscribe/t", 0x21);
     assert!(client.silent(), "Retain Handling 2");
 }
 
@@ -565,11 +495,11 @@ fn a_retained_message_is_sent_again_after_unsubscribe_and_resubscribe() {
 /// elsewhere, and every time: forty rounds of each.
 #[test]
 fn a_retained_message_is_found_through_every_matching_filter_every_time() {
-    let broker = Broker::start("wildcards");
-    let mut publisher = Client::connect(broker.address, "wildcard-publisher", false, None);
-    publisher.publish("site/room/temperature", b"21", 1, true, 1);
-    publisher.publish("site/room/humidity", b"40", 1, true, 2);
-    let mut client = Client::connect(broker.address, "wildcard-client", false, None);
+    let broker = start_broker("wildcards");
+    let mut publisher = Client::connect_session(broker.addr, "wildcard-publisher", false, None);
+    publisher.publish_session("site/room/temperature", b"21", 1, true, 1);
+    publisher.publish_session("site/room/humidity", b"40", 1, true, 2);
+    let mut client = Client::connect_session(broker.addr, "wildcard-client", false, None);
     let mut id = 10;
     for round in 0..40 {
         for (filter, expected) in [
@@ -583,7 +513,7 @@ fn a_retained_message_is_found_through_every_matching_filter_every_time() {
             ("+/+/+/+", 0),
             ("+/room", 0),
         ] {
-            client.subscribe(id, filter, 0);
+            client.subscribe_session(id, filter, 0);
             let mut payloads = Vec::new();
             for _ in 0..expected {
                 let delivery = client.delivery();
@@ -601,7 +531,7 @@ fn a_retained_message_is_found_through_every_matching_filter_every_time() {
                 },
                 "round {round}: {filter}"
             );
-            client.unsubscribe(id + 1, filter);
+            client.unsubscribe_session(id + 1, filter);
             id += 2;
         }
     }
@@ -616,7 +546,7 @@ fn seventy_clients_in_rounds_have_every_qos2_message_forwarded_once() {
     const CLIENTS: usize = 70;
     const ROUNDS: usize = 3;
     const EACH: usize = 2;
-    /// The broker of `Broker::start` under the CONNECT budget's maximum
+    /// The broker of `start_broker` under the CONNECT budget's maximum
     /// (60 s): the seventy clients connect at once, each session behind a
     /// commit of the durable store, and a stall of the disk under the
     /// default budget (3 s) would refuse some of them busy. This test does
@@ -628,37 +558,22 @@ fn seventy_clients_in_rounds_have_every_qos2_message_forwarded_once() {
         std::fs::create_dir_all(&directory).unwrap();
         let budget = directory.join("budget.conf");
         std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").unwrap();
-        let mut child = broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
-            .arg("--db")
-            .arg(directory.join("store.sqlite"))
-            .args(["--listen", "127.0.0.1:0"])
-            .arg("--events")
-            .arg(directory.join("events.jsonl"))
-            .args(["--max-connections", "128"])
-            .arg("-c")
-            .arg(&budget)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
-        Broker {
-            child,
-            address,
-            directory,
-        }
+        Broker::start(
+            broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
+                .arg("--db")
+                .arg(directory.join("store.sqlite"))
+                .args(["--listen", "127.0.0.1:0"])
+                .arg("--events")
+                .arg(directory.join("events.jsonl"))
+                .args(["--max-connections", "128"])
+                .arg("-c")
+                .arg(&budget),
+        )
+        .in_dir(directory, false)
     }
     let broker = patient_broker();
-    let mut subscriber = Client::connect(broker.address, "rounds-subscriber", false, None);
-    subscriber.subscribe(1, "rounds/#", 2);
+    let mut subscriber = Client::connect_session(broker.addr, "rounds-subscriber", false, None);
+    subscriber.subscribe_session(1, "rounds/#", 2);
     let total = CLIENTS * ROUNDS * EACH;
     // Deliveries interleave with the PUBRELs of earlier ones.
     let reader = std::thread::spawn(move || {
@@ -693,19 +608,19 @@ fn seventy_clients_in_rounds_have_every_qos2_message_forwarded_once() {
         (received, quiet)
     });
     let gate = std::sync::Arc::new(std::sync::Barrier::new(CLIENTS));
-    let address = broker.address;
+    let address = broker.addr;
     let publishers: Vec<_> = (0..CLIENTS)
         .map(|client| {
             let gate = gate.clone();
             std::thread::spawn(move || {
                 let mut publisher =
-                    Client::connect(address, &format!("rounds-{client}"), false, None);
+                    Client::connect_session(address, &format!("rounds-{client}"), false, None);
                 gate.wait();
                 let mut id = 1;
                 for round in 0..ROUNDS {
                     for message in 0..EACH {
                         let payload = format!("{client}/{round}/{message}");
-                        publisher.publish(
+                        publisher.publish_session(
                             &format!("rounds/{client}"),
                             payload.as_bytes(),
                             2,
@@ -741,17 +656,17 @@ fn seventy_clients_in_rounds_have_every_qos2_message_forwarded_once() {
 fn a_retained_message_is_sent_while_large_publications_flow() {
     const LARGE: usize = 256 * 1024;
     const COUNT: usize = 24;
-    let broker = Broker::start("busy");
-    let mut retained = Client::connect(broker.address, "busy-retained", false, None);
-    retained.publish("busy/kept", b"kept", 1, true, 1);
-    let mut receiver = Client::connect(broker.address, "busy-receiver", false, None);
-    receiver.subscribe(1, "busy/large", 1);
-    let address = broker.address;
+    let broker = start_broker("busy");
+    let mut retained = Client::connect_session(broker.addr, "busy-retained", false, None);
+    retained.publish_session("busy/kept", b"kept", 1, true, 1);
+    let mut receiver = Client::connect_session(broker.addr, "busy-receiver", false, None);
+    receiver.subscribe_session(1, "busy/large", 1);
+    let address = broker.addr;
     let flow = std::thread::spawn(move || {
-        let mut publisher = Client::connect(address, "busy-publisher", false, None);
+        let mut publisher = Client::connect_session(address, "busy-publisher", false, None);
         let payload = vec![b'x'; LARGE];
         for n in 0..COUNT {
-            publisher.publish("busy/large", &payload, 1, false, n as u16 + 1);
+            publisher.publish_session("busy/large", &payload, 1, false, n as u16 + 1);
         }
     });
     let reading = std::thread::spawn(move || {
@@ -761,31 +676,20 @@ fn a_retained_message_is_sent_while_large_publications_flow() {
             receiver.acknowledge(&delivery);
         }
     });
-    let mut client = Client::connect(broker.address, "busy-client", false, None);
+    let mut client = Client::connect_session(broker.addr, "busy-client", false, None);
     let mut rounds = 0;
     while !flow.is_finished() || rounds < 5 {
-        client.subscribe(10 + 2 * rounds, "busy/kept", 1);
+        client.subscribe_session(10 + 2 * rounds, "busy/kept", 1);
         let delivery = client.delivery();
         assert_eq!(
             (delivery.payload.as_slice(), delivery.retain),
             (&b"kept"[..], true)
         );
         client.acknowledge(&delivery);
-        client.unsubscribe(11 + 2 * rounds, "busy/kept");
+        client.unsubscribe_session(11 + 2 * rounds, "busy/kept");
         rounds += 1;
     }
     flow.join().unwrap();
     reading.join().unwrap();
     assert!(rounds >= 5, "{rounds} subscriptions during the flow");
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }

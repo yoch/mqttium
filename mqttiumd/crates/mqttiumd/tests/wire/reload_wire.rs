@@ -7,11 +7,12 @@
 //! Users and passwords are made up for the tests.
 use crate::journal;
 use crate::passwords;
+use crate::support::{Broker, packet};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,9 +20,11 @@ use passwords::passwd_line;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
+struct Reload {
+    process: Broker,
+    files: RunFiles,
+}
+struct RunFiles {
     dir: PathBuf,
     /// The store survives a restart (SQLite) or not (volatile).
     durable: bool,
@@ -29,15 +32,12 @@ struct Broker {
     run: usize,
 }
 
-impl Drop for Broker {
+impl Drop for RunFiles {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
-
-impl Broker {
+impl RunFiles {
     fn conf(&self) -> PathBuf {
         self.dir.join("mosquitto.conf")
     }
@@ -83,6 +83,16 @@ impl Broker {
         self.dir.join(format!("events-{}.jsonl", self.run))
     }
 
+    fn spawn(&self) -> Broker {
+        Broker::start(
+            Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+                .arg("-c")
+                .arg(self.conf()),
+        )
+        .with_events(self.journal_path())
+    }
+}
+impl Reload {
     fn start(tail: &str, users: &[(&str, &str, u8)]) -> Self {
         Self::start_with(false, tail, users)
     }
@@ -94,65 +104,41 @@ impl Broker {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut broker = Broker {
-            child: Command::new("true").spawn().unwrap(),
-            addr: "127.0.0.1:1".parse().unwrap(),
+        let files = RunFiles {
             dir,
             durable,
             run: 0,
         };
-        let _ = broker.child.wait();
-        broker.write_users(users);
-        broker.write_conf(0, tail);
-        broker.spawn();
-        broker
-    }
-
-    /// Starts the broker on the configuration written.
-    fn spawn(&mut self) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(["-c", self.conf().to_str().unwrap()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd -c");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .expect("readiness");
-        self.addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        self.child = child;
+        files.write_users(users);
+        files.write_conf(0, tail);
+        Self {
+            process: files.spawn(),
+            files,
+        }
     }
 
     /// Stops the broker (SIGTERM, a clean stop) and starts it again on
     /// `tail`, with a new journal.
     fn restart(&mut self, tail: &str) {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.process.child.id()).unwrap());
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
         assert!(
-            self.child.wait().unwrap().success(),
+            self.process.child.wait().unwrap().success(),
             "the stop was not clean"
         );
-        self.run += 1;
-        self.write_conf(0, tail);
-        self.spawn();
+        self.files.run += 1;
+        self.files.write_conf(0, tail);
+        self.process = self.files.spawn();
     }
 
     fn journal(&self) -> String {
-        journal::journal_file_text(self.journal_path())
+        journal::journal_file_text(self.files.journal_path())
     }
 
     /// Sends SIGHUP and waits for the `n`th record of `kind` (counted from
     /// the start of the journal).
     fn hup_until(&self, kind: &str, n: usize) -> String {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.process.child.id()).unwrap());
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
         self.wait_for(kind, n)
     }
@@ -182,24 +168,6 @@ fn field(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
 }
 
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    let mut n = body.len();
-    loop {
-        let mut byte = (n % 128) as u8;
-        n /= 128;
-        if n > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if n == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(body);
-    out
-}
-
 /// An MQTT 3.1.1 CONNECT: a persistent session (`clean` false) or not, a
 /// QoS 0 Will on `will` (payload "gone") if given, credentials if given.
 fn connect(client: &str, clean: bool, will: Option<&str>, user: Option<(&str, &str)>) -> Vec<u8> {
@@ -226,24 +194,7 @@ fn connect(client: &str, clean: bool, will: Option<&str>, user: Option<(&str, &s
 }
 
 fn read_packet(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
-    let mut first = [0u8; 1];
-    if stream.read(&mut first).ok()? == 0 {
-        return None;
-    }
-    let mut len = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut b = [0u8; 1];
-        stream.read_exact(&mut b).ok()?;
-        len |= usize::from(b[0] & 0x7f) << shift;
-        shift += 7;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-    }
-    let mut body = vec![0; len];
-    stream.read_exact(&mut body).ok()?;
-    Some((first[0], body))
+    crate::support::read_packet(stream).ok()
 }
 
 /// Connects; returns the stream and the CONNACK body.
@@ -309,19 +260,19 @@ const TAIL: &str = "allow_anonymous false\npassword_file @PASSWD@\n";
 #[test]
 fn removed_user_is_closed_without_will_and_its_session_erased() {
     let users = [("alice", "a-pw", 1), ("watch", "w-pw", 2)];
-    let broker = Broker::start(TAIL, &users);
+    let broker = Reload::start(TAIL, &users);
     let (mut watch, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("w", true, None, Some(("watch", "w-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
     subscribe(&mut watch, "will/#");
     let (mut alice, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", false, Some("will/a"), Some(("alice", "a-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
-    broker.write_users(&users[1..]);
+    broker.files.write_users(&users[1..]);
     let done = broker.hup_until("policy_reload_completed", 1);
     assert!(
         closed_within(&mut alice, Duration::from_secs(2)),
@@ -335,14 +286,14 @@ fn removed_user_is_closed_without_will_and_its_session_erased() {
     assert!(done.contains("\"closed_sessions\":1"), "{done}");
     // Refused now, as an unknown user.
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", false, None, Some(("alice", "a-pw"))),
     );
     assert_eq!(ack, NOT_AUTHORIZED);
-    broker.write_users(&users);
+    broker.files.write_users(&users);
     broker.hup_until("policy_reload_completed", 2);
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", false, None, Some(("alice", "a-pw"))),
     );
     assert_eq!(ack, ACCEPTED, "the erased session came back");
@@ -356,20 +307,22 @@ fn removed_user_is_closed_without_will_and_its_session_erased() {
 #[test]
 fn changed_password_closes_without_will_and_keeps_the_session() {
     let users = [("alice", "a-pw", 1), ("watch", "w-pw", 2)];
-    let broker = Broker::start(TAIL, &users);
+    let broker = Reload::start(TAIL, &users);
     let (mut watch, _) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("w", true, None, Some(("watch", "w-pw"))),
     );
     subscribe(&mut watch, "will/#");
     let (mut alice, _) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", false, Some("will/a"), Some(("alice", "a-pw"))),
     );
     // Nothing changed: nobody is closed.
     broker.hup_until("policy_reload_completed", 1);
     assert!(alive(&mut alice));
-    broker.write_users(&[("alice", "new-pw", 3), ("watch", "w-pw", 2)]);
+    broker
+        .files
+        .write_users(&[("alice", "new-pw", 3), ("watch", "w-pw", 2)]);
     broker.hup_until("policy_reload_completed", 2);
     assert!(
         closed_within(&mut alice, Duration::from_secs(2)),
@@ -380,12 +333,12 @@ fn changed_password_closes_without_will_and_keeps_the_session() {
         "the Will was published"
     );
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", false, None, Some(("alice", "a-pw"))),
     );
     assert_eq!(ack, NOT_AUTHORIZED, "the old password still works");
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", false, None, Some(("alice", "new-pw"))),
     );
     assert_eq!(ack, PRESENT, "the session was not kept");
@@ -397,15 +350,18 @@ fn changed_password_closes_without_will_and_keeps_the_session() {
 #[test]
 fn anonymous_off_closes_without_will() {
     let users = [("watch", "w-pw", 2)];
-    let broker = Broker::start("allow_anonymous true\npassword_file @PASSWD@\n", &users);
+    let broker = Reload::start("allow_anonymous true\npassword_file @PASSWD@\n", &users);
     let (mut watch, _) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("w", true, None, Some(("watch", "w-pw"))),
     );
     subscribe(&mut watch, "will/#");
-    let (mut anon, ack) = open(broker.addr, &connect("n", false, Some("will/n"), None));
+    let (mut anon, ack) = open(
+        broker.process.addr,
+        &connect("n", false, Some("will/n"), None),
+    );
     assert_eq!(ack, ACCEPTED);
-    broker.write_conf(0, TAIL);
+    broker.files.write_conf(0, TAIL);
     let done = broker.hup_until("policy_reload_completed", 1);
     assert!(
         closed_within(&mut anon, Duration::from_secs(2)),
@@ -417,7 +373,7 @@ fn anonymous_off_closes_without_will() {
     );
     assert!(alive(&mut watch));
     assert!(done.contains("\"closed_sessions\":1"), "{done}");
-    let (_, ack) = open(broker.addr, &connect("n", false, None, None));
+    let (_, ack) = open(broker.process.addr, &connect("n", false, None, None));
     assert_eq!(ack, NOT_AUTHORIZED);
 }
 
@@ -428,19 +384,21 @@ fn anonymous_off_closes_without_will() {
 fn a_listener_closed_to_anonymous_clients_closes_them() {
     let users = [("watch", "w-pw", 2)];
     let open_to_all = "allow_anonymous true\npassword_file @PASSWD@\n";
-    let broker = Broker::start(open_to_all, &users);
-    let (mut anon, ack) = open(broker.addr, &connect("n", true, None, None));
+    let broker = Reload::start(open_to_all, &users);
+    let (mut anon, ack) = open(broker.process.addr, &connect("n", true, None, None));
     assert_eq!(ack, ACCEPTED);
-    broker.write_conf(0, &format!("listener_allow_anonymous false\n{open_to_all}"));
+    broker
+        .files
+        .write_conf(0, &format!("listener_allow_anonymous false\n{open_to_all}"));
     let done = broker.hup_until("policy_reload_completed", 1);
     assert!(
         closed_within(&mut anon, Duration::from_secs(2)),
         "anonymous still connected"
     );
     assert!(done.contains("\"closed_sessions\":1"), "{done}");
-    let refused = || open(broker.addr, &connect("n", true, None, None)).1;
+    let refused = || open(broker.process.addr, &connect("n", true, None, None)).1;
     assert_eq!(refused(), NOT_AUTHORIZED);
-    broker.write_conf(
+    broker.files.write_conf(
         0,
         &format!("listener_allow_anonymous false\nlistener_allow_anonymous true\n{open_to_all}"),
     );
@@ -451,16 +409,18 @@ fn a_listener_closed_to_anonymous_clients_closes_them() {
 /// A user added to the password file connects after SIGHUP.
 #[test]
 fn added_user_connects_after_reload() {
-    let broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
+    let broker = Reload::start(TAIL, &[("alice", "a-pw", 1)]);
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("b", true, None, Some(("bob", "b-pw"))),
     );
     assert_eq!(ack, NOT_AUTHORIZED);
-    broker.write_users(&[("alice", "a-pw", 1), ("bob", "b-pw", 2)]);
+    broker
+        .files
+        .write_users(&[("alice", "a-pw", 1), ("bob", "b-pw", 2)]);
     broker.hup_until("policy_reload_completed", 1);
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("b", true, None, Some(("bob", "b-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
@@ -470,16 +430,20 @@ fn added_user_connects_after_reload() {
 /// the users of the configuration in force still connect.
 #[test]
 fn parse_failure_keeps_old_policy() {
-    let broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
+    let broker = Reload::start(TAIL, &[("alice", "a-pw", 1)]);
     let (mut alice, _) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", true, None, Some(("alice", "a-pw"))),
     );
-    std::fs::write(broker.conf(), "listener 0 127.0.0.1\nno_such_directive 1\n").unwrap();
+    std::fs::write(
+        broker.files.conf(),
+        "listener 0 127.0.0.1\nno_such_directive 1\n",
+    )
+    .unwrap();
     broker.hup_until("policy_reload_failed", 1);
     assert!(alive(&mut alice), "a failed reload closed a client");
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a2", true, None, Some(("alice", "a-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
@@ -492,16 +456,18 @@ fn parse_failure_keeps_old_policy() {
 /// rules are, and is refused.
 #[test]
 fn non_reloadable_change_journals_restart_required() {
-    let broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
-    broker.write_conf(1, TAIL);
+    let broker = Reload::start(TAIL, &[("alice", "a-pw", 1)]);
+    broker.files.write_conf(1, TAIL);
     let record = broker.hup_until("policy_reload_failed", 1);
     assert!(record.contains("listener port 0"), "{record}");
-    broker.write_conf(0, &format!("{TAIL}listener 1 127.0.0.1\n"));
+    broker
+        .files
+        .write_conf(0, &format!("{TAIL}listener 1 127.0.0.1\n"));
     let record = broker.hup_until("restart_required", 1);
     assert!(record.contains("\"listener\""), "{record}");
     broker.wait_for("policy_reload_completed", 1);
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", true, None, Some(("alice", "a-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
@@ -513,9 +479,9 @@ fn non_reloadable_change_journals_restart_required() {
 #[test]
 fn a_changed_log_timestamp_waits_for_a_restart() {
     let off = format!("{TAIL}log_timestamp false\nmax_keepalive 60\n");
-    let mut broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
+    let mut broker = Reload::start(TAIL, &[("alice", "a-pw", 1)]);
     for (stamped, next) in [(true, off.as_str()), (false, TAIL)] {
-        broker.write_conf(0, next);
+        broker.files.write_conf(0, next);
         let record = broker.hup_until("restart_required", 1);
         assert!(
             record.contains("\"log_timestamp\"") && record.contains("\"max_keepalive\""),
@@ -523,9 +489,13 @@ fn a_changed_log_timestamp_waits_for_a_restart() {
         );
         broker.wait_for("policy_reload_completed", 1);
         broker.restart(next);
-        let previous =
-            std::fs::read_to_string(broker.dir.join(format!("events-{}.jsonl", broker.run - 1)))
-                .unwrap();
+        let previous = std::fs::read_to_string(
+            broker
+                .files
+                .dir
+                .join(format!("events-{}.jsonl", broker.files.run - 1)),
+        )
+        .unwrap();
         assert!(previous.contains("\"kind\":\"stopped\""), "{previous}");
         for line in previous.lines() {
             assert_eq!(line.contains("\"time\":"), stamped, "{line}");
@@ -543,32 +513,32 @@ fn a_changed_log_timestamp_waits_for_a_restart() {
 #[test]
 fn startup_pass_erases_removed_owners_sessions_once() {
     let users = [("alice", "a-pw", 1), ("bob", "b-pw", 2)];
-    let mut broker = Broker::start_with(true, TAIL, &users);
+    let mut broker = Reload::start_with(true, TAIL, &users);
     for (client, user, password) in [("a", "alice", "a-pw"), ("b", "bob", "b-pw")] {
         let (mut stream, ack) = open(
-            broker.addr,
+            broker.process.addr,
             &connect(client, false, None, Some((user, password))),
         );
         assert_eq!(ack, ACCEPTED);
         stream.write_all(&[0xe0, 0]).unwrap();
         assert!(closed_within(&mut stream, Duration::from_secs(2)));
     }
-    broker.write_users(&users[1..]);
+    broker.files.write_users(&users[1..]);
     broker.restart(TAIL);
     let pass = broker.wait_for("policy_startup_pass", 1);
     assert!(pass.contains("\"closed_sessions\":1"), "{pass}");
     broker.restart(TAIL);
     let pass = broker.wait_for("policy_startup_pass", 1);
     assert!(pass.contains("\"closed_sessions\":0"), "{pass}");
-    broker.write_users(&users);
+    broker.files.write_users(&users);
     broker.restart(TAIL);
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("a", false, None, Some(("alice", "a-pw"))),
     );
     assert_eq!(ack, ACCEPTED, "the erased session came back");
     let (_, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("b", false, None, Some(("bob", "b-pw"))),
     );
     assert_eq!(ack, PRESENT, "an admitted user's session was erased");
@@ -605,8 +575,8 @@ fn publish_qos1(stream: &mut TcpStream, topic: &str, id: u16, payload: &[u8]) {
 #[test]
 fn a_copy_queued_before_a_restart_is_judged_under_the_new_rules() {
     let users = [("sub", "s-pw", 1), ("pub", "p-pw", 2)];
-    let mut broker = Broker::start_with(true, TAIL, &users);
-    let acl = broker.dir.join("acl");
+    let mut broker = Reload::start_with(true, TAIL, &users);
+    let acl = broker.files.dir.join("acl");
     std::fs::write(
         &acl,
         "user sub\ntopic read t/#\nuser pub\ntopic write t/#\n",
@@ -615,7 +585,7 @@ fn a_copy_queued_before_a_restart_is_judged_under_the_new_rules() {
     let tail = format!("{TAIL}acl_file {}\n", acl.display());
     broker.restart(&tail);
     let (mut sub, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("s", false, None, Some(("sub", "s-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
@@ -623,7 +593,7 @@ fn a_copy_queued_before_a_restart_is_judged_under_the_new_rules() {
     sub.write_all(&[0xe0, 0]).unwrap();
     assert!(closed_within(&mut sub, Duration::from_secs(2)));
     let (mut publisher, _) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("p", true, None, Some(("pub", "p-pw"))),
     );
     publish_qos1(&mut publisher, "t/x", 1, b"denied");
@@ -638,7 +608,7 @@ fn a_copy_queued_before_a_restart_is_judged_under_the_new_rules() {
     let pass = broker.wait_for("policy_startup_pass", 1);
     assert!(pass.contains("\"purged_obligations\":1"), "{pass}");
     let (mut sub, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("s", false, None, Some(("sub", "s-pw"))),
     );
     assert_eq!(ack, PRESENT);
@@ -673,15 +643,15 @@ fn connect_will_qos1(client: &str, will: &str, user: (&str, &str)) -> Vec<u8> {
     packet(0x10, &body)
 }
 
-impl Broker {
+impl Reload {
     /// Kills the broker (no clean stop) and starts it again on `tail`,
     /// with a new journal.
     fn kill_and_restart(&mut self, tail: &str) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        self.run += 1;
-        self.write_conf(0, tail);
-        self.spawn();
+        self.process.child.kill().unwrap();
+        self.process.child.wait().unwrap();
+        self.files.run += 1;
+        self.files.write_conf(0, tail);
+        self.process = self.files.spawn();
     }
 }
 
@@ -715,10 +685,10 @@ fn removed_owner_pending_will_never_fires_after_a_crash() {
         ("carol", "c-pw", 2),
         ("watch", "w-pw", 3),
     ];
-    let mut broker = Broker::start_with(true, TAIL, &users);
+    let mut broker = Reload::start_with(true, TAIL, &users);
     // The watcher's session keeps its QoS 1 subscription while offline.
     let (mut watch, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("w", false, None, Some(("watch", "w-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
@@ -726,22 +696,22 @@ fn removed_owner_pending_will_never_fires_after_a_crash() {
     watch.write_all(&[0xe0, 0]).unwrap();
     assert!(closed_within(&mut watch, Duration::from_secs(2)));
     let (_alice, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect_will_qos1("a", "will/a", ("alice", "a-pw")),
     );
     assert_eq!(ack, ACCEPTED);
     let (_carol, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect_will_qos1("c", "will/c", ("carol", "c-pw")),
     );
     assert_eq!(ack, ACCEPTED);
     // The crash: both Wills are left pending in the store.
-    broker.write_users(&users[1..]);
+    broker.files.write_users(&users[1..]);
     broker.kill_and_restart(TAIL);
     let pass = broker.wait_for("policy_startup_pass", 1);
     assert!(pass.contains("\"closed_sessions\":1"), "{pass}");
     let (mut watch, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("w", false, None, Some(("watch", "w-pw"))),
     );
     assert_eq!(ack, PRESENT);
@@ -761,15 +731,15 @@ fn removed_owner_pending_will_never_fires_after_a_crash() {
 #[test]
 fn a_reload_to_restricting_rules_refuses_the_next_publish() {
     let users = [("sub", "s-pw", 1), ("pub", "p-pw", 2)];
-    let broker = Broker::start(TAIL, &users);
+    let broker = Reload::start(TAIL, &users);
     let (mut sub, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("s", true, None, Some(("sub", "s-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
     subscribe(&mut sub, "t/#");
     let (mut publisher, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("p", true, None, Some(("pub", "p-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
@@ -778,13 +748,15 @@ fn a_reload_to_restricting_rules_refuses_the_next_publish() {
         receives(&mut sub, Duration::from_secs(2)),
         "a write under no rules"
     );
-    let acl = broker.dir.join("acl");
+    let acl = broker.files.dir.join("acl");
     std::fs::write(
         &acl,
         "user sub\ntopic read t/#\nuser pub\ntopic write t/y\n",
     )
     .unwrap();
-    broker.write_conf(0, &format!("{TAIL}acl_file {}\n", acl.display()));
+    broker
+        .files
+        .write_conf(0, &format!("{TAIL}acl_file {}\n", acl.display()));
     broker.hup_until("policy_reload_completed", 1);
     publish_qos1(&mut publisher, "t/x", 2, b"refused");
     assert!(
@@ -800,11 +772,11 @@ fn a_reload_to_restricting_rules_refuses_the_next_publish() {
 
 /// In log storage, `sub` may read `r/#` and `wanted` only, `pub` may write
 /// everything.
-fn narrowed_log_broker() -> (Broker, String) {
+fn narrowed_log_broker() -> (Reload, String) {
     let users = [("sub", "s-pw", 1), ("pub", "p-pw", 2)];
     let log = format!("{TAIL}mqttiumd_storage_mode log\n");
-    let mut broker = Broker::start_with(true, &log, &users);
-    let acl = broker.dir.join("acl");
+    let mut broker = Reload::start_with(true, &log, &users);
+    let acl = broker.files.dir.join("acl");
     std::fs::write(
         &acl,
         "user sub\ntopic read r/#\ntopic read wanted\ntopic write mark\n\
@@ -846,14 +818,14 @@ fn retain_qos1(stream: &mut TcpStream, topics: &[String]) {
 fn a_subscription_whose_replay_the_rules_empty_survives_a_crash_in_log_storage() {
     let (mut broker, tail) = narrowed_log_broker();
     let (mut publisher, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("p", true, None, Some(("pub", "p-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
     let hidden: Vec<String> = (0..1000).map(|n| format!("h/{n}")).collect();
     retain_qos1(&mut publisher, &hidden);
     let (mut sub, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("s", false, None, Some(("sub", "s-pw"))),
     );
     assert_eq!(ack, ACCEPTED);
@@ -880,14 +852,14 @@ fn a_subscription_whose_replay_the_rules_empty_survives_a_crash_in_log_storage()
     drop(publisher);
     broker.kill_and_restart(&tail);
     let (mut sub, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("s", false, None, Some(("sub", "s-pw"))),
     );
     assert_eq!(ack, PRESENT);
     let received = topics_received(&mut sub, Duration::from_secs(3));
     assert_eq!(received, ["wanted"], "the message acknowledged is lost");
     let (mut publisher, _) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("p", true, None, Some(("pub", "p-pw"))),
     );
     publish_qos1(&mut publisher, "wanted", 1, b"after");
@@ -904,7 +876,7 @@ fn a_subscription_whose_replay_the_rules_empty_survives_a_crash_in_log_storage()
 fn a_replay_the_rules_narrowed_goes_on_after_a_crash_in_log_storage() {
     let (mut broker, tail) = narrowed_log_broker();
     let (mut publisher, _) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("p", true, None, Some(("pub", "p-pw"))),
     );
     let topics: Vec<String> = (0..3)
@@ -913,7 +885,7 @@ fn a_replay_the_rules_narrowed_goes_on_after_a_crash_in_log_storage() {
         .collect();
     retain_qos1(&mut publisher, &topics);
     let (mut sub, _) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("s", false, None, Some(("sub", "s-pw"))),
     );
     subscribe_qos1(&mut sub, "#");
@@ -939,7 +911,7 @@ fn a_replay_the_rules_narrowed_goes_on_after_a_crash_in_log_storage() {
     while read_packet(&mut sub).expect("a PUBACK").0 != 0x40 {}
     broker.kill_and_restart(&tail);
     let (mut sub, ack) = open(
-        broker.addr,
+        broker.process.addr,
         &connect("s", false, None, Some(("sub", "s-pw"))),
     );
     assert_eq!(ack, PRESENT);

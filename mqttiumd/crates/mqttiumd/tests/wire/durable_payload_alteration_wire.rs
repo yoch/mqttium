@@ -6,11 +6,11 @@
 //! crate, stores kept under `/dev/shm` and removed on drop.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::support::{Broker, Client};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -67,25 +67,7 @@ impl Case {
 
     fn start(&self, label: &str) -> Broker {
         let (mut cmd, events) = self.command(label);
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("broker stdout"))
-            .read_line(&mut line)
-            .expect("read broker readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.trim_end_matches(',').parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line of {label}: {line:?}"));
-        Broker {
-            child: Some(child),
-            addr,
-            events,
-        }
+        Broker::start_list(&mut cmd).with_events(events)
     }
 }
 
@@ -95,36 +77,11 @@ impl Drop for Case {
     }
 }
 
-struct Broker {
-    child: Option<Child>,
-    addr: SocketAddr,
-    events: PathBuf,
-}
-
 impl Broker {
-    fn stop(mut self) -> PathBuf {
-        let mut child = self.child.take().expect("running broker");
-        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("send SIGTERM");
-        let status = child.wait().expect("wait for broker");
-        assert!(status.success(), "clean stop failed: {status}");
-        self.events.clone()
-    }
-
-    fn kill(mut self) {
-        let mut child = self.child.take().expect("running broker");
-        child.kill().expect("send SIGKILL");
-        let status = child.wait().expect("wait for killed broker");
-        assert_eq!(status.signal(), Some(9));
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    fn stop_with_events(self) -> PathBuf {
+        let path = self.events.clone();
+        self.stop();
+        path
     }
 }
 
@@ -152,13 +109,8 @@ fn encode_packet(first: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-struct Client {
-    stream: TcpStream,
-    session_present: bool,
-}
-
 impl Client {
-    fn connect(addr: SocketAddr, client_id: &str, clean_start: bool, expiry: u32) -> Self {
+    fn connect_payload(addr: SocketAddr, client_id: &str, clean_start: bool, expiry: u32) -> Self {
         let stream = TcpStream::connect(addr).expect("tcp connect");
         stream.set_read_timeout(Some(WAIT)).expect("read timeout");
         stream.set_write_timeout(Some(WAIT)).expect("write timeout");
@@ -169,54 +121,33 @@ impl Client {
         push_utf8(&mut body, client_id);
         let mut client = Self {
             stream,
+            level: 5,
             session_present: false,
         };
         client.send(&encode_packet(0x10, &body));
-        let (first, connack) = client.read_packet();
+        let (first, connack) = client.read();
         assert!(first == 0x20 && connack[1] == 0x00);
         client.session_present = (connack[0] & 0x01) != 0;
         client
     }
 
-    fn send(&mut self, bytes: &[u8]) {
-        self.stream.write_all(bytes).expect("write packet");
-    }
-
-    fn read_packet(&mut self) -> (u8, Vec<u8>) {
-        let mut b = [0u8; 1];
-        self.stream.read_exact(&mut b).expect("read fixed byte");
-        let first = b[0];
-        let (mut len, mut shift) = (0usize, 0u32);
-        loop {
-            self.stream.read_exact(&mut b).expect("read rem len");
-            len |= usize::from(b[0] & 0x7f) << shift;
-            shift += 7;
-            if b[0] & 0x80 == 0 {
-                break;
-            }
-        }
-        let mut body = vec![0u8; len];
-        self.stream.read_exact(&mut body).expect("read body");
-        (first, body)
-    }
-
-    fn subscribe(&mut self, filter: &str, qos: u8) {
+    fn subscribe_payload(&mut self, filter: &str, qos: u8) {
         let mut body = vec![0, 1, 0];
         push_utf8(&mut body, filter);
         body.push(qos);
         self.send(&encode_packet(0x82, &body));
-        let (first, suback) = self.read_packet();
+        let (first, suback) = self.read();
         assert_eq!((first, suback.as_slice()), (0x90, &[0, 1, 0, qos][..]));
     }
 
-    fn publish_qos1(&mut self, packet_id: u16, topic: &str, payload: &[u8], retain: bool) {
+    fn publish_qos1_payload(&mut self, packet_id: u16, topic: &str, payload: &[u8], retain: bool) {
         let mut body = Vec::new();
         push_utf8(&mut body, topic);
         body.extend_from_slice(&packet_id.to_be_bytes());
         body.push(0);
         body.extend_from_slice(payload);
         self.send(&encode_packet(0x32 | u8::from(retain), &body));
-        let (first, ack) = self.read_packet();
+        let (first, ack) = self.read();
         assert_eq!(first, 0x40);
         assert_eq!(&ack[..2], &packet_id.to_be_bytes());
         if ack.len() > 2 {
@@ -228,8 +159,8 @@ impl Client {
         }
     }
 
-    fn next_publish(&mut self) -> (String, Vec<u8>, u16, bool) {
-        let (first, body) = self.read_packet();
+    fn next_publish_payload(&mut self) -> (String, Vec<u8>, u16, bool) {
+        let (first, body) = self.read();
         assert_eq!(first & 0xf0, 0x30);
         let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
         let topic = std::str::from_utf8(&body[2..2 + topic_len])
@@ -248,7 +179,7 @@ impl Client {
         self.send(&[0x40, 2, hi, lo]);
     }
 
-    fn disconnect(mut self) {
+    fn disconnect_payload(mut self) {
         self.send(&[0xe0, 0]);
         let mut rest = Vec::new();
         self.stream.read_to_end(&mut rest).expect("eof");
@@ -306,34 +237,34 @@ fn payload_byte_flipped_inside_valid_sqlite_is_delivered_without_detection() {
     for mode in ["durable", "log"] {
         let case = Case::new("sqlite-flip", mode);
         let broker1 = case.start("run1");
-        let mut sub = Client::connect(broker1.addr, CLIENT_ID, false, 600);
+        let mut sub = Client::connect_payload(broker1.addr, CLIENT_ID, false, 600);
         assert!(!sub.session_present);
-        sub.subscribe(QUEUED_TOPIC, 1);
-        sub.disconnect();
+        sub.subscribe_payload(QUEUED_TOPIC, 1);
+        sub.disconnect_payload();
 
-        let mut pub_client = Client::connect(broker1.addr, "alter-pub", true, 0);
-        pub_client.publish_qos1(1, QUEUED_TOPIC, ORIG_QUEUED, false);
-        pub_client.publish_qos1(2, RETAINED_TOPIC, ORIG_RETAINED, true);
-        pub_client.disconnect();
-        broker1.stop();
+        let mut pub_client = Client::connect_payload(broker1.addr, "alter-pub", true, 0);
+        pub_client.publish_qos1_payload(1, QUEUED_TOPIC, ORIG_QUEUED, false);
+        pub_client.publish_qos1_payload(2, RETAINED_TOPIC, ORIG_RETAINED, true);
+        pub_client.disconnect_payload();
+        broker1.stop_with_events();
 
         flip_stored_payloads_in_sqlite_file(&case.db_path());
 
         let broker2 = case.start("run2");
-        let mut sub = Client::connect(broker2.addr, CLIENT_ID, false, 600);
+        let mut sub = Client::connect_payload(broker2.addr, CLIENT_ID, false, 600);
         assert!(sub.session_present);
-        let (q_topic, q_bytes, q_pid, q_retain) = sub.next_publish();
+        let (q_topic, q_bytes, q_pid, q_retain) = sub.next_publish_payload();
         assert_eq!(
             (q_topic.as_str(), q_bytes.as_slice(), q_retain),
             (QUEUED_TOPIC, flip_first_byte(ORIG_QUEUED).as_slice(), false),
             "{mode}: expected altered queued bytes"
         );
         sub.puback(q_pid);
-        sub.disconnect();
+        sub.disconnect_payload();
 
-        let mut obs = Client::connect(broker2.addr, "alter-obs", true, 0);
-        obs.subscribe(RETAINED_TOPIC, 1);
-        let (r_topic, r_bytes, r_pid, r_retain) = obs.next_publish();
+        let mut obs = Client::connect_payload(broker2.addr, "alter-obs", true, 0);
+        obs.subscribe_payload(RETAINED_TOPIC, 1);
+        let (r_topic, r_bytes, r_pid, r_retain) = obs.next_publish_payload();
         assert_eq!(
             (r_topic.as_str(), r_bytes.as_slice(), r_retain),
             (
@@ -344,9 +275,9 @@ fn payload_byte_flipped_inside_valid_sqlite_is_delivered_without_detection() {
             "{mode}: expected altered retained bytes"
         );
         obs.puback(r_pid);
-        obs.disconnect();
+        obs.disconnect_payload();
 
-        let events2 = broker2.stop();
+        let events2 = broker2.stop_with_events();
         let journal = std::fs::read_to_string(&events2).expect("read run2 events");
         assert!(
             !journal.contains("durable_read"),
@@ -362,15 +293,15 @@ fn payload_byte_flipped_inside_valid_sqlite_is_delivered_without_detection() {
 fn payload_byte_flipped_inside_log_segment_is_refused_on_open() {
     let case = Case::new("mlog-flip", "log");
     let broker1 = case.start("run1");
-    let mut sub = Client::connect(broker1.addr, CLIENT_ID, false, 600);
+    let mut sub = Client::connect_payload(broker1.addr, CLIENT_ID, false, 600);
     assert!(!sub.session_present);
-    sub.subscribe(QUEUED_TOPIC, 1);
-    sub.disconnect();
+    sub.subscribe_payload(QUEUED_TOPIC, 1);
+    sub.disconnect_payload();
 
-    let mut pub_client = Client::connect(broker1.addr, "alter-pub", true, 0);
-    pub_client.publish_qos1(1, QUEUED_TOPIC, ORIG_QUEUED, false);
+    let mut pub_client = Client::connect_payload(broker1.addr, "alter-pub", true, 0);
+    pub_client.publish_qos1_payload(1, QUEUED_TOPIC, ORIG_QUEUED, false);
     // Commit a subsequent record so the corrupted frame is not a torn tail.
-    pub_client.publish_qos1(2, TAIL_TOPIC, TAIL_PAYLOAD, true);
+    pub_client.publish_qos1_payload(2, TAIL_TOPIC, TAIL_PAYLOAD, true);
     broker1.kill();
 
     let mut mlog = std::fs::read(case.mlog_path()).expect("read store.sqlite.mlog");

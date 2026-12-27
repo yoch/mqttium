@@ -13,11 +13,12 @@
 //!   first client comes.
 #![cfg(target_os = "linux")]
 use crate::journal;
+use crate::support::Broker;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
@@ -31,60 +32,43 @@ const CONFIGURED: usize = if cfg!(feature = "test-hooks") {
     4_096
 };
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-    dir: PathBuf,
+/// Starts the broker on `body` in `dir`, journalling to `events.jsonl`,
+/// after the shell command `limit`.
+fn start_broker(dir: &Path, limit: &str, body: &str) -> Broker {
+    std::fs::write(
+        dir.join("mosquitto.conf"),
+        format!("listener 0 127.0.0.1\nallow_anonymous true\nlog_dest file events.jsonl\n{body}"),
+    )
+    .unwrap();
+    let mut child = Command::new("sh")
+        .current_dir(dir)
+        .args(["-c", &format!("{limit}; exec \"$0\" -c mosquitto.conf")])
+        .arg(env!("CARGO_BIN_EXE_mqttiumd"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mqttiumd");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line
+        .strip_prefix("mqttiumd ready ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|addr| addr.parse().ok());
+    let Some(addr) = addr else {
+        panic!("not ready ({:?}): {line:?}", child.wait());
+    };
+    Broker::new(child, addr).in_dir(dir.to_owned(), true)
 }
 
 impl Broker {
-    /// Starts the broker on `body` in `dir`, journalling to `events.jsonl`,
-    /// after the shell command `limit`.
-    fn start(dir: &Path, limit: &str, body: &str) -> Self {
-        std::fs::write(
-            dir.join("mosquitto.conf"),
-            format!(
-                "listener 0 127.0.0.1\nallow_anonymous true\nlog_dest file events.jsonl\n{body}"
-            ),
-        )
-        .unwrap();
-        let mut child = Command::new("sh")
-            .current_dir(dir)
-            .args(["-c", &format!("{limit}; exec \"$0\" -c mosquitto.conf")])
-            .arg(env!("CARGO_BIN_EXE_mqttiumd"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|addr| addr.parse().ok());
-        let Some(addr) = addr else {
-            panic!("not ready ({:?}): {line:?}", child.wait());
-        };
-        Self {
-            child,
-            addr,
-            dir: dir.to_owned(),
-        }
-    }
-
-    fn signal(&self, signal: Signal) {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
-        nix::sys::signal::kill(pid, signal).unwrap();
-    }
-
     /// The records of `kind` in the journal and its rotated segment.
     fn records(&self, kind: &str) -> Vec<Value> {
         ["events.jsonl.previous", "events.jsonl"]
             .iter()
             .flat_map(|name| {
-                journal::journal_file_text(self.dir.join(name))
+                journal::journal_file_text(self.dir().join(name))
                     .lines()
                     .map(|line| serde_json::from_str::<Value>(line).unwrap())
                     .collect::<Vec<_>>()
@@ -156,17 +140,10 @@ impl Broker {
         fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
     }
 
-    fn stop(mut self) {
+    fn stop_and_check(mut self) {
         self.signal(Signal::SIGTERM);
         assert!(self.child.wait().unwrap().success(), "not a clean stop");
         assert_eq!(self.records("stopped").len(), 1);
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -270,7 +247,7 @@ fn a_low_soft_limit_is_raised_for_the_configured_connections() {
     if hard_limit() < CONFIGURED + 41 {
         return;
     }
-    let mut broker = Broker::start(&dir, "ulimit -S -n 6", "persistence false\n");
+    let mut broker = start_broker(&dir, "ulimit -S -n 6", "persistence false\n");
     assert!(
         broker.soft_limit() >= CONFIGURED + 20,
         "{}",
@@ -283,7 +260,7 @@ fn a_low_soft_limit_is_raised_for_the_configured_connections() {
         .map(|n| connect(broker.addr, &format!("c{n}")))
         .collect();
     clients.iter_mut().for_each(ping);
-    broker.stop();
+    broker.stop_and_check();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -296,7 +273,7 @@ fn the_table_of_descriptors_has_its_size_before_the_clients() {
         return;
     }
     let dir = temp_dir("table");
-    let broker = Broker::start(&dir, ":", "max_connections 1000\npersistence false\n");
+    let broker = start_broker(&dir, ":", "max_connections 1000\npersistence false\n");
     let size = broker.table_size();
     assert!(size >= 1_000 + 41, "{size}");
     let _clients: Vec<_> = (0..16)
@@ -305,7 +282,7 @@ fn the_table_of_descriptors_has_its_size_before_the_clients() {
     let open = broker.descriptors();
     assert!(open.iter().all(|number| *number < 1_000), "{open:?}");
     assert_eq!(broker.table_size(), size);
-    broker.stop();
+    broker.stop_and_check();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -318,7 +295,7 @@ fn a_low_hard_limit_bounds_the_connections_and_keeps_the_files_open() {
         "global_max_connections 100\npersistence true\npersistence_location {}/\nmqttiumd_storage_mode volatile\nmqttiumd_snapshot_interval 1\nmqttiumd_event_level audit\nmqttiumd_events_max_bytes 1048576\n",
         dir.display()
     );
-    let mut broker = Broker::start(&dir, "ulimit -n 48", &body);
+    let mut broker = start_broker(&dir, "ulimit -n 48", &body);
     let warning = &broker.wait_for("startup_warning")["details"]["warning"];
     let ready = &broker.wait_for("ready")["details"];
     let room = usize::try_from(ready["max_connections"].as_u64().unwrap()).unwrap();
@@ -357,7 +334,7 @@ fn a_low_hard_limit_bounds_the_connections_and_keeps_the_files_open() {
     drop(clients.pop());
     clients.push(connect_when_room(broker.addr, "next"));
     clients.iter_mut().for_each(ping);
-    broker.stop();
+    broker.stop_and_check();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -366,12 +343,12 @@ fn a_low_hard_limit_bounds_the_connections_and_keeps_the_files_open() {
 #[test]
 fn a_low_hard_limit_is_no_warning_without_a_number() {
     let dir = temp_dir("unset");
-    let mut broker = Broker::start(&dir, "ulimit -n 48", "persistence false\n");
+    let mut broker = start_broker(&dir, "ulimit -n 48", "persistence false\n");
     let ready = &broker.wait_for("ready")["details"];
     assert_eq!(ready["max_connections_bound"], "open files", "{ready}");
     assert!((1..16).contains(&ready["max_connections"].as_u64().unwrap()));
     assert!(broker.records("startup_warning").is_empty());
-    broker.stop();
+    broker.stop_and_check();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -380,7 +357,7 @@ fn a_low_hard_limit_is_no_warning_without_a_number() {
 #[test]
 fn an_accept_without_a_descriptor_waits_for_one() {
     let dir = temp_dir("accept");
-    let broker = Broker::start(&dir, ":", "persistence false\n");
+    let broker = start_broker(&dir, ":", "persistence false\n");
     let _first = connect(broker.addr, "first");
     // The acceptor waits with the lowest number free reserved.
     std::thread::sleep(Duration::from_millis(100));
@@ -417,6 +394,6 @@ fn an_accept_without_a_descriptor_waits_for_one() {
     drop(served.pop());
     assert_eq!(accepted(&mut waiting, PATIENCE), Some(true));
     ping(&mut waiting);
-    broker.stop();
+    broker.stop_and_check();
     std::fs::remove_dir_all(&dir).unwrap();
 }

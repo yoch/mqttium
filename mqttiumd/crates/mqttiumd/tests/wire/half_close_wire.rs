@@ -5,13 +5,14 @@
 //! and a client that ends its stream and reads nothing holds the
 //! connection no longer than the existing bounds.
 #![cfg(target_os = "linux")]
-use crate::journal;
 use crate::recorded;
+use crate::support::{
+    Broker, broker_command, bytes_field, clean_connect as connect, packet,
+    read_short as read_packet,
+};
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,165 +21,23 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// The two serving modes: reactor threads, and the single owner.
 const MODES: [&[&str]; 2] = [&["--io-threads", "2"], &["--io-threads", "0"]];
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-    dir: PathBuf,
-}
-
-impl Broker {
-    fn start(mode: &[&str]) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-half-close-wire-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
-        command.args(mode).args([
-            "--db",
-            dir.join("store.sqlite").to_str().unwrap(),
-            "--listen",
-            "127.0.0.1:0",
-            "--events",
-            dir.join("events.jsonl").to_str().unwrap(),
-        ]);
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        Self { child, addr, dir }
-    }
-
-    /// A client past its CONNACK, MQTT 5, with the client identifier `id`.
-    fn connected(&self, id: &[u8]) -> TcpStream {
-        let mut client = TcpStream::connect(self.addr).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        client.write_all(&connect(id)).unwrap();
-        let (first, body) = read_packet(&mut client);
-        assert!(
-            first == 0x20 && body[1] == 0,
-            "CONNACK {first:02x} {body:02x?}"
-        );
-        client
-    }
-
-    /// The close codes recorded so far, in order.
-    fn closed(&self) -> Vec<String> {
-        journal::journal_file_text(self.dir.join("events.jsonl"))
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["kind"] == "connection_closed")
-            .map(|event| event["details"]["code"].as_str().unwrap_or("").to_owned())
-            .collect()
-    }
-
-    /// The connections opened so far, in order.
-    fn opened(&self) -> Vec<String> {
-        self.events("connection_opened")
-            .into_iter()
-            .map(|event| event["connection"].as_str().unwrap_or("").to_owned())
-            .collect()
-    }
-
-    /// Waits for the close of `connection` and returns its code.
-    fn close_of(&self, connection: &str, limit: Duration) -> String {
-        let end = std::time::Instant::now() + limit;
-        loop {
-            if let Some(event) = self
-                .events("connection_closed")
-                .into_iter()
-                .find(|event| event["connection"].as_str() == Some(connection))
-            {
-                return event["details"]["code"].as_str().unwrap_or("").to_owned();
-            }
-            assert!(
-                std::time::Instant::now() < end,
-                "no close of connection {connection} within {limit:?}: {:?}",
-                self.closed()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    /// The events of kind `kind` recorded so far, in order.
-    fn events(&self, kind: &str) -> Vec<serde_json::Value> {
-        journal::journal_file_text(self.dir.join("events.jsonl"))
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["kind"] == kind)
-            .collect()
-    }
-
-    /// Waits for the `count`th close and returns its code.
-    fn nth_close(&self, count: usize, limit: Duration) -> String {
-        let end = Instant::now() + limit;
-        loop {
-            let closed = self.closed();
-            if closed.len() >= count {
-                return closed[count - 1].clone();
-            }
-            assert!(
-                Instant::now() < end,
-                "no close {count} within {limit:?}: {closed:?}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn bytes_field(value: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
-}
-
-/// A packet of any length.
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    let mut length = body.len();
-    loop {
-        let byte = (length % 128) as u8;
-        length /= 128;
-        out.push(if length > 0 { byte | 0x80 } else { byte });
-        if length == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(body);
-    out
-}
-
-fn connect(client_id: &[u8]) -> Vec<u8> {
-    let mut body = Vec::new();
-    bytes_field(b"MQTT", &mut body);
-    body.extend_from_slice(&[5, 0x02]);
-    body.extend_from_slice(&60u16.to_be_bytes());
-    body.push(0);
-    bytes_field(client_id, &mut body);
-    packet(0x10, &body)
+fn start_broker(mode: &[&str]) -> Broker {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-half-close-wire-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+    command.args(mode).args([
+        "--db",
+        dir.join("store.sqlite").to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--events",
+        dir.join("events.jsonl").to_str().unwrap(),
+    ]);
+    Broker::start(&mut command).in_dir(dir, false)
 }
 
 fn subscribe(topic: &[u8]) -> Vec<u8> {
@@ -196,16 +55,6 @@ fn publish(topic: &[u8], payload: &[u8]) -> Vec<u8> {
     packet(0x30, &body)
 }
 
-/// One packet whose remaining length is below 128: its first byte and body.
-fn read_packet(client: &mut TcpStream) -> (u8, Vec<u8>) {
-    let mut header = [0u8; 2];
-    client.read_exact(&mut header).unwrap();
-    assert!(header[1] < 0x80, "a short packet: {header:02x?}");
-    let mut body = vec![0u8; usize::from(header[1])];
-    client.read_exact(&mut body).unwrap();
-    (header[0], body)
-}
-
 /// What the client reads to the end of the stream, and when the end came.
 fn read_to_end(client: &mut TcpStream) -> (Vec<u8>, Instant) {
     let mut rest = Vec::new();
@@ -219,7 +68,7 @@ fn read_to_end(client: &mut TcpStream) -> (Vec<u8>, Instant) {
 #[test]
 fn a_client_disconnect_then_its_end_closes_the_connection_as_a_client_disconnect() {
     for mode in MODES {
-        let broker = Broker::start(mode);
+        let broker = start_broker(mode);
         for (n, half_close) in [true, false].into_iter().enumerate() {
             let mut client = broker.connected(b"half-close");
             client.write_all(&[0xe0, 0]).unwrap();
@@ -243,7 +92,7 @@ fn a_client_disconnect_then_its_end_closes_the_connection_as_a_client_disconnect
 #[test]
 fn a_bare_end_closes_the_connection_promptly_with_its_code() {
     for mode in MODES {
-        let broker = Broker::start(mode);
+        let broker = start_broker(mode);
         for (n, (bytes, code)) in [(&[][..], "eof"), (&[0x30, 5, 0][..], "truncated_packet")]
             .into_iter()
             .enumerate()
@@ -274,7 +123,7 @@ fn a_bare_end_closes_the_connection_promptly_with_its_code() {
 #[test]
 fn a_refused_header_then_the_end_is_answered_with_disconnect_then_the_end() {
     for mode in MODES {
-        let broker = Broker::start(mode);
+        let broker = start_broker(mode);
         for n in 0..4 {
             let mut client = broker.connected(b"refused");
             client
@@ -301,7 +150,7 @@ fn a_refused_header_then_the_end_is_answered_with_disconnect_then_the_end() {
 fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds() {
     const BOUND: Duration = Duration::from_secs(3);
     for mode in MODES {
-        let broker = Broker::start(mode);
+        let broker = start_broker(mode);
         let socket =
             socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
@@ -365,15 +214,4 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds() {
             "{mode:?}: the reply left whole ({code})"
         );
     }
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration.
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }

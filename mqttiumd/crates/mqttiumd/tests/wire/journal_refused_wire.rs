@@ -9,6 +9,7 @@
 //! broker writes. Raising the limit gives the room back.
 #![cfg(target_os = "linux")]
 use crate::journal;
+use crate::support::{Broker, Client};
 
 use nix::sys::signal::Signal;
 use serde_json::Value;
@@ -16,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,15 +25,13 @@ use std::time::{Duration, Instant};
 /// Far more than any step takes on a loaded machine.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-struct Broker {
-    child: Child,
-    address: SocketAddr,
-    directory: PathBuf,
+struct Journal {
+    process: Broker,
     /// What standard error received so far.
     stderr: Arc<Mutex<String>>,
 }
 
-impl Broker {
+impl Journal {
     /// A broker of the configuration `log`, serving anonymous clients from
     /// memory, its journal in `journal.jsonl`.
     fn start(name: &str, log: &str) -> Self {
@@ -80,22 +79,20 @@ impl Broker {
             .and_then(|text| text.parse().ok())
             .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
         Self {
-            child,
-            address,
-            directory,
+            process: Broker::new(child, address).in_dir(directory, false),
             stderr,
         }
     }
 
     fn journal(&self) -> PathBuf {
-        self.directory.join("journal.jsonl")
+        self.process.dir().join("journal.jsonl")
     }
 
     /// The broker's file size limit, in bytes, or none.
     fn limit_files(&self, bytes: Option<u64>) {
         let limit = bytes.map_or("unlimited".to_owned(), |bytes| bytes.to_string());
         let status = Command::new("prlimit")
-            .args(["--pid", &self.child.id().to_string()])
+            .args(["--pid", &self.process.child.id().to_string()])
             .arg(format!("--fsize={limit}:"))
             .status()
             .unwrap();
@@ -122,7 +119,7 @@ impl Broker {
     fn ended(&mut self) -> ExitStatus {
         let deadline = Instant::now() + PATIENCE;
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.process.child.try_wait().unwrap() {
                 return status;
             }
             assert!(Instant::now() < deadline, "the broker did not end");
@@ -131,21 +128,13 @@ impl Broker {
     }
 
     fn signal(&self, signal: Signal) {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.process.child.id()).unwrap());
         nix::sys::signal::kill(pid, signal).unwrap();
     }
 
     fn stop(&mut self) -> ExitStatus {
         self.signal(Signal::SIGINT);
         self.ended()
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
 
@@ -176,67 +165,64 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// A client of MQTT 3.1.1, each packet written by hand.
-struct Client(TcpStream);
-
 impl Client {
-    fn connect(address: SocketAddr, id: &str) -> Self {
+    fn connect_journal(address: SocketAddr, id: &str) -> Self {
         let stream = TcpStream::connect(address).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream.set_nodelay(true).unwrap();
-        let mut client = Self(stream);
+        let mut client = Self {
+            stream,
+            level: 4,
+            session_present: false,
+        };
         let mut body = b"\x00\x04MQTT\x04\x02\x00\x00\x00".to_vec();
         body.push(u8::try_from(id.len()).unwrap());
         body.extend_from_slice(id.as_bytes());
-        client.send(0x10, &body);
-        assert_eq!(client.receive(), (0x20, vec![0, 0]));
+        client.send_journal(0x10, &body);
+        assert_eq!(client.read_journal_packet(), (0x20, vec![0, 0]));
         client
     }
 
-    fn send(&mut self, first: u8, body: &[u8]) {
+    fn send_journal(&mut self, first: u8, body: &[u8]) {
         let mut packet = vec![first, u8::try_from(body.len()).unwrap()];
         packet.extend_from_slice(body);
-        self.0.write_all(&packet).unwrap();
+        self.stream.write_all(&packet).unwrap();
     }
 
-    fn receive(&mut self) -> (u8, Vec<u8>) {
-        let mut head = [0_u8; 2];
-        self.0.read_exact(&mut head).unwrap();
-        assert!(head[1] < 128, "a packet longer than any this test expects");
-        let mut body = vec![0; usize::from(head[1])];
-        self.0.read_exact(&mut body).unwrap();
-        (head[0], body)
+    fn read_journal_packet(&mut self) -> (u8, Vec<u8>) {
+        crate::support::read_short(&mut self.stream)
     }
 
     /// Publishes `text` at QoS 1 and waits for its acknowledgement.
-    fn publish(&mut self, text: &str) {
+    fn publish_journal(&mut self, text: &str) {
         let mut body = b"\x00\x01t\x00\x07".to_vec();
         body.extend_from_slice(text.as_bytes());
-        self.send(0x32, &body);
-        assert_eq!(self.receive(), (0x40, vec![0, 7]));
+        self.send_journal(0x32, &body);
+        assert_eq!(self.read_journal_packet(), (0x40, vec![0, 7]));
     }
 
     /// The next message received, acknowledged.
     fn message(&mut self) -> String {
-        let (first, body) = self.receive();
+        let (first, body) = self.read_journal_packet();
         assert_eq!(first & 0xF6, 0x32, "{body:?}");
-        self.send(0x40, &body[3..5]);
+        self.send_journal(0x40, &body[3..5]);
         String::from_utf8(body[5..].to_vec()).unwrap()
     }
 }
 
 /// A subscriber and a publisher, one message already through.
-fn a_pair(broker: &Broker) -> (Client, Client) {
-    let mut subscriber = Client::connect(broker.address, "subscriber");
-    subscriber.send(0x82, b"\x00\x01\x00\x01t\x01");
-    assert_eq!(subscriber.receive(), (0x90, vec![0, 1, 1]));
-    let mut publisher = Client::connect(broker.address, "publisher");
-    publisher.publish("before");
+fn a_pair(broker: &Journal) -> (Client, Client) {
+    let mut subscriber = Client::connect_journal(broker.process.addr, "subscriber");
+    subscriber.send_journal(0x82, b"\x00\x01\x00\x01t\x01");
+    assert_eq!(subscriber.read_journal_packet(), (0x90, vec![0, 1, 1]));
+    let mut publisher = Client::connect_journal(broker.process.addr, "publisher");
+    publisher.publish_journal("before");
     assert_eq!(subscriber.message(), "before");
     (subscriber, publisher)
 }
 
 /// Leaves the journal room for `more` bytes: less than a record.
-fn fill(broker: &Broker, more: u64) {
+fn fill(broker: &Journal, more: u64) {
     // The records of what the clients did are all written.
     let length = || std::fs::metadata(broker.journal()).unwrap().len();
     let mut before = length();
@@ -256,7 +242,7 @@ fn dropped(rows: &[Value], state: &str) -> Vec<Value> {
 }
 
 /// The file has room again: waits until it says that it is written again.
-fn give_room(broker: &Broker) {
+fn give_room(broker: &Journal) {
     broker.limit_files(None);
     until("the file written again", || {
         !dropped(&broker.filed(), "resumed").is_empty()
@@ -274,13 +260,16 @@ fn the_broker_serves_while_its_journal_is_full_and_the_file_has_every_record_aft
         "log_type information\nlog_dest stderr\n",
         "log_type all\n",
     ] {
-        let mut broker = Broker::start("full", log);
+        let mut broker = Journal::start("full", log);
         let (mut subscriber, mut publisher) = a_pair(&broker);
         fill(&broker, 60);
         for round in 0..20 {
             // Each connection has records of its own.
-            drop(Client::connect(broker.address, &format!("passing-{round}")));
-            publisher.publish(&format!("during {round}"));
+            drop(Client::connect_journal(
+                broker.process.addr,
+                &format!("passing-{round}"),
+            ));
+            publisher.publish_journal(&format!("during {round}"));
             assert_eq!(subscriber.message(), format!("during {round}"));
         }
         until("a warning on standard error", || {
@@ -294,9 +283,12 @@ fn the_broker_serves_while_its_journal_is_full_and_the_file_has_every_record_aft
         assert_eq!(warnings[0]["details"]["cause"], "EFBIG");
 
         give_room(&broker);
-        publisher.publish("after");
+        publisher.publish_journal("after");
         assert_eq!(subscriber.message(), "after");
-        drop(Client::connect(broker.address, "passing-after"));
+        drop(Client::connect_journal(
+            broker.process.addr,
+            "passing-after",
+        ));
         drop((subscriber, publisher));
         assert!(broker.stop().success(), "{}", broker.stderr.lock().unwrap());
 
@@ -330,7 +322,7 @@ fn the_broker_serves_while_its_journal_is_full_and_the_file_has_every_record_aft
 /// after them says how many it lacks: those numbers and no others.
 #[test]
 fn what_the_queue_of_a_full_journal_has_no_room_for_is_counted() {
-    let mut broker = Broker::start(
+    let mut broker = Journal::start(
         "queue",
         "log_type information\nmqttiumd_events_queue_bytes 65536\n",
     );
@@ -338,10 +330,16 @@ fn what_the_queue_of_a_full_journal_has_no_room_for_is_counted() {
     fill(&broker, 60);
     // Four records at least for each, of 150 bytes at least.
     for round in 0..200 {
-        drop(Client::connect(broker.address, &format!("passing-{round}")));
+        drop(Client::connect_journal(
+            broker.process.addr,
+            &format!("passing-{round}"),
+        ));
     }
     give_room(&broker);
-    drop(Client::connect(broker.address, "passing-after"));
+    drop(Client::connect_journal(
+        broker.process.addr,
+        "passing-after",
+    ));
     drop(pair);
     assert!(broker.stop().success(), "{}", broker.stderr.lock().unwrap());
 
@@ -377,7 +375,7 @@ fn what_the_queue_of_a_full_journal_has_no_room_for_is_counted() {
 /// number of lines the file lacks.
 #[test]
 fn a_run_stopped_with_its_journal_full_says_so() {
-    let mut broker = Broker::start("stop", "log_type information\n");
+    let mut broker = Journal::start("stop", "log_type information\n");
     let (subscriber, publisher) = a_pair(&broker);
     fill(&broker, 60);
     drop((subscriber, publisher));
@@ -400,10 +398,10 @@ fn a_run_stopped_with_its_journal_full_says_so() {
 /// first the file refuses, without a clean stop.
 #[test]
 fn at_audit_a_full_journal_ends_the_run() {
-    let mut broker = Broker::start("audit", "mqttiumd_event_level audit\n");
+    let mut broker = Journal::start("audit", "mqttiumd_event_level audit\n");
     let _pair = a_pair(&broker);
     fill(&broker, 60);
-    let _passing = TcpStream::connect(broker.address).unwrap();
+    let _passing = TcpStream::connect(broker.process.addr).unwrap();
     assert_eq!(broker.ended().code(), Some(2));
     until("the refusal on standard error", || {
         broker
@@ -427,13 +425,13 @@ fn a_journal_moved_away_is_left_at_the_next_sighup() {
         ("log_type all\n", false, true),
         ("log_type all\n", true, false),
     ] {
-        let mut broker = Broker::start("moved", log);
-        drop(Client::connect(broker.address, "before"));
+        let mut broker = Journal::start("moved", log);
+        drop(Client::connect_journal(broker.process.addr, "before"));
         until("the client in the journal", || {
             let filed = broker.filed();
             filed.iter().any(|row| row["kind"] == "connection_closed")
         });
-        let moved = broker.directory.join("journal.jsonl.1");
+        let moved = broker.process.dir().join("journal.jsonl.1");
         if kept {
             std::fs::rename(broker.journal(), &moved).unwrap();
         } else {
@@ -446,7 +444,7 @@ fn a_journal_moved_away_is_left_at_the_next_sighup() {
                 filed.contains("policy_reload_completed")
             });
         } else {
-            let (signal, pid) = (nix::libc::SIGRTMIN(), broker.child.id());
+            let (signal, pid) = (nix::libc::SIGRTMIN(), broker.process.child.id());
             let kill = std::process::Command::new("kill")
                 .args([format!("-{signal}"), pid.to_string()])
                 .status();
@@ -454,12 +452,12 @@ fn a_journal_moved_away_is_left_at_the_next_sighup() {
             until("a file at the path", || broker.journal().exists());
         }
         let before = std::fs::read_to_string(&moved).unwrap_or_default();
-        drop(Client::connect(broker.address, "after"));
+        drop(Client::connect_journal(broker.process.addr, "after"));
         assert!(broker.stop().success(), "{}", broker.stderr.lock().unwrap());
 
         let filed = broker.filed();
         assert_eq!(filed.last().unwrap()["kind"], "stopped");
-        assert!(!broker.directory.join("journal.jsonl.previous").exists());
+        assert!(!broker.process.dir().join("journal.jsonl.previous").exists());
         let first = if kept {
             assert!(before.ends_with('\n'), "the moved file ends within a line");
             assert_eq!(std::fs::read_to_string(&moved).unwrap(), before);
@@ -479,14 +477,14 @@ fn a_journal_moved_away_is_left_at_the_next_sighup() {
 fn a_journal_moved_away_without_a_signal_ends_nothing() {
     for log in ["log_type all\n", "mqttiumd_event_level audit\n"] {
         let log = format!("{log}mqttiumd_events_max_bytes 1048576\n");
-        let mut broker = Broker::start("moved-unsaid", &log);
-        let moved = broker.directory.join("journal.jsonl.1");
+        let mut broker = Journal::start("moved-unsaid", &log);
+        let moved = broker.process.dir().join("journal.jsonl.1");
         std::fs::rename(broker.journal(), &moved).unwrap();
         until("a new file at the path", || {
-            drop(Client::connect(broker.address, "passing"));
+            drop(Client::connect_journal(broker.process.addr, "passing"));
             broker.journal().exists()
         });
-        drop(Client::connect(broker.address, "after"));
+        drop(Client::connect_journal(broker.process.addr, "after"));
         assert!(broker.stop().success(), "{}", broker.stderr.lock().unwrap());
         let filed = broker.filed();
         assert_eq!(filed[0]["kind"], "log_rotated");

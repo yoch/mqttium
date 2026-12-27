@@ -12,10 +12,11 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+use crate::support::Broker;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
@@ -324,61 +325,36 @@ fn admission(
     }
 }
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-}
-
-impl Broker {
-    fn start(db: &Path, mode: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(["--existing-db", db.to_str().unwrap()])
-            .args([
-                "--stored-messages-limit",
-                // The messages and the Wills have eight ninths of it.
-                &(STORED.budget.stored / 8 * 9).to_string(),
-            ])
-            .args(["--listen", "127.0.0.1:0", "--storage-mode"])
-            .args(mode.split(' '))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let Some(addr) = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.parse().ok())
-        else {
-            let _ = child.kill();
-            let _ = child.wait();
-            let mut stderr = String::new();
-            let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
-            panic!("{mode} did not start again: {line:?}\n{stderr}");
-        };
-        std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
-        Self { child, addr }
-    }
-
-    /// Stops the broker as a service manager does; its exit status is 0.
-    fn stop(mut self) {
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap()),
-            nix::sys::signal::Signal::SIGTERM,
-        )
+fn start_broker(db: &Path, mode: &str) -> Broker {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        .args(["--existing-db", db.to_str().unwrap()])
+        .args([
+            "--stored-messages-limit",
+            // The messages and the Wills have eight ninths of it.
+            &(STORED.budget.stored / 8 * 9).to_string(),
+        ])
+        .args(["--listen", "127.0.0.1:0", "--storage-mode"])
+        .args(mode.split(' '))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "{status:?}");
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let Some(addr) = line
+        .strip_prefix("mqttiumd ready ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|text| text.parse().ok())
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut stderr = String::new();
+        let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
+        panic!("{mode} did not start again: {line:?}\n{stderr}");
+    };
+    std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+    Broker::new(child, addr)
 }
 
 /// The session `name` comes back and is sent its queue in order; it
@@ -420,6 +396,7 @@ fn is_sent_its_queue(addr: SocketAddr, name: &[u8], shape: &Shape) {
 /// name included, then starts the broker twice on it, stopped in between. What the log holds is replayed by the first
 /// start; the rest is written as one image.
 fn starts_again(mode: &str, name: &str, shape: &Shape) {
+    let _load = crate::support::recovery_test();
     let directory = Directory::new(&format!("{}-{name}", mode.replace(' ', "")));
     let db = directory.0.join("store.sqlite");
     let started = Instant::now();
@@ -440,7 +417,7 @@ fn starts_again(mode: &str, name: &str, shape: &Shape) {
     eprintln!("{mode} {name}: filled in {:?}", started.elapsed());
     for start in 0..2 {
         let started = Instant::now();
-        let broker = Broker::start(&db, mode);
+        let broker = start_broker(&db, mode);
         eprintln!("{mode} {name}: ready in {:?}", started.elapsed());
         is_sent_its_queue(broker.addr, &client(start % shape.queued), shape);
         let stopped = Instant::now();

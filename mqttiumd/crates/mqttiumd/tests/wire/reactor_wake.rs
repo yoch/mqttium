@@ -8,67 +8,46 @@
 #![cfg(target_os = "linux")]
 use crate::journal;
 use crate::recorded;
+use crate::support::{Broker, broker_command, packet, text};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-struct Broker {
-    child: Child,
-    address: SocketAddr,
-    directory: PathBuf,
+fn start_broker(name: &str) -> Broker {
+    start_broker_with(name, &[])
 }
 
-impl Broker {
-    fn start(name: &str) -> Self {
-        Self::start_with(name, &[])
-    }
-
-    fn start_with(name: &str, options: &[&str]) -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-reactor-wake-{name}-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        // Another executable can be measured with the same test.
-        let binary = std::env::var_os("MQTTIUMD_TEST_BINARY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_mqttiumd")));
-        let mut child = broker_command(binary)
+fn start_broker_with(name: &str, options: &[&str]) -> Broker {
+    let directory = std::env::temp_dir().join(format!(
+        "mqttiumd-reactor-wake-{name}-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    // Another executable can be measured with the same test.
+    let binary = std::env::var_os("MQTTIUMD_TEST_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_mqttiumd")));
+    Broker::start(
+        broker_command(binary)
             .arg("--db")
             .arg(directory.join("store.sqlite"))
             .arg("--listen")
             .arg("127.0.0.1:0")
             .arg("--events")
             .arg(directory.join("events.jsonl"))
-            .args(options)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
-        Self {
-            child,
-            address,
-            directory,
-        }
-    }
+            .args(options),
+    )
+    .in_dir(directory, false)
+}
 
+impl Broker {
     /// The refusals and closures the broker recorded, for a failure message.
     fn refusals(&self) -> String {
-        journal::journal_file_text(self.directory.join("events.jsonl"))
+        journal::journal_file_text(self.dir().join("events.jsonl"))
             .lines()
             .filter(|line| {
                 line.contains("refused")
@@ -96,57 +75,8 @@ impl Broker {
     }
 }
 
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
-}
-
-fn remaining_length(mut length: usize, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (length % 128) as u8;
-        length /= 128;
-        if length > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if length == 0 {
-            break;
-        }
-    }
-}
-
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    remaining_length(body.len(), &mut out);
-    out.extend_from_slice(body);
-    out
-}
-
-fn text(value: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
-    out.extend_from_slice(value.as_bytes());
-}
-
 fn read_packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first).unwrap();
-    let mut length = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut byte = [0u8; 1];
-        stream.read_exact(&mut byte).unwrap();
-        length |= usize::from(byte[0] & 0x7f) << shift;
-        if byte[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).unwrap();
-    (first[0], body)
+    crate::support::read_packet(stream).expect("read MQTT packet")
 }
 
 fn connect(address: SocketAddr, client_id: &str) -> TcpStream {
@@ -263,10 +193,10 @@ fn publish_qos0(stream: &mut TcpStream, topic: &str, payload: &[u8]) {
 #[test]
 fn a_publication_is_delivered_without_waiting_for_a_timer() {
     const ROUND_TRIPS: u32 = 500;
-    let broker = Broker::start("round-trips");
-    let mut subscriber = connect(broker.address, "wake-subscriber");
+    let broker = start_broker("round-trips");
+    let mut subscriber = connect(broker.addr, "wake-subscriber");
     subscribe(&mut subscriber, "wake/latency");
-    let mut publisher = connect(broker.address, "wake-publisher");
+    let mut publisher = connect(broker.addr, "wake-publisher");
     // One unmeasured exchange absorbs the first-use costs.
     publish_qos0(&mut publisher, "wake/latency", b"warm");
     assert_eq!(read_packet(&mut subscriber).0 >> 4, 3);
@@ -295,10 +225,10 @@ fn a_publication_is_delivered_without_waiting_for_a_timer() {
 /// a second: its threads wait for a signal or for a coarse tick.
 #[test]
 fn an_idle_broker_rests() {
-    let broker = Broker::start("idle");
-    let mut subscriber = connect(broker.address, "idle-subscriber");
+    let broker = start_broker("idle");
+    let mut subscriber = connect(broker.addr, "idle-subscriber");
     subscribe(&mut subscriber, "wake/idle");
-    let _publisher = connect(broker.address, "idle-publisher");
+    let _publisher = connect(broker.addr, "idle-publisher");
     std::thread::sleep(Duration::from_millis(300));
     let before = broker.wakeups();
     std::thread::sleep(Duration::from_secs(1));
@@ -315,10 +245,10 @@ fn an_idle_broker_rests() {
 #[test]
 fn suppressed_observations_are_summarised_on_an_interval() {
     // The instrumented build records everything unless told otherwise.
-    let broker = Broker::start_with("counters", &["--event-level", "ops"]);
-    let mut subscriber = connect(broker.address, "counters-subscriber");
+    let broker = start_broker_with("counters", &["--event-level", "ops"]);
+    let mut subscriber = connect(broker.addr, "counters-subscriber");
     subscribe(&mut subscriber, "wake/counters");
-    let mut publisher = connect(broker.address, "counters-publisher");
+    let mut publisher = connect(broker.addr, "counters-publisher");
     let started = Instant::now();
     for sequence in 0u32..300 {
         publish_qos0(&mut publisher, "wake/counters", &sequence.to_be_bytes());
@@ -328,7 +258,7 @@ fn suppressed_observations_are_summarised_on_an_interval() {
     }
     std::thread::sleep(Duration::from_millis(1200));
     let seconds = started.elapsed().as_secs();
-    let log = journal::journal_file_text(broker.directory.join("events.jsonl"));
+    let log = journal::journal_file_text(broker.dir().join("events.jsonl"));
     let summaries = log
         .lines()
         .filter(|line| line.contains("\"kind\":\"counters\""))
@@ -346,11 +276,11 @@ fn suppressed_observations_are_summarised_on_an_interval() {
 #[test]
 fn the_connection_limit_is_configurable() {
     const CLIENTS: usize = 60;
-    let broker = Broker::start_with("many", &["--max-connections", "64"]);
-    let mut subscriber = connect(broker.address, "many-subscriber");
+    let broker = start_broker_with("many", &["--max-connections", "64"]);
+    let mut subscriber = connect(broker.addr, "many-subscriber");
     subscribe(&mut subscriber, "wake/many");
     let mut publishers: Vec<TcpStream> = (1..CLIENTS)
-        .map(|index| connect(broker.address, &format!("many-publisher-{index}")))
+        .map(|index| connect(broker.addr, &format!("many-publisher-{index}")))
         .collect();
     for (index, publisher) in publishers.iter_mut().enumerate() {
         let payload = u32::try_from(index).unwrap().to_be_bytes();
@@ -363,10 +293,10 @@ fn the_connection_limit_is_configurable() {
     drop(subscriber);
     drop(broker);
 
-    let broker = Broker::start_with("few", &["--max-connections", "2"]);
-    let _first = connect(broker.address, "few-1");
-    let _second = connect(broker.address, "few-2");
-    let mut third = TcpStream::connect(broker.address).unwrap();
+    let broker = start_broker_with("few", &["--max-connections", "2"]);
+    let _first = connect(broker.addr, "few-1");
+    let _second = connect(broker.addr, "few-2");
+    let mut third = TcpStream::connect(broker.addr).unwrap();
     third
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -388,11 +318,11 @@ fn a_fan_in_burst_closes_no_publisher() {
     const PUBLISHERS: usize = 40;
     const BURST: usize = 200;
     const ROUNDS: usize = 8;
-    let broker = Broker::start_with("fan-in", &["--max-connections", "64"]);
-    let mut subscriber = connect(broker.address, "fan-in-subscriber");
+    let broker = start_broker_with("fan-in", &["--max-connections", "64"]);
+    let mut subscriber = connect(broker.addr, "fan-in-subscriber");
     subscribe(&mut subscriber, "wake/fan-in");
     let mut publishers: Vec<TcpStream> = (0..PUBLISHERS)
-        .map(|index| connect(broker.address, &format!("fan-in-publisher-{index}")))
+        .map(|index| connect(broker.addr, &format!("fan-in-publisher-{index}")))
         .collect();
     let mut body = Vec::new();
     text("wake/fan-in", &mut body);
@@ -461,13 +391,13 @@ fn a_fan_in_burst_closes_no_publisher() {
 fn a_reading_subscriber_receives_a_qos0_burst_whole() {
     const PUBLISHERS: u8 = 8;
     const BURST: u16 = 125;
-    let broker = Broker::start_with("qos0-burst-whole", &["--io-threads", "1"]);
-    let mut subscriber = connect(broker.address, "burst-whole-subscriber");
+    let broker = start_broker_with("qos0-burst-whole", &["--io-threads", "1"]);
+    let mut subscriber = connect(broker.addr, "burst-whole-subscriber");
     subscribe(&mut subscriber, "burst/whole");
     let start = std::sync::Arc::new(std::sync::Barrier::new(usize::from(PUBLISHERS)));
     let writers: Vec<_> = (0..PUBLISHERS)
         .map(|publisher| {
-            let mut stream = connect(broker.address, &format!("burst-whole-{publisher}"));
+            let mut stream = connect(broker.addr, &format!("burst-whole-{publisher}"));
             let start = start.clone();
             std::thread::spawn(move || {
                 let mut burst = Vec::new();
@@ -526,8 +456,8 @@ fn a_reading_subscriber_receives_a_qos0_burst_whole() {
 /// (MQTT-3.8.4-5, MQTT-3.10.4-6), and the connection goes on.
 #[test]
 fn a_request_of_sixty_five_filters_is_served_and_acknowledged_once() {
-    let broker = Broker::start("sixty-five");
-    let mut client = Peer::connect(broker.address, "sixty-five", true);
+    let broker = start_broker("sixty-five");
+    let mut client = Peer::connect(broker.addr, "sixty-five", true);
     let filters: Vec<String> = (0..65)
         .map(|index| format!("wake/filter/{index}"))
         .collect();
@@ -557,11 +487,11 @@ fn a_request_of_sixty_five_filters_is_served_and_acknowledged_once() {
 /// the large packet is sent: the refusal does not wait for a body.
 #[test]
 fn a_refused_header_is_named_before_the_close() {
-    let broker = Broker::start("refused-header");
+    let broker = start_broker("refused-header");
 
-    let mut large = connect(broker.address, "too-large");
+    let mut large = connect(broker.addr, "too-large");
     let mut header = vec![0x32];
-    remaining_length(mqttiumd::net::MAX_PACKET_BYTES + 1, &mut header);
+    crate::support::varint(mqttiumd::net::MAX_PACKET_BYTES + 1, &mut header);
     large.write_all(&header).unwrap();
     assert_eq!(
         read_until_close(&mut large),
@@ -569,7 +499,7 @@ fn a_refused_header_is_named_before_the_close() {
         "Packet too large"
     );
 
-    let mut duplicate = connect(broker.address, "dup-at-qos0");
+    let mut duplicate = connect(broker.addr, "dup-at-qos0");
     let mut body = Vec::new();
     text("wake/dup", &mut body);
     body.push(0);
@@ -586,9 +516,9 @@ fn a_refused_header_is_named_before_the_close() {
 /// Name that is present and holds a wildcard keeps Topic Name Invalid, 0x90.
 #[test]
 fn an_empty_topic_name_is_a_protocol_error_and_a_wildcard_an_invalid_topic_name() {
-    let broker = Broker::start("empty-topic");
+    let broker = start_broker("empty-topic");
     for (first, identifier) in [(0x30, &[][..]), (0x32, &[0, 1][..]), (0x34, &[0, 1][..])] {
-        let mut publisher = connect(broker.address, &format!("empty-topic-{first:02x}"));
+        let mut publisher = connect(broker.addr, &format!("empty-topic-{first:02x}"));
         let mut body = Vec::new();
         text("", &mut body);
         body.extend_from_slice(identifier);
@@ -602,7 +532,7 @@ fn an_empty_topic_name_is_a_protocol_error_and_a_wildcard_an_invalid_topic_name(
             broker.refusals()
         );
     }
-    let mut publisher = connect(broker.address, "wildcard-topic");
+    let mut publisher = connect(broker.addr, "wildcard-topic");
     let mut body = Vec::new();
     text("wake/+", &mut body);
     body.extend_from_slice(&[0, 1, 0]);
@@ -621,8 +551,8 @@ fn an_empty_topic_name_is_a_protocol_error_and_a_wildcard_an_invalid_topic_name(
 /// the broker closes without a CONNACK, and the event names the class.
 #[test]
 fn a_reserved_will_qos_is_closed_without_a_connack_and_recorded_as_malformed() {
-    let broker = Broker::start("reserved-will-qos");
-    let mut stream = TcpStream::connect(broker.address).unwrap();
+    let broker = start_broker("reserved-will-qos");
+    let mut stream = TcpStream::connect(broker.addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -657,8 +587,8 @@ fn a_reserved_will_qos_is_closed_without_a_connack_and_recorded_as_malformed() {
 /// topic and no property.
 #[test]
 fn a_publish_within_the_announced_maximum_packet_size_is_accepted() {
-    let broker = Broker::start("announced-maximum");
-    let (mut client, connack) = open(broker.address, "announced-maximum");
+    let broker = start_broker("announced-maximum");
+    let (mut client, connack) = open(broker.addr, "announced-maximum");
     let maximum = announced_maximum(&connack);
     assert!(
         maximum > 16_384,
@@ -700,9 +630,9 @@ fn a_publish_within_the_announced_maximum_packet_size_is_accepted() {
 /// header included.
 #[test]
 fn a_packet_over_the_announced_maximum_packet_size_is_refused() {
-    let broker = Broker::start("over-announced");
+    let broker = start_broker("over-announced");
 
-    let (mut publisher, connack) = open(broker.address, "over-announced-publish");
+    let (mut publisher, connack) = open(broker.addr, "over-announced-publish");
     let maximum = announced_maximum(&connack);
     // One byte more than the largest PUBLISH the announcement allows: its
     // payload is still within the payload limit of the profile.
@@ -722,7 +652,7 @@ fn a_packet_over_the_announced_maximum_packet_size_is_refused() {
     );
 
     // Another kind of packet: a SUBSCRIBE made of long filters.
-    let (mut subscriber, _) = open(broker.address, "over-announced-subscribe");
+    let (mut subscriber, _) = open(broker.addr, "over-announced-subscribe");
     let mut body = vec![0, 1, 0];
     while body.len() + 4 <= maximum {
         text(&"f".repeat(1_000), &mut body);
@@ -854,9 +784,9 @@ impl Peer {
 fn a_request_with_many_filters_is_served_like_its_unit_requests() {
     for v5 in [true, false] {
         let name = if v5 { "many-v5" } else { "many-v4" };
-        let broker = Broker::start(name);
-        let mut subscriber = Peer::connect(broker.address, &format!("{name}-sub"), v5);
-        let mut publisher = Peer::connect(broker.address, &format!("{name}-pub"), v5);
+        let broker = start_broker(name);
+        let mut subscriber = Peer::connect(broker.addr, &format!("{name}-sub"), v5);
+        let mut publisher = Peer::connect(broker.addr, &format!("{name}-pub"), v5);
         let filters: Vec<String> = (0..12).map(|index| format!("many/{index}")).collect();
 
         assert_eq!(
@@ -943,7 +873,7 @@ fn clients_that_fill_their_announced_window_together_all_complete() {
     // that commit can outlast the three seconds the broker allows by default.
     let budget = std::env::temp_dir().join(format!("mqttiumd-duplex-{}.conf", std::process::id()));
     std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").unwrap();
-    let broker = Broker::start_with(
+    let broker = start_broker_with(
         "duplex-window",
         &["--max-connections", "128", "-c", budget.to_str().unwrap()],
     );
@@ -959,7 +889,7 @@ fn clients_that_fill_their_announced_window_together_all_complete() {
             // meanwhile, and is not to be closed for it.
             let patience = deadline.saturating_duration_since(Instant::now());
             assert!(!patience.is_zero(), "{index} clients connected in time");
-            let mut stream = open_with(broker.address, &format!("duplex-{index}"), 0, patience).0;
+            let mut stream = open_with(broker.addr, &format!("duplex-{index}"), 0, patience).0;
             let start = start.clone();
             std::thread::spawn(move || -> Result<u16, String> {
                 let mut burst = Vec::new();
@@ -1009,8 +939,8 @@ fn clients_that_fill_their_announced_window_together_all_complete() {
 /// prefix. The publisher can read its acknowledgements after sending the batch.
 #[test]
 fn mqtt311_qos1_pipeline_waits_for_local_credit() {
-    let broker = Broker::start("lookahead-qos1-311");
-    let mut publisher = Peer::connect(broker.address, "lookahead-qos1", false);
+    let broker = start_broker("lookahead-qos1-311");
+    let mut publisher = Peer::connect(broker.addr, "lookahead-qos1", false);
     let mut batch = Vec::new();
     const COUNT: u16 = 64;
     for id in 1..=COUNT {
@@ -1054,10 +984,10 @@ fn a_3_1_1_client_with_more_qos2_exchanges_than_the_window_completes_them_all() 
 /// publisher can resume the twenty admitted exchanges on a new connection.
 #[test]
 fn mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix() {
-    let broker = Broker::start("qos2-pipeline-resume");
-    let mut witness = connect(broker.address, "independent");
+    let broker = start_broker("qos2-pipeline-resume");
+    let mut witness = connect(broker.addr, "independent");
     let name = "pipeline-persistent";
-    let (mut publisher, present) = resume_311(broker.address, name);
+    let (mut publisher, present) = resume_311(broker.addr, name);
     assert!(!present);
     let mut burst = Vec::new();
     for id in 1..=1_046_u16 {
@@ -1078,7 +1008,7 @@ fn mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix() {
     witness.write_all(&[0xc0, 0]).unwrap();
     assert_eq!(read_packet(&mut witness), (0xd0, Vec::new()));
 
-    let (mut resumed, present) = resume_311(broker.address, name);
+    let (mut resumed, present) = resume_311(broker.addr, name);
     assert!(present);
     for id in 1..=20_u16 {
         resumed.write_all(&packet(0x62, &id.to_be_bytes())).unwrap();
@@ -1089,15 +1019,15 @@ fn mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix() {
 }
 
 fn qos2_pipeline_completes(exchanges: u16) {
-    let broker = Broker::start("qos2-pipeline-311");
-    let mut subscriber = Peer::connect(broker.address, "pipeline-subscriber", false);
+    let broker = start_broker("qos2-pipeline-311");
+    let mut subscriber = Peer::connect(broker.addr, "pipeline-subscriber", false);
     let mut body = subscriber.head(1);
     text("pipeline/#", &mut body);
     body.push(2);
     subscriber.stream.write_all(&packet(0x82, &body)).unwrap();
     assert_eq!(subscriber.acknowledged(0x90, 1), [2], "QoS 2 granted");
 
-    let mut publisher = Peer::connect(broker.address, "pipeline-publisher", false);
+    let mut publisher = Peer::connect(broker.addr, "pipeline-publisher", false);
     let mut burst = Vec::new();
     for id in 1..=exchanges {
         let mut body = Vec::new();
@@ -1214,8 +1144,8 @@ fn qos2_publish(stream: &mut TcpStream, duplicate: bool, id: u16, payload: &str)
 #[test]
 fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication() {
     const WINDOW: u16 = 20;
-    let broker = Broker::start("stale-qos2-311");
-    let mut subscriber = Peer::connect(broker.address, "stale-subscriber", false);
+    let broker = start_broker("stale-qos2-311");
+    let mut subscriber = Peer::connect(broker.addr, "stale-subscriber", false);
     let mut body = subscriber.head(1);
     text("stale/#", &mut body);
     body.push(2);
@@ -1223,7 +1153,7 @@ fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication()
     assert_eq!(subscriber.acknowledged(0x90, 1), [2], "QoS 2 granted");
 
     // A connection leaves a full window of exchanges at PUBREC.
-    let (mut publisher, present) = resume_311(broker.address, "stale-publisher");
+    let (mut publisher, present) = resume_311(broker.addr, "stale-publisher");
     assert!(!present);
     for id in 1..=WINDOW {
         qos2_publish(&mut publisher, false, id, &format!("old-{id}"));
@@ -1248,7 +1178,7 @@ fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication()
     // The session comes back without its PUBREL. A duplicate of an old
     // PUBLISH is acknowledged, not delivered again; a new publication is
     // not acknowledged and the connection is closed.
-    let (mut publisher, present) = resume_311(broker.address, "stale-publisher");
+    let (mut publisher, present) = resume_311(broker.addr, "stale-publisher");
     assert!(present);
     qos2_publish(&mut publisher, true, 1, "old-1");
     assert_eq!(read_packet(&mut publisher), (0x50, vec![0, 1]));
@@ -1260,7 +1190,7 @@ fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication()
     );
     // The event is written by the broker after the stream ended.
     let recorded = || {
-        journal::journal_file_text(broker.directory.join("events.jsonl"))
+        journal::journal_file_text(broker.dir().join("events.jsonl"))
             .lines()
             .any(|line| {
                 line.contains("\"connection_closed\"") && line.contains("capacity_exceeded")
@@ -1278,7 +1208,7 @@ fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication()
 
     // It reconnects and sends its PUBREL again, as it must: every old
     // exchange completes and the publication is accepted.
-    let (mut publisher, present) = resume_311(broker.address, "stale-publisher");
+    let (mut publisher, present) = resume_311(broker.addr, "stale-publisher");
     assert!(present);
     for id in 1..=WINDOW {
         let [high, low] = id.to_be_bytes();
@@ -1330,8 +1260,8 @@ fn an_mqtt5_session_that_owes_its_window_of_pubrel_is_told_quota_exceeded() {
         body.extend_from_slice(&[0, b'x']);
         stream.write_all(&packet(first, &body)).unwrap();
     };
-    let broker = Broker::start("stale-qos2-v5");
-    let (mut publisher, present) = session_v5(broker.address, "stale-v5");
+    let broker = start_broker("stale-qos2-v5");
+    let (mut publisher, present) = session_v5(broker.addr, "stale-v5");
     assert!(!present);
     for id in 1..=WINDOW {
         publish(&mut publisher, 0x34, id);
@@ -1342,7 +1272,7 @@ fn an_mqtt5_session_that_owes_its_window_of_pubrel_is_told_quota_exceeded() {
     }
     drop(publisher);
 
-    let (mut publisher, present) = session_v5(broker.address, "stale-v5");
+    let (mut publisher, present) = session_v5(broker.addr, "stale-v5");
     assert!(present);
     publish(&mut publisher, 0x32, 100);
     let (first, body) = read_packet(&mut publisher);
@@ -1400,7 +1330,7 @@ fn packet_or_end(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
 /// An MQTT 5 client publishes one QoS 1 and one QoS 2 message and is
 /// acknowledged for both: the broker admitted them.
 fn another_client_is_served(broker: &Broker) {
-    let mut other = connect(broker.address, "another-client");
+    let mut other = connect(broker.addr, "another-client");
     for (first, id, answer) in [(0x32u8, 1u16, 0x40u8), (0x34, 2, 0x50)] {
         let mut body = Vec::new();
         text("other/t", &mut body);
@@ -1438,10 +1368,10 @@ fn another_client_is_served(broker: &Broker) {
 #[test]
 fn one_session_cannot_hold_the_inbound_exchanges_of_every_client() {
     const WINDOW: u16 = 20;
-    let broker = Broker::start_with("exchange-hoard", &["--max-connections", "16"]);
+    let broker = start_broker_with("exchange-hoard", &["--max-connections", "16"]);
     let mut id = 0u16;
     'connections: for _ in 0..16 {
-        let (mut holder, _) = resume_311(broker.address, "exchange-holder");
+        let (mut holder, _) = resume_311(broker.addr, "exchange-holder");
         let mut publications = Vec::new();
         for _ in 0..WINDOW {
             id += 1;
@@ -1474,10 +1404,10 @@ fn exchanges_left_at_pubrec_do_not_hold_the_payload_bytes_of_every_client() {
     const WINDOW: u16 = 20;
     // The largest payload, 1 MiB: four sessions of twenty are 80 MiB.
     let payload = vec![b'x'; 1_048_576];
-    let broker = Broker::start_with("payload-hoard", &["--max-connections", "16"]);
+    let broker = start_broker_with("payload-hoard", &["--max-connections", "16"]);
     let mut holders = Vec::new();
     for session in 0..SESSIONS {
-        let (mut holder, _) = resume_311(broker.address, &format!("payload-holder-{session}"));
+        let (mut holder, _) = resume_311(broker.addr, &format!("payload-holder-{session}"));
         for id in 1..=WINDOW {
             let mut body = Vec::new();
             text("held/t", &mut body);
@@ -1555,17 +1485,17 @@ fn receive_qos1_v5(stream: &mut TcpStream, count: usize) -> Vec<String> {
 #[test]
 fn every_acknowledged_qos1_message_is_owed_to_and_reaches_each_subscriber() {
     const MESSAGES: usize = 40;
-    let broker = Broker::start("owed-to-each");
-    let (mut offline, _) = session_v5(broker.address, "owed-offline");
+    let broker = start_broker("owed-to-each");
+    let (mut offline, _) = session_v5(broker.addr, "owed-offline");
     subscribe_qos1_v5(&mut offline, "owed/#");
     offline.write_all(&[0xe0, 0]).unwrap();
     assert_eq!(read_until_close(&mut offline), [0u8; 0]);
-    let (mut silent, _) = session_v5(broker.address, "owed-silent");
+    let (mut silent, _) = session_v5(broker.addr, "owed-silent");
     subscribe_qos1_v5(&mut silent, "owed/#");
-    let mut reader = connect(broker.address, "owed-reader");
+    let mut reader = connect(broker.addr, "owed-reader");
     subscribe_qos1_v5(&mut reader, "owed/#");
 
-    let mut publisher = connect(broker.address, "owed-publisher");
+    let mut publisher = connect(broker.addr, "owed-publisher");
     let expected: Vec<String> = (1..=MESSAGES).map(|n| format!("message-{n}")).collect();
     for (index, payload) in expected.iter().enumerate() {
         let id = u16::try_from(index + 1).unwrap().to_be_bytes();
@@ -1590,7 +1520,7 @@ fn every_acknowledged_qos1_message_is_owed_to_and_reaches_each_subscriber() {
     }
 
     // What the store owes: every message to the two that did not read.
-    let store = broker.directory.join("store.sqlite");
+    let store = broker.dir().join("store.sqlite");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let owed = mqttiumd_store_sqlite::SqliteStore::inspect(&store)
@@ -1614,7 +1544,7 @@ fn every_acknowledged_qos1_message_is_owed_to_and_reaches_each_subscriber() {
     drop(silent);
     let mut resumed = Vec::new();
     for client_id in ["owed-silent", "owed-offline"] {
-        let (mut stream, present) = session_v5(broker.address, client_id);
+        let (mut stream, present) = session_v5(broker.addr, client_id);
         assert!(present, "{client_id}");
         assert_eq!(
             receive_qos1_v5(&mut stream, MESSAGES),
@@ -1640,7 +1570,7 @@ fn every_acknowledged_qos1_message_is_owed_to_and_reaches_each_subscriber() {
 /// is given again.
 #[test]
 fn the_connection_limit_stays_exact_after_many_connections_came_and_went() {
-    let broker = Broker::start_with("limit-exact", &["--max-connections", "2"]);
+    let broker = start_broker_with("limit-exact", &["--max-connections", "2"]);
     let refused = |address: SocketAddr| {
         let mut transport = TcpStream::connect(address).unwrap();
         transport
@@ -1653,7 +1583,7 @@ fn the_connection_limit_stays_exact_after_many_connections_came_and_went() {
     let admitted = |client_id: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let mut stream = TcpStream::connect(broker.address).unwrap();
+            let mut stream = TcpStream::connect(broker.addr).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
@@ -1683,10 +1613,10 @@ fn the_connection_limit_stays_exact_after_many_connections_came_and_went() {
     }
     let first = admitted("limit-first");
     let _second = admitted("limit-second");
-    assert!(refused(broker.address), "a third connection was admitted");
+    assert!(refused(broker.addr), "a third connection was admitted");
     drop(first);
     let _again = admitted("limit-again");
-    assert!(refused(broker.address), "a third connection was admitted");
+    assert!(refused(broker.addr), "a third connection was admitted");
 }
 
 /// The best of three timed attempts of `attempt`: a loaded machine delays
@@ -1704,8 +1634,8 @@ fn best_of_three(mut attempt: impl FnMut(usize) -> Duration) -> Duration {
 #[test]
 fn a_burst_beyond_the_per_pass_budget_is_served_without_a_tick() {
     const BURST: usize = 640;
-    let broker = Broker::start_with("burst", &["--storage-mode", "volatile"]);
-    let mut publisher = connect(broker.address, "burst-publisher");
+    let broker = start_broker_with("burst", &["--storage-mode", "volatile"]);
+    let mut publisher = connect(broker.addr, "burst-publisher");
     let best = best_of_three(|round| {
         let mut bytes = Vec::new();
         for sequence in 0..BURST {
@@ -1732,17 +1662,6 @@ fn a_burst_beyond_the_per_pass_budget_is_served_without_a_tick() {
     );
 }
 
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
-}
-
 /// Keep Alive among idle connections (MQTT-3.1.2-24): a client with Keep
 /// Alive 1 that goes silent is closed no earlier than one and a half Keep
 /// Alive after its last packet, and not much later, while 300 other
@@ -1753,16 +1672,16 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
 fn keep_alive_closes_a_silent_client_among_idle_ones_after_one_and_a_half_times() {
     const IDLE: usize = 300;
     // The test-hooks build sizes the bounded profile, sixteen connections.
-    let broker = Broker::start_with(
+    let broker = start_broker_with(
         "keep-alive",
         &["--storage-mode", "volatile", "--max-connections", "400"],
     );
     let idle: Vec<_> = (0..IDLE)
-        .map(|n| connect(broker.address, &format!("keep-alive-idle-{n}")))
+        .map(|n| connect(broker.addr, &format!("keep-alive-idle-{n}")))
         .collect();
     let mut closes = Vec::new();
     for round in 0..3 {
-        let mut stream = TcpStream::connect(broker.address).unwrap();
+        let mut stream = TcpStream::connect(broker.addr).unwrap();
         stream.set_nodelay(true).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))

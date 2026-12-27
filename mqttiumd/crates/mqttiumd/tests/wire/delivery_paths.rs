@@ -2,102 +2,83 @@
 #![cfg(target_os = "linux")]
 use crate::journal;
 use crate::recorded;
+use crate::support::{Broker, read_packet};
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct Broker {
-    child: Child,
-    address: SocketAddr,
+fn start_broker(name: &str, mode: &str) -> Broker {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "mqttiumd-delivery-{name}-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    spawn_broker_in(directory, mode, false, false, 0)
+}
+
+fn spawn_broker_in(
     directory: PathBuf,
+    mode: &str,
+    existing_db: bool,
     keep_dir: bool,
+    generation: usize,
+) -> Broker {
+    spawn_broker_with_args(directory, mode, existing_db, keep_dir, generation, &[])
+}
+
+fn spawn_broker_with_args(
+    directory: PathBuf,
+    mode: &str,
+    existing_db: bool,
+    keep_dir: bool,
+    generation: usize,
+    extra_args: &[&str],
+) -> Broker {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+    let db_flag = if existing_db { "--existing-db" } else { "--db" };
+    cmd.arg(db_flag)
+        .arg(directory.join("store.sqlite"))
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--events")
+        .arg(directory.join(format!("events-{generation}.jsonl")))
+        .args(["--storage-mode", mode])
+        .args(["--max-connections", "128"])
+        .args(extra_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    Broker::start(&mut cmd)
+        .in_dir(directory, keep_dir)
+        .diagnose(true)
+}
+
+/// `start` with `extra_args` on the command line.
+fn start_broker_with_args(name: &str, mode: &str, extra_args: &[&str]) -> Broker {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "mqttiumd-delivery-{name}-{}-a{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    spawn_broker_with_args(directory, mode, false, false, 0, extra_args)
 }
 
 impl Broker {
-    fn start(name: &str, mode: &str) -> Self {
-        static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-delivery-{name}-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        Self::spawn_in(directory, mode, false, false, 0)
-    }
-
-    fn spawn_in(
-        directory: PathBuf,
-        mode: &str,
-        existing_db: bool,
-        keep_dir: bool,
-        generation: usize,
-    ) -> Self {
-        Self::spawn_with_args(directory, mode, existing_db, keep_dir, generation, &[])
-    }
-
-    fn spawn_with_args(
-        directory: PathBuf,
-        mode: &str,
-        existing_db: bool,
-        keep_dir: bool,
-        generation: usize,
-        extra_args: &[&str],
-    ) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
-        let db_flag = if existing_db { "--existing-db" } else { "--db" };
-        cmd.arg(db_flag)
-            .arg(directory.join("store.sqlite"))
-            .args(["--listen", "127.0.0.1:0"])
-            .arg("--events")
-            .arg(directory.join(format!("events-{generation}.jsonl")))
-            .args(["--storage-mode", mode])
-            .args(["--max-connections", "128"])
-            .args(extra_args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        let mut child = cmd.spawn().unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
-        Self {
-            child,
-            address,
-            directory,
-            keep_dir,
-        }
-    }
-
-    /// `start` with `extra_args` on the command line.
-    fn start_with_args(name: &str, mode: &str, extra_args: &[&str]) -> Self {
-        static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-delivery-{name}-{}-a{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        Self::spawn_with_args(directory, mode, false, false, 0, extra_args)
-    }
-
     /// The committed store results of `command_kind` the journal of
     /// `generation` holds (an audit journal).
     fn committed(&self, generation: usize, command_kind: &str) -> usize {
-        let path = self.directory.join(format!("events-{generation}.jsonl"));
+        let path = self.dir().join(format!("events-{generation}.jsonl"));
         std::fs::read_to_string(&path)
             .unwrap_or_default()
             .lines()
@@ -114,7 +95,7 @@ impl Broker {
     /// store results of `command_kind`: the commits a following step must
     /// not precede. 30 s is a watchdog only.
     fn await_committed(&self, generation: usize, command_kind: &str, count: usize) {
-        let path = self.directory.join(format!("events-{generation}.jsonl"));
+        let path = self.dir().join(format!("events-{generation}.jsonl"));
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let committed = self.committed(generation, command_kind);
@@ -134,45 +115,15 @@ impl Broker {
         self.keep_dir = true;
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.directory.clone()
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            if let Ok(status) = self.child.try_wait() {
-                eprintln!("=== broker status on panic: {status:?} ===");
-            }
-            if let Ok(entries) = std::fs::read_dir(&self.directory) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                        && let Ok(text) = std::fs::read_to_string(&path)
-                    {
-                        let lines: Vec<_> = text.lines().collect();
-                        let start = lines.len().saturating_sub(25);
-                        eprintln!("=== tail {} ===", path.display());
-                        for l in &lines[start..] {
-                            eprintln!("{l}");
-                        }
-                    }
-                }
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if !self.keep_dir {
-            let _ = std::fs::remove_dir_all(&self.directory);
-        }
+        self.dir().to_path_buf()
     }
 }
 
 #[test]
 fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
-    let broker = Broker::start("limits", "volatile");
+    let broker = start_broker("limits", "volatile");
     let text = recorded::recorded("the bounds", || {
-        let text = journal::journal_file_text(broker.directory.join("events-0.jsonl"));
+        let text = journal::journal_file_text(broker.dir().join("events-0.jsonl"));
         ["ready", "message_expiry_clock", "receipt_policy"]
             .iter()
             .all(|kind| text.contains(&format!("\"kind\":\"{kind}\"")))
@@ -226,25 +177,6 @@ fn encode_packet(first: u8, body: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(body);
     out
-}
-
-fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first)?;
-    let mut len = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut b = [0u8; 1];
-        stream.read_exact(&mut b)?;
-        len |= usize::from(b[0] & 0x7f) << shift;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body)?;
-    Ok((first[0], body))
 }
 
 fn connect_v5_opts(
@@ -360,8 +292,8 @@ fn send_ack(stream: &mut TcpStream, first: u8, pid: u16) {
 }
 
 fn run_fanout_1x16(mode: &'static str, total: usize) {
-    let broker = Broker::start(&format!("fanout-{mode}"), mode);
-    let addr = broker.address;
+    let broker = start_broker(&format!("fanout-{mode}"), mode);
+    let addr = broker.addr;
     let n_subs = 16usize;
 
     let mut sub_handles = Vec::with_capacity(n_subs);
@@ -438,8 +370,8 @@ fn fanout_1x16_qos1_fifo_exact_delivery_across_storage_modes() {
 
 #[test]
 fn slow_subscriber_isolation_and_fifo_drain() {
-    let broker = Broker::start("slow-iso", "log");
-    let addr = broker.address;
+    let broker = start_broker("slow-iso", "log");
+    let addr = broker.addr;
     let total = 80usize;
     // The slow subscriber drains in at least 80 * 40 ms = 3.2 s, and a
     // publisher it paced would take at least 78 * 40 ms = 3.1 s. The fast
@@ -537,8 +469,8 @@ fn slow_subscriber_isolation_and_fifo_drain() {
 
 #[test]
 fn bidirectional_fanin_qos2_and_max_packet_discard() {
-    let broker = Broker::start("bidi-q2", "log");
-    let addr = broker.address;
+    let broker = start_broker("bidi-q2", "log");
+    let addr = broker.addr;
 
     // Part A: 8 bidirectional clients on the SAME TCP socket (publish QoS 1 + receive QoS 1 + PUBACK)
     let per_client = 30usize;
@@ -690,8 +622,8 @@ fn full_retained_inventory_rejects_a_new_topic_and_replays_every_admitted_topic(
 
 fn check_full_retained_inventory() {
     const TOPICS: u16 = 4_096;
-    let broker = Broker::start("retained-inventory", "volatile");
-    let mut publisher = connect_v5(broker.address, "inventory-writer");
+    let broker = start_broker("retained-inventory", "volatile");
+    let mut publisher = connect_v5(broker.addr, "inventory-writer");
     for batch in (1..=TOPICS).step_by(8) {
         let mut packets = Vec::new();
         for id in batch..batch + 8 {
@@ -724,7 +656,7 @@ fn check_full_retained_inventory() {
         "a new retained topic must be refused at capacity"
     );
 
-    let mut reader = connect_v5(broker.address, "inventory-reader");
+    let mut reader = connect_v5(broker.addr, "inventory-reader");
     subscribe_v5(&mut reader, 1, "inventory/+", 1);
     let mut seen = BTreeSet::new();
     for _ in 0..TOPICS {
@@ -761,8 +693,8 @@ fn check_full_retained_inventory() {
 fn qos0_live_burst_and_retained_replay() {
     const BURST: usize = 150;
     for mode in ["volatile", "log"] {
-        let broker = Broker::start(&format!("qos0-ret-{mode}"), mode);
-        let addr = broker.address;
+        let broker = start_broker(&format!("qos0-ret-{mode}"), mode);
+        let addr = broker.addr;
 
         // Publish retained QoS 1 and retained QoS 0 before subscribers exist.
         let mut pub_stream = connect_v5(addr, "ret-pub");
@@ -851,8 +783,8 @@ fn qos0_live_burst_and_retained_replay() {
 
 #[test]
 fn churn_takeover_and_persistent_reconnect_replay() {
-    let broker = Broker::start("churn-persist", "log");
-    let addr = broker.address;
+    let broker = start_broker("churn-persist", "log");
+    let addr = broker.addr;
 
     let (mut psub, present0) = connect_v5_opts(addr, "persist-sub", true, 300, None, None);
     assert!(!present0);
@@ -1005,8 +937,8 @@ fn takeover_then_live(
 /// order, each once, with DUP, before the live messages.
 #[test]
 fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
-    let broker = Broker::start("takeover-unacked", "log");
-    let addr = broker.address;
+    let broker = start_broker("takeover-unacked", "log");
+    let addr = broker.addr;
     let (mut psub, present0) = connect_v5_opts(addr, "persist-sub", true, 300, None, None);
     assert!(!present0);
     subscribe_v5(&mut psub, 1, "persist/topic", 1);
@@ -1074,8 +1006,8 @@ fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
 
 #[test]
 fn malformed_puback_closes_only_offending_connection() {
-    let broker = Broker::start("bad-puback", "log");
-    let addr = broker.address;
+    let broker = start_broker("bad-puback", "log");
+    let addr = broker.addr;
 
     let mut bad = connect_v5(addr, "bad-ack-sub");
     subscribe_v5(&mut bad, 1, "health/topic", 1);
@@ -1111,8 +1043,8 @@ const AUDIT: &[&str] = &["--event-level", "audit"];
 /// meet a detached session.
 fn run_sigkill_crash_recovery(mode: &str) {
     let dir = {
-        let broker = Broker::start_with_args(&format!("kill-{mode}"), mode, AUDIT);
-        let addr = broker.address;
+        let broker = start_broker_with_args(&format!("kill-{mode}"), mode, AUDIT);
+        let addr = broker.addr;
 
         let (mut sub, _) = connect_v5_opts(addr, "crash-sub", true, 300, None, None);
         subscribe_v5(&mut sub, 1, "crash/topic", 1);
@@ -1164,8 +1096,8 @@ fn run_sigkill_crash_recovery(mode: &str) {
     };
 
     let dir2 = {
-        let broker = Broker::spawn_with_args(dir.clone(), mode, true, true, 1, AUDIT);
-        let addr = broker.address;
+        let broker = spawn_broker_with_args(dir.clone(), mode, true, true, 1, AUDIT);
+        let addr = broker.addr;
         let (mut sub, present) = connect_v5_opts(addr, "crash-sub", false, 300, None, None);
         assert!(present, "session lost across SIGKILL in {mode}");
         let finished = broker.committed(1, "Finish");
@@ -1202,8 +1134,8 @@ fn run_sigkill_crash_recovery(mode: &str) {
     };
 
     {
-        let broker = Broker::spawn_in(dir2.clone(), mode, true, false, 2);
-        let addr = broker.address;
+        let broker = spawn_broker_in(dir2.clone(), mode, true, false, 2);
+        let addr = broker.addr;
         let (mut sub, present) = connect_v5_opts(addr, "crash-sub", false, 300, None, None);
         assert!(present, "session lost across cross-mode SIGKILL in {mode}");
 
@@ -1238,8 +1170,8 @@ fn sigkill_crash_and_recovery_log_and_durable() {
 #[test]
 fn a_start_gives_no_identifier_that_a_later_message_holds() {
     {
-        let broker = Broker::start("later-identifier", "durable");
-        let address = broker.address;
+        let broker = start_broker("later-identifier", "durable");
+        let address = broker.addr;
         let mut subscriber = connect_v5_opts(address, "absent", true, 300, Some(10), None).0;
         subscribe_v5(&mut subscriber, 1, "later", 1);
         let mut publisher = connect_v5(address, "publisher");
@@ -1268,9 +1200,9 @@ fn a_start_gives_no_identifier_that_a_later_message_holds() {
         assert_eq!(moved.unwrap(), 1);
         stored.close().unwrap();
 
-        let broker = Broker::spawn_in(directory, "durable", true, false, 1);
+        let broker = spawn_broker_in(directory, "durable", true, false, 1);
         let (mut subscriber, present) =
-            connect_v5_opts(broker.address, "absent", false, 300, None, None);
+            connect_v5_opts(broker.addr, "absent", false, 300, None, None);
         assert!(present);
         let mut got = Vec::new();
         while got.len() < 11 {
@@ -1290,8 +1222,8 @@ fn a_start_gives_no_identifier_that_a_later_message_holds() {
 fn receipt_collection_under_sustained_fanout() {
     // Sustained 1:8 fan-out of 1,200 QoS 1 publications across 3 delivery
     // receivers generate 9,600 completions and force receipt collection.
-    let broker = Broker::start("receipt-wrap", "log");
-    let addr = broker.address;
+    let broker = start_broker("receipt-wrap", "log");
+    let addr = broker.addr;
     let total = 1_200usize;
     let n_subs = 8usize;
 
@@ -1396,7 +1328,7 @@ fn qos1_write_emits_matching_frame_written() {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let broker = Broker::spawn_with_args(
+        let broker = spawn_broker_with_args(
             dir,
             "volatile",
             false,
@@ -1404,8 +1336,8 @@ fn qos1_write_emits_matching_frame_written() {
             0,
             &["--event-level", "audit"],
         );
-        let addr = broker.address;
-        let events_path = broker.directory.join("events-0.jsonl");
+        let addr = broker.addr;
+        let events_path = broker.dir().join("events-0.jsonl");
 
         let mut sub = connect_v5(addr, "fw-sub");
         subscribe_v5(&mut sub, 1, "audit/q1", 1);

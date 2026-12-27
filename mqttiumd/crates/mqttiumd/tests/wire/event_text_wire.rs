@@ -10,68 +10,52 @@
 //!   and an included file that is not UTF-8 under a long path.
 #![cfg(target_os = "linux")]
 use crate::journal;
+use crate::support::Broker;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-    dir: PathBuf,
+/// Starts the broker on `body` in `dir`, journalling to `events.jsonl`.
+fn start_broker(dir: &Path, body: &str) -> Broker {
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(
+        &conf,
+        format!("listener 0 127.0.0.1\nallow_anonymous true\nlog_dest file events.jsonl\n{body}"),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        .current_dir(dir)
+        .args(["-c", "mosquitto.conf"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mqttiumd");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line
+        .strip_prefix("mqttiumd ready ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|addr| addr.parse().ok());
+    let Some(addr) = addr else {
+        panic!("not ready ({:?}): {line:?}", child.wait());
+    };
+    Broker::new(child, addr).in_dir(dir.to_owned(), true)
 }
 
 impl Broker {
-    /// Starts the broker on `body` in `dir`, journalling to `events.jsonl`.
-    fn start(dir: &Path, body: &str) -> Self {
-        let conf = dir.join("mosquitto.conf");
-        std::fs::write(
-            &conf,
-            format!(
-                "listener 0 127.0.0.1\nallow_anonymous true\nlog_dest file events.jsonl\n{body}"
-            ),
-        )
-        .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .current_dir(dir)
-            .args(["-c", "mosquitto.conf"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|addr| addr.parse().ok());
-        let Some(addr) = addr else {
-            panic!("not ready ({:?}): {line:?}", child.wait());
-        };
-        Self {
-            child,
-            addr,
-            dir: dir.to_owned(),
-        }
-    }
-
-    fn signal(&self, signal: Signal) {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
-        nix::sys::signal::kill(pid, signal).unwrap();
-    }
-
     /// The `n`th record of `kind`, once written by a run still serving.
     fn record(&mut self, kind: &str, n: usize) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let text = journal::journal_file_text(self.dir.join("events.jsonl"));
+            let text = journal::journal_file_text(self.dir().join("events.jsonl"));
             let found = text
                 .lines()
                 .map(|line| {
@@ -92,18 +76,6 @@ impl Broker {
             assert!(Instant::now() < deadline, "no {kind} #{n}");
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    fn stop(mut self) {
-        self.signal(Signal::SIGTERM);
-        assert!(self.child.wait().unwrap().success(), "not a clean stop");
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -171,7 +143,7 @@ fn connect(addr: SocketAddr, id: &[u8], clean: bool) -> TcpStream {
 #[test]
 fn a_long_client_id_in_a_queue_record_does_not_end_the_run() {
     let dir = temp_dir("client");
-    let mut broker = Broker::start(&dir, "persistence false\nmax_queued_messages 1\n");
+    let mut broker = start_broker(&dir, "persistence false\nmax_queued_messages 1\n");
     let id = "\"".repeat(1_024);
     let mut subscriber = connect(broker.addr, id.as_bytes(), false);
     let mut body = vec![0, 1];
@@ -225,7 +197,7 @@ fn long_paths_in_the_startup_records_do_not_refuse_the_start() {
         assert_eq!(kept.chars().count(), 256, "{record}");
     };
     let long = long.display().to_string();
-    let mut broker = Broker::start(&dir, &body);
+    let mut broker = start_broker(&dir, &body);
     shortened(&mut broker, "mosquitto_db_found", "path", &long);
     let warning = broker.record("startup_warning", 1);
     assert_eq!(warning["details"]["shortened"], "warning", "{warning}");
@@ -233,7 +205,7 @@ fn long_paths_in_the_startup_records_do_not_refuse_the_start() {
     // A store file others may read is made private, and said to be.
     let store = Path::new(&long).join("mqttiumd.sqlite");
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let mut broker = Broker::start(&dir, &body);
+    let mut broker = start_broker(&dir, &body);
     shortened(&mut broker, "store_file_mode_tightened", "path", &long);
     broker.stop();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -245,7 +217,7 @@ fn long_paths_in_the_startup_records_do_not_refuse_the_start() {
 #[test]
 fn a_reload_refused_with_a_long_text_does_not_end_the_run() {
     let dir = temp_dir("reload");
-    let mut broker = Broker::start(&dir, "persistence false\n");
+    let mut broker = start_broker(&dir, "persistence false\n");
     let conf = dir.join("mosquitto.conf");
     let started = std::fs::read_to_string(&conf).unwrap();
     let included = long_directory(&dir);

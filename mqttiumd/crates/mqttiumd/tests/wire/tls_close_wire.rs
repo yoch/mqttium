@@ -7,153 +7,67 @@
 //! repository's demonstration PKI (`tests/pki/demo-pki.py`, which runs
 //! `openssl`).
 #![cfg(target_os = "linux")]
-use crate::journal;
 use crate::recorded;
+use crate::support::{Broker, broker_command, bytes_field, packet};
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-    dir: PathBuf,
+fn start_broker() -> Broker {
+    start_broker_with("")
+}
+
+/// `start`, with `conf` (lines of a configuration file, if any)
+/// given with `-c`.
+fn start_broker_with(conf: &str) -> Broker {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-tls-close-wire-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let pki = dir.join("pki");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
+    let made = Command::new("python3")
+        .arg(&script)
+        .arg(&pki)
+        .stdout(Stdio::null())
+        .status()
+        .expect("python3 runs the demonstration PKI");
+    assert!(made.success(), "credentials made");
+    let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+    if !conf.is_empty() {
+        let file = dir.join("bounds.conf");
+        std::fs::write(&file, conf).expect("configuration file");
+        command.arg("-c").arg(file);
+    }
+    command.args([
+        "--db",
+        dir.join("store.sqlite").to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--events",
+        dir.join("events.jsonl").to_str().unwrap(),
+        "--tls-cert",
+        pki.join("server.crt").to_str().unwrap(),
+        "--tls-key",
+        pki.join("server.key").to_str().unwrap(),
+        "--client-ca",
+        pki.join("ca.crt").to_str().unwrap(),
+        "--identities",
+        pki.join("identities.json").to_str().unwrap(),
+    ]);
+    Broker::start(&mut command).in_dir(dir, false)
 }
 
 impl Broker {
-    fn start() -> Self {
-        Self::start_with("")
-    }
-
-    /// `start`, with `conf` (lines of a configuration file, if any)
-    /// given with `-c`.
-    fn start_with(conf: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-tls-close-wire-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let pki = dir.join("pki");
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
-        let made = Command::new("python3")
-            .arg(&script)
-            .arg(&pki)
-            .stdout(Stdio::null())
-            .status()
-            .expect("python3 runs the demonstration PKI");
-        assert!(made.success(), "credentials made");
-        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
-        if !conf.is_empty() {
-            let file = dir.join("bounds.conf");
-            std::fs::write(&file, conf).expect("configuration file");
-            command.arg("-c").arg(file);
-        }
-        command.args([
-            "--db",
-            dir.join("store.sqlite").to_str().unwrap(),
-            "--listen",
-            "127.0.0.1:0",
-            "--events",
-            dir.join("events.jsonl").to_str().unwrap(),
-            "--tls-cert",
-            pki.join("server.crt").to_str().unwrap(),
-            "--tls-key",
-            pki.join("server.key").to_str().unwrap(),
-            "--client-ca",
-            pki.join("ca.crt").to_str().unwrap(),
-            "--identities",
-            pki.join("identities.json").to_str().unwrap(),
-        ]);
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        Self { child, addr, dir }
-    }
-
-    /// The close codes recorded so far, in order.
-    fn closed(&self) -> Vec<String> {
-        journal::journal_file_text(self.dir.join("events.jsonl"))
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["kind"] == "connection_closed")
-            .map(|event| event["details"]["code"].as_str().unwrap_or("").to_owned())
-            .collect()
-    }
-
-    /// The connections opened so far, in order.
-    fn opened(&self) -> Vec<String> {
-        self.events("connection_opened")
-            .into_iter()
-            .map(|event| event["connection"].as_str().unwrap_or("").to_owned())
-            .collect()
-    }
-
-    /// Waits for the close of `connection` and returns its code.
-    fn close_of(&self, connection: &str, limit: Duration) -> String {
-        let end = std::time::Instant::now() + limit;
-        loop {
-            if let Some(event) = self
-                .events("connection_closed")
-                .into_iter()
-                .find(|event| event["connection"].as_str() == Some(connection))
-            {
-                return event["details"]["code"].as_str().unwrap_or("").to_owned();
-            }
-            assert!(
-                std::time::Instant::now() < end,
-                "no close of connection {connection} within {limit:?}: {:?}",
-                self.closed()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    /// The events of kind `kind` recorded so far, in order.
-    fn events(&self, kind: &str) -> Vec<serde_json::Value> {
-        journal::journal_file_text(self.dir.join("events.jsonl"))
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["kind"] == kind)
-            .collect()
-    }
-
-    /// Waits for the `count`th close and returns its code.
-    fn nth_close(&self, count: usize, limit: Duration) -> String {
-        let end = std::time::Instant::now() + limit;
-        loop {
-            let closed = self.closed();
-            if closed.len() >= count {
-                return closed[count - 1].clone();
-            }
-            assert!(
-                std::time::Instant::now() < end,
-                "no close {count} within {limit:?}: {closed:?}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     /// A client with the dashboard's certificate, past its handshake.
     fn client(&self) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
         let socket = TcpStream::connect(self.addr).unwrap();
@@ -180,7 +94,7 @@ impl Broker {
     /// A TLS 1.3 client connection with the certificate `name`, before its
     /// handshake.
     fn connection(&self, name: &str) -> rustls::ClientConnection {
-        let pki = self.dir.join("pki");
+        let pki = self.dir().join("pki");
         let certs = |name: &str| {
             rustls_pemfile::certs(&mut std::io::Cursor::new(
                 std::fs::read(pki.join(name)).unwrap(),
@@ -206,7 +120,7 @@ impl Broker {
     }
 
     /// Stops the whole process (`-STOP`) or continues it (`-CONT`).
-    fn signal(&self, name: &str) {
+    fn send_signal(&self, name: &str) {
         let status = Command::new("kill")
             .args([name, &self.child.id().to_string()])
             .status()
@@ -240,26 +154,6 @@ impl Broker {
     }
 }
 
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn bytes_field(value: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
-}
-
-/// A packet whose remaining length is below 128.
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first, u8::try_from(body.len()).unwrap()];
-    out.extend_from_slice(body);
-    out
-}
-
 fn connect(client_id: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
     bytes_field(b"MQTT", &mut body);
@@ -282,16 +176,6 @@ type Client = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 fn send(client: &mut Client, bytes: &[u8]) {
     client.write_all(bytes).unwrap();
     client.flush().unwrap();
-}
-
-/// One packet whose remaining length is below 128: its first byte and body.
-fn read_packet(client: &mut Client) -> (u8, Vec<u8>) {
-    let mut header = [0u8; 2];
-    client.read_exact(&mut header).unwrap();
-    assert!(header[1] < 0x80, "a short packet: {header:02x?}");
-    let mut body = vec![0u8; usize::from(header[1])];
-    client.read_exact(&mut body).unwrap();
-    (header[0], body)
 }
 
 /// Whether `plaintext` is a sequence of whole MQTT packets whose last is
@@ -381,17 +265,17 @@ fn read_to_clean_end(client: &mut Client) -> Result<Vec<u8>, String> {
 /// keeps it open: either way the broker's close is clean.
 #[test]
 fn a_client_disconnect_ends_in_a_clean_tls_close() {
-    let broker = Broker::start();
+    let broker = start_broker();
     for half_close in [true, true, true, true, false, false] {
         let mut client = broker.client();
         send(&mut client, &connect(b"dashboard"));
-        let (first, body) = read_packet(&mut client);
+        let (first, body) = crate::support::read_short(&mut client);
         assert!(
             first == 0x20 && body[1] == 0,
             "CONNACK {first:02x} {body:02x?}"
         );
         send(&mut client, &subscribe(b"atelier/+/status"));
-        let (first, _) = read_packet(&mut client);
+        let (first, _) = crate::support::read_short(&mut client);
         assert_eq!(first, 0x90, "SUBACK");
         send(&mut client, &[0xe0, 0]);
         if half_close {
@@ -417,7 +301,7 @@ fn a_client_disconnect_ends_in_a_clean_tls_close() {
 /// before (`tls_eof`, `tls_close_notify`, `truncated_packet`).
 #[test]
 fn a_bare_end_is_answered_promptly_with_close_notify() {
-    let broker = Broker::start();
+    let broker = start_broker();
     for (n, (bytes, alert, code)) in [
         (&[][..], false, "tls_eof"),
         (&[][..], true, "tls_close_notify"),
@@ -428,7 +312,7 @@ fn a_bare_end_is_answered_promptly_with_close_notify() {
     {
         let mut client = broker.client();
         send(&mut client, &connect(b"dashboard"));
-        let (first, body) = read_packet(&mut client);
+        let (first, body) = crate::support::read_short(&mut client);
         assert!(
             first == 0x20 && body[1] == 0,
             "CONNACK {first:02x} {body:02x?}"
@@ -460,11 +344,11 @@ fn a_bare_end_is_answered_promptly_with_close_notify() {
 /// close keeps the refusal's code.
 #[test]
 fn a_refused_header_then_the_end_is_answered_with_disconnect_then_close_notify() {
-    let broker = Broker::start();
+    let broker = start_broker();
     for n in 1..=4 {
         let mut client = broker.client();
         send(&mut client, &connect(b"dashboard"));
-        let (first, body) = read_packet(&mut client);
+        let (first, body) = crate::support::read_short(&mut client);
         assert!(
             first == 0x20 && body[1] == 0,
             "CONNACK {first:02x} {body:02x?}"
@@ -493,7 +377,7 @@ fn a_refused_header_then_the_end_is_answered_with_disconnect_then_close_notify()
 #[test]
 fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_close_notify() {
     const BOUND: Duration = Duration::from_secs(3);
-    let broker = Broker::start();
+    let broker = start_broker();
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
     socket.connect(&broker.addr.into()).unwrap();
@@ -503,10 +387,10 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_clos
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     send(&mut subscriber, &connect(b"dashboard"));
-    let (first, _) = read_packet(&mut subscriber);
+    let (first, _) = crate::support::read_short(&mut subscriber);
     assert_eq!(first, 0x20, "CONNACK");
     send(&mut subscriber, &subscribe(b"atelier/+"));
-    let (first, body) = read_packet(&mut subscriber);
+    let (first, body) = crate::support::read_short(&mut subscriber);
     assert_eq!((first, body.last()), (0x90, Some(&1)), "SUBACK");
     let opened = recorded::recorded("the connections", || {
         Some(broker.opened()).filter(|opened| !opened.is_empty())
@@ -516,7 +400,7 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_clos
     let socket = TcpStream::connect(broker.addr).unwrap();
     let mut publisher = broker.client_on("sensor", socket);
     send(&mut publisher, &connect(b"capteur-1"));
-    let (first, _) = read_packet(&mut publisher);
+    let (first, _) = crate::support::read_short(&mut publisher);
     assert_eq!(first, 0x20, "CONNACK of the publisher");
     // Far beyond the socket buffers of both ends and the lane.
     let mut body = Vec::new();
@@ -567,11 +451,11 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_clos
 /// DISCONNECT, then close_notify, then the end of the stream.
 #[test]
 fn a_server_disconnect_is_followed_by_close_notify_then_the_end() {
-    let broker = Broker::start();
+    let broker = start_broker();
     let connected = || {
         let mut client = broker.client();
         send(&mut client, &connect(b"dashboard"));
-        let (first, body) = read_packet(&mut client);
+        let (first, body) = crate::support::read_short(&mut client);
         assert!(
             first == 0x20 && body[1] == 0,
             "CONNACK {first:02x} {body:02x?}"
@@ -588,17 +472,6 @@ fn a_server_disconnect_is_followed_by_close_notify_then_the_end() {
     assert_eq!(rest.get(..3), Some(&[0xe0, 2, 0x8e][..]), "{rest:02x?}");
 }
 
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
-}
-
 /// The client's last handshake flight, sent in time while the broker is
 /// stopped past the handshake bound (2 s), is read when the broker
 /// continues and completes the handshake: the bound is judged after what
@@ -610,7 +483,7 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
 #[test]
 fn a_handshake_flight_sent_during_a_broker_stall_completes_the_handshake() {
     const HANDSHAKE_BOUND: Duration = Duration::from_secs(2);
-    let broker = Broker::start_with(&format!(
+    let broker = start_broker_with(&format!(
         "allow_anonymous false\nmqttiumd_tls_handshake_timeout {}\nmqttiumd_connect_timeout 30\n",
         HANDSHAKE_BOUND.as_secs()
     ));
@@ -637,7 +510,7 @@ fn a_handshake_flight_sent_during_a_broker_stall_completes_the_handshake() {
         }
     }
     assert!(connection.wants_write(), "the client owes no flight");
-    broker.signal("-STOP");
+    broker.send_signal("-STOP");
     broker.wait_stopped();
     let stopped = std::time::Instant::now();
     while connection.wants_write() {
@@ -646,10 +519,10 @@ fn a_handshake_flight_sent_during_a_broker_stall_completes_the_handshake() {
     // Past the handshake bound, counted from the stop.
     std::thread::sleep(HANDSHAKE_BOUND + Duration::from_millis(400));
     assert!(stopped.elapsed() > HANDSHAKE_BOUND);
-    broker.signal("-CONT");
+    broker.send_signal("-CONT");
     let mut client = rustls::StreamOwned::new(connection, socket);
     send(&mut client, &connect(b"dashboard"));
-    let (first, body) = read_packet(&mut client);
+    let (first, body) = crate::support::read_short(&mut client);
     assert!(
         first == 0x20 && body.get(1) == Some(&0),
         "CONNACK {first:02x} {body:02x?}, closes {:?}",

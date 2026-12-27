@@ -5,55 +5,26 @@
 //! seconds.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::support::{Broker, read_packet};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-}
-
-impl Broker {
-    fn start(dir: &Path, extra: &str) -> Self {
-        let conf = dir.join("mosquitto.conf");
-        std::fs::write(
-            &conf,
-            format!(
-                "listener 0 127.0.0.1\nallow_anonymous true\npersistence false\nlog_dest file {}\n{extra}",
-                dir.join("events.jsonl").display()
-            ),
-        )
-        .unwrap();
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(["-c", conf.to_str().unwrap()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        Self { child, addr }
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+fn start_broker(dir: &Path, extra: &str) -> Broker {
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "listener 0 127.0.0.1\nallow_anonymous true\npersistence false\nlog_dest file {}\n{extra}",
+            dir.join("events.jsonl").display()
+        ),
+    )
+    .unwrap();
+    Broker::start(
+        std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["-c", conf.to_str().unwrap()]),
+    )
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -64,24 +35,6 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first)?;
-    let (mut len, mut mult) = (0usize, 1usize);
-    loop {
-        let mut b = [0u8; 1];
-        stream.read_exact(&mut b)?;
-        len += usize::from(b[0] & 0x7f) * mult;
-        mult *= 128;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body)?;
-    Ok((first[0], body))
 }
 
 fn text(value: &[u8], out: &mut Vec<u8>) {
@@ -219,7 +172,7 @@ fn closed_within(stream: &mut TcpStream, within: Duration) -> Option<Duration> {
 #[test]
 fn persistent_client_expiration_ends_sessions_after_the_configured_time() {
     let dir = temp_dir("expiration");
-    let broker = Broker::start(&dir, "persistent_client_expiration 1s\n");
+    let broker = start_broker(&dir, "persistent_client_expiration 1s\n");
     let v311 = Connect::new(b"pce-311", false);
     let v5 = Connect {
         expiry: Some(100),
@@ -278,7 +231,7 @@ fn persistent_client_expiration_ends_sessions_after_the_configured_time() {
 #[test]
 fn max_keepalive_announces_and_refuses_as_mosquitto() {
     let dir = temp_dir("keepalive");
-    let broker = Broker::start(&dir, "max_keepalive 1\n");
+    let broker = start_broker(&dir, "max_keepalive 1\n");
     let mut silent = Vec::new();
     for asked in [60, 0] {
         let id = format!("ka5-{asked}");

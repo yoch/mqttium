@@ -24,13 +24,12 @@
 //! A kill of the process says nothing about a power loss or about `fsync`:
 //! what was written survives in the page cache.
 #![cfg(target_os = "linux")]
-use crate::journal;
+use crate::support::{Broker, broker_command, packet, read_packet as read_frame};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -88,25 +87,7 @@ impl Case {
                 .arg(&control)
                 .args(["--test-pause", &pauses.join(",")]);
         }
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.trim_end_matches(',').parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line of {label}: {line:?}"));
-        Broker {
-            child: Some(child),
-            address,
-            events,
-        }
+        Broker::start_list(&mut command).with_events(events)
     }
 }
 
@@ -116,21 +97,7 @@ impl Drop for Case {
     }
 }
 
-struct Broker {
-    child: Option<Child>,
-    address: SocketAddr,
-    events: PathBuf,
-}
-
 impl Broker {
-    fn events(&self, kind: &str) -> Vec<serde_json::Value> {
-        journal::journal_file_text(&self.events)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["kind"] == kind)
-            .collect()
-    }
-
     /// Waits until the writer is held at `point`.
     #[cfg(feature = "test-hooks")]
     fn held_at(&self, point: &str) {
@@ -148,22 +115,6 @@ impl Broker {
         }
     }
 
-    /// SIGINT: the executable drains its writer and exits with status 0.
-    fn stop(mut self) {
-        let mut child = self.child.take().unwrap();
-        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "graceful stop failed: {status}");
-                return;
-            }
-            assert!(Instant::now() < deadline, "the broker did not stop");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     /// Waits until the runtime has written that a session was closed: the
     /// store has answered the end of the session.
     fn session_closed(&self) {
@@ -177,72 +128,11 @@ impl Broker {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-
-    /// SIGKILL, and the proof that the process ended by that signal.
-    fn kill(mut self) {
-        let mut child = self.child.take().unwrap();
-        child.kill().unwrap();
-        let status = child.wait().unwrap();
-        assert_eq!(
-            status.signal(),
-            Some(9),
-            "the broker was not killed: {status}"
-        );
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn remaining_length(mut length: usize, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (length % 128) as u8;
-        length /= 128;
-        if length > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if length == 0 {
-            break;
-        }
-    }
-}
-
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    remaining_length(body.len(), &mut out);
-    out.extend_from_slice(body);
-    out
 }
 
 fn text(value: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
     out.extend_from_slice(value);
-}
-
-fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first)?;
-    let mut length = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut byte = [0u8; 1];
-        stream.read_exact(&mut byte)?;
-        length |= usize::from(byte[0] & 0x7f) << shift;
-        if byte[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body)?;
-    Ok((first[0], body))
 }
 
 /// An MQTT 5 client that keeps its session for `EXPIRY` seconds (Clean
@@ -338,24 +228,24 @@ const DURABLE: &[&str] = &[];
 /// the `cut` run installs it.
 fn setup(case: &Case, mode: &[&str]) {
     let broker = case.run("setup", mode, &[]);
-    let (mut monitor, present) = connect(broker.address, MONITOR, false);
+    let (mut monitor, present) = connect(broker.addr, MONITOR, false);
     assert!(!present);
     subscribe(&mut monitor, STATUS);
     detach(monitor);
     for client_id in [TARGET, WITNESS] {
-        let (mut client, present) = connect(broker.address, client_id, false);
+        let (mut client, present) = connect(broker.addr, client_id, false);
         assert!(!present, "{client_id}");
         subscribe(&mut client, &format!("durability/command/{client_id}"));
         detach(client);
     }
-    broker.stop();
+    broker.interrupt(WAIT);
 }
 
 /// `cut`, first half: the target resumes its session, with its Will when
 /// asked, and ends it with DISCONNECT 0x00 and Session Expiry Interval 0.
 /// Returns whether it read the end of its stream.
 fn end_the_session(broker: &Broker, will: bool) -> bool {
-    let (mut target, present) = connect(broker.address, TARGET, will);
+    let (mut target, present) = connect(broker.addr, TARGET, will);
     assert!(present, "the session of the setup run was not resumed");
     target
         .write_all(&packet(0xe0, &[0, 5, 0x11, 0, 0, 0, 0]))
@@ -366,7 +256,7 @@ fn end_the_session(broker: &Broker, will: bool) -> bool {
 /// `restart`: what the clients see on the same store.
 fn restart(case: &Case, mode: &[&str], client_saw_end_of_stream: bool) -> Observed {
     let broker = case.run("restart", mode, &[]);
-    let (mut monitor, present) = connect(broker.address, MONITOR, false);
+    let (mut monitor, present) = connect(broker.addr, MONITOR, false);
     assert!(present, "the monitor lost its session");
     // A pending Will is admitted after the recovery: give it its time, and
     // read no absence from a shorter wait.
@@ -391,8 +281,8 @@ fn restart(case: &Case, mode: &[&str], client_saw_end_of_stream: bool) -> Observ
             false
         }
     };
-    let (_target, ended_session_present) = connect(broker.address, TARGET, false);
-    let (_witness, witness_session_present) = connect(broker.address, WITNESS, false);
+    let (_target, ended_session_present) = connect(broker.addr, TARGET, false);
+    let (_witness, witness_session_present) = connect(broker.addr, WITNESS, false);
     let observed = Observed {
         client_saw_end_of_stream,
         ended_session_present,
@@ -400,7 +290,7 @@ fn restart(case: &Case, mode: &[&str], client_saw_end_of_stream: bool) -> Observ
         monitor_received_will,
     };
     drop((_target, _witness, monitor));
-    broker.stop();
+    broker.interrupt(WAIT);
     observed
 }
 
@@ -413,7 +303,7 @@ fn a_graceful_stop_keeps_the_session_ended_and_the_will_cancelled() {
     setup(&case, DURABLE);
     let broker = case.run("cut", DURABLE, &[]);
     let saw_end = end_the_session(&broker, true);
-    broker.stop();
+    broker.interrupt(WAIT);
     let store = SqliteStore::inspect(&case.store()).unwrap();
     assert_eq!(
         store.sessions.len(),
@@ -493,7 +383,7 @@ fn a_kill_with_a_client_connected_publishes_its_will_after_the_restart() {
     let case = Case::new("will-connected");
     setup(&case, DURABLE);
     let broker = case.run("cut", DURABLE, &[]);
-    let (target, present) = connect(broker.address, TARGET, true);
+    let (target, present) = connect(broker.addr, TARGET, true);
     assert!(present);
     broker.kill();
     drop(target);
@@ -526,7 +416,7 @@ fn queued_messages_survive_a_kill_with_one_delivery_in_flight() {
     let case = Case::new("queued");
     setup(&case, DURABLE);
     let broker = case.run("cut", DURABLE, &[]);
-    let (mut publisher, _) = connect(broker.address, "durability-publisher", false);
+    let (mut publisher, _) = connect(broker.addr, "durability-publisher", false);
     for id in 1..=3u8 {
         let mut body = Vec::new();
         text(STATUS.as_bytes(), &mut body);
@@ -536,14 +426,14 @@ fn queued_messages_survive_a_kill_with_one_delivery_in_flight() {
         let (first, puback) = read_frame(&mut publisher).unwrap();
         assert_eq!((first, &puback[..2]), (0x40, &[0, id][..]));
     }
-    let (mut monitor, present) = connect(broker.address, MONITOR, false);
+    let (mut monitor, present) = connect(broker.addr, MONITOR, false);
     assert!(present);
     assert_eq!(delivery(&mut monitor), (false, b"queued-1".to_vec()));
     broker.kill();
     drop((monitor, publisher));
 
     let broker = case.run("restart", DURABLE, &[]);
-    let (mut monitor, present) = connect(broker.address, MONITOR, false);
+    let (mut monitor, present) = connect(broker.addr, MONITOR, false);
     assert!(present);
     assert_eq!(delivery(&mut monitor), (true, b"queued-1".to_vec()));
     // The broker may have sent the two others before it was killed: they
@@ -551,7 +441,7 @@ fn queued_messages_survive_a_kill_with_one_delivery_in_flight() {
     assert_eq!(delivery(&mut monitor).1, b"queued-2");
     assert_eq!(delivery(&mut monitor).1, b"queued-3");
     drop(monitor);
-    broker.stop();
+    broker.interrupt(WAIT);
 }
 
 #[cfg(feature = "test-hooks")]
@@ -658,6 +548,7 @@ mod secure {
     use super::*;
 
     fn run(suite: &str) {
+        let _load = crate::support::recovery_test();
         let case = Case::new(suite);
         let result = Command::new("python3")
             .args(["-I", "-B"])
@@ -718,15 +609,4 @@ mod secure {
     fn takeover_with_a_partially_written_tls_record() {
         run("takeover");
     }
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }

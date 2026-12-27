@@ -6,10 +6,10 @@
 //! at level 4, with the repository's demonstration PKI.
 #![cfg(target_os = "linux")]
 use crate::journal;
+use crate::support::{Broker, broker_command, bytes_field, packet};
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -19,99 +19,40 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 const V311: u8 = 4;
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-    dir: PathBuf,
-}
-
-impl Broker {
-    fn start() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-prefix-policy-wire-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let pki = dir.join("pki");
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
-        let made = Command::new("python3")
-            .arg(&script)
-            .arg(&pki)
-            .stdout(Stdio::null())
-            .status()
-            .expect("python3 runs the demonstration PKI");
-        assert!(made.success(), "conformance-guard: credentials-made");
-        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
-        command.args([
-            "--db",
-            dir.join("store.sqlite").to_str().unwrap(),
-            "--listen",
-            "127.0.0.1:0",
-            "--events",
-            dir.join("events.jsonl").to_str().unwrap(),
-            "--tls-cert",
-            pki.join("server.crt").to_str().unwrap(),
-            "--tls-key",
-            pki.join("server.key").to_str().unwrap(),
-            "--client-ca",
-            pki.join("ca.crt").to_str().unwrap(),
-            "--identities",
-            pki.join("identities.json").to_str().unwrap(),
-        ]);
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        Self { child, addr, dir }
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn varint(mut n: usize, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (n % 128) as u8;
-        n /= 128;
-        if n > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if n == 0 {
-            return;
-        }
-    }
-}
-
-fn bytes_field(value: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
-}
-
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    varint(body.len(), &mut out);
-    out.extend_from_slice(body);
-    out
+fn start_broker() -> Broker {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-prefix-policy-wire-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let pki = dir.join("pki");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
+    let made = Command::new("python3")
+        .arg(&script)
+        .arg(&pki)
+        .stdout(Stdio::null())
+        .status()
+        .expect("python3 runs the demonstration PKI");
+    assert!(made.success(), "conformance-guard: credentials-made");
+    let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+    command.args([
+        "--db",
+        dir.join("store.sqlite").to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--events",
+        dir.join("events.jsonl").to_str().unwrap(),
+        "--tls-cert",
+        pki.join("server.crt").to_str().unwrap(),
+        "--tls-key",
+        pki.join("server.key").to_str().unwrap(),
+        "--client-ca",
+        pki.join("ca.crt").to_str().unwrap(),
+        "--identities",
+        pki.join("identities.json").to_str().unwrap(),
+    ]);
+    Broker::start(&mut command).in_dir(dir, false)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,7 +76,7 @@ struct Client {
 
 impl Client {
     fn open(broker: &Broker, name: &str) -> Self {
-        let pki = broker.dir.join("pki");
+        let pki = broker.dir().join("pki");
         let mut child = Command::new("openssl")
             .args(["s_client", "-quiet", "-nocommands", "-tls1_3", "-connect"])
             .arg(broker.addr.to_string())
@@ -278,7 +219,7 @@ fn publish(topic: &[u8], qos: u8, packet_id: u16) -> Vec<u8> {
 #[test]
 fn a_denied_publish_behind_a_waiting_publication_decides_the_close_before_the_disconnect() {
     const GRANTED: &[u8] = b"atelier/capteur-1";
-    let broker = Broker::start();
+    let broker = start_broker();
     let mut client = Client::open(&broker, "sensor");
     client.send(&connect_with_will(b"capteur-1", GRANTED));
     let first = client.read();
@@ -302,7 +243,7 @@ fn a_denied_publish_behind_a_waiting_publication_decides_the_close_before_the_di
     drop(client);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let code = loop {
-        let events = journal::journal_file_text(broker.dir.join("events.jsonl"));
+        let events = journal::journal_file_text(broker.dir().join("events.jsonl"));
         let closes: Vec<String> = events
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -326,7 +267,7 @@ fn a_denied_publish_behind_a_waiting_publication_decides_the_close_before_the_di
 /// itself decides; either way the close is the refusal.)
 #[test]
 fn a_denied_publish_held_behind_a_pending_open_decides_the_close_before_the_disconnect() {
-    let broker = Broker::start();
+    let broker = start_broker();
     let mut client = Client::open(&broker, "sensor");
     let mut burst = connect_with_will(b"capteur-1", b"atelier/capteur-1");
     burst.extend_from_slice(&publish(b"not/granted", 0, 0));
@@ -334,7 +275,7 @@ fn a_denied_publish_held_behind_a_pending_open_decides_the_close_before_the_disc
     client.send(&burst);
     // The end follows as soon as the broker has read the CONNECT.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !journal::journal_file_text(broker.dir.join("events.jsonl"))
+    while !journal::journal_file_text(broker.dir().join("events.jsonl"))
         .contains("\"connect_validated\"")
     {
         assert!(std::time::Instant::now() < deadline, "no CONNECT read");
@@ -342,7 +283,7 @@ fn a_denied_publish_held_behind_a_pending_open_decides_the_close_before_the_disc
     }
     drop(client);
     let code = loop {
-        let events = journal::journal_file_text(broker.dir.join("events.jsonl"));
+        let events = journal::journal_file_text(broker.dir().join("events.jsonl"));
         let closes: Vec<String> = events
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -356,12 +297,4 @@ fn a_denied_publish_held_behind_a_pending_open_decides_the_close_before_the_disc
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(code, "not_authorized");
-}
-
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }

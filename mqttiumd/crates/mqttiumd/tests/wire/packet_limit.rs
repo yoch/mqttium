@@ -13,12 +13,11 @@
 //! client written here, at QoS 1 and at QoS 2, and reads the broker's event
 //! file and its store beside the wire.
 #![cfg(target_os = "linux")]
-use crate::journal;
+use crate::support::{Broker, broker_command, packet, text};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -28,40 +27,34 @@ const SMALL_LIMIT: u32 = 64;
 const LARGE_LIMIT: u32 = 1024;
 const WAIT: Duration = Duration::from_secs(10);
 
-struct Broker {
-    child: Child,
-    address: SocketAddr,
-    directory: PathBuf,
+/// Every event is written: `delivery_discarded` is only counted at the
+/// default level of the executable.
+fn start_broker(name: &str) -> Broker {
+    start_broker_with(name, &[], "")
 }
 
-impl Broker {
-    /// Every event is written: `delivery_discarded` is only counted at the
-    /// default level of the executable.
-    fn start(name: &str) -> Self {
-        Self::start_with(name, &[], "")
+/// With these arguments, and these directives in a configuration file.
+fn start_broker_with(name: &str, args: &[&str], directives: &str) -> Broker {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "mqttiumd-packet-limit-{name}-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    // Another executable can be measured with the same test.
+    let binary = std::env::var_os("MQTTIUMD_TEST_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_mqttiumd")));
+    let mut command = broker_command(binary);
+    if !directives.is_empty() {
+        let file = directory.join("broker.conf");
+        std::fs::write(&file, directives).unwrap();
+        command.arg("-c").arg(file);
     }
-
-    /// With these arguments, and these directives in a configuration file.
-    fn start_with(name: &str, args: &[&str], directives: &str) -> Self {
-        static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-packet-limit-{name}-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        // Another executable can be measured with the same test.
-        let binary = std::env::var_os("MQTTIUMD_TEST_BINARY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_mqttiumd")));
-        let mut command = broker_command(binary);
-        if !directives.is_empty() {
-            let file = directory.join("broker.conf");
-            std::fs::write(&file, directives).unwrap();
-            command.arg("-c").arg(file);
-        }
-        let mut child = command
+    Broker::start(
+        command
             .arg("--db")
             .arg(directory.join("store.sqlite"))
             .arg("--listen")
@@ -69,41 +62,16 @@ impl Broker {
             .arg("--events")
             .arg(directory.join("events.jsonl"))
             .args(["--event-level", "audit"])
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
-        Self {
-            child,
-            address,
-            directory,
-        }
-    }
+            .args(args),
+    )
+    .in_dir(directory, false)
+}
 
-    /// The events of one kind the broker has written so far.
-    fn events(&self, kind: &str) -> Vec<serde_json::Value> {
-        journal::journal_file_text(self.directory.join("events.jsonl"))
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["kind"] == kind)
-            .collect()
-    }
-
+impl Broker {
     /// The deliveries the store still owes and the claims it holds on them.
     fn owed(&self) -> (usize, usize) {
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&self.directory.join("store.sqlite"))
-                .unwrap();
+            mqttiumd_store_sqlite::SqliteStore::inspect(&self.dir().join("store.sqlite")).unwrap();
         (state.obligations.len(), state.outbound.len())
     }
 
@@ -115,40 +83,6 @@ impl Broker {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
-}
-
-fn remaining_length(mut length: usize, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (length % 128) as u8;
-        length /= 128;
-        if length > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if length == 0 {
-            break;
-        }
-    }
-}
-
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    remaining_length(body.len(), &mut out);
-    out.extend_from_slice(body);
-    out
-}
-
-fn text(value: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
-    out.extend_from_slice(value.as_bytes());
 }
 
 /// One packet as it came: its first byte, its body, and the bytes it took
@@ -311,12 +245,12 @@ fn answers_ping_next(stream: &mut TcpStream, what: &str) {
 }
 
 fn discarded_story(qos: u8) {
-    let broker = Broker::start(&format!("packet-limit-qos{qos}"));
+    let broker = start_broker(&format!("packet-limit-qos{qos}"));
     let subscriber_id = format!("small-subscriber-qos{qos}");
-    let (mut subscriber, present) = connect(broker.address, &subscriber_id, Some(SMALL_LIMIT));
+    let (mut subscriber, present) = connect(broker.addr, &subscriber_id, Some(SMALL_LIMIT));
     assert!(!present, "a new session");
     subscribe(&mut subscriber, qos);
-    let (mut publisher, _) = connect(broker.address, &format!("large-publisher-qos{qos}"), None);
+    let (mut publisher, _) = connect(broker.addr, &format!("large-publisher-qos{qos}"), None);
 
     // 114 bytes on the wire for a client that accepts 64.
     let large = [b'x'; 100];
@@ -363,7 +297,7 @@ fn discarded_story(qos: u8) {
         rest.is_empty(),
         "nothing follows the DISCONNECT, got {rest:?}"
     );
-    let (mut resumed, present) = connect(broker.address, &subscriber_id, Some(LARGE_LIMIT));
+    let (mut resumed, present) = connect(broker.addr, &subscriber_id, Some(LARGE_LIMIT));
     assert!(present, "Session Present 1");
     assert!(publish_packet(qos, 1, &large).len() <= LARGE_LIMIT as usize);
     answers_ping_next(&mut resumed, "after the session resumed");
@@ -416,7 +350,7 @@ fn a_packet_announced_and_not_sent_costs_no_memory() {
     const MOST_KIB: usize = 16;
     // A build with test hooks accepts 16 connections unless told, and a
     // loaded machine can take longer than the 3 s a CONNECT has.
-    let broker = Broker::start_with(
+    let broker = start_broker_with(
         "announced",
         &["--max-connections", "256"],
         "mqttiumd_connect_timeout 60\nmqttiumd_partial_packet_timeout 60\n",
@@ -425,9 +359,9 @@ fn a_packet_announced_and_not_sent_costs_no_memory() {
         let mut clients: Vec<TcpStream> = (0..CLIENTS)
             .map(|index| {
                 if connected {
-                    connect(broker.address, &format!("announcer-{index}"), None).0
+                    connect(broker.addr, &format!("announcer-{index}"), None).0
                 } else {
-                    TcpStream::connect(broker.address).unwrap()
+                    TcpStream::connect(broker.addr).unwrap()
                 }
             })
             .collect();
@@ -435,7 +369,7 @@ fn a_packet_announced_and_not_sent_costs_no_memory() {
         std::thread::sleep(Duration::from_millis(300));
         let before = resident(&broker);
         let mut begun = vec![if connected { 0x30 } else { 0x10 }];
-        remaining_length(1 << 20, &mut begun);
+        crate::support::varint(1 << 20, &mut begun);
         begun.extend_from_slice(&[0, 4, b'M', b'Q', b'T', b'T', 5, 2, 0, 60]);
         for client in &mut clients {
             client.write_all(&begun).unwrap();
@@ -462,15 +396,4 @@ fn a_packet_announced_and_not_sent_costs_no_memory() {
             "{each} KiB held for each client, connected: {connected}"
         );
     }
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }

@@ -19,11 +19,12 @@
 #![cfg(target_os = "linux")]
 use crate::journal;
 use crate::recorded;
+use crate::support::{Broker, Client, text};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// The clock of the second start of a scenario.
@@ -162,11 +163,8 @@ impl Store {
             .strip_prefix("mqttiumd ready ")
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|text| text.parse().ok());
-        let broker = Broker {
-            child: Some(child),
-            addr: addr.unwrap_or_else(|| ([127, 0, 0, 1], 0).into()),
-            events,
-        };
+        let broker = Broker::new(child, addr.unwrap_or_else(|| ([127, 0, 0, 1], 0).into()))
+            .with_events(events);
         assert!(addr.is_some(), "unexpected readiness line: {line:?}");
         broker
     }
@@ -201,22 +199,7 @@ impl Drop for Store {
     }
 }
 
-struct Broker {
-    child: Option<Child>,
-    addr: SocketAddr,
-    events: PathBuf,
-}
-
 impl Broker {
-    /// A clean stop (SIGTERM), which must succeed.
-    fn stop(mut self) {
-        let mut child = self.child.take().expect("a running broker");
-        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
-        let status = child.wait().unwrap();
-        assert!(status.success(), "clean stop: {status}");
-    }
-
     /// `details.<field>` of this run's `session_clock_anchor` event. The
     /// journal is written anew by each run.
     fn clock(&self, field: &str) -> String {
@@ -241,20 +224,6 @@ impl Broker {
     }
 }
 
-impl Drop for Broker {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn text(value: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value.as_bytes());
-}
-
 /// Every packet written here has less than 128 bytes.
 fn packet(first: u8, body: &[u8]) -> Vec<u8> {
     let length = u8::try_from(body.len()).unwrap();
@@ -273,14 +242,9 @@ struct Publish {
     read: Instant,
 }
 
-struct Client {
-    stream: TcpStream,
-    session_present: bool,
-}
-
 impl Client {
     /// Clean Start 0 with this Session Expiry Interval, in seconds.
-    fn connect(addr: SocketAddr, id: &str, expiry: u32) -> Self {
+    fn connect_expiry(addr: SocketAddr, id: &str, expiry: u32) -> Self {
         Self::with_window(addr, id, expiry, u16::MAX)
     }
 
@@ -299,6 +263,7 @@ impl Client {
         text(id, &mut body);
         let mut client = Self {
             stream,
+            level: 5,
             session_present: false,
         };
         client.send(&packet(0x10, &body));
@@ -308,37 +273,15 @@ impl Client {
         client
     }
 
-    fn send(&mut self, bytes: &[u8]) {
-        self.stream.write_all(bytes).unwrap();
-    }
-
-    fn read(&mut self) -> (u8, Vec<u8>) {
-        let mut byte = [0u8; 1];
-        self.stream.read_exact(&mut byte).expect("packet type");
-        let first = byte[0];
-        let (mut length, mut shift) = (0usize, 0);
-        loop {
-            self.stream.read_exact(&mut byte).expect("packet length");
-            length |= usize::from(byte[0] & 0x7f) << shift;
-            shift += 7;
-            if byte[0] & 0x80 == 0 {
-                break;
-            }
-        }
-        let mut body = vec![0u8; length];
-        self.stream.read_exact(&mut body).expect("packet body");
-        (first, body)
-    }
-
     /// Ends the connection with DISCONNECT 0x00; returns once the broker
     /// has closed it.
-    fn disconnect(mut self) {
+    fn disconnect_expiry(mut self) {
         self.send(&[0xe0, 0]);
         let mut rest = Vec::new();
         self.stream.read_to_end(&mut rest).expect("end of stream");
     }
 
-    fn subscribe(&mut self, filter: &str) {
+    fn subscribe_expiry(&mut self, filter: &str) {
         let mut body = vec![0, 1, 0];
         text(filter, &mut body);
         body.push(2);
@@ -349,7 +292,14 @@ impl Client {
 
     /// Publishes and completes the exchange. `expiry`: the Message Expiry
     /// Interval, in seconds.
-    fn publish(&mut self, topic: &str, payload: &str, qos: u8, retain: bool, expiry: Option<u32>) {
+    fn publish_expiry(
+        &mut self,
+        topic: &str,
+        payload: &str,
+        qos: u8,
+        retain: bool,
+        expiry: Option<u32>,
+    ) {
         let mut body = Vec::new();
         text(topic, &mut body);
         body.extend_from_slice(&[0, 9]);
@@ -375,7 +325,7 @@ impl Client {
     }
 
     /// The next PUBLISH; it is not acknowledged.
-    fn next_publish(&mut self) -> Publish {
+    fn next_publish_expiry(&mut self) -> Publish {
         let (first, body) = self.read();
         let read = Instant::now();
         assert_eq!(first & 0xf0, 0x30, "a PUBLISH: {first:#04x} {body:02x?}");
@@ -407,7 +357,7 @@ impl Client {
     fn publishes_before(&mut self, last: &str) -> Vec<Publish> {
         let mut received = Vec::new();
         loop {
-            let publish = self.next_publish();
+            let publish = self.next_publish_expiry();
             if publish.payload == last {
                 received.sort_by(|a: &Publish, b| a.payload.cmp(&b.payload));
                 return received;
@@ -468,12 +418,12 @@ fn the_origin_of_the_clock_tells_a_restart_of_the_broker_from_one_of_the_machine
 fn a_session_ends_while_the_broker_is_stopped() {
     in_every_mode("ended", |store| {
         let broker = store.start();
-        Client::connect(broker.addr, "ended", 4).disconnect();
+        Client::connect_expiry(broker.addr, "ended", 4).disconnect_expiry();
         let closed = Instant::now();
         broker.stop();
         sleep_until(closed + Duration::from_secs(5));
         let broker = store.start();
-        let client = Client::connect(broker.addr, "ended", 4);
+        let client = Client::connect_expiry(broker.addr, "ended", 4);
         assert!(
             !client.session_present,
             "a session of 4 s resumed {:?} after its connection ended",
@@ -491,23 +441,23 @@ fn a_session_keeps_what_is_left_after_a_stop() {
     in_every_mode("left", |store| {
         const EXPIRY: Duration = Duration::from_secs(9);
         let broker = store.start();
-        let kept = Client::connect(broker.addr, "kept", 9);
-        let ended = Client::connect(broker.addr, "ended", 9);
+        let kept = Client::connect_expiry(broker.addr, "kept", 9);
+        let ended = Client::connect_expiry(broker.addr, "ended", 9);
         let closing = Instant::now();
-        kept.disconnect();
-        ended.disconnect();
+        kept.disconnect_expiry();
+        ended.disconnect_expiry();
         let closed = Instant::now();
         broker.stop();
         sleep_until(closed + Duration::from_secs(4));
         let broker = store.start();
-        let client = Client::connect(broker.addr, "kept", 9);
+        let client = Client::connect_expiry(broker.addr, "kept", 9);
         let elapsed = closing.elapsed();
         assert!(
             client.session_present || elapsed >= EXPIRY,
             "a session of {EXPIRY:?} was gone {elapsed:?} after its connection ended"
         );
         sleep_until(closed + EXPIRY + Duration::from_secs(1));
-        let client = Client::connect(broker.addr, "ended", 9);
+        let client = Client::connect_expiry(broker.addr, "ended", 9);
         assert!(
             !client.session_present,
             "a session of {EXPIRY:?} resumed {:?} after its connection ended",
@@ -524,21 +474,21 @@ fn a_session_keeps_what_is_left_after_a_stop() {
 fn a_held_message_is_delivered_with_what_is_left() {
     in_every_mode("held", |store| {
         let broker = store.start();
-        let mut away = Client::connect(broker.addr, "away", 300);
-        away.subscribe("held/#");
-        away.disconnect();
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        let mut away = Client::connect_expiry(broker.addr, "away", 300);
+        away.subscribe_expiry("held/#");
+        away.disconnect_expiry();
+        let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
         let published = Instant::now();
-        publisher.publish("held/a", "a: QoS 1, 60 s", 1, false, Some(60));
-        publisher.publish("held/b", "b: QoS 2, 60 s", 2, false, Some(60));
-        publisher.publish("held/c", "c: QoS 1, 2 s", 1, false, Some(2));
-        publisher.publish("held/d", "d: QoS 1, for ever", 1, false, None);
+        publisher.publish_expiry("held/a", "a: QoS 1, 60 s", 1, false, Some(60));
+        publisher.publish_expiry("held/b", "b: QoS 2, 60 s", 2, false, Some(60));
+        publisher.publish_expiry("held/c", "c: QoS 1, 2 s", 1, false, Some(2));
+        publisher.publish_expiry("held/d", "d: QoS 1, for ever", 1, false, None);
         let broker = restart(store, broker, STOPPED);
 
-        let mut back = Client::connect(broker.addr, "away", 300);
+        let mut back = Client::connect_expiry(broker.addr, "away", 300);
         assert!(back.session_present);
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
-        publisher.publish("held/z", "last", 1, false, None);
+        let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
+        publisher.publish_expiry("held/z", "last", 1, false, None);
         let received = back.publishes_before("last");
         assert_eq!(
             payloads(&received),
@@ -558,21 +508,24 @@ fn a_held_message_is_delivered_with_what_is_left() {
 fn an_unacknowledged_message_is_sent_again_with_what_is_left() {
     in_every_mode("unacknowledged", |store| {
         let broker = store.start();
-        let mut subscriber = Client::connect(broker.addr, "subscriber", 300);
-        subscriber.subscribe("sent/#");
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        let mut subscriber = Client::connect_expiry(broker.addr, "subscriber", 300);
+        subscriber.subscribe_expiry("sent/#");
+        let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
         let published = Instant::now();
-        publisher.publish("sent/a", "a: QoS 1", 1, false, Some(60));
-        publisher.publish("sent/b", "b: QoS 2", 2, false, Some(60));
-        let mut sent = [subscriber.next_publish(), subscriber.next_publish()];
+        publisher.publish_expiry("sent/a", "a: QoS 1", 1, false, Some(60));
+        publisher.publish_expiry("sent/b", "b: QoS 2", 2, false, Some(60));
+        let mut sent = [
+            subscriber.next_publish_expiry(),
+            subscriber.next_publish_expiry(),
+        ];
         sent.sort_by(|a, b| a.payload.cmp(&b.payload));
-        subscriber.disconnect();
+        subscriber.disconnect_expiry();
         let broker = restart(store, broker, STOPPED);
 
-        let mut subscriber = Client::connect(broker.addr, "subscriber", 300);
+        let mut subscriber = Client::connect_expiry(broker.addr, "subscriber", 300);
         assert!(subscriber.session_present);
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
-        publisher.publish("sent/z", "last", 1, false, None);
+        let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
+        publisher.publish_expiry("sent/z", "last", 1, false, None);
         let again = subscriber.publishes_before("last");
         assert_eq!(payloads(&again), payloads(&sent));
         for (again, sent) in again.iter().zip(&sent) {
@@ -593,29 +546,29 @@ fn what_waits_behind_a_full_window_ends_with_its_interval() {
         let broker = store.start();
         // They come while one client is there, and before the other comes back.
         let mut there = Client::with_window(broker.addr, "there", 300, 1);
-        there.subscribe("window/#");
-        let mut away = Client::connect(broker.addr, "away", 300);
-        away.subscribe("window/#");
-        away.disconnect();
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        there.subscribe_expiry("window/#");
+        let mut away = Client::connect_expiry(broker.addr, "away", 300);
+        away.subscribe_expiry("window/#");
+        away.disconnect_expiry();
+        let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
         for number in 1..=4 {
-            publisher.publish("window/a", &number.to_string(), 1, false, Some(INTERVAL));
+            publisher.publish_expiry("window/a", &number.to_string(), 1, false, Some(INTERVAL));
         }
         let published = Instant::now();
         let mut away = Client::with_window(broker.addr, "away", 300, 1);
         for client in [&mut there, &mut away] {
-            assert_eq!(client.next_publish().payload, "1");
+            assert_eq!(client.next_publish_expiry().payload, "1");
         }
         // The time to do for the others what may be done.
-        publisher.publish("elsewhere", "", 1, false, None);
+        publisher.publish_expiry("elsewhere", "", 1, false, None);
         std::thread::sleep(Duration::from_millis(300));
         broker.stop();
         sleep_until(published + Duration::from_secs(u64::from(INTERVAL) + 1));
         let broker = store.start();
 
-        let mut clients = ["there", "away"].map(|id| Client::connect(broker.addr, id, 300));
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
-        publisher.publish("window/z", "last", 1, false, None);
+        let mut clients = ["there", "away"].map(|id| Client::connect_expiry(broker.addr, id, 300));
+        let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
+        publisher.publish_expiry("window/z", "last", 1, false, None);
         for client in &mut clients {
             assert!(client.session_present);
             let again = client.publishes_before("last");
@@ -631,17 +584,17 @@ fn what_waits_behind_a_full_window_ends_with_its_interval() {
 fn a_retained_message_is_sent_with_what_is_left() {
     in_every_mode("retained", |store| {
         let broker = store.start();
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
         let published = Instant::now();
-        publisher.publish("kept/a", "a: 60 s", 1, true, Some(60));
-        publisher.publish("kept/b", "b: 2 s", 1, true, Some(2));
-        publisher.publish("kept/c", "c: for ever", 1, true, None);
+        publisher.publish_expiry("kept/a", "a: 60 s", 1, true, Some(60));
+        publisher.publish_expiry("kept/b", "b: 2 s", 1, true, Some(2));
+        publisher.publish_expiry("kept/c", "c: for ever", 1, true, None);
         let broker = restart(store, broker, STOPPED);
 
-        let mut subscriber = Client::connect(broker.addr, "subscriber", 0);
-        subscriber.subscribe("kept/#");
-        let mut publisher = Client::connect(broker.addr, "publisher", 0);
-        publisher.publish("kept/z", "last", 1, false, None);
+        let mut subscriber = Client::connect_expiry(broker.addr, "subscriber", 0);
+        subscriber.subscribe_expiry("kept/#");
+        let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
+        publisher.publish_expiry("kept/z", "last", 1, false, None);
         let received = subscriber.publishes_before("last");
         assert_eq!(payloads(&received), ["a: 60 s", "c: for ever"]);
         assert!(received.iter().all(|one| one.retain), "{received:?}");
@@ -682,12 +635,12 @@ fn nothing_counted(store: &Store, civil: fn(u64) -> u64, said: usize) {
     };
     let broker = store.start();
     let domain = broker.clock("domain");
-    let mut away = Client::connect(broker.addr, "away", 120);
-    away.subscribe("held");
-    away.disconnect();
-    let mut publisher = Client::connect(broker.addr, "publisher", 0);
-    publisher.publish("held", "queued", 1, false, Some(100));
-    publisher.publish("kept", "retained", 1, true, Some(140));
+    let mut away = Client::connect_expiry(broker.addr, "away", 120);
+    away.subscribe_expiry("held");
+    away.disconnect_expiry();
+    let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
+    publisher.publish_expiry("held", "queued", 1, false, Some(100));
+    publisher.publish_expiry("kept", "retained", 1, true, Some(140));
     broker.stop();
     let logical = store.rewrite_saved_civil(civil);
 
@@ -695,16 +648,16 @@ fn nothing_counted(store: &Store, civil: fn(u64) -> u64, said: usize) {
     assert_ne!(broker.clock("domain"), domain);
     assert_eq!(broker.clock("logical"), logical.to_string());
     assert_eq!(broker.event_count("session_clock_stop_not_counted"), said);
-    let mut away = Client::connect(broker.addr, "away", 120);
+    let mut away = Client::connect_expiry(broker.addr, "away", 120);
     assert!(away.session_present);
-    let mut publisher = Client::connect(broker.addr, "publisher", 0);
-    publisher.publish("held", "last", 1, false, None);
+    let mut publisher = Client::connect_expiry(broker.addr, "publisher", 0);
+    publisher.publish_expiry("held", "last", 1, false, None);
     let held = away.publishes_before("last");
     assert_eq!(payloads(&held), ["queued"]);
     remains(&held[0], 100);
-    let mut reader = Client::connect(broker.addr, "reader", 0);
-    reader.subscribe("kept");
-    let kept = reader.next_publish();
+    let mut reader = Client::connect_expiry(broker.addr, "reader", 0);
+    reader.subscribe_expiry("kept");
+    let kept = reader.next_publish_expiry();
     assert_eq!((kept.payload.as_str(), kept.retain), ("retained", true));
     remains(&kept, 140);
     broker.stop();

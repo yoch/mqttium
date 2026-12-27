@@ -2,82 +2,41 @@
 //! concurrent session churn, subscription mutations, and asymmetric subscribers.
 #![cfg(target_os = "linux")]
 use crate::journal;
+use crate::support::{Broker, broker_command, read_packet};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct Broker {
-    child: Child,
-    address: SocketAddr,
-    directory: PathBuf,
-}
-
-impl Broker {
-    fn start(name: &str, mode: &str) -> Self {
-        static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-churn-{name}-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut cmd = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
-        cmd.arg("--db")
-            .arg(directory.join("store.sqlite"))
-            .args(["--listen", "127.0.0.1:0"])
-            .arg("--events")
-            .arg(directory.join("events.jsonl"))
-            .args(["--storage-mode", mode])
-            .args(["--max-connections", "128"])
-            // The fan-in builds a backlog beyond the per-session bound of
-            // queued messages, which these tests do not measure.
-            .args(["--max-queued-messages", "0"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        let mut child = cmd.spawn().unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
-        Self {
-            child,
-            address,
-            directory,
-        }
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            if let Ok(status) = self.child.try_wait() {
-                eprintln!("=== broker status on panic: {status:?} ===");
-            }
-            if let Ok(text) = std::fs::read_to_string(self.directory.join("events.jsonl")) {
-                let lines: Vec<_> = text.lines().collect();
-                let start = lines.len().saturating_sub(20);
-                eprintln!("=== last events.jsonl lines ===");
-                for l in &lines[start..] {
-                    eprintln!("{l}");
-                }
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
+fn start_broker(name: &str, mode: &str) -> Broker {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "mqttiumd-churn-{name}-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut cmd = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+    cmd.arg("--db")
+        .arg(directory.join("store.sqlite"))
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--events")
+        .arg(directory.join("events.jsonl"))
+        .args(["--storage-mode", mode])
+        .args(["--max-connections", "128"])
+        // The fan-in builds a backlog beyond the per-session bound of
+        // queued messages, which these tests do not measure.
+        .args(["--max-queued-messages", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    Broker::start(&mut cmd)
+        .in_dir(directory, false)
+        .diagnose(false)
 }
 
 fn push_str(value: &str, out: &mut Vec<u8>) {
@@ -102,25 +61,6 @@ fn encode_packet(first: u8, body: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(body);
     out
-}
-
-fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first)?;
-    let mut len = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut b = [0u8; 1];
-        stream.read_exact(&mut b)?;
-        len |= usize::from(b[0] & 0x7f) << shift;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body)?;
-    Ok((first[0], body))
 }
 
 fn connect_v5_with_rm(
@@ -191,8 +131,9 @@ fn publish_qos1_packet(pid: u16, topic: &str, payload: &[u8]) -> Vec<u8> {
 }
 
 fn run_session_close_churn_does_not_refuse_unrelated_qos1(mode: &str, total_messages: usize) {
-    let broker = Broker::start(&format!("close-{mode}"), mode);
-    let addr = broker.address;
+    let _load = crate::support::load_test();
+    let broker = start_broker(&format!("close-{mode}"), mode);
+    let addr = broker.addr;
 
     let mut sub = connect_v5(addr, "steady-sub", 0);
     subscribe_v5(&mut sub, 1, "steady/topic", 1);
@@ -287,7 +228,7 @@ fn run_session_close_churn_does_not_refuse_unrelated_qos1(mode: &str, total_mess
     sub_handle.join().unwrap();
 
     if !refused_reasons.is_empty() {
-        let log = journal::journal_file_text(broker.directory.join("events.jsonl"));
+        let log = journal::journal_file_text(broker.dir().join("events.jsonl"));
         let lines: Vec<&str> = log.lines().collect();
         if let Some(pos) = lines.iter().position(|l| {
             l.contains("Rejected") || l.contains("Precondition") || l.contains("refused")
@@ -341,8 +282,9 @@ fn run_fanin_qos1_drains_promptly_without_refusals(
     per_publisher: usize,
     sub_receive_maximum: Option<u16>,
 ) {
-    let broker = Broker::start(&format!("fanin-{mode}"), mode);
-    let addr = broker.address;
+    let _load = crate::support::load_test();
+    let broker = start_broker(&format!("fanin-{mode}"), mode);
+    let addr = broker.addr;
     let total = publishers * per_publisher;
 
     let mut sub = connect_v5_with_rm(addr, "fanin-sub", 0, sub_receive_maximum);
@@ -437,8 +379,9 @@ fn fanin_16x1_qos1_constrained_receive_maximum_drains_without_cursor_reset_in_lo
 }
 
 fn run_fanout_1x4_with_slow_subscriber(mode: &str, count: usize) {
-    let broker = Broker::start(&format!("fanout-1x4-{mode}"), mode);
-    let addr = broker.address;
+    let _load = crate::support::load_test();
+    let broker = start_broker(&format!("fanout-1x4-{mode}"), mode);
+    let addr = broker.addr;
     let topic = "fanout/partial";
 
     // 3 fast subscribers (default RM) + 1 slow subscriber (RM=2, delayed PUBACK).
@@ -528,15 +471,4 @@ fn fanout_1x4_partial_inline_claims_with_slow_subscriber_in_volatile_mode() {
 #[test]
 fn fanout_1x4_partial_inline_claims_with_slow_subscriber_in_log_mode() {
     run_fanout_1x4_with_slow_subscriber("log", 120);
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }

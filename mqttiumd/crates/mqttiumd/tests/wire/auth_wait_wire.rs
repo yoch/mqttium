@@ -8,11 +8,11 @@
 //! one after the other in each worker.
 //! Users and passwords are made up for the tests.
 
+use crate::support::Broker;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -32,20 +32,6 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// answered for what the case is about, not for its deadline.
 const CONF: &str = "max_connections 512\npassword_file @PASSWD@\nallow_anonymous false\n\
                     mqttiumd_connect_timeout 20\n";
-
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-    dir: PathBuf,
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -74,80 +60,40 @@ fn alice_line(iterations: u32) -> String {
     )
 }
 
+/// The broker on `conf` after a loopback listener, its password file
+/// holding `lines`.
+fn start_broker(conf: &str, lines: &[String]) -> Broker {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-auth-wait-wire-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let passwords = dir.join("passwd");
+    std::fs::write(&passwords, lines.join("\n") + "\n").unwrap();
+    std::fs::set_permissions(&passwords, std::fs::Permissions::from_mode(0o600)).unwrap();
+    configure(&dir, conf);
+    Broker::start(
+        Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .arg("-c")
+            .arg(dir.join("mosquitto.conf")),
+    )
+    .in_dir(dir, false)
+}
+
 impl Broker {
-    /// The broker on `conf` after a loopback listener, its password file
-    /// holding `lines`.
-    fn start(conf: &str, lines: &[String]) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-auth-wait-wire-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let passwords = dir.join("passwd");
-        std::fs::write(&passwords, lines.join("\n") + "\n").unwrap();
-        std::fs::set_permissions(&passwords, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let broker = Self {
-            child: Command::new("true").spawn().unwrap(),
-            addr: SocketAddr::from(([127, 0, 0, 1], 1)),
-            dir,
-        };
-        broker.configure(conf);
-        broker.run()
-    }
-
-    fn configure(&self, conf: &str) {
-        std::fs::write(
-            self.dir.join("mosquitto.conf"),
-            format!(
-                "listener 0 127.0.0.1\nmqttiumd_storage_mode volatile\nlog_dest file {}\n{}",
-                self.dir.join("events.jsonl").display(),
-                conf.replace("@PASSWD@", self.dir.join("passwd").to_str().unwrap())
-            ),
-        )
-        .unwrap();
-    }
-
-    fn run(mut self) -> Self {
-        let _ = self.child.wait();
-        self.child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(["-c", self.dir.join("mosquitto.conf").to_str().unwrap()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd -c");
-        let mut line = String::new();
-        BufReader::new(self.child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .expect("readiness");
-        self.addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        self
-    }
-
-    fn signal(&self, signal: Signal) {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
-        nix::sys::signal::kill(pid, signal).unwrap();
-    }
-
     /// The journal's records, in order.
-    fn journal(&self) -> Vec<serde_json::Value> {
-        journal::journal_file_text(self.dir.join("events.jsonl"))
+    fn auth_journal(&self) -> Vec<serde_json::Value> {
+        journal::journal_file_text(self.dir().join("events.jsonl"))
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
 
     /// The records of `kind`, in order.
-    fn records(&self, kind: &str) -> Vec<serde_json::Value> {
-        let mut records = self.journal();
+    fn auth_records(&self, kind: &str) -> Vec<serde_json::Value> {
+        let mut records = self.auth_journal();
         records.retain(|record| record["kind"] == kind);
         records
     }
@@ -156,7 +102,7 @@ impl Broker {
     fn all(&self, kind: &str, count: usize) -> Vec<serde_json::Value> {
         let patience = Instant::now() + PATIENCE;
         loop {
-            let records = self.records(kind);
+            let records = self.auth_records(kind);
             if records.len() == count {
                 return records;
             }
@@ -169,7 +115,7 @@ impl Broker {
     fn up_to(&self, kind: &str, connection: &serde_json::Value) -> Vec<serde_json::Value> {
         let patience = Instant::now() + PATIENCE;
         loop {
-            let records = self.records(kind);
+            let records = self.auth_records(kind);
             if records.iter().any(|it| it["connection"] == *connection) {
                 return records;
             }
@@ -182,7 +128,7 @@ impl Broker {
     fn recorded(&self, kind: &str) -> serde_json::Value {
         let patience = Instant::now() + PATIENCE;
         loop {
-            if let Some(record) = self.records(kind).into_iter().next() {
+            if let Some(record) = self.auth_records(kind).into_iter().next() {
                 return record;
             }
             assert!(Instant::now() < patience, "no {kind} record");
@@ -193,7 +139,7 @@ impl Broker {
     /// How many CONNECTs were answered busy, by the reason.
     fn busy(&self) -> HashMap<String, usize> {
         let mut stages = HashMap::new();
-        for record in self.records("connect_busy") {
+        for record in self.auth_records("connect_busy") {
             let stage = record["details"]["stage"].as_str().unwrap().to_owned();
             *stages.entry(stage).or_default() += 1;
         }
@@ -292,7 +238,7 @@ const LONG: u32 = 50_000;
 /// of a check, which has the time of its CONNECT also on a loaded machine.
 #[test]
 fn fifty_clients_of_one_address_connect_together() {
-    let broker = Broker::start(CONF, &[alice_line(1_000)]);
+    let broker = start_broker(CONF, &[alice_line(1_000)]);
     let mut clients: Vec<_> = (0..50)
         .map(|n| broker.connect(V5, address(1), &format!("burst-{n}"), "alice"))
         .collect();
@@ -307,7 +253,7 @@ fn fifty_clients_of_one_address_connect_together() {
 /// address, and none is answered busy.
 #[test]
 fn the_fifth_connect_of_an_address_waits_and_is_accepted() {
-    let broker = Broker::start(CONF, &[alice_line(LONG)]);
+    let broker = start_broker(CONF, &[alice_line(LONG)]);
     let mut clients: Vec<_> = [V5, V311, V5, V311, V5, V311]
         .into_iter()
         .enumerate()
@@ -324,7 +270,7 @@ fn the_fifth_connect_of_an_address_waits_and_is_accepted() {
 /// the CONNECTs past it wait. Every one is accepted.
 #[test]
 fn a_burst_of_many_addresses_past_the_queue_is_accepted() {
-    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
+    let broker = start_broker(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
     let held = broker.hold(|_| address(0), 2);
     let mut clients: Vec<_> = (1..=60)
         .map(|n| broker.connect(V5, address(n), &format!("burst-{n}"), "alice"))
@@ -341,7 +287,7 @@ fn a_burst_of_many_addresses_past_the_queue_is_accepted() {
 /// is served before them.
 #[test]
 fn a_flood_of_one_address_does_not_hold_another_back() {
-    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line(LONG)]);
+    let broker = start_broker(CONF, &[alice_line(1_000), costly_line(LONG)]);
     let held = broker.hold(|_| address(0), 8);
     let (mut flood, busy) = broker.until_busy(|_| address(0));
     assert_eq!(
@@ -381,7 +327,7 @@ fn a_flood_of_one_address_does_not_hold_another_back() {
 /// answered busy at once, for that reason, and the others are served.
 #[test]
 fn a_flood_of_many_addresses_is_bounded() {
-    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
+    let broker = start_broker(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
     let held = broker.hold(|n| address(500 + n), 8);
     let (mut flood, busy) = broker.until_busy(address);
     assert_eq!(
@@ -409,12 +355,15 @@ fn a_flood_of_many_addresses_is_bounded() {
 #[test]
 fn the_checks_of_an_address_are_as_many_as_the_setting_says() {
     let conf = format!("{CONF}mqttiumd_auth_per_source 1\n");
-    let broker = Broker::start(&conf, &[alice_line(1_000), costly_line(LONGEST)]);
+    let broker = start_broker(&conf, &[alice_line(1_000), costly_line(LONGEST)]);
     assert_eq!(broker.recorded("ready")["details"]["auth_per_source"], 1);
     let mut opened = 0;
     for reloaded in [false, true] {
         if reloaded {
-            broker.configure(&format!("{CONF}mqttiumd_auth_per_source 64\n"));
+            configure(
+                broker.dir(),
+                &format!("{CONF}mqttiumd_auth_per_source 64\n"),
+            );
             broker.signal(Signal::SIGHUP);
             assert_eq!(
                 broker.recorded("restart_required")["details"]["directives"],
@@ -422,8 +371,8 @@ fn the_checks_of_an_address_are_as_many_as_the_setting_says() {
             );
             broker.recorded("policy_reload_completed");
         }
-        let checked = || broker.records("credentials_refused").len();
-        let busy = || broker.records("connect_busy").len();
+        let checked = || broker.auth_records("credentials_refused").len();
+        let busy = || broker.auth_records("connect_busy").len();
         let (checked_before, busy_before) = (checked(), busy());
         let mut clients = Vec::new();
         let patience = Instant::now() + PATIENCE;
@@ -456,7 +405,7 @@ fn the_checks_of_an_address_are_as_many_as_the_setting_says() {
 /// the end of their connection, no busy answer.
 #[test]
 fn a_stop_while_connects_wait_is_clean() {
-    let mut broker = Broker::start(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
+    let mut broker = start_broker(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
     let held = broker.hold(|_| address(0), 8);
     // One was refused: as many wait as may.
     let (mut clients, before) = broker.until_busy(|_| address(0));
@@ -473,4 +422,16 @@ fn a_stop_while_connects_wait_is_clean() {
         broker.busy().keys().collect::<Vec<_>>(),
         before.keys().collect::<Vec<_>>()
     );
+}
+
+fn configure(dir: &std::path::Path, conf: &str) {
+    std::fs::write(
+        dir.join("mosquitto.conf"),
+        format!(
+            "listener 0 127.0.0.1\nmqttiumd_storage_mode volatile\nlog_dest file {}\n{}",
+            dir.join("events.jsonl").display(),
+            conf.replace("@PASSWD@", dir.join("passwd").to_str().unwrap())
+        ),
+    )
+    .unwrap();
 }

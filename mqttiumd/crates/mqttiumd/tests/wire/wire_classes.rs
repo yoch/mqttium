@@ -8,60 +8,38 @@
 #![cfg(target_os = "linux")]
 use crate::journal;
 use crate::recorded;
+use crate::support::{Broker, broker_command, text};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-struct Broker {
-    child: Child,
-    address: SocketAddr,
-    directory: PathBuf,
-}
-
-impl Broker {
-    fn start(name: &str) -> Self {
-        static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-classes-{name}-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut child = broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
+fn start_broker(name: &str) -> Broker {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "mqttiumd-classes-{name}-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    Broker::start(
+        broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
             .arg("--db")
             .arg(directory.join("store.sqlite"))
             .args(["--listen", "127.0.0.1:0"])
             .arg("--events")
             .arg(directory.join("events.jsonl"))
-            .args(["--event-level", "audit", "--max-connections", "64"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
-        Self {
-            child,
-            address,
-            directory,
-        }
-    }
+            .args(["--event-level", "audit", "--max-connections", "64"]),
+    )
+    .in_dir(directory, false)
+}
 
+impl Broker {
     /// The refusals the broker recorded, as (code, reason).
     fn refused(&self) -> Vec<(String, u64)> {
-        journal::journal_file_text(self.directory.join("events.jsonl"))
+        journal::journal_file_text(self.dir().join("events.jsonl"))
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| event["kind"] == "packet_refused")
@@ -73,19 +51,6 @@ impl Broker {
             })
             .collect()
     }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
-}
-
-fn text(value: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
-    out.extend_from_slice(value.as_bytes());
 }
 
 fn packet(first: u8, body: &[u8]) -> Vec<u8> {
@@ -201,7 +166,7 @@ fn publish_body(topic: &str, id: Option<u16>, v5: bool) -> Vec<u8> {
 /// code and reads the end of the stream.
 #[test]
 fn reserved_fixed_header_flags_are_a_malformed_packet_on_every_packet_type() {
-    let broker = Broker::start("flags");
+    let broker = start_broker("flags");
     let mut subscribe = vec![0, 1];
     text("classes/t", &mut subscribe);
     subscribe.push(1);
@@ -223,7 +188,7 @@ fn reserved_fixed_header_flags_are_a_malformed_packet_on_every_packet_type() {
         ),
     ];
     for (index, (name, first, body)) in cases.iter().enumerate() {
-        let mut modern = connect_v5(broker.address, &format!("flags-5-{index}"), &[], false);
+        let mut modern = connect_v5(broker.addr, &format!("flags-5-{index}"), &[], false);
         // The MQTT 5 body has its property length after the identifier.
         let mut body5 = body.clone();
         match first {
@@ -237,7 +202,7 @@ fn reserved_fixed_header_flags_are_a_malformed_packet_on_every_packet_type() {
             [0xe0, 2, 0x81, 0],
             "MQTT 5: {name}"
         );
-        let mut legacy = connect_v311(broker.address, &format!("flags-4-{index}"));
+        let mut legacy = connect_v311(broker.addr, &format!("flags-4-{index}"));
         legacy.write_all(&packet(*first, body)).unwrap();
         assert_eq!(until_close(&mut legacy), [0u8; 0], "MQTT 3.1.1: {name}");
     }
@@ -252,13 +217,13 @@ fn reserved_fixed_header_flags_are_a_malformed_packet_on_every_packet_type() {
 /// a Protocol Error ([MQTT-2.2.1-3], [MQTT-2.3.1-1] in 3.1.1).
 #[test]
 fn a_packet_identifier_of_zero_is_a_protocol_error() {
-    let broker = Broker::start("identifier-zero");
-    let mut modern = connect_v5(broker.address, "zero-5", &[], false);
+    let broker = start_broker("identifier-zero");
+    let mut modern = connect_v5(broker.addr, "zero-5", &[], false);
     modern
         .write_all(&packet(0x32, &publish_body("classes/t", Some(0), true)))
         .unwrap();
     assert_eq!(until_close(&mut modern), [0xe0, 2, 0x82, 0]);
-    let mut legacy = connect_v311(broker.address, "zero-4");
+    let mut legacy = connect_v311(broker.addr, "zero-4");
     legacy
         .write_all(&packet(0x32, &publish_body("classes/t", Some(0), false)))
         .unwrap();
@@ -272,15 +237,15 @@ fn a_packet_identifier_of_zero_is_a_protocol_error() {
 /// §3.1.2.5).
 #[test]
 fn an_illegal_disconnect_reason_is_a_protocol_error_and_publishes_the_will() {
-    let broker = Broker::start("illegal-disconnect");
+    let broker = start_broker("illegal-disconnect");
     for (reason, answer, will) in [
         (0x05u8, &[0xe0, 2, 0x82, 0][..], true),
         (0x87, &[0xe0, 2, 0x82, 0][..], true),
         (0x00, &[][..], false),
     ] {
-        let mut monitor = connect_v5(broker.address, "will-monitor", &[], false);
+        let mut monitor = connect_v5(broker.addr, "will-monitor", &[], false);
         subscribe_v5(&mut monitor, "classes/will", 1);
-        let mut client = connect_v5(broker.address, "will-owner", &[], true);
+        let mut client = connect_v5(broker.addr, "will-owner", &[], true);
         client.write_all(&packet(0xe0, &[reason])).unwrap();
         assert_eq!(until_close(&mut client), answer, "reason {reason:#04x}");
         if will {
@@ -301,9 +266,9 @@ fn an_illegal_disconnect_reason_is_a_protocol_error_and_publishes_the_will() {
 /// the specification allows, and records the class.
 #[test]
 fn a_reserved_connect_flag_is_closed_without_a_connack_and_recorded_as_malformed() {
-    let broker = Broker::start("connect-flag");
+    let broker = start_broker("connect-flag");
     for (level, properties) in [(5u8, &[0u8][..]), (4, &[][..])] {
-        let mut stream = socket(broker.address);
+        let mut stream = socket(broker.addr);
         let mut body = Vec::new();
         text("MQTT", &mut body);
         body.extend_from_slice(&[level, 0x03, 0, 60]);
@@ -330,9 +295,9 @@ fn a_reserved_connect_flag_is_closed_without_a_connack_and_recorded_as_malformed
 /// without an answer ([MQTT-3.1.2-1] allows it).
 #[test]
 fn an_unknown_protocol_level_is_refused_with_return_code_one() {
-    let broker = Broker::start("protocol-level");
+    let broker = start_broker("protocol-level");
     for level in [3u8, 6, 0, 255] {
-        let mut stream = socket(broker.address);
+        let mut stream = socket(broker.addr);
         let mut body = Vec::new();
         text("MQTT", &mut body);
         body.extend_from_slice(&[level, 0x02, 0, 60]);
@@ -340,7 +305,7 @@ fn an_unknown_protocol_level_is_refused_with_return_code_one() {
         stream.write_all(&packet(0x10, &body)).unwrap();
         assert_eq!(until_close(&mut stream), [0x20, 2, 0, 1], "level {level}");
     }
-    let mut stream = socket(broker.address);
+    let mut stream = socket(broker.addr);
     let mut body = Vec::new();
     text("MQTX", &mut body);
     body.extend_from_slice(&[4, 0x02, 0, 60]);
@@ -354,8 +319,8 @@ fn an_unknown_protocol_level_is_refused_with_return_code_one() {
 /// Receive Maximum exceeded, and the connection is closed ([MQTT-3.3.4-9]).
 #[test]
 fn an_exchange_over_the_window_of_an_mqtt5_client_is_receive_maximum_exceeded() {
-    let broker = Broker::start("receive-maximum");
-    let mut client = connect_v5(broker.address, "over", &[], false);
+    let broker = start_broker("receive-maximum");
+    let mut client = connect_v5(broker.addr, "over", &[], false);
     let mut burst = Vec::new();
     for id in 1..=21 {
         burst.extend_from_slice(&packet(0x34, &publish_body("classes/q", Some(id), true)));
@@ -383,10 +348,10 @@ fn an_exchange_over_the_window_of_an_mqtt5_client_is_receive_maximum_exceeded() 
 /// exchange completes ([MQTT-4.3.3-10], [MQTT-4.3.3-12]).
 #[test]
 fn repeated_duplicates_of_a_qos2_publish_are_acknowledged_and_delivered_once() {
-    let broker = Broker::start("duplicates");
-    let mut subscriber = connect_v5(broker.address, "duplicate-subscriber", &[], false);
+    let broker = start_broker("duplicates");
+    let mut subscriber = connect_v5(broker.addr, "duplicate-subscriber", &[], false);
     subscribe_v5(&mut subscriber, "classes/q", 0);
-    let mut client = connect_v5(broker.address, "duplicate-publisher", &[], false);
+    let mut client = connect_v5(broker.addr, "duplicate-publisher", &[], false);
     for repetition in 0..6 {
         let first = if repetition == 0 { 0x34 } else { 0x3c };
         client
@@ -420,9 +385,9 @@ fn repeated_duplicates_of_a_qos2_publish_are_acknowledged_and_delivered_once() {
 #[test]
 fn no_property_is_sent_to_a_client_that_refused_problem_information() {
     const REFUSED: &[u8] = &[0x17, 0];
-    let broker = Broker::start("problem-information");
+    let broker = start_broker("problem-information");
     // PUBACK 0x10 (no matching subscriber): identifier and reason, nothing else.
-    let mut client = connect_v5(broker.address, "information-1", REFUSED, false);
+    let mut client = connect_v5(broker.addr, "information-1", REFUSED, false);
     client
         .write_all(&packet(0x32, &publish_body("classes/none", Some(1), true)))
         .unwrap();
@@ -465,13 +430,13 @@ fn no_property_is_sent_to_a_client_that_refused_problem_information() {
             0x82,
         ),
     ] {
-        let mut client = connect_v5(broker.address, "information-2", REFUSED, false);
+        let mut client = connect_v5(broker.addr, "information-2", REFUSED, false);
         client.write_all(&packet(first, &body)).unwrap();
         assert_eq!(until_close(&mut client), [0xe0, 2, reason, 0], "{name}");
     }
     // CONNACK of a refused CONNECT (a Will Delay Interval the profile does
     // not offer: 0x83).
-    let mut stream = socket(broker.address);
+    let mut stream = socket(broker.addr);
     let mut body = Vec::new();
     text("MQTT", &mut body);
     body.extend_from_slice(&[5, 0x0e, 0, 60, 2]);
@@ -482,15 +447,4 @@ fn no_property_is_sent_to_a_client_that_refused_problem_information() {
     text("gone", &mut body);
     stream.write_all(&packet(0x10, &body)).unwrap();
     assert_eq!(until_close(&mut stream), [0x20, 3, 0, 0x83, 0]);
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }

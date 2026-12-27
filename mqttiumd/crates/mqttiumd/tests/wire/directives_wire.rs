@@ -5,55 +5,26 @@
 //! and `message_size_limit`.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::support::{Broker, read_packet};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 use std::time::Duration;
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-}
-
-impl Broker {
-    fn start(dir: &Path, extra: &str) -> Self {
-        let conf = dir.join("mosquitto.conf");
-        std::fs::write(
-            &conf,
-            format!(
-                "listener 0 127.0.0.1\nallow_anonymous true\npersistence false\nlog_dest file {}\n{extra}",
-                dir.join("events.jsonl").display()
-            ),
-        )
-        .unwrap();
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(["-c", conf.to_str().unwrap()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        Self { child, addr }
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+fn start_broker(dir: &Path, extra: &str) -> Broker {
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "listener 0 127.0.0.1\nallow_anonymous true\npersistence false\nlog_dest file {}\n{extra}",
+            dir.join("events.jsonl").display()
+        ),
+    )
+    .unwrap();
+    Broker::start(
+        std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["-c", conf.to_str().unwrap()]),
+    )
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -62,24 +33,6 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first)?;
-    let (mut len, mut mult) = (0usize, 1usize);
-    loop {
-        let mut b = [0u8; 1];
-        stream.read_exact(&mut b)?;
-        len += usize::from(b[0] & 0x7f) * mult;
-        mult *= 128;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body)?;
-    Ok((first[0], body))
 }
 
 /// A CONNECT of `level` (5 or 4) and its CONNACK's body.
@@ -145,7 +98,7 @@ fn big_publish(level: u8, payload: usize) -> Vec<u8> {
 fn a_client_is_closed_when_it_takes_nothing_not_when_it_is_slow() {
     const PAYLOAD: usize = 1_000_000;
     let dir = temp_dir("write-timeout");
-    let broker = Broker::start(&dir, "mqttiumd_write_timeout 3\n");
+    let broker = start_broker(&dir, "mqttiumd_write_timeout 3\n");
     let subscriber = |id: &[u8]| {
         let (mut stream, _) = connect(broker.addr, id, 4);
         // Small, so that the sockets hold less than what is sent; with 4 KiB
@@ -208,7 +161,7 @@ fn a_client_is_closed_when_it_takes_nothing_not_when_it_is_slow() {
 #[test]
 fn max_packet_size_is_announced_and_applied_to_every_client() {
     let dir = temp_dir("max-packet");
-    let broker = Broker::start(&dir, "max_packet_size 100\n");
+    let broker = start_broker(&dir, "max_packet_size 100\n");
     let (mut v5, connack) = connect(broker.addr, b"v5", 5);
     assert_eq!(announced_maximum(&connack), Some(100));
     v5.write_all(&big_publish(5, 200)).unwrap();
@@ -234,7 +187,7 @@ fn max_packet_size_is_announced_and_applied_to_every_client() {
 #[test]
 fn max_packet_size_is_announced_with_an_assigned_client_id() {
     let dir = temp_dir("max-packet-assigned");
-    let broker = Broker::start(&dir, "max_packet_size 102400\n");
+    let broker = start_broker(&dir, "max_packet_size 102400\n");
     let (_given, connack) = connect(broker.addr, b"probe", 5);
     assert_eq!(announced_maximum(&connack), Some(102_400), "given ClientID");
     let (_assigned, connack) = connect(broker.addr, b"", 5);
@@ -279,7 +232,7 @@ fn sized_publish(level: u8, qos: u8, id: u8, payload: usize) -> Vec<u8> {
 fn a_message_over_the_size_limit_is_answered_and_dropped_and_its_client_stays() {
     let dir = temp_dir("message-size");
     let directives = "message_size_limit 50\nmqttiumd_event_level audit\n";
-    let broker = Broker::start(&dir, directives);
+    let broker = start_broker(&dir, directives);
     let (mut reader, _) = connect(broker.addr, b"reader", 5);
     reader
         .write_all(&[0x82, 9, 0, 1, 0, 0, 3, b's', b'/', b't', 0])
@@ -335,7 +288,7 @@ fn a_message_over_the_size_limit_is_answered_and_dropped_and_its_client_stays() 
 #[test]
 fn the_messages_over_the_size_limit_are_counted_and_not_written_one_by_one() {
     let dir = temp_dir("message-size-counted");
-    let broker = Broker::start(&dir, "message_size_limit 50\nmqttiumd_event_level ops\n");
+    let broker = start_broker(&dir, "message_size_limit 50\nmqttiumd_event_level ops\n");
     let (mut client, _) = connect(broker.addr, b"sensor", 4);
     let sent = [sized_publish(4, 0, 0, 51).repeat(20), vec![0xc0, 0]].concat();
     client.write_all(&sent).unwrap();
@@ -367,7 +320,7 @@ fn the_messages_over_the_size_limit_are_counted_and_not_written_one_by_one() {
 fn pid_file_is_written_and_removed() {
     let dir = temp_dir("pid");
     let pid_path = dir.join("m.pid");
-    let mut broker = Broker::start(&dir, &format!("pid_file {}\n", pid_path.display()));
+    let mut broker = start_broker(&dir, &format!("pid_file {}\n", pid_path.display()));
     let written = std::fs::read_to_string(&pid_path).expect("the pid file exists");
     assert_eq!(written, format!("{}\n", broker.child.id()));
     let pid = nix::unistd::Pid::from_raw(broker.child.id() as i32);
@@ -405,7 +358,7 @@ fn pid_file_is_written_and_removed() {
 #[test]
 fn the_ready_record_states_the_configured_budgets() {
     let dir = temp_dir("ready-budgets");
-    let broker = Broker::start(
+    let broker = start_broker(
         &dir,
         "mqttiumd_connect_timeout 7\nmqttiumd_partial_packet_timeout 9\nmqttiumd_write_timeout 11\n",
     );

@@ -7,10 +7,10 @@
 //! whose decoder is independent of the product codec.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use crate::support::{Broker, broker_command, bytes_field, packet};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,92 +37,26 @@ impl Drop for Directory {
     }
 }
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
+/// A broker on the SQLite store of `dir` (created or reopened).
+fn start_broker(dir: &Path) -> Broker {
+    let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+    command.args([
+        "--db",
+        dir.join("store.sqlite").to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--events",
+        dir.join("events.jsonl").to_str().unwrap(),
+    ]);
+    Broker::start(&mut command)
 }
 
 impl Broker {
-    /// A broker on the SQLite store of `dir` (created or reopened).
-    fn start(dir: &Path) -> Self {
-        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
-        command.args([
-            "--db",
-            dir.join("store.sqlite").to_str().unwrap(),
-            "--listen",
-            "127.0.0.1:0",
-            "--events",
-            dir.join("events.jsonl").to_str().unwrap(),
-        ]);
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        Self { child, addr }
-    }
-
     /// Ends the process at once, as a crash does.
-    fn kill(mut self) {
+    fn kill_best_effort(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration.
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
-}
-
-fn varint(mut n: usize, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (n % 128) as u8;
-        n /= 128;
-        if n > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if n == 0 {
-            return;
-        }
-    }
-}
-
-fn bytes_field(value: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
-}
-
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    varint(body.len(), &mut out);
-    out.extend_from_slice(body);
-    out
 }
 
 /// A CONNECT at `level` of `client_id`. `keep` keeps the session (3.1.1
@@ -297,7 +231,7 @@ fn delivered(client: &mut Client, level: u8) -> (u8, Vec<u8>, Vec<u8>) {
 /// QoS 2 at the Will's own QoS, for each QoS and each protocol level.
 fn will_at_its_qos(level: u8) {
     let dir = Directory::new();
-    let broker = Broker::start(&dir.0);
+    let broker = start_broker(&dir.0);
     let (mut subscriber, _) =
         Client::connected(broker.addr, &connect(level, b"watcher", false, None));
     subscribe(&mut subscriber, level, b"will/#", 2);
@@ -346,7 +280,7 @@ fn queued(dir: &Path, want: usize) -> usize {
 /// the Will at QoS 2.
 fn qos2_will_across_a_restart(level: u8) {
     let dir = Directory::new();
-    let broker = Broker::start(&dir.0);
+    let broker = start_broker(&dir.0);
     let (mut subscriber, _) =
         Client::connected(broker.addr, &connect(level, b"offline-watcher", true, None));
     subscribe(&mut subscriber, level, b"will/#", 2);
@@ -359,8 +293,8 @@ fn qos2_will_across_a_restart(level: u8) {
         1,
         "the Will is queued for the subscriber"
     );
-    broker.kill();
-    let broker = Broker::start(&dir.0);
+    broker.kill_best_effort();
+    let broker = start_broker(&dir.0);
     let (mut subscriber, present) =
         Client::connected(broker.addr, &connect(level, b"offline-watcher", true, None));
     assert!(present, "the subscriber's session was kept");

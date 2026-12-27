@@ -6,11 +6,12 @@ use crate::certificates;
 use crate::journal;
 use crate::passwords;
 use crate::recorded;
+use crate::support::Broker;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -103,57 +104,23 @@ impl Drop for Files {
     }
 }
 
-/// A broker on the configuration of `files`; killed and reaped on drop.
-struct Broker {
-    child: Child,
-    /// The address of each listener, in the order of the start-up report.
-    at: Vec<SocketAddr>,
+fn start_broker(files: &Files, listeners: usize) -> Broker {
+    let conf = files.path("mosquitto.conf");
+    start_broker_with(&["-c", conf.to_str().unwrap()], listeners)
+}
+
+fn start_broker_with(args: &[&str], listeners: usize) -> Broker {
+    Broker::listeners(
+        Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(args)
+            .stderr(Stdio::null()),
+        listeners,
+    )
 }
 
 impl Broker {
-    fn start(files: &Files, listeners: usize) -> Self {
-        let conf = files.path("mosquitto.conf");
-        Self::start_with(&["-c", conf.to_str().unwrap()], listeners)
-    }
-
-    fn start_with(args: &[&str], listeners: usize) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let ready = lines.next().expect("readiness").unwrap();
-        assert!(ready.starts_with("mqttiumd ready "), "{ready:?}");
-        let at = (0..listeners)
-            .map(|_| {
-                let line = lines.next().expect("a listener").unwrap();
-                line.strip_prefix("mqttiumd listener ")
-                    .and_then(|rest| rest.split(": ").next())
-                    .and_then(|address| address.parse().ok())
-                    .unwrap_or_else(|| panic!("start-up report: {line:?}"))
-            })
-            .collect();
-        // The rest of the output is not read: keep the pipe drained.
-        std::thread::spawn(move || lines.for_each(drop));
-        Self { child, at }
-    }
-
-    fn signal(&self, signal: nix::sys::signal::Signal) {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
-        nix::sys::signal::kill(pid, signal).unwrap();
-    }
-
     fn hup(&self) {
         self.signal(nix::sys::signal::Signal::SIGHUP);
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -318,9 +285,9 @@ fn a_start_warns_of_a_certificate_out_of_its_dates() {
         body += &format!("listener 0 127.0.0.1\ncertfile @/{name}.crt\nkeyfile @/{name}.key\n");
     }
     files.configure(&body);
-    let broker = Broker::start(&files, 2);
-    assert_eq!(served(broker.at[0]), files.certificate("good"));
-    assert_eq!(served(broker.at[1]), files.certificate("ended"));
+    let broker = start_broker(&files, 2);
+    assert_eq!(served(broker.sockets[0]), files.certificate("good"));
+    assert_eq!(served(broker.sockets[1]), files.certificate("ended"));
     let warned = recorded::recorded("the warning", || {
         let warned: Vec<Value> = files
             .records("startup_warning")
@@ -364,8 +331,8 @@ fn a_new_pair_is_served_after_the_signal() {
         )
     };
     files.configure(&body("live"));
-    let broker = Broker::start(&files, 3);
-    let (mut open, _) = Client::open(broker.at[0], "open", None, None).unwrap();
+    let broker = start_broker(&files, 3);
+    let (mut open, _) = Client::open(broker.sockets[0], "open", None, None).unwrap();
     let path = |name: &str| files.path(name).display().to_string();
     let mut said = 0;
     let mut renewed = |step: &str, live: &str, serves: &str, changed: bool| {
@@ -380,14 +347,18 @@ fn a_new_pair_is_served_after_the_signal() {
         let record = of(&format!("{live}.crt"));
         assert_eq!(record["ports"], serde_json::json!([0, 0]), "{step}");
         assert_eq!(record["changed"], changed, "{step}");
-        for listener in &broker.at[..2] {
+        for listener in &broker.sockets[..2] {
             assert_eq!(served(*listener), files.certificate(serves), "{step}");
         }
         assert_eq!(record["sha256"], fingerprint(&files.certificate(serves)));
         assert!(record["valid_until"].is_string() && record["warning"].is_null());
         assert_eq!(of("other.crt")["ports"], serde_json::json!([0]), "{step}");
         assert_eq!(of("other.crt")["changed"], false, "{step}");
-        assert_eq!(served(broker.at[2]), files.certificate("other"), "{step}");
+        assert_eq!(
+            served(broker.sockets[2]),
+            files.certificate("other"),
+            "{step}"
+        );
     };
     renewed("the pair in force", "live", "old", false);
     files.put_pair("new", "live");
@@ -419,7 +390,7 @@ fn half_a_renewal_waits_for_its_other_half() {
     files.configure(
         "allow_anonymous true\nlistener 0 127.0.0.1\ncertfile @/live.crt\nkeyfile @/live.key\n",
     );
-    let broker = Broker::start(&files, 1);
+    let broker = start_broker(&files, 1);
     for (round, (halves, from, to)) in [
         (["crt", "key"], "old", "new"),
         (["key", "crt"], "new", "old"),
@@ -431,12 +402,20 @@ fn half_a_renewal_waits_for_its_other_half() {
         broker.hup();
         let until = Instant::now() + Duration::from_millis(1_500);
         while Instant::now() < until {
-            assert_eq!(served(broker.at[0]), files.certificate(from), "{halves:?}");
+            assert_eq!(
+                served(broker.sockets[0]),
+                files.certificate(from),
+                "{halves:?}"
+            );
         }
         files.put(halves[1], to, "live");
         let records = files.wait_for("certificate_reloaded", round + 1);
         assert_eq!(records[round]["changed"], true);
-        assert_eq!(served(broker.at[0]), files.certificate(to), "{halves:?}");
+        assert_eq!(
+            served(broker.sockets[0]),
+            files.certificate(to),
+            "{halves:?}"
+        );
     }
     assert_eq!(
         files.records("certificate_reload_failed"),
@@ -503,7 +482,7 @@ fn a_pair_that_cannot_be_served_leaves_the_one_in_force() {
         );
     }
     files.configure(&body);
-    let broker = Broker::start(&files, names.len());
+    let broker = start_broker(&files, names.len());
     let whole = std::fs::read(files.path("new.crt")).unwrap();
     let write = |name: &str, bytes: &[u8]| std::fs::write(files.path(name), bytes).unwrap();
     files.put("crt", "new", "mismatch");
@@ -532,7 +511,7 @@ fn a_pair_that_cannot_be_served_leaves_the_one_in_force() {
         waited > Duration::from_millis(9_900) && waited < Duration::from_secs(20),
         "{waited:?}"
     );
-    for ((name, kind, cause, date), at) in spoiled.iter().zip(&broker.at) {
+    for ((name, kind, cause, date), at) in spoiled.iter().zip(&broker.sockets) {
         let file = files.path(&format!("{name}.{kind}")).display().to_string();
         let record = failed.iter().find(|record| record["file"] == file);
         let record = record.unwrap_or_else(|| panic!("{name}: {failed:#?}"));
@@ -541,8 +520,8 @@ fn a_pair_that_cannot_be_served_leaves_the_one_in_force() {
         assert!(record["valid_until"].is_string(), "{name}");
         assert_eq!(served(*at), files.certificate("old"), "{name}");
     }
-    assert_eq!(served(broker.at[9]), files.certificate("new"));
-    assert_eq!(served(broker.at[10]), files.certificate("ended-too"));
+    assert_eq!(served(broker.sockets[9]), files.certificate("new"));
+    assert_eq!(served(broker.sockets[10]), files.certificate("ended-too"));
 }
 
 /// A signal is never made to wait: while a bad pair is read again, a user
@@ -565,9 +544,9 @@ fn a_removed_user_is_out_while_a_bad_pair_is_read_again() {
     files.configure(
         "allow_anonymous false\npassword_file @/passwd\nlistener 0 127.0.0.1\ncertfile @/live.crt\nkeyfile @/live.key\n",
     );
-    let broker = Broker::start(&files, 1);
+    let broker = start_broker(&files, 1);
     let open = |name: &str| {
-        let client = Client::open(broker.at[0], name, Some((name, "secret")), None);
+        let client = Client::open(broker.sockets[0], name, Some((name, "secret")), None);
         client.expect("a TLS connection")
     };
     let ((mut stays, one), (mut leaves, other)) = (open("stays"), open("leaves"));
@@ -601,7 +580,7 @@ fn a_stop_does_not_wait_for_the_reading() {
     files.configure(
         "allow_anonymous true\nlistener 0 127.0.0.1\ncertfile @/live.crt\nkeyfile @/live.key\n",
     );
-    let mut broker = Broker::start(&files, 1);
+    let mut broker = start_broker(&files, 1);
     files.put("crt", "new", "live");
     broker.hup();
     files.wait_for("policy_reload_completed", 1);
@@ -650,7 +629,7 @@ fn renewed_with_client_certificates(by_file: bool) {
         files.configure(
             "listener 0 127.0.0.1\ncertfile @/live.crt\nkeyfile @/live.key\ncafile @/ca.crt\nrequire_certificate true\nmqttiumd_identities @/identities.json\n",
         );
-        Broker::start(&files, 1)
+        start_broker(&files, 1)
     } else {
         #[rustfmt::skip]
         let args = [
@@ -659,12 +638,12 @@ fn renewed_with_client_certificates(by_file: bool) {
             "--tls-cert", &path("live.crt"), "--tls-key", &path("live.key"),
             "--client-ca", &path("ca.crt"), "--identities", &path("identities.json"),
         ];
-        Broker::start_with(&args, 1)
+        start_broker_with(&args, 1)
     };
     let enters = |name: &str| {
         let (cert, key) = (format!("{name}.crt"), format!("{name}.key"));
         let (cert, key) = (files.path(&cert), files.path(&key));
-        Client::open(broker.at[0], "c", None, Some((&cert, &key))).map(|(client, returned)| {
+        Client::open(broker.sockets[0], "c", None, Some((&cert, &key))).map(|(client, returned)| {
             assert_eq!(returned, 0);
             client.served()
         })
@@ -710,8 +689,8 @@ fn renewals_disturb_no_connection() {
     files.configure(
         "allow_anonymous true\nlistener 0 127.0.0.1\ncertfile @/live.crt\nkeyfile @/live.key\n",
     );
-    let broker = Broker::start(&files, 1);
-    let at = broker.at[0];
+    let broker = start_broker(&files, 1);
+    let at = broker.sockets[0];
     let (mut open, _) = Client::open(at, "open", None, None).unwrap();
     let pairs = [files.certificate("one"), files.certificate("two")];
     let over = AtomicBool::new(false);

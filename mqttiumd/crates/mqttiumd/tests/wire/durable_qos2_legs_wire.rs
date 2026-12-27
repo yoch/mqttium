@@ -22,11 +22,11 @@
 //! left outstanding via a clean reconnect + PINGREQ/PINGRESP barrier.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::os::unix::process::ExitStatusExt;
+use crate::support::{
+    Broker, Client, broker_command, packet as frame, read_varint, text as push_text,
+};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -67,24 +67,7 @@ impl Case {
             .args(["--listen", "127.0.0.1:0"])
             .arg("--events")
             .arg(self.0.join(format!("{label}.events.jsonl")));
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("broker stdout"))
-            .read_line(&mut line)
-            .expect("read broker readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.trim_end_matches(',').parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line of {label}: {line:?}"));
-        Broker {
-            child: Some(child),
-            addr,
-        }
+        Broker::start_list(&mut command)
     }
 }
 
@@ -92,75 +75,6 @@ impl Drop for Case {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-struct Broker {
-    child: Option<Child>,
-    addr: SocketAddr,
-}
-
-impl Broker {
-    fn kill(mut self) {
-        let mut child = self.child.take().expect("running broker");
-        child.kill().expect("send SIGKILL");
-        let status = child.wait().expect("wait for killed broker");
-        assert_eq!(status.signal(), Some(9), "expected SIGKILL, got {status}");
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
-}
-
-fn push_varint(mut n: usize, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (n % 128) as u8;
-        n /= 128;
-        if n > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if n == 0 {
-            return;
-        }
-    }
-}
-
-fn read_varint(bytes: &[u8]) -> (usize, usize) {
-    let (mut value, mut shift) = (0usize, 0);
-    for (idx, &byte) in bytes.iter().enumerate() {
-        value |= usize::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return (value, idx + 1);
-        }
-        shift += 7;
-    }
-    panic!("truncated varint");
-}
-
-fn push_text(s: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&u16::try_from(s.len()).unwrap().to_be_bytes());
-    out.extend_from_slice(s.as_bytes());
-}
-
-fn frame(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    push_varint(body.len(), &mut out);
-    out.extend_from_slice(body);
-    out
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,73 +86,9 @@ struct ReceivedPublish {
     payload: Vec<u8>,
 }
 
-struct Client {
-    stream: TcpStream,
-    level: u8,
-}
-
 impl Client {
-    /// Connects a persistent session (`Clean Start 0` / `Clean Session 0`).
-    /// For MQTT 5.0 sets Session Expiry Interval = 600 s and optionally
-    /// Receive Maximum = `receive_max`.
-    fn connect(addr: SocketAddr, level: u8, id: &str, receive_max: Option<u16>) -> (Self, bool) {
-        let mut stream = TcpStream::connect(addr).expect("connect TCP");
-        stream.set_nodelay(true).expect("nodelay");
-        stream.set_read_timeout(Some(WAIT)).expect("read timeout");
-        stream.set_write_timeout(Some(WAIT)).expect("write timeout");
-
-        let mut body = Vec::new();
-        push_text("MQTT", &mut body);
-        body.push(level);
-        body.push(0x00); // Clean Start / Clean Session = 0 (persistent)
-        body.extend_from_slice(&60u16.to_be_bytes());
-        if level == V5 {
-            let mut props = Vec::new();
-            props.push(0x11);
-            props.extend_from_slice(&EXPIRY.to_be_bytes());
-            if let Some(rm) = receive_max {
-                props.push(0x21);
-                props.extend_from_slice(&rm.to_be_bytes());
-            }
-            push_varint(props.len(), &mut body);
-            body.extend_from_slice(&props);
-        }
-        push_text(id, &mut body);
-        stream
-            .write_all(&frame(0x10, &body))
-            .expect("write CONNECT");
-
-        let mut client = Self { stream, level };
-        let (first, connack) = client.read_raw();
-        assert_eq!(first, 0x20, "expected CONNACK for {id}");
-        assert_eq!(connack[1], 0x00, "expected CONNACK success for {id}");
-        (client, connack[0] & 1 == 1)
-    }
-
-    fn read_raw(&mut self) -> (u8, Vec<u8>) {
-        let mut first = [0u8; 1];
-        self.stream
-            .read_exact(&mut first)
-            .expect("read packet type");
-        let mut len_bytes = Vec::new();
-        loop {
-            let mut b = [0u8; 1];
-            self.stream
-                .read_exact(&mut b)
-                .expect("read remaining length");
-            len_bytes.push(b[0]);
-            if b[0] & 0x80 == 0 {
-                break;
-            }
-        }
-        let (len, _) = read_varint(&len_bytes);
-        let mut body = vec![0u8; len];
-        self.stream.read_exact(&mut body).expect("read packet body");
-        (first[0], body)
-    }
-
-    fn send(&mut self, bytes: &[u8]) {
-        self.stream.write_all(bytes).expect("write packet");
+    fn open_qos2(addr: SocketAddr, level: u8, id: &str, receive_max: Option<u16>) -> (Self, bool) {
+        Self::persistent(addr, level, id, receive_max, EXPIRY, WAIT)
     }
 
     fn subscribe_qos2(&mut self, packet_id: u16, filter: &str) {
@@ -249,7 +99,7 @@ impl Client {
         push_text(filter, &mut body);
         body.push(2);
         self.send(&frame(0x82, &body));
-        let (first, suback) = self.read_raw();
+        let (first, suback) = self.read();
         assert_eq!(first, 0x90, "expected SUBACK");
         assert_eq!(u16::from_be_bytes([suback[0], suback[1]]), packet_id);
         assert_eq!(suback.last(), Some(&2), "expected QoS 2 granted");
@@ -268,7 +118,7 @@ impl Client {
     }
 
     fn read_pubrec(&mut self, expected_pid: u16) -> u8 {
-        let (first, body) = self.read_raw();
+        let (first, body) = self.read();
         assert_eq!(first, 0x50, "expected PUBREC, got 0x{first:02x}");
         let pid = u16::from_be_bytes([body[0], body[1]]);
         assert_eq!(pid, expected_pid, "PUBREC packet identifier mismatch");
@@ -284,7 +134,7 @@ impl Client {
     }
 
     fn read_pubrel(&mut self, expected_pid: u16) {
-        let (first, body) = self.read_raw();
+        let (first, body) = self.read();
         assert_eq!(first, 0x62, "expected PUBREL, got 0x{first:02x}");
         let pid = u16::from_be_bytes([body[0], body[1]]);
         assert_eq!(pid, expected_pid, "PUBREL packet identifier mismatch");
@@ -299,7 +149,7 @@ impl Client {
     }
 
     fn read_pubcomp(&mut self, expected_pid: u16) -> u8 {
-        let (first, body) = self.read_raw();
+        let (first, body) = self.read();
         assert_eq!(first, 0x70, "expected PUBCOMP, got 0x{first:02x}");
         let pid = u16::from_be_bytes([body[0], body[1]]);
         assert_eq!(pid, expected_pid, "PUBCOMP packet identifier mismatch");
@@ -328,7 +178,7 @@ impl Client {
     }
 
     fn read_publish(&mut self) -> ReceivedPublish {
-        let (first, body) = self.read_raw();
+        let (first, body) = self.read();
         assert_eq!(first & 0xf0, 0x30, "expected PUBLISH, got 0x{first:02x}");
         let dup = (first & 0x08) != 0;
         let qos = (first >> 1) & 0x03;
@@ -358,7 +208,7 @@ impl Client {
 
     fn ping_expect_quiet(&mut self) {
         self.send(&[0xc0, 0x00]);
-        let (first, body) = self.read_raw();
+        let (first, body) = self.read();
         assert_eq!(
             (first, body.as_slice()),
             (0xd0, &[][..]),
@@ -400,11 +250,11 @@ fn verify_reuse_and_nothing_outstanding(
 
     // Reconnect both sessions (takeover): any still-unacknowledged outbound
     // PUBLISH or PUBREL would be replayed ahead of PINGRESP.
-    let (mut pub_check, pub_present) = Client::connect(addr, level, pub_id, None);
+    let (mut pub_check, pub_present) = Client::open_qos2(addr, level, pub_id, None);
     assert!(pub_present, "publisher session should still be present");
     pub_check.ping_expect_quiet();
 
-    let (mut sub_check, sub_present) = Client::connect(addr, level, sub_id, Some(1));
+    let (mut sub_check, sub_present) = Client::open_qos2(addr, level, sub_id, Some(1));
     assert!(sub_present, "subscriber session should still be present");
     sub_check.ping_expect_quiet();
 }
@@ -417,11 +267,11 @@ fn run_kill_after_pubrec(level: u8, tag: &str) {
     let sub_id = format!("qos2-sub-{tag}");
 
     let broker1 = case.start("run1");
-    let (mut sub1, sub_present) = Client::connect(broker1.addr, level, &sub_id, Some(1));
+    let (mut sub1, sub_present) = Client::open_qos2(broker1.addr, level, &sub_id, Some(1));
     assert!(!sub_present);
     sub1.subscribe_qos2(1, TOPIC);
 
-    let (mut pub1, pub_present) = Client::connect(broker1.addr, level, &pub_id, None);
+    let (mut pub1, pub_present) = Client::open_qos2(broker1.addr, level, &pub_id, None);
     assert!(!pub_present);
     pub1.send_publish_qos2(PUB_PID, false, TOPIC, FIRST_PAYLOAD);
     assert_eq!(pub1.read_pubrec(PUB_PID), 0x00, "initial PUBREC");
@@ -438,7 +288,7 @@ fn run_kill_after_pubrec(level: u8, tag: &str) {
     drop(sub1);
 
     let broker2 = case.start("run2");
-    let (mut pub2, pub_present) = Client::connect(broker2.addr, level, &pub_id, None);
+    let (mut pub2, pub_present) = Client::open_qos2(broker2.addr, level, &pub_id, None);
     assert!(
         pub_present,
         "publisher session lost after kill after PUBREC"
@@ -454,7 +304,7 @@ fn run_kill_after_pubrec(level: u8, tag: &str) {
     pub2.send_pubrel(PUB_PID);
     assert_eq!(pub2.read_pubcomp(PUB_PID), 0x00, "PUBCOMP after resume");
 
-    let (mut sub2, sub_present) = Client::connect(broker2.addr, level, &sub_id, Some(1));
+    let (mut sub2, sub_present) = Client::open_qos2(broker2.addr, level, &sub_id, Some(1));
     assert!(
         sub_present,
         "subscriber session lost after kill after PUBREC"
@@ -493,11 +343,11 @@ fn run_kill_after_release_before_pubcomp_read(level: u8, tag: &str) {
     let sub_id = format!("qos2-sub-{tag}");
 
     let broker1 = case.start("run1");
-    let (mut sub1, sub_present) = Client::connect(broker1.addr, level, &sub_id, Some(1));
+    let (mut sub1, sub_present) = Client::open_qos2(broker1.addr, level, &sub_id, Some(1));
     assert!(!sub_present);
     sub1.subscribe_qos2(1, TOPIC);
 
-    let (mut pub1, pub_present) = Client::connect(broker1.addr, level, &pub_id, None);
+    let (mut pub1, pub_present) = Client::open_qos2(broker1.addr, level, &pub_id, None);
     assert!(!pub_present);
     pub1.send_publish_qos2(PUB_PID, false, TOPIC, FIRST_PAYLOAD);
     assert_eq!(pub1.read_pubrec(PUB_PID), 0x00, "initial PUBREC");
@@ -516,7 +366,7 @@ fn run_kill_after_release_before_pubcomp_read(level: u8, tag: &str) {
     drop(sub1);
 
     let broker2 = case.start("run2");
-    let (mut pub2, pub_present) = Client::connect(broker2.addr, level, &pub_id, None);
+    let (mut pub2, pub_present) = Client::open_qos2(broker2.addr, level, &pub_id, None);
     assert!(pub_present, "publisher session lost after release kill");
     // Publisher never read PUBCOMP, so it repeats PUBREL(PUB_PID).
     pub2.send_pubrel(PUB_PID);
@@ -530,7 +380,7 @@ fn run_kill_after_release_before_pubcomp_read(level: u8, tag: &str) {
         assert_eq!(comp_reason, 0x00);
     }
 
-    let (mut sub2, sub_present) = Client::connect(broker2.addr, level, &sub_id, Some(1));
+    let (mut sub2, sub_present) = Client::open_qos2(broker2.addr, level, &sub_id, Some(1));
     assert!(sub_present, "subscriber session lost after release kill");
     let resumed = sub2.read_publish();
     assert_eq!(resumed.topic, TOPIC);
@@ -561,11 +411,11 @@ fn run_kill_after_outgoing_pubrel_before_pubcomp(level: u8, tag: &str) {
     let sub_id = format!("qos2-sub-{tag}");
 
     let broker1 = case.start("run1");
-    let (mut sub1, sub_present) = Client::connect(broker1.addr, level, &sub_id, Some(1));
+    let (mut sub1, sub_present) = Client::open_qos2(broker1.addr, level, &sub_id, Some(1));
     assert!(!sub_present);
     sub1.subscribe_qos2(1, TOPIC);
 
-    let (mut pub1, pub_present) = Client::connect(broker1.addr, level, &pub_id, None);
+    let (mut pub1, pub_present) = Client::open_qos2(broker1.addr, level, &pub_id, None);
     assert!(!pub_present);
     pub1.send_publish_qos2(PUB_PID, false, TOPIC, FIRST_PAYLOAD);
     assert_eq!(pub1.read_pubrec(PUB_PID), 0x00);
@@ -587,7 +437,7 @@ fn run_kill_after_outgoing_pubrel_before_pubcomp(level: u8, tag: &str) {
     drop(sub1);
 
     let broker2 = case.start("run2");
-    let (mut sub2, sub_present) = Client::connect(broker2.addr, level, &sub_id, Some(1));
+    let (mut sub2, sub_present) = Client::open_qos2(broker2.addr, level, &sub_id, Some(1));
     assert!(
         sub_present,
         "subscriber session lost after outgoing PUBREL kill"
@@ -596,7 +446,7 @@ fn run_kill_after_outgoing_pubrel_before_pubcomp(level: u8, tag: &str) {
     sub2.read_pubrel(out_pid);
     sub2.send_pubcomp(out_pid);
 
-    let (mut pub2, pub_present) = Client::connect(broker2.addr, level, &pub_id, None);
+    let (mut pub2, pub_present) = Client::open_qos2(broker2.addr, level, &pub_id, None);
     assert!(
         pub_present,
         "publisher session lost after outgoing PUBREL kill"

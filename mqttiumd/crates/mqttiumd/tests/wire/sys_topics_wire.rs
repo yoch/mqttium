@@ -3,58 +3,31 @@
 //! who may read them, and a broker that has none.
 #![cfg(target_os = "linux")]
 
+use crate::support::Broker;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-}
-
-impl Broker {
-    fn start(dir: &Path, settings: &str, options: &[&str]) -> Self {
-        let conf = dir.join("mosquitto.conf");
-        let journal = dir.join("events.jsonl");
-        std::fs::write(
-            &conf,
-            format!(
-                "listener 0 127.0.0.1\nallow_anonymous true\nlog_dest file {}\n{settings}",
-                journal.display()
-            ),
-        )
-        .unwrap();
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+fn start_broker(dir: &Path, settings: &str, options: &[&str]) -> Broker {
+    let conf = dir.join("mosquitto.conf");
+    let journal = dir.join("events.jsonl");
+    std::fs::write(
+        &conf,
+        format!(
+            "listener 0 127.0.0.1\nallow_anonymous true\nlog_dest file {}\n{settings}",
+            journal.display()
+        ),
+    )
+    .unwrap();
+    Broker::start(
+        std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
             .args(["-c", conf.to_str().unwrap()])
-            .args(options)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|line| line.split_whitespace().next())
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .parse()
-            .unwrap();
-        Self { child, addr }
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+            .args(options),
+    )
 }
 
 struct Dir(PathBuf);
@@ -158,7 +131,7 @@ fn push(body: &mut Vec<u8>, text: &str) {
 fn the_figures(name: &str, storage: &str) {
     let dir = Dir::new(name);
     let settings = storage.replace("DIR", dir.0.to_str().unwrap());
-    let broker = Broker::start(&dir.0, &format!("sys_interval 1\n{settings}\n"), &[]);
+    let broker = start_broker(&dir.0, &format!("sys_interval 1\n{settings}\n"), &[]);
     let mut reader = Client::connect(broker.addr, "reader");
     reader.subscribe("t");
     let mut publisher = Client::connect(broker.addr, "publisher");
@@ -255,7 +228,7 @@ fn a_client_reads_the_topics_it_may() {
     );
     {
         let options = &[];
-        let broker = Broker::start(&dir.0, &settings, options);
+        let broker = start_broker(&dir.0, &settings, options);
         let mut wild = Client::connect(broker.addr, "wild");
         wild.subscribe("#");
         let mut reader = Client::connect(broker.addr, "reader");
@@ -271,7 +244,7 @@ fn a_client_reads_the_topics_it_may() {
 #[test]
 fn a_broker_without_an_interval_has_no_topics() {
     let dir = Dir::new("off");
-    let broker = Broker::start(&dir.0, "sys_interval 0\npersistence false\n", &[]);
+    let broker = start_broker(&dir.0, "sys_interval 0\npersistence false\n", &[]);
     let mut reader = Client::connect(broker.addr, "reader");
     reader.subscribe("$SYS/#");
     assert_eq!(reader.packet(Duration::from_millis(500)), None);
@@ -285,7 +258,7 @@ fn the_records_of_the_journal_are_published() {
     {
         let dir = Dir::new("log");
         let settings = "log_dest topic\nlog_type all\nsys_interval 0\n";
-        let broker = Broker::start(&dir.0, settings, &[]);
+        let broker = start_broker(&dir.0, settings, &[]);
         let mut watcher = Client::connect(broker.addr, "watcher");
         watcher.subscribe("$SYS/broker/log/#");
         drop(Client::connect(broker.addr, "visitor"));

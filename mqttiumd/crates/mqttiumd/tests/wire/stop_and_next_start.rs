@@ -25,11 +25,12 @@
 //! the same mode would.
 #![cfg(target_os = "linux")]
 use crate::journal;
+use crate::support::{Broker, broker_command, text};
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
@@ -129,64 +130,54 @@ impl Drop for Directory {
     }
 }
 
-struct Broker {
-    child: Child,
-    address: SocketAddr,
-    events: PathBuf,
+fn start_broker(directory: &Path, label: &str, mode: &[&str]) -> Broker {
+    try_start_broker(directory, label, mode)
+        .unwrap_or_else(|refused| panic!("{label}: no readiness line: {refused:?}"))
+}
+
+/// The broker, or the status and the text of one that refuses to start.
+fn try_start_broker(
+    directory: &Path,
+    label: &str,
+    mode: &[&str],
+) -> Result<Broker, (Option<i32>, String)> {
+    let events = directory.join(format!("{label}.jsonl"));
+    // An opening waits for the medium, which other suites share.
+    let patient = directory.join("patient.conf");
+    std::fs::write(&patient, "mqttiumd_connect_timeout 60\n").unwrap();
+    let mut child = broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
+        .arg("-c")
+        .arg(&patient)
+        .arg("--db")
+        .arg(directory.join("store.sqlite"))
+        .args(["--listen", "127.0.0.1:0", "--event-level", "audit"])
+        .arg("--events")
+        .arg(&events)
+        .args(mode)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let mut errors = child.stderr.take().unwrap();
+    let address = ready
+        .strip_prefix("mqttiumd ready ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|text| text.trim_end_matches(',').parse().ok());
+    let Some(address) = address else {
+        let mut text = String::new();
+        errors.read_to_string(&mut text).unwrap();
+        return Err((child.wait().unwrap().code(), text));
+    };
+    std::thread::spawn(move || std::io::copy(&mut errors, &mut std::io::stderr()));
+    Ok(Broker::new(child, address).with_events(events))
 }
 
 impl Broker {
-    fn start(directory: &Path, label: &str, mode: &[&str]) -> Self {
-        Self::try_start(directory, label, mode)
-            .unwrap_or_else(|refused| panic!("{label}: no readiness line: {refused:?}"))
-    }
-
-    /// The broker, or the status and the text of one that refuses to start.
-    fn try_start(
-        directory: &Path,
-        label: &str,
-        mode: &[&str],
-    ) -> Result<Self, (Option<i32>, String)> {
-        let events = directory.join(format!("{label}.jsonl"));
-        // An opening waits for the medium, which other suites share.
-        let patient = directory.join("patient.conf");
-        std::fs::write(&patient, "mqttiumd_connect_timeout 60\n").unwrap();
-        let mut child = broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
-            .arg("-c")
-            .arg(&patient)
-            .arg("--db")
-            .arg(directory.join("store.sqlite"))
-            .args(["--listen", "127.0.0.1:0", "--event-level", "audit"])
-            .arg("--events")
-            .arg(&events)
-            .args(mode)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut ready = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
-        let mut errors = child.stderr.take().unwrap();
-        let address = ready
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.trim_end_matches(',').parse().ok());
-        let Some(address) = address else {
-            let mut text = String::new();
-            errors.read_to_string(&mut text).unwrap();
-            return Err((child.wait().unwrap().code(), text));
-        };
-        std::thread::spawn(move || std::io::copy(&mut errors, &mut std::io::stderr()));
-        Ok(Self {
-            child,
-            address,
-            events,
-        })
-    }
-
-    fn records(&self, kind: &str) -> Vec<serde_json::Value> {
+    fn run_records(&self, kind: &str) -> Vec<serde_json::Value> {
         journal::journal_file_text(&self.events)
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -207,18 +198,6 @@ impl Broker {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn text(value: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
-    out.extend_from_slice(value.as_bytes());
 }
 
 fn send(stream: &mut TcpStream, first: u8, body: &[u8]) {
@@ -319,14 +298,14 @@ fn table(name: &str, mode: &[&str], signal: Signal) {
     )));
     let _ = std::fs::remove_dir_all(&directory.0);
     std::fs::create_dir_all(&directory.0).unwrap();
-    let mut broker = Broker::start(&directory.0, "first", mode);
-    let (mut watcher, _) = connect(broker.address, "watcher", NEVER, false);
+    let mut broker = start_broker(&directory.0, "first", mode);
+    let (mut watcher, _) = connect(broker.addr, "watcher", NEVER, false);
     subscribe(&mut watcher, "will/#");
     leave(watcher, &[0xe0, 0]);
     let mut clients: Vec<_> = TABLE
         .iter()
         .map(|line| {
-            let (mut stream, _) = connect(broker.address, line.client, line.expiry, line.will);
+            let (mut stream, _) = connect(broker.addr, line.client, line.expiry, line.will);
             subscribe(&mut stream, line.client);
             Some(stream)
         })
@@ -334,9 +313,9 @@ fn table(name: &str, mode: &[&str], signal: Signal) {
     if mode.contains(&"volatile") && !stopped {
         // The place of the kill, in memory: right after an image, which a
         // change made once the clients are there brings.
-        let images = || broker.records("volatile_snapshot_saved").len();
+        let images = || broker.run_records("volatile_snapshot_saved").len();
         let (before, deadline) = (images(), Instant::now() + WAIT);
-        drop(connect(broker.address, "one-more", NEVER, false));
+        drop(connect(broker.addr, "one-more", NEVER, false));
         while images() == before {
             assert!(Instant::now() < deadline, "no image was saved");
             std::thread::sleep(Duration::from_millis(10));
@@ -349,26 +328,26 @@ fn table(name: &str, mode: &[&str], signal: Signal) {
             }
         }
     }
-    let taken_over = connect(broker.address, "zero-taken-over", 0, false);
+    let taken_over = connect(broker.addr, "zero-taken-over", 0, false);
     let unanswered =
-        ["zero-unanswered", "zero-taken-over"].map(|client| dial(broker.address, client, 0, false));
+        ["zero-unanswered", "zero-taken-over"].map(|client| dial(broker.addr, client, 0, false));
     let status = broker.end(signal);
     assert_eq!(status.success(), stopped, "{status}");
     drop((unanswered, taken_over, clients));
 
-    let broker = Broker::start(&directory.0, "second", mode);
+    let broker = start_broker(&directory.0, "second", mode);
     let found: Vec<_> = TABLE
         .iter()
         .map(|line| {
-            let (_, present) = connect(broker.address, line.client, line.expiry, false);
+            let (_, present) = connect(broker.addr, line.client, line.expiry, false);
             (line, present)
         })
         .collect();
     for client in ["zero-unanswered", "zero-taken-over"] {
-        let (_, present) = connect(broker.address, client, 0, false);
+        let (_, present) = connect(broker.addr, client, 0, false);
         assert!(!present, "{client}");
     }
-    let wills = published_wills(broker.address);
+    let wills = published_wills(broker.addr);
     let mut wrong = Vec::new();
     for (line, present) in found {
         let published = wills.iter().filter(|client| *client == line.client).count();
@@ -386,17 +365,6 @@ fn table(name: &str, mode: &[&str], signal: Signal) {
 const DURABLE: &[&str] = &["--storage-mode", "durable"];
 const LOG: &[&str] = &["--storage-mode", "log"];
 const VOLATILE: &[&str] = &["--storage-mode", "volatile", "--snapshot-interval", "1"];
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
-}
 
 #[test]
 fn a_durable_stop_leaves_what_the_table_says() {
@@ -499,20 +467,20 @@ fn a_message_under_the_identifier_of_one_before_the_stop_is_stored_too() {
             std::env::temp_dir().join(format!("mqttiumd-identifier-{name}-{}", std::process::id())),
         );
         std::fs::create_dir_all(&directory.0).unwrap();
-        let mut broker = Broker::start(&directory.0, "first", mode);
-        let (mut away, _) = connect(broker.address, "away", NEVER, false);
+        let mut broker = start_broker(&directory.0, "first", mode);
+        let (mut away, _) = connect(broker.addr, "away", NEVER, false);
         subscribe(&mut away, "kept");
         leave(away, &[0xe0, 0]);
-        let open = exactly_once(broker.address, "sender", false, "first");
+        let open = exactly_once(broker.addr, "sender", false, "first");
         broker.end(signal);
         drop(open);
-        let broker = Broker::start(&directory.0, "second", mode);
-        drop(exactly_once(broker.address, "sender", true, "first"));
-        let mut sender = exactly_once(broker.address, "sender", false, "second");
+        let broker = start_broker(&directory.0, "second", mode);
+        drop(exactly_once(broker.addr, "sender", true, "first"));
+        let mut sender = exactly_once(broker.addr, "sender", false, "second");
         send(&mut sender, 0x62, &[0, 7]);
         let answer = read_frame(&mut sender).unwrap();
         assert_eq!(answer, (0x70, vec![0, 7]), "{name}: PUBCOMP");
-        assert_eq!(waiting(broker.address), ["first", "second"], "{name}");
+        assert_eq!(waiting(broker.addr), ["first", "second"], "{name}");
     }
 }
 
@@ -526,15 +494,15 @@ fn left_by(mode: &[&str], signal: Signal) -> Directory {
         std::process::id()
     )));
     std::fs::create_dir_all(&directory.0).unwrap();
-    let mut broker = Broker::start(&directory.0, "first", mode);
-    let (mut away, _) = connect(broker.address, "away", NEVER, false);
+    let mut broker = start_broker(&directory.0, "first", mode);
+    let (mut away, _) = connect(broker.addr, "away", NEVER, false);
     subscribe(&mut away, "kept");
     leave(away, &[0xe0, 0]);
-    publish(broker.address, SENT[0]);
+    publish(broker.addr, SENT[0]);
     assert!(broker.end(Signal::SIGTERM).success());
-    let mut broker = Broker::start(&directory.0, "second", mode);
+    let mut broker = start_broker(&directory.0, "second", mode);
     for message in &SENT[1..] {
-        publish(broker.address, message);
+        publish(broker.addr, message);
     }
     broker.end(signal);
     directory
@@ -546,12 +514,8 @@ fn every_other_mode_finds(mode: &[&str], signal: Signal, kept: &[&str]) {
     for other in MODES.into_iter().filter(|other| *other != mode) {
         let directory = left_by(mode, signal);
         for (label, next) in [("other", other), ("back", mode)] {
-            let mut broker = Broker::start(&directory.0, label, next);
-            assert_eq!(
-                waiting(broker.address),
-                kept,
-                "{mode:?}, {signal}, {next:?}"
-            );
+            let mut broker = start_broker(&directory.0, label, next);
+            assert_eq!(waiting(broker.addr), kept, "{mode:?}, {signal}, {next:?}");
             assert!(broker.end(Signal::SIGTERM).success());
         }
     }
@@ -598,7 +562,7 @@ fn a_log_that_is_refused_is_refused_in_every_mode_and_kept() {
         }
         let refused = MODES.map(|mode| {
             let label = format!("{case}-{}", mode[1]);
-            let refused = Broker::try_start(&directory.0, &label, mode).err();
+            let refused = try_start_broker(&directory.0, &label, mode).err();
             let (status, text) = refused.unwrap_or_else(|| panic!("{label} starts"));
             assert_eq!(status, Some(2), "{label}: {text}");
             assert!(std::fs::read(&log).unwrap() == *bytes, "{label}: kept");

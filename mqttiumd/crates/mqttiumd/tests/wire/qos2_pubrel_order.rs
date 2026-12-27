@@ -3,7 +3,8 @@
 //! message carrying a Message Expiry Interval followed by a second QoS 2
 //! message without expiry to an MQTT 3.1.1 subscriber, verifying PUBREL order
 //! matches PUBREC order through full PUBCOMP resolution of both exchanges.
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::support::broker_command;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -94,22 +95,7 @@ fn mqtt_str(s: &str, out: &mut Vec<u8>) {
 }
 
 fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first).expect("read packet type");
-    let mut remaining = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut b = [0u8; 1];
-        stream.read_exact(&mut b).expect("read remaining length");
-        remaining |= usize::from(b[0] & 0x7f) << shift;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    let mut body = vec![0u8; remaining];
-    stream.read_exact(&mut body).expect("read body");
-    (first[0], body)
+    crate::support::read_packet(stream).expect("read MQTT packet")
 }
 
 fn connect_v5(addr: SocketAddr, client_id: &str) -> TcpStream {
@@ -288,15 +274,4 @@ fn mqtt5_publisher_with_expiry_to_mqtt311_subscriber_preserves_qos2_pubrel_order
     );
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }

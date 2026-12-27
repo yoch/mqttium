@@ -6,11 +6,12 @@
 use crate::certificates;
 use crate::journal;
 use crate::recorded;
+use crate::support::Broker;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -31,78 +32,36 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A broker started from a configuration; stopped and reaped on drop.
-struct Broker {
-    child: Child,
-    dir: PathBuf,
-    /// The address of each listening socket, in the order of the report.
-    sockets: Vec<SocketAddr>,
+/// Starts `body` (the journal and volatile storage added) and reads the
+/// readiness line and the `sockets` start-up report lines.
+fn start_broker(name: &str, body: &str, sockets: usize) -> Broker {
+    let dir = temp_dir(name);
+    start_broker_in(dir, body, sockets)
 }
 
-impl Broker {
-    /// Starts `body` (the journal and volatile storage added) and reads the
-    /// readiness line and the `sockets` start-up report lines.
-    fn start(name: &str, body: &str, sockets: usize) -> Self {
-        let dir = temp_dir(name);
-        Self::start_in(dir, body, sockets)
-    }
+fn start_broker_in(dir: PathBuf, body: &str, sockets: usize) -> Broker {
+    start_broker_with(dir, body, sockets, &[])
+}
 
-    fn start_in(dir: PathBuf, body: &str, sockets: usize) -> Self {
-        Self::start_with(dir, body, sockets, &[])
-    }
-
-    /// `start_in` with more options on the command line.
-    fn start_with(dir: PathBuf, body: &str, sockets: usize, options: &[&str]) -> Self {
-        let conf = dir.join("mosquitto.conf");
-        std::fs::write(
-            &conf,
-            format!(
-                "persistence false\nmqttiumd_events {}\n{body}",
-                dir.join("events.jsonl").display()
-            ),
-        )
-        .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+/// `start_in` with more options on the command line.
+fn start_broker_with(dir: PathBuf, body: &str, sockets: usize, options: &[&str]) -> Broker {
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "persistence false\nmqttiumd_events {}\n{body}",
+            dir.join("events.jsonl").display()
+        ),
+    )
+    .unwrap();
+    Broker::listeners(
+        Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
             .args(["-c", conf.to_str().unwrap()])
             .args(options)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert!(line.starts_with("mqttiumd ready "), "readiness: {line:?}");
-        let mut addresses = Vec::new();
-        for _ in 0..sockets {
-            line.clear();
-            reader.read_line(&mut line).unwrap();
-            let address = line
-                .strip_prefix("mqttiumd listener ")
-                .and_then(|rest| rest.split(": ").next())
-                .and_then(|text| text.parse().ok())
-                .unwrap_or_else(|| panic!("start-up report: {line:?}"));
-            addresses.push(address);
-        }
-        // The rest of the output is not read: keep the pipe drained.
-        std::thread::spawn(move || {
-            let mut sink = Vec::new();
-            let _ = reader.read_to_end(&mut sink);
-        });
-        Self {
-            child,
-            dir,
-            sockets: addresses,
-        }
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+            .stderr(Stdio::inherit()),
+        sockets,
+    )
+    .in_dir(dir, false)
 }
 
 /// A CONNECT: `version` 4 or 5, Clean Start/Session `clean`, and for
@@ -259,7 +218,7 @@ fn tls_connack(
 /// does: the broker answers on 127.0.0.1 and on ::1, on one port.
 #[test]
 fn bare_listener_binds_v4_and_v6() {
-    let broker = Broker::start("bare", "listener 0\nallow_anonymous true\n", 2);
+    let broker = start_broker("bare", "listener 0\nallow_anonymous true\n", 2);
     let [v4, v6] = broker.sockets[..] else {
         panic!("two sockets expected: {:?}", broker.sockets);
     };
@@ -289,7 +248,7 @@ fn bare_listener_binds_v4_and_v6() {
 fn every_listener_has_the_longest_accept_queue_the_kernel_allows() {
     let dir = temp_dir("queue");
     certificates(&dir);
-    let broker = Broker::start_in(
+    let broker = start_broker_in(
         dir.clone(),
         &format!(
             "listener 0\nallow_anonymous true\nlistener 0 127.0.0.1\ncertfile {0}/server.crt\nkeyfile {0}/server.key\n",
@@ -317,7 +276,7 @@ fn every_listener_has_the_longest_accept_queue_the_kernel_allows() {
 /// `listener PORT localhost` binds every address of `localhost`.
 #[test]
 fn a_listener_on_a_host_name_binds_its_addresses() {
-    let broker = Broker::start("host", "listener 0 localhost\nallow_anonymous true\n", 2);
+    let broker = start_broker("host", "listener 0 localhost\nallow_anonymous true\n", 2);
     let ips: Vec<String> = broker.sockets.iter().map(|a| a.ip().to_string()).collect();
     assert_eq!(ips, ["127.0.0.1", "::1"]);
     assert_eq!(broker.sockets[0].port(), broker.sockets[1].port());
@@ -327,7 +286,7 @@ fn a_listener_on_a_host_name_binds_its_addresses() {
 /// `per_listener_settings true`: each keeps its own; nothing bleeds.
 #[test]
 fn per_listener_anonymous_scoped() {
-    let broker = Broker::start(
+    let broker = start_broker(
         "scoped",
         "per_listener_settings true\nlistener 0 127.0.0.1\nallow_anonymous true\nlistener 0 127.0.0.1\nallow_anonymous false\n",
         2,
@@ -362,7 +321,7 @@ fn a_listener_decides_for_itself_on_anonymous_clients() {
             true,
         ),
     ] {
-        let broker = Broker::start(name, &body, 3);
+        let broker = start_broker(name, &body, 3);
         for (socket, open) in broker.sockets.iter().zip([true, false, rest]) {
             for (version, refusal) in [(5, 0x87), (4, 5)] {
                 assert_eq!(
@@ -380,7 +339,7 @@ fn a_listener_decides_for_itself_on_anonymous_clients() {
 /// other listeners serve it.
 #[test]
 fn a_listener_serves_the_versions_that_it_accepts() {
-    let broker = Broker::start(
+    let broker = start_broker(
         "versions",
         "allow_anonymous true\nlistener 0 127.0.0.1\naccept_protocol_versions 4\nlistener 0 127.0.0.1\naccept_protocol_versions 5\nlistener 0 127.0.0.1\n",
         3,
@@ -402,15 +361,15 @@ fn a_listener_serves_the_versions_that_it_accepts() {
             }
         }
     }
-    journalled(&broker.dir, "packet_refused", 4);
-    assert_eq!(journal_count(&broker.dir, "packet_refused"), 4);
+    journalled(broker.dir(), "packet_refused", 4);
+    assert_eq!(journal_count(broker.dir(), "packet_refused"), 4);
 }
 
 /// A listener with neither password file nor anonymous access starts and
 /// refuses everybody, as Mosquitto does.
 #[test]
 fn a_listener_without_anonymous_access_starts_and_refuses_everybody() {
-    let broker = Broker::start("closed", "listener 0 127.0.0.1\n", 1);
+    let broker = start_broker("closed", "listener 0 127.0.0.1\n", 1);
     assert_eq!(
         plain_connack(broker.sockets[0], &connect_packet(5, "anyone", true, None)),
         Some((0x87, None))
@@ -451,7 +410,7 @@ fn still_open(mut stream: &TcpStream) -> bool {
 fn stalled_tls_handshakes_do_not_block_other_listener() {
     let dir = temp_dir("stalled");
     certificates(&dir);
-    let broker = Broker::start_in(
+    let broker = start_broker_in(
         dir.clone(),
         &format!(
             "mqttiumd_tls_handshake_timeout 20\nmqttiumd_connect_timeout 30\nlistener 0 127.0.0.1\nmax_connections 256\nallow_anonymous true\nlistener 0 127.0.0.1\nmax_connections 256\ncertfile {0}/server.crt\nkeyfile {0}/server.key\n",
@@ -489,7 +448,7 @@ fn tls12_on_server_only_listener() {
     let dir = temp_dir("tls12");
     certificates(&dir);
     let d = dir.display();
-    let broker = Broker::start_in(
+    let broker = start_broker_in(
         dir.clone(),
         &format!(
             "allow_anonymous true\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\ncafile {d}/ca.crt\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\ntls_version tlsv1.3\n"
@@ -563,7 +522,7 @@ fn tls12_on_server_only_listener() {
         ),
     )
     .unwrap();
-    let pinned = Broker::start_in(
+    let pinned = start_broker_in(
         dir.clone(),
         &format!(
             "listener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\ncafile {d}/ca.crt\nrequire_certificate true\nmqttiumd_identities {d}/identities.json\ntls_version tlsv1.2\n"
@@ -581,7 +540,7 @@ fn a_user_start_ignores_user_and_names_the_bind_capability() {
     if nix::unistd::geteuid().is_root() {
         return;
     }
-    let broker = Broker::start(
+    let broker = start_broker(
         "user",
         "user nobody\nlistener 0 127.0.0.1\nallow_anonymous true\n",
         1,
@@ -626,7 +585,7 @@ fn a_user_start_ignores_user_and_names_the_bind_capability() {
 /// whose Maximum Packet Size cannot hold the CONNACK is refused (0x95).
 #[test]
 fn an_empty_client_id_is_assigned_or_refused() {
-    let broker = Broker::start(
+    let broker = start_broker(
         "empty-id",
         "per_listener_settings true\nlistener 0 127.0.0.1\nallow_anonymous true\nauto_id_prefix pfx-\nlistener 0 127.0.0.1\nallow_anonymous true\nallow_zero_length_clientid false\n",
         2,
@@ -713,7 +672,7 @@ fn established_connections_do_not_hold_the_handshake_budget_of_a_server_only_lis
     let dir = temp_dir("server-only-budget");
     certificates(&dir);
     let d = dir.display();
-    let broker = Broker::start_in(
+    let broker = start_broker_in(
         dir.clone(),
         &format!(
             "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n"
@@ -788,7 +747,7 @@ fn silent_tls_connections_do_not_delay_a_client() {
     let dir = temp_dir("silent");
     certificates(&dir);
     let d = dir.display();
-    let broker = Broker::start_in(
+    let broker = start_broker_in(
         dir.clone(),
         &format!(
             "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 30\nmqttiumd_connect_timeout 60\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\nmax_connections 600\n"
@@ -820,7 +779,7 @@ fn silent_tls_connections_do_not_delay_a_client() {
 fn late_after_a_second(dir: &Path, connections: usize) -> Broker {
     certificates(dir);
     let d = dir.display();
-    Broker::start_in(
+    start_broker_in(
         dir.to_owned(),
         &format!(
             "allow_anonymous true\nmqttiumd_tls_handshake_timeout 8\nmqttiumd_connect_timeout 60\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\nmax_connections {connections}\n"
@@ -874,7 +833,7 @@ fn a_client_of_any_listener_takes_the_room_of_a_late_connection() {
     certificates(&dir);
     let d = dir.display();
     let tls = format!("listener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n");
-    let broker = Broker::start_with(
+    let broker = start_broker_with(
         dir.clone(),
         &format!(
             "allow_anonymous true\nmqttiumd_tls_handshake_timeout 16\nmqttiumd_connect_timeout 60\nlistener 0 127.0.0.1\n{tls}{tls}"
@@ -914,7 +873,7 @@ fn a_client_that_waits_for_a_place_has_its_whole_connect_timeout() {
     let dir = temp_dir("turns");
     certificates(&dir);
     let d = dir.display();
-    let broker = Broker::start_in(
+    let broker = start_broker_in(
         dir.clone(),
         &format!(
             "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 1\nmqttiumd_connect_timeout 2\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\nmax_connections 100\n"
@@ -953,7 +912,7 @@ fn beside_a_tls_listener(dir: &Path, first: &str, connections: usize) -> Broker 
     certificates(dir);
     let d = dir.display();
     let tls = format!("listener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n");
-    Broker::start_with(
+    start_broker_with(
         dir.to_owned(),
         &format!(
             "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 30\nmqttiumd_connect_timeout 60\n{tls}{first}listener 0 127.0.0.1\n{tls}"
@@ -1070,7 +1029,7 @@ fn late_clients_that_all_speak_at_once_leave_room_for_the_others() {
     let dir = temp_dir("all-at-once");
     certificates(&dir);
     let d = dir.display();
-    let broker = Broker::start_with(
+    let broker = start_broker_with(
         dir.clone(),
         &format!(
             "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 16\nmqttiumd_connect_timeout 60\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\nlistener 0 127.0.0.1\n"
@@ -1175,7 +1134,7 @@ fn a_client_without_connect_is_closed_after_its_handshake() {
     let dir = temp_dir("no-connect");
     certificates(&dir);
     let d = dir.display();
-    let broker = Broker::start_in(
+    let broker = start_broker_in(
         dir.clone(),
         &format!(
             "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 1\nmqttiumd_connect_timeout 2\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n"

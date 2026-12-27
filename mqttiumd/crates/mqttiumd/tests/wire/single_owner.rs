@@ -4,10 +4,11 @@
 //! fairness tests also run against the threaded mode (`--io-threads 2`), as
 //! the reference.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::support::{Broker, packet};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -25,48 +26,18 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-    _dir: PathBuf,
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn start(name: &str, extra: &[&str]) -> Broker {
     let dir = temp_dir(name);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-        .args(["--db", dir.join("store.sqlite").to_str().unwrap()])
-        .args(["--listen", "127.0.0.1:0"])
-        .args(["--events", dir.join("events.jsonl").to_str().unwrap()])
-        .args(["--storage-mode", "volatile"])
-        .args(extra)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn mqttiumd");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .expect("readiness line");
-    let addr = line
-        .strip_prefix("mqttiumd ready ")
-        .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"))
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    Broker {
-        child,
-        addr,
-        _dir: dir,
-    }
+    Broker::start(
+        Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["--db", dir.join("store.sqlite").to_str().unwrap()])
+            .args(["--listen", "127.0.0.1:0"])
+            .args(["--events", dir.join("events.jsonl").to_str().unwrap()])
+            .args(["--storage-mode", "volatile"])
+            .args(extra)
+            .stderr(Stdio::piped()),
+    )
+    .in_dir(dir, true)
 }
 
 fn refusal(extra: &[&str]) -> String {
@@ -80,24 +51,6 @@ fn refusal(extra: &[&str]) -> String {
         .expect("run mqttiumd");
     assert!(!out.status.success(), "{extra:?} was accepted");
     String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    let mut length = body.len();
-    loop {
-        let mut byte = (length % 128) as u8;
-        length /= 128;
-        if length > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if length == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(body);
-    out
 }
 
 fn text(value: &[u8]) -> Vec<u8> {

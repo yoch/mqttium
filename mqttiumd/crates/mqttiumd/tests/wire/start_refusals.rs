@@ -4,10 +4,11 @@
 //! exit with status 78, since nothing but a correction can help; the store
 //! and the checks exit with status 2, and may pass at the next start.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::support::Broker;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -130,32 +131,20 @@ fn details(db: &Path, kind: &str) -> serde_json::Value {
         .clone()
 }
 
-struct Broker {
-    child: Child,
+struct RetainedSession {
+    broker: Broker,
     client: TcpStream,
 }
 
-impl Broker {
+impl RetainedSession {
     /// A broker that serves a store, and a client connected to it.
     fn start(args: &[String]) -> Self {
         Self::run(Command::new(env!("CARGO_BIN_EXE_mqttiumd")).args(args))
     }
 
     fn run(command: &mut Command) -> Self {
-        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line
-            .strip_prefix("mqttiumd ready ")
-            .and_then(|rest| rest.split_whitespace().next());
-        let Some(address) = address else {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the broker does not serve: {line:?}");
-        };
-        let mut client = TcpStream::connect(address).unwrap();
+        let broker = Broker::start(command);
+        let mut client = TcpStream::connect(broker.addr).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
@@ -165,7 +154,7 @@ impl Broker {
         let mut connack = [0; 4];
         client.read_exact(&mut connack).unwrap();
         assert_eq!(connack, [0x20, 2, 0, 0]);
-        Self { child, client }
+        Self { broker, client }
     }
 
     /// Has the broker store a retained message of `length` bytes on `topic`.
@@ -215,16 +204,9 @@ impl Broker {
 
     /// Stops the broker as a service manager does.
     fn stop(mut self) {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.broker.child.id()).unwrap());
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        assert!(self.broker.child.wait().unwrap().success());
     }
 }
 
@@ -238,7 +220,7 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
     for mode in ["durable", "log", "volatile"] {
         let dir = temp_dir(&format!("limit-{mode}"));
         let db = dir.join("store.sqlite");
-        let mut broker = Broker::start(&limited(&db, mode, "4M"));
+        let mut broker = RetainedSession::start(&limited(&db, mode, "4M"));
         broker.retain(b'a', 900_000);
         broker.retain(b'b', 900_000);
         broker.stop();
@@ -265,7 +247,7 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
         );
 
         // Another limit, that has room for it.
-        let mut broker = Broker::start(&limited(&db, mode, "4000K"));
+        let mut broker = RetainedSession::start(&limited(&db, mode, "4000K"));
         assert_eq!(broker.retained(2), [900_000, 900_000], "{mode}");
         broker.stop();
         let _ = std::fs::remove_dir_all(&dir);
@@ -287,7 +269,7 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
             args.extend(limited(&db, mode, "4M"));
             args
         };
-        let mut broker = Broker::start(&under(""));
+        let mut broker = RetainedSession::start(&under(""));
         for topic in b'a'..=b'c' {
             broker.retain(topic, 1);
         }
@@ -313,7 +295,7 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
         );
 
         for line in ["mqttiumd_max_retained_messages 3", ""] {
-            let mut broker = Broker::start(&under(line));
+            let mut broker = RetainedSession::start(&under(line));
             assert_eq!(broker.retained(3), [1, 1, 1], "{mode}: {line}");
             broker.stop();
         }
@@ -337,7 +319,7 @@ fn a_start_records_what_the_messages_in_transit_may_take() {
         let (shares, third) = (1, "349525");
         let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
         args.extend(limited(&db, "durable", "4M"));
-        Broker::start(&args).stop();
+        RetainedSession::start(&args).stop();
         let limit = details(&db, "transit_messages_limit");
         assert_eq!(limit["setting"], "1048576", "{limit}");
         assert_eq!(limit["transit_bytes"], "1048576", "{limit}");
@@ -400,13 +382,13 @@ fn a_durable_store_larger_than_the_memory_starts() {
     let dir = temp_dir("larger");
     let db = dir.join("store.sqlite");
     let args = limited(&db, "durable", "256M");
-    let mut broker = Broker::start(&args);
+    let mut broker = RetainedSession::start(&args);
     for topic in b'0'..b'0' + 64 {
         broker.retain(topic, 1_000_000);
     }
     broker.stop();
     let script = "ulimit -d 98304 && exec \"$0\" \"$@\"";
-    Broker::run(
+    RetainedSession::run(
         Command::new("sh")
             .args(["-c", script, env!("CARGO_BIN_EXE_mqttiumd")])
             .args(limited(&db, "durable", "256M")),
@@ -421,7 +403,7 @@ fn a_durable_store_larger_than_the_memory_starts() {
 fn a_store_of_another_format_is_refused_by_its_name() {
     let dir = temp_dir("format");
     let db = dir.join("store.sqlite");
-    Broker::start(&limited(&db, "durable", "4M")).stop();
+    RetainedSession::start(&limited(&db, "durable", "4M")).stop();
     // `PRAGMA user_version`: four bytes at 60 in the header of the file.
     let mut file = std::fs::read(&db).unwrap();
     file[60..64].copy_from_slice(&18_u32.to_be_bytes());
@@ -461,7 +443,7 @@ fn a_start_records_what_the_stored_messages_may_take() {
             );
             continue;
         }
-        Broker::start(&args).stop();
+        RetainedSession::start(&args).stop();
         let share = details(&db, "stored_messages_limit");
         assert_eq!(share["setting"], "10%", "{share}");
         assert!(share["of"].as_str().unwrap().starts_with(of), "{share}");
@@ -489,7 +471,7 @@ fn a_session_with_two_deliveries_under_one_identifier_refuses_the_start() {
             let dir = temp_dir(&format!("identifier-{mode}-{same}"));
             let db = dir.join("store.sqlite");
             let args = limited(&db, mode, "4M");
-            let mut broker = Broker::start(&args);
+            let mut broker = RetainedSession::start(&args);
             let mut subscriber = TcpStream::connect(broker.client.peer_addr().unwrap()).unwrap();
             (subscriber.set_read_timeout(Some(Duration::from_secs(20)))).unwrap();
             subscriber
@@ -552,7 +534,7 @@ fn a_session_with_two_deliveries_under_one_identifier_refuses_the_start() {
                 let refused = details(&db, "startup_or_runtime_refused");
                 assert_eq!(refused["code"], "core_fault", "{mode}: {refused}");
             } else {
-                Broker::start(&args).stop();
+                RetainedSession::start(&args).stop();
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -568,7 +550,7 @@ fn a_damaged_store_says_which_file_and_what_to_do() {
         let dir = temp_dir(damaged);
         let db = dir.join("store.sqlite");
         let args = limited(&db, "durable", "16M");
-        let mut broker = Broker::start(&args);
+        let mut broker = RetainedSession::start(&args);
         // A session that is away, and messages kept for it: more than SQLite
         // keeps in memory (2 MB), so its first one is read from the file.
         let address = broker.client.peer_addr().unwrap();
@@ -610,20 +592,20 @@ fn a_damaged_store_says_which_file_and_what_to_do() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
         command.args(&args).stderr(Stdio::piped());
         let said = if serving {
-            let mut broker = Broker::run(&mut command);
+            let mut broker = RetainedSession::run(&mut command);
             damage();
             let mut back = TcpStream::connect(broker.client.peer_addr().unwrap()).unwrap();
             back.write_all(connect).unwrap();
             let late = std::time::Instant::now() + Duration::from_secs(20);
             let ended = loop {
-                if let Some(ended) = broker.child.try_wait().unwrap() {
+                if let Some(ended) = broker.broker.child.try_wait().unwrap() {
                     break ended;
                 }
                 assert!(std::time::Instant::now() < late, "it still serves");
                 std::thread::sleep(Duration::from_millis(20));
             };
             let mut said = String::new();
-            let mut stderr = broker.child.stderr.take().unwrap();
+            let mut stderr = broker.broker.child.stderr.take().unwrap();
             stderr.read_to_string(&mut said).unwrap();
             assert_eq!(ended.code(), Some(2), "{said}");
             said
@@ -666,7 +648,7 @@ fn a_damaged_store_says_which_file_and_what_to_do() {
 fn a_disk_that_returns_an_error_is_not_a_damaged_store() {
     let dir = temp_dir("disk");
     let db = dir.join("store.sqlite");
-    Broker::start(&limited(&db, "durable", "4M")).stop();
+    RetainedSession::start(&limited(&db, "durable", "4M")).stop();
     // No file of the broker grows past 16 KiB, and SQLite needs one of 32 beside
     // the store. The signal of such a refusal is ignored: a disk sends none.
     let limit = "trap '' XFSZ; exec prlimit --fsize=16384 \"$0\" \"$@\"";

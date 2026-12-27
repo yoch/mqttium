@@ -15,32 +15,18 @@
 //!
 //! Users and passwords are made up for the tests.
 use crate::journal;
+use crate::support::{Broker, packet};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mqttiumd::auth::passwd::pbkdf2_sha512;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-struct Broker {
-    child: Child,
-    dir: PathBuf,
-    /// The address of each listener, in the order of the configuration.
-    sockets: Vec<SocketAddr>,
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -74,93 +60,59 @@ const ACL: &str = "topic readwrite public/#\n\
                    topic readwrite secret/#\n\
                    pattern readwrite users/%u/#\n";
 
-impl Broker {
-    /// Starts a broker on `body` (`@PASSWD@` and `@ACL@` replaced), the
-    /// volatile store and the journal added; `sockets` listeners.
-    fn start(body: &str, users: &[(&str, &str, u8)], sockets: usize) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-identity-wire-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut broker = Broker {
-            child: Command::new("true").spawn().unwrap(),
-            dir,
-            sockets: Vec::new(),
-        };
-        let _ = broker.child.wait();
-        broker.write_users(users);
-        std::fs::write(broker.dir.join("acl"), ACL).unwrap();
-        set_private(&broker.dir.join("acl"));
-        let conf = broker.dir.join("mosquitto.conf");
-        std::fs::write(
-            &conf,
-            format!(
-                "mqttiumd_storage_mode volatile\nlog_dest file {}\n{}",
-                broker.journal_path().display(),
-                body.replace("@PASSWD@", broker.passwd().to_str().unwrap())
-                    .replace("@ACL@", broker.dir.join("acl").to_str().unwrap())
-            ),
-        )
-        .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+/// Starts a broker on `body` (`@PASSWD@` and `@ACL@` replaced), the
+/// volatile store and the journal added; `sockets` listeners.
+fn start_broker(body: &str, users: &[(&str, &str, u8)], sockets: usize) -> Broker {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-identity-wire-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    write_users(&dir.join("passwd"), users);
+    std::fs::write(dir.join("acl"), ACL).unwrap();
+    set_private(&dir.join("acl"));
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "mqttiumd_storage_mode volatile\nlog_dest file {}\n{}",
+            dir.join("events.jsonl").display(),
+            body.replace("@PASSWD@", dir.join("passwd").to_str().unwrap())
+                .replace("@ACL@", dir.join("acl").to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    Broker::listeners(
+        Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
             .args(["-c", conf.to_str().unwrap()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn mqttiumd -c");
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert!(line.starts_with("mqttiumd ready "), "readiness: {line:?}");
-        for _ in 0..sockets {
-            line.clear();
-            reader.read_line(&mut line).unwrap();
-            let address = line
-                .strip_prefix("mqttiumd listener ")
-                .and_then(|rest| rest.split(": ").next())
-                .and_then(|text| text.parse().ok())
-                .unwrap_or_else(|| panic!("start-up report: {line:?}"));
-            broker.sockets.push(address);
-        }
-        std::thread::spawn(move || {
-            let mut sink = Vec::new();
-            let _ = reader.read_to_end(&mut sink);
-        });
-        broker.child = child;
-        broker
-    }
+            .stderr(Stdio::null()),
+        sockets,
+    )
+    .in_dir(dir, false)
+}
 
+impl Broker {
     /// Writes the configuration again with `body`, as `start` wrote it.
     fn rewrite(&self, body: &str) {
         std::fs::write(
-            self.dir.join("mosquitto.conf"),
+            self.dir().join("mosquitto.conf"),
             format!(
                 "mqttiumd_storage_mode volatile\nlog_dest file {}\n{}",
                 self.journal_path().display(),
                 body.replace("@PASSWD@", self.passwd().to_str().unwrap())
-                    .replace("@ACL@", self.dir.join("acl").to_str().unwrap())
+                    .replace("@ACL@", self.dir().join("acl").to_str().unwrap())
             ),
         )
         .unwrap();
     }
 
     fn passwd(&self) -> PathBuf {
-        self.dir.join("passwd")
+        self.dir().join("passwd")
     }
 
     fn journal_path(&self) -> PathBuf {
-        self.dir.join("events.jsonl")
-    }
-
-    fn write_users(&self, users: &[(&str, &str, u8)]) {
-        let lines: Vec<String> = users
-            .iter()
-            .map(|(user, password, salt)| passwd_line(user, password, *salt))
-            .collect();
-        std::fs::write(self.passwd(), lines.join("\n") + "\n").unwrap();
-        set_private(&self.passwd());
+        self.dir().join("events.jsonl")
     }
 
     fn journal(&self) -> String {
@@ -200,24 +152,6 @@ fn field(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
 }
 
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    let mut n = body.len();
-    loop {
-        let mut byte = (n % 128) as u8;
-        n /= 128;
-        if n > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if n == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(body);
-    out
-}
-
 const V5: u8 = 5;
 const V311: u8 = 4;
 
@@ -254,24 +188,7 @@ fn connect(
 }
 
 fn read_packet(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
-    let mut first = [0u8; 1];
-    if stream.read(&mut first).ok()? == 0 {
-        return None;
-    }
-    let mut len = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut b = [0u8; 1];
-        stream.read_exact(&mut b).ok()?;
-        len |= usize::from(b[0] & 0x7f) << shift;
-        shift += 7;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-    }
-    let mut body = vec![0; len];
-    stream.read_exact(&mut body).ok()?;
-    Some((first[0], body))
+    crate::support::read_packet(stream).ok()
 }
 
 /// Connects; returns the stream and the CONNACK body.
@@ -371,7 +288,7 @@ const USERS: [(&str, &str, u8); 2] = [("alice", "a-pw", 1), ("watch", "w-pw", 2)
 /// resumes it herself, her queued message intact.
 #[test]
 fn a_claimed_name_does_not_take_a_verified_session() {
-    let broker = Broker::start(MIXED, &USERS, 2);
+    let broker = start_broker(MIXED, &USERS, 2);
     let (open_l, verified_l) = (broker.sockets[0], broker.sockets[1]);
     let (mut alice, ack) = open(
         verified_l,
@@ -425,7 +342,7 @@ fn a_claimed_name_does_not_take_a_verified_session() {
 /// reading or in writing.
 #[test]
 fn a_name_sent_where_none_is_verified_is_refused() {
-    let broker = Broker::start(MIXED, &USERS, 2);
+    let broker = start_broker(MIXED, &USERS, 2);
     let (open_l, verified_l) = (broker.sockets[0], broker.sockets[1]);
     for version in [V311, V5] {
         let refusal = if version == V5 { 0x87 } else { 5 };
@@ -484,7 +401,7 @@ fn a_name_sent_where_none_is_verified_is_refused() {
 /// session.
 #[test]
 fn a_removed_user_is_erased_beside_an_anonymous_listener() {
-    let broker = Broker::start(MIXED, &USERS, 2);
+    let broker = start_broker(MIXED, &USERS, 2);
     let verified_l = broker.sockets[1];
     let (mut alice, ack) = open(
         verified_l,
@@ -494,10 +411,10 @@ fn a_removed_user_is_erased_beside_an_anonymous_listener() {
     subscribe_qos1(&mut alice, "secret/#");
     alice.write_all(&[0xe0, 0]).unwrap();
     assert!(closed_within(&mut alice, Duration::from_secs(2)));
-    broker.write_users(&USERS[1..]);
+    write_users(&broker.passwd(), &USERS[1..]);
     let done = broker.hup_until_reloaded(1);
     assert!(done.contains("\"closed_sessions\":1"), "{done}");
-    broker.write_users(&USERS);
+    write_users(&broker.passwd(), &USERS);
     broker.hup_until_reloaded(2);
     let (_, ack) = open(
         verified_l,
@@ -510,7 +427,7 @@ fn a_removed_user_is_erased_beside_an_anonymous_listener() {
 /// user name is refused, and why.
 #[test]
 fn the_report_names_a_listener_where_names_are_refused() {
-    let broker = Broker::start(MIXED, &USERS, 2);
+    let broker = start_broker(MIXED, &USERS, 2);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let journal = broker.journal();
@@ -557,7 +474,7 @@ fn connack(addr: SocketAddr, packet: &[u8]) -> (u8, bool) {
 /// and no identifier.
 #[test]
 fn an_empty_client_identifier_is_judged_before_the_credentials_and_assigned_after() {
-    let broker = Broker::start(
+    let broker = start_broker(
         "per_listener_settings true\n\
          listener 0 127.0.0.1\n\
          allow_anonymous false\n\
@@ -620,7 +537,7 @@ fn an_empty_client_identifier_is_judged_before_the_credentials_and_assigned_afte
 #[test]
 fn a_claimed_session_is_not_inherited_when_names_become_verified() {
     let claimed = "listener 0 127.0.0.1\nallow_anonymous true\n";
-    let broker = Broker::start(claimed, &USERS, 1);
+    let broker = start_broker(claimed, &USERS, 1);
     let addr = broker.sockets[0];
     for (client, user) in [("s1", Some("alice")), ("n1", None)] {
         let (mut stream, ack) = open(addr, &connect(V311, client, false, user, None));
@@ -655,7 +572,7 @@ fn names_become_refused_where_unverified_when_a_reload_verifies_names() {
                   allow_anonymous true\n\
                   listener 0 ::1\n\
                   allow_anonymous true\n";
-    let broker = Broker::start(before, &USERS, 2);
+    let broker = start_broker(before, &USERS, 2);
     let open_l = broker.sockets[0];
     let (mut named, ack) = open(open_l, &connect(V311, "b", true, Some("bob"), None));
     assert_eq!(ack, ACCEPTED, "a claimed name while no listener verifies");
@@ -695,7 +612,7 @@ fn a_reload_never_gives_a_listener_the_rules_of_another() {
     let closed = "listener 0 127.0.0.1\nallow_anonymous false\npassword_file @PASSWD@\n";
     let open_to_all = "listener 0 ::1\nallow_anonymous true\n";
     let own = "per_listener_settings true\n";
-    let broker = Broker::start(&format!("{own}{closed}{open_to_all}"), &USERS, 2);
+    let broker = start_broker(&format!("{own}{closed}{open_to_all}"), &USERS, 2);
     let (closed_l, open_l) = (broker.sockets[0], broker.sockets[1]);
     let alice = || {
         open(
@@ -732,7 +649,7 @@ fn a_reload_never_gives_a_listener_the_rules_of_another() {
         as_started(file);
         assert!(alive(&mut unnamed) && alive(&mut named), "{file}");
     }
-    broker.write_users(&USERS[1..]);
+    write_users(&broker.passwd(), &USERS[1..]);
     for (n, (file, body)) in [
         ("closed one removed", format!("{own}{open_to_all}")),
         ("open one removed", format!("{own}{closed}")),
@@ -765,7 +682,7 @@ fn a_reload_never_gives_a_listener_the_rules_of_another() {
 #[test]
 fn a_reload_does_not_open_a_listener_rewritten_for_certificates() {
     let block = "listener 0 127.0.0.1\nallow_anonymous false\n";
-    let broker = Broker::start(&format!("{block}password_file @PASSWD@\n"), &USERS, 1);
+    let broker = start_broker(&format!("{block}password_file @PASSWD@\n"), &USERS, 1);
     let addr = broker.sockets[0];
     broker.rewrite(&format!(
         "{block}certfile s.crt\nkeyfile s.key\ncafile ca.crt\nrequire_certificate true\nmqttiumd_identities ids.json\n"
@@ -779,4 +696,13 @@ fn a_reload_does_not_open_a_listener_rewritten_for_certificates() {
         let alice = connect(version, "a", true, Some("alice"), Some("a-pw"));
         assert_eq!(connack(addr, &alice).0, 0, "v{version}");
     }
+}
+
+fn write_users(passwd: &std::path::Path, users: &[(&str, &str, u8)]) {
+    let lines: Vec<String> = users
+        .iter()
+        .map(|(user, password, salt)| passwd_line(user, password, *salt))
+        .collect();
+    std::fs::write(passwd, lines.join("\n") + "\n").unwrap();
+    set_private(passwd);
 }

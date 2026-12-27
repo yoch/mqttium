@@ -14,10 +14,11 @@
 //! `a_task_with_slow_turns_yields_its_thread_after_each_turn` states the
 //! rule of the reactor in any build.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::support::{Broker, packet};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -35,66 +36,18 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-struct Broker {
-    child: Child,
-    addr: SocketAddr,
-    _dir: PathBuf,
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn start(name: &str, extra: &[&str]) -> Broker {
     let dir = temp_dir(name);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-        .args(["--db", dir.join("store.sqlite").to_str().unwrap()])
-        .args(["--listen", "127.0.0.1:0"])
-        .args(["--events", dir.join("events.jsonl").to_str().unwrap()])
-        .args(["--storage-mode", "volatile"])
-        .args(extra)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn mqttiumd");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .expect("readiness line");
-    let addr = line
-        .strip_prefix("mqttiumd ready ")
-        .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"))
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    Broker {
-        child,
-        addr,
-        _dir: dir,
-    }
-}
-
-fn packet(first: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![first];
-    let mut length = body.len();
-    loop {
-        let mut byte = (length % 128) as u8;
-        length /= 128;
-        if length > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if length == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(body);
-    out
+    Broker::start(
+        Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["--db", dir.join("store.sqlite").to_str().unwrap()])
+            .args(["--listen", "127.0.0.1:0"])
+            .args(["--events", dir.join("events.jsonl").to_str().unwrap()])
+            .args(["--storage-mode", "volatile"])
+            .args(extra)
+            .stderr(Stdio::piped()),
+    )
+    .in_dir(dir, true)
 }
 
 fn text(value: &[u8]) -> Vec<u8> {
@@ -196,6 +149,7 @@ fn wait_for_flood(read: &AtomicU64) {
 /// peer's PINGREQ is answered within a few of those turns.
 #[test]
 fn a_quiet_peer_is_served_beside_a_large_payload_flood() {
+    let _load = crate::support::load_test();
     // The quiet peer is the third connection: it shares the I/O thread of
     // the flood's subscriber.
     let broker = start("quiet-64k", &["--io-threads", "2"]);
@@ -245,6 +199,7 @@ fn a_quiet_peer_is_served_beside_a_large_payload_flood() {
 /// and the time the close waits to be written.
 #[test]
 fn keep_alive_closes_a_silent_client_on_time_beside_a_large_payload_flood() {
+    let _load = crate::support::load_test();
     // The silent client is the third connection: it shares the I/O thread
     // of the flood's subscriber.
     let broker = start("keep-alive-64k", &["--io-threads", "2"]);

@@ -59,6 +59,7 @@ mod start_refusals;
 mod stop_and_next_start;
 mod store_file_modes;
 mod store_options;
+mod support;
 mod sys_topics_wire;
 mod tls_close_wire;
 mod volatile_mode;

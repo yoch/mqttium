@@ -5,7 +5,8 @@
 //! retained restart persistence (durable SQLite & volatile snapshot), and
 //! Maximum Packet Size accounting.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::support::broker_command;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -114,22 +115,7 @@ fn mqtt_str(s: &[u8], out: &mut Vec<u8>) {
 }
 
 fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first).expect("read first byte");
-    let mut remaining = 0usize;
-    let mut shift = 0;
-    loop {
-        let mut b = [0u8; 1];
-        stream.read_exact(&mut b).expect("read varint");
-        remaining |= usize::from(b[0] & 0x7f) << shift;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    let mut body = vec![0u8; remaining];
-    stream.read_exact(&mut body).expect("read body");
-    (first[0], body)
+    crate::support::read_packet(stream).expect("read MQTT packet")
 }
 
 fn connect_v5(addr: SocketAddr, client_id: &str, max_packet: Option<u32>) -> TcpStream {
@@ -627,15 +613,4 @@ fn invalid_response_topic_and_content_type_are_rejected_over_tcp() {
 
     stop_broker(child);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
-/// is put first on its command line, so that the same suite runs in another
-/// configuration, such as the single-owner mode (`--io-threads 0`).
-fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
-    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
-        command.args(extra.split_whitespace());
-    }
-    command
 }
