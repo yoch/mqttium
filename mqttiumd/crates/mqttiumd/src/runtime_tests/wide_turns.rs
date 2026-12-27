@@ -279,15 +279,18 @@ fn the_others_wait_for_one_wide_message() {
         // They come while the store commits the first one: the end of a session
         // first, so that it has a place among them.
         world.runtime.close(leaving, "test_close").unwrap();
-        world.gate.grant_turn();
+        // It ends all that it was given, for a read may come before the message
+        // and take a turn. The runtime learns nothing of it yet.
+        world.gate.grant();
         let arrived: Vec<_> = (0..ARRIVING)
             .map(|n| world.arrives(&format!("arriving-{n}")))
             .collect();
         // The answer to the first one lets a group go: the store takes no other
         // turn unless that is not enough.
         world.serve();
+        assert_eq!(world.stored, 1);
         world.turns_until("a group of them goes", |world| {
-            world.stored == 1 && world.runtime.owner.lifecycle_count() > 1
+            world.runtime.owner.lifecycle_count() > 1
         });
         assert!(world.runtime.owner.lifecycle_mutates_routes());
         let runtime = &world.runtime;
