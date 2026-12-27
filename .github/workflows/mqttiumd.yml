@@ -71,6 +71,8 @@ jobs:
           cargo test --workspace --exclude mqttiumd --features mqttiumd-lab/kill-points --locked
       # The job `runtime` plays the tests of the executable in the default, the
       # single-owner mode of a plain TCP listener.
+      - name: Allow unprivileged user namespaces for time-namespace tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: The executable in the threaded mode
         env:
           MQTTIUMD_TEST_BROKER_ARGS: "--io-threads 2"
@@ -411,6 +413,8 @@ jobs:
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
           rustc --version --verbose
+      - name: Allow unprivileged user namespaces for time-namespace tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Product tests, normal build
         run: cargo test -p mqttiumd --locked
       - name: Product tests and lints, instrumented build

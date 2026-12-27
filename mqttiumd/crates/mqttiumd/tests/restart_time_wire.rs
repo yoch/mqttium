@@ -14,7 +14,8 @@
 //! slow machine widens what is accepted instead of failing.
 //!
 //! Without time namespaces in the kernel no scenario is played, and without
-//! the right to make one only the first half is.
+//! the right to make one only the first half is; when `CI` is set, either
+//! refusal fails the test.
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
@@ -43,17 +44,41 @@ fn in_another_boot(program: &str) -> std::process::Command {
     command
 }
 
+/// Whether time namespaces work on this host. When `CI` is set, a missing or
+/// refused namespace fails the test instead of silently skipping `Restart::Machine`.
+fn time_namespaces(name: &str) -> (bool, bool) {
+    let required = std::env::var_os("CI").is_some();
+    if !Path::new("/proc/self/timens_offsets").exists() {
+        assert!(
+            !required,
+            "no time namespaces in this kernel: {name} must run in CI"
+        );
+        eprintln!("no time namespaces in this kernel: {name} is not played");
+        return (false, false);
+    }
+    match in_another_boot("true").output() {
+        Ok(tried) if tried.status.success() => (true, true),
+        refused => {
+            assert!(
+                !required,
+                "no other boot-time clock for {name} in CI: {refused:?}"
+            );
+            eprintln!("no other boot-time clock for {name}: {refused:?}");
+            (true, false)
+        }
+    }
+}
+
 /// Plays the scenario in the three storage modes at once, on a store of its
 /// own each, for both kinds of restart.
 fn in_every_mode(name: &str, scenario: fn(&Store)) {
-    if !Path::new("/proc/self/timens_offsets").exists() {
-        eprintln!("no time namespaces in this kernel: {name} is not played");
+    let (supported, other_boot) = time_namespaces(name);
+    if !supported {
         return;
     }
     let mut restarts = vec![Restart::Broker];
-    match in_another_boot("true").output() {
-        Ok(tried) if tried.status.success() => restarts.push(Restart::Machine),
-        refused => eprintln!("no other boot-time clock for {name}: {refused:?}"),
+    if other_boot {
+        restarts.push(Restart::Machine);
     }
     std::thread::scope(|scope| {
         for restart in restarts {
@@ -63,6 +88,24 @@ fn in_every_mode(name: &str, scenario: fn(&Store)) {
                     .spawn_scoped(scope, move || scenario(&Store::new(name, mode, restart)))
                     .unwrap();
             }
+        }
+    });
+}
+
+/// Plays a cross-boot scenario (`Restart::Machine`) in all three storage modes.
+fn in_another_boot_modes(name: &str, scenario: fn(&Store)) {
+    let (supported, other_boot) = time_namespaces(name);
+    if !supported || !other_boot {
+        return;
+    }
+    std::thread::scope(|scope| {
+        for mode in ["durable", "log", "volatile"] {
+            std::thread::Builder::new()
+                .name(format!("{name}, {mode}, Machine"))
+                .spawn_scoped(scope, move || {
+                    scenario(&Store::new(name, mode, Restart::Machine))
+                })
+                .unwrap();
         }
     });
 }
@@ -129,6 +172,29 @@ impl Store {
         assert!(addr.is_some(), "unexpected readiness line: {line:?}");
         broker
     }
+
+    /// Rewrites `session_clock.civil` in the stopped SQLite store and returns
+    /// the saved `logical` timestamp (nanoseconds).
+    fn rewrite_saved_civil(&self, update: impl FnOnce(u64) -> u64) -> u64 {
+        let conn = rusqlite::Connection::open(self.dir.join("store.sqlite")).expect("open sqlite");
+        let (civil, logical): (Vec<u8>, Vec<u8>) = conn
+            .query_row(
+                "SELECT civil, logical FROM session_clock WHERE one = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read session_clock");
+        let civil = u64::from_be_bytes(civil.try_into().expect("8-byte civil"));
+        let logical = u64::from_be_bytes(logical.try_into().expect("8-byte logical"));
+        let rows = conn
+            .execute(
+                "UPDATE session_clock SET civil = ?1 WHERE one = 1",
+                [update(civil).to_be_bytes().as_slice()],
+            )
+            .expect("update session_clock.civil");
+        assert_eq!(rows, 1, "expected one session_clock row");
+        logical
+    }
 }
 
 impl Drop for Store {
@@ -164,6 +230,16 @@ impl Broker {
         });
         let event: serde_json::Value = serde_json::from_str(&line).unwrap();
         event["details"][field].as_str().unwrap().to_owned()
+    }
+
+    /// Count of journal lines whose `kind` equals `kind` after startup settled.
+    fn event_count(&self, kind: &str) -> usize {
+        let _ = self.clock("logical");
+        journal::journal_file_text(&self.events)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["kind"].as_str() == Some(kind))
+            .count()
     }
 }
 
@@ -574,4 +650,103 @@ fn a_retained_message_is_sent_with_what_is_left() {
         assert_remaining(&received[0], 60, published, STOPPED);
         broker.stop();
     });
+}
+
+/// Across a boot where the trusted civil clock went backwards by 60 s, the
+/// stop is clamped to zero: logical time does not advance or go backwards,
+/// nothing expires early, remaining intervals are never inflated, and no
+/// `session_clock_stop_not_counted` is emitted.
+#[test]
+fn a_backward_civil_clock_clamps_the_stop_to_zero() {
+    in_another_boot_modes("backward", |store| {
+        let broker = store.start();
+        let domain1 = broker.clock("domain");
+        let mut away = Client::connect(broker.addr, "away", 120);
+        away.subscribe("back/q");
+        away.disconnect();
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        publisher.publish("back/q", "queued", 1, false, Some(100));
+        publisher.publish("back/r", "retained", 1, true, Some(140));
+        broker.stop();
+
+        let saved_logical = store.rewrite_saved_civil(|civil| civil + 60_000_000_000);
+
+        let broker = store.start();
+        assert_eq!(broker.clock("origin_status"), "boottime_origin_recognized");
+        assert_ne!(broker.clock("domain"), domain1);
+        assert_eq!(
+            broker.clock("logical").parse::<u64>().unwrap(),
+            saved_logical
+        );
+        assert_eq!(broker.event_count("session_clock_stop_not_counted"), 0);
+        assert_surviving(&broker, "back", 120, 95..=100, 135..=140);
+        broker.stop();
+    });
+}
+
+/// Across a boot where the saved civil clock anchor is unknown (`civil = 0`),
+/// the stop is not counted: logical time stays where it was,
+/// `session_clock_stop_not_counted` is emitted once, and a session plus its
+/// queued and retained messages survive a stop longer than their expiry.
+#[test]
+fn an_unknown_civil_clock_does_not_count_the_stop_and_reports_it_once() {
+    in_another_boot_modes("unknown-anchor", |store| {
+        let broker = store.start();
+        let domain1 = broker.clock("domain");
+        let mut away = Client::connect(broker.addr, "away", 5);
+        away.subscribe("unk/q");
+        away.disconnect();
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        publisher.publish("unk/q", "queued", 1, false, Some(5));
+        publisher.publish("unk/r", "retained", 1, true, Some(5));
+        broker.stop();
+
+        let saved_logical = store.rewrite_saved_civil(|_| 0);
+        std::thread::sleep(Duration::from_secs(6));
+
+        let broker = store.start();
+        assert_ne!(broker.clock("domain"), domain1);
+        assert_eq!(
+            broker.clock("logical").parse::<u64>().unwrap(),
+            saved_logical
+        );
+        assert_eq!(broker.event_count("session_clock_stop_not_counted"), 1);
+        assert_surviving(&broker, "unk", 60, 1..=5, 1..=5);
+        broker.stop();
+    });
+}
+
+fn assert_surviving(
+    broker: &Broker,
+    prefix: &str,
+    session_expiry: u32,
+    queued_range: std::ops::RangeInclusive<u32>,
+    retained_range: std::ops::RangeInclusive<u32>,
+) {
+    let q_topic = format!("{prefix}/q");
+    let r_topic = format!("{prefix}/r");
+    let mut back = Client::connect(broker.addr, "away", session_expiry);
+    assert!(back.session_present);
+    let mut publisher = Client::connect(broker.addr, "publisher", 0);
+    publisher.publish(&q_topic, "last", 1, false, None);
+    let queued = back.publishes_before("last");
+    assert_eq!(payloads(&queued), ["queued"]);
+    let q_rem = queued[0].remaining.expect("queued remaining");
+    assert!(
+        queued_range.contains(&q_rem),
+        "{q_rem} not in {queued_range:?}"
+    );
+
+    let mut obs = Client::connect(broker.addr, "obs", 0);
+    obs.subscribe(&r_topic);
+    let retained = obs.next_publish();
+    assert_eq!(
+        (retained.payload.as_str(), retained.retain),
+        ("retained", true)
+    );
+    let r_rem = retained.remaining.expect("retained remaining");
+    assert!(
+        retained_range.contains(&r_rem),
+        "{r_rem} not in {retained_range:?}"
+    );
 }

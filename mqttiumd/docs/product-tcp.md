@@ -2174,7 +2174,11 @@ In `durable`:
 1. Stop the service, so that it is not started again and again. A broker that
    stopped while it was serving may start again and stop at the same place: the
    check at the start reads the structure of every page, and does not compare
-   an index with its table.
+   an index with its table. Neither `PRAGMA quick_check` at the start nor
+   reading a message from `store.sqlite` checksums payload bytes: a byte
+   altered inside a stored payload while SQLite's page structure stays valid is
+   not detected and is delivered as altered (uncheckpointed frames in
+   `<db>.mlog` are checksummed with CRC-32C).
 2. Move the database and every file whose name begins with that of the database
    to another place, and keep them. None of them may stay beside a backup: the
    old `-wal` would be read into it. Look at the disk too, before it holds the
