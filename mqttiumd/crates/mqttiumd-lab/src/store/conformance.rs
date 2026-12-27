@@ -3001,7 +3001,7 @@ pub fn changes_of_two_sessions_may_name_one_number<S: DurableStore>(
             route_revision: number,
             replayed: 0,
             replayed_qos0: 0,
-            cutoff_rev: None,
+            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
         }))
     };
     let refused = StoreReply::Outcome(StoreOutcome::RejectedCertain(
@@ -3064,7 +3064,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
             route_revision: before.route_revision.checked_next().unwrap(),
             replayed: 0,
             replayed_qos0: 0,
-            cutoff_rev: None,
+            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
         }));
     assert_eq!(
         reply.reply(),

@@ -1845,7 +1845,7 @@ mod tests {
                 route_revision: Revision::new(1),
                 replayed: 0,
                 replayed_qos0: 0,
-                cutoff_rev: None,
+                replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
             }),
         );
         assert!(
@@ -1914,7 +1914,7 @@ mod tests {
                 route_revision: Revision::new(2),
                 replayed: 0,
                 replayed_qos0: 0,
-                cutoff_rev: None,
+                replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
             }),
         );
         assert!(owner.routes.is_empty());
@@ -1964,7 +1964,7 @@ mod tests {
                 route_revision: Revision::new(1),
                 replayed: 0,
                 replayed_qos0: 0,
-                cutoff_rev: None,
+                replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
             }),
         );
         assert_eq!(owner.routes.len(), 2);

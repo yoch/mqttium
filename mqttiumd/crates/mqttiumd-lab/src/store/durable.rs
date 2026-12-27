@@ -1177,7 +1177,7 @@ impl Staging for DurableState {
             route_revision: self.route_revision,
             replayed: 0,
             replayed_qos0: 0,
-            cutoff_rev: None,
+            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
         })
     }
 
@@ -1305,7 +1305,10 @@ impl Staging for DurableState {
         let record = self.obligations.get(&command.delivery).ok_or(failed)?;
         if record.target != command.target
             || record.target_revision != command.target_revision
-            || record.qos != Qos::AtMostOnce
+            || record.phase != ObligationPhase::Pending
+            || (record.qos != Qos::AtMostOnce
+                && self.sessions.get(&command.target).ok_or(failed)?.expiry
+                    != SessionExpiry::OnDisconnect)
             || self.outbound.contains_key(&command.delivery)
         {
             return Err(failed);

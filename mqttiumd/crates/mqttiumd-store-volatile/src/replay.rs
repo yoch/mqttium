@@ -1,6 +1,7 @@
 //! The retained messages served to new subscriptions: with the SUBSCRIBE that
 //! asks for them, or in pages.
 
+use mqttiumd_contract::outcome::ReplayOrder;
 use std::collections::BTreeMap;
 use std::slice;
 
@@ -567,7 +568,13 @@ impl VolatileStore {
             route_revision: self.route_revision,
             replayed: copies.above_qos0,
             replayed_qos0: copies.rows.len() as u32 - copies.above_qos0,
-            cutoff_rev: in_pages.then_some(revision),
+            replay_order: if in_pages {
+                ReplayOrder::Pages(revision)
+            } else if copies.rows.is_empty() {
+                ReplayOrder::None
+            } else {
+                ReplayOrder::Inline(revision)
+            },
         };
         self.queue(copies, session, revision);
         Ok(facts)

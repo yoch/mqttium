@@ -842,7 +842,10 @@ fn subscribed(update: &UpdateSubscriptions, cutoff_rev: Option<Revision>) -> Com
         route_revision: update.route_revision.checked_next().expect("a revision"),
         replayed: 0,
         replayed_qos0: 0,
-        cutoff_rev,
+        replay_order: cutoff_rev.map_or(
+            mqttiumd_contract::outcome::ReplayOrder::None,
+            mqttiumd_contract::outcome::ReplayOrder::Pages,
+        ),
     }
 }
 

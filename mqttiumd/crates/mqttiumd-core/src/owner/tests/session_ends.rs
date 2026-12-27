@@ -344,7 +344,7 @@ fn subscribed(revision: u64) -> StoreOutcome {
         route_revision: Revision::new(revision),
         replayed: 0,
         replayed_qos0: 0,
-        cutoff_rev: None,
+        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
     })
 }
 

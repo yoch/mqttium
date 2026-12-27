@@ -5478,7 +5478,7 @@ fn flight_of(effects: &[(EffectId, Effect)]) -> Flight {
             route_revision: c.update.route_revision.checked_next().unwrap(),
             replayed: 0,
             replayed_qos0: 0,
-            cutoff_rev: None,
+            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
         },
         Recipe::RetainedQos0(c) => CommitFacts::RetainedQos0Stored {
             publication: c.publication,
@@ -5492,7 +5492,7 @@ fn flight_of(effects: &[(EffectId, Effect)]) -> Flight {
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
             replayed_qos0: 0,
-            cutoff_rev: None,
+            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
         },
         Recipe::ClaimDelivery(c) => CommitFacts::DeliveryClaimed {
             delivery: c.delivery,
@@ -5511,7 +5511,7 @@ fn flight_of(effects: &[(EffectId, Effect)]) -> Flight {
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
             replayed_qos0: 0,
-            cutoff_rev: None,
+            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
         },
         _ => panic!("pubsub command"),
     };
@@ -7261,7 +7261,7 @@ fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
                     route_revision,
                     replayed: 0,
                     replayed_qos0: copies,
-                    cutoff_rev: None,
+                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
                 },
             )),
         };
@@ -8882,7 +8882,7 @@ fn product_pubsub_suback_requires_commit_then_routing_projection() {
             route_revision: Revision::new(4),
             replayed: 0,
             replayed_qos0: 0,
-            cutoff_rev: None,
+            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
         })),
     });
     assert!(world.owner.routes.as_slice().iter().any(

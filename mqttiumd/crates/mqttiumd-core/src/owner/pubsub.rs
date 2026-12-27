@@ -4383,15 +4383,19 @@ impl Owner {
                             session,
                             route_revision,
                             replayed_qos0,
-                            cutoff_rev,
+                            replay_order,
                             ..
                         } if session == c.session
                             && route_revision > c.sent
                             && route_revision.get().saturating_sub(held.get()) <= ahead
-                            && (cutoff_rev.is_none()
+                            && (replay_order.cutoff_rev().is_none()
                                 || self.owes_replay(session, c.changes.as_slice())) =>
                         {
-                            (held.max(route_revision), cutoff_rev, replayed_qos0 != 0)
+                            (
+                                held.max(route_revision),
+                                replay_order.cutoff_rev(),
+                                replayed_qos0 != 0,
+                            )
                         }
                         _ => {
                             return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));

@@ -443,6 +443,131 @@ pub fn thirty_two_topics_and_ordered_options<S: DurableStore>(
     assert_eq!(state.accounts.references.get(), 64);
 }
 
+/// A connection can take over only an unclaimed copy that need not survive it.
+pub fn consume_above_qos0<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    reopen: &dyn Fn(S) -> S,
+) {
+    use mqttiumd_contract::command::ConsumeDelivery;
+    use mqttiumd_contract::session::{
+        SessionAction, SessionChange, SessionExpiry, SessionLifecycle,
+    };
+    for qos in [Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        for (policy, claimed) in [
+            (SessionExpiry::Never, false),
+            (SessionExpiry::OnDisconnect, true),
+            (SessionExpiry::OnDisconnect, false),
+        ] {
+            let mut w = World::with_limits(make, limits());
+            let open = frozen(
+                Recipe::SessionLifecycle(SessionLifecycle {
+                    operation: operation_id(w.epoch, 1),
+                    action: SessionAction::Open {
+                        client_id: bytes(b"replay"),
+                        expected: None,
+                        clean_start: true,
+                        expiry: policy,
+                    },
+                }),
+                None,
+            );
+            let CommitFacts::SessionLifecycle(SessionChange::Opened {
+                session: target,
+                revision,
+                expiry,
+                ..
+            }) = commit(&mut w.store, &open)
+            else {
+                panic!("expected a new session")
+            };
+            assert_eq!(expiry, policy);
+            let retain = admitted(&w, 2, b"r/1", b"value", qos, &[]);
+            commit(&mut w.store, &retain);
+            let retained = w.store.snapshot().unwrap();
+            let sub = subscribe(&w, 3, target, 1000, &[(b"r/#", qos, 0)]);
+            commit(&mut w.store, &sub);
+            let page = w.store.read_work(target, None, 8).unwrap();
+            let [item] = page.items.as_slice() else {
+                panic!("one replay")
+            };
+            assert_eq!((item.cause, item.qos), (DeliveryCause::RetainedReplay, qos));
+            let delivery = item.delivery;
+            if claimed {
+                expiry::claim(&mut w, 4, delivery, target, 7);
+            }
+            let before = w.store.snapshot().unwrap();
+            let command = frozen(
+                Recipe::ConsumeDelivery(ConsumeDelivery {
+                    operation: operation_id(w.epoch, 5),
+                    delivery,
+                    target,
+                    target_revision: revision,
+                }),
+                None,
+            );
+            let takes = policy == SessionExpiry::OnDisconnect && !claimed;
+            let want = if takes {
+                StoreOutcome::Committed(CommitFacts::DeliveryConsumed { delivery, target })
+            } else {
+                StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
+            };
+            let first = w.store.apply(&command);
+            assert_eq!(
+                first.reply(),
+                StoreReply::Outcome(want),
+                "{qos:?} {policy:?} claimed={claimed}"
+            );
+            assert_eq!(first.committed_now(), takes);
+            let after = w.store.snapshot().unwrap();
+            assert_eq!(accounts_match_what_is_held(&after), Ok(()));
+            assert_eq!(after.outbound, before.outbound);
+            assert_eq!(
+                after.accounts.exchange_slots,
+                before.accounts.exchange_slots
+            );
+            if takes {
+                assert!(after.obligations.is_empty());
+                assert_eq!(after.accounts.references, retained.accounts.references);
+                assert_eq!(
+                    after.accounts.payload_bytes,
+                    retained.accounts.payload_bytes
+                );
+                assert_eq!(after.retained, retained.retained);
+            } else {
+                assert_eq!(after.obligations, before.obligations);
+                assert_eq!(after.accounts.references, before.accounts.references);
+            }
+            for pass in 0..2 {
+                if pass == 1 {
+                    w.store = reopen(w.store);
+                }
+                let again = w.store.apply(&command);
+                assert!(!again.committed_now());
+                assert_eq!(again.reply(), first.reply());
+                assert_eq!(w.store.snapshot().unwrap(), after);
+                if takes {
+                    assert!(
+                        !w.store
+                            .queued_counts()
+                            .unwrap()
+                            .iter()
+                            .any(|row| row.target == target)
+                    );
+                }
+                assert_eq!(
+                    w.store
+                        .read_work(target, None, 8)
+                        .unwrap()
+                        .items
+                        .as_slice()
+                        .is_empty(),
+                    takes
+                );
+            }
+        }
+    }
+}
+
 /// The answer to a SUBSCRIBE counts its copies at QoS 1 or 2 and those at
 /// QoS 0, whatever the QoS their message was published at, and its receipt
 /// gives the same counts.
@@ -1445,6 +1570,12 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn consume_above_qos0_memory() {
+        consume_above_qos0(&MemoryStore::create, &|store| {
+            MemoryStore::reopen(store.snapshot().unwrap())
+        });
+    }
     #[test]
     fn deterministic_retained_contract() {
         all(&MemoryStore::create);

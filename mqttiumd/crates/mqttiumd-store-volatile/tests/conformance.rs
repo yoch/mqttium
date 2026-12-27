@@ -36,6 +36,57 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+fn log_reopened(
+    check: impl Fn(&dyn Fn(StoreIncarnation, Limits) -> LogStore, &dyn Fn(LogStore) -> LogStore),
+) {
+    let dir = temp_dir("replay-log");
+    let last = RefCell::new(None);
+    let make = |i, l| {
+        let path = dir.join(format!("{}.sqlite", NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut store = LogStore::open_or_create(&path, i, l, None, false).unwrap();
+        store.set_inline_replays(InlineBounds::FORMAT);
+        *last.borrow_mut() = Some((path, i, l));
+        store
+    };
+    // Recover once by replaying the log and once from its SQLite image.
+    for compact in [false, true] {
+        check(&make, &|mut store| {
+            if compact {
+                store.compact().unwrap();
+            }
+            drop(store);
+            let last = last.borrow();
+            let (path, i, l) = last.as_ref().unwrap();
+            let mut store = LogStore::open_or_create(path, *i, *l, None, true).unwrap();
+            store.set_inline_replays(InlineBounds::FORMAT);
+            store
+        });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replay_order_volatile() {
+    replay_conformance::replay_order(&paged, &|store| {
+        let mut store = VolatileStore::reopen(store.snapshot().unwrap());
+        store.set_inline_replays(InlineBounds::FORMAT);
+        store
+    });
+}
+#[test]
+fn replay_order_log() {
+    log_reopened(replay_conformance::replay_order);
+}
+#[test]
+fn consume_above_qos0_volatile() {
+    retained_conformance::consume_above_qos0(&paged, &|store| {
+        VolatileStore::reopen(store.snapshot().unwrap())
+    });
+}
+#[test]
+fn consume_above_qos0_log() {
+    log_reopened(retained_conformance::consume_above_qos0);
+}
 #[test]
 fn volatile_passes_full_store_conformance_suite() {
     conformance::all(&VolatileStore::create);

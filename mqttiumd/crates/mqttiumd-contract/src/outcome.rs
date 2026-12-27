@@ -12,6 +12,35 @@ use crate::ids::{
     DeliveryId, ExchangeId, OperationId, OutboundPacketId, PublicationId, Revision, SessionId,
 };
 
+/// The commit that orders the retained copies of a subscription. Receipts
+/// written before inline order was recorded also report `None` for those rows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReplayOrder {
+    None,
+    Inline(Revision),
+    Pages(Revision),
+}
+
+impl ReplayOrder {
+    /// The same revision as the delivery's place in a work page.
+    #[must_use]
+    pub const fn order_rev(self) -> Option<Revision> {
+        match self {
+            Self::None => None,
+            Self::Inline(rev) | Self::Pages(rev) => Some(rev),
+        }
+    }
+
+    /// Only replay streams require subsequent page commands.
+    #[must_use]
+    pub const fn cutoff_rev(self) -> Option<Revision> {
+        match self {
+            Self::Pages(rev) => Some(rev),
+            Self::Inline(_) | Self::None => None,
+        }
+    }
+}
+
 /// The durable facts established by a committed command.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CommitFacts {
@@ -44,10 +73,8 @@ pub enum CommitFacts {
         /// Its copies at QoS 0, whatever the QoS their message was published
         /// at: the live messages of QoS 0 wait for them.
         replayed_qos0: u32,
-        /// The revision of this commit when its retained messages come in
-        /// pages (`ReplayPage`): the cut-off of the replay of each filter it
-        /// replays. None when they are all in this commit.
-        cutoff_rev: Option<Revision>,
+        /// The replay's place in store commit order, independent of route changes.
+        replay_order: ReplayOrder,
     },
     /// A page of the retained replay of one filter.
     ReplayPageServed {

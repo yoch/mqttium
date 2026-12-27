@@ -3,6 +3,7 @@
 use super::*;
 use mqttiumd_contract::access::AccessCheck;
 use mqttiumd_contract::ids::PublicationSeq;
+use mqttiumd_contract::outcome::ReplayOrder;
 use mqttiumd_contract::pubsub::SubscriptionOptions;
 use mqttiumd_contract::replay_page::{self, InlineBounds, ReplayPage};
 use mqttiumd_contract::retained::{MAX_REPLAYS, ReplaySubscriptions};
@@ -229,8 +230,8 @@ pub(super) fn subscribe(
                     stop(conn, meta, update.session, filter)?;
                 }
             }
-            if let CommitFacts::SubscriptionsChanged { cutoff_rev, .. } = &mut facts {
-                *cutoff_rev = Some(meta.commit_revision());
+            if let CommitFacts::SubscriptionsChanged { replay_order, .. } = &mut facts {
+                *replay_order = ReplayOrder::Pages(meta.commit_revision());
             }
             return Ok(facts);
         };
@@ -252,9 +253,13 @@ pub(super) fn subscribe(
         if let CommitFacts::SubscriptionsChanged {
             replayed,
             replayed_qos0,
+            replay_order,
             ..
         } = &mut facts
         {
+            if !plans.is_empty() {
+                *replay_order = ReplayOrder::Inline(meta.commit_revision());
+            }
             *replayed = queued(plans.iter().map(|(.., qos)| *qos))?;
             let at_qos0 = plans.iter().filter(|(.., qos)| *qos == Qos::AtMostOnce);
             *replayed_qos0 = u32::try_from(at_qos0.count()).map_err(|_| Abort::Fault)?;

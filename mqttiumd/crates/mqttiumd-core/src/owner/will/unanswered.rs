@@ -604,7 +604,7 @@ pub(super) fn receiver() -> Owner {
         route_revision: Revision::new(2),
         replayed: 0,
         replayed_qos0: 0,
-        cutoff_rev: None,
+        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
     });
     owner
 }

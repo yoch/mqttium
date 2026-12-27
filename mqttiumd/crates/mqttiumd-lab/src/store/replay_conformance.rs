@@ -139,10 +139,11 @@ impl<S: DurableStore> Replays<S> {
         let seq = self.next();
         let command = subscribe(&self.w, seq, session, seq * 1_000_000, filters);
         let facts = commit(&mut self.w.store, &command);
-        let CommitFacts::SubscriptionsChanged { cutoff_rev, .. } = facts else {
+        let CommitFacts::SubscriptionsChanged { replay_order, .. } = facts else {
             panic!("not a subscription change: {facts:?}");
         };
         let state = self.state();
+        let cutoff_rev = replay_order.cutoff_rev();
         assert!(cutoff_rev.is_none_or(|cutoff| cutoff.get() == state.revision));
         cutoff_rev
     }
@@ -279,6 +280,64 @@ fn roomy() -> Limits {
         references: Shares::of(4_096),
         max_payload_bytes: 128 * 1024,
         ..limits()
+    }
+}
+
+/// The subscription receipt and every row it gives rise to must agree,
+/// even when a later command materializes the rows.
+pub fn replay_order<S: DurableStore>(make: Make<'_, S>, reopen: &dyn Fn(S) -> S) {
+    for (count, qos, paged) in [
+        (0, Qos::AtLeastOnce, false),
+        (1, Qos::AtMostOnce, false),
+        (1, Qos::AtLeastOnce, false),
+        (150, Qos::AtLeastOnce, true),
+    ] {
+        let mut r = Replays::new(make, roomy());
+        let b = r.w.b;
+        r.retain_below("copies", count);
+        let seq = r.next();
+        let command = subscribe(&r.w, seq, b, seq * 1_000_000, &[(b"copies/#", qos, 0)]);
+        let facts = commit(&mut r.w.store, &command);
+        let CommitFacts::SubscriptionsChanged {
+            replay_order,
+            route_revision,
+            ..
+        } = facts
+        else {
+            panic!("subscription")
+        };
+        let revision = Revision::new(r.state().revision);
+        assert_ne!(revision, route_revision);
+        assert_eq!(replay_order.order_rev(), (count != 0).then_some(revision));
+        assert_eq!(replay_order.cutoff_rev(), paged.then_some(revision));
+        r = r.reopened(reopen);
+        let retry = r.w.store.apply(&command);
+        assert!(!retry.committed_now());
+        assert_eq!(
+            retry.reply(),
+            StoreReply::Outcome(StoreOutcome::Committed(facts))
+        );
+        if paged {
+            assert!(r.state().obligations.is_empty());
+            loop {
+                let page = r.page(b, b"copies/#", revision, PAGE_SIZE);
+                if r.serve(&page).unwrap().exhausted {
+                    break;
+                }
+            }
+            r = r.reopened(reopen);
+        }
+        let pages = r.work(b);
+        let rows: Vec<_> = pages
+            .iter()
+            .flat_map(|page| page.items.as_slice())
+            .collect();
+        assert_eq!(rows.len(), count);
+        for row in rows {
+            assert_eq!(row.cause, DeliveryCause::RetainedReplay);
+            assert_eq!(row.qos, qos);
+            assert_eq!(Some(row.order_rev), replay_order.order_rev());
+        }
     }
 }
 
@@ -970,7 +1029,7 @@ impl<S: DurableStore> Compared<'_, S> {
         let answers = self.take(&Step::Subscribe(session, filters));
         if let [
             StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
-                cutoff_rev: Some(_),
+                replay_order: mqttiumd_contract::outcome::ReplayOrder::Pages(_),
                 ..
             })),
         ] = &answers[..]
@@ -1131,6 +1190,12 @@ pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn replay_order_memory() {
+        replay_order(&paged_reference, &|store| {
+            MemoryStore::reopen(store.snapshot().unwrap())
+        });
+    }
     #[test]
     fn the_reference_serves_replays_in_pages() {
         let make = &paged_reference;

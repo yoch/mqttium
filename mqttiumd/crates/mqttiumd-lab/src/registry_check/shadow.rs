@@ -196,7 +196,7 @@ fn control_facts(recipe: &Recipe) -> Option<CommitFacts> {
             .expect("a route revision far from exhaustion"),
         replayed: 0,
         replayed_qos0: 0,
-        cutoff_rev: None,
+        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
     })
 }
 

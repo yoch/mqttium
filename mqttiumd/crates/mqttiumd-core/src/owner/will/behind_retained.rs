@@ -196,7 +196,7 @@ fn a_will_that_is_not_retained_passes_the_older_messages_of_its_client() {
             route_revision: Revision::new(2),
             replayed: 0,
             replayed_qos0: 0,
-            cutoff_rev: None,
+            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
         });
         assert!(owner.pubsub.retained.has_notes());
         let mut plain = will(9);

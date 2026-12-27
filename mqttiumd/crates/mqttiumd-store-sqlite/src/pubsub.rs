@@ -5,6 +5,7 @@ use mqttiumd_contract::command::{
 };
 use mqttiumd_contract::ids::OutboundPacketId;
 use mqttiumd_contract::message_expiry::ExpireDelivery;
+use mqttiumd_contract::outcome::ReplayOrder;
 use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
 
 /// Validate discriminants before a route can be selected or copied.
@@ -167,7 +168,7 @@ fn route_updates<'a>(
         route_revision: meta.route_revision,
         replayed: 0,
         replayed_qos0: 0,
-        cutoff_rev: None,
+        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
     })
 }
 
@@ -479,9 +480,21 @@ pub(super) fn consume(
     };
     if target != command.target.to_be_bytes()
         || blob_u64(&revision)? != command.target_revision.get()
-        || qos != 0
+        || !(0..=2).contains(&qos)
     {
         return refused(failed);
+    }
+    // Only a session that ends with this connection can hand the exchange
+    // over to it. Read the policy in this transaction even on a cache hit.
+    if qos != 0 {
+        let expiry = conn
+            .prepare_cached("SELECT expiry FROM sessions WHERE id=?1")?
+            .query_row([target.as_slice()], |row| row.get::<_, i64>(0))?;
+        if sessions::decode_expiry(expiry)?
+            != mqttiumd_contract::session::SessionExpiry::OnDisconnect
+        {
+            return refused(failed);
+        }
     }
     if conn
         .prepare_cached("SELECT 1 FROM outbound WHERE publication=?1 AND idx=?2 LIMIT 1")?
@@ -506,7 +519,7 @@ pub(super) fn consume(
 
 /// None for facts that have columns of their own.
 /// Decision4: session8 + routeRevision8 + replayed4 + replayedQos0:4 + paged1 +
-/// cutoff8, the last two 0 without pages. Decisions5/6: publication32 + index4 + target8 +
+/// order8. Older inline receipts have no order (zero). Decisions5/6: publication32 + index4 + target8 +
 /// packet2 + claim32. Decision14: session8 + served4 + replayed4 + exhausted1.
 /// Decision15: publication32 + value1.
 /// Every integer is big-endian.
@@ -539,15 +552,15 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
             route_revision,
             replayed,
             replayed_qos0,
-            cutoff_rev,
+            replay_order,
         } => {
             bytes.extend_from_slice(&session.to_be_bytes());
             bytes.extend_from_slice(&route_revision.to_be_bytes());
             bytes.extend_from_slice(&replayed.to_be_bytes());
             bytes.extend_from_slice(&replayed_qos0.to_be_bytes());
-            bytes.push(cutoff_rev.is_some().into());
-            let cutoff = cutoff_rev.unwrap_or(Revision::new(0));
-            bytes.extend_from_slice(&cutoff.to_be_bytes());
+            bytes.push(replay_order.cutoff_rev().is_some().into());
+            let order = replay_order.order_rev().unwrap_or(Revision::new(0));
+            bytes.extend_from_slice(&order.to_be_bytes());
             4
         }
         CommitFacts::ReplayPageServed {
@@ -640,16 +653,22 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
         });
     }
     if code == 4 && bytes.len() == 33 {
+        let replayed = u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| Corrupt)?);
+        let replayed_qos0 = u32::from_be_bytes(bytes[20..24].try_into().map_err(|_| Corrupt)?);
+        let inline = replayed != 0 || replayed_qos0 != 0;
+        let replay_order = match (bytes[24], blob_u64(&bytes[25..])?, inline) {
+            // Earlier receipts also used zero when they queued inline copies.
+            (0, 0, _) => ReplayOrder::None,
+            (0, rev, true) => ReplayOrder::Inline(Revision::new(rev)),
+            (1, rev, false) if rev > 0 => ReplayOrder::Pages(Revision::new(rev)),
+            _ => return Err(Corrupt),
+        };
         return Ok(CommitFacts::SubscriptionsChanged {
             session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
             route_revision: Revision::new(blob_u64(&bytes[8..16])?),
-            replayed: u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| Corrupt)?),
-            replayed_qos0: u32::from_be_bytes(bytes[20..24].try_into().map_err(|_| Corrupt)?),
-            cutoff_rev: match (bytes[24], blob_u64(&bytes[25..])?) {
-                (0, 0) => None,
-                (1, cutoff) if cutoff > 0 => Some(Revision::new(cutoff)),
-                _ => return Err(Corrupt),
-            },
+            replayed,
+            replayed_qos0,
+            replay_order,
         });
     }
     if code == 14 && bytes.len() == 17 {
@@ -944,11 +963,34 @@ pub(super) fn work(
 mod facts_codec_tests {
     use super::*;
 
+    /// The last eight bytes carry the order of inline copies too. They are 0 in
+    /// the receipts written before.
+    #[test]
+    fn inline_order_in_the_old_receipt_slot() {
+        for (q1, q0) in [(1, 0), (0, 1)] {
+            let facts = |replay_order| CommitFacts::SubscriptionsChanged {
+                session: SessionId::new(7),
+                route_revision: Revision::new(9),
+                replayed: q1,
+                replayed_qos0: q0,
+                replay_order,
+            };
+            let ordered = facts(ReplayOrder::Inline(Revision::new(57)));
+            let (code, mut bytes) = facts_blob(ordered).unwrap();
+            assert_eq!((code, bytes.len(), bytes[24]), (4, 33, 0));
+            assert_eq!(&bytes[25..], &57u64.to_be_bytes());
+            assert_eq!(decode_facts(code, &bytes), Ok(ordered));
+            bytes[24] = 1;
+            assert!(decode_facts(code, &bytes).is_err());
+            bytes[24..].fill(0);
+            assert_eq!(decode_facts(code, &bytes), Ok(facts(ReplayOrder::None)));
+        }
+    }
+
     /// The facts of a subscription change keep through the stored receipt the
     /// number of copies its retained replay queued at QoS 1 or 2 (the
     /// per-session queue bound settles its reservation from it), that of
     /// messages published at QoS 0, and whether the rest comes in pages.
-    /// Anything else than these bytes is refused.
     #[test]
     fn subscription_facts_round_trip_with_the_replayed_counts() {
         for (replayed, replayed_qos0, cutoff_rev) in [
@@ -963,7 +1005,8 @@ mod facts_codec_tests {
                 route_revision: Revision::new(9),
                 replayed,
                 replayed_qos0,
-                cutoff_rev: cutoff_rev.map(Revision::new),
+                replay_order: cutoff_rev
+                    .map_or(ReplayOrder::None, |n| ReplayOrder::Pages(Revision::new(n))),
             };
             let (code, bytes) = facts_blob(facts).expect("stored");
             let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9];

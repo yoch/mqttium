@@ -113,7 +113,10 @@ pub(super) fn change(owner: &mut Owner, packet: InboundPacket, cutoff: Option<u6
                     route_revision: revision,
                     replayed: 0,
                     replayed_qos0: 0,
-                    cutoff_rev: cutoff.map(Revision::new),
+                    replay_order: cutoff
+                        .map_or(mqttiumd_contract::outcome::ReplayOrder::None, |n| {
+                            mqttiumd_contract::outcome::ReplayOrder::Pages(Revision::new(n))
+                        }),
                 },
             )),
         },
@@ -234,7 +237,7 @@ fn a_cutoff_needs_a_filter_to_replay() {
                     route_revision: Revision::new(1),
                     replayed: 0,
                     replayed_qos0: 0,
-                    cutoff_rev: Some(Revision::new(5)),
+                    replay_order: mqttiumd_contract::outcome::ReplayOrder::Pages(Revision::new(5)),
                 },
             )),
         },

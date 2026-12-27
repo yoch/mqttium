@@ -74,7 +74,7 @@ fn subscribe(owner: &mut Owner, replayed: u32) {
                     route_revision: revision,
                     replayed,
                     replayed_qos0: 0,
-                    cutoff_rev: None,
+                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
                 },
             )),
         },

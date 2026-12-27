@@ -221,7 +221,7 @@ fn facts(facts: CommitFacts) -> Value {
             route_revision,
             replayed,
             replayed_qos0,
-            cutoff_rev,
+            replay_order,
         } => {
             let mut row = json!({
                 "kind": "SubscriptionsChanged",
@@ -230,7 +230,9 @@ fn facts(facts: CommitFacts) -> Value {
                 "replayed": decimal(u64::from(replayed)),
                 "replayed_qos0": decimal(u64::from(replayed_qos0)),
             });
-            if let Some(revision) = cutoff_rev {
+            // The v1 receipt exposes only the page cutoff. Inline copies
+            // carry their order on the delivery rows in this snapshot.
+            if let Some(revision) = replay_order.cutoff_rev() {
                 row["cutoff_rev"] = json!(decimal(revision.get()));
             }
             row

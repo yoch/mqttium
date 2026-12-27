@@ -20,6 +20,14 @@ fn sqlite(i: StoreIncarnation, l: Limits) -> SqliteStore {
     SqliteStore::create(&path(), i, l).unwrap()
 }
 #[test]
+fn replay_order_sqlite() {
+    reopened(replay_conformance::replay_order);
+}
+#[test]
+fn consume_above_qos0_sqlite() {
+    reopened(retained_conformance::consume_above_qos0);
+}
+#[test]
 fn retained_survives_without_targets_and_producer() {
     retained_conformance::retained_survives_without_targets_and_producer(&sqlite);
 }

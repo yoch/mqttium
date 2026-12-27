@@ -4,6 +4,7 @@
 use super::*;
 use mqttiumd_contract::access::AccessCheck;
 use mqttiumd_contract::command::DeliveryCause;
+use mqttiumd_contract::outcome::ReplayOrder;
 use mqttiumd_contract::replay_page::{
     self, EMPTY_PAGE_NODE_BUDGET, InlineBounds, PAGE_NODE_BUDGET, ReplayPage,
 };
@@ -208,7 +209,7 @@ pub(super) fn subscribe(
     let CommitFacts::SubscriptionsChanged {
         replayed,
         replayed_qos0,
-        cutoff_rev,
+        replay_order,
         ..
     } = &mut facts
     else {
@@ -230,7 +231,7 @@ pub(super) fn subscribe(
                 state.replay_streams.insert(key, stream);
             }
         }
-        *cutoff_rev = Some(revision);
+        *replay_order = ReplayOrder::Pages(revision);
         return Ok(facts);
     };
     for (change, _) in asked {
@@ -247,6 +248,9 @@ pub(super) fn subscribe(
     )?;
     let at_qos0 = copies.iter().filter(|(_, qos)| *qos == Qos::AtMostOnce);
     *replayed_qos0 = u32::try_from(at_qos0.count()).map_err(|_| FAILED)?;
+    if !copies.is_empty() {
+        *replay_order = ReplayOrder::Inline(revision);
+    }
     Ok(facts)
 }
 

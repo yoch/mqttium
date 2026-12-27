@@ -663,7 +663,11 @@ fn subscribed(owner: &mut Owner, takes: bool) {
         route_revision: Revision::new(if takes { 2 } else { 3 }),
         replayed: 0,
         replayed_qos0: 0,
-        cutoff_rev: takes.then(|| Revision::new(5)),
+        replay_order: if takes {
+            mqttiumd_contract::outcome::ReplayOrder::Pages(Revision::new(5))
+        } else {
+            mqttiumd_contract::outcome::ReplayOrder::None
+        },
     });
 }
 
