@@ -4136,9 +4136,31 @@ impl Runtime<'_> {
         self.write_queue_dropped(false)
     }
 
+    /// The messages in memory that a client was not sent, though its connection
+    /// goes on: one record for all those that it lost for a reason.
+    fn journal_lines_lost(&mut self) -> Result<(), Failure> {
+        const KIND: &str = "delivery_discarded";
+        for ((target, reason), messages) in self.owner.take_lines_lost() {
+            if !self.events.records(KIND) {
+                (0..messages).for_each(|_| self.events.tally(KIND));
+                continue;
+            }
+            let fields = json!({
+                "details": {
+                    "target": target.get().to_string(),
+                    "reason": reason.code(),
+                    "messages": messages.to_string(),
+                },
+            });
+            self.events.emit(KIND, fields).map_err(event_failure)?;
+        }
+        Ok(())
+    }
+
     /// At an orderly stop: writes every count still pending, inside its
-    /// interval too, so that no skip goes unreported.
+    /// interval too, so that no skip nor loss goes unreported.
     fn flush_queue_dropped(&mut self) -> Result<(), Failure> {
+        self.journal_lines_lost()?;
         self.write_queue_dropped(true)
     }
 
@@ -8333,6 +8355,11 @@ impl Runtime<'_> {
                         peer.session = Some(session);
                         peer.set_opened_by(changed_by, origin);
                         peer.connected = true;
+                        // Before its CONNACK, which waits for this.
+                        if let Some(size) = self.owner.runs_exchanges(generation) {
+                            let version = peer.version.unwrap_or_default();
+                            peer.io.run_exchanges(version, size);
+                        }
                         peer.io.open_input(peer.arrived.open());
                         // The ordered CONNACK, not cache installation, releases
                         // the bounded pre-CONNACK ingress gate.
@@ -8667,9 +8694,8 @@ impl Runtime<'_> {
     }
 
     fn step_inputs(&mut self) -> Result<(), Failure> {
-        // Without a queue bound nothing is skipped, so nothing is
-        // journalled (the bound is set once, at start).
-        if self.owner.queue_bounded() || !self.queue_dropped.pending.is_empty() {
+        self.journal_lines_lost()?;
+        if self.owner.has_queue_dropped() || !self.queue_dropped.pending.is_empty() {
             self.journal_queue_dropped()?;
         }
         // Clock observations support actual work; an empty or blocked ready
@@ -12333,9 +12359,18 @@ impl Runtime<'_> {
     /// Replaces the coordinator's access policy: its one swap entry point.
     /// The core owner's receiver selection reads the same snapshot, and
     /// every route's coverage is computed again under it before the next
-    /// selection.
+    /// selection. What a connection was given and has not begun to send is
+    /// judged here too.
     fn swap_access(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         self.owner.set_access(policy.clone());
+        for peer in self.peers.values() {
+            if let Some(session) = peer.session {
+                let owner = &self.owner;
+                let reads = |topic: &[u8]| owner.may_read(session, topic);
+                let refused = peer.io.judge_exchanges(reads);
+                self.owner.lines_refused(session, refused);
+            }
+        }
         self.access = policy;
     }
 
@@ -15441,19 +15476,26 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
-        let Some((gone, session)) = peer.io.output_passed(Line::AtMostOnce).zip(peer.session)
-        else {
+        let Some(session) = peer.session else {
             return Ok(());
         };
+        let [at_most_once, exchanges] =
+            [Line::AtMostOnce, Line::Exchanges].map(|line| peer.io.output_passed(line));
         let connection = ConnectionKey {
             session,
             generation,
         };
-        self.queue(Input::OutputGone {
-            connection,
-            gone,
-            waited: true,
-        })
+        if let Some(gone) = at_most_once {
+            self.queue(Input::OutputGone {
+                connection,
+                gone,
+                waited: true,
+            })?;
+        }
+        if let Some(gone) = exchanges {
+            self.queue(Input::ExchangesGone { connection, gone })?;
+        }
+        Ok(())
     }
 
     /// The record of the end of a live message.
@@ -15464,7 +15506,7 @@ impl Runtime<'_> {
         self.trace_collect(effect, connection, live.end.name());
         let reason = match live.end {
             net::FrameEnd::Written { bytes } => {
-                return self.publish0_written(effect, generation, bytes);
+                return self.publish_written(live.line, effect, generation, bytes);
             }
             net::FrameEnd::Expired => {
                 self.not_started(effect, generation)?;
@@ -15472,6 +15514,10 @@ impl Runtime<'_> {
             }
             net::FrameEnd::Failed { .. } => Qos0DropReason::WriteFailed,
         };
+        // As for one that has a row, nothing more says what became of it.
+        if live.line == Line::Exchanges {
+            return Ok(());
+        }
         self.events
             .qos0_dropped(
                 Qos0Origin::Live(live.origin),
@@ -15504,24 +15550,29 @@ impl Runtime<'_> {
             .map_err(event_failure)
     }
 
-    /// The record of a QoS 0 PUBLISH written.
-    fn publish0_written(
+    /// The record of a PUBLISH written that has no row: one at QoS 0, or one
+    /// whose exchange its connection runs.
+    fn publish_written(
         &self,
+        line: Line,
         effect: EffectId,
         generation: ConnectionGeneration,
         bytes: usize,
     ) -> Result<(), Failure> {
         self.counted()
             .emit_with("frame_written", || {
-                json!({
+                let mut record = json!({
                     "connection": generation.get().to_string(),
                     "details": {
                         "packet_kind": "PUBLISH",
-                        "qos": 0,
                         "effect": effect_text(effect),
                         "bytes": bytes,
                     },
-                })
+                });
+                if line == Line::AtMostOnce {
+                    record["details"]["qos"] = 0.into();
+                }
+                record
             })
             .map_err(event_failure)
     }
@@ -15653,7 +15704,7 @@ impl Runtime<'_> {
         let generation = connection.generation;
         let (kind, id) = (pending.kind, pending.packet_id);
         if kind == FrameKind::Publish0 {
-            self.publish0_written(effect, generation, bytes)?;
+            self.publish_written(Line::AtMostOnce, effect, generation, bytes)?;
         } else if kind != FrameKind::Pingresp || pending.was_retained {
             let serial = pending.receive_serial;
             self.counted()
@@ -16530,6 +16581,7 @@ fn nz(v: u32) -> NonZeroU32 {
 mod arrived;
 mod behind;
 mod certificates;
+mod given;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
 // check of every test build recomputes each decision with them, and the

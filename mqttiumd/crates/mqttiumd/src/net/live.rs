@@ -20,6 +20,7 @@ pub struct LiveEnd {
     pub effect: EffectId,
     pub connection: ConnectionKey,
     pub origin: LiveOrigin,
+    pub line: Line,
     pub end: FrameEnd,
 }
 

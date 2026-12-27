@@ -13,7 +13,7 @@ impl Sink<'_, '_> {
         used.is_some_and(|used| used < self.limits.terminal_inputs)
     }
 
-    fn push_terminal(&mut self, input: Input) {
+    pub(super) fn push_terminal(&mut self, input: Input) {
         if let Some(id) = Runtime::terminal_effect(&input) {
             *self.terminal_effects.get_or_insert_default(id) += 1;
         }
@@ -1387,7 +1387,19 @@ impl Sink<'_, '_> {
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
-            Effect::GiveLive { .. } => unreachable!("no session is in memory"),
+            Effect::GiveLive { .. } => {
+                if !self.terminal_room() {
+                    return SubmitResult::NotSubmitted {
+                        effect,
+                        reason: SubmitBlock::QueueFull,
+                    };
+                }
+                let (id, effect) = effect.into_parts();
+                if let Effect::GiveLive { places } = effect {
+                    self.give_live(id, places);
+                }
+                SubmitResult::Accepted
+            }
             Effect::Qos0Dropped {
                 origin,
                 target,

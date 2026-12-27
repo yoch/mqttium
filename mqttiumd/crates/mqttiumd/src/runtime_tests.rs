@@ -1110,10 +1110,11 @@ fn a_close_waits_for_the_report_of_a_live_message_that_its_transport_lost() {
     });
 }
 
-/// A message that expired in the output of its client has the two records of
-/// such a loss: its frame did not begin, and the message was dropped.
+/// A message at QoS 0 that expired in the output of its client has the two
+/// records of such a loss: its frame did not begin, and the message was dropped.
+/// One whose exchange the connection runs has the first alone, as one with a row.
 #[test]
-fn a_qos0_message_that_expired_in_an_output_has_its_record() {
+fn a_message_that_expired_in_an_output_has_its_record() {
     use mqttiumd_contract::ids::{EffectSeq, RunEpoch};
     use mqttiumd_contract::pubsub::{LiveOrigin, VolatilePublicationId};
     with_runtime(128, |runtime, directory| {
@@ -1126,18 +1127,21 @@ fn a_qos0_message_that_expired_in_an_output_has_its_record() {
             source: connection,
             ingress_order: 1,
         };
-        runtime
-            .live_ended(net::LiveEnd {
-                effect: EffectId {
-                    epoch: RunEpoch::new(1),
-                    owner: LogicalOwnerId::new(1),
-                    sequence: EffectSeq::new(1),
-                },
-                connection,
-                origin: LiveOrigin::Volatile { publication },
-                end: net::FrameEnd::Expired,
-            })
-            .unwrap();
+        for line in [Line::AtMostOnce, Line::Exchanges] {
+            runtime
+                .live_ended(net::LiveEnd {
+                    effect: EffectId {
+                        epoch: RunEpoch::new(1),
+                        owner: LogicalOwnerId::new(1),
+                        sequence: EffectSeq::new(1),
+                    },
+                    connection,
+                    origin: LiveOrigin::Volatile { publication },
+                    line,
+                    end: net::FrameEnd::Expired,
+                })
+                .unwrap();
+        }
         let journal = journal_file_text(directory.join("events.jsonl"));
         let of = |kind: &str| {
             (journal.lines())
@@ -1146,7 +1150,7 @@ fn a_qos0_message_that_expired_in_an_output_has_its_record() {
                 .collect::<Vec<_>>()
         };
         let not_started = of("\"message_transmission_not_started\"");
-        assert_eq!(not_started.len(), 1);
+        assert_eq!(not_started.len(), 2);
         assert_eq!(not_started[0]["details"]["reason"], "Expired");
         let dropped = of("\"qos0_dropped\"");
         assert_eq!(dropped.len(), 1);
@@ -10727,16 +10731,18 @@ fn tls_test_client_on(
     rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
 ) {
     let pki = directory.join("pki");
-    let status = crate::child_spawns::output(
-        std::process::Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py"))
-            .arg(&pki),
-    )
-    .expect("local demo credential generator");
-    assert!(
-        status.status.success(),
-        "local TLS fixture generation failed"
-    );
+    if !pki.exists() {
+        let status = crate::child_spawns::output(
+            std::process::Command::new("python3")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py"))
+                .arg(&pki),
+        )
+        .expect("local demo credential generator");
+        assert!(
+            status.status.success(),
+            "local TLS fixture generation failed"
+        );
+    }
     let security = Security::load(&crate::security::TlsFiles {
         cert: pki.join("server.crt"),
         key: pki.join("server.key"),
@@ -12446,6 +12452,8 @@ mod closed_collection;
 #[path = "runtime_tests/commands_that_change_no_route.rs"]
 mod commands_that_change_no_route;
 
+#[path = "runtime_tests/memory_lines.rs"]
+mod memory_lines;
 #[path = "runtime_tests/page_behind_an_end.rs"]
 mod page_behind_an_end;
 #[path = "runtime_tests/scripted_answers.rs"]

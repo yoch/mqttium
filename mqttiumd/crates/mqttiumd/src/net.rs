@@ -334,11 +334,11 @@ impl Kept {
         traffic.sent(bytes, self.payload);
         if let Some(live) = self.live {
             let recorded = self.report != WriteReport::None;
-            let origin = live.origin();
+            let of = (live.origin(), live.line());
             left.ends(live, !recorded);
             if recorded {
                 let end = FrameEnd::Written { bytes };
-                reports.extend(Written::live(correlation, origin, end).map(Report::Written));
+                reports.extend(Written::live(correlation, of, end).map(Report::Written));
             }
             return;
         }
@@ -378,9 +378,9 @@ impl Kept {
         other: impl FnOnce(Option<(EffectId, ConnectionKey)>) -> Written,
     ) -> Written {
         let live = self.live.and_then(|live| {
-            let origin = live.origin();
+            let of = (live.origin(), live.line());
             left.ends(live, false);
-            Written::live(self.correlation, origin, end)
+            Written::live(self.correlation, of, end)
         });
         live.unwrap_or_else(|| other(self.correlation))
     }
@@ -450,7 +450,7 @@ pub enum Written {
 impl Written {
     fn live(
         correlation: Option<(EffectId, ConnectionKey)>,
-        origin: LiveOrigin,
+        (origin, line): (LiveOrigin, Line),
         end: FrameEnd,
     ) -> Option<Self> {
         let (effect, connection) = correlation?;
@@ -458,6 +458,7 @@ impl Written {
             effect,
             connection,
             origin,
+            line,
             end,
         })))
     }
@@ -4485,13 +4486,11 @@ impl Connection {
     }
 
     /// `ConnCore::run_exchanges`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "every session has rows"))]
     pub(crate) fn run_exchanges(&self, version: codec::Version, size: u16) {
         self.core.run_exchanges(version, size);
     }
 
     /// `ConnCore::judge_exchanges`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "every session has rows"))]
     pub(crate) fn judge_exchanges(&self, reads: impl Fn(&[u8]) -> bool) -> u64 {
         self.core.judge_exchanges(reads)
     }

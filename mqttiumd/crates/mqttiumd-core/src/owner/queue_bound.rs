@@ -72,6 +72,13 @@ impl Owner {
         self.queue.limit != 0
     }
 
+    /// Whether receivers wait to be told that they were skipped.
+    #[inline]
+    #[must_use]
+    pub fn has_queue_dropped(&self) -> bool {
+        !self.queue.dropped.is_empty()
+    }
+
     /// The counts recovered from the store: per session, its durable QoS
     /// 1/2 obligations. A session this owner does not hold is a fault.
     pub fn seed_queued_counts(
