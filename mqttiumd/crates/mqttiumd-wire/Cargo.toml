@@ -1,0 +1,18 @@
+[package]
+name = "mqttiumd-wire"
+description = "MQTT 5.0/3.1.1 and WebSocket wire framing, codecs, and buffer types for mqttiumd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-contract.workspace = true
+
+[features]
+default = []
+mutants = []
+
+[lints]
+workspace = true

@@ -8,6 +8,7 @@ members = [
     "crates/mqttiumd-store-api",
     "crates/mqttiumd-store-sqlite",
     "crates/mqttiumd-store-volatile",
+    "crates/mqttiumd-wire",
 ]
 
 [workspace.package]

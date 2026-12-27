@@ -469,6 +469,7 @@ dependencies = [
  "mqttiumd-store-api",
  "mqttiumd-store-sqlite",
  "mqttiumd-store-volatile",
+ "mqttiumd-wire",
  "nix",
  "rusqlite",
  "rustls",
@@ -539,6 +540,13 @@ dependencies = [
  "nix",
  "rusqlite",
  "sha2",
+]
+
+[[package]]
+name = "mqttiumd-wire"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
 ]
 
 [[package]]

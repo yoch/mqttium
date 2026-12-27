@@ -13,6 +13,7 @@ mqttiumd-core = { path = "../mqttiumd-core" }
 mqttiumd-store-api = { path = "../mqttiumd-store-api" }
 mqttiumd-store-sqlite = { path = "../mqttiumd-store-sqlite" }
 mqttiumd-store-volatile = { path = "../mqttiumd-store-volatile" }
+mqttiumd-wire = { path = "../mqttiumd-wire" }
 serde_json = "1"
 socket2 = { version = "=0.6.0", features = ["all"] }
 getrandom = "=0.3.4"
@@ -35,7 +36,7 @@ test-hooks = ["mqttiumd-store-sqlite/kill-points", "mqttiumd-store-volatile/log-
 # Statement-scoped conformance mutants selected at run time by
 # MQTTIUMD_MUTANT (src/mutant.rs). Test-only: refused without debug
 # assertions, so never in a release or dist executable.
-mutants = []
+mutants = ["mqttiumd-wire/mutants"]
 # Records of the runtime's steps for the trace checks of the TLA+ models
 # (src/model_trace.rs, ADR 0072). Test-only: refused without debug
 # assertions, so never in a release or dist executable.

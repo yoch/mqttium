@@ -795,7 +795,7 @@ pub(crate) fn commit_group(mode: StorageMode) -> usize {
 }
 pub const MAX_CLIENT: usize = mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES;
 pub const MAX_TOPIC: usize = mqttiumd_contract::topic::MAX_TOPIC_BYTES;
-pub const MAX_PAYLOAD: usize = 1_048_576;
+pub use mqttiumd_wire::MAX_PAYLOAD;
 const _: () = assert!(
     MAX_PAYLOAD <= mqttiumd_store_api::STORED_PAYLOAD_BYTES,
     "a store reads back every message it admits"

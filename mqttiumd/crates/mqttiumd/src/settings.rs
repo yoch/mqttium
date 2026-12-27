@@ -14,7 +14,7 @@ pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
 pub const DEFAULT_SYS_INTERVAL: u16 = 10;
 /// Mosquitto's default `max_inflight_messages`, and what the usual libraries of
 /// MQTT 3.1.1, which announces no maximum, have under way by default.
-pub const DEFAULT_INFLIGHT: u16 = 20;
+pub const DEFAULT_INFLIGHT: u16 = mqttiumd_wire::DEFAULT_RECEIVE_MAXIMUM;
 /// The longest ClientID without `mqttiumd_max_client_id_bytes`.
 pub const DEFAULT_CLIENT_ID_BYTES: u16 = 1_024;
 /// The longest topic name and filter without `mqttiumd_max_topic_bytes`.
