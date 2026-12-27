@@ -316,6 +316,12 @@ mod harnesses {
                         && expected_wire_size(expected_rem) == expected_total,
                     "W1f: wire_size matches decoded remaining + encoded header length"
                 );
+                let over: usize = kani::any();
+                kani::assume(over > 268_435_455);
+                assert!(
+                    wire_size(over) >= over,
+                    "W1f: wire_size does not overflow and is never less than remaining above 268_435_455"
+                );
                 if expected_total > max_packet {
                     assert!(
                         matches!(res, Err(e) if e.kind == ErrorKind::Oversized),

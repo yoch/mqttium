@@ -1325,6 +1325,12 @@ impl Recipe {
                 if count == 0 || count > MAX_FILTERS {
                     return Err(RecipeError::InvalidField("subscription_count"));
                 }
+                let min_entry = if kind == KIND_SUBSCRIPTION_OPTIONS {
+                    5
+                } else {
+                    4
+                };
+                reader.require_items(count, min_entry)?;
                 let mut changes =
                     BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
                 for _ in 0..count {
@@ -1382,6 +1388,7 @@ impl Recipe {
                 if count == 0 || count > MAX_FILTERS {
                     return Err(RecipeError::InvalidField("subscription_count"));
                 }
+                reader.require_items(count, 4)?;
                 let mut changes =
                     BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
                 for _ in 0..count {
@@ -1531,6 +1538,7 @@ impl<'a> Reader<'a> {
         if count > targets {
             return Err(RecipeError::InvalidField("inline_claim_count"));
         }
+        self.require_items(count, 4)?;
         let mut claims =
             BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
         for _ in 0..count {
@@ -1546,6 +1554,18 @@ impl<'a> Reader<'a> {
         }
         Ok(claims)
     }
+    /// Refuses to allocate for `count` items of at least `item_bytes` each
+    /// when fewer bytes remain in the input.
+    pub(crate) fn require_items(&self, count: usize, item_bytes: usize) -> Result<(), RecipeError> {
+        let needed = count
+            .checked_mul(item_bytes)
+            .ok_or(RecipeError::Truncated)?;
+        if self.bytes.len() < needed {
+            return Err(RecipeError::Truncated);
+        }
+        Ok(())
+    }
+
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], RecipeError> {
         if self.bytes.len() < len {
             return Err(RecipeError::Truncated);
@@ -2143,6 +2163,7 @@ impl AdmitPublication {
                 max: max_targets,
             });
         }
+        reader.require_items(count, 22)?;
         let mut targets =
             TargetVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
         for _ in 0..count {
@@ -3427,6 +3448,185 @@ mod tests {
                 .unwrap(),
             })),
             Err(RecipeError::InvalidField("inline_claim_duplicate_session"))
+        );
+    }
+
+    #[test]
+    fn retain_mask_wide_refuses_empty_and_inline_sized_slices() {
+        use crate::retained::{RetainMask, RetainedPublication, RetainedQos0};
+        use crate::will::WillPublication;
+
+        let wide_empty = RetainMask::Wide(Arc::from(&[][..]));
+        let wide_short = RetainMask::Wide(Arc::from(&[1u8][..]));
+        let wide_eight = RetainMask::Wide(Arc::from(&[0, 0, 0, 0, 0, 0, 0, 1u8][..]));
+
+        // On 17 targets (kind 20), RetainMask::Wide(&[1]) used to pass check(),
+        // encode identically to RetainMask::Inline(1), and decode back unequal.
+        let seventeen: Vec<Target> = (0..17).map(|i| target(100 + i as u64, i as u32)).collect();
+        for bad_mask in [wide_empty.clone(), wide_short.clone(), wide_eight.clone()] {
+            let Recipe::AdmitPublication(mut admit) = admission(&seventeen) else {
+                panic!("expected AdmitPublication");
+            };
+            admit.retain = true;
+            let recipe = Recipe::RetainedPublication(RetainedPublication {
+                admission: admit,
+                retain_targets: bad_mask.clone(),
+            });
+            assert_eq!(
+                recipe.check(),
+                Err(RecipeError::InvalidField("retain_targets")),
+                "kind 20 accepted non-canonical {bad_mask:?}"
+            );
+        }
+
+        // On 1 target (kind 10 / kind 11 / kind 18), RetainMask::Wide(&[1]) used
+        // to pass freeze() and then either fail encode_canonical() (producing
+        // truncated bytes from FrozenRecipe::to_canonical_bytes) or silently
+        // encode mask 0 in WillPublication.
+        let Recipe::AdmitPublication(mut admit) = admission(&[target(11, 0)]) else {
+            panic!("expected AdmitPublication");
+        };
+        admit.retain = true;
+        assert_eq!(
+            FrozenRecipe::freeze(Recipe::RetainedPublication(RetainedPublication {
+                admission: admit,
+                retain_targets: wide_short.clone(),
+            })),
+            Err(RecipeError::InvalidField("retain_targets"))
+        );
+
+        let Recipe::AdmitPublication(a) = admission(&[target(11, 0)]) else {
+            panic!("expected AdmitPublication");
+        };
+        assert_eq!(
+            FrozenRecipe::freeze(Recipe::RetainedQos0(RetainedQos0 {
+                operation: a.operation,
+                request: a.request,
+                publication: a.publication,
+                session: a.source.session,
+                session_revision: a.source.session_revision,
+                connection: crate::ids::ConnectionGeneration::new(1),
+                ingress_order: 1,
+                route_revision: a.route_revision,
+                topic: a.topic,
+                payload: a.payload,
+                costs: a.costs,
+                targets: a.targets.into_bounded(),
+                retain_targets: wide_short.clone(),
+            })),
+            Err(RecipeError::InvalidField("retain_targets"))
+        );
+
+        let (incarnation, epoch, owner) = scope();
+        assert_eq!(
+            FrozenRecipe::freeze(Recipe::WillPublication(WillPublication {
+                operation: OperationId::new(incarnation, epoch, owner, OperationSeq::new(3)),
+                will: OperationId::new(incarnation, epoch, owner, OperationSeq::new(1)),
+                publication: publication(),
+                route_revision: Revision::new(1),
+                topic: SharedBytes::copy_from(b"p1/will", 64).unwrap(),
+                payload: PayloadRef {
+                    id: PayloadId::new(incarnation, epoch, owner, PayloadSeq::new(6)),
+                    length: PayloadBytes::new(7),
+                },
+                costs: Costs {
+                    payload_bytes: PayloadBytes::new(7),
+                    references: References::new(2),
+                    exchange_slots: ExchangeSlots::ZERO,
+                    receipt_slots: ReceiptSlots::new(1),
+                },
+                targets: BoundedVec::from_slice(&[target(11, 0)], 1).unwrap(),
+                live_retain: Some(wide_short),
+            })),
+            Err(RecipeError::InvalidField("will_live_retain"))
+        );
+    }
+
+    #[test]
+    fn decoders_reject_truncated_item_counts_before_allocating() {
+        // Kind 30 (WithClaims): 9-byte input declares 65,535 claims and 1 bad
+        // claim (packet_id = 0) with far fewer than 65,535 * 4 bytes left.
+        let mut with_claims = Vec::new();
+        with_claims.extend_from_slice(b"MQDR\0\x01");
+        with_claims.push(KIND_WITH_CLAIMS);
+        with_claims.extend_from_slice(&u16::MAX.to_be_bytes());
+        with_claims.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &with_claims, 1_000_000, 65_535),
+            Err(RecipeError::Truncated)
+        );
+
+        // Kind 1 (AdmitPublication): truncated after declaring 65,535 targets
+        // with one malformed target entry (cause = 9). Must fail Truncated
+        // before allocating TargetVec::with_capacity(65_535).
+        let mut admit_bytes = encode(&admission(&[target(11, 0)]));
+        let count_pos = admit_bytes.len() - 22 - 2;
+        admit_bytes[count_pos..count_pos + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        *admit_bytes.last_mut().unwrap() = 9;
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &admit_bytes, 1_000_000, 65_535),
+            Err(RecipeError::Truncated)
+        );
+
+        // Kind 3 (ChangeSubscriptions): count = 8 with only 1 bad entry byte.
+        let mut change_bytes = Vec::new();
+        change_bytes.extend_from_slice(b"MQDR\0\x01");
+        change_bytes.push(KIND_CHANGE_SUBSCRIPTIONS);
+        change_bytes.extend_from_slice(&[0u8; 32 + 8 + 8 + 8]);
+        change_bytes.push(8);
+        change_bytes.push(9);
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &change_bytes, 16, 64),
+            Err(RecipeError::Truncated)
+        );
+
+        // Kind 7 (UpdateSubscriptions): count = 8 with only 1 bad entry byte.
+        let mut update_bytes = change_bytes.clone();
+        update_bytes[6] = KIND_UPDATE_SUBSCRIPTIONS;
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &update_bytes, 16, 64),
+            Err(RecipeError::Truncated)
+        );
+
+        // Kind 21 (wide RetainedQos0): declares 1,000 targets with 1 bad target
+        // entry (cause = 9) and fewer than 1,000 * 22 bytes left.
+        let mut wide_qos0 = Vec::new();
+        wide_qos0.extend_from_slice(b"MQDR\0\x01");
+        wide_qos0.push(21);
+        wide_qos0.extend_from_slice(&[0u8; 32 * 3 + 8 * 5]); // ids + revs
+        wide_qos0.extend_from_slice(&1u16.to_be_bytes());
+        wide_qos0.push(b'a');
+        wide_qos0.extend_from_slice(&[0u8; 32 + 8 * 5]); // payload + costs
+        wide_qos0.extend_from_slice(&1_000u16.to_be_bytes());
+        wide_qos0.extend_from_slice(&[0u8; 21]);
+        wide_qos0.push(9); // bad cause on entry 0
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &wide_qos0, 1_000_000, 65_535),
+            Err(RecipeError::Truncated)
+        );
+
+        // Kind 21 with count > MAX_RETAIN_MASK_TARGETS refuses before allocating.
+        let count_at = wide_qos0.len() - 22 - 2;
+        wide_qos0[count_at..count_at + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &wide_qos0, 1_000_000, 65_535),
+            Err(RecipeError::InvalidField("retain_targets"))
+        );
+
+        // Kind 22 (wide WillPublication): declares 1,000 targets with 1 bad entry.
+        let mut wide_will = Vec::new();
+        wide_will.extend_from_slice(b"MQDR\0\x01");
+        wide_will.push(22);
+        wide_will.extend_from_slice(&[0u8; 32 * 3 + 8]); // op, will, pub, route_rev
+        wide_will.extend_from_slice(&1u16.to_be_bytes());
+        wide_will.push(b'a');
+        wide_will.extend_from_slice(&[0u8; 32 + 8 * 5]); // payload + costs
+        wide_will.extend_from_slice(&1_000u16.to_be_bytes());
+        wide_will.extend_from_slice(&[0u8; 21]);
+        wide_will.push(9); // bad cause on entry 0
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &wide_will, 1_000_000, 65_535),
+            Err(RecipeError::Truncated)
         );
     }
 }

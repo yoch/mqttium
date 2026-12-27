@@ -1849,7 +1849,8 @@ fn leading_varint_bytes(bytes: &[u8]) -> Option<usize> {
 }
 
 /// The size of a packet on the wire: its first byte, the bytes of its
-/// Remaining Length and its body.
+/// Remaining Length and its body. Saturates at `usize::MAX` above the
+/// MQTT 4-byte Variable Byte Integer ceiling rather than overflowing.
 #[must_use]
 pub const fn wire_size(remaining: usize) -> usize {
     let length = if remaining < 128 {
@@ -1861,7 +1862,7 @@ pub const fn wire_size(remaining: usize) -> usize {
     } else {
         4
     };
-    1 + length + remaining
+    remaining.saturating_add(1 + length)
 }
 
 pub fn disconnect_reason(reason: u8) -> Vec<u8> {
@@ -5254,5 +5255,20 @@ mod reason_witnesses {
                 && qos0 == [0x30, 7, 0, 3, b'p', b'/', b't', 0, b'x'],
             "conformance-assert: zero-property-length (SUBACK {suback:02x?}, UNSUBACK {unsuback:02x?}, PUBLISH {qos0:02x?})"
         );
+    }
+
+    #[test]
+    fn wire_size_saturates_without_overflow() {
+        assert_eq!(wire_size(0), 2);
+        assert_eq!(wire_size(127), 129);
+        assert_eq!(wire_size(128), 131);
+        assert_eq!(wire_size(16_383), 16_386);
+        assert_eq!(wire_size(16_384), 16_388);
+        assert_eq!(wire_size(2_097_151), 2_097_155);
+        assert_eq!(wire_size(2_097_152), 2_097_157);
+        assert_eq!(wire_size(268_435_455), 268_435_460);
+        assert_eq!(wire_size(usize::MAX - 5), usize::MAX);
+        assert_eq!(wire_size(usize::MAX - 4), usize::MAX);
+        assert_eq!(wire_size(usize::MAX), usize::MAX);
     }
 }

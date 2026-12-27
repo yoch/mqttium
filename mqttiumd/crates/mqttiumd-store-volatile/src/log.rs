@@ -4098,6 +4098,10 @@ impl<'a> Cursor<'a> {
         Self { bytes, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], OpenError> {
         let end = self.pos.checked_add(n).ok_or(OpenError::Corrupt)?;
         if end > self.bytes.len() {
@@ -4427,10 +4431,13 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                     digest: None,
                 };
                 let count = cur.take_u32()? as usize;
-                if count > MAX_REPLAYS {
+                if count > MAX_REPLAYS || cur.remaining() < count.saturating_mul(32) {
                     return Err(OpenError::Corrupt);
                 }
-                let mut served = Vec::with_capacity(count);
+                let mut served = Vec::new();
+                served
+                    .try_reserve_exact(count)
+                    .map_err(|_| OpenError::Read(ReadError::AllocationFailed))?;
                 for _ in 0..count {
                     served.push(
                         PublicationId::from_be_slice(cur.take(32)?)
@@ -4520,10 +4527,16 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
             }
             TAG_END_DELIVERIES => {
                 let count = usize::from(cur.take_u16()?);
-                if count == 0 || count > mqttiumd_store_api::POLICY_PURGE_PAGE_ROWS {
+                if count == 0
+                    || count > mqttiumd_store_api::POLICY_PURGE_PAGE_ROWS
+                    || cur.remaining() < count.saturating_mul(53)
+                {
                     return Err(OpenError::Corrupt);
                 }
-                let mut removed = Vec::with_capacity(count);
+                let mut removed = Vec::new();
+                removed
+                    .try_reserve_exact(count)
+                    .map_err(|_| OpenError::Read(ReadError::AllocationFailed))?;
                 for _ in 0..count {
                     let publication = PublicationId::from_be_slice(cur.take(32)?)
                         .map_err(|_| OpenError::Corrupt)?;
@@ -5475,5 +5488,56 @@ mod tests {
                 .expect("log group"),
             vec![Applied::unknown(UnknownCause::Commit); 2]
         );
+    }
+
+    #[test]
+    fn replay_frame_body_refuses_truncated_served_and_purge_counts() {
+        let mut store = VolatileStore::create(StoreIncarnation::new(1), limits());
+
+        // TAG_END_DELIVERIES declaring max rows with zero entry bytes left.
+        let mut purge_body = Vec::new();
+        purge_body.extend_from_slice(&1u16.to_be_bytes());
+        purge_body.push(super::TAG_END_DELIVERIES);
+        purge_body
+            .extend_from_slice(&(mqttiumd_store_api::POLICY_PURGE_PAGE_ROWS as u16).to_be_bytes());
+        assert!(matches!(
+            replay_frame_body(&purge_body, &mut store),
+            Err(OpenError::Corrupt)
+        ));
+
+        // TAG_SERVED_REPLAY declaring MAX_REPLAYS with zero publication bytes left.
+        let epoch = mqttiumd_contract::ids::RunEpoch::new(1);
+        let op = operation_id(epoch, 1);
+        let recipe = Recipe::ReplaySubscriptions(ReplaySubscriptions {
+            update: UpdateSubscriptions {
+                operation: op,
+                session: mqttiumd_contract::ids::SessionId::new(1),
+                session_revision: Revision::new(1),
+                route_revision: Revision::new(1),
+                changes: BoundedVec::from_slice(
+                    &[GrantedSubscriptionChange {
+                        topic: SharedBytes::copy_from(b"t", 16).unwrap(),
+                        granted: Some(Qos::AtLeastOnce),
+                        options: SubscriptionOptions::DEFAULT,
+                    }],
+                    1,
+                )
+                .unwrap(),
+            },
+            first_publication: publication_id(epoch, 1),
+        });
+        let frozen = FrozenRecipe::freeze(recipe).unwrap();
+        let bytes = frozen.to_canonical_bytes();
+        let mut served_body = Vec::new();
+        served_body.extend_from_slice(&1u16.to_be_bytes());
+        served_body.push(TAG_SERVED_REPLAY);
+        served_body.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        served_body.extend_from_slice(&bytes);
+        served_body
+            .extend_from_slice(&(mqttiumd_contract::retained::MAX_REPLAYS as u32).to_be_bytes());
+        assert!(matches!(
+            replay_frame_body(&served_body, &mut store),
+            Err(OpenError::Corrupt)
+        ));
     }
 }

@@ -245,6 +245,7 @@ impl WillPublication {
                 max: ceiling,
             });
         }
+        r.require_items(count, 22)?;
         let mut targets =
             BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
         for _ in 0..count {
