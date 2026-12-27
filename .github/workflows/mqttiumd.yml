@@ -389,13 +389,13 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # The proofs of CommandPhase::on and LeaseTable::lighten, each with its
-  # mutants.
+  # The proofs of CommandPhase::on, durable_ack, LeaseTable::lighten and
+  # mqttiumd-wire, each with its mutants.
   proofs:
     name: proofs
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -413,6 +413,7 @@ jobs:
       - run: python3 proofs/prove.py command
       - run: python3 proofs/prove.py durable-ack
       - run: python3 proofs/prove.py lease-lighten
+      - run: python3 proofs/prove.py wire
 
   # The product executable: its unit and white-box runtime tests in the
   # normal and the instrumented (`test-hooks`) configurations.

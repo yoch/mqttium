@@ -27,10 +27,18 @@ import prooflib  # noqa: E402
 LIMIT_SECONDS = 900
 
 
-def kani(crate: str, proofs: Path, log: Path) -> tuple[int | None, dict[str, dict], float]:
+def kani(
+    crate: str,
+    proofs: Path,
+    log: Path,
+    extra_flags: list[str] | None = None,
+    harnesses: list[str] | None = None,
+) -> tuple[int | None, dict[str, dict], float]:
     """Exit code (None on a timeout), what Kani says of each harness (none
     when its report is not complete), seconds."""
-    command = ["cargo", "kani", "-p", f"mqttiumd-proof-{crate}"]
+    command = ["cargo", "kani", *(extra_flags or []), "-p", f"mqttiumd-proof-{crate}"]
+    for harness in harnesses or []:
+        command += ["--harness", harness]
     code, output, seconds = prooflib.run_bounded(command, proofs, LIMIT_SECONDS)
     log.write_text(output)
     return code, prooflib.parse_kani(output) or {}, seconds
@@ -55,6 +63,10 @@ def mutant_defect(mutant: dict, code: int | None, results: dict[str, dict]) -> s
     # which leaves no report.
     if code != 1 or not results:
         return f"not a kill: exit code {code}, {'a' if results else 'no'} complete report"
+    expected_harnesses = mutant.get("harnesses", [])
+    missing_harnesses = [h for h in expected_harnesses if h not in results]
+    if missing_harnesses:
+        return f"aimed harness did not run: {missing_harnesses}"
     failed = {check for result in results.values() for check in result["failed"] + result["other"]}
     missed = [check for check in mutant["fails"] if check not in failed]
     return f"survived {missed}, failed {sorted(failed)}" if missed else None
@@ -67,13 +79,14 @@ def main(arguments: list[str]) -> int:
         return 2
     crate = arguments[0]
     proof = tomllib.loads((PROOFS / crate / "proof.toml").read_text())
+    extra_flags = proof.get("kani_flags", [])
     logs = PROOFS / "target/prove"
     logs.mkdir(parents=True, exist_ok=True)
 
     oracle = PROOFS / crate / "oracle.py"
     if oracle.is_file() and subprocess.run([sys.executable, str(oracle)], check=False).returncode:
         return 1
-    code, results, seconds = kani(crate, PROOFS, logs / f"{crate}.log")
+    code, results, seconds = kani(crate, PROOFS, logs / f"{crate}.log", extra_flags=extra_flags)
     defects = proof_defects(proof["harnesses"], code, results)
     for name, result in results.items():
         print(f"{name}: {result['verdict']}, {result['checks']} checks, {result['covers'][0]} covers")
@@ -85,15 +98,30 @@ def main(arguments: list[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="mqttiumd-prove-") as directory:
         copy = Path(directory)
         prooflib.copy_sources(copy, PROOFS.parent)
-        source = copy / proof["source"]
-        original = source.read_text()
+        default_source = proof["source"]
         for mutant in proof["mutants"]:
+            source = copy / mutant.get("source", default_source)
+            original = source.read_text()
             name, found = mutant["name"], original.count(mutant["find"])
-            defect = f"its text occurs {found} times" if found != 1 else None
+            mutant_harnesses = mutant.get("harnesses")
+            unknown = [h for h in (mutant_harnesses or []) if h not in proof["harnesses"]]
+            if unknown:
+                defect = f"unknown harness(es) {unknown}"
+            else:
+                defect = f"its text occurs {found} times" if found != 1 else None
             if defect is None:
-                source.write_text(original.replace(mutant["find"], mutant["replace"]))
-                code, results, seconds = kani(crate, copy / "proofs", logs / f"{crate}.{name}.log")
-                defect = mutant_defect(mutant, code, results)
+                try:
+                    source.write_text(original.replace(mutant["find"], mutant["replace"]))
+                    code, results, seconds = kani(
+                        crate,
+                        copy / "proofs",
+                        logs / f"{crate}.{name}.log",
+                        extra_flags=extra_flags,
+                        harnesses=mutant_harnesses,
+                    )
+                    defect = mutant_defect(mutant, code, results)
+                finally:
+                    source.write_text(original)
             print(f"mutant {name}: {defect or f'killed, {seconds:.0f} s'}", flush=True)
             defects += [name] if defect else []
     print(f"{crate}: {'FAIL' if defects else 'PASS'}, {len(proof['mutants']) - len(defects)} of "

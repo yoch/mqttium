@@ -1,0 +1,144 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-wire/src/codec.rs"
+kani_flags = ["-Z", "stubbing"]
+harnesses = [
+    "header_framing_is_total_canonical_prefix_stable_and_matches_wire_size",
+    "publish_invalid_flags_rejected_and_preserve_frame",
+    "publish_topic_rules_reject_empty_wildcards_and_count_separators",
+    "publish_utf8_rules_reject_invalid_controls_and_nonchars",
+    "utf8_model_matches_std_str_from_utf8",
+    "ws_16bit_length_header_rejects_noncanonical",
+    "ws_64bit_length_header_rejects_noncanonical_and_msb_set",
+    "ws_chunk_invariance_binary_frame",
+    "ws_chunk_invariance_ping_frame",
+    "ws_close_frame_status_and_utf8_reason_validation",
+    "ws_rfc6455_header_prefix_rejection",
+    "ws_word_boundary_unmask_and_rollback_are_exact",
+]
+
+# Fixed header accepts QoS 3 PUBLISH flags instead of rejecting as Malformed.
+[[mutants]]
+name = "header-accepts-qos3"
+harnesses = ["header_framing_is_total_canonical_prefix_stable_and_matches_wire_size"]
+find = '3 if (first >> 1) & 3 == 3 => Err(malformed("InvalidQos")),'
+replace = '3 if (first >> 1) & 3 == 3 => Ok(()),'
+fails = ["W1b: invalid fixed-header flags are rejected as Malformed"]
+
+# Remaining length accepts non-canonical varint encodings with trailing zero byte.
+[[mutants]]
+name = "header-accepts-noncanonical-varint"
+harnesses = ["header_framing_is_total_canonical_prefix_stable_and_matches_wire_size"]
+find = "if digit > 0 && byte == 0 && !accepted {"
+replace = "if false && digit > 0 && byte == 0 && !accepted {"
+fails = ["W1d: non-canonical or overlong remaining length is rejected as Malformed"]
+
+# Header framing drops the max_packet check.
+[[mutants]]
+name = "header-drops-max-packet-check"
+harnesses = ["header_framing_is_total_canonical_prefix_stable_and_matches_wire_size"]
+find = ".is_none_or(|n| n > max_packet)"
+replace = ".is_none()"
+fails = ["W1g: packet exceeding max_packet is rejected as Oversized"]
+
+# wire_size uses <= 128 instead of < 128 at the 1-byte/2-byte boundary.
+[[mutants]]
+name = "wire-size-off-by-one"
+harnesses = ["header_framing_is_total_canonical_prefix_stable_and_matches_wire_size"]
+find = "let length = if remaining < 128 {"
+replace = "let length = if remaining <= 128 {"
+fails = ["W1f: wire_size matches decoded remaining + encoded header length"]
+
+# PUBLISH topic name validation accepts '+' wildcards.
+[[mutants]]
+name = "topic-accepts-plus-wildcard"
+harnesses = ["publish_topic_rules_reject_empty_wildcards_and_count_separators"]
+find = "wildcard |= matches!(b, b'+' | b'#');"
+replace = "wildcard |= *b == b'#';"
+fails = ["W2f: codec::topic rejects empty topics and '+'/'#' wildcards with reason 0x90"]
+
+# MQTT 1.5.4 UTF-8 validation accepts NUL and C0/C1 control characters.
+[[mutants]]
+name = "utf8-accepts-controls-and-nul"
+harnesses = ["publish_utf8_rules_reject_invalid_controls_and_nonchars"]
+find = '''
+        n <= 0x1f
+            || (0x7f..=0x9f).contains(&n)
+'''
+replace = '''
+        false
+'''
+fails = [
+    "W2g: codec::utf8 accepts iff valid UTF-8 free of NUL, C0/C1 controls, and noncharacters",
+]
+
+# decode_frame clears FrameBytes::Heap before checking frame_admitted.
+[[mutants]]
+name = "decode-frame-empties-heap-on-error"
+harnesses = ["publish_invalid_flags_rejected_and_preserve_frame"]
+find = "frame_admitted(first, frame.len(), bounds)?;"
+replace = "let len = frame.len(); frame.clear(); frame_admitted(first, len, bounds)?;"
+fails = ["W2k: decode_frame leaves FrameBytes::Heap byte-identical on QoS 3 Err"]
+
+# WebSocket reader accepts Text frames instead of returning Fault::Text (MQTT-6.0.0-1).
+[[mutants]]
+name = "ws-accepts-text-frame"
+source = "crates/mqttiumd-wire/src/ws/frame.rs"
+harnesses = ["ws_rfc6455_header_prefix_rejection"]
+find = "TEXT => return Err(Fault::Text),"
+replace = "TEXT => {},"
+fails = ["W3i: WebSocket text frames are rejected as Fault::Text (MQTT-6.0.0-1)"]
+
+# WebSocket reader accepts unmasked client frames instead of returning Fault::Unmasked.
+[[mutants]]
+name = "ws-accepts-unmasked-frame"
+source = "crates/mqttiumd-wire/src/ws/frame.rs"
+harnesses = ["ws_rfc6455_header_prefix_rejection"]
+find = "2 if byte & MASK == 0 => return Err(Fault::Unmasked),"
+replace = "2 if false && byte & MASK == 0 => return Err(Fault::Unmasked),"
+fails = ["W3k: unmasked client frame is rejected as Fault::Unmasked"]
+
+# WebSocket 16-bit extended length accepts lengths < 126.
+[[mutants]]
+name = "ws-accepts-noncanonical-16bit-len"
+source = "crates/mqttiumd-wire/src/ws/frame.rs"
+harnesses = ["ws_16bit_length_header_rejects_noncanonical"]
+find = "LENGTH_16 => (u16::from_be_bytes([a, b]).into(), SHORT as u64 + 1),"
+replace = "LENGTH_16 => (u16::from_be_bytes([a, b]).into(), 0),"
+fails = ["W3m: non-canonical 16-bit frame length is rejected as Fault::Length"]
+
+# WebSocket 64-bit extended length accepts MSB bit 63 set.
+[[mutants]]
+name = "ws-accepts-msb-64bit-len"
+source = "crates/mqttiumd-wire/src/ws/frame.rs"
+harnesses = ["ws_64bit_length_header_rejects_noncanonical_and_msb_set"]
+find = "if length < fewest || length >> 63 != 0 {"
+replace = "if length < fewest {"
+fails = ["W3n: non-canonical or MSB-set 64-bit length is rejected as Fault::Length"]
+
+# WebSocket come_again fails to rotate the mask back to the resumed offset.
+[[mutants]]
+name = "ws-unmask-drops-rollback-rotation"
+source = "crates/mqttiumd-wire/src/ws/frame.rs"
+harnesses = ["ws_word_boundary_unmask_and_rollback_are_exact"]
+find = ".rotate_right(((count & 3) as u32) * 8)"
+replace = ".rotate_right(0)"
+fails = ["W3s: unmask after come_again produces exact XOR at resumed offset"]
+
+# WebSocket Close accepts disallowed status codes (e.g. 1004-1006, 1015-2999).
+[[mutants]]
+name = "ws-close-accepts-disallowed-status"
+source = "crates/mqttiumd-wire/src/ws/frame.rs"
+harnesses = ["ws_close_frame_status_and_utf8_reason_validation"]
+find = "matches!(status, 1000..=1003 | 1007..=1014 | 3000..=4999)"
+replace = "status >= 1000"
+fails = ["W3x: 1-byte Close, disallowed status, or invalid UTF-8 reason is Fault::Protocol"]
+
+# WebSocket Close skips UTF-8 validation of the Close reason text.
+[[mutants]]
+name = "ws-close-skips-utf8-check"
+source = "crates/mqttiumd-wire/src/ws/frame.rs"
+harnesses = ["ws_close_frame_status_and_utf8_reason_validation"]
+find = "if std::str::from_utf8(reason).is_err() {"
+replace = "if false && std::str::from_utf8(reason).is_err() {"
+fails = ["W3x: 1-byte Close, disallowed status, or invalid UTF-8 reason is Fault::Protocol"]
