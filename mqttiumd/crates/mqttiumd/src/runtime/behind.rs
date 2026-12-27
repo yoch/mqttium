@@ -9,8 +9,8 @@ pub(super) type Packet = (u8, net::FrameBytes, net::FrameObservation);
 const PLACE: usize = size_of::<Packet>() + size_of::<u16>();
 
 /// They are kept in their order, up to `BEHIND_PACKETS` of them and
-/// `BEHIND_BYTES`. A PUBREL that arrives passes them all: what it has to know
-/// of them is kept beside them, so that it reads none again.
+/// `BEHIND_BYTES`. An acknowledgement that arrives passes them all: what it has
+/// to know of them is kept beside them, so that it reads none again.
 #[derive(Default)]
 pub(super) struct Behind {
     packets: VecDeque<Packet>,
@@ -26,6 +26,10 @@ pub(super) struct Behind {
 impl Behind {
     pub(super) fn is_empty(&self) -> bool {
         self.packets.is_empty()
+    }
+
+    pub(super) fn all_judged(&self) -> bool {
+        self.judged == self.packets.len()
     }
 
     /// The memory of their places.

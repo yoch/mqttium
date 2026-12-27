@@ -2740,7 +2740,7 @@ fn mqtt311_lookahead(case: LookaheadCase) {
         } else {
             for _ in 0..BEHIND_PACKETS {
                 waiting
-                    .keep_behind((0xc0, Vec::new().into(), observed))
+                    .keep_behind((0x30, vec![0, 1, b't'].into(), observed))
                     .unwrap();
             }
         }
@@ -11832,10 +11832,11 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
 }
 
 /// What may go ahead of a publication that waits for a slot of the window:
-/// only the PUBREL of another exchange. A PUBREL whose identifier is the
-/// one of a waiting PUBLISH keeps its place, as does every other packet.
+/// an acknowledgement of a delivery, whatever its identifier, a PINGREQ, and the
+/// PUBREL of another exchange. A PUBREL whose identifier is the one of a
+/// waiting PUBLISH keeps its place, as does every other packet.
 #[test]
-fn only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication() {
+fn acknowledgements_and_a_pingreq_go_ahead_of_a_waiting_publication() {
     with_runtime(128, |runtime, _| {
         let (generation, _client) = peer(runtime);
         let Ok(Packet::Core(waiting)) =
@@ -11863,10 +11864,14 @@ fn only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication() {
             "its own PUBLISH waits"
         );
         for (first, body) in [
-            (0x40, &[0, 1][..]),
-            (0x50, &[0, 1][..]),
-            (0x70, &[0, 1][..]),
+            (0x40, &[0, 9][..]),
+            (0x50, &[0, 9][..]),
+            (0x70, &[0, 9][..]),
             (0xc0, &[][..]),
+        ] {
+            assert!(peer.overtakes_deferred(first, body), "{first:#04x}");
+        }
+        for (first, body) in [
             (0xe0, &[][..]),
             (0x30, b"\0\x01tpayload"),
             (0x82, b"\0\x02\0\x01t\x01"),
@@ -11889,10 +11894,10 @@ fn only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication() {
 
         // The bound: a number of packets, and the bytes of one largest packet.
         for _ in 1..BEHIND_PACKETS {
-            peer.keep_behind(raw(0xc0, &[])).unwrap();
+            peer.keep_behind(raw(0x30, b"\0\x01t")).unwrap();
         }
         assert!(
-            peer.keep_behind(raw(0xc0, &[])).is_err(),
+            peer.keep_behind(raw(0x30, b"\0\x01t")).is_err(),
             "a number of packets"
         );
         peer.cold_mut().behind = Behind::default();
@@ -11952,15 +11957,15 @@ fn a_pubrel_judges_what_came_behind_since_the_last_one() {
             cold.behind.judged()
         };
         for kept in 1..=3 {
-            keep(runtime, 0xc0, &[]);
+            keep(runtime, 0x30, b"\0\x01t");
             assert!(runtime.blocking_decision(generation).is_none());
             assert_eq!(judged(runtime), kept);
         }
         let cold = runtime.peers.get_mut(&generation).unwrap().cold_mut();
         assert!(cold.behind.pop_front().is_some());
         assert_eq!(judged(runtime), 2);
-        keep(runtime, 0xc0, &[]);
-        keep(runtime, 0xc0, &[0]);
+        keep(runtime, 0x30, b"\0\x01t");
+        keep(runtime, 0x30, &[0]);
         for _ in 0..2 {
             let (at, decision) = runtime.blocking_decision(generation).unwrap();
             assert_eq!((at, decision.code()), (3, "packet_refused"));
@@ -12090,6 +12095,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 
 #[path = "runtime_tests/accepting_room.rs"]
 mod accepting_room;
+#[path = "runtime_tests/acknowledges_while_publishing.rs"]
+mod acknowledges_while_publishing;
 #[path = "runtime_tests/admitted_open_deadline.rs"]
 mod admitted_open_deadline;
 #[path = "runtime_tests/answers_ahead_of_older_ones.rs"]

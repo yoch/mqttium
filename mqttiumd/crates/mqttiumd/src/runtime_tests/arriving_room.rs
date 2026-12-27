@@ -363,15 +363,15 @@ fn a_client_that_leaves_gives_back_what_waited_for_it() {
     });
 }
 
-/// A PINGREQ has no byte that counts, but its place behind a publication that
-/// waits for a PUBREL does. The room comes back as the client ends its exchanges.
+/// A short message has no byte that counts, but its place behind a publication
+/// that waits for a PUBREL does. The room comes back as the client ends its exchanges.
 #[test]
 fn the_places_behind_a_waiting_publication_count() {
     with_runtime(128, |runtime, _| {
         let room = Arc::clone(&runtime.input_room);
         let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
         let mut burst: Vec<u8> = (1..=OVER).flat_map(|id| message(2, id, 1)).collect();
-        burst.extend([0xc0, 0].repeat(BEHIND_PACKETS));
+        burst.extend(wire(0x30, &[0, 1, b't']).repeat(BEHIND_PACKETS));
         holder.write_all(&burst).unwrap();
         let kept = |r: &Runtime<'_>| {
             let cold = r.peers[&holds].cold.as_deref();
@@ -386,17 +386,14 @@ fn the_places_behind_a_waiting_publication_count() {
             holder.write_all(&[0x62, 2, 0, id]).unwrap();
         }
         let mut answers = [0; 16];
-        for _ in 0..BEHIND_PACKETS + usize::from(OVER) + 1 {
+        for _ in 0..=OVER {
             let kind = usize::from(served_frame(runtime, &mut holder).0 >> 4);
             answers[kind] += 1;
             if kind == 5 {
                 holder.write_all(&[0x62, 2, 0, OVER]).unwrap();
             }
         }
-        let expected = [(5, 1), (7, usize::from(OVER)), (13, BEHIND_PACKETS)];
-        for (kind, count) in expected {
-            assert_eq!(answers[kind], count, "answers of type {kind}");
-        }
+        assert_eq!((answers[5], answers[7]), (1, usize::from(OVER)));
         until(runtime, |r| r.peers[&holds].io.held_input() == 0);
         assert_eq!(room.count(), 0);
     });

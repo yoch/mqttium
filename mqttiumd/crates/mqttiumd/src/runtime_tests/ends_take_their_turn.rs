@@ -345,10 +345,10 @@ fn a_qos2_message_over_the_window_holds_nothing_when_no_more_can_be_read() {
         with_runtimes(|runtime, directory| {
             let mut reader = reads_all(runtime);
             let (generation, mut sender) = waits_over_the_window(runtime);
-            // Few of them are messages: the reader is not served meanwhile.
+            // Few of them are for the reader, which is not served meanwhile.
             let some = |count| {
-                let pings = [0xc0, 0].repeat(count - 5);
-                [pings, wire(Qos::AtMostOnce, 0, b'z').repeat(5)].concat()
+                let nobodys = [0x30, 3, 0, 1, b'n'].repeat(count - 5);
+                [nobodys, wire(Qos::AtMostOnce, 0, b'z').repeat(5)].concat()
             };
             sender.write_all(&some(before)).unwrap();
             until(runtime, |r| {

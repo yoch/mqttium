@@ -1666,13 +1666,18 @@ impl Peer {
     }
 
     /// Whether this packet goes ahead of the publication that waits for a
-    /// slot: only a PUBREL, which completes another exchange and frees its
-    /// slot, and commutes with every packet but the PUBLISH of its own
-    /// identifier. Everything else keeps its place in the stream. A packet
-    /// kept behind that ends the connection is decided before it can pass
-    /// (`Runtime::blocking_decision`).
+    /// slot. The acknowledgement of a delivery does, and a PINGREQ: no other
+    /// packet of the client changes what they mean, and one that waited would
+    /// hold the deliveries to a client that also publishes. So does the PUBREL
+    /// of another exchange, which frees its slot, and commutes with every
+    /// packet but the PUBLISH of its own identifier. Everything else keeps its
+    /// place in the stream. A packet kept behind that ends the connection is
+    /// decided before any can pass (`Runtime::blocking_decision`).
     fn overtakes_deferred(&self, first: u8, body: &[u8]) -> bool {
-        if first >> 4 != 6 || body.len() < 2 {
+        if first >> 4 != 6 {
+            return may_overtake(first);
+        }
+        if body.len() < 2 {
             return false;
         }
         let Some(cold) = self.cold.as_deref() else {
@@ -1692,7 +1697,7 @@ impl Peer {
     }
 
     /// The retained head cannot be examined again until a receive credit
-    /// returns. An independent PUBREL can still pass a completely full prefix.
+    /// returns. What goes ahead can still pass a completely full prefix.
     fn lookahead_blocked(&self) -> bool {
         self.cold.as_deref().is_some_and(|cold| {
             cold.deferred_publish.is_some()
@@ -1729,6 +1734,13 @@ impl Peer {
             || self.cold.as_ref().is_some_and(|c| c.needs_poll())
     }
 }
+
+/// Whether a packet of this type may go ahead of a publication that waits for a
+/// slot (`Peer::overtakes_deferred`): an acknowledgement or a PINGREQ.
+const fn may_overtake(first: u8) -> bool {
+    matches!(first >> 4, 4..=7 | 12)
+}
+
 /// A SUBSCRIBE or UNSUBSCRIBE served as several requests of the core, in
 /// order, and acknowledged once (codec `Packet::Requests`). No other packet
 /// of its connection is taken while it lasts.
@@ -7123,16 +7135,17 @@ impl Runtime<'_> {
         None
     }
 
-    /// A PUBREL that its identifier lets pass the waiting publication
-    /// (`Peer::overtakes_deferred`) cannot pass a packet kept behind it
+    /// A packet that may pass the waiting publication
+    /// (`Peer::overtakes_deferred`) cannot pass one kept behind it
     /// that ends the connection, received first: what the packets kept
-    /// behind decide, if anything (`Runtime::judge_prefix`).
+    /// behind decide, if anything (`Runtime::judge_prefix`). Those that were
+    /// judged are not read again: the window can only have more room since.
     fn blocking_decision(
         &mut self,
         generation: ConnectionGeneration,
     ) -> Option<(usize, PrefixDecision)> {
         let behind = &self.peers.get(&generation)?.cold.as_deref()?.behind;
-        if behind.is_empty() {
+        if behind.all_judged() {
             return None;
         }
         let decided = self.judge_prefix(generation, behind.judged(), behind.iter());
@@ -7159,7 +7172,7 @@ impl Runtime<'_> {
         }
     }
 
-    /// A PUBREL found a packet kept behind the waiting publication that
+    /// One that may pass found a packet kept behind the waiting publication that
     /// ends the connection (`Runtime::blocking_decision`): that packet is
     /// read now, ahead of the publication, by the ordinary path, with the
     /// ordinary refusal and closing flush. Waiting would hold the
@@ -14409,12 +14422,12 @@ impl Runtime<'_> {
                                             stopped_early = true;
                                             break;
                                         }
-                                        // A PUBREL meets the packets kept
-                                        // behind the waiting publication: one
-                                        // that ends the connection is read
-                                        // now, whatever the PUBREL's identifier.
+                                        // One that may pass meets the packets
+                                        // kept behind the waiting publication:
+                                        // one that ends the connection is read
+                                        // now, whatever a PUBREL's identifier.
                                         if has_deferred
-                                            && first >> 4 == 6
+                                            && may_overtake(first)
                                             && let Some((at, decision)) =
                                                 self.blocking_decision(generation)
                                         {
@@ -14717,14 +14730,15 @@ impl Runtime<'_> {
                                         break;
                                     }
                                     // A publication waits for a slot of the window.
-                                    // The PUBREL of another exchange goes ahead: it
-                                    // frees a slot. Every other packet waits behind
-                                    // it, in order. Retain the first packet that
-                                    // does not fit for the local-progress check.
-                                    // A PUBREL first meets the packets kept
-                                    // behind: one that ends the connection
-                                    // is read now, whatever its identifier.
-                                    if first >> 4 == 6
+                                    // An acknowledgement, a PINGREQ and the PUBREL
+                                    // of another exchange go ahead. Every other
+                                    // packet waits behind it, in order. Retain the
+                                    // first packet that does not fit for the
+                                    // local-progress check. One that may pass first
+                                    // meets the packets kept behind: one that ends
+                                    // the connection is read now, whatever the
+                                    // identifier of a PUBREL.
+                                    if may_overtake(first)
                                         && self
                                             .peers
                                             .get(&generation)

@@ -570,8 +570,8 @@ fn will_published(setup: Setup, between: &[u8], last: &[u8], end: End, code: &st
 const DISCONNECT_5: &[u8] = &[0xe0, 7, 0x00, 5, 0x11, 0, 0, 0, 0];
 /// MQTT 3.1.1 DISCONNECT.
 const DISCONNECT_311: &[u8] = &[0xe0, 0];
-/// A PINGREQ with a payload: a malformed packet.
-const MALFORMED_PINGREQ: &[u8] = &[0xc0, 1, 0];
+/// A SUBSCRIBE of one byte: a malformed packet, which waits behind.
+const MALFORMED_SUBSCRIBE: &[u8] = &[0x82, 1, 0];
 
 #[test]
 fn a_3_1_1_disconnect_behind_a_waiting_publication_and_a_fin_discards_the_will() {
@@ -612,7 +612,7 @@ fn an_mqtt5_disconnect_decoded_before_a_reset_keeps_its_facts() {
 fn a_malformed_packet_before_the_disconnect_publishes_the_will() {
     will_published(
         Setup::Legacy,
-        MALFORMED_PINGREQ,
+        MALFORMED_SUBSCRIBE,
         DISCONNECT_311,
         End::Fin,
         "packet_refused",
@@ -623,7 +623,7 @@ fn a_malformed_packet_before_the_disconnect_publishes_the_will() {
 fn a_malformed_packet_decoded_before_a_reset_publishes_the_will() {
     will_published(
         Setup::Legacy,
-        MALFORMED_PINGREQ,
+        MALFORMED_SUBSCRIBE,
         DISCONNECT_311,
         End::ResetUnread,
         "packet_refused",
@@ -841,7 +841,7 @@ fn nothing_overtakes_an_earlier_error(end: End) {
             runtime,
             directory,
             Setup::Legacy,
-            MALFORMED_PINGREQ,
+            MALFORMED_SUBSCRIBE,
             &[0x62, 2, 0, 1],
             end,
         );
@@ -902,7 +902,7 @@ fn a_malformed_packet_held_behind_an_open_decides_the_close() {
             .unwrap();
         // The store's answer to the Open, taken from the writer and held.
         let opened = next_control_reply(runtime);
-        let mut burst = MALFORMED_PINGREQ.to_vec();
+        let mut burst = MALFORMED_SUBSCRIBE.to_vec();
         burst.extend_from_slice(DISCONNECT_311);
         burst_then_end(runtime, source, client, &burst, 0xe0, End::ResetUnread);
         let deadline = Instant::now() + PATIENCE;
@@ -1002,7 +1002,7 @@ fn a_pubrel_blocked_by_a_malformed_packet_ends_the_open_connection_now() {
             runtime,
             directory,
             Setup::Legacy,
-            MALFORMED_PINGREQ,
+            MALFORMED_SUBSCRIBE,
             &[0x62, 2, 0, 1],
             End::Open,
         );
@@ -1173,11 +1173,11 @@ fn a_pubrel_that_ends_the_connection_on_the_receive_maximum_writes_its_refusal()
 
 #[test]
 fn a_pubrel_that_ends_the_connection_on_a_malformed_packet_writes_its_refusal() {
-    let reason = codec::decode_for(codec::Version::V5, 0xc0, &[0], BOUNDS)
-        .expect_err("a PINGREQ with a payload does not decode")
+    let reason = codec::decode_for(codec::Version::V5, 0x82, &[0], BOUNDS)
+        .expect_err("a SUBSCRIBE of one byte does not decode")
         .reason_code();
     refused_with(
-        MALFORMED_PINGREQ,
+        MALFORMED_SUBSCRIBE,
         "packet_refused",
         codec::disconnect_reason(reason),
     );
@@ -1215,15 +1215,15 @@ fn a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet() {
 /// reading writes for it, the MQTT 5 DISCONNECT with the decoder's reason.
 #[test]
 fn the_closing_scan_writes_the_refusal_of_its_decision_on_a_half_close() {
-    let reason = codec::decode_for(codec::Version::V5, 0xc0, &[0], BOUNDS)
-        .expect_err("a PINGREQ with a payload does not decode")
+    let reason = codec::decode_for(codec::Version::V5, 0x82, &[0], BOUNDS)
+        .expect_err("a SUBSCRIBE of one byte does not decode")
         .reason_code();
     with_runtime(128, |runtime, directory| {
         let mut outcome = burst_after(
             runtime,
             directory,
             Setup::PendingTerminal,
-            MALFORMED_PINGREQ,
+            MALFORMED_SUBSCRIBE,
             DISCONNECT_5,
             End::FinProgressAtClose,
         );
@@ -1272,11 +1272,11 @@ fn a_full_lookahead_ends_on_the_first_protocol_error_it_holds() {
         assert!(waiting.deferred_publish().is_some());
         let observed = Ok(MessageTime { logical: 0 });
         waiting
-            .keep_behind((0xc0, vec![0].into(), observed))
+            .keep_behind((0x82, vec![0].into(), observed))
             .unwrap();
         for _ in 1..BEHIND_PACKETS {
             waiting
-                .keep_behind((0xc0, Vec::new().into(), observed))
+                .keep_behind((0x30, vec![0, 1, b't'].into(), observed))
                 .unwrap();
         }
         waiting.cold_mut().held_packet = Some((0x30, vec![0, 1, b't'].into(), observed));
@@ -1327,7 +1327,7 @@ fn full_lookahead_holding(held: (u8, Vec<u8>)) -> (Option<String>, Option<(u8, V
         let observed = Ok(MessageTime { logical: 0 });
         for _ in 0..BEHIND_PACKETS {
             waiting
-                .keep_behind((0xc0, Vec::new().into(), observed))
+                .keep_behind((0x30, vec![0, 1, b't'].into(), observed))
                 .unwrap();
         }
         let (first, body) = held;
@@ -1361,7 +1361,7 @@ fn a_full_lookahead_holding_a_disconnect_closes_as_the_client_decided() {
 /// first protocol error in reception order, not the bound.
 #[test]
 fn a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal() {
-    let (code, _) = full_lookahead_holding((0xc0, vec![0]));
+    let (code, _) = full_lookahead_holding((0x82, vec![0]));
     assert_eq!(code.as_deref(), Some("packet_refused"));
 }
 
@@ -1411,7 +1411,7 @@ fn keep_alive_behind_a_malformed_packet_closes_on_its_refusal() {
             runtime,
             directory,
             Setup::LegacyKeepAlive,
-            MALFORMED_PINGREQ,
+            MALFORMED_SUBSCRIBE,
             DISCONNECT_311,
             End::Open,
         );

@@ -44,11 +44,11 @@ Q(i) == Pkt("Q", i)      \* a QoS 1 PUBLISH
 Publishes == {"P", "Q"}
 R(i) == Pkt("R", i)      \* a PUBREL
 D == Pkt("D", 0)         \* a valid DISCONNECT
-X == Pkt("X", 0)         \* a packet that does not decode (a PINGREQ with a payload)
+X == Pkt("X", 0)         \* a packet that does not decode (a SUBSCRIBE of one byte)
 XP(i) == Pkt("XP", i)    \* a PUBLISH that does not decode, raw identifier i
 XR == Pkt("XR", 0)       \* a PUBREL of identifier zero: does not decode
 C == Pkt("C", 0)         \* a second CONNECT
-G == Pkt("G", 0)         \* any other packet that decodes (PINGREQ)
+G == Pkt("G", 0)         \* any other packet that decodes (SUBSCRIBE)
 
 Streams == { <<P(3), D>>,
              <<P(3), D, XR>>,

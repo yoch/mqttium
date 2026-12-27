@@ -46,9 +46,9 @@ the largest (`MReadBehindEnd-safety`, `-progress`) explore 22,252 states.
 ## MReadBehind
 
 Two occupied receive slots and a third PUBLISH, identifier 3, waiting for
-room. Five input streams exercise a PUBREL that may pass and one that may
-not, the packet bound, the byte bound and a slot freed by the broker's own
-work. Two packets or two byte units fit behind the waiting publication.
+room. Six input streams exercise a PUBREL that may pass and one that may
+not, the acknowledgements of deliveries, the packet bound, the byte bound and
+a slot freed by the broker's own work. Two packets or two byte units fit behind the waiting publication.
 
 The product keeps `BEHIND_PACKETS` = 1,024 packets and `BEHIND_BYTES` = the
 bytes of one largest packet behind it, on a window of
@@ -72,6 +72,7 @@ back is in the socket tests, not here.
 | - | - | - |
 | `Bounded` | At most two packets and two byte units are kept behind. | `mut-bytes` (`NoByteBound`: a packet is kept whatever the bytes already kept). The bound is the guard of the branch that keeps a packet, read back on what was kept: it guards a regression of `Behind::has_room`. |
 | `NoPublishOvertaken` | A packet handed to the core ahead of the waiting PUBLISH is not preceded, in what was read, by a PUBLISH of its own identifier that is still waiting or kept behind. It is stated on the stream and on the positions that went ahead; it names neither `behind` nor `Independent`. | `mut-cross` (`AnyRel`: any PUBREL passes). A scratch run with `Independent` forgetting the packets kept behind violates it too. |
+| `AcknowledgementsPass` | An acknowledgement of a delivery is never kept behind, whatever its identifier, and a connection is never closed on one: the PUBREL that frees a slot may be behind it. | `mut-ack` (`AckWaits`: it keeps its place, as before). |
 | `CloseOnlyWhenPeerOwes` | A closed connection has every slot at `RecWritten`. | `mut-close` (`CloseEarly`). **This is the closing guard written a second time**, on the state the close leaves, and nothing moves after a close: it guards a regression of that guard or of `AllOwed`, and shows nothing about whether the guard is the right one. |
 | `Terminates` | Under weak fairness of the reader, of the writes and of the releases already submitted, the wait ends: admission or close. | `mut-wait` (`WaitForever`: the reader never closes). |
 
@@ -84,7 +85,7 @@ This model extends `MReadBehind`, whose streams hold only publications and
 PUBRELs. Here a stream can also hold:
 
 - a valid DISCONNECT (`D`);
-- packets that do not decode: `X` (a PINGREQ with a payload), `XP(i)` (a
+- packets that do not decode: `X` (a SUBSCRIBE of one byte), `XP(i)` (a
   PUBLISH whose raw identifier is `i`) and `XR` (a PUBREL of identifier
   zero);
 - a second CONNECT (`C`);
@@ -430,12 +431,12 @@ the order received.
 
 | Model action | Module | Code | Replay |
 | - | - | - | - |
-| `Read` | `MReadBehind` | The ingress loop of `Runtime::connections_at`: `Peer::overtakes_deferred`, then `Peer::keep_behind`, which refuses past `Behind::has_room`; a PUBREL that passes reaches `Window::pubrel_observed`; `Peer::lookahead_blocked` and `Window::all_wait_for_remote_pubrel` decide the close | `only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication` (what passes, both bounds), `mqtt311_packet_lookahead_closes_only_the_blocked_peer`, `mqtt311_byte_lookahead_closes_only_the_blocked_peer`, `mqtt311_saturated_lookahead_waits_for_an_already_observed_release` |
+| `Read` | `MReadBehind` | The ingress loop of `Runtime::connections_at`: `Peer::overtakes_deferred`, then `Peer::keep_behind`, which refuses past `Behind::has_room`; a PUBREL that passes reaches `Window::pubrel_observed`; `Peer::lookahead_blocked` and `Window::all_wait_for_remote_pubrel` decide the close | `acknowledgements_and_a_pingreq_go_ahead_of_a_waiting_publication` (what passes, both bounds), `a_client_that_publishes_acknowledges_what_it_is_sent`, `mqtt311_packet_lookahead_closes_only_the_blocked_peer`, `mqtt311_byte_lookahead_closes_only_the_blocked_peer`, `mqtt311_saturated_lookahead_waits_for_an_already_observed_release` |
 | `WriteRec` | `MReadBehind` | `Runtime::written_complete`: `Window::pubrec_written` | `lookahead_requires_written_pubrec_for_every_live_occurrence` |
 | `FinishRel` | `MReadBehind` | `Peer::receiving_complete` (`Window::complete_frame`), from `Runtime::wire_progress` and `Runtime::written_complete` | `a_3_1_1_client_with_more_qos2_exchanges_than_the_window_completes_them_all` |
 | `Resume` | `MReadBehind` | `Runtime::retry_deferred_publish`: `Window::publish_qos` succeeds | `a_3_1_1_client_with_more_qos2_exchanges_than_the_window_completes_them_all` |
 | `Terminal` | `MReadBehind` | The end of a run of the model | Not an action of the code |
-| `Read` | `MReadBehindEnd` | The two reading loops of `Runtime::connections_at`: what was kept behind once no publication waits, else the held packet, else the lane. A PUBREL first meets `Runtime::blocking_decision` (`Runtime::close_on_blocking_decision`, `Runtime::read_deciding_packet`), then `Peer::overtakes_deferred` and `Peer::keep_behind`. Any other packet goes to `Runtime::packet_at`, which defers a publication or refuses it (`Runtime::refuse_receive_maximum`) | The replays of `mut-pass`, `mut-pass-applied`, `mut-blockonly` and `mut-admit`; `a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum` |
+| `Read` | `MReadBehindEnd` | The two reading loops of `Runtime::connections_at`: what was kept behind once no publication waits, else the held packet, else the lane. One that may pass first meets `Runtime::blocking_decision` (`Runtime::close_on_blocking_decision`, `Runtime::read_deciding_packet`), then `Peer::overtakes_deferred` and `Peer::keep_behind`. Any other packet goes to `Runtime::packet_at`, which defers a publication or refuses it (`Runtime::refuse_receive_maximum`) | The replays of `mut-pass`, `mut-pass-applied`, `mut-blockonly` and `mut-admit`; `a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum` |
 | `InputEnded` | `MReadBehindEnd` | `Incoming::InputEnded` taken in order: `Runtime::on_input_ended` and its scan `Runtime::take_up_decoded_prefix` (`Runtime::judge_prefix`); else the end's facts (`PeerCold::input_end`) and `Runtime::begin_closing_flush` | `a_3_1_1_disconnect_behind_a_waiting_publication_and_a_fin_discards_the_will`, `one_pending_release_excuses_one_publication_over_the_window` |
 | `TakeFailure` | `MReadBehindEnd` | `Runtime::close_at_transport_end`: the scan, then `Runtime::close` | `a_3_1_1_disconnect_decoded_before_a_reset_discards_the_will`, `a_publication_beyond_the_receive_maximum_decoded_before_a_reset_publishes_the_will` |
 | `Lookahead` | `MReadBehindEnd` | `Runtime::cold_peer_prelude`: `Peer::lookahead_blocked` and `Window::all_wait_for_remote_pubrel`, then `Runtime::close_decided` with `receive_lookahead_capacity` | `a_full_lookahead_ends_on_the_first_protocol_error_it_holds`, `a_full_lookahead_holding_a_disconnect_closes_as_the_client_decided`, `a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal` |

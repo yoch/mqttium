@@ -1596,9 +1596,10 @@ answers before it take to leave: a client that sends at QoS 1 more messages at
 once than the window has places is slowed, never closed for it. The broker goes
 on reading behind the PUBLISH that waits
 ([ADR 0060](decisions/0060-reading-behind-a-waiting-publication.md)): the
-PUBREL of another exchange goes ahead and frees a place, every other packet
+PUBREL of another exchange goes ahead and frees a place, an acknowledgement of a
+message that the client was sent goes ahead too, and a PINGREQ. Every other packet
 waits behind in order, up to 1,024 packets and the bytes of one largest packet;
-then the reading stops.
+then the reading stops. A client that publishes a lot goes on receiving meanwhile.
 
 At QoS 2 a place comes free once the client has sent its PUBREL. When all of them
 wait for one, the two versions differ. MQTT 5 announces the window, as the
