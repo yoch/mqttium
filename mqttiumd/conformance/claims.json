@@ -124,9 +124,9 @@
         "note": "Re-read at the stated commit: the test is unchanged, and the planted defect does the same thing where the decision is now taken, in the last arm of a refused result, which only a refused QoS 2 admission reaches; the file of the test names one more file of tests, which it does not call. An exchange keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message; one without a digest takes any other message for a copy. Neither weakens the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. A message can wait for a place at the store, or for a change of subscriptions or of a session: the test sets no bound and has no such change under way, so its second PUBLISH waits for neither."
       },
       "reviewed": {
-        "by": "independent review, the decisions of the acknowledgements in one module, then removal of delivery shards",
-        "at": "1b29885d1",
-        "witness": "f4a9741e1535c55ff426a53843eeebae1c6aed665d736ff6fe3d71b5ee449246",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "b0beb58f256ee20d2550fed00dfab4b77f5a3392a41d39fe4a739bf6d7e428ac",
         "mutant": "bd6832482e5a52df92218dcd3e618faf5e45bb4157791afafcc03b590fa0d9ee"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -2781,9 +2781,9 @@
         "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "96a8113ad67d6b16a893366b1c6744f4d3e84469e2b7752eabf12e25b8b9a759",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "e91b4c272f0b0f4ab2520c2ad95a8210e30e10ad1175519e52504696a9bf6983",
         "mutant": "d2b8a9e4a3413d10924d7aba5bb79fed74564b0d0acf9df400994a90a78c4543"
       },
       "excludes": "Excludes replaying a confirmed retained message to a Retain Handling 2 subscriber before the subsequent live-delivery marker."
@@ -2810,9 +2810,9 @@
         "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "c07cdfddfbaf3d43be8c12dc28b0e355d5b4ae6630e9a5284ae33658a7b4adc9",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "9efd68170fde642cb194fbb30dffe77da850e12615bd147d495928920e1556c1",
         "mutant": "275a17438d26622fc95cfb7edc6a8e6dfecbe4e004ca744ab44e2c159856b600"
       },
       "excludes": "Excludes suppressing live delivery of the empty publication, keeping the old retained row, or replaying it to a fresh subscriber before or after restart."
@@ -2839,9 +2839,9 @@
         "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "a6988104fca3db036001b6cdc0074170fc285b325863f3dd65e32f0805e1af21",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "077d2cd2bee5bc38a21b98587522125997a0786457aa0c144ab9e8c34de5c479",
         "mutant": "beea9553e0fcf642e711087421a9cc0cc3a44f5e98b93aaaba2dbd08f1ab599f"
       },
       "excludes": "Excludes omitting the empty retained publication for the existing subscriber or replaying the old or empty value to the later subscriber before its marker."
@@ -2868,9 +2868,9 @@
         "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "8ad7b258743e2b91ad076dc044e3e52f154ebcbda8e41c9d12341a6502977e35",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "891f477032e4ec9232c65d6761e527ce48d1de15f924be5396d287743e68ed31",
         "mutant": "12e100c1e90507bee1fe65c30996fdf8524962a040c24cff3068a0af29f15d27"
       },
       "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases."
@@ -2898,9 +2898,9 @@
       },
       "excludes": "Excludes clearing RETAIN on the QoS 1 replay of a known retained payload to a newly subscribed client.",
       "reviewed": {
-        "by": "independent review, share of the memory, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "fc77fb84873b80e07bf03ddec237925969716e6509c8463e85b8cf069611a5fe",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "4a3b8c16f3dfaa1262f6ae1ca8b1d221e6dd3deaf7ade9cca7b24b899e003cf6",
         "mutant": "18077a89cedd0d25c944ffc49d8a6d8b38c3d8a134f9e2ab0bdc54a37ddec3ee"
       }
     },
@@ -2929,9 +2929,9 @@
         "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "5a42ff60bb3a7b323494847b54f8727129ccd3c777e450a82a2f2c48ebdf3c4a",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "7ee519d894070ea0c0ebd05aa4108da451332b7c1c78902ebfdaea2cf4a3c85e",
         "mutant": "571dbcfcb0448ef2525a6c5bcc3ffb232329ee4044e4927f972c38877c62a5ef"
       },
       "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held."
@@ -2961,9 +2961,9 @@
         "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "d1848e9352f4b608e67b2ece43ddad9d3168122038a6c4a20f8d1fd7de0bb3d1",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "0db18f0d79db201f6dc8e86cd02edbf609ceab20a7e02817ac0daa40c89bd6b4",
         "mutant": "0520295ba9e42d61f2cc8577273a74442346b1b493d60ba8c3c28337fb91136e"
       },
       "excludes": "Excludes omitting either matching retained publication or replaying it at the old QoS 1 grant after the identical wildcard filter is replaced at QoS 0."
@@ -4726,9 +4726,9 @@
       },
       "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe.",
       "reviewed": {
-        "by": "independent review, no Will after the journal says the end, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "171ea7ce31bf82d3bac5540e5a625a8d5f5bbe8f7b59fdcabcbbef3abe3f0362",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "ab9116f3738a55457472dd0ce7b565cd249b21862f8c6bda62ec2818d16456fa",
         "mutant": "afe1d5f5b3911c39c1e0f0565511c62b334da445ef87dd8a87fd32c249258514"
       }
     },
@@ -4754,9 +4754,9 @@
         "note": "Re-read at the stated commit: the test is unchanged, and the planted defect has the same two lines. They now stand after the check that a message may go to the store. A message that this check holds back is planned again from the start, so each non-retained message that is admitted still passes them, and its command says that it is retained: the test then reads it in place of the retained message, and finds it stored on the topic that had none."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "db7b22d81",
-        "witness": "6417e776a39b4f0fdb92d3b62321f63d269f6fbbed2cd1a52e0339a6a2568a72",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "cfbb56a4f85f8cbb8bbf08d1f8f7a9fa3f8be484d08cb10daba8debd3ff660bc",
         "mutant": "14bc33506c7d9d31e3b22416f878c8ecbcb9b571474bfb7ba744d330aa33f57c"
       },
       "excludes": "Excludes replacing or removing the seeded retained value with a RETAIN=0 publication, and creating a retained row or replay for that publication on a previously empty topic."
@@ -4783,9 +4783,9 @@
         "note": "Re-read at the stated commit: the test is unchanged, and the planted defect has the same two lines. They now stand after the check that a message may go to the store. A message that this check holds back is planned again from the start, so each non-retained message that is admitted still passes them, and its command says that it is retained: the test then reads it in place of the retained message, and finds it stored on the topic that had none."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "db7b22d81",
-        "witness": "99804838e45b22d76f6c01a9bc7838314776e7e395d69f4d84118f2d8df0196a",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "7365305819140bb509fc6b3072cda19953e04aca2cdc266ac2879353ffa3e0de",
         "mutant": "61083aaf6d70e18c6176e771b555aa6680294dde4080d03ff9e713752c17a76e"
       },
       "excludes": "Excludes losing the old retained value after a RETAIN=0 publication or storing and replaying the ordinary publication on a previously empty topic."
@@ -4813,9 +4813,9 @@
       },
       "excludes": "Excludes sending the first delivery of the known QoS 2 payload with DUP set or the wrong QoS and verifies the resulting exchange uses its wire identifier.",
       "reviewed": {
-        "by": "independent review, share of the memory, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "9f04796d716a8e73a33952f45d2b728fef3b262ff3ac8b5ef8c52428a8d971ea",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "16893b52d4989e748517653f98075c404e121e57798362391232eb56db4b7cbb",
         "mutant": "a729b491e96cd61fd7410eec4a0c0cda482a4072fe90920d4628476c5cfdb678"
       }
     },
@@ -5083,9 +5083,9 @@
         "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "461b32283d40bb96edf3ccfea849ef5c49c1e435fb0002fc031d998a5e8a1a96",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "0349a0d8fa1fe2f2526fe32bbafddcedaba8f6e1ced5a06b8bb5dc1913c21118",
         "mutant": "c984b9c4370075a0db4659d85b0ba68f0d24467e98750c3c753665133c2185dd"
       },
       "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
@@ -5112,9 +5112,9 @@
         "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "82e41a2f87c6a8225995a65349c9aa47600a0ac04c073c68f402cea7e97f10da",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "42f4f5de9ffedbef6574e1e351a1b861f6aebb7b6c6837b59c15aa0ff1888b5d",
         "mutant": "15c20bf159aad549b2a0099a2fbe1b0fbb66502396a7d8045ec3da59a405f50b"
       },
       "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
@@ -5198,9 +5198,9 @@
       },
       "excludes": "Excludes replaying the previously confirmed retained value through the marker after a QoS 0 retained publication on the same topic.",
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "03b7c121931ab350825e0eac32d2ed6cf10292941659c6f480b123b352db7a62",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "2b280e8ac1e9a046259f3bef72e0d60865552ba45fcfe99234218aea72d21a63",
         "mutant": "c7ba623a957ef2839c8fbf345155412762ea9807cffba04c45162278b574a146"
       }
     },
@@ -5232,9 +5232,9 @@
         "note": "Mosquitto 2.1.4 forwards the live retained publication with RETAIN 1 to a level-4 client on a subscription made at level 5 with Retain As Published; the statement requires RETAIN 0 on a 3.1.1 established subscription."
       },
       "reviewed": {
-        "by": "independent review, share of the memory, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "5a1f0d5e12da736f8f143275794254dc65d124e80b06349c64ccf10868cdda1d",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "975d18c14d01540644ef374aa5d3023f0a0c2f5e62dde21aa5b830001842d4ba",
         "mutant": "727cd2f20e43442a3e5bf03382d33788fe7ad96991a29542b1f4a9e155d667a0"
       },
       "excludes": "Excludes setting outgoing RETAIN on either offline-queued or live deliveries after a level-4 client resumes a level-5 Retain As Published subscription, for both incoming RETAIN values."
@@ -5261,9 +5261,9 @@
         "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places and in the 3.1.1 writer, together. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "d6f193f1e2f0685001d4d57bb0cdcc477ee1b9818c73cbc8a1efd9dadf21f892",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "d127be2bd73ab358a40d88c985a8bead07f6a3905eca934ff86b54ad085430cc",
         "mutant": "474c098db89cba12a3f8ef73a1180da7dfd73e441cebdcf01c86d2a0357c0e46"
       },
       "excludes": "Excludes setting outgoing RETAIN on a live delivery at QoS 1 through an established subscription for either incoming RETAIN value. A subscription at QoS 0 is not read here."
@@ -5907,9 +5907,9 @@
       },
       "excludes": "Excludes sending PUBACK before the held QoS 1 admission commits or failing to return an accepting PUBACK with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, messages to many receivers, then removal of delivery shards",
-        "at": "1b29885d1",
-        "witness": "9457029d3dec107e3fc240e0bb6eec1ad7ef1adb0d00740a02251d848997d566",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "a171fe2a481a7c899e527dc2daa686d20f7a04d11ec219186e675f664e271c14",
         "mutant": "0b0a798fd9dfaf55a9ac06b19ac6446e39be64886ae3ebb25ee9efd285692d61"
       }
     },
@@ -5939,9 +5939,9 @@
       },
       "excludes": "Excludes sending PUBREC before the held QoS 2 admission commits or failing to return a successful PUBREC with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, messages to many receivers, then removal of delivery shards",
-        "at": "1b29885d1",
-        "witness": "ab8af7401a375b614bf8e94360f1334ea272916f6c5b50fc79d0f44bca36594e",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "19744ac0f70510ac877ce3eaf36a319bddc06bbcd416b71f0404ff14bf047b7d",
         "mutant": "e2b0553fea3d141f7435858606408e6488ff786be1bb4b058df251d3cbfcc722"
       }
     },
@@ -6055,9 +6055,9 @@
       },
       "excludes": "Excludes premature PUBREC, missing same-identifier PUBREC or duplicate onward delivery on a repeated PUBLISH before PUBREL, wrong PUBCOMP, and suppressing the new payload when the completed identifier is reused.",
       "reviewed": {
-        "by": "independent review, messages to many receivers, then removal of delivery shards",
-        "at": "1b29885d1",
-        "witness": "9a3bed5fa73b30ab416fe2df664dc9a3686a950ff394ee4de2261b8349d7fa5f",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "426ecbc2d85527c8af64fbd10a3620c4a1085f647f86e165931f0c75c5cb6096",
         "mutant": "c6457de8afb4cc52f5b2aeefaeaa16bb78ec79b9971ea3f775125d452b4dd62f"
       }
     },
@@ -6646,9 +6646,9 @@
         "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "f910ab1f2e3005b9acf1a8d0d00aacc6924f6b353d8a5760e854c20faa96c26c",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "566e01468ed937320a0fc9cc8dc0089857b650b2ebb74228f2e39dd62597d590",
         "mutant": "e909e13b13bffea2af6665983a1b3eaaaa6a7a9bb03237c35ebe9631392d7c8e"
       },
       "excludes": "Excludes omitting the retained replay at Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held."
@@ -6678,9 +6678,9 @@
         "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "c4455449345168ae85052f45ecb1a8d77bc3f9a4a20d9fc33645772d55beb5af",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "94bef717a937606692cf52491a846c9195d1fc8e9900c6349ecfc05cf8b359f1",
         "mutant": "05c5410b76331ae54f272f40fa6788f6951c2f88fb130dc676ff9747819a2db7"
       },
       "excludes": "Excludes omitting either retained topic and payload when the identical wildcard filter is subscribed again with Retain Handling 0 and QoS 0."
@@ -6904,9 +6904,9 @@
         "note": "Re-read at the stated commit: the test is unchanged; the planted defect does the same in the function that reads one filter."
       },
       "reviewed": {
-        "by": "independent review, filters read as they are served, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "9d4561121280f414f3278a0e6e3b93f04ef28144e5703cedcec138aa4cb7c39a",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "b0d3e810c762e07250337e163f320b1698b0be869e3bb72bcf086e30ee2ffd43",
         "mutant": "112a57a8c9e64dafad3d01e6209e8f2a238153b0a36bb011185bb8f832e7e972"
       },
       "excludes": "Excludes replaying only one of two wildcard matches, replaying a superseded value, or including the seeded nonmatching topic in the observed RH=0 replay."
@@ -6933,9 +6933,9 @@
         "note": "Re-read at the stated commit: the test is unchanged; the planted defect does the same in the function that reads one filter."
       },
       "reviewed": {
-        "by": "independent review, filters read as they are served, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "5949184140bf5a51dc70b3a36ace9b4ab0e943fc1d8b4fd4c786d4322d391ea8",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "9ec133ef94a24b7bc5ef38ffc510d1fddc241d72ffd944c351332845bfc67820",
         "mutant": "37ff579430548f2bb16aa1d75c87f55ac559633bb62b98f0701dd706c4ce2801"
       },
       "excludes": "Excludes omitting either retained topic/payload pair on a new overlapping RH=1 wildcard subscription or replaying either pair before the live marker when that subscription is repeated."
@@ -6962,9 +6962,9 @@
         "note": "Re-read at the stated commit: the test is unchanged; the planted defect does the same in the function that reads one filter."
       },
       "reviewed": {
-        "by": "independent review, filters read as they are served, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "19f66f2517b3741de786fbb53aad5efdc6b84705838ef35803ce4ef4f77a46ef",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "e967560243c583a8f29cbd83cb1634cc9b6b9e45e2af87e8ea87df9110bfbf63",
         "mutant": "abaf09244760426398a0cb3209863b405d65b88cf2024661a3b734fa6f9dfd26"
       },
       "excludes": "Excludes replaying the superseded payload on the overwritten topic or omitting either latest retained value when a new wildcard subscription matches both topics."
@@ -6991,9 +6991,9 @@
         "note": "Re-read at the stated commit: the test and its helpers are unchanged. The planted defect follows the store, where a content has a number and a retained value is read with the length of that content: the three places it changes are the same, the check of a kept value now on one line. An empty retained message still gets a content, a publication and a retained row, and the reader of the store refuses none of them, so the row is found where the test asks for none."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
-        "witness": "aa44fee0d3183e1045328d9f9e6270a2bf7d253b613ad1e5ecb9714a9fae1a33",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "a48515fba7b2704acd2ae4a428a622e3b16bb5a47a046ea58f479108eb098455",
         "mutant": "b39f99f39f028d56ecc8803271fbea39a1c94358b979070a2901f0a49dbb2016"
       },
       "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
@@ -7020,9 +7020,9 @@
         "note": "Re-read at the stated commit: the test and its helpers are unchanged. The planted defect follows the store, where a content has a number and a retained value is read with the length of that content: the three places it changes are the same, the check of a kept value now on one line. An empty retained message still gets a content, a publication and a retained row, and the reader of the store refuses none of them, so the row is found where the test asks for none."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
-        "witness": "8b8523a14ea9aae2d91e971b2befe4ea6bf2412bd53b7cc418fd08072bedaa5f",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "38d94f513cfdebf15c8f9f1b13b59d4e87f45be4f78035d48a41a330f74b1224",
         "mutant": "849134022cafe6520aa05376e078b7d1281a912d667bf05db07196689848f9d8"
       },
       "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
@@ -8424,9 +8424,9 @@
       },
       "excludes": "Excludes PUBACK before the held ownership commit and excludes dropping the new publication or failing to acknowledge its reused identifier with either DUP setting.",
       "reviewed": {
-        "by": "independent review, messages to many receivers, then removal of delivery shards, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "dcda84db314bb89525ca84e41659906b6ae4626af7552c385f5a83d0fa48a8cc",
+        "by": "independent review, messages of clean sessions in memory",
+        "at": "61d79a588",
+        "witness": "d2f97d6ee328626d8fde141e983cc5cb6249daf49ab12d6e0a5aa378dd57ebc2",
         "mutant": "f38e7a16f649802191cee5b2ef31aa53383588e1c20f92b0d8ad0540f554be34"
       }
     },
