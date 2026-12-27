@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -54,7 +55,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -294,6 +297,11 @@ def clean_env(**extra) -> dict:
     return env
 
 
+# What the name of the target directory of the mutants build adds to that of
+# the product.
+MUTANTS_TARGET = "-runtime-mutants"
+
+
 class Builder:
     """Runs cargo commands one at a time, each once per label, and keeps the
     log and the seconds of each."""
@@ -302,16 +310,27 @@ class Builder:
         self.out, self.base_target = out, target
         self.log: list[dict] = []
         self.done: dict = {}
+        self.one_at_a_time = threading.Lock()
 
-    def target(self, tree: Path) -> Path:
+    def target(self, tree: Path, features: list[str]) -> Path:
         """The checkout and a mutant worktree never share a target directory:
         cargo names a workspace crate's artifacts without its path, so a
         build in one tree can leave the other's fingerprint fresh over the
         other's artifact (seen on 30 November 2026: a core baseline that ran
-        the mutated test binary)."""
-        return self.base_target if tree == REPO else self.base_target.with_name(self.base_target.name + "-mutant")
+        the mutated test binary). Nor do the product and the mutants build:
+        cargo puts the executable of both at one path, where a witness of one
+        would find that of the other."""
+        if tree != REPO:
+            return self.base_target.with_name(self.base_target.name + "-mutant")
+        if "mutants" in features:
+            return self.base_target.with_name(self.base_target.name + MUTANTS_TARGET)
+        return self.base_target
 
-    def run(self, label: str, tree: Path, argv: list[str]) -> tuple[bool, float]:
+    def run(self, label: str, tree: Path, argv: list[str], features: list[str]) -> tuple[bool, float]:
+        with self.one_at_a_time:
+            return self._run(label, tree, argv, features)
+
+    def _run(self, label: str, tree: Path, argv: list[str], features: list[str]) -> tuple[bool, float]:
         key = (label, str(tree), tuple(argv))
         if key in self.done:
             return self.done[key], 0.0
@@ -319,7 +338,7 @@ class Builder:
         log.parent.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
         with log.open("w") as handle:
-            done = subprocess.run([*argv, "--target-dir", str(self.target(tree))], cwd=tree / "mqttiumd",
+            done = subprocess.run([*argv, "--target-dir", str(self.target(tree, features))], cwd=tree / "mqttiumd",
                                   env=clean_env(), stdout=handle, stderr=subprocess.STDOUT)
         # What the build wrote reaches the disk before a witness is played.
         # While the kernel writes gigabytes of linked artifacts back, an
@@ -341,13 +360,13 @@ class Builder:
             argv += ["--features", ",".join(features)]
         kept = self.out / "bin" / label / "mqttiumd"
         fresh = (f"bin-{label}", str(tree), tuple(argv)) not in self.done
-        ok, seconds = self.run(f"bin-{label}", tree, argv)
+        ok, seconds = self.run(f"bin-{label}", tree, argv, features)
         info = {"build_ok": ok, "build_seconds": seconds, "build": argv}
         if not ok:
             return None, info
         if fresh:
             kept.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.target(tree) / "debug" / "mqttiumd", kept)
+            shutil.copy2(self.target(tree, features) / "debug" / "mqttiumd", kept)
         info["binary_sha256"] = sha256(kept)
         return kept, info
 
@@ -432,13 +451,13 @@ def play_native(claim, tree: Path, label: str, builder: Builder, work: Path, fea
                 mutant: str | None) -> dict:
     witness = claim["witness"]
     base = native_argv(witness, features)
-    ok, seconds = builder.run(f"test-{label}", tree, [*base, "--no-run"])
+    ok, seconds = builder.run(f"test-{label}", tree, [*base, "--no-run"], features)
     result = {"build_ok": ok, "build_seconds": seconds, "build": [*base, "--no-run"],
               "test_file_sha256": sha256(tree / witness["file"])}
     if not ok:
         return result
     run = [*base, "--", "--exact", witness["path"], "--nocapture", "--test-threads", "1"]
-    argv = [*base, "--target-dir", str(builder.target(tree)), *run[len(base):]]
+    argv = [*base, "--target-dir", str(builder.target(tree, features)), *run[len(base):]]
     env = clean_env(**({"MQTTIUMD_MUTANT": mutant} if mutant else {}))
     started = time.monotonic()
     try:
@@ -540,6 +559,15 @@ class Gate:
             subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=REPO, capture_output=True)
 
 
+def shares_nothing(claim: dict) -> bool:
+    """Whether a claim can be certified beside others: a wire witness is played
+    with the environment of this process, the diff mutants have one worktree,
+    and a build with a feature of its own puts its executable where the
+    others' is."""
+    return (claim["witness"]["kind"] == "native" and mutant_kind(claim) == "runtime"
+            and not witness_features(claim))
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     which = parser.add_mutually_exclusive_group(required=True)
@@ -550,6 +578,8 @@ def main(argv=None) -> int:
     parser.add_argument("--target-dir", type=Path, help="the cargo target directory (default under --out)")
     parser.add_argument("--reference", type=Path, help="the pinned Mosquitto, played beside wire witnesses")
     parser.add_argument("--keep-worktrees", action="store_true")
+    parser.add_argument("--jobs", type=int, default=1, metavar="N",
+                        help="certify N claims at a time, those that share nothing (default 1)")
     args = parser.parse_args(argv)
     if args.out.exists() and any(args.out.iterdir()):
         parser.error(f"{args.out} is not empty")
@@ -565,13 +595,15 @@ def main(argv=None) -> int:
     gate = Gate(args, args.out.resolve())
     results = []
     started = time.monotonic()
+    together = [claim for claim in selected if shares_nothing(claim)]
+    apart = [claim for claim in selected if not shares_nothing(claim)]
     try:
-        for claim in selected:
-            receipt = gate.certify(claim)
-            results.append(receipt)
-            print(f"{receipt['claim']}: {'CERTIFIED' if receipt['certified'] else 'NOT CERTIFIED'} "
-                  f"({receipt['why']}); baseline {receipt['baseline'].get('result')}, "
-                  f"mutant {receipt['mutant'].get('result', '-')}", flush=True)
+        with ThreadPoolExecutor(max(args.jobs, 1)) as pool:
+            for receipt in itertools.chain(pool.map(gate.certify, together), map(gate.certify, apart)):
+                results.append(receipt)
+                print(f"{receipt['claim']}: {'CERTIFIED' if receipt['certified'] else 'NOT CERTIFIED'} "
+                      f"({receipt['why']}); baseline {receipt['baseline'].get('result')}, "
+                      f"mutant {receipt['mutant'].get('result', '-')}", flush=True)
     finally:
         gate.close()
         total = round(time.monotonic() - started, 1)

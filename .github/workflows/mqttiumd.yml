@@ -61,30 +61,22 @@ jobs:
       - run: cargo test --workspace --exclude mqttiumd --locked
       # The kill points of the SQLite store exist in a build with the feature
       # `kill-points` only, which no manifest may turn on: a product build
-      # never carries them. The tests of the crate are run with it, among
-      # them a child killed with every row of a command written and COMMIT
-      # not called.
+      # never carries them. The tests of the two crates that have it are run
+      # with it, among them a child killed with every row of a command written
+      # and COMMIT not called; the others were played by the step above.
       - name: Kill points stay out of the product and hold in the store
         run: |
           tools/check_kill_points.sh
           cargo clippy --workspace --all-targets --features mqttiumd-lab/kill-points --locked -- -D warnings
-          cargo test --workspace --exclude mqttiumd --features mqttiumd-lab/kill-points --locked
-      # The job `runtime` plays the tests of the executable in the default, the
-      # single-owner mode of a plain TCP listener.
-      - name: Allow unprivileged user namespaces for time-namespace tests
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: The executable in the threaded mode
-        env:
-          MQTTIUMD_TEST_BROKER_ARGS: "--io-threads 2"
-        run: cargo test -p mqttiumd --test '*' --locked
+          cargo test -p mqttiumd-store-sqlite -p mqttiumd-lab --features mqttiumd-lab/kill-points --locked
       # The fault points of the log store exist with its feature
-      # `log-write-points` only, which neither workspace run above turns on
-      # for the store's own tests: every test of the store runs here with
-      # it, among them the two binaries that exist only with the feature,
-      # its fault tests (`log_faults`) and its rotation tests
-      # (`log_rotation`).
+      # `log-write-points` only, which neither run above turns on for the
+      # store's own tests: its unit tests, and the two programs that exist
+      # only with the feature, its fault tests and its rotation tests.
       - name: Fault points of the log store
-        run: cargo test -p mqttiumd-store-volatile --features log-write-points --locked
+        run: >-
+          cargo test -p mqttiumd-store-volatile --features log-write-points --locked
+          --lib --test log_faults --test log_rotation
       # Two tests need features of the SQLite store that no run above turns
       # on alone: the statement profile (`stmt-trace`), and the refusal of a
       # bench whose store carries kill points through Cargo's feature
@@ -398,10 +390,8 @@ jobs:
     name: runtime
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    # Measured on the hosted runner: the product tests 844 s in the normal
-    # build and 960 s in the instrumented one, the distribution profile
-    # 182 s, the recorded traces 133 s, 36 minutes in all. The limit is about
-    # twice that.
+    # Measured on the hosted runner before the tests played twice were taken
+    # out: 33 minutes in all. The limit is about twice that.
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -415,12 +405,29 @@ jobs:
           rustc --version --verbose
       - name: Allow unprivileged user namespaces for time-namespace tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Most of these tests wait for a broker or a clock more than they
+      # compute: more of them than processors play at a time.
       - name: Product tests, normal build
+        env:
+          RUST_TEST_THREADS: "12"
         run: cargo test -p mqttiumd --locked
+      # The step above played the executable in its default mode, one owner of
+      # a plain TCP listener.
+      - name: The executable in the threaded mode
+        env:
+          MQTTIUMD_TEST_BROKER_ARGS: "--io-threads 2"
+          RUST_TEST_THREADS: "12"
+        run: cargo test -p mqttiumd --test '*' --locked
+      # The library, and the tests of the executable that say something else
+      # with the hooks.
       - name: Product tests and lints, instrumented build
+        env:
+          RUST_TEST_THREADS: "12"
         run: |
           cargo clippy -p mqttiumd --all-targets --features test-hooks --locked -- -D warnings
-          cargo test -p mqttiumd --features test-hooks --locked
+          cargo test -p mqttiumd --features test-hooks --locked --lib \
+            --test admission_barrier_wire --test descriptor_limit_wire \
+            --test disconnect_durability --test retained_wire
       # The runs above serve the coordinator without its 20 ms tick, as the
       # product does at K = 0. The replays whose transcripts or seeds were
       # kept with the tick also run with it, comparing the historical texts
@@ -467,8 +474,8 @@ jobs:
     name: conformance
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    # Measured on the hosted runner: the gate 1,544 s, and its builds. The limit
-    # is about twice their sum.
+    # Measured on the hosted runner when the gate built and played one claim
+    # after the other: 33 minutes in all. The limit is about twice that.
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -498,12 +505,20 @@ jobs:
       # register row must have a current receipt that the checker recomputes.
       # The receipts and raw transcripts are kept as an artifact.
       - name: The runtime mutants build is lint-clean
-        run: cargo clippy -p mqttiumd --all-targets --features mutants --locked -- -D warnings
-      # The gate below reuses this build of the library's tests.
+        run: >-
+          cargo clippy -p mqttiumd --all-targets --features mutants --locked
+          --target-dir target-runtime-mutants -- -D warnings
+      # Every test program of the product, in the two builds that the gate
+      # below plays, each in the directory where the gate looks for it: at once
+      # here, where the gate would build them one by one.
+      - name: Build the witnesses, on the product and on the mutants build
+        run: |
+          cargo test -p mqttiumd --locked --no-run
+          cargo test -p mqttiumd --features mutants --locked --target-dir target-runtime-mutants --no-run
       - name: The table of the runtime mutants is well formed
         run: |
           set -o pipefail
-          cargo test -p mqttiumd --lib --features mutants --locked -- --exact \
+          cargo test -p mqttiumd --lib --features mutants --locked --target-dir target-runtime-mutants -- --exact \
             mutant::tests::every_mutant_has_a_distinct_name_that_finds_it \
             mutant::tests::every_property_a_mutant_inserts_is_well_formed \
             2>&1 | tee "$RUNNER_TEMP/mutant-table.log"
@@ -513,7 +528,7 @@ jobs:
         run: |
           python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
           python3 mqttiumd/conformance/run.py --all --verify-mutants --out "$RUNNER_TEMP/conformance" \
-            --target-dir "$GITHUB_WORKSPACE/mqttiumd/target"
+            --target-dir "$GITHUB_WORKSPACE/mqttiumd/target" --jobs 4
           python3 mqttiumd/conformance/check.py --check --receipts "$RUNNER_TEMP/conformance"
       - name: Keep the conformance receipts
         if: always()

@@ -29,4 +29,5 @@ benchmarks/results/
 
 # mqttiumd (Rust workspace under mqttiumd/)
 mqttiumd/target/
+mqttiumd/target-*/
 mqttiumd/runs/
