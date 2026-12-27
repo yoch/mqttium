@@ -1,6 +1,14 @@
 # 0066 — Multi-core resident *Delivery Owners* sharding, lock-free inline claim oracle, and drain-first multi-owner group commit (Lot 10)
 
-Status: **Proposed** (25 November 2026). Applied to `mqttiumd-core`, `mqttiumd-store-volatile`, and `mqttiumd`. [Report 0041](../reports/0041-lot10-arm64-delivery-sharding.md) records the ARM64 empirical scaling measurements (`K = 0, 1, 2, 3` vs Mosquitto 2.1.2), per-thread `perf` balance profiles, idle-memory footprint, and full verification ledger.
+Status: **Withdrawn** (27 December 2026, by the project owner). It was proposed on 25 November 2026 and never accepted.
+
+The delivery shards are no longer in the product, in its tests or in its models. `--delivery-shards` and `mqttiumd_delivery_shards` are refused as unknown options. The broker has one delivery owner, as record 0044 says.
+
+Records 0028, 0044, 0051, 0060, 0063, 0064, 0065, 0070, 0071, 0072, 0073, 0074, 0076, 0077 and 0081 name the shards. What they say of them no longer applies; the rest of those records stands.
+
+The text below is kept as it was.
+
+Applied to `mqttiumd-core`, `mqttiumd-store-volatile`, and `mqttiumd`. [Report 0041](../reports/0041-lot10-arm64-delivery-sharding.md) records the ARM64 empirical scaling measurements (`K = 0, 1, 2, 3` vs Mosquitto 2.1.2), per-thread `perf` balance profiles, idle-memory footprint, and full verification ledger.
 
 What bounds the QoS 0 deliveries that wait for a shard, and what passes a SUBACK that is owed, are agreed 26 December 2026, by the project owner; the record stays proposed.
 

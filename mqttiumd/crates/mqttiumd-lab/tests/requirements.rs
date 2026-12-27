@@ -146,7 +146,9 @@ fn the_register_lists_exactly_the_accepted_decision_records() {
         let bytes = fs::read(root().join(&path)).expect("decision record");
         let text = String::from_utf8_lossy(&bytes);
         assert!(
-            text.contains("Status: **Accepted") || text.contains("Status: **Proposed"),
+            ["Accepted", "Proposed", "Withdrawn"]
+                .iter()
+                .any(|status| text.contains(&format!("Status: **{status}"))),
             "{path} states no status"
         );
         if text.contains("Status: **Accepted") {
