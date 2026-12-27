@@ -14,17 +14,66 @@ transcripts are left in `proofs/target/prove`.
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
 PROOFS = Path(__file__).resolve().parent
-sys.path.insert(0, str(PROOFS / "credits"))
-import prooflib  # noqa: E402
-
 LIMIT_SECONDS = 900
+
+
+def run_bounded(command: list[str], cwd: Path) -> tuple[int | None, str, float]:
+    """Exit code (None on a timeout), combined output, seconds. A timeout
+    kills the children that the tool started too."""
+    began = time.monotonic()
+    process = subprocess.Popen(
+        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        start_new_session=True,
+    )
+    try:
+        output, _ = process.communicate(timeout=LIMIT_SECONDS)
+        return process.returncode, output, time.monotonic() - began
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        output, _ = process.communicate()
+        return None, output or "", time.monotonic() - began
+
+
+def parse_kani(output: str) -> dict[str, dict]:
+    """What Kani reports for each harness it ran. Nothing when a harness has
+    no verdict or the total is missing."""
+    parts = re.split(r"^Checking harness harnesses::(\w+)\.\.\.$", output, flags=re.M)
+    results = {}
+    for name, body in zip(parts[1::2], parts[2::2]):
+        verdict = re.search(r"VERIFICATION:- (SUCCESSFUL|FAILED)", body)
+        if verdict is None:
+            return {}
+        covers = re.search(r"^ \*\* (\d+) of (\d+) cover properties satisfied", body, flags=re.M)
+        checks = re.search(r"^ \*\* \d+ of (\d+) failed", body, flags=re.M)
+        results[name] = {
+            "verified": verdict[1] == "SUCCESSFUL",
+            "failed": sorted(set(re.findall(r'^Failed Checks: "?(.*?)"?$', body, flags=re.M))),
+            "covers": (int(covers[1]), int(covers[2])) if covers else (0, 0),
+            "checks": int(checks[1]) if checks else 0,
+        }
+    total = re.search(r"^Complete - .* (\d+) total\.$", output, flags=re.M)
+    return results if total and int(total[1]) == len(results) else {}
+
+
+def copy_sources(destination: Path) -> None:
+    """The product, the proofs and the tools, without build output."""
+    skip = shutil.ignore_patterns("target", "runs", "__pycache__")
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+        shutil.copy2(PROOFS.parent / name, destination / name)
+    for name in ("crates", "proofs", "tools"):
+        shutil.copytree(PROOFS.parent / name, destination / name, ignore=skip)
 
 
 def kani(
@@ -39,9 +88,9 @@ def kani(
     command = ["cargo", "kani", *(extra_flags or []), "-p", f"mqttiumd-proof-{crate}"]
     for harness in harnesses or []:
         command += ["--harness", harness]
-    code, output, seconds = prooflib.run_bounded(command, proofs, LIMIT_SECONDS)
+    code, output, seconds = run_bounded(command, proofs)
     log.write_text(output)
-    return code, prooflib.parse_kani(output) or {}, seconds
+    return code, parse_kani(output), seconds
 
 
 def proof_defects(listed: list[str], code: int | None, results: dict[str, dict]) -> list[str]:
@@ -51,8 +100,8 @@ def proof_defects(listed: list[str], code: int | None, results: dict[str, dict])
     defects += [f"{name}: ran, not listed" for name in results if name not in listed]
     for name, result in results.items():
         satisfied, covers = result["covers"]
-        if result["verdict"] != "verified":
-            defects.append(f"{name}: failed {result['failed'] + result['other']}")
+        if not result["verified"]:
+            defects.append(f"{name}: failed {result['failed']}")
         elif satisfied != covers:
             defects.append(f"{name}: {satisfied} of {covers} covers satisfied")
     return defects or ([] if code == 0 else [f"exit code {code}"])
@@ -67,7 +116,7 @@ def mutant_defect(mutant: dict, code: int | None, results: dict[str, dict]) -> s
     missing_harnesses = [h for h in expected_harnesses if h not in results]
     if missing_harnesses:
         return f"aimed harness did not run: {missing_harnesses}"
-    failed = {check for result in results.values() for check in result["failed"] + result["other"]}
+    failed = {check for result in results.values() for check in result["failed"]}
     missed = [check for check in mutant["fails"] if check not in failed]
     return f"survived {missed}, failed {sorted(failed)}" if missed else None
 
@@ -89,7 +138,8 @@ def main(arguments: list[str]) -> int:
     code, results, seconds = kani(crate, PROOFS, logs / f"{crate}.log", extra_flags=extra_flags)
     defects = proof_defects(proof["harnesses"], code, results)
     for name, result in results.items():
-        print(f"{name}: {result['verdict']}, {result['checks']} checks, {result['covers'][0]} covers")
+        verdict = "verified" if result["verified"] else "failed"
+        print(f"{name}: {verdict}, {result['checks']} checks, {result['covers'][0]} covers")
     print(f"{crate}: {seconds:.0f} s")
     if defects:
         print("\n".join(f"FAIL {defect}" for defect in defects), file=sys.stderr)
@@ -97,7 +147,7 @@ def main(arguments: list[str]) -> int:
 
     with tempfile.TemporaryDirectory(prefix="mqttiumd-prove-") as directory:
         copy = Path(directory)
-        prooflib.copy_sources(copy, PROOFS.parent)
+        copy_sources(copy)
         default_source = proof["source"]
         for mutant in proof["mutants"]:
             source = copy / mutant.get("source", default_source)

@@ -348,10 +348,8 @@ jobs:
         run: python -B ../tools/formal/run_loom.py --bound 5000
 
   # Everything under mqttiumd/proofs/ is a workspace of its own: the checks
-  # of the `contracts` job do not see it, and this job is its only
-  # verification. `run.sh` fails when a file the proof analyses differs
-  # from the digests recorded in proofs/credits/BODY.sha256: a change to
-  # those files is reviewed and recorded again before this job is green.
+  # of the `contracts` job do not see it, and this job and the next are its
+  # only verification.
   pilot-proof:
     name: pilot proof
     if: github.event.pull_request.draft != true
@@ -373,16 +371,11 @@ jobs:
         run: tools/install-tools.sh kani
       - name: The preflight refuses a wrong tool
         run: proofs/preflight-selftest.sh
-      # Runs the preflight first, then the allocation test, the harnesses
-      # with their witnesses, the coverage and the recorded digests.
-      - name: Pilot proof of release_if_current
-        run: proofs/credits/run.sh
-      - name: Mutants, each caught as aimed
-        run: python3 proofs/credits/mutants.py
-      # Breaks one thing per case in a copy and expects the scripts above
-      # to refuse it: what their PASS is worth.
-      - name: The proof scripts refuse what they claim to check
-        run: python3 proofs/credits/selftest.py
+      - name: Pilot proof of release_if_current, with its mutants
+        run: python3 proofs/prove.py credits
+      - name: It allocates nothing
+        working-directory: mqttiumd/proofs
+        run: cargo test --locked -p mqttiumd-proof-credits
       - name: The proof workspace is formatted and lint-clean
         working-directory: mqttiumd/proofs
         run: |

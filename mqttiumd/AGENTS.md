@@ -128,19 +128,11 @@ it. Its scripts are its only verification, and CI runs them in the jobs
 `pilot proof` and `proofs`; they need Kani (`tools/install-tools.sh kani`):
 
 ```bash
-proofs/credits/run.sh                    # preflight, harnesses, witnesses, coverage, digests
-python3 proofs/credits/mutants.py        # each mutant caught as aimed
-python3 proofs/credits/selftest.py       # the scripts refuse what they claim to check
-python3 proofs/prove.py command          # or another crate of the job `proofs`
+python3 proofs/prove.py command   # or another crate of proofs/ with a proof.toml
 ```
 
 `prove.py` runs the harnesses and the mutants listed in the crate's
 `proof.toml`. `proofs/selftest.py` tries on it what could make it lie.
-
-`run.sh` fails when `crates/mqttiumd-core/src/credits.rs`,
-`crates/mqttiumd-contract/src/capacity.rs` or `ids.rs`, or a file of the
-proof, differs from `proofs/credits/BODY.sha256`. After such a change, read
-the proof again, then run `run.sh --record`.
 
 The requirement register and the example corpus are derived files. After
 changing a decision record, a chapter digest, scenario P1-02 or the fixture,

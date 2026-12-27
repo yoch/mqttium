@@ -1,0 +1,214 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-core/src/credits.rs"
+harnesses = [
+    "p1_total_specification",
+    "p2_stale_key_mutates_nothing",
+    "p3_repeated_release_subtracts_once",
+    "p4_wrong_account_is_refused_whole",
+    "p5_cost_above_usage_changes_neither_dimension",
+    "p6_current_key_releases_exactly",
+    "p7_old_key_leaves_the_reused_slot",
+    "p8_incoherent_account_refusal_mutates_nothing",
+    "p9_incoherent_account_release_is_exact",
+    "p10_coherence_is_preserved",
+    "p11_reserve_then_release_restores_the_account",
+    "p12_a_second_record_of_a_held_lease_is_released_too",
+]
+
+# The generation is ignored: a key is current when its account and slot match.
+[[mutants]]
+name = "generation-ignored"
+find = '''
+    if key != lease.key {
+'''
+replace = '''
+    if key.account != lease.key.account || key.slot != lease.key.slot {
+'''
+harnesses = ["p2_stale_key_mutates_nothing", "p7_old_key_leaves_the_reused_slot"]
+fails = [
+    "P2b: a stale key changes neither the lease nor the account",
+    "P2a: the result of a stale key is Stale",
+    "P7c: the new reservation and its account are unchanged",
+]
+
+# A guard is dropped: the key is not compared at all.
+[[mutants]]
+name = "stale-guard-dropped"
+find = '''
+    if key != lease.key {
+        return Ok(ReleaseOutcome::Stale);
+    }
+'''
+replace = ''
+harnesses = ["p2_stale_key_mutates_nothing"]
+fails = [
+    "P2b: a stale key changes neither the lease nor the account",
+    "P2a: the result of a stale key is Stale",
+]
+
+# A guard is dropped: any account pays for the lease.
+[[mutants]]
+name = "account-guard-dropped"
+find = '''
+    if account.id != lease.key.account {
+        return Err(ReleaseError::WrongAccount);
+    }
+'''
+replace = ''
+harnesses = ["p4_wrong_account_is_refused_whole"]
+fails = [
+    "P4b: a wrong account changes neither the lease nor the account",
+    "P4a: the result of a wrong account is WrongAccount",
+]
+
+# A release is repeated: a released lease is subtracted again.
+[[mutants]]
+name = "release-repeated"
+find = '''
+    if lease.state == LeaseState::Released {
+        return Ok(ReleaseOutcome::AlreadyReleased);
+    }
+'''
+replace = ''
+harnesses = ["p3_repeated_release_subtracts_once"]
+fails = [
+    "P3a: a second call with the same key changes nothing",
+    "P3b: a release that is repeated is reported as already released",
+]
+
+# A release is repeatable: the usage is reduced and the lease stays held.
+[[mutants]]
+name = "state-not-released"
+find = '''
+    lease.state = LeaseState::Released;
+    Ok(ReleaseOutcome::Released)
+'''
+replace = '''
+    Ok(ReleaseOutcome::Released)
+'''
+harnesses = ["p6_current_key_releases_exactly", "p3_repeated_release_subtracts_once"]
+fails = [
+    "P6d: the lease is released",
+    "P3a: a second call with the same key changes nothing",
+    "P3c: a released lease is not held",
+]
+
+# A guard is dropped: the bytes are subtracted without a check and wrap.
+[[mutants]]
+name = "bytes-check-dropped"
+find = '''
+    let Some(bytes) = account.used.bytes.checked_sub(lease.cost.bytes) else {
+        return Err(ReleaseError::CostExceedsUsage(Resource::PayloadBytes));
+    };
+'''
+replace = '''
+    let bytes = PayloadBytes::new(
+        account
+            .used
+            .bytes
+            .get()
+            .wrapping_sub(lease.cost.bytes.get()),
+    );
+'''
+harnesses = ["p5_cost_above_usage_changes_neither_dimension"]
+fails = ["P5b: the bytes in use are unchanged"]
+
+# A guard is dropped: the slots are subtracted without a check and wrap.
+[[mutants]]
+name = "slots-check-dropped"
+find = '''
+    let Some(slots) = account.used.slots.checked_sub(lease.cost.slots) else {
+        return Err(ReleaseError::CostExceedsUsage(Resource::ExchangeSlots));
+    };
+'''
+replace = '''
+    let slots = ExchangeSlots::new(
+        account
+            .used
+            .slots
+            .get()
+            .wrapping_sub(lease.cost.slots.get()),
+    );
+'''
+harnesses = ["p5_cost_above_usage_changes_neither_dimension"]
+fails = ["P5c: the slots in use are unchanged"]
+
+# One dimension is subtracted before the other is checked.
+[[mutants]]
+name = "bytes-subtracted-before-slots-checked"
+find = '''
+    let Some(bytes) = account.used.bytes.checked_sub(lease.cost.bytes) else {
+        return Err(ReleaseError::CostExceedsUsage(Resource::PayloadBytes));
+    };
+'''
+replace = '''
+    let Some(bytes) = account.used.bytes.checked_sub(lease.cost.bytes) else {
+        return Err(ReleaseError::CostExceedsUsage(Resource::PayloadBytes));
+    };
+    account.used.bytes = bytes;
+'''
+harnesses = ["p5_cost_above_usage_changes_neither_dimension"]
+fails = ["P5b: the bytes in use are unchanged"]
+
+# The lease is marked released before the subtractions are checked.
+[[mutants]]
+name = "state-written-before-checks"
+find = '''
+    let Some(bytes) = account.used.bytes.checked_sub(lease.cost.bytes) else {
+        return Err(ReleaseError::CostExceedsUsage(Resource::PayloadBytes));
+    };
+'''
+replace = '''
+    lease.state = LeaseState::Released;
+    let Some(bytes) = account.used.bytes.checked_sub(lease.cost.bytes) else {
+        return Err(ReleaseError::CostExceedsUsage(Resource::PayloadBytes));
+    };
+'''
+harnesses = ["p5_cost_above_usage_changes_neither_dimension"]
+fails = ["P5d: the lease is still held"]
+
+# The subtraction is not exact: only the bytes are given back.
+[[mutants]]
+name = "slots-not-subtracted"
+find = '''
+    account.used = Credits { bytes, slots };
+'''
+replace = '''
+    account.used = Credits {
+        bytes,
+        slots: account.used.slots,
+    };
+'''
+harnesses = ["p6_current_key_releases_exactly"]
+fails = ["P6c: the slots in use are reduced by the exact cost"]
+
+# The subtraction is not exact: the cost is taken from the limit, not the usage.
+[[mutants]]
+name = "bytes-subtracted-from-the-limit"
+find = 'account.used.bytes.checked_sub(lease.cost.bytes)'
+replace = 'account.limit.bytes.checked_sub(lease.cost.bytes)'
+harnesses = ["p6_current_key_releases_exactly"]
+fails = ["P6b: the bytes in use are reduced by the exact cost"]
+
+# The order of the guards is swapped: a late release after reuse becomes a fault.
+[[mutants]]
+name = "account-checked-before-the-key"
+find = '''
+    if key != lease.key {
+        return Ok(ReleaseOutcome::Stale);
+    }
+    if account.id != lease.key.account {
+        return Err(ReleaseError::WrongAccount);
+    }
+'''
+replace = '''
+    if account.id != lease.key.account {
+        return Err(ReleaseError::WrongAccount);
+    }
+    if key != lease.key {
+        return Ok(ReleaseOutcome::Stale);
+    }
+'''
+harnesses = ["p2_stale_key_mutates_nothing"]
+fails = ["P2a: the result of a stale key is Stale"]

@@ -22,7 +22,7 @@
 //! precondition forbids and shows what the function then does.
 //!
 //! Each assertion and each cover carries a name, `P<n>` or `W<n>`, that
-//! `proofs/credits/PROOF.md` lists and `proofs/credits/run.sh` looks for.
+//! `proofs/credits/PROOF.md` lists.
 //! A cover is a witness of non-vacuity: the run fails unless every one is
 //! satisfied, so an assumption that made a branch unreachable would fail
 //! the run instead of proving the branch by absence.

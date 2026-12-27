@@ -13,8 +13,8 @@ import tempfile
 from pathlib import Path
 
 PROOFS = Path(__file__).resolve().parent
-sys.path.insert(0, str(PROOFS / "credits"))
-import prooflib  # noqa: E402
+sys.path.insert(0, str(PROOFS))
+import prove  # noqa: E402
 
 SOURCE = "crates/mqttiumd-core/src/command.rs"
 HARNESSES = "proofs/command/src/lib.rs"
@@ -43,7 +43,7 @@ def main() -> int:
     for name, (file, find, replace, expected) in CASES.items():
         with tempfile.TemporaryDirectory(prefix="mqttiumd-prove-selftest-") as directory:
             copy = Path(directory)
-            prooflib.copy_sources(copy, PROOFS.parent)
+            prove.copy_sources(copy)
             shutil.copytree(PROOFS.parent / "contracts", copy / "contracts")
             # One mutant is enough here.
             head, *mutants = (copy / LIST).read_text().split("[[mutants]]")
