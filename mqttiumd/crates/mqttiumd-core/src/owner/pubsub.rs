@@ -6323,7 +6323,8 @@ impl Owner {
             }
             Change::Qos0Idle => self.pubsub.continuation = None,
             Change::Qos0Leaves { live, continuation } => {
-                self.qos0_queues.leave();
+                let lines = self.qos0_queues.leave();
+                self.lines.wait_behind(&lines, false);
                 self.pubsub.continuation = continuation;
                 self.apply_live(live)?;
             }

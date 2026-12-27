@@ -12480,7 +12480,8 @@ impl Runtime<'_> {
         self.queue(Input::ConnectionSettings {
             connection: generation,
             receive_maximum: connect.receive_maximum,
-            maximum_packet_size: connect.max_packet_size,
+            // Without a limit of its client it has that of the codec.
+            maximum_packet_size: connect.max_packet_size.min(net::MAX_PACKET_BYTES as u32),
         })?;
         if self.session_requests.len() >= self.limits.connections {
             return self.close(generation, "session_request_limit");

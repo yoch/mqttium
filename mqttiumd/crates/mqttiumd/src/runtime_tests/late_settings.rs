@@ -26,6 +26,27 @@ fn asked(
     (generation, socket, settings)
 }
 
+/// A client that sets no Maximum Packet Size is sent no packet longer than the
+/// broker can write: the core knows that length, and says that it is lost.
+#[test]
+fn a_client_without_a_limit_has_that_of_the_codec() {
+    with_runtime(1024, |runtime, _| {
+        for (asks, has) in [(u32::MAX, net::MAX_PACKET_BYTES as u32), (99, 99)] {
+            let mut connect = no_keep_alive(b"client");
+            connect.max_packet_size = asks;
+            let (_, _socket, settings) = asked(runtime, connect);
+            let Input::ConnectionSettings {
+                maximum_packet_size,
+                ..
+            } = settings
+            else {
+                unreachable!()
+            };
+            assert_eq!(maximum_packet_size, has);
+        }
+    });
+}
+
 /// `asked`, once the store has answered that its session may open.
 fn held(
     runtime: &mut Runtime<'_>,

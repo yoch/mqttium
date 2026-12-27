@@ -271,6 +271,31 @@ fn a_reader_at_its_bound_loses_the_next_messages() {
     assert_eq!(taken(&flow), 0);
 }
 
+/// What waits behind the store counts for that bound. What the store refuses
+/// counts no more.
+#[test]
+fn what_waits_behind_the_store_counts_for_the_bound() {
+    let mut flow = readers_of(ROOM, |flow| flow.world.owner.set_queue_limit(5));
+    let bound = 5 + 2 * 8;
+    assert!(flow.publish(Qos::AtLeastOnce, TOPIC, b"refused"));
+    flow.refuse();
+    for first in [0, 100_u16] {
+        assert!(flow.publish(Qos::AtLeastOnce, TOPIC, &first.to_be_bytes()));
+        for value in first + 1..first + 60 {
+            assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, &value.to_be_bytes()));
+        }
+        flow.commit();
+        for reader in [11, 12] {
+            let got = writes_all(&mut flow, reader);
+            // The first ones may count until the core hears that they have gone.
+            let short = if first == 0 { 0 } else { bound / 4 };
+            assert!(got.len() >= usize::from(bound - short), "{}", got.len());
+            assert_eq!(got, values(first..first + bound)[..got.len()]);
+        }
+    }
+    assert_eq!(taken(&flow), 0);
+}
+
 /// Without room for a message none of its receivers in memory gets it, and its
 /// publisher is answered as usual. It enters again once they have written some.
 /// One that is longer than all the room enters when half of it is free.

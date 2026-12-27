@@ -395,14 +395,15 @@ impl Qos0Queues {
         }
     }
 
-    /// The message that `first` named leaves.
-    pub(super) fn leave(&mut self) {
+    /// The message that `first` named leaves. Returns those of its receivers that
+    /// have a line.
+    pub(super) fn leave(&mut self) -> Vec<LineTarget> {
         let Some(source) = self.ready.pop_front() else {
-            return;
+            return Vec::new();
         };
         let queue = self.queues.get_mut(&source);
         let Some(entry) = queue.and_then(|queue| queue.entries.pop_front()) else {
-            return;
+            return Vec::new();
         };
         self.taken -= entry.bytes;
         let topic = source.topic.clone();
@@ -410,6 +411,7 @@ impl Qos0Queues {
         if let Some(operation) = entry.retained {
             self.close(&topic, operation);
         }
+        entry.lines
     }
 
     /// The messages count more than `room`: some that wait leave, the oldest of
@@ -741,6 +743,7 @@ impl Owner {
 
     fn enter_queue(&mut self, source: Source, entry: Entry) {
         self.lines.enters(entry.line_bytes());
+        self.lines.wait_behind(&entry.lines, true);
         self.qos0_queues.enter(source, entry);
     }
 
@@ -869,6 +872,7 @@ impl Owner {
         }
         if let Some(gone) = self.qos0_queues.answer(answered.operation, live) {
             self.lines.is_refused(gone.line_bytes());
+            self.lines.wait_behind(&gone.lines, false);
         }
         if live && waits {
             self.make_queue_room(0);

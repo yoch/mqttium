@@ -84,6 +84,9 @@ struct MemoryLine {
     copies: Revision,
     /// The copies of the commits up to this one are in memory, or gone.
     read: Revision,
+    /// How many more wait for the store first, or behind one that does
+    /// (`qos0_queue`).
+    behind: usize,
     /// How many may be on their way to its client (`Owner::queue_cap`), and how
     /// many of them ahead: `AHEAD`, half of the former at most.
     most: usize,
@@ -98,10 +101,11 @@ impl MemoryLine {
         messages < self.own && bytes < AHEAD_BYTES
     }
 
-    /// Whether as many wait for its client as may, given or not.
+    /// Whether as many wait for its client as may, wherever they are.
     fn is_full(&self) -> bool {
         let (ahead, _) = self.given.since(self.gone);
-        usize::from(ahead) + self.waiting.len() + self.held.len() >= self.most
+        let here = self.waiting.len() + self.held.len() + self.behind;
+        usize::from(ahead) + here >= self.most
     }
 
     /// Gives what waits, as far as there is room.
@@ -248,6 +252,19 @@ impl Lines {
     /// It goes to nobody.
     pub(super) fn is_refused(&mut self, bytes: u64) {
         self.room.comes_back(bytes);
+    }
+
+    /// A message for `targets` begins to wait behind the store, or ends.
+    pub(super) fn wait_behind(&mut self, targets: &[LineTarget], begins: bool) {
+        for to in targets {
+            if let Some(line) = self.of.get_mut(&to.connection.generation) {
+                line.behind = if begins {
+                    line.behind + 1
+                } else {
+                    line.behind.saturating_sub(1)
+                };
+            }
+        }
     }
 
     /// The connections have given back `freed` since the start.
@@ -416,6 +433,7 @@ impl Owner {
             holds: false,
             copies: Revision::new(0),
             read: Revision::new(0),
+            behind: 0,
             most: most as usize,
             own: (most / 2).clamp(1, u32::from(AHEAD)) as u16,
             maximum_packet_size: maximum_packet_size as usize,
