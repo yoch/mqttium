@@ -1,0 +1,149 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-store-api/src/log_frame.rs"
+harnesses = [
+    "conflicting_footer_catches_committed_next_frame",
+    "conflicting_footer_catches_length_tamper",
+    "cut_frame_anywhere_is_never_whole",
+    "cut_write_span_straddling_sectors_is_exact",
+    "read_any_bytes_is_total_and_bounded",
+    "tags_equal_is_exact",
+    "tampered_frame_any_byte_is_never_whole",
+    "valid_frame_roundtrips_with_trailing_bytes",
+    "wal_header_accepts_unsealed_sealed_and_torn_seal",
+    "wal_header_rejects_truncation_bad_fields_and_tamper",
+]
+
+# Constant-time tag comparison ignores the last byte of a slice.
+[[mutants]]
+name = "tags-equal-drops-last-byte"
+harnesses = ["tags_equal_is_exact"]
+find = "diff |= a[i] ^ b[i];"
+replace = "if i + 1 < a.len() { diff |= a[i] ^ b[i]; }"
+fails = ["F1a: tags_equal returns true iff slices have equal length and identical bytes"]
+
+# WAL header validation skips the magic check.
+[[mutants]]
+name = "header-drops-magic-check"
+harnesses = ["wal_header_rejects_truncation_bad_fields_and_tamper"]
+find = '''
+    if !header.starts_with(WAL_MAGIC) {
+        return Err(HeaderError::Corrupt);
+    }
+'''
+replace = ""
+fails = ["F2d: damaged WAL magic fails with Corrupt"]
+
+# WAL header validation accepts versions other than WAL_VERSION.
+[[mutants]]
+name = "header-accepts-wrong-version"
+harnesses = ["wal_header_rejects_truncation_bad_fields_and_tamper"]
+find = '''
+    if version != WAL_VERSION {
+        return Err(HeaderError::UnsupportedVersion(version));
+    }
+'''
+replace = ""
+fails = ["F2e: wrong WAL version fails with UnsupportedVersion"]
+
+# WAL header validation accepts arbitrary flags when CRC matches a legal flag.
+[[mutants]]
+name = "header-accepts-illegal-flags"
+harnesses = ["wal_header_rejects_truncation_bad_fields_and_tamper"]
+find = '''
+    if flags != unsealed && flags != sealed {
+        return Err(HeaderError::Corrupt);
+    }
+'''
+replace = ""
+fails = ["F2f: tampered WAL flags, metadata, key, or CRC fails with Corrupt"]
+
+# Frame validator skips CRC verification.
+[[mutants]]
+name = "frame-skips-crc-check"
+harnesses = ["tampered_frame_any_byte_is_never_whole"]
+find = '''
+        crc_ok
+            && len_ok
+            && magic_ok
+            && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &tag(pos, length))
+'''
+replace = '''
+        len_ok
+            && magic_ok
+            && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &tag(pos, length))
+'''
+fails = ["F6a: frame with any byte flipped is never accepted as whole"]
+
+# Frame validator skips footer length match.
+[[mutants]]
+name = "frame-skips-footer-len"
+harnesses = ["tampered_frame_any_byte_is_never_whole"]
+find = '''
+        crc_ok
+            && len_ok
+            && magic_ok
+            && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &tag(pos, length))
+'''
+replace = '''
+        crc_ok
+            && magic_ok
+            && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &tag(pos, length))
+'''
+fails = ["F6a: frame with any byte flipped is never accepted as whole"]
+
+# Frame validator skips footer magic verification.
+[[mutants]]
+name = "frame-skips-footer-magic"
+harnesses = ["tampered_frame_any_byte_is_never_whole"]
+find = '''
+        crc_ok
+            && len_ok
+            && magic_ok
+            && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &tag(pos, length))
+'''
+replace = '''
+        crc_ok
+            && len_ok
+            && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &tag(pos, length))
+'''
+fails = ["F6a: frame with any byte flipped is never accepted as whole"]
+
+# Frame validator skips keyed footer tag verification.
+[[mutants]]
+name = "frame-skips-footer-tag"
+harnesses = ["tampered_frame_any_byte_is_never_whole"]
+find = '''
+        crc_ok
+            && len_ok
+            && magic_ok
+            && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &tag(pos, length))
+'''
+replace = '''
+        crc_ok && len_ok && magic_ok
+'''
+fails = ["F6a: frame with any byte flipped is never accepted as whole"]
+
+# Cut-write sector mask drops bits lying in the next sector.
+[[mutants]]
+name = "cut-write-span-drops-in-next"
+harnesses = ["cut_write_span_straddling_sectors_is_exact"]
+find = "let in_next = (1u32 << (8 * FRAME_HEADER_LEN.saturating_sub(sector_end - pos))) - 1;"
+replace = "let in_next = 0u32;"
+fails = ["F7b: lost mask explains observed length from original length across sector boundary"]
+
+# Conflicting-footer scan drops `computed_start > pos`, missing committed frames after interior damage.
+[[mutants]]
+name = "conflicting-footer-ignores-next-frame"
+harnesses = ["conflicting_footer_catches_committed_next_frame"]
+find = "&& (computed_start > pos"
+replace = "&& (false"
+fails = ["F8b: committed frame behind interior damage is always detected as conflicting"]
+
+# Conflicting-footer scan drops `body_len & !lost != length` comparison.
+[[mutants]]
+name = "conflicting-footer-ignores-length-mismatch"
+harnesses = ["conflicting_footer_catches_length_tamper"]
+find = "(body_len & !lost != length || frame_end_off < last_nz)"
+replace = "frame_end_off < last_nz"
+fails = ["F8a: length mismatch against intact footer without matching lost mask conflicts"]

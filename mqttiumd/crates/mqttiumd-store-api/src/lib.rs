@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod log_frame;
 pub mod progress;
 
 use std::collections::{BTreeMap, BTreeSet};

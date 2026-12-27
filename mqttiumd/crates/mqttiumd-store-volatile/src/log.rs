@@ -54,6 +54,16 @@ use mqttiumd_contract::receipts::{
 use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::retained::MAX_REPLAYS;
 use mqttiumd_contract::will::WillIntent;
+pub use mqttiumd_store_api::log_frame::WAL_VERSION;
+use mqttiumd_store_api::log_frame::{
+    BEFORE_MAGIC, FOOTER_KEY_LEN, FOOTER_TAG_LEN, FRAME_FOOTER_MAGIC, FRAME_HEADER_LEN,
+    FRAME_OVERHEAD, FrameStep, FrameStepError, HeaderError, MAX_FRAME_BYTES, SECTOR_BYTES,
+    WAL_FLAG_KEYED_FOOTERS, WAL_FLAG_SEALED, WAL_HEADER_LEN, cut_write_span,
+    decode_wal_header_with, encode_wal_header_with, finish_frame_with, read_frame_step,
+    stamp_frame_tag, window_has_conflicting_footer,
+};
+#[cfg(test)]
+use mqttiumd_store_api::log_frame::{FRAME_FOOTER_LEN, tags_equal};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore,
@@ -289,40 +299,8 @@ pub const LOG_MAX_GROUP: usize = 256;
 /// Default `.mlog` size threshold before automatic SQLite checkpoint compaction.
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
 
-const WAL_MAGIC: &[u8; 4] = b"MQLG";
-/// The only version that is read or written. A log of another one is refused
-/// (`OpenError::UnsupportedLogFormat`) before anything is changed.
-pub const WAL_VERSION: u16 = 4;
-/// The header of a log:
-/// `[b"MQLG"][version: u16 BE][flags: u16 BE][incarnation: u64 BE][base_revision: u64 BE]
-/// [footer_key: [u8; 16]][header_crc: u32 BE]`,
-/// the secret of the footers being random and drawn when the file is created,
-/// and the check the CRC-32C of the 40 bytes before it. A header that fails
-/// its check is refused before anything is cut.
-const WAL_HEADER_LEN: u64 = 44;
-/// The flags of a log. Any other value is refused: as damage when the check
-/// says that the header had one of the two legal values when it was written,
-/// as another format otherwise.
-const WAL_FLAG_KEYED_FOOTERS: u16 = 0x0001;
-/// The flag of a sealed segment: set in place on `.mlog`, and synced, before
-/// `.mlog.next` is created, and never on a segment still appended to after
-/// its successor exists. Two bits, so that no single flipped bit of a header
-/// turns a sealed segment into one that is not, or the other way round.
-const WAL_FLAG_SEALED: u16 = 0x0006;
-const FOOTER_KEY_LEN: usize = 16;
-const FRAME_HEADER_LEN: u64 = 4;
-const FRAME_FOOTER_MAGIC: &[u8; 4] = b"MLGE";
-/// The tag of a footer: HMAC-SHA-256 truncated to 96 bits.
-const FOOTER_TAG_LEN: usize = 12;
-/// Frame footer: `[body_crc: u32 BE][body_len: u32 BE][footer_tag: [u8; 12]][b"MLGE"]`.
-const FRAME_FOOTER_LEN: u64 = 8 + FOOTER_TAG_LEN as u64 + 4;
-const FRAME_OVERHEAD: u64 = FRAME_HEADER_LEN + FRAME_FOOTER_LEN;
 const MIN_PREALLOC_CHUNK: u64 = 256 * 1024;
 const MAX_PREALLOC_CHUNK: u64 = 4 * 1024 * 1024;
-const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-/// The smallest unit a medium writes whole. A frame is written over
-/// several of them and a power loss keeps any subset.
-const SECTOR_BYTES: u64 = 512;
 const ENCODE_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
 
 const TAG_COMMAND: u8 = 1;
@@ -951,14 +929,6 @@ impl FooterKey {
     }
 }
 
-/// Whether two footer tags are equal, in a time that does not depend on
-/// where they differ (an OR of XORs, review 2, B3). Timing matters little
-/// here, an attacker cannot observe a recovery, but it costs nothing.
-fn tags_equal(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && std::hint::black_box(a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y))) == 0
-}
-
 /// Draws the secret of a new log from the operating system.
 fn fresh_footer_key() -> Result<[u8; FOOTER_KEY_LEN], OpenError> {
     let mut key = [0u8; FOOTER_KEY_LEN];
@@ -972,16 +942,7 @@ fn encode_wal_header(
     base_revision: u64,
     key: &[u8; FOOTER_KEY_LEN],
 ) -> [u8; WAL_HEADER_LEN as usize] {
-    let mut header = [0u8; WAL_HEADER_LEN as usize];
-    header[0..4].copy_from_slice(WAL_MAGIC);
-    header[4..6].copy_from_slice(&WAL_VERSION.to_be_bytes());
-    header[6..8].copy_from_slice(&WAL_FLAG_KEYED_FOOTERS.to_be_bytes());
-    header[8..16].copy_from_slice(&incarnation.get().to_be_bytes());
-    header[16..24].copy_from_slice(&base_revision.to_be_bytes());
-    header[24..40].copy_from_slice(key);
-    let crc = crc32c(&header[..40]);
-    header[40..44].copy_from_slice(&crc.to_be_bytes());
-    header
+    encode_wal_header_with(incarnation, base_revision, key, crc32c)
 }
 
 /// What the header of a segment says.
@@ -992,53 +953,16 @@ struct SegmentHeader {
     key: FooterKey,
 }
 
-/// Checks `header`, the first bytes of a log, as many of them as a header has
-/// if the file is as long.
-///
-/// The check is accepted when it matches the header with either of the two
-/// legal flags values (`0x0001`, `0x0007`): the seal changes the flags in
-/// place and nothing else, and a check that covers only one of the two values
-/// must not hide the frames of a segment. The flags as written say whether
-/// the segment is sealed. With other flags, a check that matches says that
-/// this format wrote the header and that its flags changed since: damage. A
-/// check of their own says that another format wrote them.
 fn decode_wal_header(header: &[u8]) -> Result<SegmentHeader, OpenError> {
-    let field = |at: usize| Some(u16::from_be_bytes([*header.get(at)?, *header.get(at + 1)?]));
-    if !header.starts_with(WAL_MAGIC) {
-        return Err(OpenError::Corrupt);
-    }
-    let version = field(4).ok_or(OpenError::Corrupt)?;
-    if version != WAL_VERSION {
-        return Err(OpenError::UnsupportedLogFormat(version));
-    }
-    let Ok(header) = <&[u8; WAL_HEADER_LEN as usize]>::try_from(header) else {
-        return Err(OpenError::Corrupt);
-    };
-    let word = |at: usize| u64::from_be_bytes(header[at..at + 8].try_into().expect("8 bytes"));
-    let flags = u16::from_be_bytes([header[6], header[7]]);
-    let unsealed = WAL_FLAG_KEYED_FOOTERS;
-    let sealed = WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED;
-    let written_with = |flags: u16| {
-        let mut covered = [0u8; 40];
-        covered.copy_from_slice(&header[..40]);
-        covered[6..8].copy_from_slice(&flags.to_be_bytes());
-        crc32c(&covered).to_be_bytes() == header[40..]
-    };
-    if !written_with(unsealed) && !written_with(sealed) {
-        return Err(if flags == unsealed || flags == sealed {
-            OpenError::Corrupt
-        } else {
-            OpenError::UnsupportedLogFormat(version)
-        });
-    }
-    if flags != unsealed && flags != sealed {
-        return Err(OpenError::Corrupt);
-    }
+    let raw = decode_wal_header_with(header, crc32c).map_err(|err| match err {
+        HeaderError::Corrupt => OpenError::Corrupt,
+        HeaderError::UnsupportedVersion(v) => OpenError::UnsupportedLogFormat(v),
+    })?;
     Ok(SegmentHeader {
-        sealed: flags == sealed,
-        incarnation: StoreIncarnation::new(word(8)),
-        base_revision: word(16),
-        key: FooterKey::new(&header[24..40]),
+        sealed: raw.sealed,
+        incarnation: raw.incarnation,
+        base_revision: raw.base_revision,
+        key: FooterKey::new(&raw.key),
     })
 }
 
@@ -2926,16 +2850,9 @@ impl LogStore {
         self.encode_buf
             .extend_from_slice(&record_count.to_be_bytes());
         write_body(&mut self.encode_buf);
-        let body_len = self.encode_buf.len() - FRAME_HEADER_LEN as usize;
-        let len_u32 = u32::try_from(body_len).expect("frame fits in u32");
-        self.encode_buf[0..4].copy_from_slice(&len_u32.to_be_bytes());
-        let crc = crc32c(&self.encode_buf);
-        self.encode_buf.extend_from_slice(&crc.to_be_bytes());
-        self.encode_buf.extend_from_slice(&len_u32.to_be_bytes());
         // Finalized in `flush_prepared_frame` once `self.wal_len` is settled
         // after any pending WAL rotation.
-        self.encode_buf.extend_from_slice(&[0u8; FOOTER_TAG_LEN]);
-        self.encode_buf.extend_from_slice(FRAME_FOOTER_MAGIC);
+        finish_frame_with(&mut self.encode_buf, crc32c);
     }
 
     /// Whether recovery accepts the prepared frame: `replay_wal` reads no
@@ -2968,11 +2885,9 @@ impl LogStore {
             return Err(ReadError::Io);
         }
         let prev_len = self.wal_len;
-        let body_len = u32::try_from(self.encode_buf.len() - FRAME_OVERHEAD as usize)
-            .expect("frame fits in u32");
-        let tag = self.footer_key.footer_tag(prev_len, body_len);
-        let tag_pos = self.encode_buf.len() - 4 - FOOTER_TAG_LEN;
-        self.encode_buf[tag_pos..tag_pos + FOOTER_TAG_LEN].copy_from_slice(&tag);
+        stamp_frame_tag(&mut self.encode_buf, prev_len, |pos, body_len| {
+            self.footer_key.footer_tag(pos, body_len)
+        });
         let frame_len = self.encode_buf.len() as u64;
         let needed_end = prev_len.saturating_add(frame_len);
         // Completing the rotation at the cap can leave a repair due (the
@@ -4207,8 +4122,6 @@ fn has_conflicting_frame_footer(
     if last_nz < scan_start.saturating_add(4) {
         return Ok(false);
     }
-    // The fields a footer holds before its magic.
-    const BEFORE_MAGIC: usize = 4 + FOOTER_TAG_LEN;
     let read_start = scan_start.saturating_sub(BEFORE_MAGIC as u64).max(pos);
     const CHUNK: usize = 65_536;
     const OVERLAP: usize = BEFORE_MAGIC + 4;
@@ -4223,34 +4136,16 @@ fn has_conflicting_frame_footer(
             .map_err(OpenError::WriterLock)?;
         file.read_exact(&mut buf[..total])
             .map_err(OpenError::WriterLock)?;
-        let mut i = BEFORE_MAGIC;
-        while i + 4 <= total {
-            if &buf[i..i + 4] == FRAME_FOOTER_MAGIC {
-                let magic_off = read_from + i as u64;
-                if magic_off >= scan_start {
-                    let len_at = i - BEFORE_MAGIC;
-                    let body_len = u32::from_be_bytes([
-                        buf[len_at],
-                        buf[len_at + 1],
-                        buf[len_at + 2],
-                        buf[len_at + 3],
-                    ]);
-                    let tag = &buf[i - FOOTER_TAG_LEN..i];
-                    if (2..=MAX_FRAME_BYTES as u32).contains(&body_len) {
-                        let frame_end_off = magic_off + 4;
-                        let total_frame = FRAME_OVERHEAD + u64::from(body_len);
-                        if let Some(computed_start) = frame_end_off.checked_sub(total_frame)
-                            && (computed_start > pos
-                                || (computed_start == pos
-                                    && (body_len & !lost != length || frame_end_off < last_nz)))
-                            && tags_equal(tag, &key.footer_tag(computed_start, body_len))
-                        {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-            i += 1;
+        if window_has_conflicting_footer(
+            &buf[..total],
+            read_from,
+            pos,
+            scan_start,
+            last_nz,
+            (length, lost),
+            &|start, body_len| key.footer_tag(start, body_len),
+        ) {
+            return Ok(true);
         }
         offset += want as u64;
     }
@@ -4282,20 +4177,12 @@ fn is_cut_write(
 ) -> Result<bool, OpenError> {
     let sector_end = (pos / SECTOR_BYTES + 1) * SECTOR_BYTES;
     let next_sector_end = sector_end + SECTOR_BYTES;
-    // The bits of the length that lie in the next sector.
-    let in_next = (1u32 << (8 * FRAME_HEADER_LEN.saturating_sub(sector_end - pos))) - 1;
-    let mut lost = 0;
-    if remaining_is_all_zero(file, pos, sector_end.min(file_len))? {
-        lost |= !in_next;
-    }
-    if in_next != 0 && remaining_is_all_zero(file, sector_end, next_sector_end.min(file_len))? {
-        lost |= in_next;
-    }
-    let longest = (length | lost).min(MAX_FRAME_BYTES as u32);
-    if longest < length.max(2) {
+    let first_zero = remaining_is_all_zero(file, pos, sector_end.min(file_len))?;
+    let next_zero = sector_end - pos < FRAME_HEADER_LEN
+        && remaining_is_all_zero(file, sector_end, next_sector_end.min(file_len))?;
+    let Some((lost, end)) = cut_write_span(pos, length, first_zero, next_zero) else {
         return Ok(false);
-    }
-    let end = pos + FRAME_OVERHEAD + u64::from(longest);
+    };
     Ok(remaining_is_all_zero(file, end, file_len)?
         && !has_conflicting_frame_footer(file, key, pos, (length, lost), end.min(file_len))?)
 }
@@ -4312,46 +4199,31 @@ fn replay_wal(
         if !mqttiumd_store_api::progress::advance() {
             return Err(OpenError::Read(ReadError::Unavailable));
         }
-        let remaining = file_len - pos;
-        if remaining < FRAME_HEADER_LEN {
-            let clean = remaining_is_all_zero(file, pos, file_len)?;
-            return Ok((pos, clean));
-        }
-        let mut len_bytes = [0u8; 4];
-        file.read_exact(&mut len_bytes)
-            .map_err(OpenError::WriterLock)?;
-        let length = u32::from_be_bytes(len_bytes);
-        let body_len = length as usize;
-        // The zero-filled tail of the allocation.
-        if length == 0 && remaining_is_all_zero(file, pos + 4, file_len)? {
-            return Ok((pos, true));
-        }
-        let total_frame = FRAME_OVERHEAD + u64::from(length);
-        let whole = (2..=MAX_FRAME_BYTES).contains(&body_len) && total_frame <= remaining && {
-            frame_buf.clear();
-            frame_buf
-                .try_reserve_exact(4 + body_len)
-                .map_err(|_| OpenError::Read(ReadError::AllocationFailed))?;
-            frame_buf.extend_from_slice(&len_bytes);
-            frame_buf.resize(4 + body_len, 0);
-            file.read_exact(&mut frame_buf[4..])
-                .map_err(OpenError::WriterLock)?;
-            let mut footer = [0u8; FRAME_FOOTER_LEN as usize];
-            file.read_exact(&mut footer)
-                .map_err(OpenError::WriterLock)?;
-            footer[..4] == crc32c(&frame_buf).to_be_bytes()
-                && footer[4..8] == len_bytes
-                && footer[8 + FOOTER_TAG_LEN..] == *FRAME_FOOTER_MAGIC
-                && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &key.footer_tag(pos, length))
-        };
-        if !whole {
-            if is_cut_write(file, key, pos, length, file_len)? {
-                return Ok((pos, false));
+        match read_frame_step(
+            file,
+            pos..file_len,
+            &mut frame_buf,
+            |f, buf| f.read_exact(buf).map_err(OpenError::WriterLock),
+            |f, from| remaining_is_all_zero(f, from, file_len),
+            &crc32c,
+            &|start, body_len| key.footer_tag(start, body_len),
+        ) {
+            Ok(FrameStep::Tail { clean }) => return Ok((pos, clean)),
+            Ok(FrameStep::NotWhole { length }) => {
+                if is_cut_write(file, key, pos, length, file_len)? {
+                    return Ok((pos, false));
+                }
+                return Err(OpenError::Corrupt);
             }
-            return Err(OpenError::Corrupt);
+            Ok(FrameStep::Whole { total_frame }) => {
+                replay_frame_body(&frame_buf[4..], store)?;
+                pos += total_frame;
+            }
+            Err(FrameStepError::Io(err)) => return Err(err),
+            Err(FrameStepError::AllocationFailed) => {
+                return Err(OpenError::Read(ReadError::AllocationFailed));
+            }
         }
-        replay_frame_body(&frame_buf[4..], store)?;
-        pos += total_frame;
     }
     Ok((pos, true))
 }
