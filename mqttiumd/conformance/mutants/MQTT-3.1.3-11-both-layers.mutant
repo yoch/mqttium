@@ -25,10 +25,10 @@ index 89da389be..a52a59b42 100644
              || self.payload.length.get() > MAX_WILL_PAYLOAD_BYTES as u64
          {
              return Err(RecipeError::InvalidField("will_publication"));
-diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 index 1a20a275e..f5d3beed8 100644
---- a/mqttiumd/crates/mqttiumd/src/codec.rs
-+++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+--- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 @@ -827,7 +827,8 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
      let mut will_separators = 0;
      let will_fields = if will {

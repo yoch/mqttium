@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 mqttiumd-contract.workspace = true
+zeroize = "=1.9.2"
 
 [features]
 default = []

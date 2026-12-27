@@ -49,8 +49,11 @@ import tomllib
 from pathlib import Path
 from typing import NamedTuple
 
-MUTANT_SOURCE = "mqttiumd/crates/mqttiumd/src/mutant.rs"
-RUNTIME_SRC = "mqttiumd/crates/mqttiumd/src"
+MUTANT_SOURCE = "mqttiumd/crates/mqttiumd-wire/src/mutant.rs"
+RUNTIME_SRCS = (
+    "mqttiumd/crates/mqttiumd/src",
+    "mqttiumd/crates/mqttiumd-wire/src",
+)
 WIRE_EVALUATOR = "mqttiumd/conformance/wire_witness.py"
 
 _VARIANT_DEF = re.compile(
@@ -71,7 +74,12 @@ _DECODE_PATH_ATTR_RE = re.compile(
     r'^#\s*\[\s*path\s*=\s*(?:"([^"\\]*)"|r(#*)"([\s\S]*?)"\2)\s*\]\Z'
 )
 _OUTER_ATTR_RE = re.compile(r"#\s*\[")
-_MOD_MUTANT_PLUMBING_RE = re.compile(r"\bmod\s+mutant\s*;")
+_MOD_MUTANT_PLUMBING_RE = re.compile(
+    r"(?:\bmod\s+mutant\s*;|\bpub\s+use\s+mqttiumd_wire\s*::\s*mutant\s*;)"
+)
+_PURE_REEXPORT_MUTANT_RE = re.compile(
+    r"^\s*(?:#\s*\[[^\]]*\]\s*)*pub\s+use\s+mqttiumd_wire\s*::\s*mutant\s*;\s*\Z"
+)
 _USE_MUTANT_RE = re.compile(r"\buse\b[^;]*\b(?:mutant|Mutant)\b")
 
 # `\\[\s\S]` handles Rust string line-continuations (`\` immediately before `\n`).
@@ -2200,40 +2208,42 @@ class DigestIndex:
         known_variants = {v for v, _ in self._variant_decls.values()}
         known_mutant_syms = set(self._mutant_items)
 
-        for rel in self.source.list_rs_files(RUNTIME_SRC):
-            if rel == MUTANT_SOURCE:
-                continue
-            file_text = self.source.read_text(rel)
-            if file_text is None or "mutants" not in file_text:
-                continue
-            file_masked = mask_rust(file_text)
-            for _, _, full_site, site_masked in _extract_cfg_mutants_sites(file_text, file_masked):
-                # Reject `use ... mutant ...` / aliased Mutant imports inside gated sites (fail closed).
-                if _USE_MUTANT_RE.search(site_masked):
-                    self._core_valid = False
-                    return
-                direct_variants = set(_DIRECT_VARIANT_RE.findall(site_masked))
-                called_mutant_syms = set(_MUTANT_CALL_RE.findall(site_masked)) - {"Mutant"}
-                site_words = set(_WORD_RE.findall(site_masked))
-                # Any direct Mutant::X must name a known variant; any bare `Mutant` reference
-                # without `Mutant::Known` or `mod mutant;` fails closed.
-                if not direct_variants.issubset(known_variants):
-                    self._core_valid = False
-                    return
-                if not called_mutant_syms.issubset(known_mutant_syms):
-                    self._core_valid = False
-                    return
-                if "Mutant" in site_words and not direct_variants and not _MOD_MUTANT_PLUMBING_RE.search(site_masked):
-                    self._core_valid = False
-                    return
-                self._cfg_sites.append((rel, full_site, direct_variants, called_mutant_syms, site_words))
-                fn_match = _FN_DEF.search(site_masked)
-                if fn_match:
-                    self._cfg_helper_fns[(rel, fn_match.group(1))] = (
-                        full_site,
-                        called_mutant_syms,
-                        site_words,
-                    )
+        for src_root in RUNTIME_SRCS:
+            for rel in self.source.list_rs_files(src_root):
+                if rel == MUTANT_SOURCE:
+                    continue
+                file_text = self.source.read_text(rel)
+                if file_text is None or "mutants" not in file_text:
+                    continue
+                file_masked = mask_rust(file_text)
+                for _, _, full_site, site_masked in _extract_cfg_mutants_sites(file_text, file_masked):
+                    # Reject `use ... mutant ...` / aliased Mutant imports inside gated sites (fail closed),
+                    # except the single crate-root re-export `pub use mqttiumd_wire::mutant;`.
+                    if _USE_MUTANT_RE.search(site_masked) and not _PURE_REEXPORT_MUTANT_RE.search(site_masked):
+                        self._core_valid = False
+                        return
+                    direct_variants = set(_DIRECT_VARIANT_RE.findall(site_masked))
+                    called_mutant_syms = set(_MUTANT_CALL_RE.findall(site_masked)) - {"Mutant"}
+                    site_words = set(_WORD_RE.findall(site_masked))
+                    # Any direct Mutant::X must name a known variant; any bare `Mutant` reference
+                    # without `Mutant::Known` or `mod mutant;` fails closed.
+                    if not direct_variants.issubset(known_variants):
+                        self._core_valid = False
+                        return
+                    if not called_mutant_syms.issubset(known_mutant_syms):
+                        self._core_valid = False
+                        return
+                    if "Mutant" in site_words and not direct_variants and not _MOD_MUTANT_PLUMBING_RE.search(site_masked):
+                        self._core_valid = False
+                        return
+                    self._cfg_sites.append((rel, full_site, direct_variants, called_mutant_syms, site_words))
+                    fn_match = _FN_DEF.search(site_masked)
+                    if fn_match:
+                        self._cfg_helper_fns[(rel, fn_match.group(1))] = (
+                            full_site,
+                            called_mutant_syms,
+                            site_words,
+                        )
 
         self._core_valid = True
 

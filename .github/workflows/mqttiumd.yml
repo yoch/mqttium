@@ -537,19 +537,19 @@ jobs:
       # The receipts and raw transcripts are kept as an artifact.
       - name: The runtime mutants build is lint-clean
         run: >-
-          cargo clippy -p mqttiumd --all-targets --features mutants --locked
+          cargo clippy -p mqttiumd -p mqttiumd-wire --all-targets --features mutants --locked
           --target-dir target-runtime-mutants -- -D warnings
       # Every test program of the product, in the two builds that the gate
       # below plays, each in the directory where the gate looks for it: at once
       # here, where the gate would build them one by one.
       - name: Build the witnesses, on the product and on the mutants build
         run: |
-          cargo test -p mqttiumd --locked --no-run
-          cargo test -p mqttiumd --features mutants --locked --target-dir target-runtime-mutants --no-run
+          cargo test -p mqttiumd -p mqttiumd-wire --locked --no-run
+          cargo test -p mqttiumd -p mqttiumd-wire --features mutants --locked --target-dir target-runtime-mutants --no-run
       - name: The table of the runtime mutants is well formed
         run: |
           set -o pipefail
-          cargo test -p mqttiumd --lib --features mutants --locked --target-dir target-runtime-mutants -- --exact \
+          cargo test -p mqttiumd-wire --lib --features mutants --locked --target-dir target-runtime-mutants -- --exact \
             mutant::tests::every_mutant_has_a_distinct_name_that_finds_it \
             mutant::tests::every_property_a_mutant_inserts_is_well_formed \
             2>&1 | tee "$RUNNER_TEMP/mutant-table.log"

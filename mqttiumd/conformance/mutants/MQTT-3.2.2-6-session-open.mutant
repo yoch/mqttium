@@ -1,7 +1,7 @@
-diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 index a1f9d8da..8452b746 100644
---- a/mqttiumd/crates/mqttiumd/src/codec.rs
-+++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+--- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 @@ -1286,7 +1286,9 @@ pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Erro
          return Err(protocol("InvalidConnackRefusal"));
      }

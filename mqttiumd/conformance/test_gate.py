@@ -400,7 +400,7 @@ class Verdicts(unittest.TestCase):
 
     def test_a_mutant_touches_product_source_only(self):
         patch = "--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-a\n+b\n"
-        self.assertEqual(run.check_mutant(patch.format("mqttiumd/crates/mqttiumd/src/codec.rs")), [])
+        self.assertEqual(run.check_mutant(patch.format("mqttiumd/crates/mqttiumd-wire/src/codec.rs")), [])
         for path in ("mqttiumd/crates/mqttiumd-core/src/owner/tests.rs", "mqttiumd/crates/mqttiumd/tests/x.rs",
                      "mqttiumd/conformance/run.py", "mqttiumd/crates/mqttiumd/src/runtime_tests.rs"):
             self.assertTrue(run.check_mutant(patch.format(path)), path)
@@ -505,7 +505,7 @@ class Checker(unittest.TestCase):
 
     def test_a_stale_or_missing_receipt_is_refused(self):
         directory = self.receipt_dir()
-        codec = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
+        codec = self.root / "mqttiumd/crates/mqttiumd-wire/src/codec.rs"
         codec.write_text("fn x() { changed() }\n")
         self.assertTrue(any("uncommitted changes" in e for e in self.errors(directory)))
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "product changed")
@@ -695,7 +695,7 @@ class Checker(unittest.TestCase):
         pw_path.write_text(saved_pw, encoding="utf-8")
 
         # 4. Editing production code outside #[cfg(test)] mod tests in codec.rs does NOT demote codec claims.
-        codec_path = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
+        codec_path = self.root / "mqttiumd/crates/mqttiumd-wire/src/codec.rs"
         saved_codec = codec_path.read_text(encoding="utf-8")
         codec_path.write_text(saved_codec.replace("if flags & 0x40 != 0 {", "if flags & 0x40 != 0x0 {", 1), encoding="utf-8")
         self.assertEqual(self.errors(), [])
@@ -733,7 +733,7 @@ class Checker(unittest.TestCase):
 
         # 7. Editing mutant::with_alias (callee of codec.rs:2697) demotes publish-alias-zero,
         #    and editing shared selection logic (`active`) demotes runtime mutants.
-        mut_path = self.root / "mqttiumd/crates/mqttiumd/src/mutant.rs"
+        mut_path = self.root / "mqttiumd/crates/mqttiumd-wire/src/mutant.rs"
         saved_mut = mut_path.read_text(encoding="utf-8")
         self.assertIn("pub fn with_alias(", saved_mut)
         mut_path.write_text(
@@ -888,7 +888,7 @@ class Checker(unittest.TestCase):
 
         # 1. Changing VARIABLE (after backslash-newline at mutant.rs:21) or adding an
         #    arch cfg attribute above with_alias in mutant.rs demotes publish-alias-zero.
-        mut_path = self.root / "mqttiumd/crates/mqttiumd/src/mutant.rs"
+        mut_path = self.root / "mqttiumd/crates/mqttiumd-wire/src/mutant.rs"
         saved_mut = mut_path.read_text(encoding="utf-8")
         alias_c = next(c for c in self.claims if c["mutant"] == {"runtime": "publish-alias-zero"})
         orig_m = review_hashes.DigestIndex(self.root).mutant_digest(alias_c)
@@ -971,7 +971,9 @@ class Checker(unittest.TestCase):
             self.assertNotEqual(review_hashes.DigestIndex(scratch).witness_digest(nc), nd0)
 
             # No-space #[cfg(feature="mutants")] + local gated helper caller edge.
-            (src_dir / "mutant.rs").write_text(
+            wire_src = scratch / "mqttiumd/crates/mqttiumd-wire/src"
+            wire_src.mkdir(parents=True)
+            (wire_src / "mutant.rs").write_text(
                 'pub const VARIABLE: &str = "V";\n'
                 'macro_rules! mutants { ($($v:ident => $n:literal, $d:literal;)*) => { pub enum Mutant { $($v,)* } } }\n'
                 'mutants! { Foo => "foo", "d"; }\n'
@@ -1017,7 +1019,7 @@ class Checker(unittest.TestCase):
         ww_path.write_text(saved_ww, encoding="utf-8")
 
         # 2. Wrapping codec.rs:2693 in `if packet.is_some()` changes publish-alias-zero digest.
-        codec_path = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
+        codec_path = self.root / "mqttiumd/crates/mqttiumd-wire/src/codec.rs"
         saved_codec = codec_path.read_text(encoding="utf-8")
         m0 = review_hashes.DigestIndex(self.root).mutant_digest(c2)
         anchor = '    #[cfg(feature = "mutants")]\n    if version == Version::V5'
@@ -1175,7 +1177,7 @@ class Checker(unittest.TestCase):
         #      `pub(in ...)` qualifier, and equal-length same-mtime cache.
         scratch = Path(tempfile.mkdtemp())
         try:
-            src_dir = scratch / "mqttiumd/crates/mqttiumd/src"
+            src_dir = scratch / "mqttiumd/crates/mqttiumd-wire/src"
             src_dir.mkdir(parents=True)
             mutant_rs = src_dir / "mutant.rs"
             mutant_v1 = (
@@ -1411,7 +1413,7 @@ class Checker(unittest.TestCase):
 
             # 7. Commented `else`: `if pred() { ... } /* comment */ else { #[cfg(feature = "mutants")] ... }`
             #    still binds `pred()`.
-            msrc = scratch / "mqttiumd/crates/mqttiumd/src"
+            msrc = scratch / "mqttiumd/crates/mqttiumd-wire/src"
             msrc.mkdir(parents=True)
             (msrc / "mutant.rs").write_text(
                 'pub const VARIABLE: &str = "V";\n'
@@ -1637,7 +1639,7 @@ class Checker(unittest.TestCase):
 
             # 7. `if let Packet::Publish { qos: 1, .. } = packet { ... } else { ... }`
             #    binds the struct pattern (`qos: 1`) in the controlling condition.
-            msrc = scratch / "mqttiumd/crates/mqttiumd/src"
+            msrc = scratch / "mqttiumd/crates/mqttiumd-wire/src"
             msrc.mkdir(parents=True)
             (msrc / "mutant.rs").write_text(
                 'pub const VARIABLE: &str = "V";\n'

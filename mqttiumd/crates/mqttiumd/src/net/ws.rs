@@ -8,9 +8,6 @@
 //! that is no data is not a packet: a Ping does not keep a silent client
 //! (MQTT-3.1.2-22).
 
-mod frame;
-mod handshake;
-
 use super::framing::{Ending, Framing, ending_turn};
 use super::{
     COALESCE_BYTES, ConnCore, FrameBytes, FrameObservation, READ_BUFFER, ScratchSource,
@@ -18,14 +15,53 @@ use super::{
 };
 use crate::codec;
 use crate::config::WebSocket;
-pub(super) use frame::HEADER_BYTES;
-use frame::{Control, Event, Header, Reader};
-use handshake::Request;
+pub(super) use mqttiumd_wire::ws::frame::HEADER_BYTES;
+use mqttiumd_wire::ws::frame::{Control, Event, Header, Reader};
+use mqttiumd_wire::ws::handshake::Request;
 use std::ops::Range;
 use std::sync::Arc;
 
 #[cfg(test)]
-pub(crate) use {frame::tests::frame as client_frame, handshake::tests::EXAMPLE as REQUEST};
+mod test_fixture {
+    const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+    const MASK: u8 = 0x80;
+
+    pub(crate) const EXAMPLE: &str = "GET /chat HTTP/1.1\r\n\
+         Host: server.example.com\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Origin: http://example.com\r\n\
+         Sec-WebSocket-Protocol: mqtt\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n";
+
+    pub(crate) const ANSWER: &str = "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+         Sec-WebSocket-Protocol: mqtt\r\n\r\n";
+
+    pub(crate) fn frame(first: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![first];
+        match payload.len() {
+            length @ 0..126 => frame.push(MASK | length as u8),
+            length @ 126..65_536 => {
+                frame.push(MASK | 126);
+                frame.extend((length as u16).to_be_bytes());
+            }
+            length => {
+                frame.push(MASK | 127);
+                frame.extend((length as u64).to_be_bytes());
+            }
+        }
+        frame.extend(KEY);
+        frame.extend((0..).zip(payload).map(|(i, byte)| byte ^ KEY[i % 4]));
+        frame
+    }
+}
+
+#[cfg(test)]
+pub(crate) use {test_fixture::EXAMPLE as REQUEST, test_fixture::frame as client_frame};
 
 /// The status of a Close that ends a connection as MQTT ends it.
 const NORMAL: u16 = 1000;

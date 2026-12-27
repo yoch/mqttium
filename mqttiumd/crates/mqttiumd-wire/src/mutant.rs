@@ -723,8 +723,8 @@ pub fn control_frame(version: Version, frame: OutboundFrame) -> Option<Vec<u8>> 
 pub fn after_size_check(
     version: Version,
     frame: OutboundFrame,
-    bytes: crate::net::FrameBytes,
-) -> crate::net::FrameBytes {
+    bytes: crate::FrameBytes,
+) -> crate::FrameBytes {
     if version != Version::V5 {
         return bytes;
     }
@@ -749,7 +749,7 @@ pub fn after_size_check(
         out[1] += 1;
     }
     if insert_property(mutants, &mut out, properties) {
-        crate::net::FrameBytes::from(out)
+        crate::FrameBytes::from(out)
     } else {
         bytes
     }
@@ -973,7 +973,7 @@ pub fn outgoing_user_properties(given: &UserProperties) -> UserProperties {
 }
 
 /// Replaces the last byte written with '_' under `mutant`.
-pub fn alter_last(header: &mut crate::net::FrameBytes, mutant: Mutant) {
+pub fn alter_last(header: &mut crate::FrameBytes, mutant: Mutant) {
     if active(mutant) {
         let at = header.len() - 1;
         header[at] = b'_';
@@ -1402,7 +1402,7 @@ fn read_varint(bytes: &[u8]) -> (usize, usize) {
 /// The MQTT 5 PUBLISH header `header` with a Topic Alias property first
 /// in its property list; the topic name stays.
 pub fn with_alias(
-    header: &crate::net::FrameBytes,
+    header: &crate::FrameBytes,
     alias: u16,
     topic_len: usize,
     has_packet_id: bool,
@@ -1427,7 +1427,7 @@ pub fn with_alias(
     let grown = out.len() - old.len();
     EncodedSegments {
         total_len: out.len() + payload.len(),
-        header: crate::net::FrameBytes::from(out),
+        header: crate::FrameBytes::from(out),
         payload: (!payload.is_empty()).then(|| payload.clone()),
         expiry_value_offset: expiry_value_offset.map(|at| at + grown),
     }

@@ -5,7 +5,11 @@
 //! runtime, sockets, stores, and clocks.
 #![forbid(unsafe_code)]
 
+pub mod codec;
 pub mod frame_bytes;
+#[cfg(feature = "mutants")]
+pub mod mutant;
+pub mod ws;
 
 pub use frame_bytes::{FrameBytes, INLINE_FRAME_CAP};
 

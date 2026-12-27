@@ -7,13 +7,13 @@ const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// A request that has not arrived whole. It holds what has come of it: a
 /// header that announces a length takes no memory.
 #[derive(Default)]
-pub(crate) struct Request {
+pub struct Request {
     head: Vec<u8>,
 }
 
 /// A request that opens the connection.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Granted {
+pub struct Granted {
     /// How many of the bytes given last belong to the request. A client waits
     /// for the answer before it sends more (RFC 6455, section 4.1). One that
     /// does not is not refused, for that would depend on how its bytes were
@@ -25,7 +25,7 @@ pub(crate) struct Granted {
 
 /// Why a request does not open the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     /// Not an HTTP request, or one with a body.
     Malformed,
     /// An HTTP request that does not ask for a WebSocket connection as
@@ -45,7 +45,7 @@ pub(crate) enum Refusal {
 
 impl Refusal {
     /// The reason that the end of the connection is given.
-    pub(crate) fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Self::Malformed => "ws_malformed_request",
             Self::NotWebSocket => "ws_not_requested",
@@ -59,7 +59,7 @@ impl Refusal {
     }
 
     /// The whole answer, after which the connection closes.
-    pub(crate) fn answer(self) -> &'static str {
+    pub fn answer(self) -> &'static str {
         match self {
             Self::Malformed | Self::NotWebSocket => {
                 "HTTP/1.1 400 Bad Request\r\n\
@@ -107,7 +107,7 @@ impl Refusal {
 
 impl Request {
     /// The memory of what has come of it.
-    pub(crate) fn holds(&self) -> usize {
+    pub fn holds(&self) -> usize {
         self.head.capacity()
     }
 
@@ -117,7 +117,7 @@ impl Request {
     ///
     /// A byte that no request holds ends it at once: a client that speaks
     /// MQTT or TLS to this listener does not wait for an answer to the rest.
-    pub(crate) fn read(
+    pub fn read(
         &mut self,
         bytes: &[u8],
         limit: usize,

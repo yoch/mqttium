@@ -8,8 +8,7 @@ use super::super::tests::{Driver, reading, timed_frame};
 use super::super::tls::tests::{Pki, client, pki, socket_pair};
 use super::super::*;
 use super::HEADER_BYTES;
-use super::frame::tests::frame;
-use super::handshake::tests::{ANSWER, EXAMPLE};
+use super::test_fixture::{ANSWER, EXAMPLE, frame};
 use super::tests::{
     BINARY, CLOSE, PATIENCE, PING, PONG, cut, frames, in_frames, packet, settings, write,
 };

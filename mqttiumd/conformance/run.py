@@ -9,7 +9,7 @@ A claim of `claims.json` is keyed (version, statement, witness, assertion).
 Its mutant is one of two kinds:
 
 - `{"runtime": NAME}`: a named deviation of the runtime crate, compiled in
-  by the test-only feature `mutants` (`crates/mqttiumd/src/mutant.rs`) and
+  by the test-only feature `mutants` (`crates/mqttiumd-wire/src/mutant.rs`) and
   selected when the process starts with `MQTTIUMD_MUTANT=NAME`. One build of
   the product and one build with the feature serve every such claim.
 - `{"diff": PATH}`: a product-only patch (`mutants/*.mutant`), applied in a
@@ -73,7 +73,7 @@ COMPAT = MQ / "tests" / "compat"
 CLAIMS = HERE / "claims.json"
 CLAIMS_SCHEMA = "mqttiumd-conformance-claims/3"
 SCHEMA = "mqttiumd-conformance-receipt/2"
-MUTANT_SOURCE = "mqttiumd/crates/mqttiumd/src/mutant.rs"
+MUTANT_SOURCE = "mqttiumd/crates/mqttiumd-wire/src/mutant.rs"
 REACHED = "mqttiumd mutant reached: "
 # What a diff mutant may change: product source of the broker's crates,
 # never a test module, an integration test, a witness or the gate itself.

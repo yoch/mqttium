@@ -3,7 +3,7 @@
 
 pub mod auth;
 pub mod capacities;
-pub mod codec;
+pub use mqttiumd_wire::codec;
 pub mod config;
 mod connection_limit;
 pub mod console;
@@ -15,7 +15,7 @@ pub(crate) mod gaps;
 pub(crate) mod model_trace;
 pub(crate) mod mono;
 #[cfg(feature = "mutants")]
-pub mod mutant;
+pub use mqttiumd_wire::mutant;
 pub mod net;
 pub mod policy_transition;
 pub mod privileges;

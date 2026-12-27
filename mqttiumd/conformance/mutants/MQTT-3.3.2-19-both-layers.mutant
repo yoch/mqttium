@@ -15,10 +15,10 @@ index 231c6341..77a01e22 100644
          if let Some(value) = &self.response_topic
              && !valid_response_topic(value.as_slice())
          {
-diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 index b479b14e..6122592a 100644
---- a/mqttiumd/crates/mqttiumd/src/codec.rs
-+++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+--- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 @@ -449,6 +449,9 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error>
              }
              Property::Other

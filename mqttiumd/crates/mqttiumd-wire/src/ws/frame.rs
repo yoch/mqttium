@@ -26,7 +26,7 @@ const LENGTH_64: u8 = 127;
 
 /// Why the frames of a client end its connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fault {
+pub enum Fault {
     /// A text frame: MQTT is in binary frames only (MQTT-6.0.0-1).
     Text,
     /// A client masks every frame.
@@ -39,7 +39,7 @@ pub(crate) enum Fault {
 
 impl Fault {
     /// The reason that the end of the connection is given.
-    pub(crate) fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Self::Text => "ws_text_frame",
             Self::Unmasked => "ws_unmasked_frame",
@@ -49,7 +49,7 @@ impl Fault {
     }
 
     /// The status of the Close frame that answers it.
-    pub(crate) fn status(self) -> u16 {
+    pub fn status(self) -> u16 {
         match self {
             Self::Text => 1003,
             Self::Unmasked | Self::Length | Self::Protocol => 1002,
@@ -59,7 +59,7 @@ impl Fault {
 
 /// What the bytes of a client hold.
 #[derive(Debug)]
-pub(crate) enum Event {
+pub enum Event {
     /// Nothing to hand over, and no bytes are left.
     More,
     /// The last bytes taken, as many as this, are data: unmasked, where they
@@ -74,7 +74,7 @@ pub(crate) enum Event {
 
 /// The frames of a client, whatever the cuts between its bytes.
 #[derive(Default)]
-pub(crate) struct Reader {
+pub struct Reader {
     /// The header of the frame that begins, then of the one in progress.
     header: [u8; 14],
     /// The bytes of the header that have come; none from its last one on.
@@ -92,7 +92,7 @@ pub(crate) struct Reader {
 impl Reader {
     /// Reads `bytes` up to the first event, and gives how many it took. After
     /// a fault or a Close, the reader is of no more use.
-    pub(crate) fn read(&mut self, bytes: &mut [u8]) -> Result<(usize, Event), Fault> {
+    pub fn read(&mut self, bytes: &mut [u8]) -> Result<(usize, Event), Fault> {
         let mut taken = 0;
         while taken < bytes.len() {
             if self.left == 0 {
@@ -135,7 +135,7 @@ impl Reader {
     /// How many of the next `most` bytes are data of the frame in progress.
     /// They may be read from the socket straight to where they go, and
     /// unmasked there.
-    pub(crate) fn data_ahead(&self, most: usize) -> usize {
+    pub fn data_ahead(&self, most: usize) -> usize {
         match self.opcode() {
             PING | PONG | CLOSE => 0,
             _ => self.of_payload(most),
@@ -143,7 +143,7 @@ impl Reader {
     }
 
     /// Unmasks the next `bytes` of the payload, where they stand.
-    pub(crate) fn unmask(&mut self, bytes: &mut [u8]) {
+    pub fn unmask(&mut self, bytes: &mut [u8]) {
         let mask = u64::from(u32::from_ne_bytes(self.mask)) * 0x1_0000_0001;
         let (words, rest) = bytes.as_chunks_mut::<8>();
         for word in words {
@@ -158,7 +158,7 @@ impl Reader {
 
     /// The last `count` bytes unmasked, all of one frame, will come again as
     /// the client sent them.
-    pub(crate) fn come_again(&mut self, count: usize) {
+    pub fn come_again(&mut self, count: usize) {
         self.mask.rotate_right(count % 4);
         self.left += count as u64;
     }
@@ -247,7 +247,7 @@ impl Reader {
 
 /// A Pong or a Close of the server, as it goes out.
 #[derive(Debug)]
-pub(crate) struct Control([u8; 2 + SHORT]);
+pub struct Control([u8; 2 + SHORT]);
 
 impl Control {
     fn new(opcode: u8) -> Box<Self> {
@@ -257,13 +257,13 @@ impl Control {
     }
 
     /// The Close that ends a connection with this `status`.
-    pub(crate) fn close(status: u16) -> Box<Self> {
+    pub fn close(status: u16) -> Box<Self> {
         let mut close = Self::new(CLOSE);
         close.push(&status.to_be_bytes());
         close
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.0[..self.end()]
     }
 
@@ -302,14 +302,14 @@ fn may_close(status: u16) -> bool {
 }
 
 /// The longest header of a frame of the server.
-pub(crate) const HEADER_BYTES: usize = 10;
+pub const HEADER_BYTES: usize = 10;
 
 /// The header of a binary frame of the server, which masks nothing: its
 /// payload follows as it is.
-pub(crate) struct Header([u8; HEADER_BYTES]);
+pub struct Header([u8; HEADER_BYTES]);
 
 impl Header {
-    pub(crate) fn binary(length: usize) -> Self {
+    pub fn binary(length: usize) -> Self {
         let mut bytes = [0; HEADER_BYTES];
         bytes[0] = FIN | BINARY;
         #[cfg(feature = "mutants")]
@@ -328,7 +328,7 @@ impl Header {
         Self(bytes)
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         let end = match self.0[1] {
             LENGTH_16 => 4,
             LENGTH_64 => HEADER_BYTES,

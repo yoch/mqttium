@@ -26,10 +26,10 @@ index 0648c1ba2..6401019ad 100644
          .map_err(|_| IMPOSSIBLE)
  }
  
-diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 index b96433736..6772bb28d 100644
---- a/mqttiumd/crates/mqttiumd/src/codec.rs
-+++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+--- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 @@ -3171,7 +3171,8 @@ pub(crate) fn legacy_live_retain_kept() -> bool {
      }
      #[cfg(not(feature = "mutants"))]

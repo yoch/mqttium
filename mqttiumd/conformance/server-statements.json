@@ -20,7 +20,7 @@
             "assertion": "surrogate-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           }
         ],
@@ -40,7 +40,7 @@
             "assertion": "nul-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           },
           {
@@ -64,7 +64,7 @@
             "assertion": "leading-bom-kept"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_bom_is_preserved_and_unsupported_tails_are_validated"
           }
         ],
@@ -89,7 +89,7 @@
             "assertion": "noncanonical-remaining-length-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "remaining_length_is_canonical_and_at_most_four_bytes"
           },
           {
@@ -97,7 +97,7 @@
             "test": "noncanonical_header_is_a_malformed_packet_not_clean_eof"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "expiry_overhead_counts_remaining_length_boundary_growth"
           }
         ],
@@ -119,7 +119,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_user_property_is_refused`): a SUBSCRIBE whose User Property has FF in its value, then in its name, is refused (DISCONNECT with an error reason or a close), not answered by a SUBACK (`user-property-utf8`). Runtime mutant `user-property-utf8-unchecked`. (`codec::property`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:property) Both strings of a User Property are read with `Cursor::string`; no test sends an invalid one."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_user_property_is_refused`): a SUBSCRIBE whose User Property has FF in its value, then in its name, is refused (DISCONNECT with an error reason or a close), not answered by a SUBACK (`user-property-utf8`). Runtime mutant `user-property-utf8-unchecked`. (`codec::property`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:property) Both strings of a User Property are read with `Cursor::string`; no test sends an invalid one."
       },
       {
         "id": "MQTT-2.1.3-1",
@@ -133,11 +133,11 @@
             "assertion": "written-flags"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
           }
         ],
@@ -157,7 +157,7 @@
             "assertion": "qos0-no-identifier"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           }
         ],
@@ -243,7 +243,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::suback_and_unsuback_carry_the_identifier_of_their_request`): an UNSUBSCRIBE of identifier 0x4321 is answered by an UNSUBACK of identifier 0x4321; the SUBACK half of the same witness is the claim of MQTT-3.8.4-2 (`unsuback-identifier`). Runtime mutant `unsuback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet, mqttiumd/crates/mqttiumd/src/codec.rs:encode) The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::suback_and_unsuback_carry_the_identifier_of_their_request`): an UNSUBSCRIBE of identifier 0x4321 is answered by an UNSUBACK of identifier 0x4321; the SUBACK half of the same witness is the claim of MQTT-3.8.4-2 (`unsuback-identifier`). Runtime mutant `unsuback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet, mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode) The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
       },
       {
         "id": "MQTT-2.2.2-1",
@@ -252,16 +252,16 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "a_packet_without_properties_writes_a_zero_property_length",
             "assertion": "zero-property-length"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "valid_subscription_options_reach_the_core_without_loss"
           }
         ],
@@ -307,7 +307,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_wrong_protocol_name_is_refused_then_closed`): a level-5 CONNECT named MQIsdp, mqtt or MQTTx gets no answer or CONNACK 0x84, and the connection is closed (`protocol-name-refused`). Runtime mutant `protocol-name-unchecked` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed: the connection is closed without a CONNACK. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_wrong_protocol_name_is_refused_then_closed`): a level-5 CONNECT named MQIsdp, mqtt or MQTTx gets no answer or CONNACK 0x84, and the connection is closed (`protocol-name-refused`). Runtime mutant `protocol-name-unchecked` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) Any other protocol name is malformed: the connection is closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-2",
@@ -347,7 +347,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_connect_with_the_reserved_flag_is_refused_then_closed`): a level-5 CONNECT with the reserved flag set gets no success CONNACK and is closed (`reserved-flag-refused`). Runtime mutant `connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_connect_with_the_reserved_flag_is_refused_then_closed`): a level-5 CONNECT with the reserved flag set gets no success CONNACK and is closed (`reserved-flag-refused`). Runtime mutant `connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-4",
@@ -497,7 +497,7 @@
             "assertion": "will-payload-required"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_bom_is_preserved_and_unsupported_tails_are_validated"
           }
         ],
@@ -546,7 +546,7 @@
             "assertion": "v5-will-qos-without-flag-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           }
         ],
@@ -569,11 +569,11 @@
             "test": "a_qos2_will_survives_a_restart_before_its_delivery"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_profile_refusals_do_not_accept_ignored_properties"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "reserved_will_qos_is_a_malformed_packet"
           }
         ],
@@ -592,7 +592,7 @@
             "assertion": "v5-will-retain-without-flag-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           }
         ],
@@ -632,7 +632,7 @@
             "test": "both_stores_keep_retained_will_after_source_and_delivery_cleanup"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "supported_will_preserves_owned_bytes_and_redacts_debug"
           }
         ],
@@ -654,7 +654,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_user_name_without_its_flag_is_refused_then_closed`): a CONNECT with User Name Flag 0 followed by a User Name string gets no success CONNACK and is closed (`user-name-absent`). Runtime mutant `user-name-without-flag-read` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_user_name_without_its_flag_is_refused_then_closed`): a CONNECT with User Name Flag 0 followed by a User Name string gets no success CONNACK and is closed (`user-name-absent`). Runtime mutant `user-name-without-flag-read` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-17",
@@ -671,7 +671,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
         ],
         "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_user_name_is_read`: on a listener that admits anonymous clients and has no password file, an MQTT 5 CONNECT with the User Name Flag clear is admitted (the guard); the same CONNECT with only the User Name Flag set, its payload ending where the User Name should be, is closed, after at most a CONNACK of reason 0x80 or above, read passively (`user-name-read`). The test then checks that a present User Name is the one a password-file listener judges. Runtime mutant `user-name-flag-ignored` (`codec::connect_user_name`) reads no User Name and admits the CONNECT."
       },
@@ -689,7 +689,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_password_without_its_flag_is_refused_then_closed`): a CONNECT with Password Flag 0 followed by a Password (binary, not UTF-8) gets no success CONNACK and is closed (`password-absent`). Runtime mutant `password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_password_without_its_flag_is_refused_then_closed`): a CONNECT with Password Flag 0 followed by a Password (binary, not UTF-8) gets no success CONNACK and is closed (`password-absent`). Runtime mutant `password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-19",
@@ -706,7 +706,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
         ],
         "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_password_is_read`: on a listener that admits anonymous clients and has no password file, an MQTT 5 CONNECT with a User Name and the Password Flag clear is admitted (the guard); the same CONNECT with the Password Flag set, its payload ending where the Password should be, is closed, after at most a CONNACK of reason 0x80 or above, read passively (`password-read`). The test then checks that a present Password is the one a password-file listener judges. Runtime mutant `password-flag-ignored` (`codec::connect_password`) reads no Password and admits the CONNECT."
       },
@@ -819,7 +819,7 @@
             "test": "a_delivery_over_the_subscribers_maximum_packet_size_is_discarded_and_the_session_stays_usable"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "a_tiny_nonzero_peer_limit_is_retained_for_the_writer"
           }
         ],
@@ -870,11 +870,11 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
@@ -892,11 +892,11 @@
             "assertion": "no-alias-without-maximum"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
@@ -926,15 +926,15 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "puback_encodes_only_reasons_valid_for_its_packet_role"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "the_profile_connect_accepts_expiry_and_applies_common_limits"
           }
         ],
@@ -1009,11 +1009,11 @@
             "assertion": "allowed-id-accepted-v5"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "supported_will_preserves_owned_bytes_and_redacts_debug"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "a_tiny_nonzero_peer_limit_is_retained_for_the_writer"
           },
           {
@@ -1071,7 +1071,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Mutant site added in Lot 17, awaiting review: the refusal of the empty ClientID is now decided after the decoding (`codec::check_client_id`, `Runtime::connect_refused`), where `client-id-refusal-kept-open` now has a site too. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_empty_client_id_is_refused_then_closed`): an empty ClientID gets CONNACK 0x85 (guard) and the connection is then closed (`client-id-refused-closed`). Runtime mutant `client-id-refusal-kept-open`. Not exercised: a ClientID above the profile's 1,024 bytes is refused with 0x95 (Packet too large); the closing is the same path. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) An empty ClientID gets CONNACK 0x85 and one above 1,024 bytes CONNACK 0x95, then the connection is closed. The MQTT 5 bytes for these two causes are not asserted."
+        "note": "Mutant site added in Lot 17, awaiting review: the refusal of the empty ClientID is now decided after the decoding (`codec::check_client_id`, `Runtime::connect_refused`), where `client-id-refusal-kept-open` now has a site too. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_empty_client_id_is_refused_then_closed`): an empty ClientID gets CONNACK 0x85 (guard) and the connection is then closed (`client-id-refused-closed`). Runtime mutant `client-id-refusal-kept-open`. Not exercised: a ClientID above the profile's 1,024 bytes is refused with 0x95 (Packet too large); the closing is the same path. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) An empty ClientID gets CONNACK 0x85 and one above 1,024 bytes CONNACK 0x95, then the connection is closed. The MQTT 5 bytes for these two causes are not asserted."
       },
       {
         "id": "MQTT-3.1.3-9",
@@ -1080,7 +1080,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
         ],
         "note": "A non-zero Will Delay Interval is refused with CONNACK 0x83 (`will_profile_refusals_do_not_accept_ignored_properties`), so no delayed Will exists to withhold."
       },
@@ -1091,7 +1091,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
         ],
         "note": "A Will carrying a User Property, or any property other than a zero Will Delay Interval, is refused with CONNACK 0x83."
       },
@@ -1109,7 +1109,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_ill_formed_utf8_will_topic_is_refused_then_closed`): a valid Will Topic is accepted (guard); the Will Topic w/FF gets no success CONNACK and the connection is closed (`will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_ill_formed_utf8_will_topic_is_refused_then_closed`): a valid Will Topic is accepted (guard); the Will Topic w/FF gets no success CONNACK and the connection is closed (`will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
       },
       {
         "id": "MQTT-3.1.3-12",
@@ -1126,7 +1126,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
         ],
         "note": "Witnessed on the wire by `credentials_wire.rs::an_ill_formed_user_name_is_refused`: on a listener with `allow_anonymous true` and no password file, a User Name holding C0 AF or ED A0 80 makes the MQTT 5 CONNECT malformed (CONNACK 0x81 or the close, never an admission), a well-formed one is admitted (the guard) (`user-name-utf8-refused`). Runtime mutant `user-name-utf8-unchecked` (`codec::connect_user_name`) reads it as Binary Data: the client is admitted anonymously."
       },
@@ -1142,15 +1142,15 @@
             "assertion": "malformed-connect-closed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "profile_refusals_differ_from_malformed_or_contradictory_properties"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           },
           {
@@ -1329,16 +1329,16 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "a_connack_sets_only_the_session_present_flag",
             "assertion": "connack-flags"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "session_refusal_never_invents_a_session_or_a_success_reason"
           }
         ],
@@ -1431,11 +1431,11 @@
             "assertion": "refusal-at-session-open-session-present-0"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "session_refusal_never_invents_a_session_or_a_success_reason"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "a_refusal_never_sends_a_reason_from_the_wrong_packet_role"
           }
         ],
@@ -1475,16 +1475,16 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "every_connack_refusal_carries_a_connect_reason_code",
             "assertion": "connack-reason"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "a_refusal_never_sends_a_reason_from_the_wrong_packet_role"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "session_refusal_never_invents_a_session_or_a_success_reason"
           }
         ],
@@ -1524,7 +1524,7 @@
         "evidence": [],
         "note": "Its condition cannot arise: the broker accepts every Will QoS a CONNECT can carry, 0, 1 and 2 (record 0080; MQTT-3.1.2-12), and Will QoS 3 is a Malformed Packet, not a QoS beyond the capabilities. Previous note: Will QoS 2 was beyond the profile and refused with CONNACK 0x9B then closed (claims `will-qos-refused` and `will-qos-not-supported`, runtime mutants `will-qos2-accepted` and `will-qos-reason-unspecific`, retired with that refusal).",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:check_will"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:check_will"
         ]
       },
       {
@@ -1662,7 +1662,7 @@
             "test": "resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
@@ -1682,7 +1682,7 @@
             "assertion": "qos0-dup-0"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           },
           {
@@ -1724,7 +1724,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_publish_with_qos_bits_11_is_refused`): after a valid QoS 1 PUBLISH is acknowledged (guard), the same PUBLISH with QoS bits 11 gets a DISCONNECT with an error reason or a close, not a PUBACK (`qos3-refused`). Runtime mutant `publish-qos3-read-as-1`. (`codec::flags` and `codec::publish`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) QoS 3 is `InvalidQos` in the header parser: the connection is answered with DISCONNECT 0x81 and closed. The test of that answer sends the DUP flag at QoS 0, not QoS 3."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_publish_with_qos_bits_11_is_refused`): after a valid QoS 1 PUBLISH is acknowledged (guard), the same PUBLISH with QoS bits 11 gets a DISCONNECT with an error reason or a close, not a PUBACK (`qos3-refused`). Runtime mutant `publish-qos3-read-as-1`. (`codec::flags` and `codec::publish`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags) QoS 3 is `InvalidQos` in the header parser: the connection is answered with DISCONNECT 0x81 and closed. The test of that answer sends the DUP flag at QoS 0, not QoS 3."
       },
       {
         "id": "MQTT-3.3.1-5",
@@ -1943,11 +1943,11 @@
             "assertion": "topic-name-utf8"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos1_publish_preserves_its_qos_identifier_and_dup_into_the_core"
           }
         ],
@@ -1967,7 +1967,7 @@
             "assertion": "hash-topic-name-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
@@ -2075,7 +2075,7 @@
             "test": "first_positive_progress_freezes_the_value_and_finishes_after_expiry"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "publication_expiry_encoding_keeps_zero_present_and_exposes_only_its_value"
           },
           {
@@ -2102,7 +2102,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:properties"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:properties"
         ],
         "note": "Not offered: Topic Alias Maximum is 0 and a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94, so no mapping exists to carry over."
       },
@@ -2117,11 +2117,11 @@
             "assertion": "alias-never-zero"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
@@ -2167,7 +2167,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:properties"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:properties"
         ],
         "note": "Not offered: the CONNACK announces Topic Alias Maximum 0, so there is no value to accept; a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94."
       },
@@ -2410,7 +2410,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"
         ],
         "note": "Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13)."
       },
@@ -2421,7 +2421,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"
         ],
         "note": "Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13)."
       },
@@ -2432,7 +2432,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"
         ],
         "note": "Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13)."
       },
@@ -2534,7 +2534,7 @@
             "assertion": "puback-reason-code"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "puback_encodes_only_reasons_valid_for_its_packet_role"
           },
           {
@@ -2593,16 +2593,16 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "every_pubrec_reason_is_a_pubrec_reason_code",
             "assertion": "pubrec-reasons"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "puback_encodes_only_reasons_valid_for_its_packet_role"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
           },
           {
@@ -2662,7 +2662,7 @@
             "assertion": "pubrel-flags-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           }
         ],
@@ -2684,7 +2684,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): the PUBREL answering a subscriber PUBREC has reason 0x00 (short form) or 0x92 (`pubrel-reason-code`). Runtime mutant `pubrel-reason-invalid`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker's PUBREL is always the two-byte form, reason 0x00 implied; its bytes are not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): the PUBREL answering a subscriber PUBREC has reason 0x00 (short form) or 0x92 (`pubrel-reason-code`). Runtime mutant `pubrel-reason-invalid`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode) The broker's PUBREL is always the two-byte form, reason 0x00 implied; its bytes are not asserted."
       },
       {
         "id": "MQTT-3.6.2-2",
@@ -2700,7 +2700,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a Reason String (`pubrel-reason-string-within-limit`). Runtime mutant `pubrel-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a Reason String (`pubrel-reason-string-within-limit`). Runtime mutant `pubrel-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
       },
       {
         "id": "MQTT-3.6.2-3",
@@ -2716,7 +2716,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a User Property (`pubrel-user-property-within-limit`). Runtime mutant `pubrel-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a User Property (`pubrel-user-property-within-limit`). Runtime mutant `pubrel-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
       },
       {
         "id": "MQTT-3.7.2-1",
@@ -2725,12 +2725,12 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "every_pubcomp_reason_is_a_pubcomp_reason_code",
             "assertion": "pubcomp-reasons"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "puback_encodes_only_reasons_valid_for_its_packet_role"
           },
           {
@@ -2756,7 +2756,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a Reason String (`pubcomp-reason-string-within-limit`). Runtime mutant `pubcomp-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a Reason String (`pubcomp-reason-string-within-limit`). Runtime mutant `pubcomp-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
       },
       {
         "id": "MQTT-3.7.2-3",
@@ -2772,7 +2772,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a User Property (`pubcomp-user-property-within-limit`). Runtime mutant `pubcomp-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a User Property (`pubcomp-user-property-within-limit`). Runtime mutant `pubcomp-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
       },
       {
         "id": "MQTT-3.8.1-1",
@@ -2788,7 +2788,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_with_flags_0011_is_refused`): the SUBSCRIBE answered by a SUBACK with flags 0010 (guard) is refused (DISCONNECT with an error reason or a close) with flags 0011 (`subscribe-flags-refused`). Runtime mutant `subscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for SUBSCRIBE."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_with_flags_0011_is_refused`): the SUBSCRIBE answered by a SUBACK with flags 0010 (guard) is refused (DISCONNECT with an error reason or a close) with flags 0011 (`subscribe-flags-refused`). Runtime mutant `subscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for SUBSCRIBE."
       },
       {
         "id": "MQTT-3.8.3-1",
@@ -2804,7 +2804,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_subscribe_filter_is_refused`): a SUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is refused (DISCONNECT with an error reason or a close); under the mutant the filter reaches the contract layer, which answers SUBACK 0x8F, not the Malformed Packet close of MQTT-1.5.4-1 (`subscribe-filter-utf8`). Runtime mutant `subscribe-filter-utf8-unchecked`. (`codec::subscribe`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_subscribe_filter_is_refused`): a SUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is refused (DISCONNECT with an error reason or a close); under the mutant the filter reaches the contract layer, which answers SUBACK 0x8F, not the Malformed Packet close of MQTT-1.5.4-1 (`subscribe-filter-utf8`). Runtime mutant `subscribe-filter-utf8-unchecked`. (`codec::subscribe`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.8.3-2",
@@ -2820,7 +2820,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_without_a_filter_is_refused`): a SUBSCRIBE without any filter gets DISCONNECT 0x82 or a close; under the mutant a SUBACK without codes (`empty-subscribe-refused`). Runtime mutant `empty-subscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) A SUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_without_a_filter_is_refused`): a SUBSCRIBE without any filter gets DISCONNECT 0x82 or a close; under the mutant a SUBACK without codes (`empty-subscribe-refused`). Runtime mutant `empty-subscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) A SUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
       },
       {
         "id": "MQTT-3.8.3-3",
@@ -2864,7 +2864,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::no_local_on_a_shared_filter_is_a_protocol_error`): a SUBSCRIBE of $share/g/t with No Local 1 gets DISCONNECT 0x82 or a close; under the mutant DISCONNECT 0x9E (shared subscriptions not supported) (`shared-no-local-protocol-error`). Runtime mutant `shared-no-local-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) No Local on a `$share/` filter is `InvalidSubscriptionOptions`, a Protocol Error. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::no_local_on_a_shared_filter_is_a_protocol_error`): a SUBSCRIBE of $share/g/t with No Local 1 gets DISCONNECT 0x82 or a close; under the mutant DISCONNECT 0x9E (shared subscriptions not supported) (`shared-no-local-protocol-error`). Runtime mutant `shared-no-local-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) No Local on a `$share/` filter is `InvalidSubscriptionOptions`, a Protocol Error. Not asserted."
       },
       {
         "id": "MQTT-3.8.3-5",
@@ -2878,12 +2878,12 @@
             "assertion": "reserved-option-bits-malformed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "valid_subscription_options_reach_the_core_without_loss"
           }
         ],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"
         ],
         "evidence_kind": "direct",
         "certification": "certified",
@@ -3038,7 +3038,7 @@
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
@@ -3158,7 +3158,7 @@
             "assertion": "suback-reason-in-set"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           },
           {
@@ -3188,7 +3188,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_with_flags_0011_is_refused`): the UNSUBSCRIBE answered by an UNSUBACK with flags 0010 (guard) is refused with flags 0011 (`unsubscribe-flags-refused`). Runtime mutant `unsubscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for UNSUBSCRIBE."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_with_flags_0011_is_refused`): the UNSUBSCRIBE answered by an UNSUBACK with flags 0010 (guard) is refused with flags 0011 (`unsubscribe-flags-refused`). Runtime mutant `unsubscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for UNSUBSCRIBE."
       },
       {
         "id": "MQTT-3.10.3-1",
@@ -3204,7 +3204,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_unsubscribe_filter_is_refused`): an UNSUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is refused; under the mutant it gets UNSUBACK 0x8F (`unsubscribe-filter-utf8`). Runtime mutant `unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_unsubscribe_filter_is_refused`): an UNSUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is refused; under the mutant it gets UNSUBACK 0x8F (`unsubscribe-filter-utf8`). Runtime mutant `unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.10.3-2",
@@ -3220,7 +3220,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_without_a_filter_is_refused`): an UNSUBSCRIBE without any filter gets DISCONNECT 0x82 or a close (`empty-unsubscribe-refused`). Runtime mutant `empty-unsubscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) An UNSUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_without_a_filter_is_refused`): an UNSUBSCRIBE without any filter gets DISCONNECT 0x82 or a close (`empty-unsubscribe-refused`). Runtime mutant `empty-unsubscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) An UNSUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
       },
       {
         "id": "MQTT-3.10.4-1",
@@ -3356,7 +3356,7 @@
             "test": "a_request_with_many_filters_is_served_like_its_unit_requests"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           },
           {
@@ -3385,7 +3385,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a Reason String (`unsuback-reason-string-within-limit`). Runtime mutant `unsuback-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a Reason String (`unsuback-reason-string-within-limit`). Runtime mutant `unsuback-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
       },
       {
         "id": "MQTT-3.11.2-2",
@@ -3401,7 +3401,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a User Property (`unsuback-user-property-within-limit`). Runtime mutant `unsuback-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a User Property (`unsuback-user-property-within-limit`). Runtime mutant `unsuback-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
       },
       {
         "id": "MQTT-3.11.3-1",
@@ -3431,7 +3431,7 @@
             "assertion": "unsubscribe-reason-codes"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           },
           {
@@ -3463,7 +3463,7 @@
             "test": "product_ping_is_answered_only_on_a_bound_live_connection"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           }
         ],
@@ -3517,7 +3517,7 @@
           }
         ],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags"
         ],
         "evidence_kind": "direct",
         "certification": "certified",
@@ -3530,16 +3530,16 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "every_server_disconnect_carries_a_disconnect_reason_code",
             "assertion": "disconnect-reason"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "a_refusal_never_sends_a_reason_from_the_wrong_packet_role"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "server_only_disconnect_reasons_are_protocol_errors_from_a_client"
           },
           {
@@ -3563,7 +3563,7 @@
             "assertion": "disconnect-no-session-expiry"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "session_refusal_never_invents_a_session_or_a_success_reason"
           }
         ],
@@ -3689,7 +3689,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_auth_with_flags_0001_is_refused_as_malformed`): an AUTH with flags 0001 gets DISCONNECT 0x81 (Malformed Packet) or a close; the same AUTH with flags 0000 is a Protocol Error (0x82) for this profile, which refuses enhanced authentication (`auth-flags-malformed`). Runtime mutant `auth-flags-0001-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Non-zero flag bits on AUTH are `InvalidFixedFlags` and the reader closes the connection. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_auth_with_flags_0001_is_refused_as_malformed`): an AUTH with flags 0001 gets DISCONNECT 0x81 (Malformed Packet) or a close; the same AUTH with flags 0000 is a Protocol Error (0x82) for this profile, which refuses enhanced authentication (`auth-flags-malformed`). Runtime mutant `auth-flags-0001-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags) Non-zero flag bits on AUTH are `InvalidFixedFlags` and the reader closes the connection. Not asserted."
       },
       {
         "id": "MQTT-3.15.2-1",
@@ -3698,7 +3698,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:decode_for"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for"
         ],
         "note": "Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82."
       },
@@ -3709,7 +3709,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:decode_for"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for"
         ],
         "note": "Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82."
       },
@@ -3720,7 +3720,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:decode_for"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for"
         ],
         "note": "Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82."
       },
@@ -3813,7 +3813,7 @@
             "assertion": "qos0-qos-0"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           }
         ],
@@ -4397,7 +4397,7 @@
             "assertion": "plus-topic-name-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
@@ -4419,7 +4419,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_misplaced_hash_in_a_filter_is_not_granted`): SUBSCRIBE of a/#/b, a#, a/b# each gets DISCONNECT 0x82 or a close; under the mutant the core answers SUBACK 0x8F, which names a correctly formed filter (`misplaced-hash-refused`). Runtime mutant `filter-hash-misplaced-accepted`. (`codec::filter`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_misplaced_hash_in_a_filter_is_not_granted`): SUBSCRIBE of a/#/b, a#, a/b# each gets DISCONNECT 0x82 or a close; under the mutant the core answers SUBACK 0x8F, which names a correctly formed filter (`misplaced-hash-refused`). Runtime mutant `filter-hash-misplaced-accepted`. (`codec::filter`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
         "id": "MQTT-4.7.1-2",
@@ -4435,7 +4435,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_plus_not_filling_its_level_is_not_granted`): SUBSCRIBE of a/b+, +a/b, a/+b/c each gets DISCONNECT 0x82 or a close; under the mutant SUBACK 0x8F (`misplaced-plus-refused`). Runtime mutant `filter-plus-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_plus_not_filling_its_level_is_not_granted`): SUBSCRIBE of a/b+, +a/b, a/+b/c each gets DISCONNECT 0x82 or a close; under the mutant SUBACK 0x8F (`misplaced-plus-refused`). Runtime mutant `filter-plus-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
         "id": "MQTT-4.7.2-1",
@@ -4473,11 +4473,11 @@
             "assertion": "empty-filter-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "an_empty_publish_topic_without_an_alias_is_a_protocol_error"
           },
           {
@@ -4505,7 +4505,7 @@
             "test": "independent_filter_grammar"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           }
         ],
@@ -4520,7 +4520,7 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "field_bounds_accept_the_boundary_and_refuse_one_byte_more"
           }
         ],
@@ -4590,7 +4590,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe",
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
         "note": "Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists."
@@ -4602,7 +4602,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe",
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
         "note": "Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists."
@@ -4614,7 +4614,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe",
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
         "note": "Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists."
@@ -4626,7 +4626,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe",
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
         "note": "Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists."
@@ -4726,7 +4726,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_authentication_method_is_refused_then_closed`): a CONNECT with Authentication Method SCRAM-SHA-1 gets an error CONNACK (0x8C, guard) and the connection is then closed (`auth-method-refused-closed`). Runtime mutant `auth-method-refusal-kept-open`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:properties, mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A CONNECT with an Authentication Method is refused with CONNACK 0x8C and closed (0x83 before 81acd13). `unsupported_features_are_refused_with_their_own_reason` asserts the reason the decoder gives; no Rust test asserts the closure, which the compatibility scenario `connect/authentication-method-v5` observes on a socket."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_authentication_method_is_refused_then_closed`): a CONNECT with Authentication Method SCRAM-SHA-1 gets an error CONNACK (0x8C, guard) and the connection is then closed (`auth-method-refused-closed`). Runtime mutant `auth-method-refusal-kept-open`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:properties, mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) A CONNECT with an Authentication Method is refused with CONNACK 0x8C and closed (0x83 before 81acd13). `unsupported_features_are_refused_with_their_own_reason` asserts the reason the decoder gives; no Rust test asserts the closure, which the compatibility scenario `connect/authentication-method-v5` observes on a socket."
       },
       {
         "id": "MQTT-4.12.0-2",
@@ -4735,7 +4735,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:decode_for"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for"
         ],
         "note": "Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82."
       },
@@ -4754,7 +4754,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:decode_for"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for"
         ],
         "note": "Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82."
       },
@@ -4765,7 +4765,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:decode_for"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for"
         ],
         "note": "Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82."
       },
@@ -4776,7 +4776,7 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
           }
         ],
@@ -4806,7 +4806,7 @@
         "status": "profile-refused",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:decode_for"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for"
         ],
         "note": "Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82."
       },
@@ -4900,7 +4900,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/net/ws/frame.rs:begins"
+          "mqttiumd/crates/mqttiumd-wire/src/ws/frame.rs:begins"
         ],
         "note": "On a listener with `protocol websockets`: every packet that the client reads comes in a frame of opcode 2, over TCP and TLS, and a text frame that holds a whole PINGREQ is answered by a Close 1003 and the end of the connection, without a PINGRESP."
       },
@@ -4950,7 +4950,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/net/ws/handshake.rs:grant"
+          "mqttiumd/crates/mqttiumd-wire/src/ws/handshake.rs:grant"
         ],
         "note": "A request that offers `mqtt`, alone, before or behind other names, is answered 101 with `Sec-WebSocket-Protocol: mqtt` and no other name, and serves the client; one that offers `mqttv3.1` alone, or nothing, is answered 400 and no name is selected."
       }
@@ -4968,7 +4968,7 @@
             "assertion": "ill-formed-utf8-closed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           }
         ],
@@ -4988,7 +4988,7 @@
             "assertion": "nul-closed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           },
           {
@@ -5012,7 +5012,7 @@
             "assertion": "bom-kept"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_bom_is_preserved_and_unsupported_tails_are_validated"
           }
         ],
@@ -5036,7 +5036,7 @@
             "test": "legacy_qos2_uses_only_the_packet_identifier_in_acknowledgements"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           }
         ],
@@ -5056,7 +5056,7 @@
             "assertion": "legacy-reserved-flags-closed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           },
           {
@@ -5084,7 +5084,7 @@
             "test": "legacy_qos2_uses_only_the_packet_identifier_in_acknowledgements"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
@@ -5148,7 +5148,7 @@
             "test": "legacy_publish_keeps_binary_payload_and_has_no_properties"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           }
         ],
@@ -5208,7 +5208,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::legacy_suback_and_unsuback_carry_the_identifier_of_their_request`, level 4): an UNSUBSCRIBE of identifier 0x4321 is answered by an UNSUBACK of identifier 0x4321; the SUBACK half is the claim of MQTT-3.8.4-2 (`legacy-unsuback-identifier`). Runtime mutant `legacy-unsuback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet, mqttiumd/crates/mqttiumd/src/codec.rs:encode_for) The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::legacy_suback_and_unsuback_carry_the_identifier_of_their_request`, level 4): an UNSUBSCRIBE of identifier 0x4321 is answered by an UNSUBACK of identifier 0x4321; the SUBACK half is the claim of MQTT-3.8.4-2 (`legacy-unsuback-identifier`). Runtime mutant `legacy-unsuback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet, mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode_for) The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
       },
       {
         "id": "MQTT-3.1.0-1",
@@ -5248,7 +5248,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_wrong_protocol_name_is_not_accepted`, level 4): a CONNECT named MQIsdp is not accepted (no success CONNACK) and the connection is closed (`legacy-protocol-name-refused`). Runtime mutant `legacy-protocol-name-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed and the connection is closed. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_wrong_protocol_name_is_not_accepted`, level 4): a CONNECT named MQIsdp is not accepted (no success CONNACK) and the connection is closed (`legacy-protocol-name-refused`). Runtime mutant `legacy-protocol-name-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) Any other protocol name is malformed and the connection is closed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-2",
@@ -5284,7 +5284,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`, level 4): a CONNECT with the reserved flag set is closed without any packet (`malformed-connect-no-connack`, shared with MQTT-3.1.4-1). Runtime mutant `legacy-connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`, level 4): a CONNECT with the reserved flag set is closed without any packet (`malformed-connect-no-connack`, shared with MQTT-3.1.4-1). Runtime mutant `legacy-connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-4",
@@ -5399,7 +5399,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_flag_without_its_will_message_is_closed_without_connack`, level 4): Will Flag 1 with a Will Topic and no Will Message is closed without any packet (`legacy-will-message-required`). Runtime mutant `legacy-will-payload-optional`. A missing Will Topic is not exercised separately (the same TruncatedField path). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Missing Will fields are `TruncatedField`, malformed; this is asserted for the MQTT 5 layout only."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_flag_without_its_will_message_is_closed_without_connack`, level 4): Will Flag 1 with a Will Topic and no Will Message is closed without any packet (`legacy-will-message-required`). Runtime mutant `legacy-will-payload-optional`. A missing Will Topic is not exercised separately (the same TruncatedField path). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) Missing Will fields are `TruncatedField`, malformed; this is asserted for the MQTT 5 layout only."
       },
       {
         "id": "MQTT-3.1.2-10",
@@ -5442,7 +5442,7 @@
             "assertion": "will-fields-without-flag-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           }
         ],
@@ -5478,7 +5478,7 @@
             "assertion": "will-qos-without-flag-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           }
         ],
@@ -5505,7 +5505,7 @@
             "test": "a_legacy_will_qos_2_is_accepted"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "reserved_will_qos_is_a_malformed_packet"
           }
         ],
@@ -5524,7 +5524,7 @@
             "assertion": "will-retain-without-flag-refused"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           }
         ],
@@ -5582,7 +5582,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_user_name_without_its_flag_is_closed_without_connack`, level 4): User Name Flag 0 followed by a User Name is closed without any packet (`legacy-user-name-absent`). Runtime mutant `legacy-user-name-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_user_name_without_its_flag_is_closed_without_connack`, level 4): User Name Flag 0 followed by a User Name is closed without any packet (`legacy-user-name-absent`). Runtime mutant `legacy-user-name-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-19",
@@ -5599,7 +5599,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
         ],
         "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_user_name_is_read`: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-17; the CONNECT with the User Name Flag set and no User Name is closed without a CONNACK (`legacy-user-name-read`). Runtime mutant `legacy-user-name-flag-ignored`."
       },
@@ -5617,7 +5617,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_password_without_its_flag_is_closed_without_connack`, level 4): Password Flag 0 followed by a Password (binary, not UTF-8) is closed without any packet (`legacy-password-absent`). Runtime mutant `legacy-password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_password_without_its_flag_is_closed_without_connack`, level 4): Password Flag 0 followed by a Password (binary, not UTF-8) is closed without any packet (`legacy-password-absent`). Runtime mutant `legacy-password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-21",
@@ -5634,7 +5634,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
         ],
         "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_password_is_read`: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-19; the CONNECT with a User Name, the Password Flag set and no Password is closed without a CONNACK (`legacy-password-read`). Runtime mutant `legacy-password-flag-ignored`."
       },
@@ -5652,7 +5652,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_password_without_a_user_name_is_closed_without_connack`, level 4): Password Flag 1 with User Name Flag 0 is closed without any packet (`legacy-password-needs-user-name`); under the mutant the profile answers return code 4. Runtime mutant `legacy-password-without-user-name-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Password Flag without User Name Flag is `PasswordWithoutUsername`, malformed, closed without a CONNACK. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_password_without_a_user_name_is_closed_without_connack`, level 4): Password Flag 1 with User Name Flag 0 is closed without any packet (`legacy-password-needs-user-name`); under the mutant the profile answers return code 4. Runtime mutant `legacy-password-without-user-name-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) Password Flag without User Name Flag is `PasswordWithoutUsername`, malformed, closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-23",
@@ -5763,7 +5763,7 @@
             "test": "clean_session_translates_to_fresh_or_persistent_without_properties"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "field_bounds_accept_the_boundary_and_refuse_one_byte_more"
           }
         ],
@@ -5857,7 +5857,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack`, level 4): the Will Topic w/FF is closed without any packet (`legacy-will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack`, level 4): the Will Topic w/FF is closed without any packet (`legacy-will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
       },
       {
         "id": "MQTT-3.1.3-11",
@@ -5874,7 +5874,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
         ],
         "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_ill_formed_user_name_is_closed_without_connack`: an MQTT 3.1.1 User Name holding C0 AF or ED A0 80 closes the connection without a CONNACK; a well-formed one is admitted (the guard) (`legacy-user-name-utf8-closed`). Runtime mutant `legacy-user-name-utf8-unchecked`."
       },
@@ -5892,7 +5892,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`): a level-4 CONNECT with the reserved connect flag set is closed without any packet, no CONNACK (`malformed-connect-no-connack`). Runtime mutant `legacy-malformed-connect-answered` (`runtime.rs`, refusal path): the malformed CONNECT gets a response limit and a CONNACK refusal is written before the close. The other malformed level-4 CONNECTs of the same file (Will bits and fields without the flag, ill-formed strings) are closed the same way. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A malformed CONNECT carries no validated response limit, so nothing is written and the connection is closed. No test asserts the absence of a CONNACK for a malformed 3.1.1 CONNECT."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`): a level-4 CONNECT with the reserved connect flag set is closed without any packet, no CONNACK (`malformed-connect-no-connack`). Runtime mutant `legacy-malformed-connect-answered` (`runtime.rs`, refusal path): the malformed CONNECT gets a response limit and a CONNACK refusal is written before the close. The other malformed level-4 CONNECTs of the same file (Will bits and fields without the flag, ill-formed strings) are closed the same way. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A malformed CONNECT carries no validated response limit, so nothing is written and the connection is closed. No test asserts the absence of a CONNACK for a malformed 3.1.1 CONNECT."
       },
       {
         "id": "MQTT-3.1.4-2",
@@ -6123,7 +6123,7 @@
         "status": "implemented-untested",
         "evidence": [],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:legacy_connack_refusal",
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:legacy_connack_refusal",
           "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
         ],
         "note": "A refusal without a specific return code is sent as 0x03 (Server unavailable); only a malformed CONNECT is closed without a CONNACK. Neither choice is asserted. Slice 5 reading: the clause leaves to the Server which return codes are \"deemed applicable\". The broker applies 1 (level), 2 (ClientId; also a Keep Alive above `max_keepalive`, or 0 while it is set, as Mosquitto answers it), 4 (credentials, on the command line and the pinned-certificate listener, which refuse them), 5 (credentials a listener of a configuration file refuses) and 3 (a password check that cannot be queued) where they fit; for a valid CONNECT this profile refuses for another reason (Will Delay, a field outside the profile; Will QoS 2 is accepted since Lot 17) it deems 3 (Server unavailable) applicable, and it closes without a CONNACK only a malformed CONNECT (certified under MQTT-3.1.4-1, `a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`). Whether 3 fits a profile refusal is a judgement the text gives the Server, not a rule a witness can falsify: no mutant can make the broker deviate from \"deemed\". The row stays implemented-untested as a judgement call, not as a missing test."
@@ -6168,7 +6168,7 @@
             "test": "legacy_publish_keeps_binary_payload_and_has_no_properties"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           }
         ],
@@ -6206,7 +6206,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_publish_with_qos_bits_11_is_closed`, level 4): a PUBLISH with QoS bits 11 is closed without any packet (`legacy-qos3-closed`). Runtime mutant `legacy-publish-qos3-read-as-1`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) QoS 3 is `InvalidQos` in the header parser and the reader closes the connection (`malformed_header`). Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_publish_with_qos_bits_11_is_closed`, level 4): a PUBLISH with QoS bits 11 is closed without any packet (`legacy-qos3-closed`). Runtime mutant `legacy-publish-qos3-read-as-1`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags) QoS 3 is `InvalidQos` in the header parser and the reader closes the connection (`malformed_header`). Not asserted."
       },
       {
         "id": "MQTT-3.3.1-5",
@@ -6405,7 +6405,7 @@
             "assertion": "legacy-topic-name-no-wildcard"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
@@ -6539,7 +6539,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_with_flags_1010_is_closed`, level 4): the SUBSCRIBE answered with flags 0010 (guard) is closed without any packet with flags 1010 (`legacy-subscribe-flags-closed`). Runtime mutant `subscribe-flags-1010-accepted`. Flags 0000 are certified under MQTT-2.2.2-2. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for SUBSCRIBE."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_with_flags_1010_is_closed`, level 4): the SUBSCRIBE answered with flags 0010 (guard) is closed without any packet with flags 1010 (`legacy-subscribe-flags-closed`). Runtime mutant `subscribe-flags-1010-accepted`. Flags 0000 are certified under MQTT-2.2.2-2. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for SUBSCRIBE."
       },
       {
         "id": "MQTT-3.8.3-1",
@@ -6555,7 +6555,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_subscribe_filter_is_closed`, level 4): a SUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is closed without any packet; under the mutant it gets SUBACK 0x80 (`legacy-subscribe-filter-utf8`). Runtime mutant `legacy-subscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_subscribe_filter_is_closed`, level 4): a SUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is closed without any packet; under the mutant it gets SUBACK 0x80 (`legacy-subscribe-filter-utf8`). Runtime mutant `legacy-subscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.8.3-2",
@@ -6579,7 +6579,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_without_a_filter_is_closed`, level 4): a SUBSCRIBE without any filter is closed without any packet (`legacy-empty-subscribe-closed`). Runtime mutant `legacy-empty-subscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) A SUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_without_a_filter_is_closed`, level 4): a SUBSCRIBE without any filter is closed without any packet (`legacy-empty-subscribe-closed`). Runtime mutant `legacy-empty-subscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) A SUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
       },
       {
         "id": "MQTT-3.8.4-1",
@@ -6601,7 +6601,7 @@
             "test": "a_subscribe_with_a_filter_longer_than_the_profile_is_answered_in_3_1_1"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           },
           {
@@ -6610,8 +6610,8 @@
           }
         ],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:filter",
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:filter",
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"
         ],
         "evidence_kind": "direct",
         "certification": "certified",
@@ -6686,7 +6686,7 @@
             "test": "a_request_with_many_filters_is_served_like_its_unit_requests"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
@@ -6799,7 +6799,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_unsubscribe_with_flags_0000_is_closed`, level 4): the UNSUBSCRIBE answered with flags 0010 (guard) is closed without any packet with flags 0000 (`legacy-unsubscribe-flags-closed`). Runtime mutant `unsubscribe-flags-0000-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for UNSUBSCRIBE."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_unsubscribe_with_flags_0000_is_closed`, level 4): the UNSUBSCRIBE answered with flags 0010 (guard) is closed without any packet with flags 0000 (`legacy-unsubscribe-flags-closed`). Runtime mutant `unsubscribe-flags-0000-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for UNSUBSCRIBE."
       },
       {
         "id": "MQTT-3.10.3-1",
@@ -6815,7 +6815,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed`, level 4): an UNSUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is closed without any packet (`legacy-unsubscribe-filter-utf8`). Runtime mutant `legacy-unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed`, level 4): an UNSUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is closed without any packet (`legacy-unsubscribe-filter-utf8`). Runtime mutant `legacy-unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.10.3-2",
@@ -6831,7 +6831,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_unsubscribe_without_a_filter_is_closed`, level 4): an UNSUBSCRIBE without any filter is closed without any packet (`legacy-empty-unsubscribe-closed`). Runtime mutant `legacy-empty-unsubscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) An UNSUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_unsubscribe_without_a_filter_is_closed`, level 4): an UNSUBSCRIBE without any filter is closed without any packet (`legacy-empty-unsubscribe-closed`). Runtime mutant `legacy-empty-unsubscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe) An UNSUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
       },
       {
         "id": "MQTT-3.10.4-1",
@@ -6923,13 +6923,13 @@
             "test": "a_request_with_many_filters_is_served_like_its_unit_requests"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe",
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode_for",
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe",
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:encode_for",
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
         "evidence_kind": "direct",
@@ -6976,7 +6976,7 @@
             "test": "a_request_with_many_filters_is_served_like_its_unit_requests"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
@@ -7028,7 +7028,7 @@
           }
         ],
         "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:flags"
         ],
         "evidence_kind": "direct",
         "certification": "certified",
@@ -7453,7 +7453,7 @@
             "assertion": "legacy-wildcard-topic-name-closed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
@@ -7475,7 +7475,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_misplaced_hash_in_a_filter_is_not_granted`, level 4): SUBSCRIBE of a/#/b, a#, a/b# each closes the connection (MQTT-4.8.0-1); under the mutant SUBACK 0x80 (`legacy-misplaced-hash-refused`). Runtime mutant `legacy-filter-hash-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_misplaced_hash_in_a_filter_is_not_granted`, level 4): SUBSCRIBE of a/#/b, a#, a/b# each closes the connection (MQTT-4.8.0-1); under the mutant SUBACK 0x80 (`legacy-misplaced-hash-refused`). Runtime mutant `legacy-filter-hash-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
         "id": "MQTT-4.7.1-3",
@@ -7491,7 +7491,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_plus_not_filling_its_level_is_not_granted`, level 4): SUBSCRIBE of a/b+, +a/b, a/+b/c each closes the connection; under the mutant SUBACK 0x80 (`legacy-misplaced-plus-refused`). Runtime mutant `legacy-filter-plus-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_plus_not_filling_its_level_is_not_granted`, level 4): SUBSCRIBE of a/b+, +a/b, a/+b/c each closes the connection; under the mutant SUBACK 0x80 (`legacy-misplaced-plus-refused`). Runtime mutant `legacy-filter-plus-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-wire/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
         "id": "MQTT-4.7.2-1",
@@ -7529,11 +7529,11 @@
             "assertion": "legacy-empty-filter-closed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "an_empty_publish_topic_without_an_alias_is_a_protocol_error"
           },
           {
@@ -7561,7 +7561,7 @@
             "test": "independent_filter_grammar"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           }
         ],
@@ -7576,7 +7576,7 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "field_bounds_accept_the_boundary_and_refuse_one_byte_more"
           }
         ],
@@ -7672,7 +7672,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/net/ws/frame.rs:begins"
+          "mqttiumd/crates/mqttiumd-wire/src/ws/frame.rs:begins"
         ],
         "note": "On a listener with `protocol websockets`: every packet that the client reads comes in a frame of opcode 2, over TCP and TLS, and a text frame that holds a whole PINGREQ is answered by a Close 1003 and the end of the connection, without a PINGRESP."
       },
@@ -7722,7 +7722,7 @@
         "evidence_kind": "direct",
         "certification": "certified",
         "code": [
-          "mqttiumd/crates/mqttiumd/src/net/ws/handshake.rs:grant"
+          "mqttiumd/crates/mqttiumd-wire/src/ws/handshake.rs:grant"
         ],
         "note": "A request that offers `mqtt`, alone, before or behind other names, is answered 101 with `Sec-WebSocket-Protocol: mqtt` and no other name, and serves the client; one that offers `mqttv3.1` alone, or nothing, is answered 400 and no name is selected."
       },

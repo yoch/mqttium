@@ -7,8 +7,7 @@ use super::super::room::{Holder, OWN};
 use super::super::tests::{Driver, reading, socket_pair, timed_frame};
 use super::super::turn_tests::{PLENTY, arrived, pair};
 use super::super::*;
-use super::frame::tests::frame;
-use super::handshake::tests::{ANSWER, EXAMPLE};
+use super::test_fixture::{ANSWER, EXAMPLE, frame};
 use super::{Framed, HEADER_BYTES, Stage, WebSocket};
 use crate::session_time::testing::{FakeClock, system, ticks_of};
 

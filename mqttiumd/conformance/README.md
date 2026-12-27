@@ -18,7 +18,7 @@ there by its `id`.
 | `SUMMARY.md` | Generated: counts (the `covered` rows also by the kind of their evidence), then the `open` and `profile-refused` rows by feature. These two lists are the conformance backlog of version 0.1 |
 | `claims.json` | The certification claims: each keyed (version, statement, witness, assertion), with its mutant. Maintained by hand |
 | `witnesses/*.toml` | Wire witnesses, a strict TOML subset compiled into the compatibility bench's steps by `wire_witness.py` (its docstring is the format) |
-| `mutants/*.mutant` | Product-only patches, for claims whose decision point is in a pure crate, which admits no feature. The runtime crate's mutants are named deviations of its test-only feature `mutants` (`crates/mqttiumd/src/mutant.rs`) |
+| `mutants/*.mutant` | Product-only patches, for claims whose decision point is in a pure crate, which admits no feature. The runtime and wire crates' mutants are named deviations of the test-only feature `mutants` (`crates/mqttiumd-wire/src/mutant.rs`) |
 | `run.py` | Plays a claim's witness on the product, on the mutants build with no mutant selected and under its mutant, and writes a receipt |
 | `review_hashes.py` | The digests that bind an independent review to its witness and mutant |
 | `test_gate.py` | Selftests of the loader, the checks, the runner's verdicts and the checker's certification rules |
@@ -62,7 +62,7 @@ It is a map of evidence, not a proof of conformance.
   "applies_to_server": true,
   "status": "open",
   "evidence": [],
-  "code": ["mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"],
+  "code": ["mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"],
   "note": "One or two precise sentences."
 }
 ```

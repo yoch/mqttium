@@ -15,7 +15,7 @@ use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::topic::{MAX_SEPARATORS, MAX_TOPIC_BYTES};
 use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
 
-use crate::net::FrameBytes;
+use crate::FrameBytes;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Version {
@@ -522,7 +522,7 @@ impl<'a> Cursor<'a> {
 }
 
 #[inline]
-pub(crate) fn utf8(bytes: &[u8]) -> Result<(), Error> {
+pub fn utf8(bytes: &[u8]) -> Result<(), Error> {
     if bytes.iter().all(|&b| (0x20..0x7f).contains(&b)) {
         return Ok(());
     }
@@ -546,7 +546,7 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<(), Error> {
 }
 
 /// Validates a topic name and counts its `/`.
-pub(crate) fn topic(bytes: &[u8]) -> Result<usize, Error> {
+pub fn topic(bytes: &[u8]) -> Result<usize, Error> {
     let mut separators = 0;
     let mut wildcard = false;
     for b in bytes {
@@ -1725,7 +1725,7 @@ const CONNACK_PROPERTIES: usize = 20;
 /// no Shared Subscriptions.
 fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
     let _ = info;
-    let [high, low] = crate::settings::DEFAULT_INFLIGHT.to_be_bytes();
+    let [high, low] = crate::DEFAULT_RECEIVE_MAXIMUM.to_be_bytes();
     [
         19,
         0x21,
@@ -1814,7 +1814,7 @@ pub fn announcing(
     bytes: &[u8],
     receive_maximum: u16,
     max_packet: u32,
-) -> Option<crate::net::FrameBytes> {
+) -> Option<crate::FrameBytes> {
     // The fixed header and its Remaining Length, the flags, the reason
     // (success), the properties' length, Receive Maximum (3 bytes), then
     // Maximum Packet Size: identifier and four bytes.
@@ -1831,7 +1831,7 @@ pub fn announcing(
     {
         return None;
     }
-    let mut copy = crate::net::FrameBytes::from_slice(bytes);
+    let mut copy = crate::FrameBytes::from_slice(bytes);
     copy.as_mut_slice()[properties + 1..at].copy_from_slice(&receive_maximum.to_be_bytes());
     copy.as_mut_slice()[at + 1..at + 5].copy_from_slice(&max_packet.to_be_bytes());
     Some(copy)
@@ -2476,11 +2476,11 @@ pub fn encode_for(version: Version, frame: OutboundFrame) -> Result<Vec<u8>, Err
 }
 
 /// Encodes a core-authorized control frame directly into an inline
-/// [`crate::net::FrameBytes`] buffer with zero heap allocation.
+/// [`crate::FrameBytes`] buffer with zero heap allocation.
 pub fn encode_frame_bytes(
     version: Version,
     frame: OutboundFrame,
-) -> Result<crate::net::FrameBytes, Error> {
+) -> Result<crate::FrameBytes, Error> {
     let ack = |first: u8, packet_id: InboundPacketId, reason: AckReason| {
         let reason = match reason {
             AckReason::Success => 0,
@@ -2860,7 +2860,6 @@ pub fn refusal(error: Error, before_connack: bool) -> Vec<u8> {
 }
 
 /// Encode the core-authorized outgoing publication, preserving frozen RETAIN.
-#[cfg(any(test, feature = "test-hooks"))]
 pub fn encode_qos0(topic: &SharedBytes, payload: &SharedBytes) -> Result<Vec<u8>, Error> {
     encode_qos0_retained(topic, payload, false)
 }
@@ -2888,7 +2887,7 @@ pub struct EncodedPublish {
 /// for an empty payload).
 #[derive(Debug, PartialEq, Eq)]
 pub struct EncodedSegments {
-    pub header: crate::net::FrameBytes,
+    pub header: crate::FrameBytes,
     /// Written only by the alias mutant (`mutant::with_alias`), whose code
     /// keeps the form its claims were reviewed in; nothing reads it.
     #[cfg(feature = "mutants")]
@@ -2944,7 +2943,6 @@ pub fn encode_qos0_segments(
     )
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
 pub fn encode_publish(
     packet_id: OutboundPacketId,
     topic_name: &SharedBytes,
@@ -3003,7 +3001,7 @@ pub fn encode_publish_for(
     )
 }
 
-pub(crate) fn encode_delivery_for(
+pub fn encode_delivery_for(
     version: Version,
     packet: (OutboundPacketId, Qos),
     topic_name: &SharedBytes,
@@ -3025,7 +3023,7 @@ pub(crate) fn encode_delivery_for(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_delivery_segments(
+pub fn encode_delivery_segments(
     version: Version,
     packet: (OutboundPacketId, Qos),
     topic_name: &SharedBytes,
@@ -3047,7 +3045,7 @@ pub(crate) fn encode_delivery_segments(
     )
 }
 
-fn push_varint_frame(bytes: &mut crate::net::FrameBytes, mut value: usize) {
+fn push_varint_frame(bytes: &mut crate::FrameBytes, mut value: usize) {
     for _ in 0..4 {
         let mut part = (value % 128) as u8;
         value /= 128;
@@ -3077,8 +3075,10 @@ fn encode_publication_segments(
     // (`mqttiumd_contract::topic::valid_name`). Only the size is checked
     // here: it bounds the packet and guards the `as u16` below
     // (`MAX_TOPIC` < 65,536).
-    const _: () = assert!(crate::writer::MAX_TOPIC <= u16::MAX as usize);
-    if topic_name.len() > crate::writer::MAX_TOPIC || payload.len() > crate::writer::MAX_PAYLOAD {
+    const _: () = assert!(mqttiumd_contract::topic::MAX_TOPIC_BYTES <= u16::MAX as usize);
+    if topic_name.len() > mqttiumd_contract::topic::MAX_TOPIC_BYTES
+        || payload.len() > crate::MAX_PAYLOAD
+    {
         return Err(oversized("OutgoingFieldTooLarge"));
     }
     let remaining = if version == Version::V5 {
@@ -3126,10 +3126,10 @@ fn encode_publication_segments(
     let length_bytes = varint_len(body);
     let total = body
         .checked_add(1 + length_bytes)
-        .filter(|n| *n <= crate::net::MAX_PACKET_BYTES)
+        .filter(|n| *n <= crate::MAX_PACKET_BYTES)
         .ok_or_else(|| oversized("PacketTooLarge"))?;
     let header_len = total - payload.len();
-    let mut header = crate::net::FrameBytes::try_with_capacity(header_len)
+    let mut header = crate::FrameBytes::try_with_capacity(header_len)
         .map_err(|_| protocol("OutgoingAllocationFailed"))?;
     #[cfg(feature = "mutants")]
     let dup = dup
@@ -3271,7 +3271,7 @@ fn encode_publication_segments(
 /// was made at level 5 with Retain As Published 1: the core's retain mask
 /// then keeps RETAIN, and only the writer clears it.
 #[inline]
-pub(crate) fn legacy_live_retain_kept() -> bool {
+pub fn legacy_live_retain_kept() -> bool {
     #[cfg(feature = "mutants")]
     {
         crate::mutant::active(crate::mutant::Mutant::LegacyLiveRetainKept)
