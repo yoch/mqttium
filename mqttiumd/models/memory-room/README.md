@@ -1,9 +1,9 @@
-# Messages kept in memory, and who waits for room (D1)
+# Messages kept in memory, and who waits for room
 
 A session that ends with its connection leaves nothing to a restart. Its
 messages at QoS 1 and 2 stay in memory, without a row in the store, and
-memory needs a bound. These models hold the D1 rule of that bound (byte
-room only; per-receiver late waits and the entry table are deferred to D2):
+memory needs a bound. These models hold the rule of that bound (record 0087;
+in bytes only: no publisher waits for one receiver that is late):
 
 - `MMemoryRoom`: clients that publish and receive at once, the global byte
   room, and how publishers wait for room.
@@ -12,11 +12,11 @@ room only; per-receiver late waits and the entry table are deferred to D2):
 
 The rule is in `Owner::take_lines` and `owner/lines/shortage.rs` for the core,
 `runtime/publishers.rs` and `runtime/room.rs` (`LineWatch`) for the runtime.
-Only tests turn it on (`Owner::set_memory_lines`). These are TLA+ models of the
+The limit is `mqttiumd_clean_session_messages_limit`. These are TLA+ models of the
 rule, with four clients at most; they prove nothing of the Rust code and
 replace none of its tests.
 
-## The D1 rule (`MMemoryRoom`)
+## The rule (`MMemoryRoom`)
 
 1. **Per-receiver cap, no late wait.** Each receiver queues up to `Most`
    waiting messages (`max_queued_messages`); any further incoming message
@@ -74,7 +74,7 @@ in
 
 `run_tlc.py --models-dir models/memory-room` passes all 52 configurations
 (760 s total): 18/18 for `MMemoryOrder` (4 repaired, 10 guard, 4 reach) and
-34/34 for D1 `MMemoryRoom` (16 repaired with full action coverage across
+34/34 for `MMemoryRoom` (16 repaired with full action coverage across
 all 19 actions, 11 guard mutants, 7 reach witnesses):
 
 | `MMemoryRoom-repaired-` | Distinct states | Time |
@@ -127,8 +127,8 @@ all 19 actions, 11 guard mutants, 7 reach witnesses):
 
 ## What the models leave out
 
-- **Per-receiver late waits and the entry table** (`Own`, `Half`, `Entries`,
-  majority-late backpressure, and `owner/late.rs`), deferred to D2.
+- **A wait for one receiver that is late:** the broker has none, a publisher
+  waits for the memory of all.
 - **Bytes and seconds:** a message counts 1 or 2, `Most` is a message count,
   and silence/warning intervals are non-deterministic transitions.
 - **Retained vs live merge** (`held_live`), modelled separately in

@@ -3,7 +3,7 @@
   "module": "MMemoryRoom.tla",
   "status": "specification",
   "applies_to": "head",
-  "summary": "The messages kept in memory for sessions that end with their connection (D1: global byte room only, no late-receiver waits). A message waits at its own connection in one FIFO line only while global room lacks; acknowledgements behind it pass. A silent receiver gives up unsent queued messages when room lacks; if silent output still blocks the room, holders are warned, may pass one message past the limit so a send-blocked single-threaded client can read, and are closed if still silent.",
+  "summary": "The messages kept in memory for sessions that end with their connection (record 0087: a global room in bytes, and no wait for a receiver that is late). A message waits at its own connection in one FIFO line only while global room lacks; acknowledgements behind it pass. A silent receiver gives up unsent queued messages when room lacks; if silent output still blocks the room, holders are warned, may pass one message past the limit so a send-blocked single-threaded client can read, and are closed if still silent.",
   "issues": [
     648
   ],

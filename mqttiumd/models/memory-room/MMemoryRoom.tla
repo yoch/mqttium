@@ -1,7 +1,7 @@
 ---------------------------- MODULE MMemoryRoom ----------------------------
 (***************************************************************************)
 (* The messages that are kept in memory for the sessions that end with     *)
-(* their connection, and who waits for room (D1: byte room only, no late   *)
+(* their connection, and who waits for room (in bytes only, and no late    *)
 (* receiver waits).                                                        *)
 (*                                                                         *)
 (* A client publishes and receives. Its packets come in one stream: its    *)
@@ -15,7 +15,7 @@
 (* taken it. What a client has not acknowledged holds nothing, but its     *)
 (* window is closed, and what comes next waits.                            *)
 (*                                                                         *)
-(* The rule (D1). A receiver queues up to `Most' waiting messages; any     *)
+(* The rule. A receiver queues up to `Most' waiting messages; any          *)
 (* further incoming message misses that receiver. A message waits only for *)
 (* room, in one FIFO line.                                                 *)
 (*                                                                         *)

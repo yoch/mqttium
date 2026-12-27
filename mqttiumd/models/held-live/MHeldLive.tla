@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Retained rows consumed via ConsumeDelivery while live QoS 1/2 copies    *)
 (* wait in `held_live` for an `in_memory` (`!session_present &&            *)
-(* expiry == OnDisconnect`) session (D1, record 0074).                     *)
+(* expiry == OnDisconnect`) session (record 0087).                         *)
 (*                                                                         *)
 (* An `in_memory` session keeps its live QoS 1/2 deliveries in memory      *)
 (* (no store row), while SUBSCRIBE retained replays still create temporary *)
