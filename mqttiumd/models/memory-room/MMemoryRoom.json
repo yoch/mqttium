@@ -1,0 +1,568 @@
+{
+  "acceptance": 2,
+  "module": "MMemoryRoom.tla",
+  "status": "specification",
+  "applies_to": "proposed",
+  "summary": "The messages kept in memory for sessions that end with their connection (D1: global byte room only, no late-receiver waits). A message waits at its own connection in one FIFO line only while global room lacks; acknowledgements behind it pass. A silent receiver gives up unsent queued messages when room lacks; if silent output still blocks the room, holders are warned, may pass one message past the limit so a send-blocked single-threaded client can read, and are closed if still silent.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {
+    "WhoeverWaitsGoes": [
+      "MMemoryRoom-reach-a-wait-for-room.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MMemoryRoom-repaired-two-that-publish-to-each-other.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed",
+        "NobodyMisses",
+        "NobodyIsClosed"
+      ],
+      "disabled_actions": {
+        "Asks": "no silent receiver has unsent queued messages when room lacks",
+        "BecomesSilent": "every client goes on",
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "GivesAllUp": "no silent receiver has unsent queued messages when room lacks",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      }
+    },
+    {
+      "config": "MMemoryRoom-repaired-two-that-publish-to-each-other-in-the-end.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "Asks": "no silent receiver has unsent queued messages when room lacks",
+        "BecomesSilent": "every client goes on",
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "GivesAllUp": "no silent receiver has unsent queued messages when room lacks",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-thread-that-publishes-to-itself.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed",
+        "NobodyIsClosed"
+      ],
+      "disabled_actions": {
+        "Asks": "no silent receiver has unsent queued messages when room lacks",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "GivesAllUp": "no silent receiver has unsent queued messages when room lacks",
+        "Passes": "nobody is warned while waiting to publish",
+        "Publishes": "every publisher has one thread",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-thread-that-publishes-to-itself-in-a-full-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed",
+        "NobodyIsClosed"
+      ],
+      "disabled_actions": {
+        "Asks": "no silent receiver has unsent queued messages when room lacks",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "GivesAllUp": "no silent receiver has unsent queued messages when room lacks",
+        "Passes": "nobody is warned while waiting to publish",
+        "Publishes": "every publisher has one thread",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-thread-each.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed",
+        "NobodyIsClosed"
+      ],
+      "disabled_actions": {
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "Passes": "nobody is warned while waiting to publish",
+        "Publishes": "every publisher has one thread",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      }
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-thread-in-a-full-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed",
+        "NobodyIsClosed"
+      ],
+      "disabled_actions": {
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "Rests": "a publisher stays",
+        "Withdraws": "no rights change"
+      }
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-thread-that-keeps-the-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed",
+        "NobodyIsClosed"
+      ],
+      "disabled_actions": {
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "Publishes": "every publisher has one thread",
+        "Rests": "a publisher stays",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-thread-each-in-a-full-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed",
+        "NobodyIsClosed"
+      ],
+      "disabled_actions": {
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "Publishes": "every publisher has one thread",
+        "Rests": "a publisher stays",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-that-never-acknowledges.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-that-never-acknowledges-and-holds-the-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-that-does-not-read.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "Asks": "no silent receiver has unsent queued messages when room lacks",
+        "BeginsToSend": "no client has one thread",
+        "EndsByItself": "no connection ends by itself",
+        "GivesAllUp": "no silent receiver has unsent queued messages when room lacks",
+        "HasSent": "no client has one thread",
+        "Rests": "a publisher stays",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-that-does-not-read-and-holds-the-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "BeginsToSend": "no client has one thread",
+        "EndsByItself": "no connection ends by itself",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Rests": "a publisher stays",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-silent-of-three.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-a-long-message-beside-short-ones.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "Asks": "no silent receiver has unsent queued messages when room lacks",
+        "BecomesSilent": "every client goes on",
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "GivesAllUp": "no silent receiver has unsent queued messages when room lacks",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-that-ends.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "Asks": "no silent receiver has unsent queued messages when room lacks",
+        "BecomesSilent": "every client goes on",
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "GivesAllUp": "no silent receiver has unsent queued messages when room lacks",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-repaired-one-whose-rights-change.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "Asks": "no silent receiver has unsent queued messages when room lacks",
+        "BecomesSilent": "every client goes on",
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "EndsByItself": "no connection ends by itself",
+        "GivesAllUp": "no silent receiver has unsent queued messages when room lacks",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Rests": "a publisher stays",
+        "Warns": "what silent receivers keep in output never fills the room"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
+      "config": "MMemoryRoom-mut-an-acknowledgement-keeps-its-place.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test puback_passes_a_room_waiting_publish_without_false_silence_drop comes with D1 commit 5"
+      },
+      "invariant": "NobodyMisses"
+    },
+    {
+      "config": "MMemoryRoom-mut-a-silent-one-keeps-its-messages.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test silent_non_acking_receiver_gives_up_unsent_queue_under_shortage comes with D1 commit 5"
+      },
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-a-silent-one-is-never-closed.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test silent_non_reading_receiver_holding_room_is_closed_after_warning comes with D1 commit 5"
+      },
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-one-that-keeps-the-room-waits-too.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test warned_single_threaded_holder_passes_one_message_past_room_limit comes with D1 commit 5"
+      },
+      "invariant": "OnlySilentOnesAreClosed"
+    },
+    {
+      "config": "MMemoryRoom-mut-whoever-fits-passes.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test short_publishes_do_not_pass_a_waiting_large_publish_in_room_line comes with D1 commit 5"
+      },
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-a-write-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test write_freeing_memory_room_wakes_the_waiting_room_line comes with D1 commit 5"
+      },
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-a-silent-one-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test marking_a_receiver_silent_wakes_the_waiting_room_line comes with D1 commit 5"
+      },
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-an-end-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line comes with D1 commit 5"
+      },
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-what-is-given-up-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test silent_drop_waiting_reply_wakes_the_waiting_room_line comes with D1 commit 5"
+      },
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-a-reload-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test acl_reload_freeing_memory_room_wakes_the_waiting_room_line comes with D1 commit 5"
+      },
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-what-a-reload-took-keeps-room.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-27",
+        "reason": "test acl_reload_withdrawing_waiting_exchanges_releases_memory_room_bytes comes with D1 commit 5"
+      },
+      "invariant": "KeptForItsReceivers"
+    },
+    {
+      "config": "MMemoryRoom-reach-a-wait-for-room.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitForRoomWitness"
+    },
+    {
+      "config": "MMemoryRoom-reach-an-answer-that-passes.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoAnswerThatPassesWitness"
+    },
+    {
+      "config": "MMemoryRoom-reach-a-silent-one-that-comes-back.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSilentOneThatComesBackWitness"
+    },
+    {
+      "config": "MMemoryRoom-reach-a-message-past-the-limit.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoMessagePastTheLimitWitness"
+    },
+    {
+      "config": "MMemoryRoom-reach-one-that-is-closed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCloseWitness"
+    },
+    {
+      "config": "MMemoryRoom-reach-a-send-that-waits-for-itself.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCircleOfSendsWitness"
+    },
+    {
+      "config": "MMemoryRoom-reach-two-sends-that-wait-for-each-other.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCircleOfSendsWitness"
+    }
+  ]
+}

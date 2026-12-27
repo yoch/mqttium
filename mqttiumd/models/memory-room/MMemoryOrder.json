@@ -1,0 +1,202 @@
+{
+  "acceptance": 2,
+  "module": "MMemoryOrder.tla",
+  "status": "specification",
+  "applies_to": "proposed",
+  "summary": "The order of the messages of one publisher when some need a command at the store and others do not: a message without one waits for the earlier ones of its topic that are with the store, the answers leave in the order of the messages, and the room comes back once, whoever ends first.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryAnsweredMessageArrives": [
+      "MMemoryOrder-reach-a-wait-behind-a-command.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MMemoryOrder-repaired-two-topics.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "EachTopicInOrder",
+        "AnswersInOrder",
+        "RoomIsExact",
+        "AfterTheCommit",
+        "NobodyWaitsForAnotherTopic"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MMemoryOrder-repaired-two-topics-in-the-end.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "EachTopicInOrder",
+        "AnswersInOrder",
+        "RoomIsExact",
+        "AfterTheCommit",
+        "NobodyWaitsForAnotherTopic"
+      ],
+      "property": "EveryAnsweredMessageArrives",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MMemoryOrder-repaired-one-topic.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "EachTopicInOrder",
+        "AnswersInOrder",
+        "RoomIsExact",
+        "AfterTheCommit",
+        "NobodyWaitsForAnotherTopic"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MMemoryOrder-repaired-little-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "EachTopicInOrder",
+        "AnswersInOrder",
+        "RoomIsExact",
+        "AfterTheCommit",
+        "NobodyWaitsForAnotherTopic"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MMemoryOrder-mut-a-message-passes-one-with-a-command.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EachTopicInOrder",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-an-answer-passes-an-earlier-one.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AnswersInOrder",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-copies-leave-before-the-commit.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AfterTheCommit",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-an-answer-leaves-before-the-commit.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AfterTheCommit",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-every-topic-waits-for-a-command.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForAnotherTopic",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-a-refusal-keeps-the-room.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "RoomIsExact",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-an-end-gives-room-back-twice.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "RoomIsExact",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-an-end-keeps-the-room-of-what-is-with-the-store.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "RoomIsExact",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-a-refusal-holds-what-follows.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryAnsweredMessageArrives",
+      "allow_deadlock": "a wait that nothing ends is the violation itself",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-mut-the-end-of-the-publisher-drops-what-was-accepted.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryAnsweredMessageArrives",
+      "allow_deadlock": "a wait that nothing ends is the violation itself",
+      "pending": {
+        "date": "2026-12-26",
+        "reason": "the tests come with the code"
+      }
+    },
+    {
+      "config": "MMemoryOrder-reach-a-wait-behind-a-command.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitBehindACommandWitness"
+    },
+    {
+      "config": "MMemoryOrder-reach-a-receiver-gone-before-the-commit.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReceiverGoneBeforeTheCommitWitness"
+    },
+    {
+      "config": "MMemoryOrder-reach-two-freed-at-once.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoFreedAtOnceWitness"
+    },
+    {
+      "config": "MMemoryOrder-reach-a-refusal-before-one-that-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusalBeforeOneThatWaitsWitness"
+    }
+  ]
+}
