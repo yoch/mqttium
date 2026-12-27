@@ -960,7 +960,7 @@ fn an_undercharged_inline_effect_trips_the_check_at_its_submission() {
         FORCE_REPLY_ROOM.with(|room| room.set(Some(usize::MAX)));
         for id in 1..=ROOM as u8 + 1 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'u', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'u', 0, id, 0, b'v'])
                 .unwrap();
         }
         round(runtime, Instant::now());
