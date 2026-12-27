@@ -3,11 +3,14 @@
 `mqttiumd_wire::codec` and `mqttiumd_wire::ws::frame` hold the bounded
 MQTT 3.1.1 / 5.0 wire parser and the RFC 6455 / MQTT-6.0.0 WebSocket frame
 reader. The product keeps `std::str::from_utf8` in both modules; to keep
-CBMC out of the standard library's SWAR validation loop, the proof crate
-stubs `core::str::from_utf8` with a pure RFC 3629 model (`model_from_utf8`,
-asserting `bytes.len() <= 4`, or `model_from_utf8_empty`, asserting
-`bytes.is_empty()`), after proving that the model agrees with
-`core::str::from_utf8` on every sequence of up to 4 bytes.
+CBMC out of the standard library's word-at-a-time SWAR validation loop
+without using `unsafe`, the proof crate stubs `core::str::from_utf8` with
+`model_from_utf8` (which obtains the validated `&str` slice safely via
+`bytes.utf8_chunks().next()`, asserts `bytes.len() <= 4`, and asserts that
+its verdict matches the pure RFC 3629 model `model_utf8_valid_4`) or
+`model_from_utf8_empty` (asserting `bytes.is_empty()`), after proving in
+Property 0 that `model_utf8_valid_4` agrees with `core::str::from_utf8` on
+every sequence of up to 4 bytes.
 
 What is left assumed by that stub: that the model and `core::str::from_utf8`
 agree on longer texts, which are sequences of such characters (and every

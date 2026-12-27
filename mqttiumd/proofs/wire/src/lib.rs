@@ -123,20 +123,25 @@ mod harnesses {
         Ok(_) => unreachable!(),
     };
 
-    #[allow(dead_code, unsafe_code)]
+    #[allow(dead_code)]
     fn model_from_utf8(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
         assert!(
             bytes.len() <= 4,
             "W0b: stubbed core::str::from_utf8 only sees 0..=4-byte slices in this proof"
         );
-        if model_utf8_valid_4(bytes) {
-            // SAFETY: `model_utf8_valid_4` verified RFC 3629 UTF-8 validity on
-            // `0..=4` bytes, proved equivalent to `core::str::from_utf8` by
-            // `utf8_model_matches_std_str_from_utf8`.
-            Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
-        } else {
-            Err(MODEL_UTF8_ERROR)
-        }
+        let expected = model_utf8_valid_4(bytes);
+        let res = match bytes.utf8_chunks().next() {
+            None => Ok(""),
+            Some(chunk) if chunk.invalid().is_empty() && chunk.valid().len() == bytes.len() => {
+                Ok(chunk.valid())
+            }
+            Some(_) => Err(MODEL_UTF8_ERROR),
+        };
+        assert!(
+            res.is_ok() == expected,
+            "W0c: safe utf8_chunks agrees with RFC 3629 UTF-8 model"
+        );
+        res
     }
 
     /// Zero-loop stub for harnesses where `core::str::from_utf8` is only
