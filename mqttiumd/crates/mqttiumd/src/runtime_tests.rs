@@ -3414,7 +3414,7 @@ fn a_publication_waits_for_the_exchange_credit_of_an_admission_in_flight() {
         let (generation, mut client) = connected(runtime, b"credit-waits");
         for id in 1..=3u8 {
             runtime
-                .packet(generation, 0x32, vec![0, 1, b't', 0, id, 0, b'v'])
+                .packet(generation, 0x33, vec![0, 1, b't', 0, id, 0, b'v'])
                 .unwrap();
         }
         for id in 1..=3u8 {
@@ -3477,7 +3477,7 @@ fn a_write_confirmation_alone_takes_up_a_publication_that_waits_for_a_credit() {
         };
         for id in 1..=3u8 {
             runtime
-                .packet(generation, 0x32, vec![0, 1, b't', 0, id, 0, b'v'])
+                .packet(generation, 0x33, vec![0, 1, b't', 0, id, 0, b'v'])
                 .unwrap();
         }
         for id in 1..=3u8 {
@@ -3532,7 +3532,7 @@ fn a_write_confirmation_alone_takes_up_a_publication_that_waits_for_a_credit() {
             }
         }
         runtime
-            .packet(generation, 0x32, vec![0, 1, b't', 0, 4, 0, b'v'])
+            .packet(generation, 0x33, vec![0, 1, b't', 0, 4, 0, b'v'])
             .unwrap();
         forward(&held);
         let (kind, body) = served_frame(runtime, &mut client);
@@ -4247,7 +4247,7 @@ fn a_peer_reuses_qos1_identifier_before_the_old_internal_written_receipt() {
         assert_eq!(read_frame(&mut client).0, 0x20);
         let session = runtime.sessions[b"qos1-reuse-race".as_slice()].id;
         let id = InboundPacketId::new(1).unwrap();
-        runtime.packet(generation, 0x32, publish_body(1)).unwrap();
+        runtime.packet(generation, 0x33, publish_body(1)).unwrap();
         until(runtime, |r| {
             r.frames.values().any(|p| p.kind == FrameKind::Puback)
         });
@@ -4260,7 +4260,7 @@ fn a_peer_reuses_qos1_identifier_before_the_old_internal_written_receipt() {
             .find(|(_, f)| f.kind == FrameKind::Puback)
             .unwrap()
             .0;
-        runtime.packet(generation, 0x3a, publish_body(1)).unwrap();
+        runtime.packet(generation, 0x3b, publish_body(1)).unwrap();
         let serial = runtime.peers[&generation].receiving_serial(1);
         runtime.drain_inputs().unwrap();
         assert_eq!(
@@ -4990,7 +4990,7 @@ fn a_full_ordinary_lane_still_collects_an_authentic_writer_reply() {
                 && r.inputs.is_empty()
         });
         assert_eq!(read_frame(&mut client).0, 0x20);
-        runtime.packet(generation, 0x32, publish_body(1)).unwrap();
+        runtime.packet(generation, 0x33, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         let response = runtime
             .writer
@@ -5030,7 +5030,7 @@ fn a_saturated_four_slot_output_retains_the_committed_puback_until_terminal_fail
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
         until(runtime, |r| r.frames.is_empty());
-        runtime.packet(generation, 0x32, publish_body(1)).unwrap();
+        runtime.packet(generation, 0x33, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.inflight.len(), 1);
         // Hold the connection adapter at the receiver side of its real bounded
@@ -5106,7 +5106,8 @@ fn a_saturated_four_slot_output_retains_the_committed_puback_until_terminal_fail
             2,
             "the durable Open and accepted admission both survive transport failure"
         );
-        assert!(state.inbound.is_empty() && state.publications.is_empty());
+        assert!(state.inbound.is_empty() && state.outbound.is_empty());
+        assert_eq!(state.publications.len(), 1, "the retained message");
         drop((original, receiver));
     });
 }
@@ -5276,7 +5277,7 @@ fn the_largest_client_topic_fits_the_journal_record_budget() {
         body.extend_from_slice(&u16::try_from(topic.len()).unwrap().to_be_bytes());
         body.extend_from_slice(&topic);
         body.extend_from_slice(&[0, 1, 5, 2, 0xff, 0xff, 0xff, 0xfe, b'v']);
-        let mut publish = vec![0x32];
+        let mut publish = vec![0x33];
         let mut remaining = body.len();
         loop {
             let byte = (remaining % 128) as u8;
@@ -5478,7 +5479,7 @@ fn terminal_admission_results_retire_deadlines_after_the_owner_applies_them() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        runtime.packet(generation, 0x32, publish_body(1)).unwrap();
+        runtime.packet(generation, 0x33, publish_body(1)).unwrap();
         until(runtime, |r| {
             r.frames.values().any(|p| p.kind == FrameKind::Puback)
         });
@@ -6802,7 +6803,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             "the confirmed Open owns one consumed receipt before publications"
         );
         for _ in known_open_span..RECEIPT_COLLECTION_TRIGGER - 1 {
-            runtime.packet(generation, 0x32, publish_body(1)).unwrap();
+            runtime.packet(generation, 0x33, publish_body(1)).unwrap();
             until(runtime, |r| {
                 r.frames.values().any(|f| f.kind == FrameKind::Puback)
             });
@@ -6811,7 +6812,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
                 !r.frames.values().any(|f| f.kind == FrameKind::Puback)
             });
         }
-        runtime.packet(generation, 0x32, publish_body(1)).unwrap();
+        runtime.packet(generation, 0x33, publish_body(1)).unwrap();
         let deadline = Instant::now() + PATIENCE;
         while !runtime
             .owner
@@ -6835,7 +6836,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         runtime.connections().unwrap();
         runtime.drain_inputs().unwrap();
         for id in 2..=5 {
-            runtime.packet(generation, 0x32, publish_body(id)).unwrap();
+            runtime.packet(generation, 0x33, publish_body(id)).unwrap();
             runtime.drain_inputs().unwrap();
         }
         let ordinary: Vec<_> = runtime
@@ -7245,11 +7246,11 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
         runtime.owner.set_messages_in_flight(IN_FLIGHT + 1);
         for identifier in 1..=8 {
             runtime
-                .packet(first, 0x32, publish_body(identifier))
+                .packet(first, 0x33, publish_body(identifier))
                 .unwrap();
             runtime.drain_inputs().unwrap();
             runtime
-                .packet(second, 0x32, publish_body(identifier))
+                .packet(second, 0x33, publish_body(identifier))
                 .unwrap();
             runtime.drain_inputs().unwrap();
         }
@@ -7258,7 +7259,7 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
             IN_FLIGHT,
             "sixteen actual submissions block the ordinary effect head until their correlated replies are collected"
         );
-        runtime.packet(third, 0x32, publish_body(1)).unwrap();
+        runtime.packet(third, 0x33, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         let blocked_persist = runtime
             .owner
@@ -7269,7 +7270,7 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
             .id();
         assert!(matches!(
             runtime.owner.outbox().pending().next().unwrap().effect(),
-            Effect::Persist { command } if matches!(command.recipe.get(), Recipe::AdmitPublication(admission) if admission.source.session == runtime.sessions[b"takeover-pressure-c".as_slice()].id)
+            Effect::Persist { command } if matches!(command.recipe.get().admission(), Some(admission) if admission.source.session == runtime.sessions[b"takeover-pressure-c".as_slice()].id)
         ));
         // Observe a real old-generation PUBACK before the takeover cut, then
         // keep a copy of the already correlated fact for a later replay.

@@ -1,7 +1,8 @@
-//! What the stored messages, and the messages in transit, may take,
-//! sized once at the start: a part of the memory of the machine, or of its
-//! container's when that is lower; for the stored messages of a `durable`
-//! store, a part of the file system that holds it.
+//! What the stored messages, those of the sessions that end with their
+//! connection, and the messages in transit may take, sized once at the start: a
+//! part of the memory of the machine, or of its container's when that is lower;
+//! for the stored messages of a `durable` store, a part of the file system that
+//! holds it.
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,8 +12,9 @@ use serde_json::json;
 use crate::capacities::Capacities;
 use crate::writer::{Failure, StorageMode, io_cause};
 
-/// `mqttiumd_stored_messages_limit` and `mqttiumd_transit_messages_limit`: a
-/// percentage of what the machine has, or a size.
+/// `mqttiumd_stored_messages_limit`, `mqttiumd_clean_session_messages_limit` and
+/// `mqttiumd_transit_messages_limit`: a percentage of what the machine has, or a
+/// size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeSetting {
     Percent(u8),
@@ -92,6 +94,31 @@ struct Medium {
     available: Option<u64>,
 }
 
+impl Medium {
+    fn tells(&self, details: &mut serde_json::Value) {
+        details["of"] = self.name.into();
+        details["total_bytes"] = self.total.to_string().into();
+    }
+}
+
+/// The part of the memory that `setting` gives; without it `percent`, or the
+/// `least`, or `not_told` where the system does not tell its memory. An error: a
+/// percentage was asked of a size the system does not tell.
+fn part_of(
+    memory: Option<Medium>,
+    setting: Option<SizeSetting>,
+    percent: u8,
+    (least, not_told): (u64, u64),
+) -> Result<u64, ReadError> {
+    let told = memory.ok_or(ReadError::Unavailable);
+    match setting {
+        Some(written) => written.bytes(told),
+        None => Ok(
+            (SizeSetting::Percent(percent).bytes(told)).map_or(not_told, |part| part.max(least))
+        ),
+    }
+}
+
 /// The size the stored messages may take in this run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sizing {
@@ -104,8 +131,6 @@ pub struct Sizing {
 }
 
 impl Sizing {
-    const DEFAULT: SizeSetting = SizeSetting::Percent(25);
-
     /// Sizes `setting`, if there is one, for a store at `db` of `mode`.
     pub fn at_start(
         setting: Option<SizeSetting>,
@@ -118,19 +143,29 @@ impl Sizing {
                 memory(Path::new("/")).ok_or(ReadError::Unavailable)
             }
         };
-        Self::of(setting, medium).map_err(|cause| Failure {
+        Self::of(setting, Self::default_of(mode), medium).map_err(|cause| Failure {
             read: Some((cause, ReadPhase::Open)),
             ..Failure::plain("stored_messages_limit_unmeasured")
+        })
+    }
+
+    /// A quarter of what holds the store. In memory, `CleanSessions` has its part
+    /// of that quarter.
+    const fn default_of(mode: StorageMode) -> SizeSetting {
+        SizeSetting::Percent(match mode {
+            StorageMode::Durable => 25,
+            StorageMode::Log | StorageMode::Volatile { .. } => 25 - CleanSessions::PERCENT,
         })
     }
 
     /// An error: a percentage was asked of a size the system does not tell.
     fn of(
         setting: Option<SizeSetting>,
+        default: SizeSetting,
         medium: Result<Medium, ReadError>,
     ) -> Result<Self, ReadError> {
         let limit = setting.unwrap_or(match medium {
-            Ok(_) => Self::DEFAULT,
+            Ok(_) => default,
             Err(_) => UNMEASURED,
         });
         Ok(Self {
@@ -170,8 +205,7 @@ impl Sizing {
             "will_bytes": budget.wills.to_string(),
         });
         if let Some(medium) = self.medium {
-            details["of"] = medium.name.into();
-            details["total_bytes"] = medium.total.to_string().into();
+            medium.tells(&mut details);
             if let Some(available) = medium.available {
                 details["available_bytes"] = available.to_string().into();
             }
@@ -217,6 +251,73 @@ impl Sizing {
     }
 }
 
+/// What the messages at QoS 1 and 2 of the sessions that end with their
+/// connection may take in this run (`Owner::set_memory_lines`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CleanSessions {
+    setting: Option<SizeSetting>,
+    medium: Option<Medium>,
+    pub bytes: u64,
+}
+
+impl CleanSessions {
+    const PERCENT: u8 = 6;
+    /// What they take at least where nothing is written: more than three of the
+    /// longest messages.
+    const LEAST: u64 = 4 << 20;
+    /// What they take where the system does not tell its memory.
+    pub const NOT_TOLD: u64 = 128 << 20;
+
+    pub fn at_start(setting: Option<SizeSetting>) -> Result<Self, Failure> {
+        Self::of(setting, memory(Path::new("/"))).map_err(|cause| Failure {
+            read: Some((cause, ReadPhase::Open)),
+            ..Failure::plain("clean_session_messages_limit_unmeasured")
+        })
+    }
+
+    /// An error: a percentage was asked of a size the system does not tell.
+    fn of(setting: Option<SizeSetting>, medium: Option<Medium>) -> Result<Self, ReadError> {
+        let bytes = part_of(
+            medium,
+            setting,
+            Self::PERCENT,
+            (Self::LEAST, Self::NOT_TOLD),
+        )?;
+        Ok(Self {
+            setting,
+            medium,
+            bytes,
+        })
+    }
+
+    fn setting(&self) -> SizeSetting {
+        self.setting.unwrap_or(SizeSetting::Percent(Self::PERCENT))
+    }
+
+    /// What the start says of it.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "mqttiumd_clean_session_messages_limit {} ({} bytes)",
+            self.setting(),
+            self.bytes
+        )
+    }
+
+    /// The journal's record of the size, its bytes as texts.
+    #[must_use]
+    pub fn details(&self) -> serde_json::Value {
+        let mut details = json!({
+            "setting": self.setting().to_string(),
+            "limit_bytes": self.bytes.to_string(),
+        });
+        if let Some(medium) = self.medium {
+            medium.tells(&mut details);
+        }
+        details
+    }
+}
+
 /// What the messages in transit may take in this run, in three equal parts:
 /// those that go out at QoS 0, those loaded from the store to go out, and the
 /// packets that arrive and are not whole yet.
@@ -228,7 +329,7 @@ pub struct Transit {
 }
 
 impl Transit {
-    const DEFAULT: SizeSetting = SizeSetting::Percent(9);
+    const PERCENT: u8 = 9;
     /// What they take at least where nothing is written, for each share: 4 MiB
     /// for each part, more than three of the longest messages.
     const LEAST_SHARE: u64 = 12 << 20;
@@ -246,13 +347,8 @@ impl Transit {
 
     /// An error: a percentage was asked of a size the system does not tell.
     fn of(setting: Option<SizeSetting>, medium: Option<Medium>) -> Result<Self, ReadError> {
-        let told = medium.ok_or(ReadError::Unavailable);
-        let bytes = match setting {
-            Some(written) => written.bytes(told)?,
-            None => Self::DEFAULT
-                .bytes(told)
-                .map_or(Self::NOT_TOLD, |part| part.max(Self::LEAST_SHARE)),
-        };
+        let otherwise = (Self::LEAST_SHARE, Self::NOT_TOLD);
+        let bytes = part_of(medium, setting, Self::PERCENT, otherwise)?;
         Ok(Self {
             setting,
             medium,
@@ -296,7 +392,7 @@ impl Transit {
     #[must_use]
     pub fn details(&self) -> serde_json::Value {
         let mut details = json!({
-            "setting": self.setting.unwrap_or(Self::DEFAULT).to_string(),
+            "setting": self.setting.unwrap_or(SizeSetting::Percent(Self::PERCENT)).to_string(),
             "transit_bytes": self.bytes.to_string(),
             "arriving_bytes": self.arriving().to_string(),
             "shares": 1,
@@ -304,8 +400,7 @@ impl Transit {
             "accepting_bytes": self.accepting().to_string(),
         });
         if let Some(medium) = self.medium {
-            details["of"] = medium.name.into();
-            details["total_bytes"] = medium.total.to_string().into();
+            medium.tells(&mut details);
         }
         details
     }
@@ -449,6 +544,8 @@ fn limit_in(group: &Path, file: &OsStr) -> Option<u64> {
 mod tests {
     use super::*;
 
+    const QUARTER: SizeSetting = Sizing::default_of(StorageMode::Durable);
+
     #[test]
     fn the_setting_reads_a_percentage_or_a_size() {
         use SizeSetting::{Bytes, Percent};
@@ -496,7 +593,7 @@ mod tests {
             (None, told, 1_024_000, true),
             (None, not_told, 256 << 20, true),
         ] {
-            let run = Sizing::of(setting, medium)
+            let run = Sizing::of(setting, QUARTER, medium)
                 .unwrap()
                 .limits(&Capacities::DEFAULT);
             assert_eq!(run.limits.budget.stored, bytes - bytes / 9, "{setting:?}");
@@ -648,7 +745,12 @@ mod tests {
     #[test]
     fn a_size_short_of_the_capacities_is_told_with_both_numbers() {
         let of = |bytes| {
-            Sizing::of(Some(SizeSetting::Bytes(bytes)), Err(ReadError::Unavailable)).unwrap()
+            Sizing::of(
+                Some(SizeSetting::Bytes(bytes)),
+                QUARTER,
+                Err(ReadError::Unavailable),
+            )
+            .unwrap()
         };
         let many = Capacities {
             stored_messages: 1_000_000,
@@ -675,7 +777,7 @@ mod tests {
             available: Some(100),
         };
         let not_told = Err(ReadError::Unavailable);
-        let quarter = Sizing::of(None, Ok(medium)).unwrap();
+        let quarter = Sizing::of(None, QUARTER, Ok(medium)).unwrap();
         assert_eq!(quarter.bytes, 250);
         assert!(quarter.warning().unwrap().contains("has 100 bytes free"));
         assert_eq!(
@@ -686,17 +788,17 @@ mod tests {
                 "message_bytes": "196", "retained_bytes": "111", "will_bytes": "27",
             })
         );
-        let tenth = Sizing::of(Some(SizeSetting::Percent(10)), Ok(medium)).unwrap();
+        let tenth = Sizing::of(Some(SizeSetting::Percent(10)), QUARTER, Ok(medium)).unwrap();
         assert_eq!((tenth.bytes, tenth.warning()), (100, None));
-        let given = Sizing::of(Some(SizeSetting::Bytes(LEAST)), not_told).unwrap();
+        let given = Sizing::of(Some(SizeSetting::Bytes(LEAST)), QUARTER, not_told).unwrap();
         assert_eq!((given.bytes, given.warning()), (LEAST, None));
         // Asked for, it cannot be computed; without a setting, the start
         // has a size all the same, and says so.
         assert_eq!(
-            Sizing::of(Some(SizeSetting::Percent(25)), not_told),
+            Sizing::of(Some(SizeSetting::Percent(25)), QUARTER, not_told),
             Err(ReadError::Unavailable)
         );
-        let fixed = Sizing::of(None, not_told).unwrap();
+        let fixed = Sizing::of(None, QUARTER, not_told).unwrap();
         assert_eq!(fixed.warning(), None);
         assert_eq!(
             fixed.details(),
@@ -712,8 +814,57 @@ mod tests {
             available: None,
             ..medium
         };
-        let all = Sizing::of(Some(SizeSetting::Percent(100)), Ok(whole)).unwrap();
+        let all = Sizing::of(Some(SizeSetting::Percent(100)), QUARTER, Ok(whole)).unwrap();
         assert_eq!((all.bytes, all.warning()), (u64::MAX, None));
+    }
+
+    /// In memory, the stored messages leave their part of the quarter to those of
+    /// the sessions that end with their connection. What is written is taken as it
+    /// is.
+    #[test]
+    fn the_messages_of_clean_sessions_have_a_part_of_the_quarter() {
+        const GIB: u64 = 1 << 30;
+        let machine = |total| Medium {
+            name: "memory of the machine",
+            total,
+            available: None,
+        };
+        let volatile = StorageMode::Volatile {
+            snapshot_interval: None,
+        };
+        for (mode, percent) in [
+            (StorageMode::Durable, 25),
+            (StorageMode::Log, 19),
+            (volatile, 19),
+        ] {
+            let default = Sizing::default_of(mode);
+            assert_eq!(default, SizeSetting::Percent(percent), "{mode:?}");
+            let half = Some(SizeSetting::Percent(50));
+            let stored = Sizing::of(half, default, Ok(machine(1_000))).unwrap();
+            assert_eq!(stored.bytes, 500);
+        }
+        let of = |setting, total: Option<u64>| CleanSessions::of(setting, total.map(machine));
+        let bytes = |setting, total| of(setting, total).unwrap().bytes;
+        assert_eq!(bytes(None, Some(100 * GIB)), 6 * GIB);
+        assert_eq!(bytes(None, Some(GIB / 16)), 4 << 20);
+        assert_eq!(bytes(None, None), 128 << 20);
+        assert_eq!(bytes(Some(SizeSetting::Percent(1)), Some(1_000)), 10);
+        assert_eq!(bytes(Some(SizeSetting::Bytes(LEAST)), None), LEAST);
+        let percentage = Some(SizeSetting::Percent(1));
+        assert_eq!(of(percentage, None), Err(ReadError::Unavailable));
+        let default = of(None, Some(100 * GIB)).unwrap();
+        assert_eq!(
+            default.line(),
+            "mqttiumd_clean_session_messages_limit 6% (6442450944 bytes)"
+        );
+        assert_eq!(
+            default.details(),
+            json!({
+                "setting": "6%", "of": "memory of the machine",
+                "total_bytes": (100 * GIB).to_string(),
+                "limit_bytes": (6 * GIB).to_string(),
+            })
+        );
     }
 
     /// Without the setting, 9% of the memory, 12 MiB at least, and the start

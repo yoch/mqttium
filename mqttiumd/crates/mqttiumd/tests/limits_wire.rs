@@ -1976,7 +1976,7 @@ fn references_at_their_limit() {
     let (mut zero, _) = Client::session(addr, "mixed-zero", true, 0);
     assert_eq!(zero.subscribe(1, &[("mixed", 0)]), vec![0]);
     let mut ones = ["mixed-one", "mixed-two"].map(|name| {
-        let (mut client, _) = Client::session(addr, name, true, 0);
+        let (mut client, _) = Client::session(addr, name, false, 300);
         assert_eq!(client.subscribe(1, &[("mixed", 1)]), vec![1]);
         client
     });
@@ -4188,9 +4188,9 @@ fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
         client
     };
     subscribed("other", 3_600, "other").disconnect();
-    let silent = subscribed("silent", 0, "all");
-    let mut little = subscribed("little", 0, "all");
-    let mut sender = subscribed("sender", 0, "all");
+    let silent = subscribed("silent", 3_600, "all");
+    let mut little = subscribed("little", 3_600, "all");
+    let mut sender = subscribed("sender", 3_600, "all");
     let mut source = open("source", 0);
     for id in 1..=13 {
         let (topic, length) = if id == 13 {

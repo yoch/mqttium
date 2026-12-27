@@ -82,7 +82,7 @@ fn the_store_holds_the_messages_of_a_client(version: codec::Version) {
                 body.push(0);
             }
             body.resize(1_024, b'v');
-            stream.extend_from_slice(&[0x32, 0x80, 0x08]);
+            stream.extend_from_slice(&[0x33, 0x80, 0x08]);
             stream.extend_from_slice(&body);
         }
         stream.extend_from_slice(&[0xc0, 0]);

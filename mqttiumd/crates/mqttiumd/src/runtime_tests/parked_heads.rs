@@ -1162,7 +1162,7 @@ fn a_deferred_head_runs_on_its_release_under_another_connections_receipt_pressur
             // The result slot B waits for: D's publication is stored and
             // its result applied, with the receipt pressure standing.
             runtime
-                .packet(d, 0x32, vec![0, 1, b'u', 0, 1, 0, b'd'])
+                .packet(d, 0x33, vec![0, 1, b'u', 0, 1, 0, b'd'])
                 .unwrap();
             assert_eq!(served_frame(runtime, &mut d_socket).0, 0x40, "PUBACK");
             passes_until_wait(runtime);

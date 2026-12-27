@@ -8,7 +8,8 @@
 use super::business_room::{Mode, round};
 use super::ends_take_their_turn::at_its_limit;
 use super::release_path::{
-    at_pubrec, has, hold_the_last_reply_place, release_the_room, serve_for, serve_frames,
+    at_pubrec, has, hold_the_last_reply_place, kept_session, release_the_room, serve_for,
+    serve_frames,
 };
 use super::*;
 use mqttiumd_contract::effects::InboundPhase;
@@ -110,11 +111,12 @@ pub(super) fn until_gone(runtime: &mut Runtime<'_>, generation: ConnectionGenera
 /// exchange 7 is recorded for want of reply room, then a PUBLISH of 7
 /// arrives, a protocol error after the client's PUBREL, which closes the
 /// connection and unbinds it from its session in the owner. The session
-/// ends with its connection (expiry zero). While the room is held, past
+/// was kept, and ends with this connection (expiry zero). While the room is held, past
 /// the transport's closure, the session is not ended in the store; once
 /// the room is returned, the release commits, then the session ends.
 fn a_protocol_close_waits_for_a_requested_release(mode: Mode) {
     with_store(mode, 128, |runtime, directory| {
+        kept_session(runtime, b"protocol-close");
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, mut client, session) = at_pubrec(
             runtime,

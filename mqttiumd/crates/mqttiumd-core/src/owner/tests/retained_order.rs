@@ -1764,7 +1764,7 @@ fn a_later_message_ends_the_second_issue_for_its_receivers_only() {
     let mut flow = Flow::new();
     assert!(flow.publish(Qos::AtMostOnce, ASKED, b"old"));
     let old = flow.newest();
-    assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"new"));
+    assert!(flow.send(Qos::ExactlyOnce, false, ASKED, b"new"));
     let new = flow.newest();
     asks(&mut flow, 0);
     let _ = flow.lane.pop_front();

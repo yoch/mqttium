@@ -486,7 +486,7 @@ fn each_oracle_catches_its_planted_defect_on_a_kept_seed() {
 #[test]
 fn the_generator_reaches_a_takeover_over_an_unread_puback() {
     {
-        let seed = 2290;
+        let seed = 1776;
         let spec = spec(Family::Takeover, true);
         let outcome = run_seed(spec, seed, Mutant::None);
         assert!(

@@ -4,6 +4,7 @@
 
 use super::*;
 use mqttiumd_contract::live::{Line, LiveContent, LiveFrame, LivePlace};
+use mqttiumd_contract::pubsub::LiveOrigin;
 
 /// The headers of the last message: they differ by the version, the QoS and
 /// RETAIN.
@@ -18,12 +19,14 @@ struct Headers {
 }
 
 impl Headers {
-    /// That of `place` for a client of `version`, if the packet can be written.
-    fn of(&mut self, place: &LivePlace, version: Version) -> Option<&codec::EncodedSegments> {
+    /// That of `place` for the client of `peer`, if the packet can be written.
+    fn of(&mut self, place: &LivePlace, peer: &Peer) -> Option<&codec::EncodedSegments> {
         if self.of.replace(Arc::as_ptr(&place.content)) != Some(Arc::as_ptr(&place.content)) {
             self.made.clear();
         }
-        let retain = place.retain && (version == Version::V5 || codec::legacy_live_retain_kept());
+        let version = peer.version.unwrap_or_default();
+        let copy = matches!(place.content.message().origin, LiveOrigin::Copy { .. });
+        let retain = place.retain && peer.is_told_retain(copy);
         let key = (version, place.qos, retain);
         let at = self.made.iter().position(|(made, _)| *made == key);
         let at = at.unwrap_or_else(|| {
@@ -60,8 +63,7 @@ impl Sink<'_, '_> {
             let generation = connection.generation;
             let peer = self.peers.get_mut(&generation);
             let peer = peer.filter(|peer| peer.closing().is_none());
-            let version = |peer: &Peer| peer.version.unwrap_or_default();
-            let header = (peer.as_deref()).and_then(|peer| headers.of(&place, version(peer)));
+            let header = (peer.as_deref()).and_then(|peer| headers.of(&place, peer));
             let (Some(peer), Some(header)) = (peer, header) else {
                 self.live.add(LiveFrame::Shared(place.content).end());
                 continue;
@@ -75,6 +77,7 @@ impl Sink<'_, '_> {
                 })
             });
             let payload = (!message.payload.is_empty()).then(|| message.payload.clone());
+            let origin = message.origin;
             let sent = peer.io.try_send_outgoing(net::Write {
                 expiry: write_expiry,
                 correlation: Some((effect, connection)),
@@ -84,7 +87,23 @@ impl Sink<'_, '_> {
                 live: Some(LiveFrame::Shared(place.content)),
             });
             match sent {
-                Ok(()) => peer.live_given = true,
+                Ok(()) => {
+                    peer.live_given = true;
+                    let recorded = self.events.emit_with("frame_queued", || {
+                        json!({
+                            "connection": generation.get().to_string(),
+                            "details": {
+                                "packet_kind": "PUBLISH",
+                                "qos": place.qos as u8,
+                                "origin": qos0_origin(Qos0Origin::Live(origin)),
+                                "effect": effect_text(effect),
+                            },
+                        })
+                    });
+                    if recorded.is_err() {
+                        self.error = Some(Failure::plain("events_unavailable"));
+                    }
+                }
                 // It has just ended, and says so itself.
                 Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => {
                     if let Some(live) = frame.live {

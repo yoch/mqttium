@@ -1580,6 +1580,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         "mqttiumd_stored_messages_limit",
     );
     named |= check(
+        s.clean_session_messages_limit != t.clean_session_messages_limit,
+        "mqttiumd_clean_session_messages_limit",
+    );
+    named |= check(
         s.transit_messages_limit != t.transit_messages_limit,
         "mqttiumd_transit_messages_limit",
     );

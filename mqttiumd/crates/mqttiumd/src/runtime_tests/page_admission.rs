@@ -277,6 +277,9 @@ pub(super) fn six_subscribers_wait_to_read(writers: Writers) {
 pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
     with_writers(writers, 16, 1, |runtime| {
         let (a, _a_client) = subscriber(runtime, b"retire-a", 8, SessionExpiry::Never, b'a');
+        for client_id in [b"retire-b", b"retire-c"] {
+            super::release_path::kept_session(runtime, client_id);
+        }
         let (b, mut b_client) =
             subscriber(runtime, b"retire-b", 8, SessionExpiry::OnDisconnect, b'b');
         let (c, mut c_client) =

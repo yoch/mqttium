@@ -3978,6 +3978,8 @@ fn unmatched(raw: u16, qos: Qos, retain: bool) -> Input {
 /// target keeps the plain success (every other test of this module),
 /// and so does a PUBREC, with or without a target, at the commit and
 /// when it is sent again: the reference broker sends no other.
+///
+/// The PUBACK waits for the store only if the message is retained.
 #[test]
 fn an_admitted_publication_without_a_target_is_acknowledged_as_matching_no_subscription() {
     let mut world = World::connected();
@@ -3991,20 +3993,29 @@ fn an_admitted_publication_without_a_target_is_acknowledged_as_matching_no_subsc
     let release = world.submit(pubrel(7));
     assert_eq!(world.sent(committed(&release)), ["EmitPubcomp"]);
 
-    let mut world = World::connected();
-    let admission = world.submit(unmatched(8, Qos::AtLeastOnce, false));
-    world.applied(committed(&admission));
-    let effects = world.drain();
-    let Effect::EmitFrame { frame, .. } = effects[0].1 else {
-        panic!("a frame")
-    };
-    assert_eq!(
-        frame,
-        OutboundFrame::Puback {
-            packet_id: packet_id(8),
-            reason: PubackReason::NoMatchingSubscribers
+    for retained in [false, true] {
+        let mut world = World::connected();
+        world.owner.lifecycle_enabled = true;
+        let message = unmatched(8, Qos::AtLeastOnce, retained);
+        if retained {
+            world.applied(message);
+            let admission = world.submitted();
+            world.applied(committed(&admission));
+        } else {
+            world.applied(message);
         }
-    );
+        let effects = world.drain();
+        let Effect::EmitFrame { frame, .. } = effects[0].1 else {
+            panic!("a frame")
+        };
+        assert_eq!(
+            frame,
+            OutboundFrame::Puback {
+                packet_id: packet_id(8),
+                reason: PubackReason::NoMatchingSubscribers
+            }
+        );
+    }
 }
 
 /// A refusal stays a refusal whatever the targets: the reason of a

@@ -41,7 +41,7 @@ fn a_release_behind_a_discarded_copy_at_the_seal(mode: Mode, repeat: bool) {
         let (a, _client, session) =
             at_pubrec(runtime, mode, b"held-repeat", SessionExpiry::After(3600));
         runtime.hold_effects = true;
-        runtime.packet(a, 0x32, publish_body(3)).unwrap();
+        runtime.packet(a, 0x33, publish_body(3)).unwrap();
         let id = if repeat { 7 } else { 9 };
         runtime.packet(a, 0x34, publish_body(id)).unwrap();
         for _ in 0..4 {

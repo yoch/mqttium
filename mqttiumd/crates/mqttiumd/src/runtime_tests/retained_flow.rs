@@ -45,7 +45,7 @@ fn a_flow_of_retained_messages_shares_its_commits() {
             assert_eq!(runtime.deferred_inputs.len(), 1);
             // A frame reported written lets the one that waits be tried again,
             // in the place of this message in the pass: it may take another.
-            publish(runtime, subscriber, 0x32, OTHER, 1);
+            publish(runtime, subscriber, 0x33, OTHER, 1);
             until(runtime, |r| r.inflight.len() == count + 1);
             assert_eq!(runtime.deferred_inputs.len(), 1);
             let all: String = (b'a'..last).map(char::from).collect();
@@ -101,7 +101,7 @@ fn a_flow_of_retained_messages_holds_another_client_for_one_commit() {
                     publish(runtime, publisher, KEPT, TOPIC, b'a');
                     pump(runtime);
                 }
-                publish(runtime, other, 0x32, OTHER, 1);
+                publish(runtime, other, 0x33, OTHER, 1);
                 pump(runtime);
                 let before = gate.commits.load(Ordering::Acquire);
                 gate.grant();

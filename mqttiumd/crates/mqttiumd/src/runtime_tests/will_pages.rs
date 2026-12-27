@@ -110,7 +110,7 @@ fn a_publication_waits_for_one_page_of_wills() {
         let (sender, mut sending) = connected(runtime, b"sender");
         read(runtime, gate, |runtime| {
             FORCE_REPLY_ROOM.with(|room| room.set(Some(0)));
-            runtime.packet(sender, 0x32, publish_body(1)).unwrap();
+            runtime.packet(sender, 0x33, publish_body(1)).unwrap();
             pump(runtime);
         });
         assert_eq!(runtime.deferred_inputs.len(), 2);
@@ -206,7 +206,7 @@ fn a_page_cut_by_two_commits_keeps_its_order() {
                 let (sender, _) = senders[n % senders.len()];
                 let packet_id = u16::try_from(n / senders.len() + 1).unwrap();
                 runtime
-                    .packet(sender, 0x32, publish_body(packet_id))
+                    .packet(sender, 0x33, publish_body(packet_id))
                     .unwrap();
             }
             until(runtime, |r| r.inflight.len() == messages);

@@ -4588,7 +4588,7 @@ impl Owner {
         let source = &self.sessions.as_slice()[session];
         // Nobody could find its exchange again after a restart, whoever its
         // receivers are.
-        let light = self.lines.is_on() && !*retain && (qos == Qos::AtLeastOnce || source.in_memory);
+        let light = !*retain && (qos == Qos::AtLeastOnce || source.in_memory);
         let place = |draft: &mut Draft| {
             draft.message_held = !self.message_goes();
             if draft.message_held {

@@ -476,30 +476,21 @@ fn clients_that_start_anew_go_together() {
 }
 
 /// A session has its messages in memory from its opening to its end, or never:
-/// it ends with its connection, nothing of an earlier one was resumed, and the
-/// switch was on then.
+/// it ends with its connection, and nothing of an earlier one was resumed.
 #[test]
 fn a_session_is_in_memory_from_its_opening_or_never() {
     let expiries = [SessionExpiry::OnDisconnect, SessionExpiry::Never];
-    for (on, present, expiry) in [false, true].into_iter().flat_map(|on| {
-        [false, true]
-            .into_iter()
-            .flat_map(move |present| expiries.map(|expiry| (on, present, expiry)))
-    }) {
+    let cases = [false, true].map(|present| expiries.map(|expiry| (present, expiry)));
+    for (present, expiry) in cases.into_iter().flatten() {
         let mut world = world();
-        if on {
-            world.owner.set_memory_lines(1 << 20);
-        }
         let generation = ConnectionGeneration::new(11);
         applied(&mut world, product_settings(11, 5));
         let client = if present { &b"p1-c"[..] } else { b"p1-new" };
         let opens = asked(&mut world, open(11, client, expiry));
         let session = if present { OTHER } else { 9 };
         applied(&mut world, answer(opens, opened(session, present, expiry)));
-        let in_memory = on && !present && expiry == SessionExpiry::OnDisconnect;
+        let in_memory = !present && expiry == SessionExpiry::OnDisconnect;
         let window = world.owner.runs_exchanges(generation);
-        assert_eq!(window, in_memory.then_some(5), "{on} {present} {expiry:?}");
-        world.owner.set_memory_lines(1 << 20);
-        assert_eq!(world.owner.runs_exchanges(generation), window);
+        assert_eq!(window, in_memory.then_some(5), "{present} {expiry:?}");
     }
 }

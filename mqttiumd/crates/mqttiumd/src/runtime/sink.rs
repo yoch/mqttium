@@ -343,11 +343,10 @@ impl EffectSink for Sink<'_, '_> {
                         topic,
                         payload,
                         *retain
-                            && (version == Version::V5
-                                || peer.bridge
-                                || *cause == DeliveryCause::RetainedReplay
-                                || origin.is_present_value()
-                                || codec::legacy_live_retain_kept()),
+                            && peer.is_told_retain(
+                                *cause == DeliveryCause::RetainedReplay
+                                    || origin.is_present_value(),
+                            ),
                         expiry_val.map(|value| value.interval),
                         properties.as_deref(),
                     ) {
@@ -1119,11 +1118,7 @@ impl EffectSink for Sink<'_, '_> {
                     return offer.accept_mut(|_| {});
                 };
                 let version = peer.version.unwrap_or_default();
-                let retain = retain
-                    && (version == Version::V5
-                        || peer.bridge
-                        || *cause == DeliveryCause::RetainedReplay
-                        || codec::legacy_live_retain_kept());
+                let retain = retain && peer.is_told_retain(*cause == DeliveryCause::RetainedReplay);
                 let expiry_val = expiry.as_deref().copied();
                 let encoded = match codec::encode_delivery_segments(
                     version,

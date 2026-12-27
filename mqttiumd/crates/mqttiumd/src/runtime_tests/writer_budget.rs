@@ -244,7 +244,7 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
         assert_eq!(share, WRITER_INPUTS - 1);
         for id in 1..=3u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'e', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'e', 0, id, 0, b'v'])
                 .unwrap();
         }
         let persists = |r: &Runtime<'_>| {

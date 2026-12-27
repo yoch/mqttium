@@ -45,7 +45,7 @@ fn a_publication_waits_for_an_answer_that_is_slow_to_leave() {
         let (generation, mut client) = connected(runtime);
         runtime.peers[&generation].io.hold_output(true);
         for id in 1..=OVER {
-            runtime.packet(generation, 0x32, publish_body(id)).unwrap();
+            runtime.packet(generation, 0x33, publish_body(id)).unwrap();
         }
         until(runtime, |r| {
             let acknowledged = r.frames.values().filter(|p| p.kind == FrameKind::Puback);

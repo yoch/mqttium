@@ -40,7 +40,7 @@ pub(super) fn a_message_waits(runtime: &mut Runtime<'_>) -> TcpStream {
         .unwrap();
     assert_eq!(served_frame(runtime, &mut client).0, 0x20);
     FORCE_REPLY_ROOM.with(|room| room.set(Some(0)));
-    runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+    runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
     runtime.drain_inputs().unwrap();
     assert_eq!(runtime.deferred_inputs.len(), 1, "the message waits");
     assert_eq!(runtime.owner.lifecycle_count(), 0, "for no session");

@@ -339,7 +339,7 @@ fn a_will_goes_behind_the_publications_before_it() {
         let (page, _will_client) = super::reply_permits::held_will_page(runtime);
         runtime.held_results.push(page);
         // The answer of this one is not read.
-        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.inflight.len(), 1);
         let page = runtime.held_results.pop().expect("the page");

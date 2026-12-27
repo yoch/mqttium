@@ -61,8 +61,13 @@ pub struct Settings {
     pub log_checkpoint_bytes: u64,
     /// `mqttiumd_stored_messages_limit`: what the stored messages may take
     /// of the memory, or of the file system of a `durable` store; `None`:
-    /// 25% of it, or 256 MiB where the system does not tell it.
+    /// 19% of the memory, 25% of the file system, or 256 MiB where the system
+    /// does not tell its size.
     pub stored_messages_limit: Option<SizeSetting>,
+    /// `mqttiumd_clean_session_messages_limit`: what the messages at QoS 1 and 2
+    /// of the sessions that end with their connection may take of the memory;
+    /// `None`: `CleanSessions::of` tells it.
+    pub clean_session_messages_limit: Option<SizeSetting>,
     /// `mqttiumd_transit_messages_limit`: what the messages in transit may
     /// take of the memory; `None`: `Transit::of` tells it.
     pub transit_messages_limit: Option<SizeSetting>,
@@ -136,6 +141,7 @@ impl Default for Settings {
             events_queue_bytes: crate::events::QUEUE_BYTES as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             stored_messages_limit: None,
+            clean_session_messages_limit: None,
             transit_messages_limit: None,
             max_connections: None,
             bounds: Bounds::DEFAULT,
@@ -547,6 +553,7 @@ impl Settings {
             capacities: self.capacities.capacities(),
             max_queued_messages: self.max_queued_messages,
             message_size_limit: self.message_size_limit,
+            clean_session_bytes: Applied::DEFAULT.clean_session_bytes,
             outgoing_bytes: Applied::DEFAULT.outgoing_bytes,
             arriving_bytes: Applied::DEFAULT.arriving_bytes,
             accepting_bytes: Applied::DEFAULT.accepting_bytes,
@@ -692,6 +699,9 @@ pub struct Applied {
     pub capacities: Capacities,
     pub max_queued_messages: u32,
     pub message_size_limit: Option<u32>,
+    /// What the messages at QoS 1 and 2 of the sessions that end with their
+    /// connection may take (`CleanSessions::bytes`).
+    pub clean_session_bytes: u64,
     /// What the QoS 0 messages on their way to the clients, and apart those
     /// loaded from the store, may take in the core:
     /// the start sizes it (`Transit::outgoing`).
@@ -722,6 +732,7 @@ impl Applied {
         capacities: Capacities::DEFAULT,
         max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
         message_size_limit: None,
+        clean_session_bytes: crate::stored_memory::CleanSessions::NOT_TOLD,
         outgoing_bytes: crate::stored_memory::Transit::NOT_TOLD / 3,
         arriving_bytes: crate::stored_memory::Transit::NOT_TOLD / 3,
         accepting_bytes: crate::stored_memory::Transit::MOST_ACCEPTING,
@@ -876,15 +887,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `mqttiumd_stored_messages_limit` and `mqttiumd_transit_messages_limit`
-    /// are a percentage or a size; any other value refuses the configuration,
-    /// and a reload that changes one names it.
+    /// The limits of the messages in bytes are a percentage or a size; any other
+    /// value refuses the configuration, and a reload that changes one names it.
     #[test]
     fn the_limits_of_the_messages_are_a_percentage_or_a_size() {
         type Read = fn(&Settings) -> Option<SizeSetting>;
-        let settings: [(&str, Read); 2] = [
+        let settings: [(&str, Read); 3] = [
             ("mqttiumd_stored_messages_limit", |s| {
                 s.stored_messages_limit
+            }),
+            ("mqttiumd_clean_session_messages_limit", |s| {
+                s.clean_session_messages_limit
             }),
             ("mqttiumd_transit_messages_limit", |s| {
                 s.transit_messages_limit

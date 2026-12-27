@@ -172,18 +172,7 @@ struct Client {
 
 impl Client {
     fn connected(broker: &Broker, level: u8, client_id: &[u8]) -> Self {
-        let stream = TcpStream::connect(broker.addr).expect("connect");
-        let mut client = Self { stream };
-        let mut body = Vec::new();
-        bytes_field(b"MQTT", &mut body);
-        body.push(level);
-        body.push(0x02);
-        body.extend_from_slice(&60u16.to_be_bytes());
-        if level == V5 {
-            body.push(0);
-        }
-        bytes_field(client_id, &mut body);
-        client.send(&packet(0x10, &body));
+        let mut client = Self::resuming(broker, level, client_id);
         let read = client.read(Duration::from_secs(5));
         assert!(
             matches!(&read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0),
@@ -570,7 +559,13 @@ impl ComesBack {
             "conformance-guard: publisher-connected"
         );
         for packet_id in 1..=AHEAD {
-            other.send(&publish(level, 1, b"back/other", packet_id, b"ahead"));
+            other.send(&retained(publish(
+                level,
+                1,
+                b"back/other",
+                packet_id,
+                b"ahead",
+            )));
         }
         // Its PINGRESP says that the broker has what it sent.
         other.until_pong();
@@ -693,6 +688,12 @@ impl Client {
             }
         }
     }
+}
+
+/// A PUBLISH with RETAIN 1: it goes to the store, whoever receives it.
+fn retained(mut publish: Vec<u8>) -> Vec<u8> {
+    publish[0] |= 0x01;
+    publish
 }
 
 /// The copy (DUP 1) of a PUBLISH.
@@ -932,7 +933,7 @@ fn a_suback_that_waits_costs_no_message_of_a_reader() {
     let mut first = Client::connected(&broker, V311, b"slow-first");
     let mut second = Client::connected(&broker, V311, b"slow-second");
     let mut elsewhere = Client::connected(&broker, V311, b"slow-elsewhere");
-    first.send(&publish(V311, 1, b"slow/stored", 1, b"held"));
+    first.send(&retained(publish(V311, 1, b"slow/stored", 1, b"held")));
     assert!(broker.held(PREPARED, 1).is_some(), "the store waits");
 
     let live = |topic: &[u8], n: u8| {

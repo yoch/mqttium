@@ -221,7 +221,7 @@ fn a_reload_in_the_middle_of_a_group_takes_the_rights_of_all() {
         }
         for (id, topic) in [(3, b"t".as_slice()), (4, b"nothing/x")] {
             runtime
-                .packet(source, 0x32, publish_to(topic, id, b'0' + id as u8))
+                .packet(source, 0x33, publish_to(topic, id, b'0' + id as u8))
                 .unwrap();
         }
         for (_, client) in &mut readers {

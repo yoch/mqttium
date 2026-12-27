@@ -2268,9 +2268,7 @@ impl Owner {
                             .and_then(|&index| self.sessions.as_slice().get(index))
                             .map_or(0, |held| held.queued_messages);
                         // The one place that decides it.
-                        let in_memory = self.lines.is_on()
-                            && !session_present
-                            && expiry == SessionExpiry::OnDisconnect;
+                        let in_memory = !session_present && expiry == SessionExpiry::OnDisconnect;
                         let value = Session {
                             in_memory,
                             owner,

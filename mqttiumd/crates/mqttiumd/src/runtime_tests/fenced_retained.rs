@@ -279,7 +279,7 @@ fn a_fenced_retained_message_holds_nobody() {
             if same_topic {
                 publish(runtime, other, 0x31, b'r', b'd');
             }
-            publish(runtime, third, 0x32, b'v', 1);
+            publish(runtime, third, 0x33, b'v', 1);
             subscribe(runtime, asking, b'r', 0);
             assert_eq!(served_frame(runtime, &mut acknowledged).0, 0x40, "{label}");
             assert_eq!(served_frame(runtime, &mut asked).0, 0x90, "{label}");
@@ -287,7 +287,7 @@ fn a_fenced_retained_message_holds_nobody() {
             let (before, after) = if same_topic { ("d", "") } else { ("a", "b") };
             assert_eq!(payloads(runtime, &mut asked, 1, false), before, "{label}");
             assert!(runtime.deferred_inputs.is_empty(), "{label}: one waits");
-            assert_eq!(retained_topics(directory), [b"r", b"s"], "{label}");
+            assert_eq!(retained_topics(directory), [b"r", b"s", b"v"], "{label}");
             delays_end(runtime);
             until(runtime, |r| r.inflight.is_empty());
             let had = payloads(runtime, &mut asked, after.len(), false);
@@ -463,7 +463,7 @@ fn a_fenced_retained_message_an_ending_session_and_an_unsubscribe_are_all_served
                 0xb0,
                 "{label}: the UNSUBSCRIBE"
             );
-            publish(runtime, publisher, 0x32, b'v', 1);
+            publish(runtime, publisher, 0x33, b'v', 1);
             assert_eq!(
                 served_frame(runtime, &mut publishing).0,
                 0x40,
@@ -506,7 +506,7 @@ fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
                 let full = last.min(used(runtime) + 8);
                 for _ in used(runtime)..full {
                     id += 1;
-                    runtime.packet(busy, 0x32, publish_body(id)).unwrap();
+                    runtime.packet(busy, 0x33, publish_body(id)).unwrap();
                 }
                 let deadline = Instant::now() + PATIENCE;
                 while used(runtime) < full
@@ -518,7 +518,7 @@ fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
                 }
             }
             if behind == 1 {
-                runtime.packet(busy, 0x32, publish_body(id + 1)).unwrap();
+                runtime.packet(busy, 0x33, publish_body(id + 1)).unwrap();
             }
             until(runtime, |r| r.deferred_inputs.len() >= behind);
             runtime

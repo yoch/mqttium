@@ -94,7 +94,7 @@ fn a_deferred_publication_is_admitted_as_soon_as_before_once_the_lifecycle_empti
         runtime.hold_effects = true;
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.owner.lifecycle_count(), 1);
-        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         assert_eq!(
             runtime.deferred_inputs.len(),

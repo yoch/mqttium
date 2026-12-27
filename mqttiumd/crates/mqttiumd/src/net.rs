@@ -3883,6 +3883,13 @@ impl Connection {
         (packets, writes, ended)
     }
 
+    /// The answers of the client to the exchanges that the connection runs.
+    #[cfg(test)]
+    pub(crate) fn exchanges_answered(&self) -> u64 {
+        let state = self.core.outgoing.lock().unwrap();
+        (state.exchanges.as_deref()).map_or(0, window::Exchanges::answers)
+    }
+
     /// Waits, at most `patience`, until this transport rests or has
     /// ended: no run of its task asked for, queued or in progress, the
     /// last one ended idle, and no frame waits in its output queue unless

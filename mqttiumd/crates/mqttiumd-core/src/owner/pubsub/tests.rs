@@ -4277,6 +4277,16 @@ fn message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl() {
         for retain in [false, true] {
             let mut owner = world();
             owner.lifecycle_enabled = true;
+            // The message has a row, for a client that is not connected.
+            let reader = Route {
+                fully_covered: true,
+                topic: bytes(b"topic"),
+                target: SessionId::new(2),
+                target_revision: Revision::new(1),
+                max_qos: Qos::ExactlyOnce,
+                options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            };
+            owner.push_route(reader).unwrap();
             message_clock(&mut owner, 10);
             let packet = InboundPacket::Publish {
                 topic: bytes(b"topic"),

@@ -1239,7 +1239,16 @@ fn wait_for_events(broker: &Broker, pred: impl Fn(&WillEventCounts) -> bool) -> 
 #[test]
 fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
     let broker = Broker::start_with(&["--event-level", "audit"]);
-    let mut subscriber = connected(&broker, V311, b"will-subscriber");
+    // Its session is kept, so that the markers are admissions of the store.
+    let mut subscriber = Client::open(&broker);
+    subscriber.send(&packet(
+        0x10,
+        &connect_body(V311, 0, b"will-subscriber", &[]),
+    ));
+    assert!(
+        is_success(&subscriber.read()),
+        "conformance-guard: subscriber-connected"
+    );
     // Every non-$ topic on the wire; the audit event log below observes Will
     // and publication commits regardless of topic (including `$` topics and
     // topics with no subscribers).

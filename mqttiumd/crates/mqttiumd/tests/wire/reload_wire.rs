@@ -902,11 +902,11 @@ fn a_replay_the_rules_narrowed_goes_on_after_a_crash_in_log_storage() {
     for (_, id) in &acknowledged {
         sub.write_all(&[0x40, 2, id[0], id[1]]).unwrap();
     }
-    // The PUBACK of a PUBLISH that follows them: they are in the log.
+    // The PUBACK of a retained PUBLISH that follows them: they are in the log.
     let mut body = Vec::new();
     field(b"mark", &mut body);
     body.extend_from_slice(&[0, 9, b'x']);
-    sub.write_all(&packet(0x32, &body)).unwrap();
+    sub.write_all(&packet(0x33, &body)).unwrap();
     sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     while read_packet(&mut sub).expect("a PUBACK").0 != 0x40 {}
     broker.kill_and_restart(&tail);

@@ -303,30 +303,32 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
     }
 }
 
-/// `mqttiumd_transit_messages_limit` is recorded at each start: a third for the
-/// messages that go out at QoS 0, a third for those loaded from the store, in
+/// What the messages in memory may take is recorded at each start: a third of
+/// `mqttiumd_transit_messages_limit` for those that go out at QoS 0, a third for
+/// those loaded from the store, and `mqttiumd_clean_session_messages_limit`.
 #[test]
-fn a_start_records_what_the_messages_in_transit_may_take() {
+fn a_start_records_what_the_messages_in_memory_may_take() {
     let dir = temp_dir("transit");
     let db = dir.join("store.sqlite");
     let conf = dir.join("mosquitto.conf");
     std::fs::write(
         &conf,
-        "allow_anonymous true\nmqttiumd_transit_messages_limit 1M\n",
+        "allow_anonymous true\nmqttiumd_transit_messages_limit 1M\n\
+         mqttiumd_clean_session_messages_limit 2M\n",
     )
     .unwrap();
-    {
-        let (shares, third) = (1, "349525");
-        let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
-        args.extend(limited(&db, "durable", "4M"));
-        RetainedSession::start(&args).stop();
-        let limit = details(&db, "transit_messages_limit");
-        assert_eq!(limit["setting"], "1048576", "{limit}");
-        assert_eq!(limit["transit_bytes"], "1048576", "{limit}");
-        assert_eq!(limit["arriving_bytes"], "349525", "{limit}");
-        assert_eq!(limit["shares"], shares, "{limit}");
-        assert_eq!(limit["share_bytes"], third, "{limit}");
-    }
+    let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
+    args.extend(limited(&db, "durable", "4M"));
+    RetainedSession::start(&args).stop();
+    let limit = details(&db, "transit_messages_limit");
+    assert_eq!(limit["setting"], "1048576", "{limit}");
+    assert_eq!(limit["transit_bytes"], "1048576", "{limit}");
+    assert_eq!(limit["arriving_bytes"], "349525", "{limit}");
+    assert_eq!(limit["shares"], 1, "{limit}");
+    assert_eq!(limit["share_bytes"], "349525", "{limit}");
+    let limit = details(&db, "clean_session_messages_limit");
+    assert_eq!(limit["setting"], "2097152", "{limit}");
+    assert_eq!(limit["limit_bytes"], "2097152", "{limit}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1026,7 +1026,7 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
             let (pub_gen, _pub_client) = connected(runtime, b"evict-pub");
             let saved_in_flight = runtime.limits.in_flight;
             runtime.set_in_flight_limit(0);
-            runtime.packet(pub_gen, 0x32, publish_body(1)).unwrap();
+            runtime.packet(pub_gen, 0x33, publish_body(1)).unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
             assert!(
@@ -1619,7 +1619,7 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
         );
         for id in 1..=2u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b't', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b't', 0, id, 0, b'v'])
                 .unwrap();
         }
         until(runtime, |r| {
@@ -1825,7 +1825,7 @@ fn a_will_wake_survives_a_nested_drain_that_absorbs_its_duplicate() {
             lane.into(),
         );
         runtime
-            .packet(other, 0x32, vec![0, 1, b'u', 0, 1, 0, b'v'])
+            .packet(other, 0x33, vec![0, 1, b'u', 0, 1, 0, b'v'])
             .unwrap();
         until(runtime, |r| {
             r.frames.values().any(|frame| {
@@ -1919,7 +1919,7 @@ fn a_repeated_undecided_answer_of_a_will_is_no_credit_progress() {
             );
             for id in 1..=2u8 {
                 runtime
-                    .packet(publisher, 0x32, vec![0, 1, b't', 0, id, 0, b'v'])
+                    .packet(publisher, 0x33, vec![0, 1, b't', 0, id, 0, b'v'])
                     .unwrap();
             }
             until(runtime, |r| {

@@ -75,7 +75,7 @@ fn the_first_writer_answer_alone_releases_the_in_flight_limit() {
         runtime.set_in_flight_limit(1);
         for id in 1..=2u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'i', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'i', 0, id, 0, b'v'])
                 .unwrap();
         }
         let pings = 3;

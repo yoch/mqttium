@@ -100,7 +100,7 @@ fn threaded_a_recorded_release_is_not_awaited_from_a_resumed_client() {
 fn store_an_answer(runtime: &mut Runtime<'_>, client_id: &[u8]) -> TcpStream {
     let (poker, poker_client) = connected(runtime, client_id);
     runtime
-        .packet(poker, 0x32, vec![0, 1, b'p', 0, 1, 0, b'v'])
+        .packet(poker, 0x33, vec![0, 1, b'p', 0, 1, 0, b'v'])
         .unwrap();
     poker_client
 }
@@ -128,7 +128,7 @@ fn nine_unknown_pubrels_wait_as_ordinary_responses(mode: Mode) {
             runtime.packet(unknown, 0x62, vec![0, id]).unwrap();
         }
         runtime
-            .packet(unknown, 0x32, vec![0, 1, b'u', 0, 40, 0, b'v'])
+            .packet(unknown, 0x33, vec![0, 1, b'u', 0, 40, 0, b'v'])
             .unwrap();
         for _ in 0..8 {
             round(runtime, Instant::now());

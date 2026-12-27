@@ -252,7 +252,7 @@ fn no_receipt_for_an_open(
     while used(runtime) < published {
         let before = used(runtime);
         id += 1;
-        runtime.packet(publisher, 0x32, publish_body(id)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(id)).unwrap();
         // One at a time: a client may have only so many unanswered.
         let deadline = Instant::now() + PATIENCE;
         while used(runtime) == before || !runtime.inflight.is_empty() {
@@ -286,7 +286,7 @@ fn a_publication_that_waits_for_a_receipt_is_tried_when_one_comes_back() {
     super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
         let (mut connections, _publisher) = no_receipt_for_an_open(runtime, 9);
         let (waiting, mut client) = connections.pop().expect("nine");
-        runtime.packet(waiting, 0x32, publish_body(1)).unwrap();
+        runtime.packet(waiting, 0x33, publish_body(1)).unwrap();
         until(runtime, |r| r.deferred_inputs.len() == 1);
         DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
         for (leaving, _left) in &connections {
@@ -448,7 +448,7 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
         // One publication first: the step outside the data plane that
         // follows the CONNECT's commit finds no live flight and leaves the
         // lifecycle quiet.
-        runtime.packet(publisher, 0x32, publish_body(1000)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(1000)).unwrap();
         runtime.drain_inputs().unwrap();
         group(runtime);
         assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
@@ -460,7 +460,7 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
         // grants is released (a PUBACK released once its write is seen),
         // one would find the window full and be deferred.
         for n in 1..=100u16 {
-            runtime.packet(publisher, 0x32, publish_body(n)).unwrap();
+            runtime.packet(publisher, 0x33, publish_body(n)).unwrap();
             runtime.drain_inputs().unwrap();
             group(runtime);
             assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);

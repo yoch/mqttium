@@ -321,6 +321,11 @@ impl Exchanges {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn answers(&self) -> u64 {
+        self.answers
+    }
+
     /// The client holds nothing, and nothing waits.
     #[cfg(test)]
     pub(super) fn is_idle(&self) -> bool {

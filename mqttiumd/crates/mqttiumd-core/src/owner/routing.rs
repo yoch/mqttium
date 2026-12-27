@@ -2732,6 +2732,12 @@ mod tests {
                 let effects = apply(&mut owner, publish_on(topic, qos, 1, 1));
                 if qos == Qos::AtMostOnce {
                     assert_eq!(owner.pubsub.volatile.len(), expected.len(), "{topic:?}");
+                } else if qos == Qos::AtLeastOnce && expected.is_empty() {
+                    let answer = OutboundFrame::Puback {
+                        packet_id: InboundPacketId::new(1).unwrap(),
+                        reason: PubackReason::NoMatchingSubscribers,
+                    };
+                    assert_eq!(frames(&effects), [answer], "{topic:?}");
                 } else {
                     assert_eq!(admitted_sessions(&effects), expected, "{qos:?} {topic:?}");
                 }

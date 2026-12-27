@@ -126,7 +126,7 @@ fn a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains
         runtime.drain_inputs().unwrap();
         let first_group = runtime.owner.lifecycle_count();
         assert!(first_group > 1, "the expiries are not batched");
-        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         assert!(
             !runtime.deferred_inputs.is_empty(),

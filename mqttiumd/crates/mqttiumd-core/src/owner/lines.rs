@@ -198,8 +198,6 @@ impl MemoryRoom {
 /// The lines of an owner.
 #[derive(Debug)]
 pub(super) struct Lines {
-    /// Whether sessions have them.
-    on: bool,
     /// One for each connection whose session is in memory.
     of: SeqMap<ConnectionGeneration, MemoryLine>,
     room: MemoryRoom,
@@ -253,16 +251,14 @@ pub(super) struct Given {
 impl Lines {
     pub(super) fn new(max_sessions: usize) -> Self {
         Self {
-            on: false,
             of: SeqMap::with_limit(max_sessions),
-            room: MemoryRoom::default(),
+            room: MemoryRoom {
+                limit: u64::MAX,
+                ..MemoryRoom::default()
+            },
             waits: shortage::Waits::default(),
             lost: BTreeMap::new(),
         }
-    }
-
-    pub(super) const fn is_on(&self) -> bool {
-        self.on
     }
 
     /// A message of `bytes` is accepted.
@@ -396,10 +392,9 @@ impl Lines {
 }
 
 impl Owner {
-    /// The sessions that end with their connection keep their messages in
-    /// memory, `limit` bytes at most.
+    /// The messages of the sessions that end with their connection take `limit`
+    /// bytes at most. There is no limit until this is said.
     pub fn set_memory_lines(&mut self, limit: u64) {
-        self.lines.on = true;
         self.lines.room.limit = limit;
     }
 
@@ -478,9 +473,6 @@ impl Owner {
         draft: &mut Draft,
     ) -> Vec<LineTarget> {
         let mut targets = Vec::new();
-        if !self.lines.on {
-            return targets;
-        }
         let of_properties = properties.map_or(0, PublishProperties::wire_len);
         let size =
             pubsub::publish_packet_size(topic.len(), payload.len(), true, expires, of_properties);

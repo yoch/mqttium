@@ -469,7 +469,7 @@ fn a_refused_member_is_admitted_after_a_real_answer() {
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.owner.lifecycle_count(), 0);
         runtime.force_result_slots = None;
-        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
         let deadline = Instant::now() + PATIENCE;
         while !expiry_live(runtime) && runtime.lifecycle.expiries_waiting() != 0 {
             assert!(Instant::now() < deadline, "{}", runtime.rest_report());

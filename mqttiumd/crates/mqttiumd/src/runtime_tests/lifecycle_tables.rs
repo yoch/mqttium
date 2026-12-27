@@ -252,13 +252,13 @@ fn resume_under_the_route_barrier(k: usize) -> Waited {
             runtime,
             subject_connect(false, SessionExpiry::After(600)),
             |r| {
-                r.packet(publisher, 0x32, publish_body(sent)).unwrap();
+                r.packet(publisher, 0x33, publish_body(sent)).unwrap();
                 r.drain_inputs().unwrap();
             },
         );
         found = Some(waited(runtime, open_live(subject), is_expiry, |r| {
             sent += 1;
-            r.packet(publisher, 0x32, publish_body(sent)).unwrap();
+            r.packet(publisher, 0x33, publish_body(sent)).unwrap();
         }));
         settle(runtime);
     });

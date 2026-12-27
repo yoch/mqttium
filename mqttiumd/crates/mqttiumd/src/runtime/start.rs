@@ -807,11 +807,22 @@ pub fn run(config: Config) -> Result<(), Failure> {
             .map_err(event_failure)?;
     }
     let store_limits = stored.limits(limits.capacities());
+    let clean =
+        crate::stored_memory::CleanSessions::at_start(config.settings.clean_session_messages_limit)
+            .map_err(|failure| refused(&events, failure))?;
+    limits.settings.clean_session_bytes = clean.bytes;
+    events
+        .emit(
+            "clean_session_messages_limit",
+            json!({"details": clean.details()}),
+        )
+        .map_err(event_failure)?;
     let mut line = format!(
-        "{}, connections {} ({})",
+        "{}, connections {} ({}), {}",
         config.settings.capacities.line(),
         served.connections,
-        served.bound
+        served.bound,
+        clean.line()
     );
     if let Some(short) = stored.short_of(limits.capacities()) {
         line = format!("{line}; {short}");
@@ -3111,6 +3122,7 @@ pub(super) fn runtime_on_boot<'a>(
     ));
     owner.set_message_size_limit(limits.settings.message_size_limit);
     owner.set_queue_limit(limits.settings.max_queued_messages);
+    owner.set_memory_lines(limits.settings.clean_session_bytes);
     owner.set_retained_in_flight(
         super::retained_in_flight(limits.in_flight, boot.storage_mode),
         accepting_retained,

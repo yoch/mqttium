@@ -149,8 +149,10 @@ impl World<'_, '_> {
             .count()
     }
 
+    /// The message to `FEW` is retained: it needs the store without a receiver.
     fn publishes(&mut self, from: ConnectionGeneration, topic: u8, id: u8) {
-        publish(self.runtime, from, AT_LEAST_ONCE, topic, id);
+        let retained = u8::from(topic == FEW);
+        publish(self.runtime, from, AT_LEAST_ONCE | retained, topic, id);
     }
 
     /// Serves the runtime until it does nothing more without the store.

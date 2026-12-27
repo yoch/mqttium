@@ -1253,6 +1253,15 @@ fn raw_publish_id(first: u8, body: &[u8]) -> Option<u16> {
 }
 
 impl Peer {
+    /// Whether RETAIN 1 is written for its client. MQTT 3.1.1 has it on what a
+    /// new subscription is given, `present`, and a bridge on all.
+    fn is_told_retain(&self, present: bool) -> bool {
+        present
+            || self.version == Some(Version::V5)
+            || self.bridge
+            || codec::legacy_live_retain_kept()
+    }
+
     /// The publications that its transport decoded and the broker does not
     /// take, by QoS, once its close is decided: what waited in the
     /// connection, and what its lane still has.

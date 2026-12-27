@@ -505,7 +505,7 @@ fn a_claim_refused_for_its_answer_is_made_again(mode: Mode) {
         // Another command has its answer: a place is back.
         REPLY_STORAGE_TAKEN.with(|taken| taken.set(0));
         runtime
-            .packet(publisher, 0x32, vec![0, 1, b'x', 0, 4, 0, b'm'])
+            .packet(publisher, 0x33, vec![0, 1, b'x', 0, 4, 0, b'm'])
             .unwrap();
         let mut delivered = [0; 2];
         let done = rounds_until(runtime, PATIENCE, |r| {

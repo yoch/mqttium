@@ -407,7 +407,7 @@ fn the_writer_reading_its_channel_releases_a_full_channel() {
         let seen = Arc::new(AtomicBool::new(false));
         for id in 1..=2u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'l', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'l', 0, id, 0, b'v'])
                 .unwrap();
         }
         let mut frames = Vec::new();
@@ -816,7 +816,7 @@ fn the_writer_answering_a_route_operation_releases_a_session_close() {
             crate::writer::owner_request_lanes(crate::writer::QUEUE, 1, &requests, &runtime.wake);
         let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
         runtime
-            .packet(publisher, 0x32, vec![0, 1, b'r', 0, 1, 0, b'v'])
+            .packet(publisher, 0x33, vec![0, 1, b'r', 0, 1, 0, b'v'])
             .unwrap();
         let deadline = Instant::now() + PATIENCE;
         while !lane.ready_to_receive() {

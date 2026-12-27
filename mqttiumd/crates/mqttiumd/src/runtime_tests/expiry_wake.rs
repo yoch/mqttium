@@ -139,7 +139,7 @@ fn stored_for_offline(
 /// Resumes `subscribers` with a Receive Maximum of 1 while the writer is
 /// held before each of its turns, each let go once as the writer reaches
 /// it. Once one read of their work is left, before a held turn is let go,
-/// one unrelated QoS 1 publication of `publisher` is submitted: it forms
+/// one unrelated retained QoS 1 publication of `publisher` is submitted: it forms
 /// the writer's next turn, so the turn that follows the last read holds
 /// only such a publication, and m0's claims, submitted once the pages are
 /// applied, wait behind it in the store's lane. The turn after a
@@ -193,7 +193,7 @@ fn resumed_while_m0_claim_waits(
                 runtime
                     .packet(
                         publisher,
-                        0x32,
+                        0x33,
                         vec![0, 1, b'x', 0, 10 + published, 0, b'x'],
                     )
                     .unwrap();

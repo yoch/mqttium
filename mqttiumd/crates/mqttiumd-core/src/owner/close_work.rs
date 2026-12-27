@@ -170,10 +170,11 @@ fn crowded() -> Owner {
         last: true,
     };
     assert!(applied(&mut owner, page).is_empty());
+    owner.lifecycle_enabled = true;
     owner
 }
 
-/// The producer, connected on `CONN`, publishes QoS 1 `raw`; its
+/// The producer, connected on `CONN`, publishes QoS 1 `raw`, retained; its
 /// admission commits and its PUBACK is published, not written.
 fn ack_pending(owner: &mut Owner, raw: u16) {
     let publish = Input::Packet {
@@ -184,7 +185,7 @@ fn ack_pending(owner: &mut Owner, raw: u16) {
             properties: None,
             topic: bytes(b"p1/example"),
             qos: Qos::AtLeastOnce,
-            retain: false,
+            retain: true,
             dup: false,
             packet_id: Some(InboundPacketId::new(raw).expect("non-zero")),
             payload: bytes(b"same"),
@@ -194,9 +195,7 @@ fn ack_pending(owner: &mut Owner, raw: u16) {
     let Some((effect, Effect::Persist { command })) = effects.first() else {
         panic!("a command: {effects:?}")
     };
-    let Recipe::AdmitPublication(admit) = command.recipe.get() else {
-        panic!("an admission")
-    };
+    let admit = (command.recipe.get().admission()).expect("an admission");
     let committed = Input::StoreResult {
         effect: *effect,
         operation: command.recipe.operation(),

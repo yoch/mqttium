@@ -101,7 +101,7 @@ fn a_business_answer_without_room_does_not_fence_its_release(mode: Mode) {
         let (pinger, mut pinger_client) = connected(runtime, b"room-pinger");
         for id in 1..=ROOM as u8 + 1 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'r', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'r', 0, id, 0, b'v'])
                 .unwrap();
         }
         for _ in 0..16 {
@@ -458,7 +458,7 @@ fn the_writer_alone_releases_the_in_flight_limit() {
         runtime.set_in_flight_limit(1);
         for id in 1..=2u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'h', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'h', 0, id, 0, b'v'])
                 .unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -478,7 +478,7 @@ fn the_writer_alone_releases_the_in_flight_limit() {
         while runtime.deferred_inputs.is_empty() && others < 64 {
             others += 1;
             runtime
-                .packet(other, 0x32, vec![0, 1, b'o', 0, others, 0, b'v'])
+                .packet(other, 0x33, vec![0, 1, b'o', 0, others, 0, b'v'])
                 .unwrap();
             round(runtime, Instant::now());
         }
@@ -529,7 +529,7 @@ fn a_pubrel_without_reply_room_waits_on_its_connection(mode: Mode) {
         assert_eq!(frames_of(runtime, &mut releaser_client, 0x50, 1), 1);
         for id in 1..=ROOM as u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'r', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'r', 0, id, 0, b'v'])
                 .unwrap();
         }
         runtime.packet(releaser, 0x62, vec![0, 9]).unwrap();
@@ -915,7 +915,7 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
         super::release_path::hold_the_answer_of_a_claim(runtime, reader, publisher, clients, b'r');
         for id in 1..=ROOM as u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'x', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'x', 0, id, 0, b'v'])
                 .unwrap();
         }
         let before = frames_of(runtime, &mut publisher_client, 0x40, ROOM);

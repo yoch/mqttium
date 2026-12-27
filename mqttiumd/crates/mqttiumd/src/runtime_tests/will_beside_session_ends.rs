@@ -90,7 +90,7 @@ fn a_session_that_ends_goes_behind_the_will_that_waits_for_a_message() {
     a_receiver_leaves(|runtime, leaving, gate| {
         let (sender, _sending) = connected(runtime, b"sender");
         gate.close();
-        runtime.packet(sender, 0x32, publish_body(1)).unwrap();
+        runtime.packet(sender, 0x33, publish_body(1)).unwrap();
         until(runtime, |r| !r.inflight.is_empty());
         give_the_page(runtime);
         until(runtime, |r| r.owner.will_status().admission_pending);

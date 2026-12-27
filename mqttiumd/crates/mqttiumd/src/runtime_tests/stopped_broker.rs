@@ -92,7 +92,7 @@ fn a_client_that_waits_for_a_credit_is_not_closed_by_a_stop() {
             let (generation, mut client) = connected(runtime, b"waits", SessionExpiry::Never);
             gate.close();
             for id in 1..=3u8 {
-                let packet = [0x32, 7, 0, 1, b't', 0, id, 0, b'v'];
+                let packet = [0x33, 7, 0, 1, b't', 0, id, 0, b'v'];
                 client.write_all(&packet).unwrap();
             }
             let waits = |r: &Runtime<'_>| {

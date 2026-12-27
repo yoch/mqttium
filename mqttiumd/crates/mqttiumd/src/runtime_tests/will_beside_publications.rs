@@ -43,7 +43,7 @@ fn a_will_goes_while_two_clients_publish() {
                     assert_eq!(served_frame(runtime, client).0, 0x40);
                 }
                 let message = publish_body(sent);
-                runtime.packet(*generation, 0x32, message).unwrap();
+                runtime.packet(*generation, 0x33, message).unwrap();
             }
             pump(runtime);
             sent
@@ -115,7 +115,7 @@ fn the_read_of_the_wills_waits_in_the_line() {
         let (sender, mut sending) = connected(runtime, b"sender");
         a_will_is_due(runtime);
         room(runtime, Some(0));
-        runtime.packet(sender, 0x32, publish_body(1)).unwrap();
+        runtime.packet(sender, 0x33, publish_body(1)).unwrap();
         pump(runtime);
         runtime.owner.set_will_gated(false);
         until(runtime, |r| r.will_read_asked());
@@ -151,7 +151,7 @@ fn the_read_of_the_wills_goes_past_a_message_that_waits_for_an_exchange() {
                 room(runtime, Some(0));
                 runtime.packet(second, 0x34, publish_body(1)).unwrap();
             }
-            runtime.packet(sender, 0x32, publish_body(1)).unwrap();
+            runtime.packet(sender, 0x33, publish_body(1)).unwrap();
             let waiting = 1 + usize::from(later);
             until(runtime, |r| r.deferred_inputs.len() == waiting);
             runtime.owner.set_will_gated(false);
@@ -190,7 +190,7 @@ fn a_page_of_wills_goes_before_the_line() {
         gate.close();
         room(runtime, Some(0));
         for (sender, _) in &senders {
-            runtime.packet(*sender, 0x32, publish_body(1)).unwrap();
+            runtime.packet(*sender, 0x33, publish_body(1)).unwrap();
         }
         pump(runtime);
         let page = runtime.held_results.pop().expect("a page held");
@@ -221,10 +221,10 @@ fn a_publication_does_not_pass_the_line() {
         let (second, _second) = connected(runtime, b"second");
         let message = |payload| vec![0, 1, b't', 0, 1, 0, payload];
         room(runtime, Some(0));
-        runtime.packet(first, 0x32, message(b'1')).unwrap();
+        runtime.packet(first, 0x33, message(b'1')).unwrap();
         pump(runtime);
         assert_eq!(runtime.deferred_inputs.len(), 1);
-        runtime.packet(second, 0x32, message(b'2')).unwrap();
+        runtime.packet(second, 0x33, message(b'2')).unwrap();
         room(runtime, None);
         for payload in *b"12" {
             let (_, body) = served_frame(runtime, &mut watching);

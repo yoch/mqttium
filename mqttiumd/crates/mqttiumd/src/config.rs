@@ -1909,6 +1909,28 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             }
         }
+        "mqttiumd_clean_session_messages_limit" => {
+            use crate::stored_memory::SizeSetting;
+            match SizeSetting::parse(rest) {
+                Some(limit) => {
+                    acc.settings.clean_session_messages_limit = Some(limit);
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Equivalent,
+                        format!("the QoS 1 and 2 messages of the sessions that end with their connection take at most {limit} (a percentage: of the memory, read at the start; a size: bytes), 320 bytes for each receiver counted with the payload, the topic and the properties; a new one past it waits, and its publisher with it"),
+                    );
+                }
+                None => acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    format!("{directive} expects {}", SizeSetting::EXPECTED),
+                ),
+            }
+        }
         "mqttiumd_transit_messages_limit" => {
             use crate::stored_memory::SizeSetting;
             match SizeSetting::parse(rest) {

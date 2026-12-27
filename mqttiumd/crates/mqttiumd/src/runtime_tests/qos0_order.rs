@@ -478,7 +478,7 @@ fn a_message_waits_for_the_room_of_the_one_before_it() {
         quiet(runtime);
         // As many as the Receive Maximum allows.
         for body in b'a'..=b'h' {
-            publish(runtime, publisher, 0x32, TOPIC, body);
+            publish(runtime, publisher, 0x33, TOPIC, body);
         }
         runtime.drain_inputs().unwrap();
         assert!(!runtime.deferred_inputs.is_empty(), "{mode}: one waits");

@@ -892,7 +892,7 @@ fn comes_during_a_page(command: &str) {
         until_seen(runtime, "a Will", |r| will_in_flight(r).is_some());
         let before = will_in_flight(runtime).expect("a Will in flight");
         match command {
-            "publish" => runtime.packet(subscriber, 0x32, publish_body(1)).unwrap(),
+            "publish" => runtime.packet(subscriber, 0x33, publish_body(1)).unwrap(),
             "subscribe" => runtime.packet(subscriber, 0x82, subscribe(1)).unwrap(),
             "unsubscribe" => {
                 let mut body = vec![0, 2, 0, 0, ANOTHER.len() as u8];

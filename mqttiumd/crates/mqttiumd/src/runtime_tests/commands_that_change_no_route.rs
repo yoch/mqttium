@@ -77,7 +77,7 @@ fn a_client_comes_and_one_leaves_beside_a_message_and_a_subscription() {
         let ends = SessionExpiry::OnDisconnect;
         let (leaving, mut left) = external_release::connected(runtime, b"leaving", ends);
         let ask = |runtime: &mut Runtime<'_>, id| {
-            runtime.packet(publisher, 0x32, publish_body(id)).unwrap();
+            runtime.packet(publisher, 0x33, publish_body(id)).unwrap();
             let subscribe = subscribe_to(b"other", id);
             runtime.packet(subscriber, 0x82, subscribe).unwrap();
         };
@@ -143,11 +143,11 @@ fn an_end_with_subscriptions_waits_for_a_message_and_holds_the_next() {
         let (leaving, _left) = receiver(runtime, b"leaving");
         until(runtime, at_rest);
         gate.close();
-        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
         until(runtime, |r| !r.inflight.is_empty());
         runtime.close(leaving, "test_close").unwrap();
         until(runtime, |r| r.owner.lifecycle_count() == 1);
-        runtime.packet(publisher, 0x32, publish_body(2)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(2)).unwrap();
         for _ in 0..3 {
             pump(runtime);
         }
@@ -204,7 +204,7 @@ fn a_message_that_waited_for_an_end_goes_before_the_next_one() {
         runtime.close(leaving, "test_close").unwrap();
         let mut coming = newcomer(runtime, 0);
         until(runtime, |r| r.owner.lifecycle_count() == 2);
-        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
         until(runtime, |r| in_line(r) == 1);
         runtime.close(next, "test_close").unwrap();
         until(runtime, |r| r.lifecycle.len() == 1);

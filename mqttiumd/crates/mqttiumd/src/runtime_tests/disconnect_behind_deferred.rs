@@ -397,7 +397,10 @@ fn burst_after_watching(
         }
         Setup::PendingTerminal | Setup::PendingTerminalQos2 | Setup::PendingTerminalEnding => {
             runtime.peers[&source].io.pause_wire_progress(true);
-            runtime.packet(source, 0x32, publish_body(LAST)).unwrap();
+            // Retained, on a topic that nobody reads.
+            let mut last = publish_body(LAST);
+            last[2] = b'l';
+            runtime.packet(source, 0x33, last).unwrap();
             until(runtime, |r| {
                 r.frames.values().any(|p| p.kind == FrameKind::Puback)
             });
@@ -951,7 +954,7 @@ fn an_unsubscribe_in_the_prefix(end: End, applied: bool) {
             .unwrap();
         assert_eq!(served_frame(runtime, &mut publishing).0, 0x20);
         runtime
-            .packet(publisher, 0x32, vec![0, 1, b'x', 0, 1, 0, b'm'])
+            .packet(publisher, 0x33, vec![0, 1, b'x', 0, 1, 0, b'm'])
             .unwrap();
         let answer = served_frame(runtime, &mut publishing);
         if applied {

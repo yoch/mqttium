@@ -1626,15 +1626,37 @@ fn kind_code(kind: &str) -> Option<u8> {
     })
 }
 
+/// See `World::arrived`.
+struct Arrived {
+    queued: usize,
+    taken: usize,
+    ended: bool,
+}
+
+impl Arrived {
+    fn count(&self) -> usize {
+        self.queued + self.taken
+    }
+}
+
 impl World {
-    /// What `client`'s transport has queued of packet type `kind`, and the
-    fn queued_counts(&self, client: &str, kind: u8) -> Option<(usize, bool)> {
+    /// The packets of type `kind` that `client`'s transport holds for the
+    /// coordinator, the acknowledgements that its connection took for its own
+    /// exchanges (the coordinator never sees them), and whether it ended.
+    fn arrived(&self, client: &str, kind: u8) -> Option<Arrived> {
         let generation = self.clients.get(client)?.generation?;
         let runtime = self.runtime.as_ref()?;
         let io = &runtime.peers.get(&generation)?.io;
         let (packets, _, ended) = io.queued_for_core();
-        let count = packets.iter().filter(|first| *first >> 4 == kind).count();
-        Some((count, ended))
+        let taken = match kind {
+            4 | 5 | 7 => io.exchanges_answered() as usize,
+            _ => 0,
+        };
+        Some(Arrived {
+            queued: packets.iter().filter(|first| *first >> 4 == kind).count(),
+            taken,
+            ended,
+        })
     }
 
     /// The earliest instant at which time alone enables an actor or fires
@@ -2022,9 +2044,9 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             if *verb == "release-input"
                 && let Some((kind, _)) = kept
             {
-                let counts = world.queued_counts(name, kind);
+                let arrived = world.arrived(name, kind);
                 wire.handles.get_mut(*name).unwrap().before_send =
-                    counts.map(|(count, _)| (kind, count));
+                    arrived.map(|arrived| (kind, arrived.count()));
             }
             match io {
                 None => Ok("its connection is gone".into()),
@@ -2128,12 +2150,12 @@ fn refusal_reached(wire: &mut Wire, payload: &str) {
 /// The client writes `packet`; what its transport had queued of that kind
 /// is kept for the `expect queued` that follows.
 fn send(world: &mut World, wire: &mut Wire, name: &str, kind: u8, packet: &[u8]) -> ActionResult {
-    let counts = world.queued_counts(name, kind);
+    let arrived = world.arrived(name, kind);
     let handle = wire.handles.entry(name.to_owned()).or_default();
-    handle.before_send = counts.map(|(count, _)| (kind, count));
+    handle.before_send = arrived.as_ref().map(|arrived| (kind, arrived.count()));
     // A connection the broker ended takes nothing: whether the kernel
     // still accepts the write or already refuses it is real timing.
-    if counts.is_none_or(|(_, ended)| ended) && world.generation(name).is_ok() {
+    if arrived.is_none_or(|arrived| arrived.ended) && world.generation(name).is_ok() {
         handle.before_send = None;
         return Ok("not written: its connection was gone".into());
     }
@@ -2154,20 +2176,20 @@ fn expect_queued(world: &World, wire: &mut Wire, name: &str, code: u8, kind: &st
     let generation = world.generation(name)?;
     // A transport that the broker ended, settled, before the client wrote
     // takes nothing more: what the client wrote is lost with it.
-    match world.queued_counts(name, code) {
+    match world.arrived(name, code) {
         None => return Ok(format!("{kind} of {name} lost: its connection was gone")),
-        Some((count, true)) if count <= before => {
+        Some(arrived) if arrived.ended && arrived.count() <= before => {
             return Ok(format!("{kind} of {name} lost: its transport had ended"));
         }
         _ => {}
     }
     let outcome = world.observe(&format!("{kind} of {name}"), |world| {
-        let (count, ended) = world.queued_counts(name, code)?;
-        if count > before {
+        let arrived = world.arrived(name, code)?;
+        if arrived.count() > before {
             let runtime = world.runtime.as_ref()?;
-            return Some(world.published(runtime, generation));
+            return Some(arrived.queued == 0 || world.published(runtime, generation));
         }
-        (!ended).then_some(false)
+        (!arrived.ended).then_some(false)
     });
     if code == 14 && outcome.is_ok() {
         wire.disconnected.insert(name.to_owned());

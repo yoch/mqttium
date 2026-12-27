@@ -88,7 +88,7 @@ fn outstanding_collection(runtime: &mut Runtime<'_>) -> usize {
         assert!(usize::from(id) < most, "no collection was asked for");
         let [high, low] = id.to_be_bytes();
         runtime
-            .packet(publisher, 0x32, vec![0, 1, b'r', high, low, 0, b'v'])
+            .packet(publisher, 0x33, vec![0, 1, b'r', high, low, 0, b'v'])
             .unwrap();
         assert_eq!(served_frame(runtime, &mut client).0, 0x40, "PUBACK {id}");
     }

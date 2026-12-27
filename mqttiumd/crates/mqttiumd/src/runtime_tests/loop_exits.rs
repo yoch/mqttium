@@ -657,7 +657,7 @@ fn one_release_facing_two_refused_requests_serves_one_and_a_second_release_the_o
         let (lane, original) = hold_business_lane(runtime);
         for id in 1..=3u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'l', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'l', 0, id, 0, b'v'])
                 .unwrap();
         }
         let refused = |runtime: &Runtime<'_>| {
@@ -809,7 +809,7 @@ fn a_release_between_the_refusal_and_the_end_of_the_pass_is_not_slept_over() {
         };
         for id in 1..=2u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'l', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'l', 0, id, 0, b'v'])
                 .unwrap();
         }
         let _ = served_to_a_wait(runtime);

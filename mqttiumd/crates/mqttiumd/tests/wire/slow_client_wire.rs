@@ -103,21 +103,35 @@ impl Client {
         Self::opened_slow(TcpStream::connect(broker.addr).unwrap(), id)
     }
 
-    /// One for which the two systems keep little of what it does not read, as
-    /// on a network: loopback has segments of 64 KiB, and buffers to match.
     fn narrow(broker: &Broker, id: &str) -> Self {
+        Self::opened_slow(Self::narrow_stream(broker), id)
+    }
+
+    /// A connection for which the two systems keep little of what its client
+    /// does not read, as on a network: loopback has segments of 64 KiB, and
+    /// buffers to match.
+    fn narrow_stream(broker: &Broker) -> TcpStream {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
         socket.set_recv_buffer_size(16 << 10).unwrap();
         socket.set_tcp_mss(1_448).unwrap();
         socket.connect(&broker.addr.into()).unwrap();
-        Self::opened_slow(socket.into(), id)
+        socket.into()
     }
 
     fn opened_slow(stream: TcpStream, id: &str) -> Self {
         Self::opened_as(4, stream, id)
     }
 
+    /// One whose session is kept: its messages come from the store.
+    fn kept(stream: TcpStream, id: &str) -> Self {
+        Self::opened(4, 0, stream, id)
+    }
+
     fn opened_as(version: u8, stream: TcpStream, id: &str) -> Self {
+        Self::opened(version, 2, stream, id)
+    }
+
+    fn opened(version: u8, flags: u8, stream: TcpStream, id: &str) -> Self {
         stream.set_nodelay(true).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -127,7 +141,7 @@ impl Client {
             level: version,
             session_present: false,
         };
-        let head = [&b"\0\x04MQTT"[..], &[version, 2, 0, 0]].concat();
+        let head = [&b"\0\x04MQTT"[..], &[version, flags, 0, 0]].concat();
         let connect = [head, no_properties(version), text(id)].concat();
         client.send_slow(0x10, &connect);
         assert_eq!(client.expect_slow(0x20)[..2], [0, 0]);
@@ -195,7 +209,12 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
     for run in RUNS {
         let broker = start_broker(run);
         let mut slow: Vec<_> = (0..24)
-            .map(|index| Client::connect_slow(&broker, &format!("slow-{index}")))
+            .map(|index| {
+                Client::kept(
+                    TcpStream::connect(broker.addr).unwrap(),
+                    &format!("slow-{index}"),
+                )
+            })
             .collect();
         for client in &mut slow {
             client.subscribe_slow("slow");
@@ -241,10 +260,10 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
 fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
     for run in RUNS {
         let broker = start_broker(run);
-        let mut steady = Client::narrow(&broker, "steady");
+        let mut steady = Client::kept(Client::narrow_stream(&broker), "steady");
         steady.subscribe_slow("steady");
         let mut slow: Vec<_> = (0..12)
-            .map(|index| Client::narrow(&broker, &format!("slow-{index}")))
+            .map(|index| Client::kept(Client::narrow_stream(&broker), &format!("slow-{index}")))
             .collect();
         for client in &mut slow {
             client.subscribe_slow("slow");
@@ -299,9 +318,9 @@ fn a_broker_with_nothing_else_to_do_gives_the_room_back() {
     for run in RUNS {
         // 1 MiB for the messages loaded from the store.
         let broker = start_broker_with(run, "3M", 5);
-        let mut silent = Client::narrow(&broker, "silent");
+        let mut silent = Client::kept(Client::narrow_stream(&broker), "silent");
         silent.subscribe_slow("slow");
-        let mut reader = Client::connect_slow(&broker, "reader");
+        let mut reader = Client::kept(TcpStream::connect(broker.addr).unwrap(), "reader");
         reader.subscribe_slow("fast");
         let mut publisher = Client::connect_slow(&broker, "publisher");
         for id in 1..=4 {

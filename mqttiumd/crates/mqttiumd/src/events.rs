@@ -147,6 +147,7 @@ const OPS_KINDS: &[&str] = &[
     "barrier_released",
     "certificate_reload_failed",
     "certificate_reloaded",
+    "clean_session_messages_limit",
     "closed_receipts_collected",
     "connect_busy",
     "connect_validated",

@@ -53,9 +53,10 @@ fn close(world: &mut World, connection: u64) {
     let _ = run_volatile(world);
 }
 
-/// A message at QoS 1 of the producer on `TOPIC`, given to the store.
+/// A message at QoS 2 of the producer on `TOPIC`, given to the store for its
+/// exchange: the session of the producer is kept.
 fn given(world: &mut World, raw: u16, payload: &[u8]) -> Flight {
-    world.applied(publish_with(CONN, raw, Qos::AtLeastOnce, payload));
+    world.applied(publish_with(CONN, raw, Qos::ExactlyOnce, payload));
     world.submitted()
 }
 
@@ -383,7 +384,7 @@ fn only_an_absent_reader_has_a_row() {
         for connection in absent {
             close(&mut world, *connection);
         }
-        world.applied(publish_with(CONN, 1, Qos::AtLeastOnce, b"a"));
+        world.applied(publish_with(CONN, 1, Qos::ExactlyOnce, b"a"));
         let mut effects = world.drain();
         let Recipe::AdmitPublication(admit) = (match &effects[0].1 {
             Effect::Persist { command } => command.recipe.get(),
@@ -416,8 +417,8 @@ fn only_an_absent_reader_has_a_row() {
         assert!(sent.iter().any(|(_, effect)| matches!(
             effect,
             Effect::EmitFrame {
-                frame: OutboundFrame::Puback {
-                    reason: PubackReason::Success,
+                frame: OutboundFrame::Pubrec {
+                    reason: AckReason::Success,
                     ..
                 },
                 ..
@@ -691,7 +692,7 @@ fn the_oldest_message_that_waits_gives_its_room() {
     assert_eq!((both(&said), &losses(&said)[..]), (nothing(), &lost[..]));
 
     // One at QoS 1 has no room either: it is not made to wait.
-    world.applied(publish_with(CONN, 2, Qos::AtLeastOnce, b"c"));
+    world.applied(publish_with(CONN, 2, Qos::ExactlyOnce, b"c"));
     let said = run_volatile(&mut world);
     assert_eq!(losses(&said), lost);
     assert!(kinds(&said).contains(&"Persist"));
@@ -736,7 +737,7 @@ fn a_message_refused_for_the_room_of_one_that_waits_goes_after_it() {
     let grant = TurnGrant {
         work_limit: WorkUnits::new(1 << 16),
     };
-    let next = publish_with(CONN, 2, Qos::AtLeastOnce, b"b");
+    let next = publish_with(CONN, 2, Qos::ExactlyOnce, b"b");
     let outcome = world.owner.step(next, grant);
     let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
         panic!("{outcome:?}")
@@ -762,7 +763,7 @@ fn a_committed_message_that_waits_counts_once() {
     let first_two = |room| {
         let mut world = readers_with(room);
         let two = [(1, &b"first"[..]), (2, b"second")].map(|(raw, payload)| {
-            let mut message = publish_with(CONN, raw, Qos::AtLeastOnce, payload);
+            let mut message = publish_with(CONN, raw, Qos::ExactlyOnce, payload);
             if let Input::Packet {
                 packet: InboundPacket::Publish { properties, .. },
                 ..
@@ -825,7 +826,7 @@ fn a_long_message_takes_the_room_of_those_on_another_topic() {
     // This one for two readers, and nothing beside it.
     let mut world = readers_with(held(TOPIC, 1) + held(OTHER, 1) + weight(long.len()));
     let first = given(&mut world, 1, b"a");
-    let mut other = publish_with(CONN, 2, Qos::AtLeastOnce, b"o");
+    let mut other = publish_with(CONN, 2, Qos::ExactlyOnce, b"o");
     if let Input::Packet {
         packet: InboundPacket::Publish { topic, .. },
         ..

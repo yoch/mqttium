@@ -109,6 +109,15 @@ pub(super) fn hold_the_answer_of_a_claim(
     assert_eq!(runtime.held_results.len(), held + 1, "no answer held");
 }
 
+/// A session of `client_id` that is kept, and nobody connected on it. One that
+/// resumes it has its messages in the store, though its session ends with it.
+pub(super) fn kept_session(runtime: &mut Runtime<'_>, client_id: &[u8]) {
+    let (generation, _client) =
+        super::settled_wait::connected(runtime, client_id, SessionExpiry::Never);
+    runtime.close(generation, "test_close").unwrap();
+    until(runtime, |r| !r.peers.contains_key(&generation));
+}
+
 /// A client whose session expires as `expiry` says, and whose QoS 2
 /// exchange 7 reaches PUBREC.
 pub(super) fn at_pubrec(

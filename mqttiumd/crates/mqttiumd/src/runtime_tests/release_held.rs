@@ -518,7 +518,7 @@ fn a_place_given_back_at_the_deadline_of_an_ended_release_is_taken() {
         let held = |r: &Runtime<'_>| r.owner.held_session(session).map(|(_, _, bound)| bound);
         runtime.packet(releaser, 0x34, publish_body(7)).unwrap();
         turns_until(runtime, || clock.now(), |r| held(r) == Some(false));
-        runtime.packet(waiting, 0x32, publish_body(1)).unwrap();
+        runtime.packet(waiting, 0x33, publish_body(1)).unwrap();
         turns_until(runtime, || clock.now(), |r| r.deferred_inputs.len() == 1);
         write_config(directory, &[BOB], None);
         runtime.reload.request.raise();
@@ -754,7 +754,7 @@ fn returned_room_serves_releases_and_ordinary_work(mode: Mode) {
         }
         for id in 1..=3u8 {
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b'o', 0, id, 0, b'v'])
+                .packet(publisher, 0x33, vec![0, 1, b'o', 0, id, 0, b'v'])
                 .unwrap();
         }
         for _ in 0..8 {
