@@ -1,5 +1,6 @@
-//! Messages published at QoS 0, for the receivers connected then: the memory
-//! that they take, and how far the output of a connection has got with them.
+//! Messages for the receivers connected then, which have no row in a store: the
+//! memory that they take, and how far the output of a connection has got with
+//! them.
 //!
 //! Nobody reports a message that has left. Whoever ends the last frame of a
 //! message frees it, and says what comes back ([`LiveFrame::end`]). Whoever
@@ -13,7 +14,7 @@ use crate::pubsub::{LiveOrigin, Qos0Origin, VolatilePublicationId};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-/// What each receiver of a QoS 0 message counts beside the topic and the
+/// What each receiver of a live message counts beside the topic and the
 /// properties its packet carries: the start of that packet, and its records
 /// in the queue of its owner and in that of its connection.
 pub const RECEIVER_BYTES: u64 = 320;
@@ -24,7 +25,7 @@ pub fn heading_bytes(topic: &SharedBytes, properties: Option<&PublishProperties>
     (topic.len() + properties.map_or(0, PublishProperties::wire_len)) as u64
 }
 
-/// A message published at QoS 0, for its connected receivers.
+/// A message for its connected receivers.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LiveMessage {
     /// The revision of the access policy they were chosen under
@@ -68,6 +69,18 @@ impl LiveMessage {
     }
 }
 
+/// The two lines of live messages of a client. Each has its own memory, and says
+/// apart how far the output of the connection has got with it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Line {
+    /// Those sent at QoS 0.
+    AtMostOnce,
+    /// Those sent at QoS 1 and 2 in a session that ends with its connection,
+    /// which runs their exchanges. They wait for the client: a message at QoS 0
+    /// passes them.
+    Exchanges,
+}
+
 /// A live message that its receivers share. Its payload is in memory once,
 /// whatever their number, and is counted once, until the last of them is done
 /// with it. Each counts its part beside it.
@@ -76,17 +89,15 @@ pub struct LiveContent {
     message: LiveMessage,
     /// What each receiver counts (`LiveMessage::part`).
     part: u64,
+    /// Which line its receivers have it in.
+    line: Line,
     /// The frames that carry it.
     writing: AtomicU32,
 }
 
 impl From<LiveMessage> for LiveContent {
     fn from(message: LiveMessage) -> Self {
-        Self {
-            part: message.part(),
-            message,
-            writing: AtomicU32::new(0),
-        }
+        Self::new(message, Line::AtMostOnce)
     }
 }
 
@@ -98,6 +109,16 @@ impl PartialEq for LiveContent {
 impl Eq for LiveContent {}
 
 impl LiveContent {
+    #[must_use]
+    pub fn new(message: LiveMessage, line: Line) -> Self {
+        Self {
+            part: message.part(),
+            message,
+            line,
+            writing: AtomicU32::new(0),
+        }
+    }
+
     #[must_use]
     pub fn message(&self) -> &LiveMessage {
         &self.message
@@ -161,12 +182,15 @@ pub struct Freed {
     /// To what may be written at once: a payload that waits for another
     /// receiver is still in memory.
     pub writing: u64,
+    /// To the memory of the exchanges (`Line::Exchanges`).
+    pub exchanges: u64,
 }
 
 impl core::ops::AddAssign for Freed {
     fn add_assign(&mut self, more: Self) {
         self.memory = self.memory.wrapping_add(more.memory);
         self.writing = self.writing.wrapping_add(more.writing);
+        self.exchanges = self.exchanges.wrapping_add(more.exchanges);
     }
 }
 
@@ -178,6 +202,14 @@ impl LiveFrame {
                 publication: *publication,
             },
             Self::Shared(content) => content.message.origin,
+        }
+    }
+
+    #[must_use]
+    pub fn line(&self) -> Line {
+        match self {
+            Self::Whole { .. } => Line::AtMostOnce,
+            Self::Shared(content) => content.line,
         }
     }
 
@@ -198,10 +230,16 @@ impl LiveFrame {
             Self::Whole { bytes, .. } => Freed {
                 memory: bytes,
                 writing: bytes,
+                exchanges: 0,
+            },
+            Self::Shared(content) if content.line == Line::Exchanges => Freed {
+                exchanges: content.leave(),
+                ..Freed::default()
             },
             Self::Shared(content) => Freed {
                 writing: content.place(content.writing.fetch_sub(1, Relaxed) == 1),
                 memory: content.leave(),
+                exchanges: 0,
             },
         }
     }
@@ -365,11 +403,15 @@ mod tests {
     }
 
     fn content(payload: usize) -> Arc<LiveContent> {
+        content_in(Line::AtMostOnce, payload)
+    }
+
+    fn content_in(line: Line, payload: usize) -> Arc<LiveContent> {
         let source = ConnectionKey {
             session: SessionId::new(1),
             generation: ConnectionGeneration::new(1),
         };
-        Arc::new(LiveContent::from(LiveMessage {
+        let message = LiveMessage {
             access_revision: 0,
             origin: LiveOrigin::Volatile {
                 publication: VolatilePublicationId {
@@ -381,7 +423,8 @@ mod tests {
             payload: SharedBytes::copy_from(&alloc::vec![0; payload], payload).unwrap(),
             expiry: None,
             properties: None,
-        }))
+        };
+        Arc::new(LiveContent::new(message, line))
     }
 
     /// The payload of a message for two comes back with the second, whichever
@@ -399,11 +442,13 @@ mod tests {
         let part_only = Freed {
             memory: part,
             writing: part,
+            exchanges: 0,
         };
         assert_eq!(second.end(), part_only);
         let whole = Freed {
             memory: part + 1_000,
             writing: part + 1_000,
+            exchanges: 0,
         };
         assert_eq!(first.end(), whole);
     }
@@ -419,9 +464,26 @@ mod tests {
         let freed = Freed {
             memory: part,
             writing: part + 1_000,
+            exchanges: 0,
         };
         assert_eq!(frame.end(), freed);
         assert_eq!(waits.given(), part + 1_000);
         assert_eq!(waits.leave(), part + 1_000);
+    }
+
+    /// What the messages of exchanges take comes back to their own memory.
+    #[test]
+    fn the_content_of_an_exchange_has_an_account_of_its_own() {
+        let part = RECEIVER_BYTES + 1;
+        let both = content_in(Line::Exchanges, 1_000);
+        let first = LiveFrame::Shared(both.clone());
+        let second = LiveFrame::Shared(both);
+        assert_eq!(first.line(), Line::Exchanges);
+        let freed = |exchanges| Freed {
+            exchanges,
+            ..Freed::default()
+        };
+        assert_eq!(second.end(), freed(part));
+        assert_eq!(first.end(), freed(part + 1_000));
     }
 }

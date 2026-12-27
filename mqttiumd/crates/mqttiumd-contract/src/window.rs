@@ -244,6 +244,19 @@ impl<M> Window<M> {
         dropped
     }
 
+    /// The places of the line, taken or not.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.line.capacity()
+    }
+
+    /// Gives back the memory of a line where nobody waits.
+    pub fn shrink(&mut self) {
+        if self.line.is_empty() {
+            self.line = VecDeque::new();
+        }
+    }
+
     /// How many messages wait.
     #[must_use]
     pub fn waiting(&self) -> usize {
@@ -254,6 +267,13 @@ impl<M> Window<M> {
     #[must_use]
     pub fn held(&self) -> u32 {
         self.exchanges.held()
+    }
+
+    /// Whether the client holds all that it takes. It does whenever a message
+    /// waits, if whoever frees an identifier calls `next_ready` until it has nothing.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.held() == u32::from(self.exchanges.size)
     }
 }
 

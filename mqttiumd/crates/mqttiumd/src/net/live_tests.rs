@@ -7,19 +7,19 @@ use crate::session_time::testing::{FakeClock, ticks_of};
 use mqttiumd_contract::ids::{
     ConnectionGeneration, EffectSeq, LogicalOwnerId, RunEpoch, SessionId,
 };
-use mqttiumd_contract::live::{Freed, LiveContent, LiveFrame, LiveMessage, RECEIVER_BYTES};
+use mqttiumd_contract::live::{Freed, Line, LiveContent, LiveFrame, LiveMessage, RECEIVER_BYTES};
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECOND};
-use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{LiveOrigin, VolatilePublicationId};
 use mqttiumd_store_api::SessionClockReading;
 use std::net::TcpListener;
 
-const KEY: ConnectionKey = ConnectionKey {
+pub(super) const KEY: ConnectionKey = ConnectionKey {
     session: SessionId::new(1),
     generation: ConnectionGeneration::new(1),
 };
 
-fn effect(sequence: u64) -> EffectId {
+pub(super) fn effect(sequence: u64) -> EffectId {
     EffectId {
         epoch: RunEpoch::new(1),
         owner: LogicalOwnerId::new(1),
@@ -31,7 +31,7 @@ const PUBLICATION: VolatilePublicationId = VolatilePublicationId {
     source: KEY,
     ingress_order: 7,
 };
-const ORIGIN: LiveOrigin = LiveOrigin::Volatile {
+pub(super) const ORIGIN: LiveOrigin = LiveOrigin::Volatile {
     publication: PUBLICATION,
 };
 
@@ -91,15 +91,15 @@ impl Connection {
 
 /// A connection, its task, its client, and the list of the coordinator. The
 /// broker's time is `now`.
-struct Bench {
-    connection: Connection,
-    task: Box<Task>,
-    peer: TcpStream,
-    ready: Arc<ReadyQueue>,
+pub(super) struct Bench {
+    pub(super) connection: Connection,
+    pub(super) task: Box<Task>,
+    pub(super) peer: TcpStream,
+    pub(super) ready: Arc<ReadyQueue>,
 }
 
 impl Bench {
-    fn new(now: u64) -> Self {
+    pub(super) fn new(now: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
@@ -133,21 +133,21 @@ impl Bench {
         }
     }
 
-    fn give(&self, frames: impl IntoIterator<Item = Write>) {
+    pub(super) fn give(&self, frames: impl IntoIterator<Item = Write>) {
         for frame in frames {
             self.connection.try_send_outgoing(frame).unwrap();
         }
     }
 
-    fn turn(&mut self) -> Result<Turn, &'static str> {
+    pub(super) fn turn(&mut self) -> Result<Turn, &'static str> {
         self.task.turn(&mut ReactorScratch::new())
     }
 
-    fn gone(&self) -> OutputMark {
+    pub(super) fn gone(&self) -> OutputMark {
         self.connection.core.output.gone()
     }
 
-    fn reports(&self) -> Vec<Written> {
+    pub(super) fn reports(&self) -> Vec<Written> {
         let mut written = Vec::new();
         self.connection.drain_written(&mut written, 16);
         written
@@ -163,12 +163,12 @@ impl Bench {
 }
 
 /// What a message of `content` bytes that went to its one receiver counts.
-fn whole(content: u64) -> u64 {
+pub(super) fn whole(content: u64) -> u64 {
     RECEIVER_BYTES + 1 + content
 }
 
 /// The frame of a message that counts `bytes`, for its one receiver.
-fn alone(bytes: u64) -> LiveFrame {
+pub(super) fn alone(bytes: u64) -> LiveFrame {
     LiveFrame::Whole {
         publication: PUBLICATION,
         bytes,
@@ -181,7 +181,7 @@ fn a_message_that_expired_in_the_output_gives_its_place_back() {
     assert!(
         bench
             .connection
-            .await_output(OutputMark::new(2, 1 + 7))
+            .await_output(Line::AtMostOnce, OutputMark::new(2, 1 + 7))
             .is_none()
     );
     bench.give([
@@ -195,7 +195,8 @@ fn a_message_that_expired_in_the_output_gives_its_place_back() {
         bench.ready.live.freed(),
         Freed {
             memory: both,
-            writing: both
+            writing: both,
+            ..Freed::default()
         }
     );
     assert!(
@@ -206,7 +207,10 @@ fn a_message_that_expired_in_the_output_gives_its_place_back() {
         "only the lost one has a report"
     );
     assert!(bench.listed());
-    assert_eq!(bench.connection.output_passed(), Some(bench.gone()));
+    assert_eq!(
+        bench.connection.output_passed(Line::AtMostOnce),
+        Some(bench.gone())
+    );
     let mut read = [0; 10];
     bench.peer.read_exact(&mut read).unwrap();
     assert_eq!(&read, b"\x30\x08\x00\x01t\x00sent");
@@ -218,7 +222,7 @@ fn an_acknowledgement_takes_no_place_of_the_lane() {
     assert!(
         bench
             .connection
-            .await_output(OutputMark::new(2, 0))
+            .await_output(Line::AtMostOnce, OutputMark::new(2, 0))
             .is_none()
     );
     bench.give([
@@ -228,12 +232,12 @@ fn an_acknowledgement_takes_no_place_of_the_lane() {
     ]);
     bench.turn().unwrap();
     assert_eq!(bench.gone(), OutputMark::new(1, 1 + 4));
-    assert_eq!(bench.connection.output_passed(), None);
+    assert_eq!(bench.connection.output_passed(Line::AtMostOnce), None);
     assert_eq!(bench.reports().len(), 2, "those of the acknowledgements");
 }
 
-/// The frames written are counted without a report. A message that was lost is
-/// not one of them.
+/// The frames written, and what the client acknowledges of them, are counted
+/// without a report. A message that was lost is not one of them.
 #[test]
 fn the_messages_written_without_a_report_are_counted() {
     let directory = std::env::temp_dir().join(format!("mqttiumd-live-{}", std::process::id()));
@@ -241,7 +245,7 @@ fn the_messages_written_without_a_report_are_counted() {
     let journal = directory.join("events.jsonl");
     let events = crate::events::Events::open_at(&journal, crate::events::Level::Ops).unwrap();
     let mut bench = Bench::new(100 + 2 * NANOS_PER_SECOND);
-    bench.ready.live.count_in(events.frames_written());
+    bench.ready.live.count_in(events.live_counts());
     bench.give([
         message(1, b"expired", alone(whole(7)), true),
         message(2, b"sent", alone(whole(4)), false),
@@ -249,11 +253,22 @@ fn the_messages_written_without_a_report_are_counted() {
     ]);
     bench.turn().unwrap();
     assert_eq!(bench.reports().len(), 1, "that of the one that expired");
+    bench.connection.run_exchanges(codec::Version::V5, 1);
+    bench.give([window_tests::message(4, Qos::AtLeastOnce, 1, false)]);
+    bench.turn().unwrap();
+    bench.peer.write_all(&[0x40, 2, 0, 1]).unwrap();
+    bench.task.readable(false);
+    tls::tests::within("the acknowledgement was never read", || {
+        bench.turn().unwrap();
+        bench.connection.output_progress().received == 4
+    });
     events.flush_tallies().unwrap();
     let counts = events.filed_for_test(&journal);
     std::fs::remove_dir_all(&directory).unwrap();
     let counts: serde_json::Value = serde_json::from_str(counts.trim()).unwrap();
-    assert_eq!(counts["details"]["counts"]["frame_written"], "2");
+    let counts = &counts["details"]["counts"];
+    assert_eq!(counts["frame_written"], "3");
+    assert_eq!(counts["puback_observed"], "1");
 }
 
 /// A turn that takes the output to no point that is waited for wakes nobody.
@@ -266,7 +281,10 @@ fn a_message_that_leaves_wakes_nobody_who_does_not_wait() {
     assert!(!bench.listed());
     // Asked for once it is there: answered at once, and by nobody else.
     let point = OutputMark::new(1, 1 + 4);
-    assert_eq!(bench.connection.await_output(point), Some(point));
+    assert_eq!(
+        bench.connection.await_output(Line::AtMostOnce, point),
+        Some(point)
+    );
     assert!(!bench.listed());
 }
 
@@ -299,7 +317,8 @@ fn the_messages_left_in_an_output_that_ends_give_their_memory_back() {
         bench.ready.live.freed(),
         Freed {
             memory: first,
-            writing: first
+            writing: first,
+            ..Freed::default()
         }
     );
     let gone = bench.connection.core.output.gone();
@@ -321,7 +340,8 @@ fn the_messages_left_in_an_output_that_ends_give_their_memory_back() {
         bench.ready.live.freed(),
         Freed {
             memory: all,
-            writing: all
+            writing: all,
+            ..Freed::default()
         }
     );
 }

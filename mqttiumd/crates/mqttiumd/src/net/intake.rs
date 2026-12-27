@@ -701,6 +701,16 @@ impl ConnCore {
         }
     }
 
+    /// The transport itself has done what `bytes` of the packets asked for.
+    #[cold]
+    pub(super) fn settle_own(self: &Arc<Self>, bytes: u32) {
+        if let Some(room) = &self.intake.room {
+            room.settle(self, Instant::now, |core| {
+                core.intake.whole.fetch_sub(bytes, Ordering::Relaxed);
+            });
+        }
+    }
+
     /// The core has opened the session: the CONNECT holds nothing any more, of
     /// the `own` bytes of the connection either, and what follows it may ask for
     /// room.

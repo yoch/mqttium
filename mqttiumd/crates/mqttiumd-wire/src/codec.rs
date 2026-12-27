@@ -2105,6 +2105,37 @@ fn subscribe(
     .map(Packet::Core)
 }
 
+/// What this packet acknowledges, and its reason, if it is a PUBACK, a PUBREC or
+/// a PUBCOMP of the protocol.
+#[must_use]
+pub fn acknowledgement(
+    version: Version,
+    first: u8,
+    body: &[u8],
+) -> Option<(Acknowledgement, OutboundPacketId, u8)> {
+    let (said, packet) = match first {
+        0x40 => (Acknowledgement::Puback, puback(version, body)),
+        0x50 => (
+            Acknowledgement::Pubrec,
+            qos2_ack(version, Qos2Ack::Pubrec, body),
+        ),
+        0x70 => (
+            Acknowledgement::Pubcomp,
+            qos2_ack(version, Qos2Ack::Pubcomp, body),
+        ),
+        _ => return None,
+    };
+    match packet.ok()? {
+        Packet::Core(
+            InboundPacket::Puback { packet_id, reason }
+            | InboundPacket::Qos2Ack {
+                packet_id, reason, ..
+            },
+        ) => Some((said, packet_id, reason)),
+        _ => None,
+    }
+}
+
 fn puback(version: Version, body: &[u8]) -> Result<Packet, Error> {
     let mut input = Cursor::new(body);
     let packet_id =
@@ -2928,16 +2959,27 @@ pub fn encode_qos0_with_properties(
     )
 }
 
-pub fn encode_qos0_segments(
+/// The frame of a live message. The connection writes the Packet Identifier of
+/// one at QoS 1 or 2.
+pub fn encode_live_segments(
     version: Version,
+    qos: Qos,
     topic: &SharedBytes,
     payload: &SharedBytes,
     retain: bool,
     remaining: Option<u32>,
     properties: Option<&PublishProperties>,
 ) -> Result<EncodedSegments, Error> {
+    let packet = OutboundPacketId::new(1).filter(|_| qos != Qos::AtMostOnce);
     encode_publication_segments(
-        version, None, topic, payload, false, retain, remaining, properties,
+        version,
+        packet.map(|id| (id, qos)),
+        topic,
+        payload,
+        false,
+        retain,
+        remaining,
+        properties,
     )
 }
 

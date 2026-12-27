@@ -558,15 +558,20 @@ impl LocalTallies {
     }
 }
 
-/// The count of `frame_written`, for any thread.
-pub(crate) struct FramesWritten(crate::sync::Arc<Tallies>);
+/// The counts of `frame_written` and `puback_observed`, for any thread.
+pub(crate) struct LiveCounts(crate::sync::Arc<Tallies>);
 
-impl FramesWritten {
-    /// The place of `frame_written` among the fast kinds.
-    const INDEX: usize = 6;
+impl LiveCounts {
+    /// Their places among the fast kinds.
+    const WRITTEN: usize = 6;
+    const ACKNOWLEDGED: usize = 8;
 
-    pub(crate) fn add(&self, count: u64) {
-        self.0.fast_many(Self::INDEX, count);
+    pub(crate) fn written(&self, count: u64) {
+        self.0.fast_many(Self::WRITTEN, count);
+    }
+
+    pub(crate) fn acknowledged(&self, count: u64) {
+        self.0.fast_many(Self::ACKNOWLEDGED, count);
     }
 }
 
@@ -1173,10 +1178,10 @@ impl Events {
         let _ = self.tallies.wake.set(wake.clone());
     }
 
-    /// Where the threads that write count the frames they wrote and no report
-    /// tells.
-    pub(crate) fn frames_written(&self) -> FramesWritten {
-        FramesWritten(self.tallies.clone())
+    /// Where the transports count the frames they wrote, and the PUBACKs of
+    /// their messages, that no report tells.
+    pub(crate) fn live_counts(&self) -> LiveCounts {
+        LiveCounts(self.tallies.clone())
     }
 
     /// The coordinator's own counts of the fast kinds (`LocalTallies`).

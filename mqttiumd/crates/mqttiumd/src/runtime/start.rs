@@ -3160,7 +3160,7 @@ pub(super) fn runtime_on_boot<'a>(
         })
         .collect();
     let ready_peers = net::ReadyQueue::new();
-    ready_peers.live.count_in(events.frames_written());
+    ready_peers.live.count_in(events.live_counts());
     let sys = super::sys_tree::SysTree::new(limits.settings.sys_interval, crate::mono::now())
         .with_log(events.take_for_topics(), &wake);
     Ok(Runtime {

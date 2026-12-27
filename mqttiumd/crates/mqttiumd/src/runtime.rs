@@ -27,6 +27,7 @@ use mqttiumd_contract::ids::{
     LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId,
     Revision, RunEpoch, SessionId, StoreIncarnation,
 };
+use mqttiumd_contract::live::Line;
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, Qos, SharedBytes};
@@ -15439,7 +15440,8 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
-        let Some((gone, session)) = peer.io.output_passed().zip(peer.session) else {
+        let Some((gone, session)) = peer.io.output_passed(Line::AtMostOnce).zip(peer.session)
+        else {
             return Ok(());
         };
         let connection = ConnectionKey {

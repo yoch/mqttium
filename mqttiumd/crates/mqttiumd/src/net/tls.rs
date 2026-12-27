@@ -1403,7 +1403,8 @@ impl<F: Framing> Task<F> {
                     Begun::Sealed => begun = true,
                     Begun::Waits(again) => return Ok(again),
                     Begun::Expired => {
-                        let encoded = output.take().expect("the frame begun");
+                        let mut encoded = output.take().expect("the frame begun");
+                        self.core.exchange_did_not_begin(&mut encoded.frame);
                         let expired = Kept::from(encoded.frame).expired(&mut scratch.left);
                         scratch.reports_batch.push(Report::Written(expired));
                         return Ok(true);
@@ -2433,6 +2434,46 @@ pub(super) mod tests {
             matches!(lost.as_slice(), [Written::Live(end)] if end.end == FrameEnd::Expired),
             "{lost:?}"
         );
+    }
+
+    #[test]
+    fn a_client_under_tls_is_served_the_exchanges_of_its_connection() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        crate::net::window_tests::a_client_is_served(&connection, &mut client);
+    }
+
+    /// A message at QoS 1 that expires before its first byte gives its Packet
+    /// Identifier to the next one: its client has nothing to acknowledge.
+    #[test]
+    fn an_exchange_that_expires_before_its_first_byte_frees_its_identifier() {
+        use crate::net::window_tests::message;
+        use mqttiumd_contract::packet::Qos;
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        connection.run_exchanges(crate::codec::Version::V5, 1);
+        let filled = fill(&connection);
+        let mut expires = message(1, Qos::AtLeastOnce, 1, true);
+        let now = shared_clock().now().unwrap();
+        expires.expiry.as_mut().unwrap().expiry = MessageExpiry {
+            observed: MessageTime {
+                logical: now.logical - 960_000_000,
+            },
+            interval: 1,
+        };
+        connection.try_send_outgoing(expires).unwrap();
+        (connection.try_send_outgoing(message(2, Qos::AtLeastOnce, 1, false))).unwrap();
+        let mut lost = Vec::new();
+        within("the frame never expired", || {
+            connection.drain_written(&mut lost, 8);
+            !lost.is_empty()
+        });
+        client.sock.read_exact(&mut vec![0; filled]).unwrap();
+        let mut next = [0; 12];
+        client.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"\x32\x0a\x00\x01t\x00\x01\x00\x00\x00\x00\x02");
     }
 
     /// The same frame, whose first write a signal interrupts, the message

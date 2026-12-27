@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use mqttiumd_contract::ids::ConnectionGeneration;
 use mqttiumd_contract::ids::{ConnectionKey, EffectId};
-use mqttiumd_contract::live::{LiveFrame, OutputMark};
+use mqttiumd_contract::live::{Line, LiveFrame, OutputMark};
 use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::pubsub::LiveOrigin;
@@ -64,6 +64,11 @@ mod traffic;
 #[cfg(test)]
 mod turn_tests;
 mod unread;
+mod window;
+#[cfg(all(loom, test))]
+mod window_loom_tests;
+#[cfg(test)]
+mod window_tests;
 mod ws;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
@@ -615,6 +620,9 @@ struct OutgoingState {
     admitted: u64,
     tx_alive: bool,
     accepting_frames: bool,
+    /// The exchanges at QoS 1 and 2 that the connection runs, if its session
+    /// ends with it.
+    exchanges: Option<Box<window::Exchanges>>,
     /// Saturating count of popped outgoing frames; while `< 3` (CONNACK
     /// handshake / idle phase) an empty queue frees its backing buffer.
     sent_seen: u8,
@@ -729,6 +737,8 @@ pub(super) struct ConnCore {
     /// The bytes of frames that the socket took. Written by the task only.
     sent: AtomicU64,
     output: live::Output,
+    /// The same for the messages of the exchanges that it runs.
+    exchanges_gone: live::Output,
     /// The target of the core's closing flush (`arm_flush`), 0 for none:
     /// the watermark reaching it wakes the core.
     flush_target: AtomicU64,
@@ -768,6 +778,8 @@ pub(super) struct ConnCore {
     written_pending: AtomicBool,
     progress_pending: AtomicBool,
     outgoing_pending: AtomicBool,
+    /// `OutgoingState::exchanges` is there.
+    runs_exchanges: AtomicBool,
     pub(super) principal: Option<Box<OnceLock<Principal>>>,
     /// Its task has last bytes of its own to send when the core closes it
     /// (`Connection::close`).
@@ -1313,6 +1325,7 @@ impl ConnCore {
             published_seq: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             output: live::Output::new(),
+            exchanges_gone: live::Output::new(),
             flush_target: AtomicU64::new(0),
             intake: intake::Intake::new(limits.room.clone()),
             cancelled: AtomicBool::new(false),
@@ -1333,6 +1346,7 @@ impl ConnCore {
             written_pending: AtomicBool::new(false),
             progress_pending: AtomicBool::new(false),
             outgoing_pending: AtomicBool::new(false),
+            runs_exchanges: AtomicBool::new(false),
             principal: is_tls.then(|| Box::new(OnceLock::new())),
             says_end: wire != Wire::Tcp,
             stage: arrival::Stage::new(is_tls),
@@ -1356,6 +1370,7 @@ impl ConnCore {
                 admitted: 0,
                 tx_alive: true,
                 accepting_frames: true,
+                exchanges: None,
                 sent_seen: 0,
                 #[cfg(feature = "model-trace")]
                 sections: 0,
@@ -1420,6 +1435,14 @@ impl ConnCore {
     #[inline]
     pub(super) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn output_of(&self, line: Line) -> &live::Output {
+        match line {
+            Line::AtMostOnce => &self.output,
+            Line::Exchanges => &self.exchanges_gone,
+        }
     }
 
     #[inline]
@@ -1743,7 +1766,16 @@ impl ConnCore {
             });
             return Err(TrySendError::Disconnected(frame));
         }
-        if state.queue.len() >= OUTPUT_SLOTS {
+        if frame.is_exchange() {
+            state
+                .begin_exchange(frame)
+                .map_err(TrySendError::Disconnected)?;
+            if self.exchanges_moved(state) {
+                self.link.notify();
+            }
+            return Ok(());
+        }
+        if state.places() == 0 {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| {
                 trace_queue_record(traced, "RefusedFull", state.queue.len())
@@ -1914,6 +1946,7 @@ impl ConnCore {
                 });
             }
         }
+        state.taken(out);
         state.sent_seen = state.sent_seen.saturating_add(out.len().min(8) as u8);
         if state.queue.is_empty() {
             if state.sent_seen < 3 {
@@ -1926,7 +1959,7 @@ impl ConnCore {
             !state.queue.is_empty() || !state.tx_alive,
             Ordering::Release,
         );
-        let wake_coordinator = state.queue.len() < OUTPUT_SLOTS
+        let wake_coordinator = state.places() != 0
             && self.coordinator_waiter.load(Ordering::Acquire)
             && self.coordinator_waiter.swap(false, Ordering::AcqRel);
         drop(state);
@@ -1966,10 +1999,11 @@ impl ConnCore {
     }
 
     fn push_incoming_batch(
-        &self,
+        self: &Arc<Self>,
         batch: &mut Vec<Incoming>,
         stalled: &mut Option<Box<StalledState>>,
     ) -> Result<bool, &'static str> {
+        self.end_exchanges(batch);
         if let Some(st) = stalled.as_mut()
             && !st.held.is_empty()
         {
@@ -2573,15 +2607,20 @@ impl ConnCore {
             left = true;
         }
         match self.outgoing.try_lock() {
-            Ok(mut out) if above(&out.queue) => {
-                if out.queue.is_empty() {
-                    released += bytes(&out.queue);
-                    out.queue = VecDeque::new();
-                } else {
-                    left = true;
+            Ok(mut out) => {
+                if let Some(exchanges) = out.exchanges.as_deref_mut() {
+                    released += exchanges.shrink();
+                    left |= exchanges.capacity() > IDLE_QUEUE_CAPACITY;
+                }
+                if above(&out.queue) {
+                    if out.queue.is_empty() {
+                        released += bytes(&out.queue);
+                        out.queue = VecDeque::new();
+                    } else {
+                        left = true;
+                    }
                 }
             }
-            Ok(_) => {}
             Err(_) => left = true,
         }
         if left {
@@ -2799,7 +2838,10 @@ impl ConnCore {
         let queued: Vec<Kept> = match self.outgoing.lock() {
             Ok(mut out) => {
                 out.accepting_frames = false;
-                let queued: Vec<_> = out.queue.drain(..).map(Kept::from).collect();
+                let mut queued: Vec<_> = out.queue.drain(..).map(Kept::from).collect();
+                if let Some(exchanges) = out.exchanges.take() {
+                    queued.extend(exchanges.end().into_iter().map(Kept::from));
+                }
                 #[cfg(feature = "model-trace")]
                 self.trace("task", || {
                     let ids = queued.iter().map(|kept| frame_id(kept.correlation));
@@ -4025,15 +4067,15 @@ impl Connection {
     /// `Effect::AwaitOutput`: the core waits for `point`. Returns how far the
     /// output has got with the live messages if it is there already; else
     /// `output_passed` says it, once.
-    pub(crate) fn await_output(&self, point: OutputMark) -> Option<OutputMark> {
-        self.core.output.ask(point)
+    pub(crate) fn await_output(&self, line: Line, point: OutputMark) -> Option<OutputMark> {
+        self.core.output_of(line).ask(point)
     }
 
     /// How far the output has got, once it has reached the point that the core
     /// waited for.
     #[inline]
-    pub(crate) fn output_passed(&self) -> Option<OutputMark> {
-        self.core.output.passed()
+    pub(crate) fn output_passed(&self, line: Line) -> Option<OutputMark> {
+        self.core.output_of(line).passed()
     }
 
     /// How far the output has got with the live messages.
@@ -4442,6 +4484,18 @@ impl Connection {
         self.core.open_input(own);
     }
 
+    /// `ConnCore::run_exchanges`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "every session has rows"))]
+    pub(crate) fn run_exchanges(&self, version: codec::Version, size: u16) {
+        self.core.run_exchanges(version, size);
+    }
+
+    /// `ConnCore::judge_exchanges`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "every session has rows"))]
+    pub(crate) fn judge_exchanges(&self, reads: impl Fn(&[u8]) -> bool) -> u64 {
+        self.core.judge_exchanges(reads)
+    }
+
     /// `ConnCore::settle_input`.
     #[cfg(test)]
     pub(crate) fn settle_input(&self, bytes: u32, owed: Owes) {
@@ -4461,11 +4515,7 @@ impl Connection {
         if let OutboundTx::Std(_) = &self.outgoing.sender {
             return None;
         }
-        self.core
-            .outgoing
-            .lock()
-            .ok()
-            .map(|state| OUTPUT_SLOTS.saturating_sub(state.queue.len()))
+        self.core.outgoing.lock().ok().map(|state| state.places())
     }
 
     pub fn terminal_reason(&self) -> Option<&'static str> {
@@ -6152,7 +6202,8 @@ impl<F: Framing> Task<F> {
                                 serde_json::json!({ "frames": [frame_id(correlation)] }),
                             )
                         });
-                        let active = self.active.take().expect("frame judged above");
+                        let mut active = self.active.take().expect("frame judged above");
+                        self.core.exchange_did_not_begin(&mut active.frame);
                         let expired = Kept::from(active.frame).expired(&mut scratch.left);
                         scratch.reports_batch.push(Report::Written(expired));
                         progressed = true;
@@ -7961,7 +8012,11 @@ mod tests {
 
     /// A plain transport task of `pool` on `stream`, as `spawn_plain`
     /// makes one on the shared reactors.
-    fn spawn_plain_on(pool: &Reactors, stream: TcpStream, clock: Arc<BrokerClock>) -> Connection {
+    pub(super) fn spawn_plain_on(
+        pool: &Reactors,
+        stream: TcpStream,
+        clock: Arc<BrokerClock>,
+    ) -> Connection {
         spawn_plain_on_pool(
             pool,
             stream,

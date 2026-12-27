@@ -1,4 +1,4 @@
-//! The live QoS 0 messages in the outputs of the connections.
+//! The live messages in the outputs of the connections.
 //!
 //! No report says that one has left. Its transport ends its share of the
 //! memory, and adds up what its turn has done ([`Left`]). At the end of the
@@ -10,7 +10,7 @@
 
 use crate::sync::{AtomicU64, Ordering, fence};
 use mqttiumd_contract::ids::{ConnectionKey, EffectId};
-use mqttiumd_contract::live::{Freed, LiveFrame, OutputMark};
+use mqttiumd_contract::live::{Freed, Line, LiveFrame, OutputMark};
 use mqttiumd_contract::pubsub::LiveOrigin;
 
 /// The end of the frame of a live message, for its record: it was lost, or the
@@ -51,6 +51,8 @@ impl FrameEnd {
 #[derive(Default)]
 pub(crate) struct Left {
     gone: OutputMark,
+    /// Of `Line::Exchanges`.
+    exchanges: OutputMark,
     freed: Freed,
     written: u64,
 }
@@ -59,7 +61,11 @@ impl Left {
     /// The frame of `live` has ended. `counts`: it was written, and no report
     /// of it says so.
     pub(super) fn ends(&mut self, live: LiveFrame, counts: bool) {
-        self.gone = self.gone.plus(1, live.carried());
+        let gone = match live.line() {
+            Line::AtMostOnce => &mut self.gone,
+            Line::Exchanges => &mut self.exchanges,
+        };
+        *gone = gone.plus(1, live.carried());
         self.freed += live.end();
         self.written += u64::from(counts);
     }
@@ -70,8 +76,9 @@ impl Left {
 pub(crate) struct LiveTotals {
     memory: AtomicU64,
     writing: AtomicU64,
-    /// Where the frames written are counted.
-    written: std::sync::OnceLock<crate::events::FramesWritten>,
+    exchanges: AtomicU64,
+    /// Where the frames written and the acknowledgements are counted.
+    counts: std::sync::OnceLock<crate::events::LiveCounts>,
 }
 
 impl LiveTotals {
@@ -79,18 +86,32 @@ impl LiveTotals {
         Self {
             memory: AtomicU64::new(0),
             writing: AtomicU64::new(0),
-            written: std::sync::OnceLock::new(),
+            exchanges: AtomicU64::new(0),
+            counts: std::sync::OnceLock::new(),
         }
     }
 
-    /// The frames written are counted in `written`.
-    pub(crate) fn count_in(&self, written: crate::events::FramesWritten) {
-        let _ = self.written.set(written);
+    /// The frames written, and their acknowledgements, are counted in `counts`.
+    pub(crate) fn count_in(&self, counts: crate::events::LiveCounts) {
+        let _ = self.counts.set(counts);
+    }
+
+    /// The clients have sent `count` PUBACKs of live messages.
+    pub(super) fn acknowledged(&self, count: u64) {
+        if let Some(counts) = self.counts.get() {
+            counts.acknowledged(count);
+        }
     }
 
     pub(crate) fn add(&self, freed: Freed) {
-        self.memory.fetch_add(freed.memory, Ordering::Relaxed);
-        self.writing.fetch_add(freed.writing, Ordering::Relaxed);
+        let add = |total: &AtomicU64, freed: u64| {
+            if freed != 0 {
+                total.fetch_add(freed, Ordering::Relaxed);
+            }
+        };
+        add(&self.memory, freed.memory);
+        add(&self.writing, freed.writing);
+        add(&self.exchanges, freed.exchanges);
     }
 
     /// `Owner::live_freed`.
@@ -99,12 +120,13 @@ impl LiveTotals {
         Freed {
             memory: self.memory.load(Ordering::Relaxed),
             writing: self.writing.load(Ordering::Relaxed),
+            exchanges: self.exchanges.load(Ordering::Relaxed),
         }
     }
 }
 
-/// How far the output of a connection has got with its live messages, and the
-/// point that its lane waits for in the core.
+/// How far the output of a connection has got with the live messages of a line,
+/// and the point that the core waits for.
 pub(super) struct Output {
     /// An `OutputMark`. Written by the transport only.
     pub(super) gone: AtomicU64,
@@ -190,7 +212,7 @@ impl super::ConnCore {
     /// The end of an output turn: says what it has done of the live messages.
     #[inline]
     pub(super) fn say_left(&self, left: &mut Left) {
-        if left.gone != OutputMark::default() {
+        if (left.gone, left.exchanges) != Default::default() {
             self.say_some_left(std::mem::take(left));
         }
     }
@@ -199,14 +221,17 @@ impl super::ConnCore {
         if let Some((ready, _)) = self.ready.as_ref() {
             ready.live.add(left.freed);
             if left.written != 0
-                && let Some(written) = ready.live.written.get()
+                && let Some(counts) = ready.live.counts.get()
             {
-                written.add(left.written);
+                counts.written(left.written);
             }
         }
         // The totals first: the core that sees how far this output has got
         // sees what that gave back.
-        if self.output.left(left.gone) {
+        let gone =
+            |left: OutputMark, output: &Output| left != OutputMark::default() && output.left(left);
+        // Both, whatever the first says.
+        if gone(left.gone, &self.output) | gone(left.exchanges, &self.exchanges_gone) {
             self.mark_active();
         }
     }

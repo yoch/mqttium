@@ -6,6 +6,7 @@ use super::room::{Held, Holder, OWN, Verdict};
 use super::tests::{input_ended, manual_task, socket_pair, tracked};
 use super::*;
 use crate::session_time::testing::system;
+use mqttiumd_contract::packet::Qos;
 use std::thread;
 
 /// The head of a PUBLISH whose body has `length` bytes, and `sent` of them.
@@ -697,4 +698,23 @@ fn a_client_that_is_not_read_has_its_time_when_it_is() {
         side.task.core.write_limit(began),
         began + SHORT_WRITE_TIMEOUT.min(limits.write)
     );
+}
+
+/// An acknowledgement that the transport takes for itself holds no room once it
+/// is read. Any other does until the core has judged it.
+#[test]
+fn an_acknowledgement_of_an_exchange_of_the_connection_gives_its_room_back() {
+    let (limits, _room) = limits(64 * 1024);
+    let mut side = Side::new(&limits);
+    side.connection.run_exchanges(codec::Version::V5, 1);
+    let message = window_tests::message(1, Qos::AtLeastOnce, 1, false);
+    side.connection.try_send_outgoing(message).unwrap();
+    side.runs();
+    // With a Reason String of 40 letters.
+    let mut puback = vec![0x40, 47, 0, 1, 0, 43, 0x1f, 0, 40];
+    puback.resize(49, b'r');
+    side.sends(&puback);
+    assert_eq!((side.takes(), side.holds().whole), (vec![], 0));
+    side.sends(&puback);
+    assert_eq!((side.takes(), side.holds().whole), (vec![0x40], 49));
 }

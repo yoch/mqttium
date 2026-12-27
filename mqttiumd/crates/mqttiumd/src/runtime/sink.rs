@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::emission::{Lent, Taken};
-use mqttiumd_contract::live::Qos0Frame;
+use mqttiumd_contract::live::{Line, Qos0Frame};
 
 impl Sink<'_, '_> {
     /// Whether the lane of the frames' ends has room for one more.
@@ -337,8 +337,9 @@ impl EffectSink for Sink<'_, '_> {
                     }) {
                     let version = peer.version.unwrap_or_default();
                     let expiry_val = expiry.as_deref().copied();
-                    match codec::encode_qos0_segments(
+                    match codec::encode_live_segments(
                         version,
+                        Qos::AtMostOnce,
                         topic,
                         payload,
                         *retain
@@ -1374,7 +1375,9 @@ impl Sink<'_, '_> {
                 }
                 // One that has closed says nothing more.
                 let peer = self.peers.get(&connection.generation);
-                if let Some(gone) = peer.and_then(|peer| peer.io.await_output(*point)) {
+                if let Some(gone) =
+                    peer.and_then(|peer| peer.io.await_output(Line::AtMostOnce, *point))
+                {
                     self.push_terminal(Input::OutputGone {
                         connection,
                         gone,
