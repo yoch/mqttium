@@ -484,12 +484,22 @@ fn puback_passes_a_room_waiting_publish_without_false_silence_drop() {
 /// other one.
 #[test]
 fn silent_non_reading_receiver_holding_room_is_closed_after_warning() {
+    for taken_late in [0, 1 << 20] {
+        the_reader_is_closed(taken_late);
+    }
+}
+
+/// The system may take some bytes more for a reader that reads nothing, at any
+/// time, and what is taken gives it more time: `taken_late` bytes are, shortly
+/// before it would be closed.
+fn the_reader_is_closed(taken_late: usize) {
     let clock = Frozen::at(Instant::now());
     // Its window, and no message more.
     with_bench(Served::Threads, 3_700, |bench| {
         let mut other = bench.reader(b"other", ENDS, 1);
-        let reader = bench.reader(b"reader", ENDS, 1);
-        let io = &bench.runtime.peers[&reader.generation].io;
+        let mut reader = bench.reader(b"reader", ENDS, 1);
+        let generation = reader.generation;
+        let io = &bench.runtime.peers[&generation].io;
         // More than the socket buffers of both ends take.
         for _ in 0..16 {
             io.try_send_outgoing(net::Write {
@@ -511,12 +521,18 @@ fn silent_non_reading_receiver_holding_room_is_closed_after_warning() {
         publisher.sends_next(1, 100);
         bench.until(|bench| bench.waiting() == 1);
         let open = |bench: &Bench<'_, '_>| {
-            let peer = bench.runtime.peers.get(&reader.generation);
+            let peer = bench.runtime.peers.get(&generation);
             peer.is_some_and(|peer| peer.closing().is_none())
         };
         bench.passes(&clock, LONG);
         assert!(open(bench) && bench.waiting() == 1);
-        bench.passes(&clock, LONG);
+        bench.passes(&clock, LONG / 5);
+        reader.stream.read_exact(&mut vec![0; taken_late]).unwrap();
+        for _ in 0..4 {
+            if open(bench) {
+                bench.passes(&clock, LONG);
+            }
+        }
         bench.until(|bench| !open(bench));
         publisher.reads(bench, 0x40);
         assert_eq!(other.takes(bench, 1), WINDOW + 1);
