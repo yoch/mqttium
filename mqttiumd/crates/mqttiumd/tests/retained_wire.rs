@@ -734,9 +734,10 @@ fn identical_subscribe_replays_with(level: u8, first: u8, again: u8) -> Vec<(u8,
 /// QoS 1, sends the identical SUBSCRIBE once the 20th is acknowledged,
 /// then a fence on `r/f9`. Returns the numbers the subscriber read, in
 /// order, up to the fence, and whether the replacement was answered by its
-/// SUBACK among them.
-fn stream_during_replacement(level: u8) -> (Vec<u16>, bool) {
-    replacement_with_publications_held(level)
+/// SUBACK among them. The session of the subscriber is `kept` or not: its
+/// messages come from the store, or from memory.
+fn stream_during_replacement(level: u8, kept: bool) -> (Vec<u16>, bool) {
+    replacement_with_publications_held(level, kept)
 }
 
 /// How many store commands of `point` have reached their test barrier.
@@ -758,7 +759,7 @@ fn barrier_hits(broker: &Broker, point: &str) -> usize {
 /// numbers the subscriber read up to a fence, and whether the replacement
 /// was answered.
 #[cfg(feature = "test-hooks")]
-fn replacement_with_publications_held(level: u8) -> (Vec<u16>, bool) {
+fn replacement_with_publications_held(level: u8, kept: bool) -> (Vec<u16>, bool) {
     const HELD: u16 = 5;
     const STREAM: u16 = 40;
     const POINT: &str = "subscription.prepared";
@@ -771,7 +772,11 @@ fn replacement_with_publications_held(level: u8) -> (Vec<u16>, bool) {
     let control = dir.to_str().unwrap().to_owned();
     let broker = Broker::start_with(&["--test-control", &control, "--test-pause", POINT]);
     let release = || std::fs::write(dir.join(format!("release-{POINT}")), b"go").expect("release");
-    let mut subscriber = connected(&broker, level, b"stream-subscriber");
+    let mut subscriber = if kept {
+        persistent(&broker, level, b"stream-subscriber").0
+    } else {
+        connected(&broker, level, b"stream-subscriber")
+    };
     // The first two SUBSCRIBEs pass their barrier at once.
     release();
     subscribe(&mut subscriber, level, 1, b"r/n", 1, 1);
@@ -932,13 +937,15 @@ fn a_legacy_identical_subscribe_replaces_and_replays() {
     }
 
     let replays = identical_subscribe_replays(V311);
-    let (numbers, answered) = stream_during_replacement(V311);
-    assert!(
-        replays == [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())]
-            && answered
-            && uninterrupted(&numbers),
-        "conformance-assert: resubscribe-replaces (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered})"
-    );
+    for kept in [false, true] {
+        let (numbers, answered) = stream_during_replacement(V311, kept);
+        assert!(
+            replays == [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())]
+                && answered
+                && uninterrupted(&numbers),
+            "conformance-assert: resubscribe-replaces (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered}, session kept {kept})"
+        );
+    }
     // Completion: two retained messages matched by one identical
     // wildcard resubscription are both re-sent, at the replacement QoS 0.
     let both = two_matches_replayed(V311);
@@ -1017,13 +1024,15 @@ fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() 
     }
 
     let replays = identical_subscribe_replays(V5);
-    let (numbers, answered) = stream_during_replacement(V5);
-    assert!(
-        replays == [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())]
-            && answered
-            && uninterrupted(&numbers),
-        "conformance-assert: rh0-resubscribe-resends (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered})"
-    );
+    for kept in [false, true] {
+        let (numbers, answered) = stream_during_replacement(V5, kept);
+        assert!(
+            replays == [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())]
+                && answered
+                && uninterrupted(&numbers),
+            "conformance-assert: rh0-resubscribe-resends (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered}, session kept {kept})"
+        );
+    }
     // Completion: two retained messages matched by one identical
     // wildcard resubscription are both re-sent, at the replacement QoS 0.
     let both = two_matches_replayed(V5);
@@ -1251,13 +1260,29 @@ fn a_legacy_empty_retained_publish_is_not_stored() {
 /// What a non-retained QoS 1 "plain" leaves: on `r/n`, which holds the
 /// retained "old", the first PUBLISH a later subscriber reads (a live one
 /// follows its SUBACK); on `r/e`, which holds none, the retained row, and
-/// every delivery a later subscriber reads up to a marker.
-fn after_plain(level: u8) -> (Forwarded, RetainedRow, Vec<Forwarded>) {
+/// every delivery a later subscriber reads up to a marker. With `stored`, the
+/// store has each of these messages, for a receiver whose session is kept;
+/// without it, none leaves the memory but "old".
+fn after_plain(level: u8, stored: bool) -> (Forwarded, RetainedRow, Vec<Forwarded>) {
     let broker = Broker::start();
+    let mut receiver = stored.then(|| {
+        let mut receiver = persistent(&broker, level, b"plain-receiver").0;
+        subscribe(&mut receiver, level, 1, b"r/n", 1, 1);
+        subscribe(&mut receiver, level, 2, b"r/e", 1, 1);
+        receiver
+    });
     let mut publisher = connected(&broker, level, b"plain-publisher");
     publish(&mut publisher, level, 1, b"r/n", 1, true, b"old");
     publish(&mut publisher, level, 2, b"r/n", 1, false, b"plain");
     publish(&mut publisher, level, 3, b"r/e", 1, false, b"plain");
+    if let Some(receiver) = receiver.as_mut() {
+        let read = [(); 3].map(|()| forwarded(receiver, level).payload);
+        assert_eq!(
+            read,
+            [b"old".to_vec(), b"plain".to_vec(), b"plain".to_vec()],
+            "conformance-guard: received"
+        );
+    }
     (
         first_after_subscribe(&broker, level, b"r/n", 0x01),
         retained_row(&broker.dir, b"r/e"),
@@ -1267,26 +1292,30 @@ fn after_plain(level: u8) -> (Forwarded, RetainedRow, Vec<Forwarded>) {
 
 #[test]
 fn a_non_retained_publish_leaves_the_retained_message() {
-    let (seeded, empty_row, empty_reads) = after_plain(V5);
-    assert!(
-        seeded.payload == b"old"
-            && seeded.first & 1 == 1
-            && empty_row == RetainedRow::Absent
-            && payloads(&empty_reads) == [b"live".to_vec(), b"marker".to_vec()],
-        "conformance-assert: non-retained-keeps-retained (seeded topic {seeded:02x?}; topic without one: row {empty_row:?}, wire {empty_reads:02x?})"
-    );
+    for stored in [false, true] {
+        let (seeded, empty_row, empty_reads) = after_plain(V5, stored);
+        assert!(
+            seeded.payload == b"old"
+                && seeded.first & 1 == 1
+                && empty_row == RetainedRow::Absent
+                && payloads(&empty_reads) == [b"live".to_vec(), b"marker".to_vec()],
+            "conformance-assert: non-retained-keeps-retained (stored {stored}; seeded topic {seeded:02x?}; topic without one: row {empty_row:?}, wire {empty_reads:02x?})"
+        );
+    }
 }
 
 #[test]
 fn a_legacy_non_retained_publish_leaves_the_retained_message() {
-    let (seeded, empty_row, empty_reads) = after_plain(V311);
-    assert!(
-        seeded.payload == b"old"
-            && seeded.first & 1 == 1
-            && empty_row == RetainedRow::Absent
-            && payloads(&empty_reads) == [b"live".to_vec(), b"marker".to_vec()],
-        "conformance-assert: legacy-non-retained-keeps-retained (seeded topic {seeded:02x?}; topic without one: row {empty_row:?}, wire {empty_reads:02x?})"
-    );
+    for stored in [false, true] {
+        let (seeded, empty_row, empty_reads) = after_plain(V311, stored);
+        assert!(
+            seeded.payload == b"old"
+                && seeded.first & 1 == 1
+                && empty_row == RetainedRow::Absent
+                && payloads(&empty_reads) == [b"live".to_vec(), b"marker".to_vec()],
+            "conformance-assert: legacy-non-retained-keeps-retained (stored {stored}; seeded topic {seeded:02x?}; topic without one: row {empty_row:?}, wire {empty_reads:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -1332,17 +1361,24 @@ fn a_legacy_qos0_retained_publish_discards_the_retained_message() {
 
 #[test]
 fn a_first_qos2_delivery_has_dup_0() {
-    let broker = Broker::start();
-    let mut subscriber = connected(&broker, V5, b"dup-subscriber");
-    subscribe(&mut subscriber, V5, 1, b"d/2", 2, 2);
-    let mut publisher = connected(&broker, V5, b"dup-publisher");
-    publish(&mut publisher, V5, 1, b"d/2", 2, false, b"first");
-    let read = forwarded(&mut subscriber, V5);
-    assert_eq!(read.payload, b"first", "conformance-guard: delivered");
-    assert_eq!(
-        read.first, 0x34,
-        "conformance-assert: qos2-first-dup-0 ({read:02x?})"
-    );
+    // From memory, then from the store.
+    for kept in [false, true] {
+        let broker = Broker::start();
+        let mut subscriber = if kept {
+            persistent(&broker, V5, b"dup-subscriber").0
+        } else {
+            connected(&broker, V5, b"dup-subscriber")
+        };
+        subscribe(&mut subscriber, V5, 1, b"d/2", 2, 2);
+        let mut publisher = connected(&broker, V5, b"dup-publisher");
+        publish(&mut publisher, V5, 1, b"d/2", 2, false, b"first");
+        let read = forwarded(&mut subscriber, V5);
+        assert_eq!(read.payload, b"first", "conformance-guard: delivered");
+        assert_eq!(
+            read.first, 0x34,
+            "conformance-assert: qos2-first-dup-0 ({read:02x?})"
+        );
+    }
 }
 
 #[test]

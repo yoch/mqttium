@@ -3175,6 +3175,60 @@ fn a_held_copy_is_delivered_with_its_remaining_message_expiry() {
     }
 }
 
+/// While a client has a message to acknowledge and takes one at a time, two
+/// more wait for it, with a Message Expiry Interval of 1 s and of 600 s. When it
+/// acknowledges 2.3 s later, the first of the two is never sent, and the other
+/// goes with what is left of its interval.
+#[test]
+fn a_message_that_waits_for_the_receive_maximum_expires_there() {
+    for (qos, session) in [1, 2]
+        .into_iter()
+        .flat_map(|qos| sessions().map(|s| (qos, s)))
+    {
+        let broker = Broker::start();
+        let mut subscriber = receive_maximum_subscriber(&broker, 1, b"rm-expiry", session);
+        let mut publisher = connected(&broker, V5, b"rm-expiry-publisher");
+        publish_at(&mut publisher, qos, 1, b"rm/t", b"first");
+        let first = unanswered(&mut subscriber, V5);
+        assert_eq!(first.payload, b"first", "first of all");
+        let sent = Instant::now();
+        for (id, interval, payload) in [(2, 1_u32, &b"short"[..]), (3, 600, b"long")] {
+            let mut expiry = vec![0x02];
+            expiry.extend_from_slice(&interval.to_be_bytes());
+            publish_acknowledged(&mut publisher, V5, id, b"rm/t", &expiry, payload);
+        }
+        let taken = Instant::now();
+        std::thread::sleep(Duration::from_millis(2300));
+        let least = taken.elapsed().as_secs() as u32;
+        let id = first.packet_id.unwrap().to_be_bytes();
+        if qos == 1 {
+            subscriber.send(&packet(0x40, &id));
+        } else {
+            subscriber.send(&packet(0x50, &id));
+            let read = subscriber.read();
+            assert!(
+                matches!(&read, Read1::Packet(0x62, rel) if rel[..2] == id),
+                "a PUBREL ({read:02x?})"
+            );
+            subscriber.send(&packet(0x70, &id));
+        }
+        let read = forwarded(&mut subscriber, V5);
+        let most = sent.elapsed().as_secs() as u32;
+        let left = (read.properties.iter())
+            .find(|(id, _)| *id == 0x02)
+            .map(|(_, value)| u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+        assert!(
+            read.payload == b"long"
+                && left.is_some_and(|s| (600 - most..=600 - least).contains(&s)),
+            "QoS {qos}, session {session:02x?}: {:?} with {left:?} s left",
+            String::from_utf8_lossy(&read.payload)
+        );
+        // The place of the one that expired is free: another message goes.
+        publish_at(&mut publisher, 1, 4, b"rm/t", b"last");
+        assert_eq!(forwarded(&mut subscriber, V5).payload, b"last");
+    }
+}
+
 #[test]
 fn a_legacy_clean_session_0_resumes_the_stored_session() {
     let broker = Broker::start();

@@ -547,7 +547,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-25.mutant"
       },
-      "mutant_does": "A too large delivery is not sent and is not finished: it stays owed, holding its Receive Maximum slot",
+      "mutant_does": "A too large delivery of a stored message is not sent and is not finished: it stays owed, holding its Receive Maximum slot",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
@@ -1475,7 +1475,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-13.mutant"
       },
-      "mutant_does": "When an inbound QoS 2 publication's Message Expiry Interval has actually passed, releasing it suppresses PUBCOMP while unexpired exchanges still receive PUBCOMP",
+      "mutant_does": "When the Message Expiry Interval of a stored inbound QoS 2 publication has actually passed, releasing it suppresses PUBCOMP while unexpired exchanges still receive PUBCOMP",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
@@ -2496,7 +2496,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)",
-        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test is unchanged."
+        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places and, for a session that ends with its connection, where memory takes the copies (`take_lines`). It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test plays a session of each kind."
       },
       "reviewed": {
         "by": "independent review, messages to many receivers",
@@ -2525,7 +2525,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect clears the bit in these two places. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test is unchanged."
+        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect clears the bit in these two places and, for a session that ends with its connection, where memory takes the copies (`take_lines`). It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test plays a session of each kind."
       },
       "excludes": "A broker that always clears or always sets RETAIN on the RAP=1 route at QoS 1 would fail the observed sequence of retained and non-retained publications. A subscription at QoS 0 is not read here.",
       "reviewed": {
@@ -2926,7 +2926,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the planted defect is unchanged. The fence of the replays is at QoS 0, as they are, and the numbered publications are played for a session of each kind."
       },
       "reviewed": {
         "by": "independent review, messages of clean sessions in memory",
@@ -2958,7 +2958,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the planted defect is unchanged. The fence of the replays is at QoS 0, as they are."
       },
       "reviewed": {
         "by": "independent review, messages of clean sessions in memory",
@@ -4751,7 +4751,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the test is unchanged, and the planted defect has the same two lines. They now stand after the check that a message may go to the store. A message that this check holds back is planned again from the start, so each non-retained message that is admitted still passes them, and its command says that it is retained: the test then reads it in place of the retained message, and finds it stored on the topic that had none."
+        "note": "Re-read at the stated commit: the planted defect has the same two lines, which every message at QoS 1 or 2 passes before it is known whether it goes to the store. The command then says that it is retained: the test reads it in place of the retained message, and finds it stored on the topic that had none. The test plays the messages twice: with no receiver, then with one whose session is kept, so that the store has them."
       },
       "reviewed": {
         "by": "independent review, messages of clean sessions in memory",
@@ -4780,7 +4780,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the test is unchanged, and the planted defect has the same two lines. They now stand after the check that a message may go to the store. A message that this check holds back is planned again from the start, so each non-retained message that is admitted still passes them, and its command says that it is retained: the test then reads it in place of the retained message, and finds it stored on the topic that had none."
+        "note": "Re-read at the stated commit: the planted defect has the same two lines, which every message at QoS 1 or 2 passes before it is known whether it goes to the store. The command then says that it is retained: the test reads it in place of the retained message, and finds it stored on the topic that had none. The test plays the messages twice: with no receiver, then with one whose session is kept, so that the store has them."
       },
       "reviewed": {
         "by": "independent review, messages of clean sessions in memory",
@@ -4809,7 +4809,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Re-read at the stated commit: the planted defect is unchanged. The test plays a session of each kind."
       },
       "excludes": "Excludes sending the first delivery of the known QoS 2 payload with DUP set or the wrong QoS and verifies the resulting exchange uses its wire identifier.",
       "reviewed": {
@@ -5258,7 +5258,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places and in the 3.1.1 writer, together. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test is unchanged."
+        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places, where memory takes the copies of a session that ends with its connection (`take_lines`), and in the 3.1.1 writer, together. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test plays a session of each kind."
       },
       "reviewed": {
         "by": "independent review, messages of clean sessions in memory",
@@ -5903,7 +5903,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The helpers that this test calls are unchanged. Its file has gained a helper split in two and new tests, which it does not call."
+        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The clients of this test have sessions that are kept, so that their messages have a commit to wait for."
       },
       "excludes": "Excludes sending PUBACK before the held QoS 1 admission commits or failing to return an accepting PUBACK with the original identifier after the committed store result is released.",
       "reviewed": {
@@ -5935,7 +5935,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The helpers that this test calls are unchanged. Its file has gained a helper split in two and new tests, which it does not call."
+        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The clients of this test have sessions that are kept, so that their messages have a commit to wait for."
       },
       "excludes": "Excludes sending PUBREC before the held QoS 2 admission commits or failing to return a successful PUBREC with the original identifier after the committed store result is released.",
       "reviewed": {
@@ -6051,7 +6051,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The helpers that this test calls are unchanged. Its file has gained a helper split in two and new tests, which it does not call. The PUBLISH that it sends again before its PUBREL comes on the same connection, and is still a copy there whatever its content."
+        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The clients of this test have sessions that are kept, so that their messages have a commit to wait for. The PUBLISH that it sends again before its PUBREL comes on the same connection, and is still a copy there whatever its content."
       },
       "excludes": "Excludes premature PUBREC, missing same-identifier PUBREC or duplicate onward delivery on a repeated PUBLISH before PUBREL, wrong PUBCOMP, and suppressing the new payload when the completed identifier is reused.",
       "reviewed": {
@@ -6643,7 +6643,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the planted defect is unchanged. The fence of the replays is at QoS 0, as they are, and the numbered publications are played for a session of each kind."
       },
       "reviewed": {
         "by": "independent review, messages of clean sessions in memory",
@@ -6675,7 +6675,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the planted defect is unchanged. The fence of the replays is at QoS 0, as they are."
       },
       "reviewed": {
         "by": "independent review, messages of clean sessions in memory",
@@ -6930,7 +6930,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)",
-        "note": "Re-read at the stated commit: the test is unchanged; the planted defect does the same in the function that reads one filter."
+        "note": "Re-read at the stated commit: the planted defect does the same in the function that reads one filter. The fence is at QoS 0, as the replay that must not come."
       },
       "reviewed": {
         "by": "independent review, messages of clean sessions in memory",
@@ -7784,7 +7784,7 @@
       "mutant": {
         "runtime": "outgoing-identifier-zero"
       },
-      "mutant_does": "An outgoing QoS 1 PUBLISH carries identifier 0",
+      "mutant_does": "An outgoing QoS 1 or 2 PUBLISH carries identifier 0",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave23 (712f20e8)"
@@ -7812,7 +7812,7 @@
       "mutant": {
         "runtime": "outgoing-identifier-constant"
       },
-      "mutant_does": "Every outgoing QoS 1 PUBLISH carries identifier 1",
+      "mutant_does": "Every outgoing QoS 1 or 2 PUBLISH carries identifier 1",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave23 (712f20e8)"
@@ -7840,7 +7840,7 @@
       "mutant": {
         "runtime": "legacy-outgoing-identifier-zero"
       },
-      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH carries identifier 0",
+      "mutant_does": "An outgoing 3.1.1 QoS 1 or 2 PUBLISH carries identifier 0",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
@@ -7868,7 +7868,7 @@
       "mutant": {
         "runtime": "legacy-outgoing-identifier-constant"
       },
-      "mutant_does": "Every outgoing 3.1.1 QoS 1 PUBLISH carries identifier 1",
+      "mutant_does": "Every outgoing 3.1.1 QoS 1 or 2 PUBLISH carries identifier 1",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
@@ -8360,7 +8360,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave20 (af27be70)",
-        "note": "Re-read at the stated commit: the window and the SUBACK that a client is owed are now asked for together (`takes_message`). The planted defect writes the two apart: it keeps the wait for the SUBACK and lets one PUBLISH more into the window, as before. Messages can now be claimed beyond the window; they are held at this same place until it has room, so the second message of the test is sent too early there. The test is unchanged."
+        "note": "Re-read at the stated commit: the window and the SUBACK that a client is owed are now asked for together (`takes_message`). The planted defect writes the two apart: it keeps the wait for the SUBACK and lets one PUBLISH more into the window, as before. Messages can now be claimed beyond the window; they are held at this same place until it has room, so the second message of the test is sent too early there. The planted defect lets one more into the window of the connection too, for a session that ends with it, and the test plays a session of each kind."
       },
       "reviewed": {
         "by": "independent review, messages to many receivers",
