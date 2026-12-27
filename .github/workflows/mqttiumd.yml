@@ -396,12 +396,11 @@ jobs:
     name: runtime
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    # Measured on the hosted runner: the product tests 652 s in the normal
-    # build and 715 s in the instrumented one, the distribution profile
-    # 125 s, the recorded traces 85 s: every step before the conformance
-    # gate, 27 minutes. The gate itself took 2,807 s on the ARM board,
-    # builds included. The limit is about twice their sum, rounded up.
-    timeout-minutes: 150
+    # Measured on the hosted runner: the product tests 844 s in the normal
+    # build and 960 s in the instrumented one, the distribution profile
+    # 182 s, the recorded traces 133 s, 36 minutes in all. The limit is about
+    # twice that.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -463,6 +462,26 @@ jobs:
       # arithmetic, its rule and the packets it writes are checked here.
       - name: Tests of the performance gate's tools
         run: python3 tools/test_perf_gate.py
+
+  # Lot 13 gate, beside the product tests: each says what it has to say though
+  # the other fails.
+  conformance:
+    name: conformance
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    # Measured on the hosted runner: the gate 1,544 s, and its builds. The limit
+    # is about twice their sum.
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          rustc --version --verbose
       # The register of server-side normative statements names a test or a
       # code location for each row: every identifier of the two OASIS
       # indexes appears once, every cited test and file exists, and
@@ -474,7 +493,7 @@ jobs:
       - name: The conformance register and its citations are consistent
         working-directory: ${{ github.workspace }}
         run: python3 mqttiumd/conformance/check.py --check
-      # Lot 13 gate: every claim of conformance/claims.json is witnessed on
+      # Every claim of conformance/claims.json is witnessed on
       # this tree, on the product, on the mutants build with no mutant
       # selected and under its own mutant (one product build, one mutants
       # build, one diff worktree for the pure crates), and every certified
