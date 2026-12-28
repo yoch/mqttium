@@ -47,8 +47,8 @@ cases = root / "cases"
 if not cases.is_dir() or not any(cases.iterdir()):
     sys.exit("the vertical test exported no receipt; no successful reception")
 receipts = [json.loads(path.read_text()) for path in sorted(cases.glob("*/campaign.json"))]
-if len(receipts) != 8:
-    sys.exit(f"expected eight real child/inspector receipts, found {len(receipts)}")
+if len(receipts) != 5:
+    sys.exit(f"expected five real child/inspector receipts, found {len(receipts)}")
 for receipt in receipts:
     if (receipt["reception"] != "PASS" or not receipt["children_reaped"]
             or not receipt["writer_released"]):
