@@ -788,3 +788,55 @@ fn a_reader_that_stays_in_the_file_delays_no_checkpoint() {
     }
     run.reopens();
 }
+
+/// A store that is read beside its log has all that was answered before, also
+/// where the log changes file meanwhile.
+#[test]
+fn a_store_read_while_its_log_changes_file_has_what_was_answered() {
+    for contents in [Contents::InMemory, Contents::OnFile] {
+        let mut run = Run::with(contents, |_| Ok(()));
+        let path = run.files.store();
+        let answered = Arc::new(AtomicU64::new(0));
+        let ended = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (answered, ended) = (Arc::clone(&answered), Arc::clone(&ended));
+            std::thread::spawn(move || {
+                let mut reads = 0;
+                while !ended.load(Ordering::Acquire) {
+                    let before = answered.load(Ordering::Acquire);
+                    match LogStore::inspect(&path) {
+                        Ok(state) => assert!(
+                            state.next_session.get() > before,
+                            "{:?} after session {before} was created",
+                            state.next_session
+                        ),
+                        // The log changed file at each attempt.
+                        Err(OpenError::WriterLock(_)) => continue,
+                        Err(error) => panic!("{error:?}"),
+                    }
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        let started = Instant::now();
+        let mut n = 0;
+        while !reader.is_finished() && started.elapsed() < Duration::from_secs(2) {
+            n += 1;
+            let session = run.create(&format!("passing-{n}"));
+            answered.store(session.get(), Ordering::Release);
+            (run.world
+                .store
+                .admin(AdminCommand::DeleteSession { session }))
+            .expect("deleted");
+            run.worker_ends();
+        }
+        ended.store(true, Ordering::Release);
+        let reads = reader.join().expect("every read has what was answered");
+        assert!(
+            reads > 0 && run.checkpoints().0 > 10,
+            "{reads} reads, {:?}",
+            run.checkpoints()
+        );
+    }
+}

@@ -6984,7 +6984,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7-empty-stored.mutant"
       },
-      "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained row in SQLite",
+      "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained message",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
@@ -7013,7 +7013,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7-empty-stored.mutant"
       },
-      "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained row in SQLite",
+      "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained message",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
@@ -7071,7 +7071,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-published.mutant"
       },
-      "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again",
+      "mutant_does": "A published Will is not deleted from the store",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
@@ -8586,7 +8586,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-published.mutant"
       },
-      "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again",
+      "mutant_does": "A published Will is not deleted from the store",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"

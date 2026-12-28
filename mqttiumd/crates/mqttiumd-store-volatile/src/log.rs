@@ -1461,6 +1461,15 @@ impl LogStore {
     /// The state that a start would find at `path`, its log included. The store
     /// may be open: copies of its files are read, and none is changed.
     pub fn inspect(path: &Path) -> Result<DurableState, OpenError> {
+        Self::inspect_with(path, Self::snapshot)
+    }
+
+    /// What `read` says of the store that a start would find at `path`
+    /// ([`Self::inspect`]): the whole state is checked only if `read` does.
+    pub fn inspect_with<T>(
+        path: &Path,
+        read: impl Fn(&Self) -> Result<T, ReadError>,
+    ) -> Result<T, OpenError> {
         static COPIES: AtomicU64 = AtomicU64::new(0);
         let number = COPIES.fetch_add(1, Ordering::Relaxed);
         let name = format!("mqttiumd-inspect-{}-{number}", std::process::id());
@@ -1468,35 +1477,58 @@ impl LogStore {
         std::fs::create_dir(&directory).map_err(OpenError::WriterLock)?;
         let copy = directory.join("copy.sqlite");
         let mut attempts = 0;
-        let state = loop {
-            let state = Self::inspect_copy(path, &copy);
+        let found = loop {
+            let found = Self::opened_copy(path, &copy)
+                .and_then(|store| read(&store).map_err(OpenError::Read));
             attempts += 1;
             // The log may have changed its file between two copies.
-            if state.is_ok() || attempts == 5 {
-                break state;
+            if found.is_ok() || attempts == 5 {
+                break found;
             }
             for file in [&copy, &wal_path_for(&copy), &next_path_for(&copy)] {
                 let _ = remove_file(file);
             }
         };
         let _ = std::fs::remove_dir_all(&directory);
-        state
+        found
     }
 
-    fn inspect_copy(path: &Path, copy: &Path) -> Result<DurableState, OpenError> {
-        copy_state(path, copy)?;
-        for (from, to) in [
+    fn opened_copy(path: &Path, copy: &Path) -> Result<Self, OpenError> {
+        let names = [
             (wal_path_for(path), wal_path_for(copy)),
             (next_path_for(path), next_path_for(copy)),
-        ] {
-            match std::fs::copy(from, to) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                copied => drop(copied.map_err(OpenError::WriterLock)?),
+        ];
+        // Held open, a file keeps its identity to itself.
+        let mut held = Vec::new();
+        for (from, to) in names {
+            let file = match File::open(&from) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                file => Some(file.map_err(OpenError::WriterLock)?),
+            };
+            held.push((from, to, file));
+        }
+        copy_state(path, copy)?;
+        for (_, to, file) in &mut held {
+            if let Some(file) = file {
+                let copied = File::create(to).and_then(|mut to| std::io::copy(file, &mut to));
+                copied.map_err(OpenError::WriterLock)?;
+            }
+        }
+        // The copies are of one moment if the log is still in these files: what
+        // left one of them would be in none.
+        for (from, _, file) in &held {
+            let same = match file {
+                Some(file) => {
+                    still_names(from, descriptor_id(file).map_err(OpenError::WriterLock)?)
+                }
+                None => names_nothing(from),
+            };
+            if !same {
+                return Err(segment_replaced());
             }
         }
         let limits = SqliteStore::inspect(copy).map_err(OpenError::Read)?.limits;
-        let store = Self::open_or_create(copy, StoreIncarnation::new(1), limits, None, true)?;
-        store.snapshot().map_err(OpenError::Read)
+        Self::open_or_create(copy, StoreIncarnation::new(1), limits, None, true)
     }
 
     /// Refuses a store whose log [`holds_more`](Self::holds_more) than its

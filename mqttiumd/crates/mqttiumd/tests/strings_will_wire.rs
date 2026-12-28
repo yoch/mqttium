@@ -600,29 +600,22 @@ fn resumed(read: &Read1) {
     );
 }
 
-/// The Wills of `client_id` in the running broker's store, read until there are
-/// `want` of them or 2 s have passed: the last count. A Will is published from
-/// what the store has of it, so a session's Will is held exactly while one is
-/// stored.
+/// The Wills of `client_id` in the running broker's store, one at most, read
+/// until there are `want` of them or 2 s have passed: the last count. A Will is
+/// published from what the store has of it, so a session's Will is held exactly
+/// while one is stored.
 ///
-/// A store with a Will left where none may be is refused as a whole. That Will
-/// is what the callers look for: it counts for one more than they want. A store
-/// that cannot be read is no count at all, and stops the test at a guard.
+/// The Wills are read themselves, not through the check of the whole store,
+/// which refuses it for a Will left where none may be: that Will is what the
+/// callers look for. A store that cannot be read is no count at all, and stops
+/// the test at a guard.
 fn stored_wills(broker: &Broker, client_id: &[u8], want: usize) -> usize {
-    use mqttiumd_store_sqlite::OpenError;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let store = broker.dir.join("store.sqlite");
     loop {
-        let count = match mqttiumd_store_volatile::LogStore::inspect(&store) {
-            Ok(state) => {
-                let wills = state.wills.values();
-                Ok(wills
-                    .filter(|will| will.client_id.as_slice() == client_id)
-                    .count())
-            }
-            Err(OpenError::Read(mqttiumd_store_api::ReadError::InvalidData)) => Ok(want + 1),
-            Err(error) => Err(error),
-        };
+        let count = mqttiumd_store_volatile::LogStore::inspect_with(&store, |store| {
+            store.has_will_for_client(client_id).map(usize::from)
+        });
         if matches!(count, Ok(count) if count == want) || std::time::Instant::now() >= deadline {
             return count
                 .unwrap_or_else(|error| panic!("conformance-guard: wills-readable ({error:?})"));
