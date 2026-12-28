@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 PROOFS = Path(__file__).resolve().parent
@@ -38,6 +40,26 @@ CASES = {
 }
 
 
+def leaves_nothing() -> bool:
+    """`prove.py` told to stop takes along Kani, which has a session of its
+    own, and what Kani started."""
+    tool = subprocess.Popen([sys.executable, str(PROOFS / "prove.py"), "command"])
+    children = Path(f"/proc/{tool.pid}/task/{tool.pid}/children")
+    kani: list[int] = []
+    while not kani:
+        time.sleep(0.05)
+        kani = [int(child) for child in children.read_text().split() if os.getsid(int(child)) == int(child)]
+    time.sleep(1)
+    tool.terminate()
+    tool.wait()
+    time.sleep(0.5)
+    try:
+        os.killpg(kani[0], 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 def main() -> int:
     failed = 0
     for name, (file, find, replace, expected) in CASES.items():
@@ -58,6 +80,9 @@ def main() -> int:
         refused = done.returncode == 1 and expected in output
         failed += not refused
         print(f"{'ok  ' if refused else 'FAIL'} {name}" + ("" if refused else f"\n{output[-2000:]}"), flush=True)
+    ended = leaves_nothing()
+    failed += not ended
+    print(f"{'ok  ' if ended else 'FAIL'} a run that is told to stop")
     return 1 if failed else 0
 
 

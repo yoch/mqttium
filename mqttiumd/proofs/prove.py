@@ -30,8 +30,9 @@ LIMIT_SECONDS = 900
 
 
 def run_bounded(command: list[str], cwd: Path) -> tuple[int | None, str, float]:
-    """Exit code (None on a timeout), combined output, seconds. A timeout
-    kills the children that the tool started too."""
+    """Exit code (None on a timeout), combined output, seconds. The children
+    that the tool started end with the call, also when it is interrupted: a
+    solver left alone takes all the memory of the machine."""
     began = time.monotonic()
     process = subprocess.Popen(
         command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -40,9 +41,11 @@ def run_bounded(command: list[str], cwd: Path) -> tuple[int | None, str, float]:
     try:
         output, _ = process.communicate(timeout=LIMIT_SECONDS)
         return process.returncode, output, time.monotonic() - began
-    except subprocess.TimeoutExpired:
+    except BaseException as stopped:
         os.killpg(process.pid, signal.SIGKILL)
         output, _ = process.communicate()
+        if not isinstance(stopped, subprocess.TimeoutExpired):
+            raise
         return None, output or "", time.monotonic() - began
 
 
@@ -126,6 +129,8 @@ def main(arguments: list[str]) -> int:
     if len(arguments) != 1 or arguments[0] not in crates:
         print(f"usage: proofs/prove.py {{{','.join(crates)}}}", file=sys.stderr)
         return 2
+    # Told to stop, it ends as on Ctrl-C: with its children.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     crate = arguments[0]
     proof = tomllib.loads((PROOFS / crate / "proof.toml").read_text())
     extra_flags = proof.get("kani_flags", [])
