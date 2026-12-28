@@ -294,7 +294,9 @@ def closed_lists() -> dict[str, tuple[set[str], set[str], set[str]]]:
                                set(ready["storage_mode"]["enum"]), set()),
         "ready.durability_guarantee": (
             returned_names(writer, "impl StorageMode", "pub const fn durability_guarantee"),
-            set(ready["durability_guarantee"]["enum"]), set()),
+            set(ready["durability_guarantee"]["enum"]),
+            # What the mode `durable` had before it kept a log beside its file.
+            {"per_commit_fsync_wal_full"}),
         # The Will capabilities moved to their own event (`will_capabilities`),
         # the part of the retained messages to `stored_messages_limit`.
         "ready.details": (emitted_ready_fields(), set(ready), will | {"retained_bytes"}),

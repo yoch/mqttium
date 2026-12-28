@@ -293,8 +293,8 @@ def register(ct):
         scope={
             "lanes": [0],
             "clients": ["gc-a", "gc-b", "gc-c"],
-            "store": "sqlite",
-            "group": 64,
+            "store": "log",
+            "group": 256,
             "replay": "r3-group-commit-trace",
             "from": "the stepped writer booted on a fresh store, no pass ran",
             "to": "every answer received, the store read from its file",

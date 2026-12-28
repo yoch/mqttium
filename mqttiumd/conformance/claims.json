@@ -5140,10 +5140,10 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, limits as settings, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, mutant written again for the shared topic rule",
+        "at": "69ed3053b6322fe3dc30b0ee196a50801ba00edd",
         "witness": "8e909bb9645f40c1035ce336e9f5a1acceb5b691cf600038da5291f8957175dc",
-        "mutant": "5aa9a5a57ad99ae58655e7159ab7b8fde94fede2ecc799f5ec5d2f8e263e1afd"
+        "mutant": "cdaf0d0a5ffa03fdc33f8efc6d3b841d292124a0038fbc5187f3abf25ce015de"
       },
       "excludes": "Excludes accepting a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000, with passive closure required for each and a valid topic accepted."
     },
@@ -5168,10 +5168,10 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, limits as settings, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, mutant written again for the shared topic rule",
+        "at": "69ed3053b6322fe3dc30b0ee196a50801ba00edd",
         "witness": "3c5a265534df3a7cb6e299c1ef33092c96b0ad1647204b289471fbcf83c9f064",
-        "mutant": "776ac41542b93520c1277f75a86231204b31338c823d1e6dc908ff760e85addc"
+        "mutant": "a34b09569ffd3c0ade69ca4a5ff821b1211949d8a04de7212297bedc3a2d7bb2"
       },
       "excludes": "Excludes accepting or sending CONNACK for a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000."
     },

@@ -74,8 +74,7 @@ a fence after failure and a kill between split parts.
 
 ## Trace check
 
-The kept R3 records use the historical storage label `sqlite` and group bound 64. They expose the
-call boundary, not the internal mechanism. StoreCall opens the only window
+The kept R3 records expose the call boundary, not the internal mechanism. StoreCall opens the only window
 for hidden steps. The coverage run requires encoding, append, sync, acceptance,
 recognition, refusal and completion inside it. StoreReturned checks every
 answer, write bit and receipt. Release and Received follow the owner lane.
