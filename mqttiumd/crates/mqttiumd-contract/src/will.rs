@@ -116,14 +116,7 @@ pub struct WillPublication {
 }
 impl WillPublication {
     pub(crate) fn check(&self) -> Result<(), RecipeError> {
-        if self.topic.is_empty()
-            || self.topic.len() > MAX_WILL_TOPIC_BYTES
-            || self
-                .topic
-                .as_slice()
-                .iter()
-                .any(|b| matches!(*b, 0 | b'+' | b'#'))
-            || core::str::from_utf8(self.topic.as_slice()).is_err()
+        if !crate::topic::valid_name(self.topic.as_slice())
             || self.payload.length.get() > MAX_WILL_PAYLOAD_BYTES as u64
         {
             return Err(RecipeError::InvalidField("will_publication"));

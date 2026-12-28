@@ -29,6 +29,7 @@ mod wills;
 mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use mqttiumd_contract::admission::{Admission, Kept, WillMessage};
 use mqttiumd_contract::capacity::{
@@ -347,6 +348,8 @@ pub struct VolatileStore {
     /// The access policy the retained replay serves under, installed by
     /// `DurableStore::set_access_policy`; never part of durable state.
     pub(crate) access: ReplayAccess,
+    /// Of the file, and set when it is opened.
+    owners: Owners,
     /// A purge of a policy reconcile is under way: it began
     /// (`begin_policy_purge`) and no page of it answered that none follow.
     /// Meanwhile a claim or a consumption of a copy its target may no longer
@@ -371,6 +374,23 @@ pub(crate) enum Ruling {
     Subscribe(Step<Replay>),
     /// What the page serves.
     Page(Step<Page>),
+}
+
+/// The policy that gives each ClientID of a secured store its owner. The file
+/// takes no session of another: neither does the store.
+#[derive(Clone, Default)]
+pub(crate) struct Owners(Option<Arc<StoragePolicy>>);
+
+impl Owners {
+    fn have(&self, client: &[u8]) -> bool {
+        (self.0.as_ref()).is_none_or(|policy| policy.owners.contains_key(client))
+    }
+}
+
+impl core::fmt::Debug for Owners {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Owners").field(&self.0.is_some()).finish()
+    }
 }
 
 /// The access policy of the retained replay: allow-all until one is set.
@@ -708,6 +728,7 @@ impl VolatileStore {
             paths: AdmissionPaths::default(),
             inline_replays: InlineBounds::default(),
             access: ReplayAccess::default(),
+            owners: Owners::default(),
             purging: false,
             recovery: std::cell::RefCell::default(),
             recovery_read: core::cell::Cell::new(0),
@@ -1065,6 +1086,7 @@ impl VolatileStore {
             paths: AdmissionPaths::default(),
             inline_replays: InlineBounds::default(),
             access: ReplayAccess::default(),
+            owners: Owners::default(),
             purging: false,
             recovery: std::cell::RefCell::default(),
             recovery_read: core::cell::Cell::new(0),
@@ -2970,6 +2992,9 @@ impl VolatileStore {
                         return Err(CommitErr::Refused(RejectReason::SessionCapacityExceeded));
                     }
                     self.next_session.checked_next().map_err(|_| failed)?;
+                    if !self.owners.have(client_id.as_slice()) {
+                        return Err(failed);
+                    }
                 }
                 if let Some(spec) = will {
                     // The deliveries of the session this one replaces have
@@ -4083,6 +4108,9 @@ impl DurableStore for VolatileStore {
                 }
                 if self.active_sessions >= self.limits.max_sessions {
                     return Err(AdminRefused::TableFull);
+                }
+                if !self.owners.have(&client_id) {
+                    return Err(AdminRefused::WriteFailed);
                 }
                 let session = self.next_session;
                 let next_session = session

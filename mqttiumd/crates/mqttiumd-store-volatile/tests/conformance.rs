@@ -8,21 +8,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
-use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
-use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
+use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::replay_page::InlineBounds;
+use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
 use mqttiumd_lab::store::{replay_conformance, retained_conformance, wide_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, Budget, Durability, DurableState, DurableStore, Limits, ReadError, ReceiptLimit,
-    RunLimits,
+    AdminCommand, AdminRefused, Budget, Durability, DurableState, DurableStore, Limits, ReadError,
+    ReceiptLimit, RunLimits,
 };
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
 };
-use mqttiumd_store_volatile::{GroupRefused, LogStore, MAX_GROUP, VolatileHandle, VolatileStore};
+use mqttiumd_store_volatile::{
+    Contents, GroupRefused, LogStore, MAX_GROUP, VolatileHandle, VolatileStore,
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -687,6 +690,80 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
     );
     assert_eq!(sqlite.snapshot().expect("secured snapshot"), expected);
     drop(sqlite);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A secured store takes no session of a client that its policy gives to
+/// nobody: its file would refuse it, and the store would not open again.
+#[test]
+fn a_secured_store_refuses_a_session_of_a_client_without_an_owner() {
+    fn play<S: DurableStore>(store: &mut S) -> DurableState {
+        let epoch = conformance::open(store);
+        let mut open = |sequence, client: &[u8]| {
+            let recipe = Recipe::SessionLifecycle(SessionLifecycle {
+                operation: operation_id(epoch, sequence),
+                action: SessionAction::Open {
+                    client_id: SharedBytes::copy_from(client, 64).unwrap(),
+                    expected: None,
+                    clean_start: false,
+                    expiry: SessionExpiry::Never,
+                },
+            });
+            store.apply(&Command {
+                recipe: FrozenRecipe::freeze(recipe).unwrap(),
+                payload: None,
+                digest: None,
+            })
+        };
+        let refused = open(1, b"intruder");
+        assert_eq!(
+            refused.reply(),
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::PreconditionFailed
+            ))
+        );
+        assert_eq!(open(1, b"intruder").reply(), refused.reply());
+        assert!(open(2, b"owned").committed_now());
+        let client_id = b"stranger".to_vec();
+        let created = store.admin(AdminCommand::CreateSession { client_id });
+        assert_eq!(created, Err(AdminRefused::WriteFailed));
+        let state = store.snapshot().expect("a state");
+        assert_eq!(state.sessions.len(), 1);
+        state
+    }
+    let dir = temp_dir("without-owner");
+    let (incarnation, limits) = (conformance::INCARNATION, fixture_limits());
+    let policy = || {
+        Some(StoragePolicy {
+            fingerprint: [0x5a; 32],
+            owners: BTreeMap::from([(b"owned".to_vec(), "sensor".to_owned())]),
+        })
+    };
+    let path = dir.join("volatile.sqlite");
+    let open = |exists| {
+        VolatileHandle::open_or_create(&path, incarnation, limits, policy(), exists)
+            .expect("a volatile store")
+    };
+    let mut store = open(false);
+    let state = play(&mut store);
+    store.save_snapshot().expect("an image");
+    drop(store);
+    assert_eq!(open(true).snapshot(), Ok(state));
+    for contents in [Contents::InMemory, Contents::OnFile] {
+        let path = dir.join(format!("{contents:?}.sqlite"));
+        let open = |exists| {
+            LogStore::open_with_contents(&path, incarnation, limits, policy(), exists, contents)
+                .expect("a log store")
+        };
+        let mut store = open(false);
+        let state = play(&mut store);
+        drop(store);
+        let mut store = open(true);
+        assert_eq!(store.snapshot().as_ref(), Ok(&state), "from its log");
+        store.compact().expect("a checkpoint");
+        drop(store);
+        assert_eq!(open(true).snapshot(), Ok(state), "from its file");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
