@@ -1,5 +1,5 @@
 //! Bounded validation, recovery inventory, work paging, and snapshot builders
-//! for `VolatileStore`, matching `MemoryStore` and `SqliteStore` semantics.
+//! for `VolatileStore`, with the semantics of `MemoryStore`.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
