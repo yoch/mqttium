@@ -7,6 +7,9 @@ raised: a session the client had ended was resumed after the process was
 interrupted. [Report 0032](../reports/0032-disconnect-durability-boundary.md)
 holds the evidence.
 
+Amended by 0088 (accepted): in the mode `durable` the event is that of the row
+`log` of the table below, with the same guarantee.
+
 ## Context
 
 A client DISCONNECT has no acknowledgement in MQTT. On receiving one the

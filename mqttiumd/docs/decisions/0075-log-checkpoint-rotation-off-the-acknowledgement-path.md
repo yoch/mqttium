@@ -21,6 +21,9 @@ is shared with the writer, not copied by it).
 Amended 28 December 2026, by the project owner (a checkpoint writes what
 changed since the last one).
 
+Amended by 0088 (accepted): what is said here of the mode `log` holds for the
+mode `durable`, whose checkpoint is due after 16 MiB of log by default.
+
 ## Context
 
 In `--storage-mode log` the store appends each committed group to
