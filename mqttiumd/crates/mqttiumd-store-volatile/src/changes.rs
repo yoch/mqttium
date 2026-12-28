@@ -7,6 +7,7 @@ use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, Publicati
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_store_api::changes::{Changes, Taken};
 
+use crate::messages::{contents, deliveries};
 use crate::{OpenError, VolatileStore};
 
 /// A table whose rows have the keys `K` in the file. It is read as it is, and
@@ -115,13 +116,13 @@ impl VolatileStore {
     /// The state is the one that the file holds: what changes from now on is
     /// what the file lacks.
     pub(crate) fn follow_file(&mut self) -> Result<(), OpenError> {
-        let numbers = self.payloads.iter().map(|(_, row)| row.number);
+        let numbers = contents(&self.messages, &self.shared).map(|(_, held)| held.number);
         let greatest = numbers.max();
         // A content stored from now on has a greater number.
         if greatest.is_some_and(|number| number > self.revision) {
             return Err(OpenError::Corrupt);
         }
-        self.payloads.follow(greatest);
+        self.shared.follow(greatest);
         self.written = self.revision;
         let greatest = self.sessions.iter().map(|(id, _)| *id).max();
         self.sessions.follow(greatest);
@@ -135,10 +136,10 @@ impl VolatileStore {
         self.operations.follow(greatest);
         let greatest = self.fences.keys().max().copied();
         self.fences.follow(greatest);
-        let greatest = self.publications.iter().map(|(id, _)| id).max();
-        self.publications.follow(greatest);
-        let greatest = self.obligations.iter().map(|(id, _)| id).max();
-        self.obligations.follow(greatest);
+        let greatest = self.messages.iter().map(|(id, _)| id).max();
+        self.messages.follow(greatest);
+        let greatest = deliveries(&self.messages).map(|(id, ..)| id).max();
+        self.obligations_by_target.follow(greatest);
         let greatest = self.inbound.keys().max().copied();
         self.inbound.follow(greatest);
         let topics = self.retained.iter().map(|(topic, _)| topic);
@@ -162,9 +163,9 @@ impl VolatileStore {
             operations: self.operations.take()?,
             fences: self.fences.take()?,
             retained: self.retained.take()?,
-            publications: self.publications.take()?,
-            payloads: self.payloads.take()?,
-            deliveries: self.obligations.take()?,
+            publications: self.messages.take()?,
+            payloads: self.shared.take()?,
+            deliveries: self.obligations_by_target.take()?,
             inbound: self.inbound.take()?,
         })
     }

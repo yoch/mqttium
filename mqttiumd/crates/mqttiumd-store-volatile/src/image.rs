@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
-use mqttiumd_contract::flat_map::shared::{ScopedSharedMap, View};
+use mqttiumd_contract::flat_map::shared::View;
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
 };
@@ -26,11 +26,10 @@ use mqttiumd_store_api::{
 use mqttiumd_store_sqlite::{ChangedRows, OpenError, StaleRow, StateMeta, StateRows, Written};
 
 use crate::changes::StateChanges;
-use crate::message::{VPayload, VPublication};
-use crate::obligations::Obligations;
-use crate::read::{self, StateTables, inline_delivery};
+use crate::messages::{Claims, Delivery, Message, Messages, SharedContents, contents, deliveries};
+use crate::read::{self, StateTables};
 use crate::tables::{OperationsView, RouteTargets, SessionsView};
-use crate::{InlineLive, VOperation, VolatileStore};
+use crate::{VOperation, VolatileStore};
 
 /// The tables of a store at one revision, to read.
 pub(crate) struct StateView {
@@ -43,11 +42,10 @@ pub(crate) struct StateView {
     fences: OrderedMap<OperationId, ()>,
     receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
     retained: RetainedTrie<RetainedRecord>,
-    publications: View<ScopedSharedMap<PublicationId, VPublication>>,
-    pub(crate) payloads: View<ScopedSharedMap<PayloadId, VPayload>>,
-    obligations: View<Obligations>,
+    pub(crate) messages: View<Messages>,
+    pub(crate) shared: View<SharedContents>,
+    claims: View<Claims>,
     inbound: OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
-    pub(crate) inline_live: View<ScopedSharedMap<PublicationId, InlineLive>>,
     /// What the file lacks of it, if it holds the state these follow.
     changes: Option<StateChanges>,
 }
@@ -86,11 +84,10 @@ impl VolatileStore {
             fences: (*self.fences).clone(),
             receipt_frontiers: self.receipt_frontiers.clone(),
             retained: (*self.retained).clone(),
-            publications: self.publications.unwritten().share(),
-            payloads: self.payloads.unwritten().share(),
-            obligations: self.obligations.unwritten().share(),
+            messages: self.messages.unwritten().share(),
+            shared: self.shared.unwritten().share(),
+            claims: self.claims.share(),
             inbound: (*self.inbound).clone(),
-            inline_live: self.inline_live.share(),
         }
     }
 
@@ -104,12 +101,6 @@ impl VolatileStore {
             lacking: false,
         })
     }
-}
-
-/// A row of a general table, or the inline row that stands for it.
-enum Row<'a, T> {
-    Stored(&'a T),
-    Inline(&'a InlineLive),
 }
 
 impl StateView {
@@ -139,10 +130,9 @@ impl StateView {
             open_receipts,
             receipt_frontiers: &self.receipt_frontiers,
             retained: &self.retained,
-            publications: &self.publications,
-            payloads: &self.payloads,
-            obligations: &self.obligations,
-            inline_live: &self.inline_live,
+            messages: &self.messages,
+            shared: &self.shared,
+            claims: &self.claims,
             inbound: self.inbound.len(),
         })
     }
@@ -179,31 +169,13 @@ impl StateView {
             + self.streams.len()
             + self.operations.len
             + self.fences.len()
-            + self.retained.len()
-            + self.publications.len()
-            + self.payloads.len()
-            + self.obligations.len()
-            + self.inbound.len()
-            + 3 * self.inline_live.len();
-        self.lacking().filter(|_| changes.noted() < rows)
-    }
-
-    /// The rows of a general table and the inline rows that stand for some,
-    /// in order: those that are `wanted`. They are found here and read from
-    /// there, one table at a time.
-    fn merged<'a, K: Ord + Copy, T>(
-        &'a self,
-        stored: impl Iterator<Item = (K, &'a T)>,
-        key: impl Fn(PublicationId, &InlineLive) -> K,
-        wanted: impl Fn(&K) -> bool,
-    ) -> Vec<(K, Row<'a, T>)> {
-        let inline = self.inline_live.iter();
-        let inline = inline.map(|(id, row)| (key(id, row), Row::Inline(row)));
-        let stored = stored.map(|(id, row)| (id, Row::Stored(row)));
-        let rows = stored.chain(inline);
-        let mut rows: Vec<_> = rows.filter(|(key, _)| wanted(key)).collect();
-        rows.sort_unstable_by_key(|(key, _)| *key);
-        rows
+            + self.messages.len()
+            + self.inbound.len();
+        // A retained message and a delivery are a reference each.
+        let accounts = &self.meta.accounts;
+        let held = accounts.payloads.saturating_add(accounts.references.get());
+        let rows = (rows as u64).saturating_add(held);
+        self.lacking().filter(|_| (changes.noted() as u64) < rows)
     }
 }
 
@@ -290,22 +262,12 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.publications);
         let state = &*self.state;
-        let rows = state.merged(
-            state.publications.iter(),
-            |id, _| id,
-            |id| wanted(changes, id),
-        );
-        rows.into_iter().try_for_each(|(id, row)| match row {
-            Row::Stored(row) => {
-                let record = row.record(id);
-                let content = state.payloads.get(&record.payload).map(|row| row.number);
-                write(id, &record, content)
-            }
-            Row::Inline(row) => write(
-                id,
-                &row.publication(id).record(id),
-                Some(row.order_rev.get()),
-            ),
+        let messages = state.messages.iter();
+        let mut rows: Vec<_> = messages.filter(|(id, _)| wanted(changes, id)).collect();
+        rows.sort_unstable_by_key(|(id, _)| *id);
+        rows.into_iter().try_for_each(|(id, row)| {
+            let content = row.held(id, &state.shared).map(|held| held.number);
+            write(id, &row.record(id), content)
         })
     }
 
@@ -315,7 +277,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         let mut rows: Vec<_> = (self.state.retained.iter())
             .filter(|(_, row)| {
                 // The text of its message, which it shares.
-                let message = self.state.publications.get(&row.publication);
+                let message = self.state.messages.get(&row.publication);
                 changes.is_none_or(|changes| {
                     message.is_some_and(|message| changes.wants(&message.topic))
                 })
@@ -330,25 +292,18 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         mut write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written,
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.payloads);
-        let stored = (self.state.payloads.iter()).map(|(id, row)| {
-            let (bytes, references) = (&row.bytes, row.references);
-            (row.number, (id, bytes, references))
-        });
-        let inline = self.state.inline_live.iter();
-        let inline =
-            inline.map(|(_, row)| (row.order_rev.get(), (row.payload_id, &row.payload, 1)));
         // One that the file holds never changes but in the count of those
         // that hold it (`counted`).
-        let mut rows: Vec<_> = (stored.chain(inline))
-            .filter(|(number, _)| changes.is_none_or(|changes| changes.is_past(number)))
+        let mut rows: Vec<_> = contents(&self.state.messages, &self.state.shared)
+            .filter(|(_, held)| changes.is_none_or(|changes| changes.is_past(&held.number)))
             .collect();
-        rows.sort_unstable_by_key(|(number, _)| *number);
-        rows.into_iter()
-            .try_for_each(|(number, (id, bytes, references))| {
-                // The file has what the store holds no longer.
-                let bytes = bytes.held().ok_or(OpenError::Corrupt)?.clone();
-                write(number, id, &PayloadRecord { bytes, references })
-            })
+        rows.sort_unstable_by_key(|(_, held)| held.number);
+        rows.into_iter().try_for_each(|(id, held)| {
+            // The file has what the store holds no longer.
+            let bytes = held.content.held().ok_or(OpenError::Corrupt)?.clone();
+            let references = held.holders;
+            write(held.number, id, &PayloadRecord { bytes, references })
+        })
     }
 
     fn obligations(
@@ -356,15 +311,10 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         mut write: impl FnMut(DeliveryId, &ObligationRecord) -> Written,
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.deliveries);
-        let state = &*self.state;
-        let rows = state.merged(
-            state.obligations.iter(),
-            |id, _| inline_delivery(id),
-            |id| wanted(changes, id),
-        );
-        rows.into_iter().try_for_each(|(id, row)| match row {
-            Row::Stored(row) => write(id, row),
-            Row::Inline(row) => write(id, &row.obligation()),
+        (self.deliveries(changes).into_iter()).try_for_each(|(id, message, delivery)| {
+            let session = self.state.sessions.at(delivery.target);
+            let session = session.ok_or(OpenError::Corrupt)?;
+            write(id, &message.obligation(delivery, session))
         })
     }
 
@@ -380,25 +330,15 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
         let changes = self.changes().map(|changes| &changes.deliveries);
-        let state = &*self.state;
-        let rows = state.merged(
-            state.obligations.claimed(),
-            |id, _| inline_delivery(id),
-            |id| wanted(changes, id),
-        );
-        let apart = state.obligations.claims_apart();
-        let mut apart = apart.filter(|(id, _)| wanted(changes, id)).peekable();
-        for (id, row) in rows {
-            while let Some((before, claim)) = apart.next_if(|(before, _)| *before < id) {
-                write(before, claim)?;
-            }
-            let claim = match row {
-                Row::Stored(row) => state.obligations.claim_in(row),
-                Row::Inline(row) => Some(row.outbound()),
-            };
-            write(id, &claim.expect("a delivery that holds a claim"))?;
-        }
-        apart.try_for_each(|(id, claim)| write(id, claim))
+        let claims = &self.state.claims;
+        (self.deliveries(changes).into_iter())
+            .filter(|(.., delivery)| delivery.packet_id.is_some())
+            .try_for_each(|(id, message, delivery)| {
+                let session = self.state.sessions.at(delivery.target);
+                let session = session.ok_or(OpenError::Corrupt)?;
+                let claim = message.claim(id, delivery, claims, session);
+                claim.map_or(Ok(()), |claim| write(id, &claim))
+            })
     }
 
     fn inbound(
@@ -482,17 +422,21 @@ impl<S: Deref<Target = StateView>> Rows<S> {
         &'a self,
         changes: &'a StateChanges,
     ) -> impl Iterator<Item = (u64, u64)> + 'a {
-        let state = &*self.state;
-        let stored = state
-            .payloads
-            .iter()
-            .map(|(_, row)| (row.number, row.references));
-        let inline = state
-            .inline_live
-            .iter()
-            .map(|(_, row)| (row.order_rev.get(), 1));
-        let noted = changes.payloads.noted();
-        (stored.chain(inline)).filter(move |(number, _)| noted.contains(number))
+        let held = contents(&self.state.messages, &self.state.shared);
+        held.map(|(_, held)| (held.number, held.holders))
+            .filter(|(number, _)| changes.payloads.noted().contains(number))
+    }
+
+    /// The deliveries that `changes` want, in order.
+    fn deliveries(
+        &self,
+        changes: Option<&Taken<DeliveryId>>,
+    ) -> Vec<(DeliveryId, &Message, &Delivery)> {
+        let mut rows: Vec<_> = deliveries(&self.state.messages)
+            .filter(|(id, ..)| wanted(changes, id))
+            .collect();
+        rows.sort_unstable_by_key(|(id, ..)| *id);
+        rows
     }
 }
 

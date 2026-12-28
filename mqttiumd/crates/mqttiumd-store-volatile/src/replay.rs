@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::slice;
 
 use mqttiumd_contract::capacity::{References, Resource};
-use mqttiumd_contract::command::{Command, DeliveryCause, Recipe};
+use mqttiumd_contract::command::{Command, Recipe};
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, PublicationId, PublicationSeq, Revision, SessionId,
 };
@@ -14,15 +14,12 @@ use mqttiumd_contract::message_expiry::{ExpiryState, MessageTime};
 use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
+use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions, WorkCursor};
 use mqttiumd_contract::replay_page::{self, InlineBounds, ReplayPage};
 use mqttiumd_contract::retained::ReplaySubscriptions;
-use mqttiumd_store_api::{
-    Accounts, Applied, ObligationPhase, ObligationRecord, ReadBudget, ReplayStreamRecord,
-    RetainedRecord,
-};
+use mqttiumd_store_api::{Accounts, Applied, ReadBudget, ReplayStreamRecord, RetainedRecord};
 
-use crate::message::{Names, VPublication};
+use crate::messages::Delivery;
 use crate::tables::VSession;
 use crate::{CommitErr, Ruling, Step, VolatileStore, read, text_of};
 
@@ -250,7 +247,7 @@ impl<'a> Reader<'a> {
                 return Ok(None);
             }
         }
-        let message = self.store.publications.get(&value.publication);
+        let message = self.store.messages.get(&value.publication);
         let message = message.ok_or(FAILED)?;
         let fresh = match (message.expiry(), self.observed) {
             (None, _) => true,
@@ -264,7 +261,8 @@ impl<'a> Reader<'a> {
 /// The copies a replay makes, before it makes them.
 #[derive(Default)]
 struct Copies {
-    rows: Vec<(PublicationId, VPublication, Qos)>,
+    /// The copy, the retained message it is of and its QoS.
+    rows: Vec<(PublicationId, PublicationId, Qos)>,
     costs: Accounts,
     above_qos0: u32,
 }
@@ -423,12 +421,7 @@ impl VolatileStore {
 
     /// The copies of `served`, whose identities follow `first`: each has a
     /// publication of its own, on the payload it shares.
-    fn copies(
-        &self,
-        operation: OperationId,
-        served: &[(PublicationId, Qos)],
-        first: PublicationId,
-    ) -> Step<Copies> {
+    fn copies(&self, served: &[(PublicationId, Qos)], first: PublicationId) -> Step<Copies> {
         let mut copies = Copies::default();
         copies.rows.reserve_exact(served.len());
         for (index, (version, qos)) in (0u64..).zip(served) {
@@ -439,72 +432,57 @@ impl VolatileStore {
                 first.owner(),
                 PublicationSeq::new(sequence),
             );
-            let delivery = DeliveryId {
-                publication: id,
-                index: 0,
-            };
-            if self.publications.contains_key(&id) || self.obligations.contains_key(&delivery) {
-                return Err(FAILED);
-            }
-            let source = self.publications.get(version).ok_or(FAILED)?;
-            let payload = source.payload(*version);
-            if !self.payloads.contains_key(&payload) {
+            let source = self.messages.get(version).ok_or(FAILED)?;
+            if self.messages.contains_key(&id) || source.held(*version, &self.shared).is_none() {
                 return Err(FAILED);
             }
             copies.costs.publication_bytes += source.own_bytes();
             copies.above_qos0 += u32::from(*qos != Qos::AtMostOnce);
-            let copy = VPublication {
-                expiry: source.expiry.clone(),
-                properties: source.properties.clone(),
-                source: source.source,
-                topic: source.topic.clone(),
-                qos: source.qos,
-                retain: true,
-                names: Names::of(id, operation, payload, Some(*version)),
-                deliveries: std::iter::once(delivery.index).collect(),
-            };
-            copies.rows.push((id, copy, *qos));
+            copies.rows.push((id, *version, *qos));
         }
         copies.costs.references = References::new(served.len() as u64);
         Ok(copies)
     }
 
-    /// Makes `copies`, already charged, for `session`, at the place
-    /// `order_rev` of its work.
+    /// Makes `copies`, already charged, by `operation` for `session`, at the
+    /// place `order_rev` of its work.
     fn queue(
         &mut self,
         copies: Copies,
-        (session, session_revision): (SessionId, Revision),
+        operation: OperationId,
+        session: SessionId,
         order_rev: Revision,
     ) {
-        for (id, copy, qos) in copies.rows {
-            let payloads = self.payloads.unwritten();
-            let payload = payloads.get_mut(&copy.payload(id));
-            let payload = payload.expect("preflighted payload");
-            payload.references += 1;
-            payload.publications += 1;
-            let number = payload.number;
-            self.payloads.touch(&number);
-            self.insert_publication(id, copy);
+        let target = self.sessions.place(&session).expect("an active session");
+        for (id, version, qos) in copies.rows {
+            let source = self.messages.get(&version).expect("preflighted message");
+            let mut copy = source.copy(id, operation, version, order_rev);
+            copy.add_delivery(
+                0,
+                Delivery {
+                    target,
+                    packet_id: None,
+                    stage: qos.into(),
+                    retain: true,
+                },
+            );
+            let content = self.shared.unwritten().get_mut(&copy.payload(id));
+            let content = content.expect("preflighted content");
+            content.holders += 1;
+            let number = content.number;
+            self.shared.touch(&number);
+            self.insert_message(id, copy);
             let delivery = DeliveryId {
                 publication: id,
                 index: 0,
             };
-            let obligation = ObligationRecord {
-                retain: true,
-                target: session,
-                target_revision: session_revision,
-                qos,
-                cause: DeliveryCause::RetainedReplay,
-                phase: ObligationPhase::Pending,
-                order_rev,
-            };
-            self.obligations
-                .change(&delivery)
-                .insert(delivery, obligation);
             self.obligations_by_target
+                .change(&delivery)
                 .get_or_insert_default(session)
-                .insert(obligation.place(delivery));
+                .insert(WorkCursor {
+                    order_rev,
+                    delivery,
+                });
         }
     }
 
@@ -562,7 +540,7 @@ impl VolatileStore {
             .map_err(CommitErr::Refused)?;
         let mut copies = Copies::default();
         if let Replay::AtOnce { served, .. } = &replay {
-            copies = self.copies(update.operation, served, command.first_publication)?;
+            copies = self.copies(served, command.first_publication)?;
             accounts = self
                 .charged(accounts, copies.costs)
                 .map_err(CommitErr::Refused)?;
@@ -599,7 +577,7 @@ impl VolatileStore {
                 ReplayOrder::Inline(revision)
             },
         };
-        self.queue(copies, session, revision);
+        self.queue(copies, update.operation, session.0, revision);
         Ok(facts)
     }
 
@@ -612,7 +590,7 @@ impl VolatileStore {
         let session = (command.session, command.session_revision);
         self.check_replay(session)?;
         let Page { served, after, .. } = ruled.unwrap_or_else(|| self.page_of(command, None))?;
-        let copies = self.copies(command.operation, &served, command.first_publication)?;
+        let copies = self.copies(&served, command.first_publication)?;
         let mut left = self.accounts;
         left.publication_bytes -= self.streams.own_bytes(command.session);
         let mut costs = copies.costs;
@@ -633,7 +611,12 @@ impl VolatileStore {
         };
         let row = (command.session, command.filter.clone());
         self.streams.change(&row).go_on(row.0, &row.1, after);
-        self.queue(copies, session, command.expected_cutoff_rev);
+        self.queue(
+            copies,
+            command.operation,
+            command.session,
+            command.expected_cutoff_rev,
+        );
         Ok(facts)
     }
 
@@ -664,8 +647,8 @@ impl VolatileStore {
             return false;
         };
         work.iter_after(None).any(|place| {
-            let copy = self.obligations.get(&place.delivery);
-            copy.is_some_and(|copy| copy.cause == DeliveryCause::RetainedReplay)
+            let message = self.messages.get(&place.delivery.publication);
+            message.is_some_and(|message| message.retained_version().is_some())
         })
     }
 }

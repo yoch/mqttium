@@ -104,6 +104,17 @@ fn a_damaged_copy_is_refused() {
 }
 
 #[test]
+fn a_copy_for_no_session_of_the_file_is_refused() {
+    let state = states::message(1);
+    for damage in [
+        "UPDATE obligations SET target=x'0000000000000063'",
+        "UPDATE obligations SET target_revision=x'0000000000000063'",
+    ] {
+        refused_by(By::Start, &state, "", damage, ReadError::InvalidData);
+    }
+}
+
+#[test]
 fn contradictory_replay_flags_are_refused() {
     let state = states::message(1);
     for damage in [

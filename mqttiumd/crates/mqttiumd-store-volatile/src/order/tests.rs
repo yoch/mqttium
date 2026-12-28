@@ -24,6 +24,7 @@ use mqttiumd_store_api::{
 };
 
 use super::*;
+use crate::messages::deliveries;
 
 struct Random(u64);
 
@@ -65,7 +66,6 @@ fn a_number_set_is_the_ordered_set_of_its_numbers() {
                 set.remove(number);
                 oracle.remove(&number);
             }
-            assert_eq!(set.is_empty(), oracle.is_empty());
             for first in [0, number, number.saturating_add(1), random.below(spread)] {
                 assert!(set.from(first).eq(oracle.range(first..).copied()));
             }
@@ -305,9 +305,9 @@ impl Run {
         // What the pages and the session's end took is no longer a command's.
         let store = &world.store;
         self.pending
-            .retain(|(delivery, _)| store.tables().obligation(delivery).is_some());
+            .retain(|(delivery, _)| store.delivery(delivery).is_some());
         self.claimed
-            .retain(|(delivery, ..)| store.tables().obligation(delivery).is_some());
+            .retain(|(delivery, ..)| store.delivery(delivery).is_some());
         let command = match random.below(3) {
             0 => {
                 let targets = &[world.b, world.c, world.producer][..random.below(4) as usize];
@@ -382,37 +382,18 @@ impl Run {
     }
 }
 
-/// The order is that of the tables: every publication that has a row or a
-/// live delivery, every live delivery.
+/// The order is that of the messages, and each has its deliveries in order.
 fn check_order(store: &VolatileStore) {
-    let deliveries: BTreeSet<_> = store.obligations.iter().map(|(id, _)| id).collect();
-    let publications: BTreeSet<_> = store
-        .publications
-        .iter()
-        .map(|(id, _)| id)
-        .chain(deliveries.iter().map(|delivery| delivery.publication))
-        .collect();
+    let live: BTreeSet<_> = deliveries(&store.messages).map(|(id, ..)| id).collect();
+    let publications: BTreeSet<_> = store.messages.iter().map(|(id, _)| id).collect();
     assert!(store.publication_order.from(None).eq(publications));
-    assert!(store.deliveries_after(None).eq(deliveries.iter().copied()));
-    assert!(
-        store
-            .deliveries_of_none
-            .values()
-            .all(|live| !live.is_empty())
-    );
-    let named = |payload: &PayloadId| {
-        let publications = store.publications.iter();
-        publications
-            .filter(|(id, row)| row.payload(*id) == *payload)
-            .count()
-    };
-    for (id, row) in store.payloads.iter() {
-        assert_eq!(row.publications as usize, named(&id));
-    }
-    for (id, count) in store.names_of_none.iter() {
-        assert!(!store.payloads.contains_key(&id));
-        assert_eq!((*count as usize, *count > 0), (named(&id), true));
-    }
+    let ordered = store.deliveries_after(None).map(|(id, ..)| id);
+    assert!(ordered.eq(live));
+}
+
+/// Whether the live delivery `id` is claimed.
+fn is_claimed(store: &VolatileStore, id: &DeliveryId) -> bool {
+    store.delivery(id).unwrap().1.packet_id.is_some()
 }
 
 /// The page of a purge as it is defined: of the live deliveries after the
@@ -423,10 +404,8 @@ fn purge_by_definition(
     after: Option<DeliveryId>,
     limit: usize,
 ) -> (Vec<DeliveryId>, Option<DeliveryId>) {
-    let mut keys: Vec<_> = store
-        .obligations
-        .iter()
-        .map(|(id, _)| id)
+    let mut keys: Vec<_> = deliveries(&store.messages)
+        .map(|(id, ..)| id)
         .filter(|delivery| after.is_none_or(|after| *delivery > after))
         .collect();
     keys.sort_unstable();
@@ -434,12 +413,10 @@ fn purge_by_definition(
     keys.truncate(limit);
     let next = keys.last().copied().filter(|_| more);
     keys.retain(|delivery| {
-        let target = store
-            .sessions
-            .get(&store.obligations.get(delivery).unwrap().target)
-            .unwrap();
-        let topic = &store.publications.get(&delivery.publication).unwrap().topic;
-        !store.obligations.is_claimed(delivery)
+        let (message, row) = store.delivery(delivery).unwrap();
+        let (_, target) = store.sessions.at(row.target).unwrap();
+        let topic = &message.topic;
+        row.packet_id.is_none()
             && !Hides.can_read(None, target.client_id.as_slice(), topic.as_slice())
     });
     (keys, next)
@@ -459,7 +436,6 @@ fn a_purge_page_is_the_one_its_definition_selects() {
             for _ in 0..random.below(12) {
                 run.step(&mut world, &mut random);
             }
-            world.store.spill_inline_live();
             check_order(&world.store);
             let limit = 1 + random.below(20) as usize;
             let (ends, next) = purge_by_definition(&world.store, after, limit);
@@ -497,7 +473,7 @@ fn sweep_by_definition(
     limit: usize,
 ) -> (Vec<DeliveryId>, u32, u32, Option<PublicationId>) {
     let mut ids: Vec<_> = store
-        .publications
+        .messages
         .iter()
         .map(|(id, _)| id)
         .filter(|id| after.is_none_or(|after| *id > after))
@@ -507,23 +483,19 @@ fn sweep_by_definition(
     ids.truncate(limit);
     let (mut removed, mut retained, mut claimed) = (Vec::new(), 0, 0);
     for &id in &ids {
-        let expiry = store.publications.get(&id).and_then(|row| row.expiry());
+        let expiry = store.messages.get(&id).and_then(|row| row.expiry());
         if expiry.is_none_or(|expiry| expiry.state(NOW) != ExpiryState::Expired) {
             continue;
         }
         retained += (store.retained.values())
             .filter(|value| value.publication == id)
             .count() as u32;
-        claimed += (store.obligations.claimed_ids())
+        let (sent, waiting): (Vec<_>, Vec<_>) = deliveries(&store.messages)
+            .map(|(id, ..)| id)
             .filter(|delivery| delivery.publication == id)
-            .count() as u32;
-        removed.extend(
-            (store.obligations.iter())
-                .map(|(id, _)| id)
-                .filter(|delivery| {
-                    delivery.publication == id && !store.obligations.is_claimed(delivery)
-                }),
-        );
+            .partition(|delivery| is_claimed(store, delivery));
+        claimed += sent.len() as u32;
+        removed.extend(waiting);
     }
     removed.sort_unstable();
     let next = ids.last().copied().filter(|_| more);
@@ -544,7 +516,6 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
             for _ in 0..random.below(4) {
                 run.step(&mut world, &mut random);
             }
-            world.store.spill_inline_live();
             let limit = 1 + random.below(u64::from(MESSAGE_EXPIRY_SWEEP_PUBLICATIONS)) as u32;
             let expected = sweep_by_definition(&world.store, after, limit as usize);
             claimed += expected.2;
@@ -615,7 +586,8 @@ fn a_purge_page_of_a_large_state_walks_its_own_deliveries() {
                 .purge_unreadable(&Hides, &PurgeScope::All, after, POLICY_PURGE_PAGE_ROWS)
                 .unwrap()
         });
-        let rows = POLICY_PURGE_PAGE_ROWS as u64;
+        // Four deliveries of each publication.
+        let rows = POLICY_PURGE_PAGE_ROWS as u64 / 4;
         assert!(
             page.more && walked >= rows && walked <= 2 * rows,
             "page {pages} walked {walked} steps"
@@ -638,7 +610,7 @@ fn a_sweep_page_of_a_large_state_walks_its_own_publications() {
         let (walked, page) = steps(|| store.expire_messages(NOW, after, 4).unwrap());
         assert_eq!((page.removed.len(), page.more), (16, true));
         assert!(
-            (16..=64).contains(&walked),
+            (4..=16).contains(&walked),
             "the page after {sequence} walked {walked} steps"
         );
     }
@@ -650,7 +622,8 @@ fn a_sweep_page_of_a_large_state_walks_its_own_publications() {
 fn the_first_page_of_a_long_queue_walks_its_own_deliveries() {
     for waiting in [20, 10_000] {
         let store = large(waiting);
-        let target = store.obligations.iter().next().expect("one").1.target;
+        let (.., row) = deliveries(&store.messages).next().expect("one");
+        let (target, _) = *store.sessions.at(row.target).expect("its session");
         let (walked, page) = steps(|| store.read_work(target, None, 8).unwrap());
         assert_eq!(page.items.as_slice().len(), 8);
         assert!(page.next.is_some());

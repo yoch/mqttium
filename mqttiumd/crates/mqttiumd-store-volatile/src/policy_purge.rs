@@ -8,6 +8,7 @@
 //! record the removed identities and replay exactly them: the policy itself
 //! is not part of the log.
 use super::*;
+use crate::messages::deliveries;
 use mqttiumd_contract::access::AccessCheck;
 use mqttiumd_contract::capacity::BoundedVec;
 use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, QueuedCount};
@@ -21,10 +22,9 @@ pub(crate) struct PurgeSelection {
 }
 
 impl VolatileStore {
-    /// Reads one page; changes the representation only (inline rows are
-    /// spilled, as the message expiry sweep does).
+    /// Reads one page.
     pub(crate) fn purge_selection(
-        &mut self,
+        &self,
         policy: &dyn AccessCheck,
         scope: &PurgeScope,
         after: Option<DeliveryId>,
@@ -33,37 +33,17 @@ impl VolatileStore {
         if limit == 0 || limit > POLICY_PURGE_PAGE_ROWS {
             return Err(ReadError::LimitExceeded);
         }
-        self.spill_inline_live();
-        let mut keys: Vec<DeliveryId> = Vec::new();
-        keys.try_reserve_exact(limit.min(self.obligations.len()))
-            .map_err(|_| ReadError::AllocationFailed)?;
         let mut following = self.deliveries_after(after);
-        keys.extend(following.by_ref().take(limit));
-        let more = following.next().is_some();
-        drop(following);
+        let mut last = None;
         let mut removed = Vec::new();
-        removed
-            .try_reserve_exact(keys.len())
-            .map_err(|_| ReadError::AllocationFailed)?;
-        for &delivery in &keys {
-            let record = self
-                .obligations
-                .get(&delivery)
+        for (id, message, delivery) in following.by_ref().take(limit) {
+            last = Some(id);
+            let (session, target) = (self.sessions.at(delivery.target))
+                .filter(|(_, row)| row.state == SessionState::Active)
                 .ok_or(ReadError::InvalidData)?;
-            let target = self
-                .sessions
-                .get(&record.target)
-                .filter(|row| row.state == SessionState::Active)
-                .ok_or(ReadError::InvalidData)?;
-            let publication = self
-                .publications
-                .get(&delivery.publication)
-                .ok_or(ReadError::InvalidData)?;
-            let payload = self
-                .payloads
-                .get(&publication.payload(delivery.publication))
-                .ok_or(ReadError::InvalidData)?;
-            if self.obligations.is_claimed(&delivery) {
+            let held = message.held(id.publication, &self.shared);
+            let held = held.ok_or(ReadError::InvalidData)?;
+            if delivery.packet_id.is_some() {
                 // Claimed for sending: it finishes (the stated rule).
                 continue;
             }
@@ -75,25 +55,22 @@ impl VolatileStore {
                     .any(|principal| principal.as_ref().map(SharedBytes::as_slice) == owner),
             };
             if !in_scope
-                || policy.can_read(
-                    owner,
-                    target.client_id.as_slice(),
-                    publication.topic.as_slice(),
-                )
+                || policy.can_read(owner, target.client_id.as_slice(), message.topic.as_slice())
             {
                 continue;
             }
             removed.push(ExpiredDelivery {
-                delivery,
-                target: record.target,
-                payload_len: payload.bytes.len() as u64,
-                qos: record.qos,
+                delivery: id,
+                target: *session,
+                payload_len: held.content.len() as u64,
+                qos: delivery.stage.qos(),
             });
         }
+        let more = following.next().is_some();
         Ok(PurgeSelection {
             removed,
             more,
-            next: if more { keys.last().copied() } else { None },
+            next: last.filter(|_| more),
         })
     }
 
@@ -103,14 +80,11 @@ impl VolatileStore {
         if removed.is_empty() {
             return Ok(());
         }
-        self.spill_inline_live();
         for item in removed {
-            if self.obligations.is_claimed(&item.delivery)
-                || self
-                    .obligations
-                    .get(&item.delivery)
-                    .is_none_or(|record| record.target != item.target)
-            {
+            let target = self.sessions.place(&item.target);
+            if !(self.delivery(&item.delivery)).is_some_and(|(_, delivery)| {
+                delivery.packet_id.is_none() && Some(delivery.target) == target
+            }) {
                 return Err(ReadError::InvalidData);
             }
             self.preflight_end_obligation(item.delivery)
@@ -118,7 +92,7 @@ impl VolatileStore {
         }
         let next_rev = self.next_revision().map_err(|_| ReadError::Unavailable)?;
         for item in removed {
-            self.end_obligation_in_place(item.delivery);
+            self.end_delivery(item.delivery);
         }
         self.revision = next_rev;
         Ok(())
@@ -149,12 +123,10 @@ impl VolatileStore {
             entry.messages += u64::from(!qos0);
             entry.qos0 |= qos0;
         };
-        for (_, record) in self.obligations.iter() {
-            visit(record.target, record.qos == Qos::AtMostOnce);
-        }
-        // An inline row is one claimed QoS 1 delivery to one target.
-        for (_, row) in self.inline_live.iter() {
-            visit(row.target, false);
+        for (.., delivery) in deliveries(&self.messages) {
+            if let Some((target, _)) = self.sessions.at(delivery.target) {
+                visit(*target, delivery.stage == Stage::AtMostOnce);
+            }
         }
         counts.into_values().collect()
     }

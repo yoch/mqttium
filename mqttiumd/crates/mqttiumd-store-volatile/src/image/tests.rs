@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{PayloadBytes, References};
-use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch};
+use mqttiumd_contract::command::{Command, EpochLedger, OpenEpoch};
 use mqttiumd_contract::ids::{
     LogicalOwnerId, OutboundPacketId, PayloadSeq, Revision, RunEpoch, StoreIncarnation,
 };
@@ -27,10 +27,9 @@ use mqttiumd_lab::store::{
 };
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, DurableState, DurableStore,
-    ExpiryCursor, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase,
-    PolicyPurgePage, PurgeScope, QueuedCount, ReadBudget, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, Resolved, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
-    WorkPage, will_content,
+    ExpiryCursor, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep, PolicyPurgePage,
+    PurgeScope, QueuedCount, ReadBudget, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved,
+    SessionClockAnchor, SessionClockReading, SessionState, WillPage, WorkPage, will_content,
 };
 use mqttiumd_store_sqlite::{
     Journal, StateFile, StoredState, WriterLease, acquire_writer_lock, inspect, save_state_atomic,
@@ -39,6 +38,7 @@ use mqttiumd_store_sqlite::{
 use super::*;
 use crate::LogStore;
 use crate::content::{Content, Contents};
+use crate::messages::{SharedContent, Stage};
 use crate::tables::{VRecipe, VSession};
 use crate::witness::CachedBounds;
 
@@ -343,7 +343,6 @@ struct Furnished {
     /// A copy that a session was sent, and one that waits.
     claimed: DeliveryId,
     waiting: DeliveryId,
-    inline: PublicationId,
     /// A message that its topic alone keeps.
     retained: PublicationId,
     /// An armed Will of the session `owner`.
@@ -369,46 +368,50 @@ fn furnished() -> Furnished {
         index,
     };
     let (claimed, waiting) = (copy(1, 0), copy(1, 1));
-    let revision = store.sessions.get(&target).unwrap().revision;
     let will = conformance::operation_id(epoch, 9);
-    let outbound = OutboundRecord {
-        target,
-        target_revision: revision,
-        packet_id: OutboundPacketId::new(1).unwrap(),
-        claim: will,
+    let place = store.sessions.place(&target).unwrap();
+    let sent = |packet| Delivery {
+        target: place,
+        packet_id: OutboundPacketId::new(packet),
+        stage: Stage::AtLeastOnce,
+        retain: false,
     };
-    store.obligations.unwritten().set_claim(claimed, outbound);
+    let messages = store.messages.unwritten();
+    let message = messages.get_mut(&claimed.publication).unwrap();
+    *message.delivery_mut(claimed.index).unwrap() = sent(1);
+    store.claims.insert(claimed, will);
     let inline = conformance::publication_id(epoch, 3);
     store.revision += 1;
-    store.inline_live.insert(
+    let scope = inline.scope();
+    let mut message = Message::new(
         inline,
-        InlineLive {
-            operation: conformance::operation_id(epoch, 3),
-            payload_id: PayloadId::new(
-                inline.incarnation(),
-                epoch,
-                inline.owner(),
-                PayloadSeq::new(3),
-            ),
-            source: world.producer,
-            target,
-            target_revision: revision,
-            packet_id: OutboundPacketId::new(2).unwrap(),
-            order_rev: Revision::new(store.revision),
-            topic: bytes(conformance::TOPIC),
-            payload: Content::Held(bytes(b"live")),
-        },
+        (
+            conformance::operation_id(epoch, 3),
+            PayloadId::from_parts(scope, PayloadSeq::new(3)),
+        ),
+        world.producer,
+        bytes(conformance::TOPIC),
+        (Qos::AtLeastOnce, false),
+        Revision::new(store.revision),
     );
+    message.content = Content::Held(bytes(b"live"));
+    message.add_delivery(0, sent(2));
+    store.messages.unwritten().insert(inline, message);
     let retained = conformance::publication_id(epoch, 2);
+    let message = store.messages.unwritten().get_mut(&retained).unwrap();
+    let number = message.own_content().unwrap().number;
+    let content = std::mem::replace(&mut message.content, Content::Apart);
+    message.retain = true;
     for index in 0..2 {
-        store.obligations.unwritten().remove(&copy(2, index));
+        message.end_delivery(index).unwrap();
     }
-    store
-        .publications
-        .unwritten()
-        .get_mut(&retained)
-        .unwrap()
-        .retain = true;
+    let row = SharedContent {
+        number,
+        content,
+        holders: 1,
+    };
+    let payload = message.payload(retained);
+    store.shared.unwritten().insert(payload, row);
     store.retained.unwritten().insert(
         conformance::TOPIC,
         RetainedRecord {
@@ -438,7 +441,6 @@ fn furnished() -> Furnished {
         store,
         claimed,
         waiting,
-        inline,
         retained,
         will,
         target,
@@ -453,26 +455,20 @@ fn bytes(bytes: &[u8]) -> SharedBytes {
 }
 
 impl Furnished {
-    fn copy(&mut self, id: DeliveryId) -> &mut ObligationRecord {
-        self.store.obligations.unwritten().get_mut(&id).unwrap()
+    fn copy(&mut self, id: DeliveryId) -> &mut Delivery {
+        let message = self.message(id.publication);
+        message.delivery_mut(id.index).unwrap()
     }
 
-    fn change_claim(&mut self, change: impl FnOnce(&mut OutboundRecord)) {
-        let held = self.store.obligations.unwritten();
-        let (record, claim) = held.remove(&self.claimed).unwrap();
-        let mut claim = claim.unwrap();
-        change(&mut claim);
-        held.insert(self.claimed, record);
-        held.set_claim(self.claimed, claim);
+    fn message(&mut self, id: PublicationId) -> &mut Message {
+        self.store.messages.unwritten().get_mut(&id).unwrap()
     }
 
-    fn message(&mut self, id: PublicationId) -> &mut VPublication {
-        self.store.publications.unwritten().get_mut(&id).unwrap()
-    }
-
-    fn payload(&mut self, id: PublicationId) -> &mut VPayload {
+    /// The content of the retained message.
+    fn kept(&mut self) -> &mut SharedContent {
+        let id = self.retained;
         let payload = self.message(id).payload(id);
-        self.store.payloads.unwritten().get_mut(&payload).unwrap()
+        self.store.shared.unwritten().get_mut(&payload).unwrap()
     }
 
     fn session(&mut self, id: SessionId) -> &mut VSession {
@@ -541,10 +537,12 @@ impl Furnished {
     }
 
     fn set_expiry(&mut self) {
-        self.message(self.claimed.publication).expiry = Some(Box::new(MessageExpiry {
+        let expiry = MessageExpiry {
             observed: MessageTime { logical: 1 },
             interval: 1,
-        }));
+        };
+        self.message(self.claimed.publication)
+            .set_expiry(Some(expiry));
     }
 }
 
@@ -584,73 +582,30 @@ type Damage = fn(&mut Furnished);
 
 /// What an opening refuses, one damage each.
 const REFUSED: &[(&str, Damage)] = &[
-    ("a copy of no message", |f| {
-        f.store
-            .publications
-            .unwritten()
-            .remove(&f.claimed.publication);
-    }),
     ("a copy of a message without its payload", |f| {
-        let id = f.claimed.publication;
-        let payload = f.message(id).payload(id);
-        f.store.payloads.unwritten().remove(&payload);
+        f.message(f.claimed.publication).content = Content::Apart;
     }),
     ("a retained copy of a message that is not", |f| {
         f.copy(f.waiting).retain = true;
     }),
-    ("a replayed copy of a live message", |f| {
-        f.copy(f.waiting).cause = DeliveryCause::RetainedReplay;
-    }),
-    ("a live copy of a replayed message", |f| {
+    ("a copy of a replayed message without its flag", |f| {
         let (id, version) = (f.claimed.publication, f.retained);
-        f.message(id).copies(id, version);
-    }),
-    ("a copy for a session that ended", |f| {
-        f.copy(f.waiting).target = SessionId::new(77);
-    }),
-    ("a copy for a session since taken over", |f| {
-        f.copy(f.waiting).target_revision = Revision::new(7);
+        f.message(id).set_retained_version(id, version);
     }),
     ("a wait for PUBCOMP on a copy never sent", |f| {
-        let copy = f.copy(f.waiting);
-        copy.qos = Qos::ExactlyOnce;
-        copy.phase = ObligationPhase::AwaitPubcomp;
-    }),
-    ("a wait for PUBCOMP on a copy of QoS 1", |f| {
-        f.copy(f.claimed).phase = ObligationPhase::AwaitPubcomp;
-    }),
-    ("a claim of no copy", |f| {
-        let (_, claim) = f.store.obligations.unwritten().remove(&f.claimed).unwrap();
-        f.store
-            .obligations
-            .unwritten()
-            .set_claim(f.claimed, claim.unwrap());
+        f.copy(f.waiting).stage = Stage::AwaitPubcomp;
     }),
     ("a claim of a copy of QoS 0", |f| {
-        f.copy(f.claimed).qos = Qos::AtMostOnce;
-    }),
-    ("a claim for another session than its copy", |f| {
-        let owner = f.owner;
-        f.change_claim(|claim| claim.target = owner);
-    }),
-    ("a claim at another revision than its copy", |f| {
-        f.change_claim(|claim| claim.target_revision = Revision::new(7));
+        f.copy(f.claimed).stage = Stage::AtMostOnce;
     }),
     ("a claim of another store", |f| {
         let (_, epoch, owner) = f.will.scope();
         let other = StoreIncarnation::new(77);
         let of_another = OperationId::new(other, epoch, owner, f.will.sequence());
-        f.change_claim(|claim| claim.claim = of_another);
-    }),
-    ("an inline claim of a session since taken over", |f| {
-        let inline = f.store.inline_live.get_mut(&f.inline).unwrap();
-        inline.target_revision = Revision::new(7);
+        f.store.claims.insert(f.claimed, of_another);
     }),
     ("a session that ended, with copies", |f| {
         f.session(f.target).state = SessionState::Terminal;
-    }),
-    ("a session taken over, with copies", |f| {
-        f.session(f.target).revision = Revision::new(7);
     }),
     ("a session that expires, without a clock", |f| {
         f.session(f.owner).expiry = SessionExpiry::After(60);
@@ -701,7 +656,8 @@ const REFUSED: &[(&str, Damage)] = &[
         f.message(f.claimed.publication).topic = bytes(b"a/+");
     }),
     ("a message with properties, but none", |f| {
-        f.message(f.claimed.publication).properties = Some(Arc::default());
+        f.message(f.claimed.publication)
+            .set_properties(Some(Arc::default()));
     }),
     ("a message that expires, without a clock", |f| {
         f.set_expiry();
@@ -731,18 +687,18 @@ const REFUSED: &[(&str, Damage)] = &[
             .insert(f.target, bytes(b"later/#"), replay);
     }),
     ("a retained message that is not stored", |f| {
-        f.store.publications.unwritten().remove(&f.retained);
+        f.store.messages.unwritten().remove(&f.retained);
     }),
     ("a retained message without its payload", |f| {
         let id = f.retained;
         let payload = f.message(id).payload(id);
-        f.store.payloads.unwritten().remove(&payload);
+        f.store.shared.unwritten().remove(&payload);
     }),
     ("a retained message of an empty payload", |f| {
-        f.payload(f.retained).bytes = Content::Held(bytes(b""));
+        f.kept().content = Content::Held(bytes(b""));
     }),
     ("a retained message whose payload nothing holds", |f| {
-        f.payload(f.retained).references = 0;
+        f.kept().holders = 0;
     }),
     ("a retained message of another topic", |f| {
         f.message(f.retained).topic = bytes(b"elsewhere");
@@ -752,7 +708,7 @@ const REFUSED: &[(&str, Damage)] = &[
     }),
     ("a retained message that is a replay", |f| {
         let (id, version) = (f.retained, f.claimed.publication);
-        f.message(id).copies(id, version);
+        f.message(id).set_retained_version(id, version);
     }),
     ("a retained message of no client", |f| {
         f.change_kept(|kept| kept.producer_client_id.clear());
@@ -762,7 +718,8 @@ const REFUSED: &[(&str, Damage)] = &[
     }),
     ("an armed Will of a session that ended", |f| {
         f.store.sessions.unwritten().remove(&f.owner);
-        f.store.obligations.unwritten().remove(&f.waiting);
+        let waiting = f.waiting;
+        f.message(waiting.publication).end_delivery(waiting.index);
         let topic = conformance::TOPIC;
         f.store
             .routes

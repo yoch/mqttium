@@ -1,11 +1,10 @@
-//! The order of the publications and of the live deliveries.
+//! The order of the publications.
 //!
 //! The tables find a row by its identity and hold it in no order, while the
 //! purge of a policy reconcile and the message expiry sweep page through
 //! every row in the order of identities. The sets below keep that order, so
 //! a page reads its own rows and not the whole state. They hold no identity:
-//! a publication is one bit of its scope, a delivery one bit of its
-//! publication.
+//! a publication is one bit of its scope. It has its deliveries in order.
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Bound;
@@ -15,6 +14,7 @@ use mqttiumd_contract::ids::{
 };
 
 use crate::VolatileStore;
+use crate::messages::{Delivery, Message};
 
 /// A set of numbers in order, 64 to a word. The highest word is in place:
 /// identities are issued in ascending order, so that is where most numbers
@@ -58,17 +58,6 @@ impl NumberSet {
         }
     }
 
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.bits == 0 && self.lower.is_empty()
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        let lower: u32 = self.lower.values().map(|bits| bits.count_ones()).sum();
-        (self.bits.count_ones() + lower) as usize
-    }
-
     /// The numbers from `first` on, ascending.
     fn from(&self, first: u64) -> impl Iterator<Item = u64> + '_ {
         self.lower
@@ -81,70 +70,6 @@ impl NumberSet {
                 }
                 numbers(word, bits)
             })
-    }
-}
-
-/// The indexes of the live deliveries of a publication: a word for the first
-/// 64, and a set for those of a message to more targets.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Deliveries {
-    first: u64,
-    further: Option<Box<NumberSet>>,
-}
-
-impl FromIterator<u32> for Deliveries {
-    #[inline]
-    fn from_iter<I: IntoIterator<Item = u32>>(indexes: I) -> Self {
-        let mut deliveries = Self::default();
-        indexes
-            .into_iter()
-            .for_each(|index| deliveries.insert(index));
-        deliveries
-    }
-}
-
-impl Deliveries {
-    #[inline]
-    pub(crate) fn insert(&mut self, index: u32) {
-        if index < 64 {
-            self.first |= 1 << index;
-        } else {
-            let further = self.further.get_or_insert_default();
-            further.insert(u64::from(index));
-        }
-    }
-
-    #[inline]
-    pub(crate) fn remove(&mut self, index: u32) {
-        if index < 64 {
-            self.first &= !(1 << index);
-        } else if let Some(further) = &mut self.further {
-            further.remove(u64::from(index));
-            if further.is_empty() {
-                self.further = None;
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.first == 0 && self.further.is_none()
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        let further = self.further.as_deref().map_or(0, NumberSet::len);
-        self.first.count_ones() as usize + further
-    }
-
-    /// The indexes from `first` on, ascending.
-    fn from(&self, first: u64) -> impl Iterator<Item = u64> + '_ {
-        let further = self.further.iter().flat_map(move |set| set.from(first));
-        (first < 64)
-            .then(|| numbers(0, self.first & (u64::MAX << first)))
-            .into_iter()
-            .flatten()
-            .chain(further)
     }
 }
 
@@ -172,7 +97,7 @@ fn scope(id: PublicationId) -> Scope {
     (id.incarnation(), id.epoch(), id.owner())
 }
 
-/// The publications of the general tables, in the order of their identities.
+/// The publications, in the order of their identities.
 #[derive(Debug, Default)]
 pub(crate) struct PublicationOrder {
     /// A scope stays once used, empty or not: there is one per epoch and
@@ -217,35 +142,19 @@ impl PublicationOrder {
 }
 
 impl VolatileStore {
-    /// The live deliveries of the general tables after `after`, in the order
-    /// of their identities.
+    /// The live deliveries after `after`, in the order of their identities.
     pub(crate) fn deliveries_after(
         &self,
         after: Option<DeliveryId>,
-    ) -> impl Iterator<Item = DeliveryId> + '_ {
+    ) -> impl Iterator<Item = (DeliveryId, &Message, &Delivery)> + '_ {
         self.publication_order
             .from(after.map(|after| after.publication))
-            .flat_map(move |publication| {
-                let first = after
-                    .filter(|after| after.publication == publication)
-                    .map_or(0, |after| u64::from(after.index) + 1);
-                self.deliveries_of(publication, first)
-            })
-    }
-
-    /// The live deliveries of `publication` in the general tables whose index
-    /// is `first` or more, in order.
-    pub(crate) fn deliveries_of(
-        &self,
-        publication: PublicationId,
-        first: u64,
-    ) -> impl Iterator<Item = DeliveryId> + '_ {
-        self.live_deliveries(&publication)
-            .into_iter()
-            .flat_map(move |indexes| indexes.from(first))
-            .map(move |index| DeliveryId {
-                publication,
-                index: u32::try_from(index).expect("the index of a delivery"),
+            .filter_map(|publication| Some((publication, self.messages.get(&publication)?)))
+            .flat_map(move |(publication, message)| {
+                let last = after.filter(|after| after.publication == publication);
+                message.deliveries_after(last.map(|last| last.index)).map(
+                    move |(index, delivery)| (DeliveryId { publication, index }, message, delivery),
+                )
             })
     }
 }

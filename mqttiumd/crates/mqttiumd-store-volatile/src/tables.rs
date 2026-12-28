@@ -209,6 +209,19 @@ impl SessionTable {
         self.entries.get(slot as usize).map(|(_, v)| v)
     }
 
+    /// The place of the session `id`: it is given to another only once this
+    /// one is removed, after its deliveries.
+    #[inline]
+    pub(crate) fn place(&self, id: &SessionId) -> Option<u32> {
+        self.index.get(id).copied()
+    }
+
+    /// The session at `place`.
+    #[inline]
+    pub(crate) fn at(&self, place: u32) -> Option<&(SessionId, VSession)> {
+        self.entries.get(place as usize)
+    }
+
     #[inline]
     pub(crate) fn get_mut(&mut self, id: &SessionId) -> Option<&mut VSession> {
         let &slot = self.index.get(id)?;
@@ -355,6 +368,12 @@ impl<'a> SessionRows<'a> {
         self.entries.get(slot as usize).map(|(_, row)| row)
     }
 
+    /// The session at `place`.
+    #[inline]
+    pub(crate) fn at(&self, place: u32) -> Option<&'a (SessionId, VSession)> {
+        self.entries.get(place as usize)
+    }
+
     /// In no order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (SessionId, &'a VSession)> + use<'a> {
         self.entries.iter().map(|(_, (id, row))| (*id, row))
@@ -386,6 +405,11 @@ impl SessionsView {
             places.insert(*id, place as u32);
         }
         places
+    }
+
+    /// The session at `place`.
+    pub(crate) fn at(&self, place: u32) -> Option<&(SessionId, VSession)> {
+        self.entries.get(place as usize)
     }
 
     pub(crate) fn rows<'a>(&'a self, places: &'a SegmentedMap<SessionId, u32>) -> SessionRows<'a> {

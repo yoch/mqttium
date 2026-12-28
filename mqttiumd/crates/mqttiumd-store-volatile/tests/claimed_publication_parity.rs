@@ -1,19 +1,13 @@
-//! Representation parity of live one-to-one QoS 1 inline claims.
+//! Parity of the QoS 1 publications that claim their delivery themselves.
 //!
-//! A fresh QoS 1 admission with exactly one exact live target that it claims
-//! inline (`ClaimedPublication`, zero inbound exchange-slot cost) is the
-//! dominant shape of the volatile pairs load. These tests drive such rows,
-//! interleaved with general rows (multi-target, separately claimed,
+//! A QoS 1 admission with one live target that it claims inline
+//! (`ClaimedPublication`, no exchange slot for the inbound side) is the
+//! dominant shape of the volatile pairs load. These tests drive such claims,
+//! interleaved with other messages (several targets, claimed separately,
 //! expiring), through `VolatileStore` and the reference store and
 //! require identical replies, pages, cursors, errors and snapshots, before
 //! and after the subscriber's PUBACK, across snapshot reopen, takeover,
 //! duplicate retries, message expiry and `LogStore` replay.
-//!
-//! Each test also checks, through `VolatileStore::compact_live_rows`, that
-//! the volatile store really held those claims as single inline rows. The
-//! first admission of a scope is never strictly fresh (it sets the scope's
-//! high-water mark), so it stays general; a test that needs its first claim
-//! compact admits a general row first.
 //!
 //! Fixture trap: `World::admission` builds QoS 2 admissions, which hold an
 //! inbound exchange slot; `qos1_admission` below rewrites them to QoS 1 with
@@ -56,7 +50,7 @@ use mqttiumd_store_api::{
     RecoveryRefused, Shares, WorkPage,
 };
 use mqttiumd_store_sqlite::inspect;
-use mqttiumd_store_volatile::{AdmissionPaths, LogStore, VolatileHandle, VolatileStore};
+use mqttiumd_store_volatile::{LogStore, VolatileHandle, VolatileStore};
 
 const PAGE_BYTES: u64 = ReadBudget::PAGE.max_bytes as u64;
 
@@ -130,7 +124,7 @@ fn claimed<S>(w: &World<S>, seq: u64, out: u16, payload: &[u8], target: SessionI
     )
 }
 
-/// A non-retained QoS 1 admission with a message expiry (general rows).
+/// A non-retained QoS 1 admission with a message expiry.
 fn expiring<S>(
     w: &World<S>,
     seq: u64,
@@ -475,24 +469,20 @@ impl Pair {
     }
 }
 
-/// Live inline claims interleaved with general rows for one subscriber: work
+/// Live inline claims interleaved with other messages for one subscriber: work
 /// pages, recovery pages and snapshots agree at limits 1 and 2 and at the
 /// exact and one-short budgets, before and after each PUBACK.
 #[test]
 fn live_inline_claims_page_recover_and_snapshot_like_the_reference() {
     let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
-    // The first admission of the scope stays general; the separate claim
-    // (a command that moves inline rows to the general tables) comes before
-    // the compact rows so that they stay compact.
-    t.commit(&claimed(&t.vol, 1, 11, b"compact-one", b));
-    t.commit(&qos1_admission(&t.vol, 2, b"general-two", &[b, c]));
+    t.commit(&claimed(&t.vol, 1, 11, b"claimed-one", b));
+    t.commit(&qos1_admission(&t.vol, 2, b"plain-two", &[b, c]));
     t.commit(&claim_delivery(&t.vol, 4, 2, 0, b, 13));
-    t.commit(&claimed(&t.vol, 3, 12, b"compact-three", b));
-    t.commit(&claimed(&t.vol, 5, 14, b"compact-five", c));
-    t.commit(&qos1_admission(&t.vol, 6, b"general-six", &[b]));
-    t.commit(&claimed(&t.vol, 7, 15, b"compact-seven-longer", b));
-    assert_eq!(t.vol.store.compact_live_rows(), 3, "compact path not taken");
+    t.commit(&claimed(&t.vol, 3, 12, b"claimed-three", b));
+    t.commit(&claimed(&t.vol, 5, 14, b"claimed-five", c));
+    t.commit(&qos1_admission(&t.vol, 6, b"plain-six", &[b]));
+    t.commit(&claimed(&t.vol, 7, 15, b"claimed-seven-longer", b));
 
     for round in 0..4 {
         for limit in [1, 2] {
@@ -514,7 +504,6 @@ fn live_inline_claims_page_recover_and_snapshot_like_the_reference() {
         match round {
             0 => {
                 t.commit(&finish(&t.vol, 20, 3, b, 12));
-                assert_eq!(t.vol.store.compact_live_rows(), 2, "finished in place");
             }
             1 => {
                 let f = frozen(
@@ -530,7 +519,6 @@ fn live_inline_claims_page_recover_and_snapshot_like_the_reference() {
                 );
                 t.commit(&f);
                 t.commit(&finish(&t.vol, 22, 5, c, 14));
-                assert_eq!(t.vol.store.compact_live_rows(), 1);
             }
             2 => {
                 t.commit(&finish(&t.vol, 23, 1, b, 11));
@@ -542,7 +530,6 @@ fn live_inline_claims_page_recover_and_snapshot_like_the_reference() {
     let state = t.same();
     assert!(state.outbound.is_empty());
     assert_eq!(state.accounts.exchange_slots, ExchangeSlots::ZERO);
-    assert_eq!(t.vol.store.compact_live_rows(), 0);
 }
 
 /// A snapshot taken before the subscriber's PUBACK reopens as a log store and
@@ -560,7 +547,7 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
     let mut mem = World::with_limits(&MemoryStore::create, limits);
     let (b, c) = (vol.b, vol.c);
     let commands = [
-        qos1_admission(&vol, 1, b"general", &[b, c]),
+        qos1_admission(&vol, 1, b"plain", &[b, c]),
         claimed(&vol, 2, 11, b"before-puback", b),
         claimed(&vol, 3, 11, b"other-target", c),
     ];
@@ -569,7 +556,6 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
         assert!(reply.committed_now(), "{reply:?}");
         assert_eq!(reply, mem.store.apply(command));
     }
-    assert_eq!(vol.store.compact_live_rows(), 2, "compact path not taken");
     let expected = vol.store.snapshot().expect("snapshot");
     assert_eq!(Ok(&expected), mem.store.snapshot().as_ref());
     vol.store.save_snapshot().expect("save snapshot");
@@ -660,7 +646,6 @@ fn takeover_refuses_a_stale_ack_and_clean_start_cancels_only_its_target() {
     t.commit(&claimed(&t.vol, 2, 11, b"to-c", c));
     t.commit(&qos1_admission(&t.vol, 3, b"to-both", &[b, c]));
     t.commit(&claimed(&t.vol, 4, 12, b"to-b-again", b));
-    assert_eq!(t.vol.store.compact_live_rows(), 2, "compact path not taken");
     t.commit(&open(
         &t.vol,
         5,
@@ -714,7 +699,7 @@ fn takeover_refuses_a_stale_ack_and_clean_start_cancels_only_its_target() {
     );
     assert_eq!(t.page_all_work(b, 1).len(), 2);
 
-    // Clean start of c cancels c's inline and general work, not b's.
+    // Clean start of c cancels c's work, claimed or not, and not b's.
     let before = t.same();
     t.commit(&open(
         &t.vol,
@@ -739,7 +724,7 @@ fn takeover_refuses_a_stale_ack_and_clean_start_cancels_only_its_target() {
     assert_eq!(held(&after, b), held(&before, b));
     assert_eq!(t.page_all_work(b, 2).len(), 2);
 
-    // Closing b ends its remaining inline and general work.
+    // Closing b ends its remaining work, claimed or not.
     t.commit(&frozen(
         Recipe::SessionLifecycle(SessionLifecycle {
             operation: operation_id(t.vol.epoch, 10),
@@ -771,7 +756,6 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     let original = claimed(&t.vol, 2, 11, b"retry-body", b);
     let facts = t.commit(&original);
-    assert_eq!(t.vol.store.compact_live_rows(), 1, "compact path not taken");
     let check_retry = |t: &mut Pair, facts: CommitFacts, live: bool| {
         let again = t.apply(&original);
         assert!(!again.committed_now());
@@ -814,11 +798,6 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
         &claimed(&t.vol, 3, 11, b"collides", b),
         RejectReason::PreconditionFailed,
     );
-    assert_eq!(
-        t.vol.store.compact_live_rows(),
-        1,
-        "retries kept the inline row"
-    );
     t.refuse(
         &claim_delivery(&t.vol, 4, 2, 0, b, 12),
         RejectReason::PreconditionFailed,
@@ -827,9 +806,7 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
     check_retry(&mut t, facts, false);
     // Reuse of the released packet identifier.
     t.commit(&claimed(&t.vol, 6, 11, b"reuses", b));
-    assert_eq!(t.vol.store.compact_live_rows(), 1, "reuse is compact again");
     t.commit(&finish(&t.vol, 7, 6, b, 11));
-    assert_eq!(t.vol.store.compact_live_rows(), 0, "finished in place");
 }
 
 /// Every command but the finish addressed to a live inline delivery is
@@ -841,7 +818,6 @@ fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_the_reference
     t.clock(at(0));
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"live", b));
-    assert_eq!(t.vol.store.compact_live_rows(), 1, "compact path not taken");
     let d = delivery(publication_id(t.vol.epoch, 2), 0);
     let fin = finish_recipe(&t.vol, 8, 2, b, 11, 2);
     let epoch = t.vol.epoch;
@@ -885,11 +861,11 @@ fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_the_reference
     t.commit(&frozen(Recipe::FinishDelivery(fin), None));
 }
 
-/// The message expiry sweep pages across non-expiring inline rows and
-/// expiring general rows at limit 1 like the reference store:
+/// The message expiry sweep pages across claimed messages that do not
+/// expire and others that do, at limit 1 like the reference store:
 /// next, more, removals and accounts, pages removing nothing included.
 #[test]
-fn expiry_pages_cross_inline_and_expiring_rows_like_the_reference() {
+fn expiry_pages_cross_claimed_and_expiring_messages_like_the_reference() {
     let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.clock(at(0));
@@ -901,13 +877,12 @@ fn expiry_pages_cross_inline_and_expiring_rows_like_the_reference() {
         observed: at(0),
         interval: 100,
     };
-    t.commit(&claimed(&t.vol, 1, 11, b"compact-1", b));
+    t.commit(&claimed(&t.vol, 1, 11, b"claimed-1", b));
     t.commit(&expiring(&t.vol, 2, b"short-2", &[b], short));
-    t.commit(&claimed(&t.vol, 3, 11, b"compact-3", c));
+    t.commit(&claimed(&t.vol, 3, 11, b"claimed-3", c));
     t.commit(&expiring(&t.vol, 4, b"short-4", &[b, c], short));
-    t.commit(&claimed(&t.vol, 5, 12, b"compact-5", b));
+    t.commit(&claimed(&t.vol, 5, 12, b"claimed-5", b));
     t.commit(&expiring(&t.vol, 6, b"long-6", &[c], long));
-    assert_eq!(t.vol.store.compact_live_rows(), 2, "compact path not taken");
     for now in [at(1), at(5)] {
         for limit in [1, 2] {
             let mut after = None;
@@ -961,11 +936,6 @@ fn log_store_replays_live_inline_claims_and_partial_finishes() {
         assert!(reply.committed_now(), "{reply:?}");
         assert_eq!(reply, mem.store.apply(command));
     }
-    assert_eq!(
-        log.store.store().compact_live_rows(),
-        2,
-        "compact path not taken"
-    );
     let expected = mem.store.snapshot().expect("snapshot");
     assert_eq!(log.store.snapshot().as_ref(), Ok(&expected));
     let epoch = log.epoch;
@@ -1000,11 +970,6 @@ fn log_store_replays_live_inline_claims_and_partial_finishes() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-// ---------------------------------------------------------------------------
-// Lot 12 S1b: the inline row's fallbacks, its untested inputs, and its scope
-// (reopen, epoch opening, other owners, other sessions' traffic).
-// ---------------------------------------------------------------------------
 
 /// Builds the store's own (incarnation, epoch, owner) identities for
 /// `owner`, so that a second owner admits in the same epoch.
@@ -1115,21 +1080,16 @@ impl Pair {
         self.same();
         epoch
     }
-
-    fn paths(&self) -> AdmissionPaths {
-        self.vol.store.admission_paths()
-    }
 }
 
 /// How a wrong PUBACK differs from the right one.
 type WrongFinish = fn(FinishDelivery, &World<VolatileStore>) -> FinishDelivery;
 
-/// A PUBACK that names a live compact row with a wrong packet identifier, a
-/// wrong claim or another active session moves that row to the general
-/// tables and is refused as by the reference store; the right
-/// PUBACK then finishes it once.
+/// A PUBACK that names a live inline claim with a wrong packet identifier, a
+/// wrong claim or another active session is refused as by the reference
+/// store; the right PUBACK then finishes it once.
 #[test]
-fn a_wrong_puback_on_a_live_compact_row_is_refused_like_the_reference() {
+fn a_wrong_puback_on_a_live_inline_claim_is_refused_like_the_reference() {
     let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
@@ -1147,7 +1107,6 @@ fn a_wrong_puback_on_a_live_compact_row_is_refused_like_the_reference() {
     for (seq, wrong) in wrongs {
         let out = 10 + seq as u16;
         t.commit(&claimed(&t.vol, seq, out, b"live", b));
-        assert_eq!(t.vol.store.compact_live_rows(), 1, "compact path not taken");
         let right = finish_recipe(&t.vol, 100 + seq, seq, b, out, seq);
         let wrong = FinishDelivery {
             operation: operation_id(t.vol.epoch, 200 + seq),
@@ -1156,11 +1115,6 @@ fn a_wrong_puback_on_a_live_compact_row_is_refused_like_the_reference() {
         t.refuse(
             &frozen(Recipe::FinishDelivery(wrong), None),
             RejectReason::PreconditionFailed,
-        );
-        assert_eq!(
-            t.vol.store.compact_live_rows(),
-            0,
-            "the refused PUBACK moved its row to the general tables"
         );
         assert_eq!(t.page_all_work(b, 1).len(), 1);
         t.commit(&frozen(Recipe::FinishDelivery(right), None));
@@ -1178,10 +1132,10 @@ fn a_wrong_puback_on_a_live_compact_row_is_refused_like_the_reference() {
     }
 }
 
-/// Each delivery command other than the finish meets a compact row of its
-/// own (a fresh fixture per command) and is refused as by the reference store.
+/// Each delivery command other than the finish meets a live inline claim
+/// of its own (a fresh fixture per command) and is refused as by the reference store.
 #[test]
-fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_the_reference() {
+fn each_other_delivery_command_on_a_live_inline_claim_is_refused_like_the_reference() {
     for index in 0..4 {
         let mut t = Pair::new();
         let (b, c) = (t.vol.b, t.vol.c);
@@ -1224,11 +1178,6 @@ fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_the_refer
                 None,
             ),
         };
-        assert_eq!(
-            t.vol.store.compact_live_rows(),
-            1,
-            "command {index}: no compact row to refuse on"
-        );
         t.refuse(&command, RejectReason::PreconditionFailed);
         assert_eq!(t.deliveries(b), vec![d], "command {index}");
         t.commit(&frozen(Recipe::FinishDelivery(fin), None));
@@ -1236,16 +1185,15 @@ fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_the_refer
     }
 }
 
-/// A zero-length QoS 1 payload is held compact, paged, snapshotted and
+/// A zero-length QoS 1 payload is held, paged, snapshotted and
 /// finished like the reference store; the accounts hold no payload byte for it.
 #[test]
-fn a_zero_length_payload_is_held_compact_like_the_reference() {
+fn a_zero_length_payload_is_held_like_the_reference() {
     let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"", b));
     t.commit(&claimed(&t.vol, 3, 12, b"", b));
-    assert_eq!(t.vol.store.compact_live_rows(), 2, "compact path not taken");
     let page = t.work(b, None, 8, PAGE_BYTES).expect("work");
     assert!(
         page.items
@@ -1263,20 +1211,19 @@ fn a_zero_length_payload_is_held_compact_like_the_reference() {
     );
 }
 
-/// `apply_group` on `VolatileStore` and on `LogStore`, with compact rows
+/// `apply_group` on `VolatileStore` and on `LogStore`, with inline claims
 /// live, answers as the commands applied one by one to the reference store.
 #[test]
-fn apply_group_with_compact_rows_matches_the_reference() {
+fn apply_group_with_inline_claims_matches_the_reference() {
     let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"before-group", b));
-    assert_eq!(t.vol.store.compact_live_rows(), 1);
     let group = [
         claimed(&t.vol, 3, 12, b"in-group-3", b),
         finish(&t.vol, 4, 2, b, 11),
         claimed(&t.vol, 5, 11, b"in-group-5", c),
-        qos1_admission(&t.vol, 6, b"general-in-group", &[b, c]),
+        qos1_admission(&t.vol, 6, b"plain-in-group", &[b, c]),
         // A duplicate inside the group returns its first facts.
         claimed(&t.vol, 3, 12, b"in-group-3", b),
         // A collision on (b, 12) is refused.
@@ -1287,11 +1234,6 @@ fn apply_group_with_compact_rows_matches_the_reference() {
     let mem: Vec<Applied> = group.iter().map(|c| t.mem.store.apply(c)).collect();
     assert_eq!(vol, mem);
     t.same();
-    assert_eq!(
-        t.vol.store.compact_live_rows(),
-        2,
-        "group rows held compact"
-    );
     t.commit(&finish(&t.vol, 8, 3, b, 12));
     t.commit(&finish(&t.vol, 9, 5, c, 11));
 
@@ -1322,7 +1264,6 @@ fn apply_group_with_compact_rows_matches_the_reference() {
     let refs: Vec<&Command> = group.iter().collect();
     let expected: Vec<Applied> = group.iter().map(|c| mem.store.apply(c)).collect();
     assert_eq!(log.store.apply_group(&refs).expect("log group"), expected);
-    assert_eq!(log.store.store().compact_live_rows(), 2);
     let expected = mem.store.snapshot().expect("snapshot");
     assert_eq!(log.store.snapshot().as_ref(), Ok(&expected));
     drop(log);
@@ -1334,12 +1275,12 @@ fn apply_group_with_compact_rows_matches_the_reference() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// With compact rows live, `LogStore` writing nothing (failing durability)
+/// With inline claims live, `LogStore` writing nothing (failing durability)
 /// answers unknown to an admission, a finish, a session open and a
 /// subscription change and changes no snapshot; once writable again the
 /// same commands answer as on the reference store.
 #[test]
-fn log_store_failing_durability_with_compact_rows_changes_nothing() {
+fn log_store_failing_durability_with_inline_claims_changes_nothing() {
     let dir = temp_dir("log-failing");
     let log_path = dir.join("log.sqlite");
     let limits = limits();
@@ -1360,7 +1301,6 @@ fn log_store_failing_durability_with_compact_rows_changes_nothing() {
         assert!(reply.committed_now());
         assert_eq!(reply, mem.store.apply(&command));
     }
-    assert_eq!(log.store.store().compact_live_rows(), 2);
     let before = mem.store.snapshot().expect("snapshot");
     let probes = [
         claimed(&log, 4, 12, b"probe", b),
@@ -1417,7 +1357,7 @@ fn log_store_failing_durability_with_compact_rows_changes_nothing() {
 }
 
 /// A second owner's admissions in the same epoch are held and finished as by
-/// the reference store, interleaved with the first owner's compact rows.
+/// the reference store, interleaved with the first owner's claims.
 #[test]
 fn a_second_owner_in_the_same_epoch_matches_the_reference() {
     let mut t = Pair::new();
@@ -1427,7 +1367,6 @@ fn a_second_owner_in_the_same_epoch_matches_the_reference() {
     t.commit(&claimed_by(&t.vol, 1, 1, 12, b"owner-1-first", b));
     t.commit(&claimed_by(&t.vol, 1, 2, 11, b"owner-1-second", c));
     t.commit(&claimed(&t.vol, 3, 13, b"owner-0-again", b));
-    let compact = t.vol.store.compact_live_rows();
     t.page_all_work(b, 1);
     t.page_all_work(c, 1);
     let (_, _, p1, _) = owned_ids(t.vol.epoch, 1, 1);
@@ -1452,20 +1391,11 @@ fn a_second_owner_in_the_same_epoch_matches_the_reference() {
     t.commit(&finish(&t.vol, 4, 2, b, 11));
     t.commit(&finish(&t.vol, 5, 3, b, 13));
     assert!(t.same().outbound.is_empty());
-    assert_eq!(
-        compact, EXPECTED_SECOND_OWNER_COMPACT,
-        "owner 0 rows held compact"
-    );
 }
 
-/// Owner 0's rows still compact after owner 1's admissions (parity is
-/// asserted separately): owner 1 is never strictly fresh, and its
-/// admissions move only the inline rows they read.
-const EXPECTED_SECOND_OWNER_COMPACT: usize = 2;
-
-/// SUBSCRIBE and CONNECT traffic of other sessions, interleaved with compact
-/// rows: a subscription change, a new client's open, the takeover of `c`
-/// and its clean start all answer as on the reference store, and the rows of `b` survive
+/// SUBSCRIBE and CONNECT traffic of other sessions, interleaved with live
+/// claims: a subscription change, a new client's open, the takeover of `c`
+/// and its clean start all answer as on the reference store, and the claims of `b` survive
 /// them.
 #[test]
 fn other_sessions_subscribe_and_connect_traffic_matches_the_reference() {
@@ -1475,7 +1405,6 @@ fn other_sessions_subscribe_and_connect_traffic_matches_the_reference() {
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"b-2", b));
     t.commit(&claimed(&t.vol, 3, 11, b"c-3", c));
-    assert_eq!(t.vol.store.compact_live_rows(), 2);
     let epoch = t.vol.epoch;
     let facts = t.commit(&subscribe_change(
         epoch,
@@ -1489,9 +1418,7 @@ fn other_sessions_subscribe_and_connect_traffic_matches_the_reference() {
         panic!("{facts:?}");
     };
     t.set_route_revision(route_revision);
-    let after_subscribe = t.vol.store.compact_live_rows();
     t.commit(&open_new(epoch, 5, b"a-new-client", true));
-    let after_new_client = t.vol.store.compact_live_rows();
     t.commit(&claimed(&t.vol, 6, 12, b"b-6", b));
     // Takeover of c, then its clean start: c's rows end, b's do not.
     t.commit(&open(
@@ -1504,7 +1431,6 @@ fn other_sessions_subscribe_and_connect_traffic_matches_the_reference() {
         },
         false,
     ));
-    let after_takeover = t.vol.store.compact_live_rows();
     t.page_all_work(b, 1);
     t.page_all_work(c, 1);
     t.commit(&open(
@@ -1534,34 +1460,22 @@ fn other_sessions_subscribe_and_connect_traffic_matches_the_reference() {
     };
     t.set_route_revision(route_revision);
     t.commit(&claimed(&t.vol, 10, 13, b"b-10", b));
-    let at_end = t.vol.store.compact_live_rows();
     t.commit(&finish(&t.vol, 11, 2, b, 11));
     t.commit(&finish(&t.vol, 12, 6, b, 12));
     t.commit(&finish(&t.vol, 13, 10, b, 13));
     assert!(t.same().outbound.is_empty());
-    assert_eq!(
-        (after_subscribe, after_new_client, after_takeover, at_end),
-        EXPECTED_OTHER_TRAFFIC_COMPACT,
-        "compact rows after subscribe, new client, takeover of c, end"
-    );
 }
 
-/// What `other_sessions_subscribe_and_connect_traffic_matches_the_reference`
-/// observes of the representation (parity is asserted separately).
-const EXPECTED_OTHER_TRAFFIC_COMPACT: (usize, usize, usize, usize) = (2, 2, 2, 3);
-
-/// Admissions of an epoch opened on a live store, compact rows of the old
+/// Admissions of an epoch opened on a live store, claims of the old
 /// epoch still unfinished: parity with the reference store, and
-/// the old rows finish once.
+/// the old claims finish once.
 #[test]
 fn an_epoch_opened_on_a_live_store_matches_the_reference() {
     let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"old-epoch", b));
-    assert_eq!(t.vol.store.compact_live_rows(), 1);
     let old = t.vol.epoch;
-    let before = t.paths();
     t.open_next_epoch();
     // A store's sessions do not survive an opening unless persistent; the
     // fixture's are, so b and c stay active at revision 1.
@@ -1569,7 +1483,6 @@ fn an_epoch_opened_on_a_live_store_matches_the_reference() {
     t.commit(&claimed(&t.vol, 2, 12, b"new-epoch-2", b));
     t.commit(&claimed(&t.vol, 3, 11, b"new-epoch-3", c));
     t.page_all_work(b, 1);
-    let compact_new = t.paths().compact - before.compact;
     let w_old = World {
         store: (),
         producer: t.vol.producer,
@@ -1588,13 +1501,7 @@ fn an_epoch_opened_on_a_live_store_matches_the_reference() {
     t.commit(&finish(&t.vol, 21, 2, b, 12));
     t.commit(&finish(&t.vol, 22, 3, c, 11));
     assert!(t.same().outbound.is_empty());
-    assert_eq!(
-        compact_new, EXPECTED_NEW_EPOCH_COMPACT,
-        "compact admissions in the new epoch"
-    );
 }
-
-const EXPECTED_NEW_EPOCH_COMPACT: u64 = 2;
 
 /// A volatile store reopened from a snapshot, then an epoch opening and new
 /// admissions: parity with the reference store that holds the same snapshot.
@@ -1633,7 +1540,6 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_the_reference()
         epoch,
         route_revision,
     };
-    let compact_before = reopened.admission_paths().compact;
     for command in [
         qos1_admission(&w, 1, b"sets-the-new-scope", &[c]),
         claimed(&w, 2, 12, b"after-reopen-2", b),
@@ -1652,7 +1558,6 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_the_reference()
             mem.read_work(session, None, 8)
         );
     }
-    let compact_after = reopened.admission_paths().compact - compact_before;
     let wo = World {
         epoch: RunEpoch::new(epoch.get() - 1),
         ..w
@@ -1676,10 +1581,6 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_the_reference()
     assert_eq!(Ok(&end), mem.snapshot().as_ref());
     assert!(end.outbound.is_empty());
     accounts_match_what_is_held(&end).expect("accounts");
-    assert_eq!(
-        compact_after, EXPECTED_SNAPSHOT_REOPEN_COMPACT,
-        "compact admissions after reopen"
-    );
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1724,7 +1625,6 @@ fn a_log_store_reopened_then_opened_matches_the_reference() {
         epoch,
         route_revision,
     };
-    let compact_before = reopened.store().admission_paths().compact;
     for command in [
         qos1_admission(&w, 1, b"sets-the-new-scope", &[c]),
         claimed(&w, 2, 12, b"after-restart-2", b),
@@ -1735,8 +1635,7 @@ fn a_log_store_reopened_then_opened_matches_the_reference() {
         assert_eq!(reply, mem.store.apply(&command));
         assert_eq!(reopened.snapshot(), mem.store.snapshot());
     }
-    let compact_after = reopened.store().admission_paths().compact - compact_before;
-    // A second restart replays both epochs, compact rows included.
+    // A second restart replays both epochs, claims included.
     let expected = mem.store.snapshot().expect("snapshot");
     drop(reopened);
     let mut again =
@@ -1762,15 +1661,6 @@ fn a_log_store_reopened_then_opened_matches_the_reference() {
         assert_eq!(reply, mem.store.apply(&command));
     }
     assert_eq!(again.snapshot(), mem.store.snapshot());
-    assert_eq!(
-        compact_after, EXPECTED_LOG_REOPEN_COMPACT,
-        "compact admissions after restart"
-    );
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-/// Compact admissions after a reopen and an epoch opening (the first
-/// admission of the new epoch is never compact: it sets the scope).
-const EXPECTED_SNAPSHOT_REOPEN_COMPACT: u64 = 3;
-const EXPECTED_LOG_REOPEN_COMPACT: u64 = 2;

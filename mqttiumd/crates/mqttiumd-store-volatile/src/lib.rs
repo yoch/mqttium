@@ -15,8 +15,7 @@ mod content;
 mod filter_text;
 mod image;
 pub mod log;
-mod message;
-mod obligations;
+mod messages;
 mod order;
 mod policy_purge;
 mod read;
@@ -37,16 +36,14 @@ use mqttiumd_contract::capacity::{
     ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, DeliveryCause, EpochLedger,
-    EpochPhase, FinishDelivery, FrozenRecipe, LedgerOpening, OpenEpoch, Recipe, ReleaseInbound,
+    ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, EpochLedger, EpochPhase,
+    FinishDelivery, FrozenRecipe, LedgerOpening, OpenEpoch, Recipe, ReleaseInbound,
 };
 use mqttiumd_contract::effects::InboundPhase;
-use mqttiumd_contract::flat_map::shared::ScopedSharedMap;
 use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, LogicalOwnerId, OperationId, OperationSeq, OutboundPacketId,
-    PayloadId, PayloadSeq, PublicationId, PublicationSeq, Revision, RunEpoch, SessionId,
-    StoreIncarnation,
+    PayloadId, PublicationId, PublicationSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{ExpireDelivery, ExpiryState, MessageTime};
 use mqttiumd_contract::ordered_map::OrderedMap;
@@ -72,10 +69,10 @@ use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
     MAX_CLIENT_ID_BYTES, MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
-    MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord,
-    ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
-    RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
-    UnknownCause, WillPage, WorkPage, client_bytes, exceeds, publication_bytes, will_content,
+    MessageExpirySweep, ObligationPhase, OpenReceipts, ReadBudget, ReadError, RecoveryCursor,
+    RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget, RunLimits,
+    SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause, WillPage,
+    WorkPage, client_bytes, exceeds, publication_bytes, will_content,
 };
 
 pub use content::Contents;
@@ -101,9 +98,10 @@ pub const LOG_WRITE_POINTS_ENABLED: bool = cfg!(feature = "log-write-points");
 
 use changes::Noted;
 use content::Content;
-use message::{Names, VPayload, VPublication};
-use obligations::Obligations;
-use order::{Deliveries, PublicationOrder};
+use messages::{
+    Claims, Delivery, HeldContent, Message, Messages, SharedContent, SharedContents, Stage,
+};
+use order::PublicationOrder;
 use replay::{Page, Replay, Streams};
 use session_work::SessionObligations;
 use tables::{OriginOpTable, RouteTargets, SessionTable, VRecipe, VSession};
@@ -121,77 +119,6 @@ pub(crate) struct VOperation {
     /// Precomputed canonical recipe length in bytes so `collect_receipts`
     /// meters `ReadBudget` without dereferencing `Arc<Recipe>` or `topic`.
     pub canonical_len: u32,
-}
-
-/// One live one-to-one QoS 1 inline claim held as a single row.
-///
-/// A strictly fresh QoS 1 admission (no inbound exchange, no retain, no
-/// expiry, no properties, no Will) with exactly one exact live target that
-/// it claims inline is stored here instead of in `publications`, `payloads`
-/// and `obligations`; `obligations_by_target` and `outbound_by_target_pi`
-/// still index it. The row stands for exactly the general rows of `publication`,
-/// `payload_row`, `obligation` and `outbound` (delivery index 0, one payload
-/// reference): every reader merges it, and every command other than the
-/// admission and its finish first moves it to the general tables
-/// (`spill_inline_live`), which changes nothing observable.
-#[derive(Clone, Debug)]
-pub(crate) struct InlineLive {
-    /// The admission's operation, which is also the claim of its delivery.
-    pub operation: OperationId,
-    pub payload_id: PayloadId,
-    pub source: SessionId,
-    pub target: SessionId,
-    pub target_revision: Revision,
-    pub packet_id: OutboundPacketId,
-    pub order_rev: Revision,
-    pub topic: SharedBytes,
-    pub payload: Content,
-}
-
-impl InlineLive {
-    /// The row of its publication, which is `id`.
-    pub(crate) fn publication(&self, id: PublicationId) -> VPublication {
-        VPublication {
-            expiry: None,
-            properties: None,
-            source: self.source,
-            topic: self.topic.clone(),
-            qos: Qos::AtLeastOnce,
-            retain: false,
-            names: Names::of(id, self.operation, self.payload_id, None),
-            deliveries: std::iter::once(0).collect(),
-        }
-    }
-
-    pub(crate) fn payload_row(&self) -> VPayload {
-        VPayload {
-            number: self.order_rev.get(),
-            bytes: self.payload.clone(),
-            references: 1,
-            publications: 1,
-        }
-    }
-
-    pub(crate) const fn obligation(&self) -> ObligationRecord {
-        ObligationRecord {
-            retain: false,
-            target: self.target,
-            target_revision: self.target_revision,
-            qos: Qos::AtLeastOnce,
-            cause: DeliveryCause::LiveExact,
-            phase: ObligationPhase::Pending,
-            order_rev: self.order_rev,
-        }
-    }
-
-    pub(crate) const fn outbound(&self) -> OutboundRecord {
-        OutboundRecord {
-            target: self.target,
-            target_revision: self.target_revision,
-            packet_id: self.packet_id,
-            claim: self.operation,
-        }
-    }
 }
 
 /// What a command leaves of the filters it changes, at most eight.
@@ -312,16 +239,14 @@ pub struct VolatileStore {
     pub(crate) retained: Noted<RetainedTrie<RetainedRecord>, SharedBytes>,
     pub(crate) streams: Noted<Streams, (SessionId, SharedBytes)>,
     pub(crate) wills: Noted<Wills, OperationId>,
-    pub(crate) publications: Noted<ScopedSharedMap<PublicationId, VPublication>, PublicationId>,
-    /// Noted by the number of each content in the file.
-    pub(crate) payloads: Noted<ScopedSharedMap<PayloadId, VPayload>, u64>,
-    pub(crate) obligations: Noted<Obligations, DeliveryId>,
+    pub(crate) messages: Noted<Messages, PublicationId>,
+    /// Noted by the number of each content in the file, shared or not.
+    pub(crate) shared: Noted<SharedContents, u64>,
+    pub(crate) claims: Claims,
     pub(crate) inbound: Noted<
         OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
         (SessionId, InboundPacketId),
     >,
-    /// Live one-to-one QoS 1 inline claims, by publication (`InlineLive`).
-    pub(crate) inline_live: ScopedSharedMap<PublicationId, InlineLive>,
     /// The contents that the file holds and that are still in memory.
     leaving: Vec<content::Brought>,
     /// The file, for the contents that are no longer in memory.
@@ -332,17 +257,14 @@ pub struct VolatileStore {
     pub(crate) total_routes: usize,
     /// Each filter has the text of its row in `routes`.
     pub(crate) routes_by_session: BTreeMap<SessionId, BTreeSet<SharedBytes>>,
-    pub(crate) obligations_by_target: SegmentedMap<SessionId, SessionObligations>,
-    /// The live deliveries of publications that have no row. A state whose
-    /// rows agree has none.
-    pub(crate) deliveries_of_none: BTreeMap<PublicationId, Deliveries>,
-    /// The publications of `publications`, and any other a delivery names.
+    /// The live deliveries of each session. The changes noted are those of the
+    /// rows of the deliveries, which the messages have.
+    pub(crate) obligations_by_target:
+        Noted<SegmentedMap<SessionId, SessionObligations>, DeliveryId>,
+    /// The publications of `messages`.
     pub(crate) publication_order: PublicationOrder,
     pub(crate) inbound_by_pub: ScopedSeqMap<PublicationId, u32>,
     pub(crate) outbound_by_target_pi: SegmentedSet<(SessionId, OutboundPacketId)>,
-    /// The number of the publications that name a payload which has no row:
-    /// an exchange may keep one longer than its deliveries.
-    pub(crate) names_of_none: ScopedSeqMap<PayloadId, u32>,
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, OriginWitness>,
     pub(crate) open_receipts: OpenReceipts,
@@ -357,8 +279,6 @@ pub struct VolatileStore {
     pub(crate) hot_max_payload_seq: u64,
     pub(crate) validated: bool,
     pub(crate) durability: Durability,
-    /// Test observability (`admission_paths`), never part of durable state.
-    pub(crate) paths: AdmissionPaths,
     /// What a SUBSCRIBE serves itself of the retained messages it asks for;
     /// never part of durable state.
     inline_replays: InlineBounds,
@@ -422,19 +342,6 @@ impl core::fmt::Debug for ReplayAccess {
             "ReplayAccess(allow-all)"
         })
     }
-}
-
-/// How committed admissions were held, and how many inline rows were moved
-/// to the general tables. Counted since the store was created or reopened.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AdmissionPaths {
-    /// Committed admissions (`PublicationAdmitted` or `RetainedQos0Stored`).
-    pub admitted: u64,
-    /// Of those, the ones held as one inline row.
-    pub compact: u64,
-    /// Inline rows moved to the general tables (spilled or finished there).
-    pub spilled: u64,
 }
 
 /// The text of `filter`: that of its row, if it has one.
@@ -532,111 +439,18 @@ impl VolatileStore {
     }
 
     #[inline]
-    fn insert_publication(&mut self, id: PublicationId, publication: VPublication) {
-        self.note_identities(id, publication.payload(id));
-        if publication.expiry.is_some() {
-            self.expiring_publications += 1;
-        }
+    fn insert_message(&mut self, id: PublicationId, message: Message) {
+        self.note_identities(id, message.payload(id));
+        self.expiring_publications += usize::from(message.expiry().is_some());
         self.publication_order.insert(id);
-        if let Some(prev) = self.publications.change(&id).insert(id, publication)
-            && prev.expiry.is_some()
-        {
-            self.expiring_publications = self.expiring_publications.saturating_sub(1);
-        }
+        self.messages.change(&id).insert(id, message);
     }
 
-    /// The publication leaves, and the account with it.
+    /// The live delivery `id` and its message.
     #[inline]
-    fn remove_publication(&mut self, id: &PublicationId) -> Option<VPublication> {
-        let removed = self.publications.change(id).remove(id)?;
-        self.accounts.publication_bytes -= removed.own_bytes();
-        self.publication_order.remove(*id);
-        if removed.expiry.is_some() {
-            self.expiring_publications = self.expiring_publications.saturating_sub(1);
-        }
-        Some(removed)
-    }
-
-    /// Number of live one-to-one QoS 1 inline claims held as single rows.
-    ///
-    /// Test observability, not API: the parity tests use it to prove the
-    /// compact representation was reached. It says nothing about durable
-    /// state, and no cargo feature gates it.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn compact_live_rows(&self) -> usize {
-        self.inline_live.len()
-    }
-
-    /// Admissions committed and held compact, and inline rows spilled, since
-    /// this store was created or reopened.
-    ///
-    /// Test and measurement observability, not API (see `compact_live_rows`).
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn admission_paths(&self) -> AdmissionPaths {
-        self.paths
-    }
-
-    /// Writes the general rows an inline row stands for; the indexes it
-    /// shares with them (`obligations_by_target`, `outbound_by_target_pi`)
-    /// and the accounts already hold it.
-    fn materialize_inline(&mut self, publication: PublicationId, row: &InlineLive) {
-        let delivery = DeliveryId {
-            publication,
-            index: 0,
-        };
-        self.publication_order.insert(publication);
-        // The same rows, kept elsewhere: nothing changes for the file.
-        let publications = self.publications.unwritten();
-        publications.insert(publication, row.publication(publication));
-        let obligations = self.obligations.unwritten();
-        obligations.insert(delivery, row.obligation());
-        obligations.set_claim(delivery, row.outbound());
-        let payloads = self.payloads.unwritten();
-        payloads.insert(row.payload_id, row.payload_row());
-    }
-
-    /// Moves every inline row to the general tables. Representation only:
-    /// every reader returns the same before and after.
-    fn spill_inline_live(&mut self) {
-        if self.inline_live.is_empty() {
-            return;
-        }
-        let rows = core::mem::take(&mut self.inline_live);
-        for (publication, row) in rows.into_entries() {
-            self.paths.spilled += 1;
-            self.materialize_inline(publication, &row);
-        }
-    }
-
-    /// Moves the inline rows `moves` selects to the general tables and keeps
-    /// the others inline. Representation only, like `spill_inline_live`.
-    fn spill_inline_where(&mut self, mut moves: impl FnMut(PublicationId, &InlineLive) -> bool) {
-        let moved: Vec<PublicationId> = (self.inline_live.iter())
-            .filter(|(publication, row)| moves(*publication, row))
-            .map(|(publication, _)| publication)
-            .collect();
-        for publication in moved {
-            self.spill_inline_one(&publication);
-        }
-    }
-
-    /// Moves the inline rows a session lifecycle command can observe: those
-    /// whose target is the session it opens, takes over, detaches, expires or
-    /// closes. Such a command reads and ends only that session's deliveries
-    /// (`preflight_cancel_session`, `cancel_session_in_place`) and its Will;
-    /// it reads no other session's delivery, no publication source and no
-    /// payload. A Will that is published, or a store that is not validated
-    /// (where the current session is found by a scan), moves every row.
-    fn spill_inline_for_session(&mut self, command: &SessionLifecycle) {
-        if !self.validated || matches!(command.action, SessionAction::EndWill { publish: true, .. })
-        {
-            return self.spill_inline_live();
-        }
-        if let Some(session) = self.session_of(command) {
-            self.spill_inline_where(|_, row| row.target == session);
-        }
+    pub(crate) fn delivery(&self, id: &DeliveryId) -> Option<(&Message, &Delivery)> {
+        let message = self.messages.get(&id.publication)?;
+        Some((message, message.delivery(id.index)?))
     }
 
     /// The session `command` ends or replaces, if there is one.
@@ -652,44 +466,6 @@ impl VolatileStore {
             | SessionAction::Expire { guard, .. }
             | SessionAction::Close { guard, .. } => Some(guard.session),
         }
-    }
-
-    /// Moves the inline row of `publication`, if any, to the general tables.
-    fn spill_inline_one(&mut self, publication: &PublicationId) {
-        if let Some(row) = self.inline_live.remove(publication) {
-            self.paths.spilled += 1;
-            self.materialize_inline(*publication, &row);
-        }
-    }
-
-    /// Whether `recipe` is answered without first moving the inline rows to
-    /// the general tables: admissions (which move them themselves when they
-    /// are not strictly fresh), finishes (which finish an inline row in place
-    /// or move it), inbound releases (which only reach QoS 2 rows) and
-    /// subscription changes. A subscription change reads and writes routes,
-    /// the session and the accounts; a replay reads retained publications
-    /// (never inline) and inserts new publications whose
-    /// identities `identity_was_used` checked, having moved any inline row
-    /// in that identity range first.
-    fn handles_inline_rows(recipe: &Recipe) -> bool {
-        matches!(
-            recipe.inner_publication(),
-            Recipe::AdmitPublication(_)
-                | Recipe::ClaimedPublication(_)
-                | Recipe::MultiClaimedPublication(_)
-                | Recipe::RetainedPublication(_)
-                | Recipe::RetainedQos0(_)
-                | Recipe::ExpiringPublication(_)
-                | Recipe::WideAdmit(_)
-                | Recipe::WideRetainedQos0(_)
-                | Recipe::FinishDelivery(_)
-                | Recipe::ReleaseInbound(_)
-                | Recipe::ChangeSubscriptions(_)
-                | Recipe::UpdateSubscriptions(_)
-                | Recipe::ReplaySubscriptions(_)
-                | Recipe::TimedReplaySubscriptions(_)
-                | Recipe::ReplayPage(_)
-        )
     }
 
     /// Creates an empty volatile store. No epoch is open in it.
@@ -715,23 +491,20 @@ impl VolatileStore {
             retained: RetainedTrie::default().into(),
             streams: Streams::default().into(),
             wills: Wills::default().into(),
-            publications: ScopedSharedMap::new().into(),
-            payloads: ScopedSharedMap::new().into(),
-            obligations: Obligations::default().into(),
+            messages: Messages::new().into(),
+            shared: SharedContents::new().into(),
+            claims: Claims::new(),
             inbound: OrderedMap::default().into(),
-            inline_live: ScopedSharedMap::new(),
             leaving: Vec::new(),
             filed: None,
             active_sessions: 0,
             active_by_client: BTreeMap::new(),
             total_routes: 0,
             routes_by_session: BTreeMap::new(),
-            obligations_by_target: SegmentedMap::with_limit(limits.max_sessions),
-            deliveries_of_none: BTreeMap::new(),
+            obligations_by_target: SegmentedMap::with_limit(limits.max_sessions).into(),
             publication_order: PublicationOrder::default(),
             inbound_by_pub: ScopedSeqMap::with_limit(rows),
             outbound_by_target_pi: SegmentedSet::with_limit(rows),
-            names_of_none: ScopedSeqMap::with_limit(rows),
             hot_witness: None,
             witnesses: BTreeMap::new(),
             open_receipts: OpenReceipts::default(),
@@ -742,7 +515,6 @@ impl VolatileStore {
             hot_max_payload_seq: 0,
             validated: true,
             durability: Durability::Available,
-            paths: AdmissionPaths::default(),
             inline_replays: InlineBounds::default(),
             access: ReplayAccess::default(),
             owners: Owners::default(),
@@ -860,7 +632,8 @@ impl VolatileStore {
     }
 
     /// A store of the rows of `state`, which it takes one at a time: they are
-    /// never in memory twice.
+    /// never in memory twice. A state is refused whose deliveries and claims
+    /// are not of one of its messages and one of its sessions.
     pub fn of_rows(state: &impl StateRows) -> Result<Self, OpenError> {
         Self::of_rows_and(state, |take| {
             state.payloads(|number, id, row| {
@@ -955,67 +728,96 @@ impl VolatileStore {
             fences.insert(id, ());
             Ok(())
         })?;
-        let mut publications: ScopedSharedMap<PublicationId, VPublication> = ScopedSharedMap::new();
+        let mut shared = SharedContents::new();
+        contents(&mut |number, id, content, holders| {
+            let row = SharedContent {
+                number,
+                content,
+                holders,
+            };
+            shared.insert(id, row);
+            Ok(())
+        })?;
+        let mut messages = Messages::new();
         let mut publication_order = PublicationOrder::default();
-        let mut names_of_none: ScopedSeqMap<PayloadId, u32> = ScopedSeqMap::with_limit(rows);
         let mut expiring_publications = 0usize;
         state.publications(|id, row, _| {
             let topic = SharedBytes::copy_from(&row.topic, row.topic.len())
                 .expect("in-memory topic fits its own length");
-            *names_of_none.get_or_insert_default(row.payload) += 1;
-            if row.expiry.is_some() {
-                expiring_publications += 1;
+            let own = (!row.retain).then(|| shared.remove(&row.payload)).flatten();
+            let number = own.as_ref().map_or(0, |own| own.number);
+            let mut message = Message::new(
+                id,
+                (row.operation, row.payload),
+                row.source,
+                topic,
+                (row.qos, row.retain),
+                Revision::new(number),
+            );
+            message.content = own.map_or(Content::Apart, |own| own.content);
+            message.set_expiry(row.expiry);
+            message.set_properties(row.properties.clone());
+            if let Some(version) = row.retained_version {
+                message.set_retained_version(id, version);
             }
+            expiring_publications += usize::from(row.expiry.is_some());
             publication_order.insert(id);
-            publications.insert(
-                id,
-                VPublication {
-                    expiry: row.expiry.map(Box::new),
-                    properties: row.properties.clone(),
-                    source: row.source,
-                    topic,
-                    qos: row.qos,
-                    retain: row.retain,
-                    names: Names::of(id, row.operation, row.payload, row.retained_version),
-                    deliveries: Deliveries::default(),
-                },
-            );
+            messages.insert(id, message);
             Ok(())
         })?;
-        let mut payloads = ScopedSharedMap::new();
-        contents(&mut |number, id, bytes, references| {
-            payloads.insert(
-                id,
-                VPayload {
-                    number,
-                    bytes,
-                    references,
-                    publications: names_of_none.remove(&id).unwrap_or(0),
-                },
-            );
-            Ok(())
-        })?;
-        let mut obligations = Obligations::default();
         let mut obligations_by_target: SegmentedMap<SessionId, SessionObligations> =
             SegmentedMap::with_limit(meta.limits.max_sessions);
-        let mut deliveries_of_none: BTreeMap<PublicationId, Deliveries> = BTreeMap::new();
-        state.obligations(|delivery, row| {
+        state.obligations(|id, row| {
+            let message = messages.get_mut(&id.publication);
+            let message = message.ok_or(OpenError::Corrupt)?;
+            if message.count() == 0 {
+                message.set_order_rev(id.publication, row.order_rev);
+            }
+            let stage = match row.phase {
+                ObligationPhase::Pending => Stage::from(row.qos),
+                ObligationPhase::AwaitPubcomp => Stage::AwaitPubcomp,
+            };
+            let target = sessions.place(&row.target).ok_or(OpenError::Corrupt)?;
+            let delivery = Delivery {
+                target,
+                packet_id: None,
+                stage,
+                retain: row.retain,
+            };
+            let session = sessions.at(target).expect("its place");
+            if message.obligation(&delivery, session) != *row {
+                return Err(OpenError::Corrupt);
+            }
+            message.add_delivery(id.index, delivery);
             obligations_by_target
                 .get_or_insert_default(row.target)
-                .insert(row.place(delivery));
-            publication_order.insert(delivery.publication);
-            let deliveries = match publications.get_mut(&delivery.publication) {
-                Some(row) => &mut row.deliveries,
-                None => deliveries_of_none.entry(delivery.publication).or_default(),
-            };
-            deliveries.insert(delivery.index);
-            obligations.insert(delivery, *row);
+                .insert(row.place(id));
             Ok(())
         })?;
+        // A content in the row of its message is held by its deliveries.
+        if messages.iter().any(|(_, message)| {
+            !message.retain && matches!(message.content, Content::Apart) != (message.count() == 0)
+        }) {
+            return Err(OpenError::Corrupt);
+        }
         let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
-        state.outbound(|delivery, row| {
+        let mut claims = Claims::new();
+        state.outbound(|id, row| {
+            let message = messages.get_mut(&id.publication);
+            let message = message.ok_or(OpenError::Corrupt)?;
+            let of_message = message.operation(id.publication) == row.claim;
+            let delivery = message.delivery_mut(id.index).ok_or(OpenError::Corrupt)?;
+            let session = sessions.get(&row.target).ok_or(OpenError::Corrupt)?;
+            if sessions.place(&row.target) != Some(delivery.target)
+                || session.revision != row.target_revision
+            {
+                return Err(OpenError::Corrupt);
+            }
+            delivery.packet_id = Some(row.packet_id);
+            if !of_message {
+                claims.insert(id, row.claim);
+            }
             outbound_by_target_pi.insert((row.target, row.packet_id));
-            obligations.set_claim(delivery, *row);
             Ok(())
         })?;
         let mut inbound = OrderedMap::default();
@@ -1037,7 +839,7 @@ impl VolatileStore {
         })?;
         let mut retained = RetainedTrie::default();
         state.retained(|topic, row| {
-            let of = publications.get(&row.publication);
+            let of = messages.get(&row.publication);
             match of.map(|of| &of.topic) {
                 Some(shared) if shared.as_slice() == topic => {
                     retained.insert_shared(shared.clone(), row.clone());
@@ -1073,23 +875,20 @@ impl VolatileStore {
             retained: retained.into(),
             streams: streams.into(),
             wills: wills.into(),
-            publications: publications.into(),
-            payloads: payloads.into(),
-            obligations: obligations.into(),
+            messages: messages.into(),
+            shared: shared.into(),
+            claims,
             inbound: inbound.into(),
-            inline_live: ScopedSharedMap::new(),
             leaving: Vec::new(),
             filed: None,
             active_sessions,
             active_by_client,
             total_routes,
             routes_by_session,
-            obligations_by_target,
-            deliveries_of_none,
+            obligations_by_target: obligations_by_target.into(),
             publication_order,
             inbound_by_pub,
             outbound_by_target_pi,
-            names_of_none,
             hot_witness: None,
             witnesses,
             open_receipts,
@@ -1100,7 +899,6 @@ impl VolatileStore {
             hot_max_payload_seq: 0,
             validated: false,
             durability: Durability::Available,
-            paths: AdmissionPaths::default(),
             inline_replays: InlineBounds::default(),
             access: ReplayAccess::default(),
             owners: Owners::default(),
@@ -1333,27 +1131,6 @@ impl VolatileStore {
         {
             return Ok(false);
         }
-        // Inline rows only hold identities of the hot scope; an identity of
-        // another scope cannot meet them. The checks below read publications
-        // in [first, last] and the incoming payload only, so only the inline
-        // rows holding one of those move to the general tables.
-        if !self.inline_live.is_empty() {
-            let hot = self.hot_scope;
-            let in_hot = |scope: (StoreIncarnation, RunEpoch, LogicalOwnerId)| hot == Some(scope);
-            let pub_scope = |id: PublicationId| (id.incarnation(), id.epoch(), id.owner());
-            if pub_scope(incoming.first) != pub_scope(incoming.last) {
-                self.spill_inline_live();
-            } else if in_hot(pub_scope(incoming.first))
-                || incoming
-                    .payload
-                    .is_some_and(|p| in_hot((p.incarnation(), p.epoch(), p.owner())))
-            {
-                let (first, last, payload) = (incoming.first, incoming.last, incoming.payload);
-                self.spill_inline_where(|publication, row| {
-                    (publication >= first && publication <= last) || payload == Some(row.payload_id)
-                });
-            }
-        }
         let operation = recipe.operation();
         let origin = ReceiptOrigin::of(operation);
         if self.frontier_of(origin).is_some_and(|c| {
@@ -1364,19 +1141,15 @@ impl VolatileStore {
         }) {
             return Ok(true);
         }
+        // The payload is of the operation of a publication, whose receipt or
+        // the frontier of its origin says it was used.
         let pub_used = if incoming.first == incoming.last {
-            self.publications.contains_key(&incoming.first)
+            self.messages.contains_key(&incoming.first)
         } else {
-            self.publication_order
-                .from(Some(incoming.first))
-                .take_while(|id| *id <= incoming.last)
-                .any(|id| self.publications.contains_key(&id))
+            (self.publication_order.from(Some(incoming.first)).next())
+                .is_some_and(|id| id <= incoming.last)
         };
-        if pub_used
-            || incoming.payload.is_some_and(|p| {
-                self.payloads.contains_key(&p) || self.names_of_none.contains_key(&p)
-            })
-        {
+        if pub_used {
             return Ok(true);
         }
         if !self.validated {
@@ -1488,68 +1261,31 @@ impl VolatileStore {
         Applied::rejection_recorded(reason)
     }
 
+    /// The message `id` leaves unless a delivery, an exchange or a retained
+    /// value refers to it.
     #[inline]
-    fn discard_completed_publication_known(
-        &mut self,
-        publication: PublicationId,
-        no_more_obligations: bool,
-    ) {
-        let has_inbound =
-            !self.inbound_by_pub.is_empty() && self.inbound_by_pub.contains_key(&publication);
-        let has_obligation = !no_more_obligations && self.has_deliveries(&publication);
-        let has_retained = !self.retained.is_empty() && self.is_retained(publication);
-        if !has_inbound
-            && !has_obligation
-            && !has_retained
-            && let Some(removed) = self.remove_publication(&publication)
+    fn discard_completed_publication(&mut self, id: PublicationId) {
+        let Some(message) = self.messages.get(&id) else {
+            return;
+        };
+        if message.count() != 0
+            || (!self.inbound_by_pub.is_empty() && self.inbound_by_pub.contains_key(&id))
+            || self.is_retained(id)
         {
-            self.unname_payload(removed.payload(publication));
+            return;
         }
+        self.accounts.publication_bytes -= message.own_bytes();
+        self.expiring_publications -= usize::from(message.expiry().is_some());
+        self.publication_order.remove(id);
+        self.messages.change(&id).remove(&id);
     }
 
     /// Whether the stored message `id` is the retained one of its topic.
     pub(crate) fn is_retained(&self, id: PublicationId) -> bool {
-        let message = self.publications.get(&id).filter(|message| message.retain);
+        let message = self.messages.get(&id).filter(|message| message.retain);
         message
             .and_then(|message| self.retained.get(message.topic.as_slice()))
             .is_some_and(|retained| retained.publication == id)
-    }
-
-    fn discard_completed_publication(&mut self, publication: PublicationId) {
-        self.discard_completed_publication_known(publication, false);
-    }
-
-    /// Takes `delivery` out of the live deliveries of its publication,
-    /// returning `true` when none remains.
-    #[inline]
-    fn end_delivery_of_pub(&mut self, delivery: DeliveryId) -> bool {
-        let id = delivery.publication;
-        if let Some(row) = self.publications.unwritten().get_mut(&id) {
-            row.deliveries.remove(delivery.index);
-            return row.deliveries.is_empty();
-        }
-        let Some(deliveries) = self.deliveries_of_none.get_mut(&id) else {
-            return true;
-        };
-        deliveries.remove(delivery.index);
-        let none = deliveries.is_empty();
-        if none {
-            self.deliveries_of_none.remove(&id);
-        }
-        none
-    }
-
-    /// The live deliveries of `publication`, whether it has a row or not.
-    pub(crate) fn live_deliveries(&self, publication: &PublicationId) -> Option<&Deliveries> {
-        match self.publications.get(publication) {
-            Some(row) => Some(&row.deliveries),
-            None => self.deliveries_of_none.get(publication),
-        }
-    }
-
-    fn has_deliveries(&self, publication: &PublicationId) -> bool {
-        let live = self.live_deliveries(publication);
-        live.is_some_and(|deliveries| !deliveries.is_empty())
     }
 
     fn dec_inbound_pub(&mut self, publication: PublicationId) {
@@ -1563,93 +1299,86 @@ impl VolatileStore {
 
     fn release_retained_in_place(&mut self, topic: &SharedBytes) {
         if let Some(old) = self.retained.change(topic).remove(topic.as_slice()) {
-            let publication = self
-                .publications
-                .get(&old.publication)
-                .expect("validated retained publication");
-            let payload_id = publication.payload(old.publication);
-            let own_bytes = publication.own_bytes();
-            let (payload_len, free_payload) = self.leave_payload(&payload_id);
+            let id = old.publication;
+            let message = self.messages.get(&id).expect("validated retained message");
+            let held = message.held(id, &self.shared).expect("its content");
+            let bytes = held.content.len() as u64 + message.own_bytes();
             self.accounts = (self.accounts)
-                .released(old.accounts(payload_len + own_bytes))
+                .released(old.accounts(bytes))
                 .expect("counted retained message");
-            self.release_reference(payload_len, free_payload);
-            self.discard_completed_publication(old.publication);
-            if free_payload {
-                self.remove_payload(payload_id);
-            }
+            self.leave_content(id);
+            self.discard_completed_publication(id);
         }
     }
 
-    /// One of those who hold `payload` leaves it. Its length, and whether
-    /// nobody holds it any more.
+    /// One of those who hold the content of the message `id` leaves it, a
+    /// delivery that has ended or the retained value. The last one takes it
+    /// from the memory and from the account.
     #[inline]
-    fn leave_payload(&mut self, payload: &PayloadId) -> (u64, bool) {
-        let payloads = self.payloads.unwritten();
-        let row = payloads.get_mut(payload).expect("preflighted payload");
-        row.references -= 1;
-        let left = (row.bytes.len() as u64, row.references == 0);
-        let number = row.number;
-        self.payloads.touch(&number);
-        left
-    }
-
-    /// One of those who hold a payload of `length` bytes leaves it; the
-    /// `last` one takes it from the account too.
-    #[inline]
-    fn release_reference(&mut self, length: u64, last: bool) {
+    fn leave_content(&mut self, id: PublicationId) {
+        let message = self.messages.unwritten().get_mut(&id);
+        let message = message.expect("preflighted message");
+        let (number, length, holders) = if let Some(own) = message.own_content() {
+            let left = (own.number, own.content.len(), own.holders);
+            if left.2 == 0 {
+                message.content = Content::Apart;
+            }
+            left
+        } else {
+            let payload = message.payload(id);
+            let shared = self.shared.unwritten();
+            let row = shared.get_mut(&payload).expect("preflighted content");
+            row.holders -= 1;
+            let left = (row.number, row.content.len(), row.holders);
+            if left.2 == 0 {
+                shared.remove(&payload);
+            }
+            left
+        };
+        self.shared.touch(&number);
         self.accounts.references = References::new(self.accounts.references.get() - 1);
-        if last {
+        if holders == 0 {
             self.accounts.payloads -= 1;
             self.accounts.payload_bytes =
-                PayloadBytes::new(self.accounts.payload_bytes.get() - length);
+                PayloadBytes::new(self.accounts.payload_bytes.get() - length as u64);
         }
     }
 
-    fn end_obligation_in_place(&mut self, delivery: DeliveryId) {
-        let (record, claim) = self
-            .obligations
-            .change(&delivery)
-            .remove(&delivery)
-            .expect("preflighted obligation");
-        if let Some(set) = self.obligations_by_target.get_mut(&record.target) {
-            set.remove(&record.place(delivery));
+    /// `id` is no longer live. Its claim goes with it, and its message if
+    /// nothing else refers to it.
+    #[inline]
+    fn end_delivery(&mut self, id: DeliveryId) {
+        let message = self.messages.unwritten().get_mut(&id.publication);
+        let message = message.expect("preflighted message");
+        let ended = message.end_delivery(id.index);
+        let ended = ended.expect("preflighted delivery");
+        let place = WorkCursor {
+            order_rev: message.order_rev,
+            delivery: id,
+        };
+        let (session, _) = self.sessions.at(ended.target).expect("its session");
+        if let Some(work) = self.obligations_by_target.change(&id).get_mut(session) {
+            work.remove(&place);
         }
-        let no_more_obligations = self.end_delivery_of_pub(delivery);
-        if let Some(claim) = claim {
-            self.outbound_by_target_pi
-                .remove(&(claim.target, claim.packet_id));
+        if let Some(packet_id) = ended.packet_id {
+            self.claims.remove(&id);
+            self.outbound_by_target_pi.remove(&(*session, packet_id));
             self.accounts.exchange_slots =
                 ExchangeSlots::new(self.accounts.exchange_slots.get() - 1);
         }
-        let payload_id = self
-            .publications
-            .get(&delivery.publication)
-            .expect("preflighted publication")
-            .payload(delivery.publication);
-        let (length, free_payload) = self.leave_payload(&payload_id);
-        self.release_reference(length, free_payload);
-        if no_more_obligations {
-            self.discard_completed_publication_known(delivery.publication, true);
-        }
-        if free_payload {
-            self.remove_payload(payload_id);
-        }
+        self.leave_content(id.publication);
+        self.discard_completed_publication(id.publication);
     }
 
     fn preflight_end_obligation(&self, delivery: DeliveryId) -> Result<(), AdminRefused> {
         let broken = AdminRefused::Inconsistent;
-        let (_, claim) = self.obligations.with_claim(&delivery).ok_or(broken)?;
-        let payload_id = self
-            .publications
-            .get(&delivery.publication)
-            .ok_or(broken)?
-            .payload(delivery.publication);
-        let payload = self.payloads.get(&payload_id).ok_or(broken)?;
-        let next_refs = payload.references.checked_sub(1).ok_or(broken)?;
-        let length = u64::try_from(payload.bytes.len()).map_err(|_| broken)?;
+        let (message, row) = self.delivery(&delivery).ok_or(broken)?;
+        let held = message.held(delivery.publication, &self.shared);
+        let held = held.ok_or(broken)?;
+        let next_refs = held.holders.checked_sub(1).ok_or(broken)?;
+        let length = held.content.len() as u64;
         let holds = Accounts {
-            exchange_slots: ExchangeSlots::new(u64::from(claim.is_some())),
+            exchange_slots: ExchangeSlots::new(u64::from(row.packet_id.is_some())),
             ..delivery_holds(length, next_refs == 0)
         };
         self.accounts.released(holds).map(drop).ok_or(broken)
@@ -1701,7 +1430,8 @@ impl VolatileStore {
         // Check aggregate decrements don't underflow.
         let mut ex_sub = markers as u64;
         let mut ref_sub = 0u64;
-        let mut payload_drops: BTreeMap<PayloadId, u64> = BTreeMap::new();
+        // The holders each content loses, and those it has.
+        let mut payload_drops: BTreeMap<PayloadId, (u64, HeldContent<'_>)> = BTreeMap::new();
         // The holders each publication loses: exchanges and deliveries.
         let mut left: BTreeMap<PublicationId, (u32, usize)> = BTreeMap::new();
         for key in &marker_keys {
@@ -1709,29 +1439,26 @@ impl VolatileStore {
             left.entry(marker.publication).or_default().0 += 1;
         }
         for delivery in &delivery_keys {
-            let (_, claim) = self.obligations.with_claim(delivery).ok_or(broken)?;
-            if claim.is_some() {
+            let (message, row) = self.delivery(delivery).ok_or(broken)?;
+            if row.packet_id.is_some() {
                 ex_sub = ex_sub.checked_add(1).ok_or(broken)?;
             }
             ref_sub = ref_sub.checked_add(1).ok_or(broken)?;
             left.entry(delivery.publication).or_default().1 += 1;
-            let pid = self
-                .publications
-                .get(&delivery.publication)
-                .ok_or(broken)?
-                .payload(delivery.publication);
-            *payload_drops.entry(pid).or_insert(0) += 1;
+            let id = delivery.publication;
+            let held = message.held(id, &self.shared).ok_or(broken)?;
+            let drops = payload_drops.entry(message.payload(id));
+            drops.or_insert((0, held)).0 += 1;
         }
         let (mut payloads_sub, mut bytes_sub) = (0u64, 0u64);
-        for (pid, drops) in payload_drops {
-            let payload = self.payloads.get(&pid).ok_or(broken)?;
-            if payload.references < drops {
+        for (drops, held) in payload_drops.into_values() {
+            if held.holders < drops {
                 return Err(broken);
             }
-            if payload.references == drops {
+            if held.holders == drops {
                 payloads_sub += 1;
                 bytes_sub = bytes_sub
-                    .checked_add(payload.bytes.len() as u64)
+                    .checked_add(held.content.len() as u64)
                     .ok_or(broken)?;
             }
         }
@@ -1739,9 +1466,9 @@ impl VolatileStore {
         let mut own_sub = self.streams.own_bytes(session);
         for (id, (markers, deliveries)) in left {
             let exchanges = self.inbound_by_pub.get(&id).copied().unwrap_or(0);
-            let obligations = self.live_deliveries(&id).map_or(0, Deliveries::len);
-            if markers == exchanges && deliveries == obligations && !self.is_retained(id) {
-                own_sub += self.publications.get(&id).ok_or(broken)?.own_bytes();
+            let message = self.messages.get(&id).ok_or(broken)?;
+            if markers == exchanges && deliveries == message.count() && !self.is_retained(id) {
+                own_sub += message.own_bytes();
             }
         }
         let holds = Accounts {
@@ -1801,9 +1528,9 @@ impl VolatileStore {
             self.discard_completed_publication(marker.publication);
         }
         for delivery in delivery_keys {
-            self.end_obligation_in_place(delivery);
+            self.end_delivery(delivery);
         }
-        self.obligations_by_target.remove(&session);
+        self.obligations_by_target.unwritten().remove(&session);
         for filter in self.streams.filters_of(session) {
             self.streams.touch(&(session, filter));
         }
@@ -1933,32 +1660,7 @@ impl VolatileStore {
         }
         let strictly_fresh =
             self.is_strictly_fresh_in_hot_scope(admit.publication, Some(admit.payload.id));
-        // The guards below read the general tables for identities that are
-        // not strictly fresh or deliveries of another publication: this
-        // admission's publication and payload, and each target's delivery
-        // and its claim (obligations). Only the inline rows holding one of those
-        // move to the general tables; another owner's admission or a
-        // non-fresh retry leaves the other rows inline.
-        if !self.inline_live.is_empty()
-            && (!strictly_fresh
-                || listed
-                    .iter()
-                    .any(|target| target.delivery.publication != admit.publication))
-        {
-            let (own, payload) = (admit.publication, admit.payload.id);
-            self.spill_inline_where(|publication, row| {
-                publication == own
-                    || row.payload_id == payload
-                    || listed
-                        .iter()
-                        .any(|target| target.delivery.publication == publication)
-            });
-        }
-        if !strictly_fresh
-            && (self.publications.contains_key(&admit.publication)
-                || self.payloads.contains_key(&admit.payload.id)
-                || self.names_of_none.contains_key(&admit.payload.id))
-        {
+        if !strictly_fresh && self.messages.contains_key(&admit.publication) {
             return Err(failed);
         }
         // What the admission replaces leaves first: the Will it publishes,
@@ -1996,18 +1698,15 @@ impl VolatileStore {
             }
             let existing = self.retained.get(admit.topic.as_slice());
             if let Some(old) = existing {
-                let old_pub = self.publications.get(&old.publication).ok_or(failed)?;
-                let old_payload = old_pub.payload(old.publication);
-                let old_payload = self.payloads.get(&old_payload).ok_or(failed)?;
-                if old_payload.references == 0 {
+                let old_pub = self.messages.get(&old.publication).ok_or(failed)?;
+                let held = old_pub.held(old.publication, &self.shared).ok_or(failed)?;
+                if held.holders == 0 {
                     return Err(failed);
                 }
-                let (length, own_bytes) = (old_payload.bytes.len() as u64, old_pub.own_bytes());
-                let mut old_message = delivery_holds(length, old_payload.references == 1);
+                let (length, own_bytes) = (held.content.len() as u64, old_pub.own_bytes());
+                let mut old_message = delivery_holds(length, held.holders == 1);
                 // Its deliveries, or its exchange, may keep the publication.
-                if old_pub.deliveries.is_empty()
-                    && !self.inbound_by_pub.contains_key(&old.publication)
-                {
+                if old_pub.count() == 0 && !self.inbound_by_pub.contains_key(&old.publication) {
                     old_message.publication_bytes = own_bytes;
                 }
                 release_old_retained = true;
@@ -2030,12 +1729,6 @@ impl VolatileStore {
         for (target, _) in targets.iter(admit.publication) {
             self.active_session(target.session, target.session_revision)
                 .map_err(CommitErr::Refused)?;
-            if !expired
-                && !(strictly_fresh && target.delivery.publication == admit.publication)
-                && self.obligations.contains_key(&target.delivery)
-            {
-                return Err(failed);
-            }
         }
         if !expired && listed.len() > 1 {
             if listed.len() <= 8 {
@@ -2068,8 +1761,6 @@ impl VolatileStore {
                 prev_index = Some(claim.target_index);
                 let target = listed.get(usize::from(claim.target_index)).ok_or(failed)?;
                 if target.effective_qos == Qos::AtMostOnce
-                    || (!(strictly_fresh && target.delivery.publication == admit.publication)
-                        && self.obligations.is_claimed(&target.delivery))
                     || self
                         .outbound_by_target_pi
                         .contains(&(target.session, claim.packet_id))
@@ -2139,146 +1830,67 @@ impl VolatileStore {
         });
         let _next_rev = self.next_revision()?;
 
-        // The one-to-one QoS 1 inline claim is held as one row.
-        let compact = strictly_fresh
-            && !expired
-            && listed.len() == 1
-            && inline_claims.len() == 1
-            && admit.qos == Qos::AtLeastOnce
-            && !admit.retain
-            && !admit.retained
-            && admit.expiry.is_none()
-            && admit.properties.is_none()
-            && admit.will_source.is_none()
-            && remove_will.is_none()
-            && inbound_slot.is_none()
-            && !release_old_retained
-            && reference_count == 1
-            && inline_claims[0].target_index == 0
-            && listed[0].delivery
-                == DeliveryId {
-                    publication: admit.publication,
-                    index: 0,
-                }
-            && listed[0].effective_qos == Qos::AtLeastOnce
-            && listed[0].cause == DeliveryCause::LiveExact;
-        if compact {
-            // --- Infallible mutation phase (inline row) ---
-            let target = &listed[0];
-            let packet_id = inline_claims[0].packet_id;
-            self.note_identities(admit.publication, admit.payload.id);
-            self.paths.compact += 1;
-            let order_rev = self.commit_revision();
-            self.publications.touch(&admit.publication);
-            self.payloads.touch(&order_rev.get());
-            self.obligations.touch(&target.delivery);
-            self.inline_live.insert(
-                admit.publication,
-                InlineLive {
-                    operation,
-                    payload_id: admit.payload.id,
-                    source: admit.source_session,
-                    target: target.session,
-                    target_revision: target.session_revision,
-                    packet_id,
-                    order_rev,
-                    topic: admit.topic.clone(),
-                    payload: Content::Held(payload.take().expect("preflighted payload")),
-                },
-            );
-            self.obligations_by_target
-                .get_or_insert_default(target.session)
-                .insert(WorkCursor {
-                    order_rev,
-                    delivery: target.delivery,
-                });
-            self.outbound_by_target_pi
-                .insert((target.session, packet_id));
-            self.accounts = final_accounts;
-            return Ok(match admit.inbound {
-                Some((_, exchange)) => CommitFacts::PublicationAdmitted {
-                    publication: admit.publication,
-                    exchange,
-                },
-                None => CommitFacts::RetainedQos0Stored {
-                    publication: admit.publication,
-                },
-            });
-        }
-
         // --- Infallible mutation phase ---
         if release_old_retained {
             self.release_retained_in_place(admit.topic);
         }
         if kept {
-            self.insert_publication(
+            let order_rev = self.commit_revision();
+            let mut message = Message::new(
                 admit.publication,
-                VPublication {
-                    expiry: admit.expiry.map(Box::new),
-                    properties: admit.properties.cloned(),
-                    source: admit.source_session,
-                    topic: admit.topic.clone(),
-                    qos: admit.qos,
-                    retain: admit.retain,
-                    names: Names::of(admit.publication, operation, admit.payload.id, None),
-                    deliveries: if expired {
-                        Deliveries::default()
-                    } else {
-                        let live = targets.iter(admit.publication);
-                        live.map(|(target, _)| target.delivery.index).collect()
-                    },
-                },
+                (operation, admit.payload.id),
+                admit.source_session,
+                admit.topic.clone(),
+                (admit.qos, admit.retain),
+                order_rev,
             );
+            message.set_expiry(admit.expiry);
+            message.set_properties(admit.properties.cloned());
+            if reference_count > 0 {
+                let number = order_rev.get();
+                let content = Content::Held(payload.take().expect("preflighted payload"));
+                self.shared.touch(&number);
+                if admit.retain {
+                    let row = SharedContent {
+                        number,
+                        content,
+                        holders: reference_count,
+                    };
+                    self.shared.unwritten().insert(admit.payload.id, row);
+                } else {
+                    message.content = content;
+                }
+            }
+            let mut claims = inline_claims.iter().peekable();
+            let targets = (!expired).then(|| targets.iter(admit.publication));
+            for (at, (target, retain)) in targets.into_iter().flatten().enumerate() {
+                let claim = claims.next_if(|claim| usize::from(claim.target_index) == at);
+                let packet_id = claim.map(|claim| claim.packet_id);
+                let place = self.sessions.place(&target.session);
+                message.add_delivery(
+                    target.delivery.index,
+                    Delivery {
+                        target: place.expect("an active session"),
+                        packet_id,
+                        stage: target.effective_qos.into(),
+                        retain,
+                    },
+                );
+                self.obligations_by_target
+                    .change(&target.delivery)
+                    .get_or_insert_default(target.session)
+                    .insert(WorkCursor {
+                        order_rev,
+                        delivery: target.delivery,
+                    });
+                if let Some(packet_id) = packet_id {
+                    self.outbound_by_target_pi
+                        .insert((target.session, packet_id));
+                }
+            }
+            self.insert_message(admit.publication, message);
         } else {
             self.note_identities(admit.publication, admit.payload.id);
-        }
-        if reference_count > 0 {
-            let owned_bytes = payload.take().expect("preflighted payload");
-            let number = self.commit_revision().get();
-            self.payloads.change(&number).insert(
-                admit.payload.id,
-                VPayload {
-                    number,
-                    bytes: Content::Held(owned_bytes),
-                    references: reference_count,
-                    publications: 1,
-                },
-            );
-        } else if kept {
-            self.name_payload(admit.payload.id);
-        }
-        if !expired {
-            let order_rev = self.commit_revision();
-            for (target, retain) in targets.iter(admit.publication) {
-                let obligation = ObligationRecord {
-                    retain,
-                    target: target.session,
-                    target_revision: target.session_revision,
-                    qos: target.effective_qos,
-                    cause: target.cause,
-                    phase: ObligationPhase::Pending,
-                    order_rev,
-                };
-                let obligations = self.obligations.change(&target.delivery);
-                obligations.insert(target.delivery, obligation);
-                self.obligations_by_target
-                    .get_or_insert_default(target.session)
-                    .insert(obligation.place(target.delivery));
-            }
-        }
-        for claim in inline_claims {
-            let target = &listed[usize::from(claim.target_index)];
-            self.obligations.change(&target.delivery).set_claim(
-                target.delivery,
-                OutboundRecord {
-                    target: target.session,
-                    target_revision: target.session_revision,
-                    packet_id: claim.packet_id,
-                    claim: operation,
-                },
-            );
-            self.outbound_by_target_pi
-                .insert((target.session, claim.packet_id));
         }
         if let Some((slot, exchange, digest)) = inbound_slot {
             self.inbound.change(&slot).insert(
@@ -2522,11 +2134,11 @@ impl VolatileStore {
         if self.purging
             && let Some(policy) = self.access.0.as_deref()
             && let Some(target) = self.sessions.get(&target)
-            && let Some(publication) = self.publications.get(&delivery.publication)
+            && let Some(message) = self.messages.get(&delivery.publication)
             && !policy.can_read(
                 target.owner.as_ref().map(SharedBytes::as_slice),
                 target.client_id.as_slice(),
-                publication.topic.as_slice(),
+                message.topic.as_slice(),
             )
         {
             return Err(RejectReason::Fenced);
@@ -2537,8 +2149,7 @@ impl VolatileStore {
     /// Whether the fence of a purge refuses `recipe`, a command not settled
     /// yet, and nothing before it does. The log asks before it writes:
     /// recovery knows neither the purge nor the policy, and would execute
-    /// the command. The inline rows are claimed already, and the tables
-    /// read here know them.
+    /// the command.
     pub(crate) fn fenced_by_purge(&self, recipe: &Recipe) -> bool {
         let checked = match recipe {
             Recipe::ClaimDelivery(claim) if self.purging => self.check_claim(claim),
@@ -2563,7 +2174,7 @@ impl VolatileStore {
         };
         self.purging
             && (self.sessions.get(&target).is_none()
-                || !self.publications.contains_key(&delivery.publication)
+                || !self.messages.contains_key(&delivery.publication)
                 || self.unfenced(target, delivery).is_err())
     }
 
@@ -2571,13 +2182,10 @@ impl VolatileStore {
     fn check_claim(&self, command: &ClaimDelivery) -> Result<(), RejectReason> {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(command.target, command.target_revision)?;
-        let held = self.obligations.with_claim(&command.delivery);
-        let (record, claim) = held.ok_or(failed)?;
-        if record.target != command.target
-            || record.target_revision != command.target_revision
-            || record.qos == Qos::AtMostOnce
-            || record.phase != ObligationPhase::Pending
-            || claim.is_some()
+        let (_, row) = self.delivery(&command.delivery).ok_or(failed)?;
+        if self.sessions.place(&command.target) != Some(row.target)
+            || matches!(row.stage, Stage::AtMostOnce | Stage::AwaitPubcomp)
+            || row.packet_id.is_some()
             || self
                 .outbound_by_target_pi
                 .contains(&(command.target, command.packet_id))
@@ -2591,15 +2199,13 @@ impl VolatileStore {
     fn check_consume(&self, command: &ConsumeDelivery) -> Result<(), RejectReason> {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(command.target, command.target_revision)?;
-        let held = self.obligations.with_claim(&command.delivery);
-        let (record, claim) = held.ok_or(failed)?;
-        if record.target != command.target
-            || record.target_revision != command.target_revision
-            || record.phase != ObligationPhase::Pending
-            || (record.qos != Qos::AtMostOnce
+        let (_, row) = self.delivery(&command.delivery).ok_or(failed)?;
+        if self.sessions.place(&command.target) != Some(row.target)
+            || row.stage == Stage::AwaitPubcomp
+            || (row.stage != Stage::AtMostOnce
                 && self.sessions.get(&command.target).ok_or(failed)?.expiry
                     != SessionExpiry::OnDisconnect)
-            || claim.is_some()
+            || row.packet_id.is_some()
         {
             return Err(failed);
         }
@@ -2621,15 +2227,13 @@ impl VolatileStore {
         let _next_rev = self.next_revision()?;
 
         self.accounts = next_accounts;
-        self.obligations.change(&command.delivery).set_claim(
-            command.delivery,
-            OutboundRecord {
-                target: command.target,
-                target_revision: command.target_revision,
-                packet_id: command.packet_id,
-                claim: command.operation,
-            },
-        );
+        self.obligations_by_target.touch(&command.delivery);
+        (self.messages.unwritten())
+            .get_mut(&command.delivery.publication)
+            .and_then(|message| message.delivery_mut(command.delivery.index))
+            .expect("checked delivery")
+            .packet_id = Some(command.packet_id);
+        self.claims.insert(command.delivery, command.operation);
         self.outbound_by_target_pi
             .insert((command.target, command.packet_id));
         Ok(CommitFacts::DeliveryClaimed {
@@ -2640,120 +2244,39 @@ impl VolatileStore {
         })
     }
 
-    /// Finishes the inline row of `command`'s delivery in place when every
-    /// guard of the general finish holds; otherwise moves the row to the
-    /// general tables (where the general finish answers) and returns `None`.
-    #[inline]
-    fn finish_inline(&mut self, command: &FinishDelivery) -> Option<CommitFacts> {
-        let row = self.inline_live.get(&command.delivery.publication)?;
-        let accounts = if row.target == command.target
-            && row.target_revision == command.target_revision
-            && row.packet_id == command.packet_id
-            && row.operation == command.claim
-            && self.next_revision().is_ok()
-        {
-            self.accounts
-                .released(Accounts {
-                    exchange_slots: ExchangeSlots::new(1),
-                    publication_bytes: publication_bytes(row.topic.as_slice(), None),
-                    ..delivery_holds(row.payload.len() as u64, true)
-                })
-                .and_then(|left| self.charged(left, Accounts::RECEIPT).ok())
-        } else {
-            None
-        };
-        let Some(accounts) = accounts else {
-            self.spill_inline_one(&command.delivery.publication);
-            return None;
-        };
-        // --- Infallible mutation phase (inline row) ---
-        let row = self
-            .inline_live
-            .remove(&command.delivery.publication)
-            .expect("checked inline row");
-        self.publications.touch(&command.delivery.publication);
-        self.payloads.touch(&row.order_rev.get());
-        self.obligations.touch(&command.delivery);
-        if let Some(set) = self.obligations_by_target.get_mut(&row.target) {
-            set.remove(&WorkCursor {
-                order_rev: row.order_rev,
-                delivery: command.delivery,
-            });
-        }
-        self.outbound_by_target_pi
-            .remove(&(command.target, command.packet_id));
-        self.accounts = accounts;
-        Some(CommitFacts::DeliveryFinished {
-            delivery: command.delivery,
-            target: command.target,
-            packet_id: command.packet_id,
-            claim: command.claim,
-        })
-    }
-
-    /// The delivery of `command`, if the claim that sent it is the one named.
-    fn claimed_by(&self, command: &FinishDelivery) -> Option<&ObligationRecord> {
-        let (record, claim) = self.obligations.with_claim(&command.delivery)?;
-        let named = OutboundRecord {
-            target: command.target,
-            target_revision: command.target_revision,
-            packet_id: command.packet_id,
-            claim: command.claim,
-        };
-        (claim == Some(named)).then_some(record)
+    /// The delivery of `command` and its message, if the claim that sent it is
+    /// the one named.
+    fn claimed_by(&self, command: &FinishDelivery) -> Option<(&Message, &Delivery)> {
+        let (message, row) = self.delivery(&command.delivery)?;
+        let named = self.sessions.place(&command.target) == Some(row.target)
+            && row.packet_id == Some(command.packet_id)
+            && message.claimant(command.delivery, &self.claims) == command.claim;
+        named.then_some((message, row))
     }
 
     fn exec_finish(&mut self, command: &FinishDelivery) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         self.active_session(command.target, command.target_revision)
             .map_err(CommitErr::Refused)?;
-        if command.delivery.index == 0
-            && !self.inline_live.is_empty()
-            && let Some(facts) = self.finish_inline(command)
-        {
-            return Ok(facts);
-        }
-        let obligation = *self.claimed_by(command).ok_or(failed)?;
-        let payload_id = self
-            .publications
-            .get(&command.delivery.publication)
-            .ok_or(failed)?
-            .payload(command.delivery.publication);
-        let payload = self.payloads.get(&payload_id).ok_or(failed)?;
-        let free_payload = payload.references.checked_sub(1).ok_or(failed)? == 0;
+        let (message, _) = self.claimed_by(command).ok_or(failed)?;
+        let held = message.held(command.delivery.publication, &self.shared);
+        let held = held.ok_or(failed)?;
+        let last = held.holders.checked_sub(1).ok_or(failed)? == 0;
         // The delivery leaves the account, then its receipt is charged.
         let left = self
             .accounts
             .released(Accounts {
                 exchange_slots: ExchangeSlots::new(1),
-                ..delivery_holds(payload.bytes.len() as u64, free_payload)
+                ..delivery_holds(held.content.len() as u64, last)
             })
             .ok_or(failed)?;
-        let next_accounts = self
-            .charged(left, Accounts::RECEIPT)
+        self.charged(left, Accounts::RECEIPT)
             .map_err(CommitErr::Refused)?;
         let _next_rev = self.next_revision()?;
 
-        // --- Infallible single-pass mutation ---
-        self.obligations
-            .change(&command.delivery)
-            .remove(&command.delivery);
-        if let Some(set) = self.obligations_by_target.get_mut(&obligation.target) {
-            set.remove(&obligation.place(command.delivery));
-        }
-        let no_more_obligations = self.end_delivery_of_pub(command.delivery);
-        self.outbound_by_target_pi
-            .remove(&(command.target, command.packet_id));
-        if !free_payload {
-            self.leave_payload(&payload_id);
-        }
-        self.accounts = next_accounts;
-        if no_more_obligations {
-            self.discard_completed_publication_known(command.delivery.publication, true);
-        }
-        if free_payload {
-            self.remove_payload(payload_id);
-        }
+        // --- Infallible mutation phase ---
+        self.end_delivery(command.delivery);
+        self.accounts.receipt_slots = ReceiptSlots::new(self.accounts.receipt_slots.get() + 1);
         Ok(CommitFacts::DeliveryFinished {
             delivery: command.delivery,
             target: command.target,
@@ -2766,8 +2289,8 @@ impl VolatileStore {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         self.active_session(command.target, command.target_revision)
             .map_err(CommitErr::Refused)?;
-        let record = self.claimed_by(command).ok_or(failed)?;
-        if record.qos != Qos::ExactlyOnce || record.phase != ObligationPhase::Pending {
+        let (_, row) = self.claimed_by(command).ok_or(failed)?;
+        if row.stage != Stage::ExactlyOnce {
             return Err(failed);
         }
         let next_accounts = self
@@ -2775,11 +2298,12 @@ impl VolatileStore {
             .map_err(CommitErr::Refused)?;
         let _next_rev = self.next_revision()?;
 
-        self.obligations
-            .change(&command.delivery)
-            .get_mut(&command.delivery)
+        self.obligations_by_target.touch(&command.delivery);
+        (self.messages.unwritten())
+            .get_mut(&command.delivery.publication)
+            .and_then(|message| message.delivery_mut(command.delivery.index))
             .expect("preflighted")
-            .phase = ObligationPhase::AwaitPubcomp;
+            .stage = Stage::AwaitPubcomp;
         self.accounts = next_accounts;
         Ok(CommitFacts::DeliveryPubrelReady {
             delivery: command.delivery,
@@ -2791,15 +2315,9 @@ impl VolatileStore {
 
     fn exec_expired(&mut self, command: &ExpireDelivery) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        let publication = self
-            .publications
-            .get(&command.finish.delivery.publication)
-            .ok_or(failed)?;
-        if self
-            .obligations
-            .get(&command.finish.delivery)
-            .is_none_or(|r| r.phase != ObligationPhase::Pending)
-            || publication.expiry() != Some(command.expiry)
+        let (message, row) = self.delivery(&command.finish.delivery).ok_or(failed)?;
+        if row.stage == Stage::AwaitPubcomp
+            || message.expiry() != Some(command.expiry)
             || command.expiry.state(command.observed) != ExpiryState::Expired
         {
             return Err(failed);
@@ -2823,7 +2341,7 @@ impl VolatileStore {
             .map_err(CommitErr::Refused)?;
         let _next_rev = self.next_revision()?;
 
-        self.end_obligation_in_place(command.delivery);
+        self.end_delivery(command.delivery);
         self.accounts.receipt_slots = ReceiptSlots::new(self.accounts.receipt_slots.get() + 1);
         Ok(CommitFacts::DeliveryConsumed {
             delivery: command.delivery,
@@ -3290,18 +2808,9 @@ impl VolatileStore {
             origin.owner,
             PublicationSeq::new(0),
         );
-        let zero_payload = PayloadId::new(
-            origin.incarnation,
-            origin.epoch,
-            origin.owner,
-            PayloadSeq::new(0),
-        );
         if self.operations.contains_key(&id(0))
             || self.fences.contains_key(&id(0))
-            || self.publications.contains_key(&zero_pub)
-            || self.inline_live.contains_key(&zero_pub)
-            // An inline row's payload is strictly fresh, never sequence 0.
-            || self.payloads.contains_key(&zero_payload)
+            || self.messages.contains_key(&zero_pub)
         {
             return Ok(false);
         }
@@ -3375,10 +2884,13 @@ impl VolatileStore {
                         .flatten()
                         .expect("guarded publication bounds");
                     let pid = bounds.payload.expect("guarded publication payload");
-                    let tables = self.tables();
-                    match tables.payload(&bounds.first, &pid) {
-                        Some(stored) if stored.bytes.len() == bytes.len() => {
-                            match self.bytes_of(pid, stored.number, &stored.bytes) {
+                    // Copies may hold the content of a message that has left.
+                    let message = self.messages.get(&bounds.first);
+                    let own = message.and_then(Message::own_content);
+                    let shared = || self.shared.get(&pid).map(SharedContent::held);
+                    match own.or_else(shared) {
+                        Some(held) if held.content.len() == bytes.len() => {
+                            match self.bytes_of(pid, held) {
                                 Ok(stored) => stored == *bytes,
                                 Err(error) => return Applied::unknown(UnknownCause::Read(error)),
                             }
@@ -3412,12 +2924,6 @@ impl VolatileStore {
         }
         if phase != EpochPhase::Open {
             return self.commit_rejection(operation, frozen, RejectReason::PreconditionFailed);
-        }
-        if !self.inline_live.is_empty() && !Self::handles_inline_rows(frozen.get()) {
-            match frozen.get() {
-                Recipe::SessionLifecycle(command) => self.spill_inline_for_session(command),
-                _ => self.spill_inline_live(),
-            }
         }
         match self.identity_was_used(frozen.get()) {
             Ok(false) => {}
@@ -3507,14 +3013,6 @@ impl VolatileStore {
         };
         match result {
             Ok(facts) => {
-                if matches!(
-                    facts,
-                    CommitFacts::PublicationAdmitted { .. }
-                        | CommitFacts::RetainedQos0Stored { .. }
-                        | CommitFacts::RetainedQos0Short { value: true, .. }
-                ) {
-                    self.paths.admitted += 1;
-                }
                 self.record_operation(
                     operation,
                     VRecipe::of(frozen),
@@ -3553,9 +3051,6 @@ impl DurableStore for VolatileStore {
         if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
             return Err(ReadError::LimitExceeded);
         }
-        // The sweep reads and ends general rows; inline rows (never expiring)
-        // keep their sweep positions there.
-        self.spill_inline_live();
         let mut result = MessageExpirySweep::default();
         // The place where the last page stopped, whether what stood there is
         // still stored or not.
@@ -3571,39 +3066,40 @@ impl DurableStore for VolatileStore {
         let mut room = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
         for id in following.by_ref().take(limit as usize) {
             result.next = Some(ExpiryCursor::AfterPublication(id));
-            let message = self.publications.get(&id).ok_or(ReadError::InvalidData)?;
+            let message = self.messages.get(&id).ok_or(ReadError::InvalidData)?;
             // The copies of a message that has not expired are not read.
             if (message.expiry()).is_none_or(|expiry| expiry.state(now) != ExpiryState::Expired) {
                 read::check_message_candidate(self, id, 0)?;
                 continue;
             }
             result.reserve()?;
-            let first = match after {
+            let stopped = match after {
                 Some(ExpiryCursor::WithinPublication(stopped)) if stopped.publication == id => {
-                    u64::from(stopped.index) + 1
+                    Some(stopped.index)
                 }
-                _ => 0,
+                _ => None,
             };
-            let mut copies = self.deliveries_of(id, first);
+            let mut copies = message.deliveries_after(stopped);
             let mut last = None;
             let had = room;
-            for delivery in copies.by_ref().take(room) {
+            for (index, row) in copies.by_ref().take(room) {
                 room -= 1;
+                let delivery = DeliveryId {
+                    publication: id,
+                    index,
+                };
                 last = Some(delivery);
-                let record = self
-                    .obligations
-                    .get(&delivery)
-                    .ok_or(ReadError::InvalidData)?;
-                read::check_delivery_metadata(&self.tables(), delivery, record)?;
-                if read::delivery_claim(&self.tables(), delivery, record)?.is_some() {
+                read::check_delivery(id, message, row)?;
+                if read::delivery_claim(&self.tables(), delivery, message, row)?.is_some() {
                     // A claimed copy stays: it may have been sent.
                     continue;
                 }
+                let (target, _) = self.sessions.at(row.target).ok_or(ReadError::InvalidData)?;
                 let ended = ExpiredDelivery {
                     delivery,
-                    target: record.target,
+                    target: *target,
                     payload_len: 0,
-                    qos: record.qos,
+                    qos: row.stage.qos(),
                 };
                 (result.removed.try_push(ended)).map_err(|_| ReadError::LimitExceeded)?;
             }
@@ -3636,7 +3132,7 @@ impl DurableStore for VolatileStore {
             self.release_retained_in_place(&topic);
         }
         for ended in result.removed.as_slice() {
-            self.end_obligation_in_place(ended.delivery);
+            self.end_delivery(ended.delivery);
         }
         self.revision = next_rev;
         Ok(result)
@@ -3995,7 +3491,6 @@ impl DurableStore for VolatileStore {
 
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
         if let LedgerOpening::Opens { ledger } = self.ledger.open(command) {
-            self.spill_inline_live();
             if !self.validated {
                 read::check_inventory_bound(&self.tables())?;
             }
@@ -4113,7 +3608,6 @@ impl DurableStore for VolatileStore {
     }
 
     fn admin(&mut self, command: AdminCommand) -> Result<AdminDone, AdminRefused> {
-        self.spill_inline_live();
         match command {
             AdminCommand::CreateSession { client_id } => {
                 if client_id.len() > MAX_CLIENT_ID_BYTES {
