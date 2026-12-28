@@ -1,0 +1,42 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-store-api/src/changes.rs"
+harnesses = [
+    "a_write_gives_the_file_the_rows_of_the_table",
+    "the_next_changes_start_from_the_file",
+]
+
+# The row at the mark is taken for a new one.
+[[mutants]]
+name = "the-mark-is-not-in-the-file"
+find = "if self.mark.as_ref() >= Some(key) {"
+replace = "if self.mark.as_ref() > Some(key) {"
+fails = ["C2: the file follows"]
+
+# A row that the file has is not noted.
+[[mutants]]
+name = "a-change-is-not-noted"
+find = "            self.noted.insert(key);\n"
+replace = ""
+fails = ["C2: the file follows"]
+
+# The mark stays where it was.
+[[mutants]]
+name = "the-mark-does-not-move"
+find = "std::mem::replace(&mut self.mark, self.greatest.clone())"
+replace = "self.mark.clone()"
+fails = ["C4: the mark is the greatest key"]
+
+# The last key touched is taken for the greatest.
+[[mutants]]
+name = "the-greatest-key-is-the-last-one"
+find = "self.greatest.as_ref() < Some(key)"
+replace = "self.greatest.as_ref() != Some(key)"
+fails = ["C4: the mark is the greatest key"]
+
+# Only what is noted is written.
+[[mutants]]
+name = "a-new-row-is-not-written"
+find = "self.mark.as_ref() < Some(key) || self.noted.holds(key)"
+replace = "self.noted.holds(key)"
+fails = ["C2: the file follows"]

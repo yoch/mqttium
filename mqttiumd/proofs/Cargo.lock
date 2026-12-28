@@ -14,6 +14,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-changes"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-store-api",
+]
+
+[[package]]
 name = "mqttiumd-proof-command"
 version = "0.0.0"
 dependencies = [
