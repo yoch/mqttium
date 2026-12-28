@@ -8,9 +8,9 @@
 use super::business_room::{Mode, round};
 use super::ends_take_their_turn::at_its_limit;
 use super::release_close::{
-    detached, inspect, no_reply_room, record, releases_committed, requested, until_gone, with_store,
+    detached, inspect, record, releases_committed, requested, until_gone, with_store,
 };
-use super::release_path::{at_pubrec, hold_the_last_reply_place, release_the_room};
+use super::release_path::{at_pubrec, hold_the_last_reply_place, no_reply_room, release_the_room};
 use super::settled_wait::{passes_until_wait, unmatched_publication};
 use super::*;
 

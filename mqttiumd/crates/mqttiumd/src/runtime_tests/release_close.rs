@@ -8,8 +8,8 @@
 use super::business_room::{Mode, round};
 use super::ends_take_their_turn::at_its_limit;
 use super::release_path::{
-    at_pubrec, has, hold_the_last_reply_place, kept_session, release_the_room, serve_for,
-    serve_frames,
+    at_pubrec, has, hold_the_last_reply_place, kept_session, no_reply_room, release_the_room,
+    serve_for, serve_frames,
 };
 use super::*;
 use mqttiumd_contract::effects::InboundPhase;
@@ -77,17 +77,6 @@ pub(super) fn releases_committed(directory: &Path) -> usize {
             )
         })
         .count()
-}
-
-/// No reply room is left to business answers: the last place is held.
-pub(super) fn no_reply_room(runtime: &mut Runtime<'_>, mode: Mode) {
-    runtime.set_in_flight_limit(WRITER_INPUTS - 1);
-    assert_eq!(
-        runtime.reply_room(),
-        0,
-        "{mode:?}: {}",
-        runtime.rest_report()
-    );
 }
 
 pub(super) fn connack(frames: &[(u8, Vec<u8>)]) -> Option<Vec<u8>> {

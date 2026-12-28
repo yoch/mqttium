@@ -7,21 +7,10 @@
 //! timed before the incumbent's release is resolved.
 use super::business_room::{Mode, round, with_exchanges};
 use super::release_path::{
-    at_pubrec, has, hold_the_last_reply_place, release_the_room,
+    at_pubrec, has, hold_the_last_reply_place, no_reply_room, release_the_room,
     release_the_room_holding_the_release, serve_frames,
 };
 use super::*;
-
-/// No reply room is left to business answers: the last place is held.
-fn no_reply_room(runtime: &mut Runtime<'_>, mode: Mode) {
-    runtime.set_in_flight_limit(WRITER_INPUTS - 1);
-    assert_eq!(
-        runtime.reply_room(),
-        0,
-        "{mode:?}: {}",
-        runtime.rest_report()
-    );
-}
 
 fn closed(frames: &[(u8, Vec<u8>)]) -> bool {
     frames.iter().any(|(kind, _)| *kind == 0xe0)

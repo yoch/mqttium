@@ -7,11 +7,10 @@
 use super::business_room::{Mode, round};
 use super::ends_take_their_turn::at_its_limit;
 use super::release_close::{
-    connack, detached, inspect, no_reply_room, record, releases_committed, requested, until_gone,
-    with_store,
+    connack, detached, inspect, record, releases_committed, requested, until_gone, with_store,
 };
 use super::release_path::{
-    at_pubrec, hold_the_last_reply_place, release_the_room, serve_for, serve_frames,
+    at_pubrec, hold_the_last_reply_place, no_reply_room, release_the_room, serve_for, serve_frames,
 };
 use super::*;
 

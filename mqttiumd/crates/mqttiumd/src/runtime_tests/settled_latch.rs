@@ -3,8 +3,10 @@
 //! a successor resuming the session may start releases of its own, and
 //! these never hold the earlier generation's last closing fact.
 use super::business_room::{Mode, round};
-use super::release_close::{connack, no_reply_room, requested, until_gone, with_store};
-use super::release_path::{at_pubrec, hold_the_last_reply_place, release_the_room, serve_frames};
+use super::release_close::{connack, requested, until_gone, with_store};
+use super::release_path::{
+    at_pubrec, hold_the_last_reply_place, no_reply_room, release_the_room, serve_frames,
+};
 use super::*;
 
 /// The core refuses every `ConnectionClosed` for want of result slots.

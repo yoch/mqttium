@@ -9,10 +9,10 @@
 use super::business_room::{Mode, round, with_exchanges};
 use super::ends_take_their_turn::{at_its_limit, end_wait};
 use super::release_close::{
-    at_await_pubrel, connack, detached, no_reply_room, record, requested, until_gone, with_store,
+    at_await_pubrel, connack, detached, record, requested, until_gone, with_store,
 };
 use super::release_path::{
-    at_pubrec, has, hold_the_last_reply_place, release_the_room,
+    at_pubrec, has, hold_the_last_reply_place, no_reply_room, release_the_room,
     release_the_room_holding_the_release, serve_for, serve_frames,
 };
 use super::*;

@@ -76,6 +76,19 @@ pub(super) fn hold_the_last_reply_place(
     (subscriber, publisher_client)
 }
 
+/// Leaves one place of reply room to business answers, which the answer held
+/// back takes. Those of the set-up are applied first: a client is answered
+/// before the end of the connection it took over is.
+pub(super) fn no_reply_room(runtime: &mut Runtime<'_>, mode: Mode) {
+    until(runtime, |r| {
+        let answers = r.reservations(Reserved::Reply);
+        answers.iter().all(|held| held.queued + held.held == 1)
+    });
+    runtime.set_in_flight_limit(WRITER_INPUTS - 1);
+    let room = runtime.reply_room();
+    assert_eq!(room, 0, "{mode:?}: {}", runtime.rest_report());
+}
+
 /// Has one more answer of a delivery's claim held back. The claim must be apart
 /// from its publication, whose PUBACK must leave: so a first message fills the
 /// window of `reader`, which is of one, and the second expires. That one is
@@ -179,14 +192,7 @@ fn a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slot(mode: M
         // The releaser's exchange takes the one slot and reaches PUBREC.
         let (releaser, mut releaser_client, releaser_session) =
             at_pubrec(runtime, mode, b"slot-releaser", SessionExpiry::Never);
-        // One place of reply room is left, which the held answer takes.
-        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
-        assert_eq!(
-            runtime.reply_room(),
-            0,
-            "{mode:?}: {}",
-            runtime.rest_report()
-        );
+        no_reply_room(runtime, mode);
         let (waiter, mut waiter_client) = connected(runtime, b"slot-waiter");
         runtime.packet(waiter, 0x34, publish_body(8)).unwrap();
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
@@ -278,8 +284,7 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches(mo
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, _releaser_client, session) =
             at_pubrec(runtime, mode, b"disconnecting", SessionExpiry::After(3600));
-        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
-        assert_eq!(runtime.reply_room(), 0, "{}", runtime.rest_report());
+        no_reply_room(runtime, mode);
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         runtime.packet(releaser, 0xe0, Vec::new()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -336,8 +341,7 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover(mode: Mode) {
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, _releaser_client, session) =
             at_pubrec(runtime, mode, b"taken-over", SessionExpiry::Never);
-        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
-        assert_eq!(runtime.reply_room(), 0, "{}", runtime.rest_report());
+        no_reply_room(runtime, mode);
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..4 {
             round(runtime, Instant::now());
@@ -412,13 +416,7 @@ fn a_repeated_pubrel_waiting_for_room_is_absorbed(mode: Mode) {
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, mut releaser_client, session) =
             at_pubrec(runtime, mode, b"repeating", SessionExpiry::Never);
-        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
-        assert_eq!(
-            runtime.reply_room(),
-            0,
-            "{mode:?}: {}",
-            runtime.rest_report()
-        );
+        no_reply_room(runtime, mode);
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..8 {
