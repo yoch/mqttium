@@ -436,17 +436,7 @@ impl RetainedQos0 {
         {
             return Err(RecipeError::InvalidField("admission_cause"));
         }
-        if ((self.topic.is_empty()
-            || self.topic.len() > usize::from(u16::MAX)
-            || self.topic.as_slice().contains(&0)
-            || core::str::from_utf8(self.topic.as_slice()).is_err())
-            || self
-                .topic
-                .as_slice()
-                .iter()
-                .any(|b| matches!(*b, b'+' | b'#')))
-            || self.ingress_order == 0
-        {
+        if !crate::topic::valid_name(self.topic.as_slice()) || self.ingress_order == 0 {
             return Err(RecipeError::InvalidField("retained_qos0_source"));
         }
         if self

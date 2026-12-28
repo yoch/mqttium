@@ -2089,6 +2089,11 @@ impl AdmitPublication {
         if self.topic.len() > usize::from(u16::MAX) {
             return Err(RecipeError::TopicTooLong(self.topic.len()));
         }
+        // Checked when it is frozen and when it is read back (a journal, a
+        // stored operation), and not again for each PUBLISH that it makes.
+        if !crate::topic::valid_name(self.topic.as_slice()) {
+            return Err(RecipeError::InvalidField("topic_name"));
+        }
         if self.targets.len() > usize::from(u16::MAX) {
             return Err(RecipeError::TooManyTargets {
                 count: self.targets.len(),
@@ -2171,11 +2176,6 @@ impl AdmitPublication {
         }
         let topic = SharedBytes::copy_from(reader.take(topic_len)?, max_topic_len)
             .map_err(|error| RecipeError::TopicTooLong(error.len))?;
-        // A recipe read back (a journal, a stored operation) names the
-        // topic of the PUBLISH it will deliver: checked once, here.
-        if !crate::topic::valid_name(topic.as_slice()) {
-            return Err(RecipeError::InvalidField("topic_name"));
-        }
         let payload = PayloadRef {
             id: PayloadId::from_be_slice(reader.take(32)?).map_err(|_| RecipeError::Truncated)?,
             length: PayloadBytes::new(reader.u64()?),
@@ -2455,6 +2455,33 @@ mod tests {
             Ok(()),
             "topic_name_misclassified_as_subscription"
         );
+    }
+
+    /// What a store cannot read back is never frozen.
+    #[test]
+    fn a_publication_on_a_topic_that_no_message_may_have_is_not_frozen() {
+        for topic in [&b"a/+"[..], b"#", b"", b"a\0b", b"\xff", &[b'/'; 300]] {
+            let topic = SharedBytes::copy_from(topic, 1024).unwrap();
+            let Recipe::AdmitPublication(mut plain) = admission(&[]) else {
+                panic!()
+            };
+            plain.topic = topic.clone();
+            let plain = FrozenRecipe::freeze(Recipe::AdmitPublication(plain));
+            assert_eq!(plain.err(), Some(RecipeError::InvalidField("topic_name")));
+            let Recipe::AdmitPublication(mut admission) = admission(&[]) else {
+                panic!()
+            };
+            (admission.topic, admission.retain) = (topic, true);
+            let retained = Recipe::RetainedPublication(crate::retained::RetainedPublication {
+                admission,
+                retain_targets: crate::retained::RetainMask::EMPTY,
+            });
+            let retained = FrozenRecipe::freeze(retained);
+            assert_eq!(
+                retained.err(),
+                Some(RecipeError::InvalidField("topic_name"))
+            );
+        }
     }
 
     #[test]

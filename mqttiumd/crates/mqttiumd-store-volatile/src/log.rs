@@ -83,7 +83,7 @@ use sha2::{Digest, Sha256};
 use crate::content::{Brought, Contents};
 use crate::image::StateView;
 use crate::replay::{Framed, Page, Replay};
-use crate::{Ruling, VolatileStore};
+use crate::{Owners, Ruling, VolatileStore};
 
 mod handover;
 
@@ -885,7 +885,7 @@ struct StateAt {
     /// The file that `path` names.
     id: Option<FileId>,
     temp_dir: PathBuf,
-    policy: Option<StoragePolicy>,
+    policy: Option<Arc<StoragePolicy>>,
     /// Shared with the checkpoint worker, which holds it until it exits.
     lease: Arc<WriterLease>,
     /// Those it has written stay in memory, or are read from it.
@@ -910,7 +910,7 @@ impl StateAt {
         if names(&self.path, self.id) {
             undo_left_changes(&self.path, &self.lease)?;
         }
-        let policy = self.policy.as_ref();
+        let policy = self.policy.as_deref();
         prepare_state_image_in(
             &self.temp_dir,
             &self.path,
@@ -930,7 +930,7 @@ impl StateAt {
     ) -> Result<Vec<Brought>, OpenError> {
         state.check().map_err(OpenError::Read)?;
         let changed = state.lacking().ok_or(OpenError::Corrupt)?;
-        let policy = self.policy.as_ref();
+        let policy = self.policy.as_deref();
         let mut file = StateFile::open(&self.path, policy, &self.lease, self.journal())?;
         if !names(&self.path, self.id) {
             return Err(state_replaced());
@@ -1681,6 +1681,7 @@ impl LogStore {
     ) -> Result<Self, OpenError> {
         let wal_path = wal_path_for(path);
         let next_path = next_path_for(path);
+        let policy = policy.map(Arc::new);
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if !exists {
             if require_existing {
@@ -1711,6 +1712,7 @@ impl LogStore {
                 remove_leftover_temps(&temp_dir);
                 let left_beside = images_left_beside(path);
                 let mut store = VolatileStore::create(incarnation, run.limits);
+                store.owners = Owners(policy.clone());
                 store.follow_file()?;
                 let mut at = StateAt {
                     path: path.to_path_buf(),
@@ -1783,16 +1785,20 @@ impl LogStore {
         // before anything is written: a refusal changes nothing of the store.
         let (mut store, checkpoint) = match contents {
             Contents::InMemory => {
-                StoredState::read(path, policy.as_ref(), |rows| VolatileStore::of_rows(rows))?
+                StoredState::read(path, policy.as_deref(), |rows| VolatileStore::of_rows(rows))?
             }
             Contents::OnFile => {
-                let (mut store, checkpoint) =
-                    StoredState::read_sizes(path, policy.as_ref(), VolatileStore::of_rows_on_file)?;
+                let (mut store, checkpoint) = StoredState::read_sizes(
+                    path,
+                    policy.as_deref(),
+                    VolatileStore::of_rows_on_file,
+                )?;
                 // The log may bring a message again, to compare with its first.
                 store.read_contents_from(Some(checkpoint.contents()?));
                 (store, checkpoint)
             }
         };
+        store.owners = Owners(policy.clone());
         store.follow_file()?;
         let checkpoint_rev = store.revision;
         let incarnation = store.ledger.incarnation();

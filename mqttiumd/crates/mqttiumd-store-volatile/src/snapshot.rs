@@ -3,6 +3,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mqttiumd_contract::command::{Command, EpochLedger, OpenEpoch};
 use mqttiumd_contract::ids::{DeliveryId, OperationId, SessionId, StoreIncarnation};
@@ -24,7 +25,7 @@ use mqttiumd_store_sqlite::{
     OpenError, StoragePolicy, StoredState, WriterLease, acquire_writer_lock, save_state_atomic,
 };
 
-use crate::{LogStore, VolatileStore};
+use crate::{LogStore, Owners, VolatileStore};
 
 /// Owns a `VolatileStore` alongside an optional exclusive `<path>.writer-lock`
 /// lease for periodic or shutdown atomic snapshots.
@@ -34,7 +35,7 @@ use crate::{LogStore, VolatileStore};
 pub struct VolatileHandle {
     store: VolatileStore,
     path: Option<PathBuf>,
-    policy: Option<StoragePolicy>,
+    policy: Option<Arc<StoragePolicy>>,
     lease: Option<WriterLease>,
 }
 
@@ -58,7 +59,9 @@ impl VolatileHandle {
         if let Some(policy) = &policy {
             policy.validate()?;
         }
-        let store = VolatileStore::create(incarnation, limits);
+        let mut store = VolatileStore::create(incarnation, limits);
+        let policy = policy.map(Arc::new);
+        store.owners = Owners(policy.clone());
         Ok(Self {
             store,
             path: None,
@@ -79,12 +82,14 @@ impl VolatileHandle {
         require_existing: bool,
     ) -> Result<Self, OpenError> {
         let run = run.into();
+        let policy = policy.map(Arc::new);
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if exists {
-            let (mut store, stored) = StoredState::read(path, policy.as_ref(), |rows| {
+            let (mut store, stored) = StoredState::read(path, policy.as_deref(), |rows| {
                 LogStore::holds_no_more(path)?;
                 VolatileStore::of_rows(rows)
             })?;
+            store.owners = Owners(policy.clone());
             store.adopt(&run)?;
             let lease = stored.into_lease()?;
             Ok(Self {
@@ -101,7 +106,8 @@ impl VolatileHandle {
             }
             let lease = acquire_writer_lock(path)?;
             LogStore::holds_no_more(path)?;
-            let store = VolatileStore::create(incarnation, run.limits);
+            let mut store = VolatileStore::create(incarnation, run.limits);
+            store.owners = Owners(policy.clone());
             Ok(Self {
                 store,
                 path: Some(path.to_path_buf()),
@@ -118,7 +124,7 @@ impl VolatileHandle {
             return Err(OpenError::Read(ReadError::Unavailable));
         };
         let state = self.store.rows().map_err(OpenError::Read)?;
-        save_state_atomic(path, &state, self.policy.as_ref(), lease)
+        save_state_atomic(path, &state, self.policy.as_deref(), lease)
     }
 
     /// Snapshot target path, when backed by a disk snapshot target.
