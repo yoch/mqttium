@@ -454,7 +454,12 @@ fn a_start_records_what_the_stored_messages_may_take() {
         assert_eq!(limit, bytes("total_bytes") / 10, "{share}");
         assert_eq!(bytes("stored_bytes"), limit - limit / 9, "{share}");
         assert_eq!(bytes("retained_bytes"), bytes("stored_bytes") / 2);
-        assert_eq!(bytes("will_bytes"), bytes("stored_bytes") / 8);
+        // In `durable` the memory bounds them too, where the disk is large.
+        let (wills, most) = (bytes("will_bytes"), bytes("stored_bytes") / 8);
+        assert!(
+            wills == most || mode == "durable" && wills < most,
+            "{share}"
+        );
         assert_eq!(
             bytes("message_bytes"),
             bytes("stored_bytes") - bytes("will_bytes")
