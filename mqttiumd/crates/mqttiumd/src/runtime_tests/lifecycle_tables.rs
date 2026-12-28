@@ -83,6 +83,8 @@ fn detached_expiring(runtime: &mut Runtime<'_>, count: usize) {
 }
 
 pub(super) fn queue_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
+    // A transport may say its last word after `settle`: its session detaches then.
+    until(runtime, |r| r.expiry_timers.len() >= count);
     clock.set(sample(1_000_000_000));
     while expiries_waiting(runtime) < count {
         runtime.expire_sessions().unwrap();
