@@ -22,7 +22,9 @@ use mqttiumd_store_api::{
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
 };
-use mqttiumd_store_volatile::{GroupRefused, LogStore, MAX_GROUP, VolatileHandle, VolatileStore};
+use mqttiumd_store_volatile::{
+    Contents, GroupRefused, LogStore, MAX_GROUP, VolatileHandle, VolatileStore,
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -346,16 +348,10 @@ fn a_group_over_a_limit_only_goes_down() {
 }
 
 #[test]
-fn volatile_apply_group_matches_sqlite_and_memory_differentially() {
-    let dir = temp_dir("diff-group");
-    let path = dir.join("store.sqlite");
+fn volatile_apply_group_matches_the_reference_differentially() {
     let limits = fixture_limits();
     let mut mem = World::with_limits(&MemoryStore::create, limits);
     let mut vol = World::with_limits(&VolatileStore::create, limits);
-    let mut sql = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&path, incarnation, lim).expect("sqlite"),
-        limits,
-    );
 
     // Oversized group refused without mutation.
     let c0 = vol.admission(1, 7, b"one", &[vol.b]);
@@ -408,21 +404,14 @@ fn volatile_apply_group_matches_sqlite_and_memory_differentially() {
 
     let mem_replies: Vec<_> = batch.iter().map(|c| mem.store.apply(c)).collect();
     let vol_replies = vol.store.apply_group(&batch).expect("volatile group");
-    let sql_replies = sql.store.apply_group(&batch).expect("sqlite group");
     assert_eq!(vol_replies, mem_replies);
-    assert_eq!(vol_replies, sql_replies);
     assert_eq!(vol.store.snapshot(), mem.store.snapshot());
-    assert_eq!(vol.store.snapshot(), sql.store.snapshot());
 
-    // Work pages match identically across all three stores.
+    // Work pages match identically on both stores.
     for target in [vol.b, vol.c] {
         assert_eq!(
             vol.store.read_work(target, None, 8),
             mem.store.read_work(target, None, 8)
-        );
-        assert_eq!(
-            vol.store.read_work(target, None, 8),
-            sql.store.read_work(target, None, 8)
         );
     }
 
@@ -430,10 +419,10 @@ fn volatile_apply_group_matches_sqlite_and_memory_differentially() {
     let before = vol.store.snapshot().unwrap();
     let fresh = vol.admission(6, 9, b"gamma", &[vol.c]);
     vol.store.set_durability(Durability::Failing);
-    sql.store.set_durability(Durability::Failing);
+    mem.store.set_durability(Durability::Failing);
     let vol_fail = vol.store.apply_group(&[&a1, &fresh]).unwrap();
-    let sql_fail = sql.store.apply_group(&[&a1, &fresh]).unwrap();
-    assert_eq!(vol_fail, sql_fail);
+    // A member needs a write: its answer is that of the whole group.
+    assert_eq!(vol_fail, [mem.store.apply(&fresh); 2]);
     assert!(vol_fail.iter().all(|r| {
         matches!(
             r.reply(),
@@ -444,15 +433,22 @@ fn volatile_apply_group_matches_sqlite_and_memory_differentially() {
 
     // Read-only group on failing medium still answers established outcomes.
     let vol_ro = vol.store.apply_group(&[&a1, &a2]).unwrap();
-    let sql_ro = sql.store.apply_group(&[&a1, &a2]).unwrap();
-    assert_eq!(vol_ro, sql_ro);
+    assert_eq!(vol_ro, [&a1, &a2].map(|c| mem.store.apply(c)));
+}
 
-    drop(sql);
-    let _ = std::fs::remove_dir_all(&dir);
+/// The version of the schema of the file at `path`, which SQLite finds sound.
+fn sound_version(path: &Path) -> i64 {
+    let file =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("the file");
+    let check = file.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0));
+    assert_eq!(check.as_deref(), Ok("ok"));
+    file.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("a version")
 }
 
 #[test]
-fn volatile_handle_snapshot_round_trips_through_sqlite_and_enforces_writer_lock() {
+fn volatile_handle_snapshot_round_trips_through_its_file_and_enforces_writer_lock() {
     let dir = temp_dir("snapshot-roundtrip");
     let path = dir.join("store.sqlite");
     let limits = fixture_limits();
@@ -461,7 +457,7 @@ fn volatile_handle_snapshot_round_trips_through_sqlite_and_enforces_writer_lock(
         VolatileHandle::open_or_create(&path, StoreIncarnation::new(1), limits, None, false)
             .expect("fresh volatile handle");
 
-    // Exclusive writer lock refuses a second SQLite or Volatile opener while alive.
+    // Exclusive writer lock refuses a second log or volatile opener while alive.
     assert!(matches!(
         VolatileHandle::open_or_create(&path, StoreIncarnation::new(1), limits, None, false),
         Err(OpenError::WriterAlive)
@@ -482,20 +478,21 @@ fn volatile_handle_snapshot_round_trips_through_sqlite_and_enforces_writer_lock(
     assert_eq!(inspected, expected);
     // Second writer is still refused while VolatileHandle lives.
     assert!(matches!(
-        SqliteStore::open(&path),
+        LogStore::open_or_create(&path, StoreIncarnation::new(1), limits, None, true),
         Err(OpenError::WriterAlive)
     ));
     let target_b = world.b;
     drop(world);
 
-    // Reopen as a real durable SqliteStore: passes PRAGMA quick_check and matches byte-for-byte.
-    let sqlite = SqliteStore::open(&path).expect("reopen as SqliteStore");
-    assert_eq!(
-        sqlite.effective_settings().user_version,
-        mqttiumd_store_sqlite::SCHEMA_VERSION
-    );
-    assert_eq!(sqlite.snapshot().expect("sqlite snapshot"), expected);
-    drop(sqlite);
+    // The file passes PRAGMA quick_check, and a log store opened on a copy of it
+    // holds the same.
+    assert_eq!(sound_version(&path), mqttiumd_store_sqlite::SCHEMA_VERSION);
+    let copy = dir.join("copy.sqlite");
+    std::fs::copy(&path, &copy).expect("a copy");
+    let log = LogStore::open_or_create(&copy, StoreIncarnation::new(999), limits, None, true)
+        .expect("reopen as a log store");
+    assert_eq!(log.snapshot().expect("log snapshot"), expected);
+    drop(log);
 
     // Reopen again as VolatileHandle (loads SQLite state + transfers lock with no gap).
     let mut reopened =
@@ -525,9 +522,11 @@ fn volatile_handle_snapshot_round_trips_through_sqlite_and_enforces_writer_lock(
 #[test]
 fn a_change_cut_short_is_undone_at_the_next_opening() {
     let durable = |path: &Path| {
-        let limits = fixture_limits();
-        let (store, _) = SqliteStore::open_under(path, limits, None).expect("the file");
-        store.snapshot()
+        let (incarnation, limits) = (StoreIncarnation::new(1), fixture_limits());
+        let contents = Contents::OnFile;
+        LogStore::open_with_contents(path, incarnation, limits, None, true, contents)
+            .expect("the file")
+            .snapshot()
     };
     let log = |path: &Path| {
         let (incarnation, limits) = (StoreIncarnation::new(1), fixture_limits());
@@ -674,19 +673,21 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
     drop(world);
 
     // Must refuse plain open (Schema 14 expected vs 15 on disk) and accept secured open!
+    let open =
+        |policy| LogStore::open_or_create(&path, StoreIncarnation::new(1), limits, policy, true);
     assert!(matches!(
-        SqliteStore::open(&path),
+        open(None),
         Err(OpenError::SchemaVersion(
             mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION
         ))
     ));
-    let sqlite = SqliteStore::open_secured(&path, &policy).expect("open_secured");
     assert_eq!(
-        sqlite.effective_settings().user_version,
+        sound_version(&path),
         mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION
     );
-    assert_eq!(sqlite.snapshot().expect("secured snapshot"), expected);
-    drop(sqlite);
+    let secured = open(Some(policy)).expect("a secured open");
+    assert_eq!(secured.snapshot().expect("secured snapshot"), expected);
+    drop(secured);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -720,9 +721,12 @@ fn a_secured_store_holds_more_than_4096_sessions() {
     store.save_snapshot().expect("the image is saved");
     drop(store);
     let sessions = |state: DurableState| state.sessions.len();
-    let sqlite = SqliteStore::open_secured(&path, &policy).expect("SQLite opens it");
-    assert_eq!(sessions(sqlite.snapshot().unwrap()), OWNERS);
-    drop(sqlite);
+    let copy = dir.join("copy.sqlite");
+    std::fs::copy(&path, &copy).expect("a copy");
+    let log = LogStore::open_or_create(&copy, incarnation, limits, secured(), true)
+        .expect("the log store opens it");
+    assert_eq!(sessions(log.snapshot().unwrap()), OWNERS);
+    drop(log);
     let store = VolatileHandle::open_or_create(&path, incarnation, limits, secured(), true)
         .expect("the volatile store opens it");
     assert_eq!(sessions(store.snapshot().unwrap()), OWNERS);
@@ -735,27 +739,21 @@ fn a_secured_store_holds_more_than_4096_sessions() {
 
 /// A live receipt collection with more receipts in scope than its limit
 /// removes exactly `limit` of them, lowest first, fences included, says
-/// `more` until the last page, and answers as the reference store and
-/// SQLite do round after round. Admissions 1 to 4 arrive after 6 to 12,
+/// `more` until the last page, and answers as the reference store does
+/// round after round. Admissions 1 to 4 arrive after 6 to 12,
 /// so the volatile operation table holds them outside its ring and the
 /// collection merges the two.
 #[test]
-fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory() {
+fn volatile_receipt_collection_pages_in_ascending_order_like_the_reference() {
     use mqttiumd_contract::capacity::ExchangeSlots;
     use mqttiumd_contract::ids::{OperationSeq, PayloadSeq, PublicationSeq};
     use mqttiumd_contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
     };
-    let dir = temp_dir("receipt-pages");
-    let path = dir.join("store.sqlite");
     let mut limits = fixture_limits();
     limits.receipt_slots = ReceiptLimit::of(2048);
     let mut vol = World::with_limits(&VolatileStore::create, limits);
     let mut mem = World::with_limits(&MemoryStore::create, limits);
-    let mut sql = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&path, incarnation, lim).expect("sqlite"),
-        limits,
-    );
     let origin = ReceiptOrigin::of(operation_id(vol.epoch, 1));
     let closure = ReceiptClosure {
         through: OperationSeq::new(13),
@@ -771,13 +769,11 @@ fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory()
         });
         assert!(vol.store.apply(&admission).committed_now());
         assert!(mem.store.apply(&admission).committed_now());
-        assert!(sql.store.apply(&admission).committed_now());
     }
     for seq in fences {
         let operation = operation_id(vol.epoch, seq);
         assert!(vol.store.resolve_and_fence(operation).fenced_now);
         assert!(mem.store.resolve_and_fence(operation).fenced_now);
-        assert!(sql.store.resolve_and_fence(operation).fenced_now);
     }
     let mut next = 1u64;
     for (removed, more) in [(3, true), (3, true), (3, true), (3, true), (1, false)] {
@@ -793,9 +789,7 @@ fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory()
         };
         assert_eq!((got, got_more), (removed, more));
         assert_eq!(reply, mem.store.collect_receipts(collection));
-        assert_eq!(reply, sql.store.collect_receipts(collection));
         assert_eq!(vol.store.snapshot(), mem.store.snapshot());
-        assert_eq!(vol.store.snapshot(), sql.store.snapshot());
         next += u64::from(removed);
         let state = vol.store.snapshot().unwrap();
         let held: Vec<u64> = state
@@ -808,6 +802,4 @@ fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory()
             .collect();
         assert_eq!(held, (next..=13).collect::<Vec<_>>(), "not lowest first");
     }
-    drop(sql);
-    let _ = std::fs::remove_dir_all(&dir);
 }

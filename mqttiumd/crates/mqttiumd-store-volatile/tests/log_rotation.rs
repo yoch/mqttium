@@ -34,7 +34,7 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
-use mqttiumd_store_volatile::{LogStore, VolatileHandle};
+use mqttiumd_store_volatile::{Contents, LogStore, VolatileHandle};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -661,21 +661,30 @@ impl Crashed {
     }
 
     /// The broker started in another mode finds the state, once the log is
-    /// taken in, and goes on; then the `log` mode finds what it wrote.
+    /// taken in where the mode has none, and goes on; then the `log` mode finds what it wrote.
     fn opens_in_another_mode(&self, what: &str) {
         for durable in [true, false] {
             let copy = self.copy("another-mode");
-            take_in(&copy.path, limits()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let incarnation = StoreIncarnation::new(9);
             let more = AdminCommand::CreateSession {
                 client_id: b"in-another-mode".to_vec(),
             };
             let after = if durable {
-                let (mut store, _) = SqliteStore::open_under(&copy.path, limits(), None).unwrap();
+                let contents = Contents::OnFile;
+                let mut store = LogStore::open_with_contents(
+                    &copy.path,
+                    incarnation,
+                    limits(),
+                    None,
+                    true,
+                    contents,
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 assert_eq!(store.snapshot().unwrap(), self.expected, "{what}, durable");
                 store.admin(more).unwrap();
                 store.snapshot().unwrap()
             } else {
-                let incarnation = StoreIncarnation::new(9);
+                take_in(&copy.path, limits()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 let mut store =
                     VolatileHandle::open_or_create(&copy.path, incarnation, limits(), None, true)
                         .unwrap();
@@ -700,8 +709,8 @@ impl Crashed {
         assert_eq!(self.files(), before, "{what}: every file is kept");
     }
 
-    /// The two segments, byte for byte. The checkpoint is opened by the
-    /// SQLite store, which writes to it on any open; it is not replaced.
+    /// The two segments, byte for byte. SQLite may write to the checkpoint on
+    /// any open; it is not replaced.
     fn files(&self) -> Vec<(PathBuf, Option<Vec<u8>>)> {
         [self.wal(), self.next()]
             .into_iter()
@@ -4005,11 +4014,7 @@ fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
     let log = open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect("log reopen");
     let by_log = log.snapshot().unwrap();
     drop(log);
-    settle();
-    let by_checkpoint = mqttiumd_store_sqlite::SqliteStore::open(&path)
-        .expect("checkpoint alone")
-        .try_snapshot()
-        .unwrap();
+    let by_checkpoint = SqliteStore::inspect(&path).expect("checkpoint alone");
     assert_eq!(by_log, expected, "the log adds nothing to the checkpoint");
     assert_eq!(by_checkpoint, expected, "the checkpoint holds the state");
 }

@@ -38,7 +38,8 @@ use mqttiumd_store_sqlite::{
 };
 
 use super::*;
-use crate::content::Content;
+use crate::LogStore;
+use crate::content::{Content, Contents};
 use crate::tables::{VRecipe, VSession};
 use crate::witness::CachedBounds;
 
@@ -562,9 +563,11 @@ fn opening(view: &StateView, path: &Path) -> Result<(), ReadError> {
     let read = StoredState::read(path, None, |rows| VolatileStore::of_rows(rows))
         .map(|(store, _)| store)
         .map_err(|error| error.read_error());
-    // A start of the durable store keeps none of these rows, and refuses the same.
-    let durable =
-        SqliteStore::open_under(path, view.meta.limits, None).map_err(|error| error.read_error());
+    // A start whose contents stay in the file refuses the same.
+    let (incarnation, limits) = (view.meta.ledger.incarnation(), view.meta.limits);
+    let contents = Contents::OnFile;
+    let durable = LogStore::open_with_contents(path, incarnation, limits, None, true, contents)
+        .map_err(|error| error.read_error());
     assert_eq!(durable.err(), read.as_ref().err().copied(), "{path:?}");
     let store = read?;
     let mut cursor = None;

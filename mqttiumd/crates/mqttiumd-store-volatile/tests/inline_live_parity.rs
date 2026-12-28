@@ -4,7 +4,7 @@
 //! inline (`ClaimedPublication`, zero inbound exchange-slot cost) is the
 //! dominant shape of the volatile pairs load. These tests drive such rows,
 //! interleaved with general rows (multi-target, separately claimed,
-//! expiring), through `VolatileStore`, `MemoryStore` and `SqliteStore` and
+//! expiring), through `VolatileStore` and the reference store and
 //! require identical replies, pages, cursors, errors and snapshots, before
 //! and after the subscriber's PUBACK, across snapshot reopen, takeover,
 //! duplicate retries, message expiry and `LogStore` replay.
@@ -233,44 +233,28 @@ fn copy_database(from: &Path, to: &Path) {
     }
 }
 
-/// The same fixture on the three stores; every call is compared.
-struct Trio {
+/// The same fixture on the volatile store and on the reference; every call
+/// is compared.
+struct Pair {
     vol: World<VolatileStore>,
     mem: World<MemoryStore>,
-    sql: World<SqliteStore>,
-    dir: PathBuf,
 }
 
-impl Drop for Trio {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-impl Trio {
-    fn new(name: &str) -> Self {
-        let dir = temp_dir(name);
-        let path = dir.join("sql.sqlite");
+impl Pair {
+    fn new() -> Self {
         let limits = limits();
-        let trio = Self {
+        let pair = Self {
             vol: World::with_limits(&VolatileStore::create, limits),
             mem: World::with_limits(&MemoryStore::create, limits),
-            sql: World::with_limits(
-                &|incarnation, lim| SqliteStore::create(&path, incarnation, lim).expect("sqlite"),
-                limits,
-            ),
-            dir,
         };
-        assert_eq!((trio.vol.b, trio.vol.c), (trio.sql.b, trio.sql.c));
-        assert_eq!((trio.vol.b, trio.vol.c), (trio.mem.b, trio.mem.c));
-        trio.same();
-        trio
+        assert_eq!((pair.vol.b, pair.vol.c), (pair.mem.b, pair.mem.c));
+        pair.same();
+        pair
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
         let vol = self.vol.store.apply(command);
         assert_eq!(vol, self.mem.store.apply(command), "memory reply differs");
-        assert_eq!(vol, self.sql.store.apply(command), "sqlite reply differs");
         self.same();
         vol
     }
@@ -289,7 +273,6 @@ impl Trio {
     fn same(&self) -> DurableState {
         let vol = self.vol.store.snapshot();
         assert_eq!(vol, self.mem.store.snapshot(), "memory snapshot differs");
-        assert_eq!(vol, self.sql.store.snapshot(), "sqlite snapshot differs");
         let state = vol.expect("snapshot");
         accounts_match_what_is_held(&state).expect("accounts match what is held");
         state
@@ -302,10 +285,6 @@ impl Trio {
         assert_eq!(
             vol,
             self.mem.store.checkpoint_session_clock(expected, reading)
-        );
-        assert_eq!(
-            vol,
-            self.sql.store.checkpoint_session_clock(expected, reading)
         );
         vol.expect("clock checkpoint");
     }
@@ -325,52 +304,14 @@ impl Trio {
             .mem
             .store
             .read_work_within(session, after, None, limit, bytes);
-        let sql = self
-            .sql
-            .store
-            .read_work_within(session, after, None, limit, bytes);
         assert_eq!(
             vol, mem,
             "memory work page differs at {after:?}/{limit}/{bytes}"
         );
-        assert_eq!(
-            vol, sql,
-            "sqlite work page differs at {after:?}/{limit}/{bytes}"
-        );
         vol
     }
 
-    /// A page of the three stores: `cursor` is that of the two in-memory
-    /// stores, `sql_cursor` that of `SqliteStore`, whose reads are numbered
-    /// apart: it is not asked every page they are (`recover_vs_memory`).
-    /// The pages agree but for that number. Returns the page and the next
-    /// cursor of `SqliteStore`.
     fn recover(
-        &self,
-        cursor: Option<RecoveryCursor>,
-        sql_cursor: Option<RecoveryCursor>,
-        limit: usize,
-        budget: ReadBudget,
-    ) -> Result<(RecoveryPage, Option<RecoveryCursor>), RecoveryRefused> {
-        let place = |next: Option<RecoveryCursor>| next.map(|c| (c.revision(), c.position()));
-        let vol = self.recover_vs_memory(cursor, limit, budget);
-        let sql = self
-            .sql
-            .store
-            .recover_with_budget(sql_cursor, limit, budget);
-        assert_eq!(
-            vol.as_ref().map(|page| (&page.facts, place(page.next))),
-            sql.as_ref().map(|page| (&page.facts, place(page.next))),
-            "sqlite recovery page differs at {cursor:?}/{limit}"
-        );
-        Ok((vol?, sql?.next))
-    }
-
-    /// Recovery at a tight budget, compared with the reference store only:
-    /// `SqliteStore` meters recovery pages by a formula of its own and
-    /// refuses some byte budgets the two in-memory stores accept (seen on
-    /// the unchanged tree, rows of every kind).
-    fn recover_vs_memory(
         &self,
         cursor: Option<RecoveryCursor>,
         limit: usize,
@@ -393,7 +334,6 @@ impl Trio {
     ) -> Result<MessageExpirySweep, ReadError> {
         let vol = self.vol.store.expire_messages(now, after, limit);
         assert_eq!(vol, self.mem.store.expire_messages(now, after, limit));
-        assert_eq!(vol, self.sql.store.expire_messages(now, after, limit));
         self.same();
         vol
     }
@@ -423,7 +363,7 @@ impl Trio {
     }
 
     /// Reads the first page after `after` with every bound around the end of
-    /// each of its rows: the three stores agree, and the page ends before the
+    /// each of its rows: the two stores agree, and the page ends before the
     /// first row that does not fit, with what it needs. Returns whether some
     /// page was cut.
     fn work_page_ends(&self, session: SessionId, after: Option<WorkCursor>, limit: usize) -> bool {
@@ -462,12 +402,12 @@ impl Trio {
     /// Pages the recovery inventory at `limit`, scanning each page's byte
     /// budget edge; returns every fact in order.
     fn page_all_recovery(&self, limit: usize) -> usize {
-        let (mut cursor, mut sql_cursor) = (None, None);
+        let mut cursor = None;
         let mut facts = 0;
         loop {
             for max_bytes in (limit * 128).saturating_sub(2)..=limit * 128 + 48 {
                 for max_rows in [limit - 1, limit] {
-                    let _ = self.recover_vs_memory(
+                    let _ = self.recover(
                         cursor,
                         limit,
                         ReadBudget {
@@ -478,10 +418,9 @@ impl Trio {
                     );
                 }
             }
-            let (page, sql_next) = self
-                .recover(cursor, sql_cursor, limit, ReadBudget::PAGE)
+            let page = self
+                .recover(cursor, limit, ReadBudget::PAGE)
                 .expect("recovery page");
-            sql_cursor = sql_next;
             facts += page.facts.len();
             match page.next {
                 Some(next) => cursor = Some(next),
@@ -491,10 +430,7 @@ impl Trio {
     }
 
     /// The smallest snapshot byte and row budgets the volatile store accepts;
-    /// the reference store must agree on them and on one less. `SqliteStore`
-    /// meters snapshots by a formula of its own (it refuses some budgets the
-    /// two in-memory stores accept, on the unchanged tree too), so it is
-    /// compared at the default budget only (`same`).
+    /// the reference store must agree on them and on one less.
     fn snapshot_budget_edge(&self) {
         let fits = |max_bytes: usize| {
             let budget = ReadBudget {
@@ -543,8 +479,8 @@ impl Trio {
 /// pages, recovery pages and snapshots agree at limits 1 and 2 and at the
 /// exact and one-short budgets, before and after each PUBACK.
 #[test]
-fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
-    let mut t = Trio::new("pages");
+fn live_inline_claims_page_recover_and_snapshot_like_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     // The first admission of the scope stays general; the separate claim
     // (a command that moves inline rows to the general tables) comes before
@@ -609,8 +545,8 @@ fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
     assert_eq!(t.vol.store.compact_live_rows(), 0);
 }
 
-/// A snapshot taken before the subscriber's PUBACK reopens as SQLite and as
-/// a volatile store with the same claim, packet identifier, payload and
+/// A snapshot taken before the subscriber's PUBACK reopens as a log store and
+/// as a volatile store with the same claim, packet identifier, payload and
 /// accounts, and the delivery finishes exactly once on each.
 #[test]
 fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
@@ -640,20 +576,21 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
     let epoch = vol.epoch;
     drop(vol);
 
-    let sql_path = dir.join("copy-sql.sqlite");
+    let log_path = dir.join("copy-log.sqlite");
     let vol_path = dir.join("copy-vol.sqlite");
-    copy_database(&path, &sql_path);
+    copy_database(&path, &log_path);
     copy_database(&path, &vol_path);
-    let mut sql = SqliteStore::open(&sql_path).expect("reopen as sqlite");
+    let mut log = LogStore::open_or_create(&log_path, StoreIncarnation::new(9), limits, None, true)
+        .expect("reopen as a log store");
     let mut reopened =
         VolatileHandle::open_or_create(&vol_path, StoreIncarnation::new(9), limits, None, true)
             .expect("reopen as volatile");
-    assert_eq!(sql.snapshot().as_ref(), Ok(&expected));
+    assert_eq!(log.snapshot().as_ref(), Ok(&expected));
     assert_eq!(reopened.snapshot().as_ref(), Ok(&expected));
 
     for session in [b, c] {
         let page = reopened.read_work(session, None, 8);
-        assert_eq!(page, sql.read_work(session, None, 8));
+        assert_eq!(page, log.read_work(session, None, 8));
         assert_eq!(page, mem.store.read_work(session, None, 8));
     }
     let page = reopened.read_work(b, None, 8).expect("work");
@@ -665,7 +602,7 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
     assert_eq!(claim.operation, operation_id(epoch, 2));
     assert_eq!(
         reopened.recover(None, 64),
-        sql.recover(None, 64),
+        log.recover(None, 64),
         "recovery after reopen"
     );
 
@@ -682,12 +619,12 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
     );
     let first = reopened.apply(&fin);
     assert!(first.committed_now());
-    assert_eq!(first, sql.apply(&fin));
+    assert_eq!(first, log.apply(&fin));
     assert_eq!(first, mem.store.apply(&fin));
     let again = reopened.apply(&fin);
     assert!(!again.committed_now());
     assert_eq!(again.reply(), first.reply());
-    assert_eq!(again, sql.apply(&fin));
+    assert_eq!(again, log.apply(&fin));
     let second = frozen(
         Recipe::FinishDelivery(FinishDelivery {
             operation: operation_id(epoch, 11),
@@ -700,14 +637,14 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
     );
     let refused = reopened.apply(&second);
     assert_eq!(refused.reply(), rejected(RejectReason::PreconditionFailed));
-    assert_eq!(refused, sql.apply(&second));
+    assert_eq!(refused, log.apply(&second));
     assert_eq!(refused, mem.store.apply(&second));
     let after = reopened.snapshot().expect("snapshot");
-    assert_eq!(sql.snapshot().as_ref(), Ok(&after));
+    assert_eq!(log.snapshot().as_ref(), Ok(&after));
     assert_eq!(mem.store.snapshot().as_ref(), Ok(&after));
     accounts_match_what_is_held(&after).expect("accounts");
     drop(reopened);
-    drop(sql);
+    drop(log);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -717,7 +654,7 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
 /// every exchange, reference and payload byte.
 #[test]
 fn takeover_refuses_a_stale_ack_and_clean_start_cancels_only_its_target() {
-    let mut t = Trio::new("takeover");
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&claimed(&t.vol, 1, 11, b"to-b", b));
     t.commit(&claimed(&t.vol, 2, 11, b"to-c", c));
@@ -829,13 +766,13 @@ fn takeover_refuses_a_stale_ack_and_clean_start_cancels_only_its_target() {
 /// until the PUBACK and reusable after it.
 #[test]
 fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
-    let mut t = Trio::new("retry");
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     let original = claimed(&t.vol, 2, 11, b"retry-body", b);
     let facts = t.commit(&original);
     assert_eq!(t.vol.store.compact_live_rows(), 1, "compact path not taken");
-    let check_retry = |t: &mut Trio, facts: CommitFacts, live: bool| {
+    let check_retry = |t: &mut Pair, facts: CommitFacts, live: bool| {
         let again = t.apply(&original);
         assert!(!again.committed_now());
         assert_eq!(
@@ -850,7 +787,7 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
             digest: None,
         };
         // Changed bytes are a mismatch while the payload is held; once the
-        // PUBACK freed it no store can compare them and all three return the
+        // PUBACK freed it no store can compare them and both return the
         // original facts.
         let reply = t.apply(&changed_byte);
         if live {
@@ -896,10 +833,10 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
 }
 
 /// Every command but the finish addressed to a live inline delivery is
-/// refused as by SQLite and leaves it intact.
+/// refused as by the reference store and leaves it intact.
 #[test]
-fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_sqlite() {
-    let mut t = Trio::new("refusals");
+fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.clock(at(0));
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
@@ -949,11 +886,11 @@ fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_sqlite() {
 }
 
 /// The message expiry sweep pages across non-expiring inline rows and
-/// expiring general rows at limit 1 like SQLite and the reference store:
+/// expiring general rows at limit 1 like the reference store:
 /// next, more, removals and accounts, pages removing nothing included.
 #[test]
-fn expiry_pages_cross_inline_and_expiring_rows_like_sqlite_and_memory() {
-    let mut t = Trio::new("expiry");
+fn expiry_pages_cross_inline_and_expiring_rows_like_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.clock(at(0));
     let short = MessageExpiry {
@@ -994,13 +931,12 @@ fn expiry_pages_cross_inline_and_expiring_rows_like_sqlite_and_memory() {
 }
 
 /// `LogStore` replays committed live inline claims and a partial finish:
-/// the reopened store matches SQLite, resumes the remaining claims and
+/// the reopened store matches the reference, resumes the remaining claims and
 /// finishes them once.
 #[test]
 fn log_store_replays_live_inline_claims_and_partial_finishes() {
     let dir = temp_dir("log-replay");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let limits = limits();
     let mut log = World::with_limits(
         &|incarnation, lim| {
@@ -1011,10 +947,7 @@ fn log_store_replays_live_inline_claims_and_partial_finishes() {
         },
         limits,
     );
-    let mut sql = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite"),
-        limits,
-    );
+    let mut mem = World::with_limits(&MemoryStore::create, limits);
     let (b, c) = (log.b, log.c);
     let commands = [
         claimed(&log, 1, 11, b"log-one", b),
@@ -1026,14 +959,14 @@ fn log_store_replays_live_inline_claims_and_partial_finishes() {
     for command in &commands {
         let reply = log.store.apply(command);
         assert!(reply.committed_now(), "{reply:?}");
-        assert_eq!(reply, sql.store.apply(command));
+        assert_eq!(reply, mem.store.apply(command));
     }
     assert_eq!(
         log.store.store().compact_live_rows(),
         2,
         "compact path not taken"
     );
-    let expected = sql.store.snapshot().expect("sqlite snapshot");
+    let expected = mem.store.snapshot().expect("snapshot");
     assert_eq!(log.store.snapshot().as_ref(), Ok(&expected));
     let epoch = log.epoch;
     drop(log);
@@ -1044,28 +977,27 @@ fn log_store_replays_live_inline_claims_and_partial_finishes() {
     for session in [b, c] {
         assert_eq!(
             reopened.read_work(session, None, 8),
-            sql.store.read_work(session, None, 8)
+            mem.store.read_work(session, None, 8)
         );
     }
     let w = World {
         store: (),
-        producer: sql.producer,
+        producer: mem.producer,
         b,
         c,
         epoch,
-        route_revision: sql.route_revision,
+        route_revision: mem.route_revision,
     };
     for command in [finish(&w, 6, 2, c, 11), finish(&w, 7, 4, b, 12)] {
         let reply = reopened.apply(&command);
         assert!(reply.committed_now(), "{reply:?}");
-        assert_eq!(reply, sql.store.apply(&command));
+        assert_eq!(reply, mem.store.apply(&command));
         let again = reopened.apply(&command);
         assert!(!again.committed_now());
-        assert_eq!(again, sql.store.apply(&command));
+        assert_eq!(again, mem.store.apply(&command));
     }
-    assert_eq!(reopened.snapshot(), sql.store.snapshot());
+    assert_eq!(reopened.snapshot(), mem.store.snapshot());
     drop(reopened);
-    drop(sql);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1168,21 +1100,18 @@ fn open_new(epoch: RunEpoch, seq: u64, client: &[u8], clean: bool) -> Command {
     )
 }
 
-impl Trio {
+impl Pair {
     fn set_route_revision(&mut self, revision: Revision) {
         self.vol.route_revision = revision;
         self.mem.route_revision = revision;
-        self.sql.route_revision = revision;
     }
 
-    /// Opens the next epoch on the three stores and moves the fixtures to it.
+    /// Opens the next epoch on the two stores and moves the fixtures to it.
     fn open_next_epoch(&mut self) -> RunEpoch {
         let epoch = conformance::open(&mut self.vol.store);
         assert_eq!(epoch, conformance::open(&mut self.mem.store));
-        assert_eq!(epoch, conformance::open(&mut self.sql.store));
         self.vol.epoch = epoch;
         self.mem.epoch = epoch;
-        self.sql.epoch = epoch;
         self.same();
         epoch
     }
@@ -1197,11 +1126,11 @@ type WrongFinish = fn(FinishDelivery, &World<VolatileStore>) -> FinishDelivery;
 
 /// A PUBACK that names a live compact row with a wrong packet identifier, a
 /// wrong claim or another active session moves that row to the general
-/// tables and is refused as by SQLite and the reference store; the right
+/// tables and is refused as by the reference store; the right
 /// PUBACK then finishes it once.
 #[test]
-fn a_wrong_puback_on_a_live_compact_row_is_refused_like_sqlite() {
-    let mut t = Trio::new("wrong-puback");
+fn a_wrong_puback_on_a_live_compact_row_is_refused_like_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     let wrongs: [(u64, WrongFinish); 3] = [
@@ -1250,11 +1179,11 @@ fn a_wrong_puback_on_a_live_compact_row_is_refused_like_sqlite() {
 }
 
 /// Each delivery command other than the finish meets a compact row of its
-/// own (a fresh fixture per command) and is refused as by SQLite.
+/// own (a fresh fixture per command) and is refused as by the reference store.
 #[test]
-fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_sqlite() {
+fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_the_reference() {
     for index in 0..4 {
-        let mut t = Trio::new("refusal-each");
+        let mut t = Pair::new();
         let (b, c) = (t.vol.b, t.vol.c);
         t.clock(at(0));
         t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
@@ -1308,10 +1237,10 @@ fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_sqlite() 
 }
 
 /// A zero-length QoS 1 payload is held compact, paged, snapshotted and
-/// finished like SQLite; the accounts hold no payload byte for it.
+/// finished like the reference store; the accounts hold no payload byte for it.
 #[test]
-fn a_zero_length_payload_is_held_compact_like_sqlite() {
-    let mut t = Trio::new("empty-payload");
+fn a_zero_length_payload_is_held_compact_like_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"", b));
@@ -1324,8 +1253,7 @@ fn a_zero_length_payload_is_held_compact_like_sqlite() {
             .iter()
             .all(|item| item.payload.is_empty())
     );
-    t.recover(None, None, 8, ReadBudget::SNAPSHOT)
-        .expect("recovery");
+    t.recover(None, 8, ReadBudget::SNAPSHOT).expect("recovery");
     t.commit(&finish(&t.vol, 4, 2, b, 11));
     t.commit(&finish(&t.vol, 5, 3, b, 12));
     let state = t.same();
@@ -1336,11 +1264,10 @@ fn a_zero_length_payload_is_held_compact_like_sqlite() {
 }
 
 /// `apply_group` on `VolatileStore` and on `LogStore`, with compact rows
-/// live, answers as `SqliteStore::apply_group` and as the commands applied
-/// one by one to the reference store.
+/// live, answers as the commands applied one by one to the reference store.
 #[test]
-fn apply_group_with_compact_rows_matches_sqlite() {
-    let mut t = Trio::new("group");
+fn apply_group_with_compact_rows_matches_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"before-group", b));
@@ -1357,9 +1284,7 @@ fn apply_group_with_compact_rows_matches_sqlite() {
     ];
     let refs: Vec<&Command> = group.iter().collect();
     let vol = t.vol.store.apply_group(&refs).expect("volatile group");
-    let sql = t.sql.store.apply_group(&refs).expect("sqlite group");
     let mem: Vec<Applied> = group.iter().map(|c| t.mem.store.apply(c)).collect();
-    assert_eq!(vol, sql);
     assert_eq!(vol, mem);
     t.same();
     assert_eq!(
@@ -1373,7 +1298,6 @@ fn apply_group_with_compact_rows_matches_sqlite() {
     // The same group through `LogStore`, then replayed from its file.
     let dir = temp_dir("group-log");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let limits = limits();
     let mut log = World::with_limits(
         &|incarnation, lim| {
@@ -1381,16 +1305,13 @@ fn apply_group_with_compact_rows_matches_sqlite() {
         },
         limits,
     );
-    let mut sql = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite"),
-        limits,
-    );
+    let mut mem = World::with_limits(&MemoryStore::create, limits);
     let (b, c) = (log.b, log.c);
     for command in [
         qos1_admission(&log, 1, b"sets-the-scope", &[c]),
         claimed(&log, 2, 11, b"before-group", b),
     ] {
-        assert_eq!(log.store.apply(&command), sql.store.apply(&command));
+        assert_eq!(log.store.apply(&command), mem.store.apply(&command));
     }
     let group = [
         claimed(&log, 3, 12, b"in-group-3", b),
@@ -1399,12 +1320,10 @@ fn apply_group_with_compact_rows_matches_sqlite() {
         claimed(&log, 7, 12, b"collides", b),
     ];
     let refs: Vec<&Command> = group.iter().collect();
-    assert_eq!(
-        log.store.apply_group(&refs).expect("log group"),
-        sql.store.apply_group(&refs).expect("sqlite group")
-    );
+    let expected: Vec<Applied> = group.iter().map(|c| mem.store.apply(c)).collect();
+    assert_eq!(log.store.apply_group(&refs).expect("log group"), expected);
     assert_eq!(log.store.store().compact_live_rows(), 2);
-    let expected = sql.store.snapshot().expect("snapshot");
+    let expected = mem.store.snapshot().expect("snapshot");
     assert_eq!(log.store.snapshot().as_ref(), Ok(&expected));
     drop(log);
     let reopened =
@@ -1412,19 +1331,17 @@ fn apply_group_with_compact_rows_matches_sqlite() {
             .expect("reopen log");
     assert_eq!(reopened.snapshot().as_ref(), Ok(&expected));
     drop(reopened);
-    drop(sql);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// With compact rows live, `LogStore` writing nothing (failing durability)
 /// answers unknown to an admission, a finish, a session open and a
 /// subscription change and changes no snapshot; once writable again the
-/// same commands answer as on SQLite.
+/// same commands answer as on the reference store.
 #[test]
 fn log_store_failing_durability_with_compact_rows_changes_nothing() {
     let dir = temp_dir("log-failing");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let limits = limits();
     let mut log = World::with_limits(
         &|incarnation, lim| {
@@ -1432,10 +1349,7 @@ fn log_store_failing_durability_with_compact_rows_changes_nothing() {
         },
         limits,
     );
-    let mut sql = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite"),
-        limits,
-    );
+    let mut mem = World::with_limits(&MemoryStore::create, limits);
     let (b, c) = (log.b, log.c);
     for command in [
         qos1_admission(&log, 1, b"sets-the-scope", &[c]),
@@ -1444,10 +1358,10 @@ fn log_store_failing_durability_with_compact_rows_changes_nothing() {
     ] {
         let reply = log.store.apply(&command);
         assert!(reply.committed_now());
-        assert_eq!(reply, sql.store.apply(&command));
+        assert_eq!(reply, mem.store.apply(&command));
     }
     assert_eq!(log.store.store().compact_live_rows(), 2);
-    let before = sql.store.snapshot().expect("snapshot");
+    let before = mem.store.snapshot().expect("snapshot");
     let probes = [
         claimed(&log, 4, 12, b"probe", b),
         finish(&log, 5, 2, b, 11),
@@ -1495,19 +1409,18 @@ fn log_store_failing_durability_with_compact_rows_changes_nothing() {
     assert_eq!(log.store.snapshot().as_ref(), Ok(&before));
     log.store.set_durability(Durability::Available);
     for probe in &probes {
-        assert_eq!(log.store.apply(probe), sql.store.apply(probe));
-        assert_eq!(log.store.snapshot(), sql.store.snapshot());
+        assert_eq!(log.store.apply(probe), mem.store.apply(probe));
+        assert_eq!(log.store.snapshot(), mem.store.snapshot());
     }
     drop(log);
-    drop(sql);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A second owner's admissions in the same epoch are held and finished as by
-/// SQLite, interleaved with the first owner's compact rows.
+/// the reference store, interleaved with the first owner's compact rows.
 #[test]
-fn a_second_owner_in_the_same_epoch_matches_sqlite() {
-    let mut t = Trio::new("second-owner");
+fn a_second_owner_in_the_same_epoch_matches_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"owner-0", b));
@@ -1552,11 +1465,11 @@ const EXPECTED_SECOND_OWNER_COMPACT: usize = 2;
 
 /// SUBSCRIBE and CONNECT traffic of other sessions, interleaved with compact
 /// rows: a subscription change, a new client's open, the takeover of `c`
-/// and its clean start all answer as on SQLite, and the rows of `b` survive
+/// and its clean start all answer as on the reference store, and the rows of `b` survive
 /// them.
 #[test]
-fn other_sessions_subscribe_and_connect_traffic_matches_sqlite() {
-    let mut t = Trio::new("other-traffic");
+fn other_sessions_subscribe_and_connect_traffic_matches_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     let producer = t.vol.producer;
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
@@ -1633,16 +1546,16 @@ fn other_sessions_subscribe_and_connect_traffic_matches_sqlite() {
     );
 }
 
-/// What `other_sessions_subscribe_and_connect_traffic_matches_sqlite`
+/// What `other_sessions_subscribe_and_connect_traffic_matches_the_reference`
 /// observes of the representation (parity is asserted separately).
 const EXPECTED_OTHER_TRAFFIC_COMPACT: (usize, usize, usize, usize) = (2, 2, 2, 3);
 
 /// Admissions of an epoch opened on a live store, compact rows of the old
-/// epoch still unfinished: parity with SQLite and the reference store, and
+/// epoch still unfinished: parity with the reference store, and
 /// the old rows finish once.
 #[test]
-fn an_epoch_opened_on_a_live_store_matches_sqlite() {
-    let mut t = Trio::new("open-epoch");
+fn an_epoch_opened_on_a_live_store_matches_the_reference() {
+    let mut t = Pair::new();
     let (b, c) = (t.vol.b, t.vol.c);
     t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
     t.commit(&claimed(&t.vol, 2, 11, b"old-epoch", b));
@@ -1684,9 +1597,9 @@ fn an_epoch_opened_on_a_live_store_matches_sqlite() {
 const EXPECTED_NEW_EPOCH_COMPACT: u64 = 2;
 
 /// A volatile store reopened from a snapshot, then an epoch opening and new
-/// admissions: parity with SQLite opened on the same snapshot.
+/// admissions: parity with the reference store that holds the same snapshot.
 #[test]
-fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_sqlite() {
+fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_the_reference() {
     let dir = temp_dir("snapshot-epoch");
     let path = dir.join("store.sqlite");
     let limits = limits();
@@ -1705,17 +1618,13 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_sqlite() {
     let route_revision = vol.route_revision;
     let producer = vol.producer;
     drop(vol);
-    let sql_path = dir.join("copy-sql.sqlite");
-    let vol_path = dir.join("copy-vol.sqlite");
-    copy_database(&path, &sql_path);
-    copy_database(&path, &vol_path);
-    let mut sql = SqliteStore::open(&sql_path).expect("sqlite");
+    let mut mem = MemoryStore::reopen(SqliteStore::inspect(&path).expect("the image"));
     let mut reopened =
-        VolatileHandle::open_or_create(&vol_path, conformance::INCARNATION, limits, None, true)
+        VolatileHandle::open_or_create(&path, conformance::INCARNATION, limits, None, true)
             .expect("reopen");
-    assert_eq!(reopened.snapshot(), sql.snapshot());
+    assert_eq!(reopened.snapshot(), mem.snapshot());
     let epoch = conformance::open(&mut reopened);
-    assert_eq!(epoch, conformance::open(&mut sql));
+    assert_eq!(epoch, conformance::open(&mut mem));
     let w = World {
         store: (),
         producer,
@@ -1734,13 +1643,13 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_sqlite() {
         claimed(&w, 5, 12, b"after-reopen-5", b),
     ] {
         let reply = reopened.apply(&command);
-        assert_eq!(reply, sql.apply(&command));
-        assert_eq!(reopened.snapshot(), sql.snapshot());
+        assert_eq!(reply, mem.apply(&command));
+        assert_eq!(reopened.snapshot(), mem.snapshot());
     }
     for session in [b, c] {
         assert_eq!(
             reopened.read_work(session, None, 8),
-            sql.read_work(session, None, 8)
+            mem.read_work(session, None, 8)
         );
     }
     let compact_after = reopened.admission_paths().compact - compact_before;
@@ -1761,10 +1670,10 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_sqlite() {
     ] {
         let reply = reopened.apply(&command);
         assert!(reply.committed_now(), "{reply:?}");
-        assert_eq!(reply, sql.apply(&command));
+        assert_eq!(reply, mem.apply(&command));
     }
     let end = reopened.snapshot().expect("snapshot");
-    assert_eq!(Ok(&end), sql.snapshot().as_ref());
+    assert_eq!(Ok(&end), mem.snapshot().as_ref());
     assert!(end.outbound.is_empty());
     accounts_match_what_is_held(&end).expect("accounts");
     assert_eq!(
@@ -1772,17 +1681,15 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_sqlite() {
         "compact admissions after reopen"
     );
     drop(reopened);
-    drop(sql);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `LogStore` reopened from its `.mlog`, then an epoch opening and new
-/// admissions: parity with SQLite that received the same commands.
+/// admissions: parity with the reference store that received the same commands.
 #[test]
-fn a_log_store_reopened_then_opened_matches_sqlite() {
+fn a_log_store_reopened_then_opened_matches_the_reference() {
     let dir = temp_dir("mlog-epoch");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let limits = limits();
     let mut log = World::with_limits(
         &|incarnation, lim| {
@@ -1793,25 +1700,22 @@ fn a_log_store_reopened_then_opened_matches_sqlite() {
         },
         limits,
     );
-    let mut sql = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite"),
-        limits,
-    );
+    let mut mem = World::with_limits(&MemoryStore::create, limits);
     let (b, c) = (log.b, log.c);
     for command in [
         qos1_admission(&log, 1, b"sets-the-scope", &[c]),
         claimed(&log, 2, 11, b"before-restart", b),
     ] {
-        assert_eq!(log.store.apply(&command), sql.store.apply(&command));
+        assert_eq!(log.store.apply(&command), mem.store.apply(&command));
     }
     let (producer, route_revision) = (log.producer, log.route_revision);
     drop(log);
     let mut reopened =
         LogStore::open_or_create(&log_path, conformance::INCARNATION, limits, None, true)
             .expect("reopen log");
-    assert_eq!(reopened.snapshot(), sql.store.snapshot());
+    assert_eq!(reopened.snapshot(), mem.store.snapshot());
     let epoch = conformance::open(&mut reopened);
-    assert_eq!(epoch, conformance::open(&mut sql.store));
+    assert_eq!(epoch, conformance::open(&mut mem.store));
     let w = World {
         store: (),
         producer,
@@ -1828,12 +1732,12 @@ fn a_log_store_reopened_then_opened_matches_sqlite() {
         finish(&w, 4, 2, b, 12),
     ] {
         let reply = reopened.apply(&command);
-        assert_eq!(reply, sql.store.apply(&command));
-        assert_eq!(reopened.snapshot(), sql.store.snapshot());
+        assert_eq!(reply, mem.store.apply(&command));
+        assert_eq!(reopened.snapshot(), mem.store.snapshot());
     }
     let compact_after = reopened.store().admission_paths().compact - compact_before;
     // A second restart replays both epochs, compact rows included.
-    let expected = sql.store.snapshot().expect("snapshot");
+    let expected = mem.store.snapshot().expect("snapshot");
     drop(reopened);
     let mut again =
         LogStore::open_or_create(&log_path, conformance::INCARNATION, limits, None, true)
@@ -1855,15 +1759,14 @@ fn a_log_store_reopened_then_opened_matches_sqlite() {
     ] {
         let reply = again.apply(&command);
         assert!(reply.committed_now(), "{reply:?}");
-        assert_eq!(reply, sql.store.apply(&command));
+        assert_eq!(reply, mem.store.apply(&command));
     }
-    assert_eq!(again.snapshot(), sql.store.snapshot());
+    assert_eq!(again.snapshot(), mem.store.snapshot());
     assert_eq!(
         compact_after, EXPECTED_LOG_REOPEN_COMPACT,
         "compact admissions after restart"
     );
     drop(again);
-    drop(sql);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

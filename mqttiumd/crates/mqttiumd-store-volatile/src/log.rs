@@ -3316,10 +3316,10 @@ impl LogStore {
 
     /// Applies up to [`LOG_MAX_GROUP`] commands in one `fdatasync`ed WAL frame.
     ///
-    /// Exact parity with `SqliteStore::apply_group`: read-only groups execute
-    /// without disk I/O (even under `Durability::Failing`); groups that need a
-    /// write either commit durably as one atomic frame or leave state untouched
-    /// and answer `PendingOrUnknown` for every member.
+    /// Read-only groups execute without disk I/O (even under
+    /// `Durability::Failing`); groups that need a write either commit durably
+    /// as one atomic frame or leave state untouched and answer
+    /// `PendingOrUnknown` for every member.
     ///
     /// Three exceptions: a group whose frame would exceed `MAX_FRAME_BYTES`
     /// is committed as two groups, the first half before the second; so is
@@ -5643,8 +5643,8 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         use mqttiumd_lab::store::conformance::{World, fixture_limits};
+        use mqttiumd_lab::store::durable::MemoryStore;
         use mqttiumd_store_api::{Applied, DurableStore, UnknownCause};
-        use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
 
         use super::LogStore;
 
@@ -5682,22 +5682,15 @@ mod tests {
         let first = world.store.apply(&committed);
         assert!(first.committed_now(), "{first:?}");
 
-        // Snapshot at u64::MAX and compare against SQLite on the same state.
+        // Compare against the reference store, which holds the same at u64::MAX.
         let mut state = world.store.snapshot().expect("snapshot");
         let saved_revision = state.revision;
         state.revision = u64::MAX;
-        let sql_dir = TempDir::new("sqlite");
-        let sql_path = sql_dir.0.join("store.sqlite");
-        let lease = acquire_writer_lock(&sql_path).expect("lease");
-        save_state_atomic(&sql_path, &state, None, &lease).expect("save");
-        drop(lease);
-        let mut sql = SqliteStore::open(&sql_path).expect("open sqlite");
+        let mut reference = MemoryStore::reopen(state);
 
         let fresh = world.admission(2, 8, b"payload", &[world.c]);
-        let expected_group = sql
-            .apply_group(&[&committed, &fresh])
-            .expect("sqlite group");
-        let expected_single = sql.apply(&fresh);
+        let expected_group = [&committed, &fresh].map(|command| reference.apply(command));
+        let expected_single = reference.apply(&fresh);
         assert!(!expected_group[0].wrote() && !expected_group[0].committed_now());
         assert_eq!(
             expected_group[1],
