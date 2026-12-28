@@ -267,7 +267,7 @@ pub fn messages_in_memory(mode: StorageMode) -> Option<u32> {
 fn rows_in(memory: Medium) -> u32 {
     /// What a stored message takes of the memory without its content: its rows
     /// and those that lead to them.
-    const ROWS: u64 = 400;
+    const ROWS: u64 = 450;
     let part = memory.total / 100 * u64::from(25 - CleanSessions::PERCENT);
     u32::try_from(part / ROWS).unwrap_or(u32::MAX)
 }
@@ -669,11 +669,11 @@ mod tests {
             in_memory: Some(rows_in(gib)),
             ..Written::default()
         };
-        assert_eq!(written.capacities().stored_messages, 510_027);
+        assert_eq!(written.capacities().stored_messages, 453_357);
         assert_eq!(
             fewer_messages(&written).as_deref(),
             Some(
-                "mqttiumd_max_stored_messages 2000000 is lowered to 510027, what the memory has room for in the durable mode"
+                "mqttiumd_max_stored_messages 2000000 is lowered to 453357, what the memory has room for in the durable mode"
             )
         );
         // Not written, nobody asked for more.

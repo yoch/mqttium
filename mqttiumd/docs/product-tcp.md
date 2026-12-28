@@ -185,9 +185,9 @@ that size (the memory, on macOS; a file system that reports none), the stored
 messages may take 256 MiB if nothing is written, and a percentage that is
 written refuses the start (`stored_messages_limit_unmeasured`): a size must be
 given. In the `durable` mode the contents of the messages are in the file, and what
-says who has each of them to receive is in memory too, about 400 bytes a
+says who has each of them to receive is in memory too, about 450 bytes a
 message. The number of the stored messages is therefore bounded by 19% of the
-memory in that mode, 510,000 on a machine of 1 GiB: a higher
+memory in that mode, 450,000 on a machine of 1 GiB: a higher
 `mqttiumd_max_stored_messages` is lowered to it, with a warning at the start. A
 store that holds more, since the memory was reduced, starts, says so, and
 refuses what adds to them until enough is released. A message counts its content (its payload, its topic and its
