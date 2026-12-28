@@ -192,8 +192,12 @@ fn a_receipt_that_does_not_decode_is_refused() {
 }
 
 #[test]
-fn an_oversized_receipt_is_refused() {
+fn duplicate_evidence_and_an_oversized_receipt_are_refused() {
     let state = states::message(1);
+    invalid(
+        &state,
+        &["INSERT INTO fences(id) SELECT id FROM operations"],
+    );
     let most = ReadBudget::SNAPSHOT.max_field_bytes;
     let oversized = format!("UPDATE operations SET recipe=zeroblob({})", most + 1);
     refused_by(

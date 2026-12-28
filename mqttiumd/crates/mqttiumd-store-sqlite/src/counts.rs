@@ -47,6 +47,9 @@ pub(crate) fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<Content
     let receipts = count_within(conn, "operations", bounds.receipts)?;
     count_within(conn, "fences", bounds.receipts - receipts)?;
     count_within(conn, "receipt_origins", bounds.receipt_origins)?;
+    if evidence_twice(conn)? {
+        return Err(Fault::Corrupt);
+    }
     let (publications, publication_bytes) = publications(conn, bounds.publications())?;
     if publications > bounds.publications() {
         return Err(Fault::Read(ReadError::LimitExceeded));
@@ -67,6 +70,13 @@ pub(crate) fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<Content
     }
     contents.check_names(conn)?;
     Ok(contents)
+}
+
+/// Whether an operation has both a receipt and a fence.
+fn evidence_twice(conn: &Connection) -> Result<bool, Fault> {
+    let twice = "SELECT EXISTS(SELECT 1 FROM fences f \
+                 WHERE EXISTS(SELECT 1 FROM operations o WHERE o.id=f.id))";
+    Ok(conn.query_row(twice, [], |row| row.get(0))?)
 }
 
 /// The publications, counted up to one more than `bound`, and what the
