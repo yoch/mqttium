@@ -501,6 +501,7 @@ dependencies = [
  "mqttiumd-core",
  "mqttiumd-store-api",
  "mqttiumd-store-sqlite",
+ "mqttiumd-store-volatile",
  "proc-macro2",
  "rusqlite",
  "serde",

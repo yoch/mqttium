@@ -63,9 +63,9 @@ pub enum FaultPoint {
     /// its fence has not been written. A resolution that finds a receipt,
     /// a fence or a retired identity does not reach it.
     FenceTransit,
-    /// SQLite has written every row, but has not called COMMIT.
+    /// The command is ruled and what it writes is ready, but not committed.
     CommitPrepared,
-    /// SQLite's WAL hook after commit, before the application has its result.
+    /// The commit is durable; the application does not have its result.
     CommitLogged,
     /// The transaction is committed and no result exists yet.
     CommitApplied,
@@ -480,7 +480,7 @@ struct Halt {
 
 /// Commits several commands together and answers each, in their order,
 /// as `DurableStore::apply` would have answered them one after the other:
-/// as many answers as commands. `SqliteStore::apply_group` is one.
+/// as many answers as commands. `LogStore::apply_group` is one.
 pub type ApplyGroup<S> = fn(&mut S, &[&Command]) -> Vec<Applied>;
 
 /// What an adapter that commits in groups did, counted. It is evidence of
@@ -722,7 +722,7 @@ impl<S: DurableStore> SimStore<S> {
     }
 
     /// Selects the transaction barrier for an about-to-enter command.
-    /// The returned event is staged: only the SQLite callback may emit
+    /// The returned event is staged: only the callback of the store may emit
     /// it, and the child must stop if that callback is never reached.
     #[cfg(feature = "kill-points")]
     pub fn transaction_barrier(&mut self, action: StoreAction) -> Option<StoreEvent> {

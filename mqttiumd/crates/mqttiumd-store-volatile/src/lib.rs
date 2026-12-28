@@ -82,6 +82,10 @@ pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolic
 use mqttiumd_store_sqlite::{StateRows, StoredContents, StoredRows, Written};
 pub use snapshot::VolatileHandle;
 
+/// Whether this build has the points inside a commit of the log
+/// (`log-write-points`), which a build of the product never has.
+pub const LOG_WRITE_POINTS_ENABLED: bool = cfg!(feature = "log-write-points");
+
 use changes::Noted;
 use content::Content;
 use message::{Names, VPayload, VPublication};
@@ -1148,8 +1152,7 @@ impl VolatileStore {
         Ok(self.wills.has_client(client))
     }
 
-    /// Applies up to `MAX_GROUP` commands in order with exact parity to
-    /// `SqliteStore::apply_group`.
+    /// Applies up to `MAX_GROUP` commands in order, as one commit.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
         if commands.len() > MAX_GROUP {
             return Err(GroupRefused::TooLarge {
@@ -1165,8 +1168,8 @@ impl VolatileStore {
         let replies: Vec<Applied> = commands.iter().map(|c| self.apply(c)).collect();
         // On a failing medium nothing is written: a member that needed a
         // write was answered `FailingMedium`, and the group is then not
-        // committed, as `SqliteStore::apply_group` answers it. A group that
-        // needed no write keeps the answers of its members.
+        // committed. A group that needed no write keeps the answers of its
+        // members.
         if self.durability == Durability::Failing {
             return Ok(collapse_on_failing_medium(replies));
         }

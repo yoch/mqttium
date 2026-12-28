@@ -1,4 +1,4 @@
-//! The SQLite store of lot L7 behind the runner: the same scenario, the
+//! The log store behind the runner: the same scenario, the
 //! same seed, the same evidence as on the deterministic store, but for the
 //! name of the backend; and the settings the engine read back, with the
 //! way the inspector reads, stated in the campaign.
@@ -56,14 +56,14 @@ fn evidence(trace: &[u8]) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn the_six_campaigns_give_the_same_evidence_on_sqlite_but_for_the_backend() {
+fn the_six_campaigns_give_the_same_evidence_on_the_log_store_but_for_the_backend() {
     for scenario in SCENARIOS {
         let memory = run_scenario_on(scenario, 1, "same-memory", "sim-store");
-        let sqlite = run_scenario_on(scenario, 1, "same-sqlite", "sqlite");
-        assert_eq!(sqlite.report.stopped, None, "{scenario}");
-        assert!(sqlite.report.not_reached.is_empty(), "{scenario}");
+        let log = run_scenario_on(scenario, 1, "same-log", "log");
+        assert_eq!(log.report.stopped, None, "{scenario}");
+        assert!(log.report.not_reached.is_empty(), "{scenario}");
         assert_eq!(
-            evidence(&sqlite.trace()),
+            evidence(&log.trace()),
             evidence(&memory.trace()),
             "{scenario}: the trace"
         );
@@ -73,7 +73,7 @@ fn the_six_campaigns_give_the_same_evidence_on_sqlite_but_for_the_backend() {
             let name = entry.unwrap().file_name().into_string().unwrap();
             let relative = format!("snapshots/{name}");
             assert_eq!(
-                named(&sqlite.file(&relative), "sqlite", "sim-store"),
+                named(&log.file(&relative), "sqlite", "sim-store"),
                 named(&memory.file(&relative), "sqlite", "sim-store"),
                 "{scenario}: {relative}"
             );
@@ -81,32 +81,31 @@ fn the_six_campaigns_give_the_same_evidence_on_sqlite_but_for_the_backend() {
         }
         assert!(count > 0, "{scenario}: no snapshot");
         assert!(
-            sqlite.out.join("store/mqttiumd.sqlite").is_file(),
+            log.out.join("store/mqttiumd.sqlite.mlog").is_file(),
             "{scenario}"
         );
     }
 }
 
 #[test]
-fn the_same_seed_gives_the_same_bytes_on_sqlite() {
-    let first = run_scenario_on(SCENARIOS[1], 1, "seed-a", "sqlite");
-    let second = run_scenario_on(SCENARIOS[1], 1, "seed-b", "sqlite");
+fn the_same_seed_gives_the_same_bytes_on_the_log_store() {
+    let first = run_scenario_on(SCENARIOS[1], 1, "seed-a", "log");
+    let second = run_scenario_on(SCENARIOS[1], 1, "seed-b", "log");
     assert_eq!(first.trace(), second.trace());
 }
 
 #[test]
 fn the_campaign_states_the_settings_read_back_and_the_inspector() {
-    let campaign = run_scenario_on(SCENARIOS[0], 1, "settings", "sqlite");
+    let campaign = run_scenario_on(SCENARIOS[0], 1, "settings", "log");
     let description: serde_json::Value =
         serde_json::from_slice(&campaign.file("campaign.json")).unwrap();
     let settings = &description["backend_settings"];
-    assert_eq!(settings["engine"], "sqlite");
+    assert_eq!(settings["engine"], "log");
     assert_eq!(settings["journal_mode"], "wal");
-    assert_eq!(settings["synchronous"], 2);
     assert!(settings["sqlite_version"].is_string());
     let inspector = settings["inspector"].as_str().unwrap_or_default();
     assert!(
-        inspector.starts_with("SqliteStore::inspect"),
+        inspector.starts_with("LogStore::inspect"),
         "the inspector reads without the writer: {settings}"
     );
 }

@@ -57,7 +57,7 @@ pub use super::failure::Stop;
 use mqttiumd_store_api::ReadPhase;
 
 /// Evidence staged for one concrete command. It is emitted only by the
-/// callback at the selected SQLite point; it is never normal evidence
+/// callback at the selected point of the store; it is never normal evidence
 /// merely because the supervisor selected an EnterWriter action.
 #[cfg(feature = "kill-points")]
 pub struct TransactionBarrier {

@@ -22,7 +22,7 @@ const SCENARIO: &str = "tests/scenarios/order/ORDER-A.json";
 
 #[test]
 fn a_pubrec_waits_for_that_of_an_earlier_publication_whose_result_is_late() {
-    for backend in ["sim-store", "sqlite"] {
+    for backend in ["sim-store", "log"] {
         for seed in 1..=4 {
             let case = format!("{backend} seed {seed}");
             let campaign = run_scenario_on(SCENARIO, seed, "order", backend);

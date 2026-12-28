@@ -61,7 +61,9 @@ fn the_recorded_command_replays_the_campaign_on(backend: &str) {
     let trace = fs::read(out.join("trace.jsonl")).expect("trace.jsonl");
     let _ = fs::remove_dir_all(&out);
     assert_eq!(replayed["covers"]["backend"], backend, "{command}");
-    assert_eq!(manifest["backend"], backend, "{command}");
+    // The contracts name a store in a file `sqlite`.
+    let named = if backend == "log" { "sqlite" } else { backend };
+    assert_eq!(manifest["backend"], named, "{command}");
     for member in ["run_id", "seed", "scenario", "scheduler_version"] {
         assert_eq!(replayed[member], recorded[member], "{member}");
     }
@@ -87,6 +89,6 @@ fn the_recorded_command_replays_a_campaign_of_the_deterministic_store() {
 }
 
 #[test]
-fn the_recorded_command_replays_a_campaign_of_the_sqlite_store() {
-    the_recorded_command_replays_the_campaign_on("sqlite");
+fn the_recorded_command_replays_a_campaign_of_the_log_store() {
+    the_recorded_command_replays_the_campaign_on("log");
 }

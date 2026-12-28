@@ -1,7 +1,7 @@
 //! Extended-recipe campaigns: wide-mask retained admission (recipe kind 20,
 //! 17 targets > legacy 16-bit mask) and annotated MQTT 5 PUBLISH admission
 //! (recipe kind 23, all five application properties), played across crash and
-//! restart on both `sim-store` and `sqlite` and judged by the independent
+//! restart on both `sim-store` and `log` and judged by the independent
 //! Python oracle.
 
 #[path = "bench_support.rs"]
@@ -54,7 +54,7 @@ fn recipe_tags(campaign: &bench_support::Campaign, checkpoint: &str) -> Vec<u8> 
 
 #[test]
 fn wide_mask_retained_campaign_commits_recipe_20_and_passes_oracle_on_both_stores() {
-    for backend in ["sim-store", "sqlite"] {
+    for backend in ["sim-store", "log"] {
         let scenario = "tests/scenarios/p1/WIDE-A.json";
         let campaign = run_scenario_on(scenario, 1, &format!("wide-a-{backend}"), backend);
         assert_eq!(campaign.report.stopped, None, "{backend}");
@@ -107,7 +107,7 @@ fn wide_mask_retained_campaign_commits_recipe_20_and_passes_oracle_on_both_store
 
 #[test]
 fn annotated_publish_campaign_commits_recipe_23_and_passes_oracle_on_both_stores() {
-    for backend in ["sim-store", "sqlite"] {
+    for backend in ["sim-store", "log"] {
         let scenario = "tests/scenarios/p1/ANNOTATED-A.json";
         let campaign = run_scenario_on(scenario, 1, &format!("annotated-a-{backend}"), backend);
         assert_eq!(campaign.report.stopped, None, "{backend}");

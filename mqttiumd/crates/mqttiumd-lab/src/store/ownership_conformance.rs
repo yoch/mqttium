@@ -1,6 +1,6 @@
 //! Session ownership, the Will QoS, `PolicyRevoked` and the policy purge,
 //! written against `DurableStore` and run identically against every store
-//! (the oracle, SQLite, the in-memory store and its log store).
+//! (the oracle, the in-memory store and its log store).
 //!
 //! Access decisions these tests pin:
 //! - ownership is the store's authority: another user's Open of a ClientID

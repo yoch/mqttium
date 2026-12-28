@@ -7,13 +7,16 @@
 //! the broker, and what the manifest must say about the engine. A backend
 //! states those four things and nothing else.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 use mqttiumd_contract::command::Command;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_store_api::{Applied, ReadError};
+use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_volatile::{Contents, LOG_MAX_GROUP, LOG_WRITE_POINTS_ENABLED, LogStore};
 
 use crate::store::adapter::ApplyGroup;
 use crate::store::durable::{DurableState, DurableStore, Limits, MemoryStore};
@@ -23,7 +26,8 @@ pub trait Backend {
     type Store: DurableStore;
 
     /// The name of the backend in the trace header, the snapshots and
-    /// the run manifest (`sim-store` or `sqlite`).
+    /// the run manifest. The contracts know two: `sim-store`, and `sqlite`
+    /// for a store in a file.
     fn name(&self) -> &'static str;
 
     /// A new, empty data set: no session, no epoch open.
@@ -42,8 +46,9 @@ pub trait Backend {
     /// the supervisor, `None` when it runs in a child or does not run.
     fn inspect(&self, store: Option<&Self::Store>) -> Result<DurableState, ReadError>;
 
-    /// What the campaign states about the engine: for SQLite its exact
-    /// version, compile options and the settings read back (DEM-011).
+    /// What the campaign states about the engine: for the log store the
+    /// exact version of SQLite, its compile options and the settings of the
+    /// file read back (DEM-011).
     fn describe(&self) -> Value;
 
     /// What a crash is on this backend, for the coverage of a campaign.
@@ -56,8 +61,8 @@ pub trait Backend {
         None
     }
 
-    /// The name a campaign is asked for and replayed by. It is the name
-    /// of the store unless a mode of the writer has a name of its own.
+    /// The name a campaign is asked for and replayed by, where the name of
+    /// the contracts does not tell the engine or the mode of its writer.
     fn requested_as(&self) -> &'static str {
         self.name()
     }
@@ -99,60 +104,98 @@ impl Backend for Memory {
     }
 }
 
-/// How the inspector of the SQLite backend reads the durable state.
-const INSPECTOR: &str = "SqliteStore::inspect: a connection of its own opened read-only (mode=ro, never immutable), one read transaction, closed before the snapshot is written; no checkpoint; never the writer's connection";
+/// How the inspector of the log store reads the durable state.
+const INSPECTOR: &str = "LogStore::inspect: what a start would find, read from copies of the file and of its log; neither is changed; never the writer's store";
 
-/// The settings the SQLite engine read back when `store` was opened, as
+/// The settings of the engine read back once `store` was opened at `path`, as
 /// the manifest records them and as a child process reports them at its
-/// start-up for the supervisor to compare.
-#[must_use]
-pub fn sqlite_settings(store: &mqttiumd_store_sqlite::SqliteStore) -> Value {
-    let settings = store.effective_settings();
-    json!({
-        "engine": "sqlite",
-        "sqlite_version": settings.sqlite_version,
-        "compile_options": settings.compile_options,
-        "journal_mode": settings.journal_mode,
-        "synchronous": settings.synchronous,
-        "user_version": settings.user_version,
-        "page_size": settings.page_size,
-        "wal_autocheckpoint": settings.wal_autocheckpoint,
-        "kill_points": settings.kill_points,
-        "checkpoint_policy": settings.checkpoint_policy,
-        "read_back": "after they were set, at each opening",
+/// start-up for the supervisor to compare. The file is asked through a
+/// connection of its own, opened read-only.
+pub fn log_settings(store: &LogStore, path: &Path) -> Result<Value, ReadError> {
+    let file = file_settings(path).map_err(|_| ReadError::Unavailable)?;
+    let checkpoint_bytes = store.checkpoint_bytes();
+    Ok(json!({
+        "engine": "log",
+        "contents": "in the file, once a checkpoint wrote them",
+        "commit": "a frame of the log, synced before the answer",
+        "sqlite_version": file.sqlite_version,
+        "compile_options": file.compile_options,
+        "journal_mode": file.journal_mode,
+        "user_version": file.user_version,
+        "page_size": file.page_size,
+        "checkpoint_bytes": checkpoint_bytes,
+        "kill_points": LOG_WRITE_POINTS_ENABLED,
+        "checkpoint_policy": if checkpoint_bytes == u64::MAX {
+            "disabled-while-kill-hook-armed"
+        } else {
+            "the log reached checkpoint_bytes"
+        },
+        "read_back": "at each opening",
+    }))
+}
+
+struct FileSettings {
+    sqlite_version: String,
+    compile_options: Vec<String>,
+    journal_mode: String,
+    user_version: i64,
+    page_size: i64,
+}
+
+fn file_settings(path: &Path) -> rusqlite::Result<FileSettings> {
+    let file = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let options = file
+        .prepare("PRAGMA compile_options")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(FileSettings {
+        sqlite_version: file.query_row("SELECT sqlite_version()", [], |row| row.get(0))?,
+        compile_options: options,
+        journal_mode: file.query_row("PRAGMA journal_mode", [], |row| row.get(0))?,
+        user_version: file.query_row("PRAGMA user_version", [], |row| row.get(0))?,
+        page_size: file.query_row("PRAGMA page_size", [], |row| row.get(0))?,
     })
 }
 
-/// The SQLite store of lot L7, in one file of the campaign.
+/// Opens the store that a run left at `path`, under the limits it had.
+pub fn open_log(path: &Path) -> Result<LogStore, ReadError> {
+    let limits = SqliteStore::inspect(path)?.limits;
+    // Never used: the store exists.
+    let incarnation = StoreIncarnation::new(1);
+    LogStore::open_with_contents(path, incarnation, limits, None, true, Contents::OnFile)
+        .map_err(|error| error.read_error())
+}
+
+/// The store of the product, in one file of the campaign and its log. The
+/// contents of the messages are kept in the file, as `durable` does.
 #[derive(Clone, Debug)]
-pub struct Sqlite {
+pub struct Log {
     /// The file of the data set.
     pub path: PathBuf,
-    /// The settings the engine read back at the last opening.
+    /// The settings read back at the last opening.
     settings: Option<Value>,
     /// Whether the writer commits the commands waiting together in one
-    /// transaction (`SqliteStore::apply_group`, record 0045).
+    /// frame (`LogStore::apply_group`, record 0045).
     grouped: bool,
 }
 
-/// The name of the SQLite backend whose writer commits in groups. The
-/// store, the trace header, the manifest and the snapshots say `sqlite`:
-/// the engine and the file are the same.
-pub const SQLITE_GROUP: &str = "sqlite-group";
+/// The name a campaign on the log store is asked for by.
+pub const LOG: &str = "log";
+
+/// The name of the log store whose writer commits in groups: the engine and
+/// the files are the same.
+pub const LOG_GROUP: &str = "log-group";
 
 /// What the campaign of a grouped writer says of its commits.
-pub const GROUP_COMMIT: &str = "groups (record 0045): the action that moves a command into the writer takes with it the consecutive Persist commands waiting in the transit of the store adapter that no fault holds, and SqliteStore::apply_group commits them in one transaction; the evidence of each member is recorded after that call returned, every commit before any result";
+pub const GROUP_COMMIT: &str = "groups (record 0045): the action that moves a command into the writer takes with it the consecutive Persist commands waiting in the transit of the store adapter that no fault holds, and LogStore::apply_group commits them in one frame; the evidence of each member is recorded after that call returned, every commit before any result";
 
-/// `SqliteStore::apply_group` as the store adapter calls it. A group the
+/// `LogStore::apply_group` as the store adapter calls it. A group the
 /// store refuses is answered by no member: the adapter then stops.
-fn apply_group(
-    store: &mut mqttiumd_store_sqlite::SqliteStore,
-    commands: &[&Command],
-) -> Vec<Applied> {
+fn apply_group(store: &mut LogStore, commands: &[&Command]) -> Vec<Applied> {
     store.apply_group(commands).unwrap_or_default()
 }
 
-impl Sqlite {
+impl Log {
     /// The store of a campaign, in `path`, which does not exist yet.
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
@@ -172,13 +215,14 @@ impl Sqlite {
         }
     }
 
-    fn remember(&mut self, store: &mqttiumd_store_sqlite::SqliteStore) {
-        self.settings = Some(sqlite_settings(store));
+    fn remembered(&mut self, store: LogStore) -> Result<LogStore, ReadError> {
+        self.settings = Some(log_settings(&store, &self.path)?);
+        Ok(store)
     }
 }
 
-impl Backend for Sqlite {
-    type Store = mqttiumd_store_sqlite::SqliteStore;
+impl Backend for Log {
+    type Store = LogStore;
 
     fn name(&self) -> &'static str {
         "sqlite"
@@ -188,7 +232,7 @@ impl Backend for Sqlite {
         &mut self,
         incarnation: StoreIncarnation,
         limits: Limits,
-    ) -> Result<Self::Store, ReadError> {
+    ) -> Result<LogStore, ReadError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| match error.kind() {
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound => {
@@ -197,26 +241,23 @@ impl Backend for Sqlite {
                 _ => ReadError::Io,
             })?;
         }
-        let store = mqttiumd_store_sqlite::SqliteStore::create(&self.path, incarnation, limits)
-            .map_err(|error| error.read_error())?;
-        self.remember(&store);
-        Ok(store)
+        let contents = Contents::OnFile;
+        let store =
+            LogStore::open_with_contents(&self.path, incarnation, limits, None, false, contents)
+                .map_err(|error| error.read_error())?;
+        self.remembered(store)
     }
 
-    fn reopen_after_crash(&mut self, store: Self::Store) -> Result<Self::Store, ReadError> {
-        // The connection goes with the process; the next start-up opens
-        // the same file and finds what the engine made durable.
+    fn reopen_after_crash(&mut self, store: LogStore) -> Result<LogStore, ReadError> {
+        // What is in memory goes with the process; the next start-up opens
+        // the same files and finds what the engine made durable.
         drop(store);
-        let store = mqttiumd_store_sqlite::SqliteStore::open(&self.path)
-            .map_err(|error| error.read_error())?;
-        self.remember(&store);
-        Ok(store)
+        let store = open_log(&self.path)?;
+        self.remembered(store)
     }
 
-    fn inspect(&self, _store: Option<&Self::Store>) -> Result<DurableState, ReadError> {
-        // Without the writer: a connection of its own, read-only, one read
-        // transaction, closed before the answer; never a checkpoint.
-        mqttiumd_store_sqlite::SqliteStore::inspect(&self.path)
+    fn inspect(&self, _store: Option<&LogStore>) -> Result<DurableState, ReadError> {
+        LogStore::inspect(&self.path).map_err(|error| error.read_error())
     }
 
     fn describe(&self) -> Value {
@@ -228,17 +269,15 @@ impl Backend for Sqlite {
     }
 
     fn crash(&self) -> &'static str {
-        "simulated: the store adapter and its connection are dropped and the same file is opened again, in the same operating-system process; no process is killed"
+        "simulated: the store adapter and its store are dropped and the same files are opened again, in the same operating-system process; no process is killed"
     }
 
-    fn group_commit(&self) -> Option<(ApplyGroup<Self::Store>, usize)> {
-        self.grouped.then_some((
-            apply_group as ApplyGroup<Self::Store>,
-            mqttiumd_store_sqlite::MAX_GROUP,
-        ))
+    fn group_commit(&self) -> Option<(ApplyGroup<LogStore>, usize)> {
+        self.grouped
+            .then_some((apply_group as ApplyGroup<LogStore>, LOG_MAX_GROUP))
     }
 
     fn requested_as(&self) -> &'static str {
-        if self.grouped { SQLITE_GROUP } else { "sqlite" }
+        if self.grouped { LOG_GROUP } else { LOG }
     }
 }
