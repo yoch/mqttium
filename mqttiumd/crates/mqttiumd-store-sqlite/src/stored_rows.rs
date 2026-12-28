@@ -128,9 +128,29 @@ impl<'c> StoredRows<'c> {
         Ok(())
     }
 
-    /// The contents, each with its number, without their bytes.
-    pub fn sizes(&self, write: impl FnMut(u64, PayloadId, &PayloadSize) -> Written) -> Written {
-        self.payloads_as(write)
+    /// The publications, each with its content if that is still stored: its
+    /// number and its length, without its bytes.
+    pub fn publications_and_sizes(
+        &self,
+        mut write: impl FnMut(PublicationId, &PublicationRecord, Option<(u64, PayloadSize)>) -> Written,
+    ) -> Written {
+        let sql = "SELECT p.id, p.operation, p.source, p.topic, p.qos, p.retain, p.payload, \
+                   p.retained_version, p.expiry_from, p.expiry_interval, p.properties, \
+                   c.number, length(c.bytes), c.refs FROM publications p LEFT JOIN payloads c \
+                   ON c.number = p.content AND c.id = p.payload ORDER BY p.id";
+        self.each(sql, |row| {
+            let (id, record) = publication(row, self.budget)?;
+            let content = match row.get(11)? {
+                None => None,
+                Some(at) => {
+                    let length =
+                        u64::try_from(row.get::<_, i64>(12)?).map_err(|_| Fault::Corrupt)?;
+                    let references = number(row, 13)?;
+                    Some((content_number(at)?, PayloadSize { length, references }))
+                }
+            };
+            write(id, &record, content)
+        })
     }
 
     fn payloads_as<P: ReadPayload>(

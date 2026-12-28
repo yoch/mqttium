@@ -377,6 +377,21 @@ fn a_start_refuses_a_content_that_is_not_the_one_it_names() {
     );
 }
 
+/// The start of a store sees the contents by the messages that name them.
+#[test]
+fn a_content_that_no_message_names_is_refused() {
+    let damage = "INSERT INTO payloads (id, refs, bytes) \
+         SELECT zeroblob(32), refs, x'' FROM payloads; \
+         UPDATE meta SET used_payloads=x'0000000000000002'";
+    refused_by(
+        By::Start,
+        &states::message(2),
+        "",
+        damage,
+        ReadError::InvalidData,
+    );
+}
+
 /// The deliveries of a message are made by one commit, which the store has once.
 #[test]
 fn a_message_with_deliveries_of_two_commits_is_refused() {

@@ -69,10 +69,10 @@ use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
     MAX_CLIENT_ID_BYTES, MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
-    MessageExpirySweep, ObligationPhase, OpenReceipts, ReadBudget, ReadError, RecoveryCursor,
-    RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget, RunLimits,
-    SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause, WillPage,
-    WorkPage, client_bytes, exceeds, publication_bytes, will_content,
+    MessageExpirySweep, ObligationPhase, OpenReceipts, PublicationRecord, ReadBudget, ReadError,
+    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
+    RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause,
+    WillPage, WorkPage, client_bytes, exceeds, publication_bytes, will_content,
 };
 
 pub use content::Contents;
@@ -97,7 +97,9 @@ pub enum GroupRefused {
 pub const LOG_WRITE_POINTS_ENABLED: bool = cfg!(feature = "log-write-points");
 
 use changes::Noted;
-use messages::{Claims, Delivery, Message, Messages, Rest, SharedContent, SharedContents, Stage};
+use messages::{
+    Claims, Delivery, Message, Messages, Rest, SharedContent, SharedContents, Stage, contents,
+};
 use order::PublicationOrder;
 use replay::{Page, Replay, Streams};
 use session_work::SessionObligations;
@@ -298,6 +300,10 @@ pub struct VolatileStore {
     /// (`RecoveryCursor`); never part of durable state.
     pub(crate) recovery_read: core::cell::Cell<u64>,
 }
+
+/// Takes a publication of a state, with its content if that is still stored.
+type TakePublication<'a> =
+    dyn FnMut(PublicationId, &PublicationRecord, Option<SharedContent>) -> Written + 'a;
 
 /// What was decided of a command before it runs: by the policy and the
 /// settings of this run (`ruling`), or by the frame that says how it ran
@@ -638,6 +644,7 @@ impl VolatileStore {
     /// are not of one of its messages and one of its sessions.
     pub fn of_rows(state: &impl StateRows) -> Result<Self, OpenError> {
         Self::of_rows_and(state, Contents::InMemory, |take| {
+            let mut contents = SharedContents::new();
             state.payloads(|number, id, row| {
                 let length = u32::try_from(row.bytes.len()).map_err(|_| OpenError::Corrupt)?;
                 let content = SharedContent {
@@ -646,31 +653,37 @@ impl VolatileStore {
                     length,
                     holders: row.references,
                 };
-                take(id, content)
-            })
+                contents.insert(id, content);
+                Ok(())
+            })?;
+            state.publications(|id, row, _| take(id, row, contents.get(&row.payload).cloned()))
         })
     }
 
     /// As `of_rows`, for a file whose messages stay in it.
     pub(crate) fn of_rows_on_file(state: &StoredRows<'_>) -> Result<Self, OpenError> {
         Self::of_rows_and(state, Contents::OnFile, |take| {
-            state.sizes(|number, id, row| {
-                let length = u32::try_from(row.length).map_err(|_| OpenError::Corrupt)?;
-                let content = SharedContent {
-                    number,
-                    bytes: None,
-                    length,
-                    holders: row.references,
+            state.publications_and_sizes(|id, row, content| {
+                let content = match content {
+                    None => None,
+                    Some((number, size)) => Some(SharedContent {
+                        number,
+                        bytes: None,
+                        length: u32::try_from(size.length).map_err(|_| OpenError::Corrupt)?,
+                        holders: size.references,
+                    }),
                 };
-                take(id, content)
+                take(id, row, content)
             })
         })
     }
 
+    /// `publications` gives those of `state`, each with its content if that is
+    /// still stored.
     fn of_rows_and(
         state: &impl StateRows,
         kept: Contents,
-        contents: impl FnOnce(&mut dyn FnMut(PayloadId, SharedContent) -> Written) -> Written,
+        publications: impl FnOnce(&mut TakePublication<'_>) -> Written,
     ) -> Result<Self, OpenError> {
         let meta = state.meta();
         let mut active_sessions = 0usize;
@@ -745,19 +758,23 @@ impl VolatileStore {
             Ok(())
         })?;
         let mut shared = SharedContents::new();
-        contents(&mut |id, content| {
-            shared.insert(id, content);
-            Ok(())
-        })?;
         let mut messages = Messages::new();
         let mut claims = Claims::new();
         let mut publication_order = PublicationOrder::default();
         let mut expiring_publications = 0usize;
-        state.publications(|id, row, _| {
+        publications(&mut |id, row, content| {
             let mut rest = Rest::of(id, row);
-            let own = (!row.retain).then(|| shared.remove(&row.payload)).flatten();
-            let (number, length) = own.as_ref().map_or((0, 0), |own| (own.number, own.length));
-            rest.content = own.and_then(|own| own.bytes);
+            let (number, length) = match (content, row.retain) {
+                (None, _) => (0, 0),
+                (Some(content), true) => {
+                    shared.insert(row.payload, content);
+                    (0, 0)
+                }
+                (Some(content), false) => {
+                    rest.content = content.bytes;
+                    (content.number, content.length)
+                }
+            };
             let mut message = Message::new(Revision::new(number), rest, length);
             message.set_expiry(row.expiry);
             if let Some(version) = row.retained_version {
@@ -806,6 +823,16 @@ impl VolatileStore {
         if messages.iter().any(|(_, message)| {
             !message.retain() && (message.number() == 0) != (message.count() == 0)
         }) {
+            return Err(OpenError::Corrupt);
+        }
+        // No content is without a message, nor in two that do not share it.
+        let (mut payloads, mut payload_bytes) = (0, 0);
+        for (_, content) in contents(&messages, &shared) {
+            payloads += 1;
+            payload_bytes += u64::from(content.length);
+        }
+        if (payloads, payload_bytes) != (meta.accounts.payloads, meta.accounts.payload_bytes.get())
+        {
             return Err(OpenError::Corrupt);
         }
         let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
