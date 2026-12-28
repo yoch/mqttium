@@ -18,10 +18,10 @@ use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions, 
 use mqttiumd_contract::replay_page::{self, InlineBounds, ReplayPage};
 use mqttiumd_contract::retained::ReplaySubscriptions;
 use mqttiumd_store_api::{
-    Accounts, Applied, ReadBudget, ReplayStreamRecord, RetainedRecord, UnknownCause,
+    Accounts, Applied, ReadBudget, ReadError, ReplayStreamRecord, RetainedRecord, UnknownCause,
 };
 
-use crate::messages::{Delivery, Rest};
+use crate::messages::Delivery;
 use crate::tables::VSession;
 use crate::{CommitErr, Ruling, Step, VolatileStore, read, text_of};
 
@@ -159,8 +159,8 @@ impl Streams {
 }
 
 /// The retained messages a replay serves, in the order it numbers its copies,
-/// each with the QoS of its copy and with what the copy takes of it.
-pub(crate) type Served = Vec<(PublicationId, Qos, Rest)>;
+/// each with the most QoS of its copy.
+pub(crate) type Served = Vec<(PublicationId, Qos)>;
 
 /// How a SUBSCRIBE is served the retained messages it asks for.
 pub(crate) enum Replay {
@@ -229,7 +229,7 @@ impl<'a> Reader<'a> {
         value: &RetainedRecord,
         options: SubscriptionOptions,
         most: Qos,
-    ) -> Step<Option<(PublicationId, Qos, Rest)>> {
+    ) -> Step<Option<(PublicationId, Qos)>> {
         let client = self.session.client_id.as_slice();
         if options.no_local() && value.producer_client_id.as_slice() == client {
             return Ok(None);
@@ -256,20 +256,15 @@ impl<'a> Reader<'a> {
             (Some(_), None) => false,
             (Some(expiry), Some(now)) => expiry.state(now) != ExpiryState::Expired,
         };
-        if !fresh {
-            return Ok(None);
-        }
-        let rest = self.store.rest_of(value.publication, message);
-        let rest = rest.map_err(UnknownCause::Read)?.into_owned();
-        Ok(Some((value.publication, rest.qos.min(most), rest)))
+        Ok(fresh.then_some((value.publication, most)))
     }
 }
 
 /// The copies a replay makes, before it makes them.
 #[derive(Default)]
 struct Copies {
-    /// The copy, its QoS, and the retained message it is of.
-    rows: Vec<(PublicationId, Qos, (PublicationId, Rest))>,
+    /// The copy, the retained message it is of and its QoS.
+    rows: Vec<(PublicationId, PublicationId, Qos)>,
     costs: Accounts,
     above_qos0: u32,
 }
@@ -292,8 +287,10 @@ impl VolatileStore {
     /// What the access policy and the settings of this run decide of
     /// `recipe`, a command not settled yet, or why nothing says it. The log
     /// asks before it writes, and its frame says it: a recovery has neither
-    /// the policy, nor a purge under way, nor those settings.
-    pub(crate) fn ruling(&self, recipe: &Recipe) -> Result<Ruling, UnknownCause> {
+    /// the policy, nor a purge under way, nor those settings. The command then
+    /// reads nothing of the file: one that could not would be in the log and
+    /// not in the state.
+    pub(crate) fn ruling(&mut self, recipe: &Recipe) -> Result<Ruling, UnknownCause> {
         let ruling = if self.fenced_by_purge(recipe)? {
             Ruling::Fenced
         } else if let Some(replay) = recipe.replay_subscriptions() {
@@ -303,11 +300,9 @@ impl VolatileStore {
         } else {
             Ruling::AsIs
         };
-        match ruling {
-            Ruling::Subscribe(Err(CommitErr::NotWritten(cause)))
-            | Ruling::Page(Err(CommitErr::NotWritten(cause))) => Err(cause),
-            ruling => Ok(ruling),
-        }
+        self.bring_back(ruling.served())
+            .map_err(UnknownCause::Read)?;
+        Ok(ruling)
     }
 
     /// Runs again a command as a frame of the log says that it ran; None if it
@@ -316,7 +311,7 @@ impl VolatileStore {
         &mut self,
         command: &Command,
         framed: Framed<'_>,
-    ) -> Option<Applied> {
+    ) -> Result<Option<Applied>, ReadError> {
         let recipe = command.recipe.get();
         let named = match framed {
             Framed::Served(named) => Some(named),
@@ -328,21 +323,18 @@ impl VolatileStore {
                 let bounds = InlineBounds::WHOLE;
                 Ruling::Subscribe(self.replay_of(replay, observed(recipe), bounds, named))
             }
-            (None, _, Framed::InPages) => return None,
+            (None, _, Framed::InPages) => return Ok(None),
             (None, Recipe::ReplayPage(page), _) => Ruling::Page(self.page_of(page, named)),
             (None, _, Framed::AsIs) => Ruling::AsIs,
-            (None, _, Framed::Served(_)) => return None,
+            (None, _, Framed::Served(_)) => return Ok(None),
         };
         // Each message it names is retained, in this order, and served.
-        let served = match &ruling {
-            Ruling::Subscribe(Ok(Replay::AtOnce { served, .. })) => Some(served),
-            Ruling::Page(Ok(page)) => Some(&page.served),
-            _ => None,
-        };
+        let served = ruling.served();
         if named.is_some_and(|named| served.is_none_or(|served| served.len() != named.len())) {
-            return None;
+            return Ok(None);
         }
-        Some(self.apply_ruled(command, ruling))
+        self.bring_back(served)?;
+        Ok(Some(self.apply_ruled(command, ruling)))
     }
 
     /// For each change of a SUBSCRIBE, whether it is owed the retained
@@ -421,9 +413,8 @@ impl VolatileStore {
                 return Ok(false);
             }
             let copy = reader.copy_of(topic, value, route.options, route.qos)?;
-            let is_served = copy.is_some();
             served.extend(copy);
-            Step::Ok(is_served)
+            Step::Ok(copy.is_some())
         })?;
         Ok(Page {
             after: page.after.map(<[u8]>::to_vec),
@@ -434,11 +425,11 @@ impl VolatileStore {
 
     /// The copies of `served`, whose identities follow `first`: each has a
     /// publication of its own, on the payload it shares.
-    fn copies(&self, served: Served, first: PublicationId) -> Step<Copies> {
+    fn copies(&self, served: &[(PublicationId, Qos)], first: PublicationId) -> Step<Copies> {
         let mut copies = Copies::default();
         copies.rows.reserve_exact(served.len());
         copies.costs.references = References::new(served.len() as u64);
-        for (index, (version, qos, rest)) in (0u64..).zip(served) {
+        for (index, &(version, most)) in (0u64..).zip(served) {
             let sequence = first.sequence().get().checked_add(index).ok_or(FAILED)?;
             let id = PublicationId::new(
                 first.incarnation(),
@@ -450,9 +441,11 @@ impl VolatileStore {
             if self.messages.contains_key(&id) || source.held(version, &self.shared).is_none() {
                 return Err(FAILED);
             }
+            let unread = UnknownCause::Read(ReadError::Unavailable);
+            let qos = source.rest().ok_or(unread)?.qos.min(most);
             copies.costs.publication_bytes += source.own_bytes();
             copies.above_qos0 += u32::from(qos != Qos::AtMostOnce);
-            copies.rows.push((id, qos, (version, rest)));
+            copies.rows.push((id, version, qos));
         }
         Ok(copies)
     }
@@ -467,9 +460,10 @@ impl VolatileStore {
         order_rev: Revision,
     ) {
         let target = self.sessions.place(&session).expect("an active session");
-        for (id, qos, of) in copies.rows {
-            let source = self.messages.get(&of.0).expect("preflighted message");
-            let mut copy = source.copy(id, operation, of, order_rev);
+        for (id, version, qos) in copies.rows {
+            let source = self.messages.get(&version);
+            let copy = source.and_then(|source| source.copy(id, operation, version, order_rev));
+            let mut copy = copy.expect("preflighted message");
             copy.add_delivery(
                 0,
                 Delivery {
@@ -554,7 +548,7 @@ impl VolatileStore {
             .map_err(CommitErr::Refused)?;
         let mut copies = Copies::default();
         let in_pages = matches!(replay, Replay::InPages);
-        if let Replay::AtOnce { served, .. } = replay {
+        if let Replay::AtOnce { served, .. } = &replay {
             copies = self.copies(served, command.first_publication)?;
             accounts = self
                 .charged(accounts, copies.costs)
@@ -604,7 +598,7 @@ impl VolatileStore {
         let session = (command.session, command.session_revision);
         self.check_replay(session)?;
         let Page { served, after, .. } = ruled.unwrap_or_else(|| self.page_of(command, None))?;
-        let copies = self.copies(served, command.first_publication)?;
+        let copies = self.copies(&served, command.first_publication)?;
         let mut left = self.accounts;
         left.publication_bytes -= self.streams.own_bytes(command.session);
         let mut costs = copies.costs;

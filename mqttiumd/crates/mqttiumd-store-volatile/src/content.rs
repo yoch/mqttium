@@ -13,6 +13,7 @@ use crate::image::StateView;
 #[cfg(feature = "log-write-points")]
 use crate::messages::contents;
 use crate::messages::{HeldContent, Message, Rest};
+use crate::replay::Served;
 
 /// Where the messages are once a checkpoint wrote them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +43,26 @@ impl VolatileStore {
     /// The file holds these messages for good: they leave the memory, some
     /// after each commit.
     pub(crate) fn file_holds(&mut self, brought: Vec<PublicationId>) {
+        self.leaving.append(&mut self.back);
         self.leaving.extend(brought);
+    }
+
+    /// What a replay copies of the retained messages it serves is in memory:
+    /// read again where the file alone has it, once for all who ask for it
+    /// until the next checkpoint.
+    pub(crate) fn bring_back(&mut self, served: Option<&Served>) -> Result<(), ReadError> {
+        for &(id, _) in served.into_iter().flatten() {
+            let Some(message) = self.messages.get(&id) else {
+                continue;
+            };
+            if message.rest().is_none() {
+                let rest = self.read_rest(id, message)?;
+                let message = self.messages.unwritten().get_mut(&id);
+                message.expect("read above").come_back(rest);
+                self.back.push(id);
+            }
+        }
+        Ok(())
     }
 
     /// Lets go some of the messages that the file holds.

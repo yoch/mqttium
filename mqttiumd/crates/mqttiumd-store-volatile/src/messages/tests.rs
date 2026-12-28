@@ -142,8 +142,8 @@ fn a_message_out_of_memory_still_names_its_content() {
         message.add_delivery(0, delivery(0));
         assert_eq!(message.number(), 9);
         message.set_order_rev(Revision::new(30));
-        let of = (id, message.rest().unwrap().clone());
-        let mut copy = message.copy(publication(1, 2), operation(1, 6), of, Revision::new(31));
+        let copied = message.copy(publication(1, 2), operation(1, 6), id, Revision::new(31));
+        let mut copy = copied.unwrap();
         for _ in 0..2 {
             assert_eq!(copy.shared_payload(publication(1, 2)), Some(payload));
             assert_eq!(copy.cause(), DeliveryCause::RetainedReplay);
@@ -159,16 +159,31 @@ fn a_message_out_of_memory_still_names_its_content() {
     }
 }
 
-/// The retained value of a topic keeps the topic as long as it is that.
+/// The retained value of a topic keeps the topic as long as it is that, and
+/// has the same bytes when the rest is there again.
 #[test]
 fn a_retained_value_out_of_memory_keeps_its_topic() {
     let id = publication(1, 1);
     let mut message = message(id, 1, true);
-    let topic = message.topic().cloned();
-    assert!(topic.is_some());
+    let rest = message.rest().unwrap().clone();
+    let topic = message.topic().unwrap().clone();
+    let bytes = |message: &Message| message.topic().map(|topic| topic.as_slice().as_ptr());
+    let of_the_file = SharedBytes::copy_from(topic.as_slice(), topic.len()).unwrap();
     for is_retained in [true, true, false] {
         message.leave_memory(id, is_retained, &mut Claims::new());
         assert!(message.rest().is_none());
-        assert_eq!(message.topic(), topic.as_ref().filter(|_| is_retained));
+        let kept = is_retained.then_some(topic.as_slice().as_ptr());
+        assert_eq!(bytes(&message), kept);
+        let copied = message.copy(publication(1, 2), operation(1, 6), id, Revision::new(31));
+        assert!(copied.is_none(), "it has nothing to share");
+        if is_retained {
+            message.come_back(Rest {
+                topic: of_the_file.clone(),
+                ..rest.clone()
+            });
+            assert_eq!(bytes(&message), kept);
+            let copied = message.copy(publication(1, 2), operation(1, 6), id, Revision::new(31));
+            assert_eq!(bytes(&copied.unwrap()), kept);
+        }
     }
 }

@@ -11,6 +11,7 @@ use mqttiumd_store_api::{
 };
 
 use super::*;
+use crate::Ruling;
 
 const PACKET: OutboundPacketId = OutboundPacketId::new(1).unwrap();
 
@@ -115,8 +116,16 @@ fn a_claim_under_a_purge_without_the_file_is_not_decided() {
     let page = (world.store).purge_unreadable(&DenyTopic(TOPIC), &PurgeScope::All, None, 8);
     assert_eq!(page, Err(ReadError::Unavailable));
     assert_eq!(world.store.revision, revision);
+    // One that is ruled on is in the log: nothing is asked again.
+    let ruled = Command {
+        recipe: FrozenRecipe::freeze(claim(&world, 3, copy(&world, 2, 0))).unwrap(),
+        payload: None,
+        digest: None,
+    };
+    let ruled = world.store.apply_ruled(&ruled, Ruling::AsIs);
+    assert!(ruled.committed_now());
     // What the rows refuse is refused first.
-    let gone = claim(&world, 3, copy(&world, 9, 0));
+    let gone = claim(&world, 4, copy(&world, 9, 0));
     assert_eq!(world.store.fenced_by_purge(&gone), Ok(false));
     let reply = apply(&mut world, gone);
     assert_eq!(

@@ -3424,14 +3424,12 @@ impl LogStore {
             .iter()
             .map(|c| {
                 let in_frame = logged.next_if(|l| std::ptr::eq(**l, *c)).is_some();
-                let ruling = if in_frame {
-                    ruled.next_if(|(of, _)| std::ptr::eq(*of, *c))
+                let res = if in_frame {
+                    let ruling = ruled.next_if(|(of, _)| std::ptr::eq(*of, *c));
+                    let ruling = ruling.map_or(Ruling::AsIs, |(_, ruling)| ruling);
+                    self.store.apply_ruled(c, ruling)
                 } else {
-                    None
-                };
-                let res = match ruling {
-                    Some((_, ruling)) => self.store.apply_ruled(c, ruling),
-                    None => self.store.apply(c),
+                    self.store.apply(c)
                 };
                 // Which members need the frame was decided on the state
                 // before the group: no member may turn a settled one into
@@ -3920,7 +3918,7 @@ fn encode_ruled_record(buf: &mut Vec<u8>, cmd: &Command, ruling: &Ruling) {
             encode_recipe(buf, cmd);
             let count = u32::try_from(served.len()).expect("a replay fits in u32");
             buf.extend_from_slice(&count.to_be_bytes());
-            for (publication, ..) in served {
+            for (publication, _) in served {
                 buf.extend_from_slice(&publication.to_be_bytes());
             }
         }
@@ -4587,7 +4585,10 @@ fn replay_command(
     command: &Command,
     framed: Framed<'_>,
 ) -> Result<(), OpenError> {
-    match store.apply_framed(command, framed) {
+    match store
+        .apply_framed(command, framed)
+        .map_err(OpenError::Read)?
+    {
         Some(applied) if !matches!(applied.reply(), StoreReply::Violation(_)) => Ok(()),
         _ => Err(OpenError::Corrupt),
     }
@@ -4969,16 +4970,54 @@ mod tests {
         drop(world.store);
         let mut again = open(StoreIncarnation::new(1), limits());
         assert_eq!(again.snapshot().unwrap(), expected);
-        // Read, it is served.
+        // Nor does a recovery go on without it.
+        let mut frame = 1u16.to_be_bytes().to_vec();
+        encode_command_record(&mut frame, &replay);
+        let file = again.store.filed.take();
+        let unread = replay_frame_body(&frame, &mut again.store);
+        assert!(matches!(
+            unread,
+            Err(OpenError::Read(ReadError::Unavailable))
+        ));
+        again.store.filed = file;
+        assert_eq!(again.snapshot().unwrap(), expected);
+        // Read once, it is served to all who ask for it.
+        let of_c = altered_recipe(&replay, |recipe| {
+            let Recipe::ReplaySubscriptions(mut replay) = recipe else {
+                panic!("not a replay");
+            };
+            replay.update.operation = operation_id(world.epoch, 5);
+            replay.update.session = world.c;
+            replay.first_publication = publication_id(world.epoch, 100_000);
+            Recipe::ReplaySubscriptions(replay)
+        });
         assert!(again.apply(&replay).committed_now());
-        let page = again.read_work(world.b, None, 8).unwrap();
-        let [copy] = page.items.as_slice() else {
-            panic!("one copy: {page:?}");
-        };
-        assert_eq!(
-            (copy.topic.as_slice(), copy.payload.as_slice()),
-            (TOPIC, &b"value"[..])
-        );
+        again.store.filed = None;
+        let reply = again.apply(&of_c);
+        assert!(reply.committed_now(), "{reply:?}");
+        let topics = [1, 100, 100_000].map(|sequence| {
+            let message = again
+                .store
+                .messages
+                .get(&publication_id(world.epoch, sequence));
+            message.unwrap().rest().unwrap().topic.as_slice().as_ptr()
+        });
+        assert!(topics.iter().all(|topic| *topic == topics[0]));
+        drop(again);
+        let mut again = open(StoreIncarnation::new(1), limits());
+        for _ in 0..2 {
+            for session in [world.b, world.c] {
+                let page = again.read_work(session, None, 8).unwrap();
+                let copy = page.items.as_slice().last().unwrap();
+                assert_eq!(
+                    (copy.topic.as_slice(), copy.payload.as_slice()),
+                    (TOPIC, &b"value"[..])
+                );
+            }
+            again.compact().unwrap();
+            let mut kept = again.store.messages.iter();
+            assert!(kept.all(|(_, message)| message.rest().is_none()));
+        }
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

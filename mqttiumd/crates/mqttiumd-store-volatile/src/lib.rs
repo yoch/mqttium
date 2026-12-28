@@ -101,7 +101,7 @@ use messages::{
     Claims, Delivery, Message, Messages, Rest, SharedContent, SharedContents, Stage, contents,
 };
 use order::PublicationOrder;
-use replay::{Page, Replay, Streams};
+use replay::{Page, Replay, Served, Streams};
 use session_work::SessionObligations;
 use tables::{OriginOpTable, RouteTargets, SessionTable, VRecipe, VSession};
 use wills::Wills;
@@ -251,6 +251,8 @@ pub struct VolatileStore {
     /// The messages that the file holds for good and that have not left the
     /// memory yet.
     leaving: Vec<PublicationId>,
+    /// Those that a replay brought back, until the next checkpoint.
+    back: Vec<PublicationId>,
     /// The file, for what is no longer in memory.
     filed: Option<StoredContents>,
     // Maintained secondary indices for O(1)/O(log N) operations:
@@ -317,6 +319,17 @@ pub(crate) enum Ruling {
     Subscribe(Step<Replay>),
     /// What the page serves.
     Page(Step<Page>),
+}
+
+impl Ruling {
+    /// The retained messages it serves, if it serves any.
+    pub(crate) fn served(&self) -> Option<&Served> {
+        match self {
+            Self::Subscribe(Ok(Replay::AtOnce { served, .. })) => Some(served),
+            Self::Page(Ok(page)) => Some(&page.served),
+            _ => None,
+        }
+    }
 }
 
 /// The policy that gives each ClientID of a secured store its owner. The file
@@ -504,6 +517,7 @@ impl VolatileStore {
             claims: Claims::new().into(),
             inbound: OrderedMap::default().into(),
             leaving: Vec::new(),
+            back: Vec::new(),
             filed: None,
             active_sessions: 0,
             active_by_client: BTreeMap::new(),
@@ -915,6 +929,7 @@ impl VolatileStore {
             claims: claims.into(),
             inbound: inbound.into(),
             leaving: Vec::new(),
+            back: Vec::new(),
             filed: None,
             active_sessions,
             active_by_client,
@@ -2031,7 +2046,7 @@ impl VolatileStore {
         if let Ruling::Fenced = ruling {
             return self.apply_fenced(command.recipe.operation());
         }
-        self.apply_owned_inner(command.clone(), ruling)
+        self.apply_owned_inner(command.clone(), Some(ruling))
     }
 
     fn exec_route_updates(
@@ -2206,12 +2221,16 @@ impl VolatileStore {
         if !self.purging || self.ledger.phase_of(recipe.operation().epoch()) != EpochPhase::Open {
             return Ok(false);
         }
-        let checked = match recipe {
-            Recipe::ClaimDelivery(claim) => self.check_claim(claim),
-            Recipe::ConsumeDelivery(consume) => self.check_consume(consume),
+        let (checked, target, delivery) = match recipe {
+            Recipe::ClaimDelivery(claim) => (self.check_claim(claim), claim.target, claim.delivery),
+            Recipe::ConsumeDelivery(consume) => (
+                self.check_consume(consume),
+                consume.target,
+                consume.delivery,
+            ),
             _ => return Ok(false),
         };
-        match checked {
+        match checked.and_then(|()| self.unfenced(target, delivery)) {
             Err(CommitErr::NotWritten(cause)) => Err(cause),
             checked => Ok(checked == Err(CommitErr::Refused(RejectReason::Fenced))),
         }
@@ -2235,7 +2254,7 @@ impl VolatileStore {
                 || self.unfenced(target, delivery).is_err())
     }
 
-    /// What the rows, then the fence of a purge, say of a claim.
+    /// What the rows say of a claim.
     fn check_claim(&self, command: &ClaimDelivery) -> Step<()> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         self.active_session(command.target, command.target_revision)
@@ -2250,7 +2269,7 @@ impl VolatileStore {
         {
             return Err(failed);
         }
-        self.unfenced(command.target, command.delivery)
+        Ok(())
     }
 
     /// The same of a consumption.
@@ -2268,7 +2287,7 @@ impl VolatileStore {
         {
             return Err(failed);
         }
-        self.unfenced(command.target, command.delivery)
+        Ok(())
     }
 
     fn exec_claim(&mut self, command: &ClaimDelivery) -> Step<CommitFacts> {
@@ -2907,10 +2926,11 @@ impl VolatileStore {
     /// `DirectWriter` execution: moves `command.recipe` and `command.payload`
     /// straight into the store without cloning or dropping `Arc` refcounts.
     pub fn apply_owned(&mut self, command: Command) -> Applied {
-        self.apply_owned_inner(command, Ruling::AsIs)
+        self.apply_owned_inner(command, None)
     }
 
-    fn apply_owned_inner(&mut self, command: Command, ruling: Ruling) -> Applied {
+    /// Executes `command` as it was ruled on, or as `ruling` would.
+    fn apply_owned_inner(&mut self, command: Command, ruling: Option<Ruling>) -> Applied {
         let Command {
             recipe: frozen,
             mut payload,
@@ -2991,10 +3011,17 @@ impl VolatileStore {
             }
             Err(error) => return Applied::unknown(UnknownCause::Read(error)),
         }
+        // A log that asked before it wrote is not told anything else after.
+        let fenced = ruling.is_none()
+            && match self.fenced_by_purge(frozen.get()) {
+                Ok(fenced) => fenced,
+                Err(cause) => return Applied::unknown(cause),
+            };
 
         let (result, witness_bounds) = {
             let recipe = frozen.get();
             let res = match recipe {
+                _ if fenced => Err(CommitErr::Refused(RejectReason::Fenced)),
                 Recipe::AnnotatedPublication(_)
                 | Recipe::ExpiringPublication(_)
                 | Recipe::AdmitPublication(_)
@@ -3015,14 +3042,14 @@ impl VolatileStore {
                 },
                 Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => {
                     let ruled = match ruling {
-                        Ruling::Subscribe(ruled) => Some(ruled),
+                        Some(Ruling::Subscribe(ruled)) => Some(ruled),
                         _ => None,
                     };
                     self.exec_subscribe(recipe, ruled)
                 }
                 Recipe::ReplayPage(command) => {
                     let ruled = match ruling {
-                        Ruling::Page(ruled) => Some(ruled),
+                        Some(Ruling::Page(ruled)) => Some(ruled),
                         _ => None,
                     };
                     self.exec_page(command, ruled)
@@ -3630,7 +3657,7 @@ impl DurableStore for VolatileStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
-        self.apply_owned_inner(command.clone(), Ruling::AsIs)
+        self.apply_owned_inner(command.clone(), None)
     }
 
     fn established(&self, operation: OperationId) -> Result<Option<StoreOutcome>, ReadError> {

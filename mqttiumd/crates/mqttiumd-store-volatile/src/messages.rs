@@ -235,26 +235,27 @@ impl Message {
     }
 
     /// The copy `id` that `operation` makes of this message, the retained
-    /// `version`, which has this `rest`. It has no delivery yet.
+    /// `version`, without its delivery. It shares its topic and its properties.
     pub(crate) fn copy(
         &self,
         id: PublicationId,
         operation: OperationId,
-        (version, rest): (PublicationId, Rest),
+        version: PublicationId,
         order_rev: Revision,
-    ) -> Self {
+    ) -> Option<Self> {
+        let rest = self.rest()?;
         let rest = Rest::new(
             id,
             (operation, rest.payload(version)),
             rest.source,
-            rest.topic,
-            rest.properties,
+            rest.topic.clone(),
+            rest.properties.clone(),
             (rest.qos, true),
         );
         let mut copy = Self::new(order_rev, rest, self.length);
         copy.set_retained_version(version);
         copy.set_expiry(self.expiry());
-        copy
+        Some(copy)
     }
 
     #[cold]
@@ -308,6 +309,14 @@ impl Message {
             names.shared = Some(rest.payload(id));
             names.topic = is_retained.then(|| rest.topic.clone());
         }
+    }
+
+    /// The rest that left the memory is there again.
+    pub(crate) fn come_back(&mut self, mut rest: Rest) {
+        if let Some(topic) = self.topic() {
+            rest.topic = topic.clone();
+        }
+        self.rest = Some(Arc::new(rest));
     }
 
     /// Its topic, if it is in memory: that of a retained value always is.
