@@ -1,0 +1,76 @@
+{
+  "module": "MContentsOnFile.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The contents of the stored messages in durable mode, which leave the memory once the file holds them: a checkpoint writes them while the writer reads the file and goes on, its commit may be visible and not durable, be reported failed and made, and the process stops at any moment; a content that a stored message names is always in memory or in the file as it is read, and what a finished checkpoint brought to the file leaves the memory.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs"
+  ],
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MContentsOnFile-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "StoredIsRead",
+        "CutLosesNone",
+        "MemoryIsRecent"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MContentsOnFile-mut-let-go-at-share.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "StoredIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
+          "test": "a_content_is_read_at_every_step_of_a_checkpoint"
+        }
+      ]
+    },
+    {
+      "config": "MContentsOnFile-mut-let-go-all.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "StoredIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
+          "test": "a_content_stored_during_a_checkpoint_stays_in_memory"
+        }
+      ]
+    },
+    {
+      "config": "MContentsOnFile-mut-reader-stays.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "StoredIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
+          "test": "a_content_is_read_at_every_step_of_a_checkpoint"
+        }
+      ]
+    },
+    {
+      "config": "MContentsOnFile-mut-found-keeps-memory.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "MemoryIsRecent",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
+          "test": "a_commit_reported_failed_lets_its_contents_go_once_it_is_found"
+        }
+      ]
+    }
+  ]
+}

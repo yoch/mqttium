@@ -374,17 +374,34 @@ const IMAGE_PART: usize = 16 * 1024 * 1024;
 #[derive(Debug)]
 pub(crate) struct ImageParts {
     /// The image, when the work of this thread is watched.
-    image: Option<File>,
+    image: Option<Part>,
     unsynced: usize,
+}
+
+/// What holds the pages written so far.
+#[derive(Debug)]
+enum Part {
+    File(File),
+    /// The write-ahead log of the file, which the first page makes. SQLite has
+    /// no lock on it that the end of this descriptor would drop.
+    Log(PathBuf),
 }
 
 impl ImageParts {
     pub(crate) fn of(tmp: &Path) -> Result<Self, OpenError> {
-        let image = watched().then(|| File::open(tmp)).transpose();
+        let image = watched().then(|| File::open(tmp).map(Part::File));
         Ok(Self {
-            image: image.map_err(OpenError::WriterLock)?,
+            image: image.transpose().map_err(OpenError::WriterLock)?,
             unsynced: 0,
         })
+    }
+
+    /// Those of what is written through the write-ahead log `log`.
+    pub(crate) fn logged(log: PathBuf) -> Self {
+        Self {
+            image: watched().then_some(Part::Log(log)),
+            unsynced: 0,
+        }
     }
 
     /// A row that carries `bytes` was written in the transaction of `conn`.
@@ -401,6 +418,14 @@ impl ImageParts {
         conn.cache_flush()?;
         // A failure is the image's: the sync that ends it may not report it
         // again.
+        let opened;
+        let image = match image {
+            Part::File(image) => image,
+            Part::Log(log) => {
+                opened = File::open(log).map_err(OpenError::WriterLock)?;
+                &opened
+            }
+        };
         image.sync_data().map_err(OpenError::WriterLock)?;
         #[cfg(test)]
         tests::part_synced(image);

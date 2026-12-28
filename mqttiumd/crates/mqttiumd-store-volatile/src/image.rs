@@ -23,7 +23,7 @@ use mqttiumd_store_api::{
     PublicationRecord, ReadBudget, ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget,
     SessionRecord,
 };
-use mqttiumd_store_sqlite::{ChangedRows, StaleRow, StateMeta, StateRows, Written};
+use mqttiumd_store_sqlite::{ChangedRows, OpenError, StaleRow, StateMeta, StateRows, Written};
 
 use crate::changes::StateChanges;
 use crate::message::{VPayload, VPublication};
@@ -44,10 +44,10 @@ pub(crate) struct StateView {
     receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
     retained: RetainedTrie<RetainedRecord>,
     publications: View<ScopedSharedMap<PublicationId, VPublication>>,
-    payloads: View<ScopedSharedMap<PayloadId, VPayload>>,
+    pub(crate) payloads: View<ScopedSharedMap<PayloadId, VPayload>>,
     obligations: View<Obligations>,
     inbound: OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
-    inline_live: View<ScopedSharedMap<PublicationId, InlineLive>>,
+    pub(crate) inline_live: View<ScopedSharedMap<PublicationId, InlineLive>>,
     /// What the file lacks of it, if it holds the state these follow.
     changes: Option<StateChanges>,
 }
@@ -155,6 +155,20 @@ impl StateView {
         }
     }
 
+    /// The rows that the file lacks.
+    pub(crate) fn lacking(&self) -> Option<Rows<&Self>> {
+        self.changes.as_ref().map(|_| Rows {
+            state: self,
+            lacking: true,
+        })
+    }
+
+    /// The numbers of the contents that the file lacks.
+    pub(crate) fn new_contents(&self) -> &Taken<u64> {
+        let changes = self.changes.as_ref().expect("a state shared for its file");
+        &changes.payloads
+    }
+
     /// The rows that the file lacks, when that is less to write than every
     /// row.
     pub(crate) fn changed(&self) -> Option<Rows<&Self>> {
@@ -171,10 +185,7 @@ impl StateView {
             + self.obligations.len()
             + self.inbound.len()
             + 3 * self.inline_live.len();
-        (changes.noted() < rows).then_some(Rows {
-            state: self,
-            lacking: true,
-        })
+        self.lacking().filter(|_| changes.noted() < rows)
     }
 
     /// The rows of a general table and the inline rows that stand for some,
@@ -334,7 +345,8 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         rows.sort_unstable_by_key(|(number, _)| *number);
         rows.into_iter()
             .try_for_each(|(number, (id, bytes, references))| {
-                let bytes = bytes.clone();
+                // The file has what the store holds no longer.
+                let bytes = bytes.held().ok_or(OpenError::Corrupt)?.clone();
                 write(number, id, &PayloadRecord { bytes, references })
             })
     }

@@ -9,8 +9,9 @@
 
 #![cfg(feature = "log-write-points")]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,8 +23,8 @@ use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
-use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{ChangesGate, CheckpointStats, StoreHook, StorePoint};
+use mqttiumd_store_volatile::{Contents, LogStore};
 
 /// The log grows by this much before a rotation.
 const THRESHOLD: u64 = 2048;
@@ -37,17 +38,18 @@ const STEPS: [StorePoint; 3] = [
     StorePoint::ChangesCommitted,
 ];
 
-/// The directory of a store, removed with it unless its test fails.
-struct Files(PathBuf);
+/// The directory of a store, removed with it unless its test fails, and where
+/// that store keeps the contents of its messages.
+struct Files(PathBuf, Contents);
 
 impl Files {
-    fn new() -> Self {
+    fn new(contents: Contents) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("mqttiumd-log-changes-{}-{number}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).expect("a directory");
-        Self(dir)
+        Self(dir, contents)
     }
 
     fn store(&self) -> PathBuf {
@@ -65,7 +67,7 @@ impl Files {
 
     /// Takes copies of the files, for as long as they are there.
     fn copier(&self) -> impl Fn() -> Self + Send + 'static {
-        let files = std::mem::ManuallyDrop::new(Self(self.0.clone()));
+        let files = std::mem::ManuallyDrop::new(Self(self.0.clone(), self.1));
         move || files.copy()
     }
 
@@ -85,21 +87,33 @@ impl Files {
                 }
             }
         }
-        let files = Self::new();
+        let files = Self::new(self.1);
         copy(&self.0, &files.0);
         files
     }
 
+    /// What a start reads: the index of a write-ahead log is made again.
+    fn contents(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut contents = BTreeMap::new();
+        let mut directories = vec![self.0.clone()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).expect("a directory") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if !path.to_string_lossy().ends_with("-shm") {
+                    let name = path.strip_prefix(&self.0).expect("in it").to_owned();
+                    contents.insert(name, std::fs::read(path).expect("a file"));
+                }
+            }
+        }
+        contents
+    }
+
     fn try_open(&self, hook: StoreHook) -> Result<LogStore, OpenError> {
         let incarnation = StoreIncarnation::new(1);
-        LogStore::open_or_create_with_store_hook(
-            &self.store(),
-            incarnation,
-            limits(),
-            None,
-            false,
-            hook,
-        )
+        let path = self.store();
+        LogStore::open_with_contents_and_store_hook(&path, incarnation, limits(), self.1, hook)
     }
 
     fn open(&self, hook: StoreHook) -> LogStore {
@@ -150,7 +164,14 @@ struct Run {
 
 impl Run {
     fn new(hook: impl FnMut(StorePoint) -> std::io::Result<()> + Send + 'static) -> Self {
-        let files = Files::new();
+        Self::with(Contents::InMemory, hook)
+    }
+
+    fn with(
+        contents: Contents,
+        hook: impl FnMut(StorePoint) -> std::io::Result<()> + Send + 'static,
+    ) -> Self {
+        let files = Files::new(contents);
         let world = World::with_limits(&|_, _| files.open(Box::new(|_| Ok(()))), limits());
         let leaving = Vec::new();
         let mut run = Self {
@@ -191,7 +212,9 @@ impl Run {
         self.sequence += 1;
         let packet = u16::try_from(self.sequence).expect("small");
         let world = &mut self.world;
-        let command = world.admission(self.sequence, packet, &[0x5a; 200], &[world.b]);
+        // Each message has a content of its own.
+        let content = [self.sequence.to_be_bytes(); 25].concat();
+        let command = world.admission(self.sequence, packet, &content, &[world.b]);
         assert!(world.store.apply(&command).committed_now());
     }
 
@@ -259,22 +282,37 @@ impl Run {
     }
 }
 
-/// Opens copies of the store that a killed process left in `files`: one that
-/// writes the changes into the file and one that replaces it. The state is
-/// `expected`, as it is for `kills` processes more, one after the other, each
-/// killed at any step of the start before.
+/// Opens copies of the store that a killed process left in `files`: where the
+/// contents are in memory, one that writes the changes into the file and one that
+/// replaces it. In the last two starts, one more keeps the contents the other
+/// way. The state is `expected`, as it is for `kills` processes more, one after
+/// the other, each killed at any step of the start before.
 fn killed_again(files: &Files, expected: &DurableState, kills: u32, what: &str) {
-    for changes in [true, false] {
-        let what = format!("{what}, then {}", if changes { "changes" } else { "image" });
-        let started = files.copy();
+    let starts = [
+        ("changes", Contents::InMemory),
+        ("image", Contents::InMemory),
+        ("contents on file", Contents::OnFile),
+    ];
+    let starts = starts
+        .into_iter()
+        .filter(|(start, contents)| *contents == files.1 || (kills <= 1 && *start != "image"));
+    for (start, contents) in starts {
+        let what = format!("{what}, then {start}");
+        let mut started = files.copy();
+        started.1 = contents;
         let left = Arc::new(Mutex::new(Vec::new()));
         let (copy, taken) = (started.copier(), Arc::clone(&left));
         let mut store = started.open(Box::new(move |point| {
             if kills > 0 {
-                taken.lock().unwrap().push((point, copy()));
+                let (mut left, files) = (taken.lock().unwrap(), copy());
+                // Where the step before changed no file, this start is played.
+                let same = |(_, last): &(_, Files)| last.contents() == files.contents();
+                if !left.last().is_some_and(same) {
+                    left.push((point, files));
+                }
             }
             match point {
-                StorePoint::ChangesDue if !changes => Err(injected()),
+                StorePoint::ChangesDue if start == "image" => Err(injected()),
                 _ => Ok(()),
             }
         }));
@@ -346,16 +384,129 @@ fn run_killed_at(mut run: Run, at: StorePoint, more: usize) -> (Files, DurableSt
 
 #[test]
 fn a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing() {
+    killed_twice(Contents::InMemory);
+}
+
+/// The same where the contents are read in the file. The state is read, contents
+/// included, while the worker is at each step.
+#[test]
+fn a_content_is_read_at_every_step_of_a_checkpoint() {
+    killed_twice(Contents::OnFile);
+}
+
+fn killed_twice(contents: Contents) {
     std::thread::scope(|scope| {
         for at in STEPS {
             for more in [0, 4] {
                 scope.spawn(move || {
-                    let (left, expected) = killed_at(at, more);
+                    let run = Run::with(contents, |_| Ok(()));
+                    let (left, expected) = run_killed_at(run, at, more);
                     killed_again(&left, &expected, 2, &format!("{at:?} and {more}"));
                 });
             }
         }
     });
+}
+
+/// The contents in memory, and those in the file alone.
+fn held(run: &Run) -> (usize, usize) {
+    run.world.store.contents_held_and_filed()
+}
+
+/// What a checkpoint brought to the file leaves the memory after its end, and
+/// what came during it stays there until the next.
+#[test]
+fn a_content_stored_during_a_checkpoint_stays_in_memory() {
+    let mut run = Run::with(Contents::OnFile, |_| Ok(()));
+    assert_eq!(held(&run), (0, 40), "a checkpoint made them all");
+    let (gate, reached, go) = held_at(StorePoint::ChangesCommitted);
+    run.world.store.set_changes_gate(Some(gate));
+    while !run.files.next().exists() {
+        run.step();
+    }
+    reached.recv_timeout(PATIENCE).expect("it gets there");
+    let brought = held(&run).0;
+    for _ in 0..4 {
+        run.step();
+    }
+    assert_eq!(held(&run), (brought + 4, 40), "before the end");
+    let expected = run.state();
+    go.send(()).expect("the worker waits");
+    run.worker_ends();
+    assert_eq!(held(&run), (brought + 4, 40), "the writer has not seen it");
+    assert_eq!(run.state(), expected);
+    run.world.store.set_checkpoint_bytes(1 << 30);
+    run.step();
+    run.step();
+    assert_eq!(held(&run), (6, brought + 40), "its contents and no other");
+    run.state();
+    run.world.store.compact().expect("a checkpoint");
+    assert_eq!(held(&run), (0, brought + 46));
+    run.reopens();
+}
+
+/// A commit whose durability failed is found by the next attempt, which makes
+/// it durable before the contents leave the memory and the log its name.
+#[test]
+fn a_commit_reported_failed_lets_its_contents_go_once_it_is_found() {
+    let mut run = Run::with(Contents::OnFile, |_| Ok(()));
+    let broken = Arc::new(AtomicBool::new(true));
+    let fails = Arc::clone(&broken);
+    let gate: ChangesGate = Arc::new(move |point| {
+        if point == StorePoint::ChangesCommitted && fails.load(Ordering::Relaxed) {
+            return Err(injected());
+        }
+        Ok(())
+    });
+    run.world.store.set_changes_gate(Some(gate));
+    run.world.store.set_retry_pause(Duration::ZERO);
+    let before = run.files.revision();
+    while !run.files.next().exists() {
+        run.step();
+    }
+    let brought = held(&run).0;
+    for _ in 0..3 {
+        let (_, failed, _) = run.checkpoints();
+        run.step_until(|run| run.checkpoints().1 > failed);
+        assert!(run.files.revision() > before, "the commit is visible");
+        assert_eq!(held(&run).1, 40);
+        assert!(run.files.next().exists(), "its log stays");
+        undone(&run.files, &run.state());
+    }
+    broken.store(false, Ordering::Relaxed);
+    run.world.store.set_checkpoint_bytes(1 << 30);
+    run.step_until(|run| run.checkpoints().2 > 0);
+    run.step();
+    assert_eq!(held(&run).1, 40 + brought);
+    run.reopens();
+}
+
+/// A power cut leaves any part of the write-ahead log of a commit that is not
+/// durable, and no start trusts it before it is.
+fn undone(files: &Files, expected: &DurableState) {
+    let name = |files: &Files| files.0.join("store.sqlite-wal");
+    let whole = std::fs::read(name(files)).expect("a write-ahead log");
+    assert!(whole.len() > 8192, "{}", whole.len());
+    for kept in [0, 31, 32, 4152, whole.len() / 2, whole.len() - 1] {
+        let cut = files.copy();
+        std::fs::write(name(&cut), &whole[..kept]).expect("its write-ahead log");
+        killed_again(&cut, expected, 0, &format!("{kept} kept"));
+    }
+}
+
+#[test]
+fn a_start_makes_the_commit_it_finds_durable_first() {
+    let run = Run::with(Contents::OnFile, |_| Ok(()));
+    let (left, expected) = run_killed_at(run, StorePoint::ChangesCommitted, 4);
+    undone(&left, &expected);
+    left.try_open(Box::new(|point| match point {
+        StorePoint::CommitSettling => Err(injected()),
+        _ => Ok(()),
+    }))
+    .expect_err("a commit that is not durable");
+    assert!(left.next().exists(), "no log is given up");
+    undone(&left, &expected);
+    killed_again(&left, &expected, 1, "a start refused");
 }
 
 /// A start whose file cannot take the changes replaces the file, before their

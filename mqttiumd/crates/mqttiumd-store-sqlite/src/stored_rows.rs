@@ -122,6 +122,11 @@ impl<'c> StoredRows<'c> {
         Ok(())
     }
 
+    /// The contents, each with its number, without their bytes.
+    pub fn sizes(&self, write: impl FnMut(u64, PayloadId, &PayloadSize) -> Written) -> Written {
+        self.payloads_as(write)
+    }
+
     fn payloads_as<P: ReadPayload>(
         &self,
         mut write: impl FnMut(u64, PayloadId, &P) -> Written,

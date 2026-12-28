@@ -33,10 +33,12 @@ use mqttiumd_store_api::{
     WorkPage, will_content,
 };
 use mqttiumd_store_sqlite::{
-    SqliteStore, StateFile, StoredState, WriterLease, acquire_writer_lock, save_state_atomic,
+    Journal, SqliteStore, StateFile, StoredState, WriterLease, acquire_writer_lock,
+    save_state_atomic,
 };
 
 use super::*;
+use crate::content::Content;
 use crate::tables::{VRecipe, VSession};
 use crate::witness::CachedBounds;
 
@@ -155,7 +157,7 @@ impl Imaged {
 
     fn write_file(&mut self) {
         let state = &self.store.share_for_file();
-        let mut file = StateFile::open(&self.path, None, &self.lease).unwrap();
+        let mut file = StateFile::open(&self.path, None, &self.lease, Journal::Rollback).unwrap();
         let lacking = true;
         let written = file.write(&Rows { state, lacking }).unwrap();
         written.commit().unwrap();
@@ -394,7 +396,7 @@ fn furnished() -> Furnished {
             packet_id: OutboundPacketId::new(2).unwrap(),
             order_rev: Revision::new(store.revision),
             topic: bytes(conformance::TOPIC),
-            payload: bytes(b"live"),
+            payload: Content::Held(bytes(b"live")),
         },
     );
     let retained = conformance::publication_id(epoch, 2);
@@ -735,7 +737,7 @@ const REFUSED: &[(&str, Damage)] = &[
         f.store.payloads.unwritten().remove(&payload);
     }),
     ("a retained message of an empty payload", |f| {
-        f.payload(f.retained).bytes = bytes(b"");
+        f.payload(f.retained).bytes = Content::Held(bytes(b""));
     }),
     ("a retained message whose payload nothing holds", |f| {
         f.payload(f.retained).references = 0;

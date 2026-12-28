@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod changes;
+mod content;
 #[cfg(test)]
 mod filter_text;
 mod image;
@@ -75,12 +76,14 @@ use mqttiumd_store_api::{
     UnknownCause, WillPage, WorkPage, client_bytes, exceeds, publication_bytes, will_content,
 };
 
+pub use content::Contents;
 pub use log::{LOG_MAX_GROUP, LogStore};
-use mqttiumd_store_sqlite::StateRows;
 pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolicy};
+use mqttiumd_store_sqlite::{StateRows, StoredContents, StoredRows, Written};
 pub use snapshot::VolatileHandle;
 
 use changes::Noted;
+use content::Content;
 use message::{Names, VPayload, VPublication};
 use obligations::Obligations;
 use order::{Deliveries, PublicationOrder};
@@ -124,7 +127,7 @@ pub(crate) struct InlineLive {
     pub packet_id: OutboundPacketId,
     pub order_rev: Revision,
     pub topic: SharedBytes,
-    pub payload: SharedBytes,
+    pub payload: Content,
 }
 
 impl InlineLive {
@@ -301,6 +304,10 @@ pub struct VolatileStore {
     >,
     /// Live one-to-one QoS 1 inline claims, by publication (`InlineLive`).
     pub(crate) inline_live: ScopedSharedMap<PublicationId, InlineLive>,
+    /// The contents that the file holds and that are still in memory.
+    leaving: Vec<content::Brought>,
+    /// The file, for the contents that are no longer in memory.
+    filed: Option<StoredContents>,
     // Maintained secondary indices for O(1)/O(log N) operations:
     pub(crate) active_sessions: usize,
     pub(crate) active_by_client: BTreeMap<SharedBytes, SessionId>,
@@ -670,6 +677,8 @@ impl VolatileStore {
             obligations: Obligations::default().into(),
             inbound: OrderedMap::default().into(),
             inline_live: ScopedSharedMap::new(),
+            leaving: Vec::new(),
+            filed: None,
             active_sessions: 0,
             active_by_client: BTreeMap::new(),
             total_routes: 0,
@@ -809,6 +818,27 @@ impl VolatileStore {
     /// A store of the rows of `state`, which it takes one at a time: they are
     /// never in memory twice.
     pub fn of_rows(state: &impl StateRows) -> Result<Self, OpenError> {
+        Self::of_rows_and(state, |take| {
+            state.payloads(|number, id, row| {
+                take(number, id, Content::Held(row.bytes.clone()), row.references)
+            })
+        })
+    }
+
+    /// As `of_rows`, for a file whose contents stay in it.
+    pub(crate) fn of_rows_on_file(state: &StoredRows<'_>) -> Result<Self, OpenError> {
+        Self::of_rows_and(state, |take| {
+            state.sizes(|number, id, row| {
+                let length = u32::try_from(row.length).map_err(|_| OpenError::Corrupt)?;
+                take(number, id, Content::Filed(length), row.references)
+            })
+        })
+    }
+
+    fn of_rows_and(
+        state: &impl StateRows,
+        contents: impl FnOnce(&mut dyn FnMut(u64, PayloadId, Content, u64) -> Written) -> Written,
+    ) -> Result<Self, OpenError> {
         let meta = state.meta();
         let mut active_sessions = 0usize;
         let mut active_by_client = BTreeMap::new();
@@ -909,13 +939,13 @@ impl VolatileStore {
             Ok(())
         })?;
         let mut payloads = ScopedSharedMap::new();
-        state.payloads(|number, id, row| {
+        contents(&mut |number, id, bytes, references| {
             payloads.insert(
                 id,
                 VPayload {
                     number,
-                    bytes: row.bytes.clone(),
-                    references: row.references,
+                    bytes,
+                    references,
                     publications: names_of_none.remove(&id).unwrap_or(0),
                 },
             );
@@ -1004,6 +1034,8 @@ impl VolatileStore {
             obligations: obligations.into(),
             inbound: inbound.into(),
             inline_live: ScopedSharedMap::new(),
+            leaving: Vec::new(),
+            filed: None,
             active_sessions,
             active_by_client,
             total_routes,
@@ -2107,7 +2139,7 @@ impl VolatileStore {
                     packet_id,
                     order_rev,
                     topic: admit.topic.clone(),
-                    payload: payload.take().expect("preflighted payload"),
+                    payload: Content::Held(payload.take().expect("preflighted payload")),
                 },
             );
             self.obligations_by_target
@@ -2163,7 +2195,7 @@ impl VolatileStore {
                 admit.payload.id,
                 VPayload {
                     number,
-                    bytes: owned_bytes,
+                    bytes: Content::Held(owned_bytes),
                     references: reference_count,
                     publications: 1,
                 },
@@ -3296,13 +3328,15 @@ impl VolatileStore {
                         .flatten()
                         .expect("guarded publication bounds");
                     let pid = bounds.payload.expect("guarded publication payload");
-                    match self.payloads.get(&pid) {
-                        Some(stored) => stored.bytes.as_slice() == bytes.as_slice(),
-                        None => self
-                            .inline_live
-                            .get(&bounds.first)
-                            .filter(|row| row.payload_id == pid)
-                            .is_none_or(|row| row.payload.as_slice() == bytes.as_slice()),
+                    let tables = self.tables();
+                    match tables.payload(&bounds.first, &pid) {
+                        Some(stored) if stored.bytes.len() == bytes.len() => {
+                            match self.bytes_of(pid, stored.number, &stored.bytes) {
+                                Ok(stored) => stored == *bytes,
+                                Err(error) => return Applied::unknown(UnknownCause::Read(error)),
+                            }
+                        }
+                        stored => stored.is_none(),
                     }
                 }
                 _ => true,

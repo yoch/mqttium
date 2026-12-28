@@ -73,13 +73,14 @@ use mqttiumd_store_api::{
     SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    ChangedRows, GroupRefused, OpenError, PreparedImage, StateFile, StateRows, StoragePolicy,
-    StoredState, WriterLease, acquire_writer_lock, prepare_state_image_in, remove_state_sidecars,
-    sync_parent_dir, undo_left_changes,
+    ChangedRows, GroupRefused, Journal, OpenError, PreparedImage, StateFile, StateRows,
+    StoragePolicy, StoredContents, StoredState, WriterLease, acquire_writer_lock,
+    prepare_state_image_in, remove_state_sidecars, sync_parent_dir, undo_left_changes,
 };
 
 use sha2::{Digest, Sha256};
 
+use crate::content::{Brought, Contents};
 use crate::image::StateView;
 use crate::replay::{Framed, Page, Replay};
 use crate::{Ruling, VolatileStore};
@@ -185,6 +186,9 @@ pub enum StorePoint {
     DirectorySync,
     /// Recovery, before it saves the checkpoint at the base of `.mlog.next`.
     RecoveryCheckpointing,
+    /// The sync of the write-ahead log that a killed process left beside the
+    /// file: the commit read there may not be durable yet.
+    CommitSettling,
     /// Recovery, the image of its checkpoint at `R1` synced under its
     /// temporary name. An error: its rename fails and does not take effect.
     RecoveryImageWritten,
@@ -884,9 +888,20 @@ struct StateAt {
     policy: Option<StoragePolicy>,
     /// Shared with the checkpoint worker, which holds it until it exits.
     lease: Arc<WriterLease>,
+    /// Those it has written stay in memory, or are read from it.
+    contents: Contents,
 }
 
 impl StateAt {
+    /// The writer reads the file while the worker writes it, if the contents
+    /// are there alone.
+    const fn journal(&self) -> Journal {
+        match self.contents {
+            Contents::InMemory => Journal::Rollback,
+            Contents::OnFile => Journal::WriteAhead,
+        }
+    }
+
     /// The image of `state`, written in the temporary directory of the store.
     /// A state that no opening would accept is not written.
     fn image(&self, state: &StateView) -> Result<PreparedImage, OpenError> {
@@ -905,17 +920,18 @@ impl StateAt {
         )
     }
 
-    /// Commits into the file what it lacks of `state`, durably. After an error
-    /// the file holds the state it had or this one, and an image of this one may
-    /// replace it.
+    /// Commits into the file what it lacks of `state`, durably: the contents
+    /// that may leave the memory then. After an error the file holds the state
+    /// it had or this one, and an image of this one may replace it.
     fn take_changes(
         &self,
         state: &StateView,
         mut at: impl FnMut(StorePoint) -> std::io::Result<()>,
-    ) -> Result<(), OpenError> {
+    ) -> Result<Vec<Brought>, OpenError> {
         state.check().map_err(OpenError::Read)?;
-        let changed = state.changed().ok_or(OpenError::Corrupt)?;
-        let mut file = StateFile::open(&self.path, self.policy.as_ref(), &self.lease)?;
+        let changed = state.lacking().ok_or(OpenError::Corrupt)?;
+        let policy = self.policy.as_ref();
+        let mut file = StateFile::open(&self.path, policy, &self.lease, self.journal())?;
         if !names(&self.path, self.id) {
             return Err(state_replaced());
         }
@@ -930,7 +946,13 @@ impl StateAt {
             written.commit()?;
         }
         at(StorePoint::ChangesCommitted).map_err(OpenError::WriterLock)?;
-        sync_parent_dir(&self.path)
+        file.settle()?;
+        // What it holds is durable: the log may be emptied the next time.
+        let _ = file.empty_log();
+        Ok(match self.contents {
+            Contents::InMemory => Vec::new(),
+            Contents::OnFile => state.brought(),
+        })
     }
 }
 
@@ -1208,8 +1230,8 @@ type ImageWorker = (JoinHandle<()>, ImageDone);
 
 /// What a worker wrote.
 enum Written {
-    /// The changes, into `<path>` itself.
-    Changes,
+    /// The changes, into `<path>` itself, with these contents.
+    Changes(Vec<Brought>),
     /// The synced image of the whole state, to install.
     Image(PreparedImage),
 }
@@ -1292,6 +1314,9 @@ pub struct LogStore {
     cap_refused: bool,
     /// Workers whose result was read and whose threads may still be ending.
     ended_workers: Vec<JoinHandle<()>>,
+    /// The state that a repair could not write yet, where the file keeps the
+    /// contents.
+    repair_state: Option<StateView>,
     /// A failed repair is not attempted again before a frame until then.
     repair_after: Option<Instant>,
     /// A rename in the directory of the store whose directory sync failed:
@@ -1385,12 +1410,27 @@ impl LogStore {
         policy: Option<StoragePolicy>,
         require_existing: bool,
     ) -> Result<Self, OpenError> {
+        let contents = Contents::InMemory;
+        Self::open_with_contents(path, incarnation, run, policy, require_existing, contents)
+    }
+
+    /// [`open_or_create`](Self::open_or_create), with the contents of the
+    /// messages kept where `contents` says.
+    pub fn open_with_contents(
+        path: &Path,
+        incarnation: StoreIncarnation,
+        run: impl Into<RunLimits>,
+        policy: Option<StoragePolicy>,
+        require_existing: bool,
+        contents: Contents,
+    ) -> Result<Self, OpenError> {
         Self::open_for(
             path,
             incarnation,
             &run.into(),
             policy,
             require_existing,
+            contents,
             Points::default(),
         )
     }
@@ -1471,7 +1511,9 @@ impl LogStore {
         // Never used: the store exists.
         let incarnation = StoreIncarnation::new(1);
         // Under the limits it has: the store that opens next takes its own.
-        Self::open_with_points(path, incarnation, run, policy.cloned(), true, points)?.compact()?;
+        let (policy, contents) = (policy.cloned(), Contents::InMemory);
+        Self::open_with_points(path, incarnation, run, policy, true, contents, points)?
+            .compact()?;
         Ok(true)
     }
 
@@ -1486,14 +1528,39 @@ impl LogStore {
         require_existing: bool,
         hook: StoreHook,
     ) -> Result<Self, OpenError> {
+        let (run, contents) = (run.into(), Contents::InMemory);
+        let points = Points { hook: Some(hook) };
         Self::open_for(
             path,
             incarnation,
-            &run.into(),
+            &run,
             policy,
             require_existing,
-            Points { hook: Some(hook) },
+            contents,
+            points,
         )
+    }
+
+    /// [`open_with_contents`](Self::open_with_contents) of an existing store,
+    /// or of a new one, with a hook at the store points.
+    #[cfg(feature = "log-write-points")]
+    pub fn open_with_contents_and_store_hook(
+        path: &Path,
+        incarnation: StoreIncarnation,
+        run: impl Into<RunLimits>,
+        contents: Contents,
+        hook: StoreHook,
+    ) -> Result<Self, OpenError> {
+        let points = Points { hook: Some(hook) };
+        let run = run.into();
+        Self::open_for(path, incarnation, &run, None, false, contents, points)
+    }
+
+    /// The contents of messages in memory, and those that are in the file alone.
+    #[cfg(feature = "log-write-points")]
+    #[must_use]
+    pub fn contents_held_and_filed(&self) -> (usize, usize) {
+        self.store.contents_held_and_filed()
     }
 
     /// Observes the store points while the hook is installed.
@@ -1508,11 +1575,24 @@ impl LogStore {
         run: &RunLimits,
         policy: Option<StoragePolicy>,
         require_existing: bool,
+        contents: Contents,
         points: Points,
     ) -> Result<Self, OpenError> {
-        let mut opened =
-            Self::open_with_points(path, incarnation, run, policy, require_existing, points)?;
+        let mut opened = Self::open_with_points(
+            path,
+            incarnation,
+            run,
+            policy,
+            require_existing,
+            contents,
+            points,
+        )?;
         opened.adopt(run)?;
+        if contents == Contents::OnFile {
+            let file = StoredContents::open(path, &opened.at.lease)?;
+            opened.store.read_contents_from(Some(file));
+            opened.store.let_go(usize::MAX);
+        }
         Ok(opened)
     }
 
@@ -1523,6 +1603,7 @@ impl LogStore {
         run: &RunLimits,
         policy: Option<StoragePolicy>,
         require_existing: bool,
+        contents: Contents,
         mut points: Points,
     ) -> Result<Self, OpenError> {
         let wal_path = wal_path_for(path);
@@ -1564,6 +1645,7 @@ impl LogStore {
                     temp_dir,
                     policy,
                     lease: Arc::new(lease),
+                    contents,
                 };
                 save_state_in(&mut points, &mut at, &store.share_for_file(), OWN_STEPS)?;
                 let (wal, footer_key) =
@@ -1586,6 +1668,7 @@ impl LogStore {
                     repair: None,
                     cap_refused: false,
                     ended_workers: Vec::new(),
+                    repair_state: None,
                     repair_after: None,
                     dir_sync_due: false,
                     stalled: false,
@@ -1625,8 +1708,18 @@ impl LogStore {
 
         // Everything is read, and held against the limits of this run,
         // before anything is written: a refusal changes nothing of the store.
-        let (mut store, checkpoint) =
-            StoredState::read(path, policy.as_ref(), |rows| VolatileStore::of_rows(rows))?;
+        let (mut store, checkpoint) = match contents {
+            Contents::InMemory => {
+                StoredState::read(path, policy.as_ref(), |rows| VolatileStore::of_rows(rows))?
+            }
+            Contents::OnFile => {
+                let (mut store, checkpoint) =
+                    StoredState::read_sizes(path, policy.as_ref(), VolatileStore::of_rows_on_file)?;
+                // The log may bring a message again, to compare with its first.
+                store.read_contents_from(Some(checkpoint.contents()?));
+                (store, checkpoint)
+            }
+        };
         store.follow_file()?;
         let checkpoint_rev = store.revision;
         let incarnation = store.ledger.incarnation();
@@ -1639,7 +1732,16 @@ impl LogStore {
         store.check(run)?;
         // The first write: what a killed `durable` run left in the write-ahead
         // log of its file goes into the file, before that name is removed.
-        let lease = checkpoint.into_lease()?;
+        store.read_contents_from(None);
+        let lease = match contents {
+            Contents::InMemory => checkpoint.into_lease()?,
+            Contents::OnFile => {
+                points
+                    .pass(StorePoint::CommitSettling)
+                    .map_err(OpenError::WriterLock)?;
+                checkpoint.into_lease_with_log()?
+            }
+        };
         // Under the lease, before recovery or a rotation writes any.
         let temp_dir = own_temp_dir(&mut points, path)?;
         remove_leftover_temps(&temp_dir);
@@ -1653,12 +1755,14 @@ impl LogStore {
             temp_dir,
             policy,
             lease: Arc::new(lease),
+            contents,
         };
         let (segment, wal_base_rev) = match read {
             // A rotation in progress is completed first.
             LogRead::Rotation(rotation) => {
                 let base = rotation.next.base_revision;
-                let segment = complete_rotation(&paths, rotation, &mut at, &mut points)?;
+                let (segment, brought) = complete_rotation(&paths, rotation, &mut at, &mut points)?;
+                store.file_holds(brought);
                 (segment, base)
             }
             LogRead::Log(log) => {
@@ -1727,6 +1831,7 @@ impl LogStore {
             repair: None,
             cap_refused: false,
             ended_workers: Vec::new(),
+            repair_state: None,
             repair_after: None,
             dir_sync_due: false,
             stalled: false,
@@ -1772,7 +1877,16 @@ impl LogStore {
             return Ok(());
         }
         let state = self.store.share_for_file();
-        save_state_in(&mut self.points, &mut self.at, &state, OWN_STEPS)?;
+        match self.at.contents {
+            Contents::InMemory => {
+                save_state_in(&mut self.points, &mut self.at, &state, OWN_STEPS)?;
+            }
+            Contents::OnFile => {
+                let points = &mut self.points;
+                let brought = self.at.take_changes(&state, |point| points.pass(point))?;
+                self.store.file_holds(brought);
+            }
+        }
         (self.wal, self.footer_key) = write_fresh_wal_atomic(
             &mut self.points,
             &self.at.temp_dir,
@@ -2091,7 +2205,9 @@ impl LogStore {
         // every rename it made is durable: a promotion whose directory sync
         // failed is not.
         self.settle_cut()?;
-        self.settle_directory()
+        self.settle_directory()?;
+        self.store.let_go(usize::MAX);
+        Ok(())
     }
 
     /// Cuts the log appended to back to its end, durably, if a failed cut
@@ -2337,6 +2453,21 @@ impl LogStore {
     /// Writes and installs a checkpoint of the current state at `<path>`, on
     /// this thread.
     fn write_checkpoint(&mut self) -> Result<(), OpenError> {
+        if self.at.contents == Contents::OnFile {
+            self.settle_directory()?;
+            // An attempt that failed left what it was to write: nothing is
+            // committed until the repair is done.
+            let state = (self.repair_state.take()).unwrap_or_else(|| self.store.share_for_file());
+            let points = &mut self.points;
+            match self.at.take_changes(&state, |point| points.pass(point)) {
+                Ok(brought) => self.store.file_holds(brought),
+                Err(error) => {
+                    self.repair_state = Some(state);
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
         let state = self.store.share_for_file();
         let image = self.at.image(&state)?;
         self.install_prepared(&image)
@@ -2344,12 +2475,14 @@ impl LogStore {
 
     /// Starts the worker that writes `state`: its changes into `<path>`, or an
     /// image where that file cannot take them, held by a reader for one, or
-    /// where they are more to write. It holds a share of the lease until it
-    /// ends; it renames nothing.
+    /// where they are more to write, unless the contents are in that file alone.
+    /// It holds a share of the lease until it ends; it renames nothing.
     fn spawn_image(&mut self, state: &Arc<StateView>) -> Result<ImageWorker, OpenError> {
-        let changes_due = state.changed().is_some()
-            && names(&self.at.path, self.at.id)
-            && self.points.pass(StorePoint::ChangesDue).is_ok();
+        let on_file = self.at.contents == Contents::OnFile;
+        let changes_due = on_file
+            || state.changed().is_some()
+                && names(&self.at.path, self.at.id)
+                && self.points.pass(StorePoint::ChangesDue).is_ok();
         if changes_due {
             // The names the checkpoint relies on are durable before it is.
             self.settle_directory()?;
@@ -2377,8 +2510,12 @@ impl LogStore {
                     let _ = point;
                     Ok(())
                 };
-                if changes_due && at.take_changes(state, pass).is_ok() {
-                    return Ok(Written::Changes);
+                if changes_due {
+                    let taken = at.take_changes(state, pass);
+                    // The file has contents that an image would lack.
+                    if taken.is_ok() || on_file {
+                        return taken.map(Written::Changes);
+                    }
                 }
                 at.image(state).map(Written::Image)
             })
@@ -2524,11 +2661,12 @@ impl LogStore {
                     self.image_joined();
                     let installed = match published {
                         Ok(Ok(Written::Image(image))) => self.install_prepared(&image),
-                        Ok(Ok(Written::Changes)) if names(&self.at.path, self.at.id) => {
+                        Ok(Ok(Written::Changes(brought))) if names(&self.at.path, self.at.id) => {
                             self.stats.changes += 1;
+                            self.store.file_holds(brought);
                             Ok(())
                         }
-                        Ok(Ok(Written::Changes)) => Err(state_replaced()),
+                        Ok(Ok(Written::Changes(_))) => Err(state_replaced()),
                         Ok(Err(error)) => Err(error),
                         Err(()) => {
                             // Its image, if it made one, is left behind.
@@ -2737,7 +2875,7 @@ impl LogStore {
             Ok(Ok(Written::Image(image))) => {
                 let _ = remove_file(&image.path);
             }
-            Ok(Ok(Written::Changes) | Err(_)) => {}
+            Ok(Ok(Written::Changes(_)) | Err(_)) => {}
             Err(_) => remove_leftover_temps(&self.at.temp_dir),
         }
         rotation.checkpoint = Checkpoint::Pending { state, retry_at: 0 };
@@ -2908,6 +3046,7 @@ impl LogStore {
     /// one when the log reached its threshold. The commit that brought the
     /// log here is synchronised and stays valid whatever happens here.
     fn maybe_compact(&mut self) {
+        self.store.let_some_go();
         self.reap_workers();
         if self.rotation.is_some() {
             let before = self.rotation_phase();
@@ -4058,29 +4197,35 @@ fn complete_rotation(
     rotation: ReadRotation,
     at: &mut StateAt,
     points: &mut Points,
-) -> Result<Segment, OpenError> {
+) -> Result<(Segment, Vec<Brought>), OpenError> {
     let next_id = rotation.next_id;
     // Cut to its valid end and synced before any name changes.
     let segment = rotation.next.kept(points)?;
+    let mut brought = Vec::new();
     match rotation.state_at_next {
         Some(state) => {
             points
                 .pass(StorePoint::RecoveryCheckpointing)
                 .map_err(OpenError::WriterLock)?;
-            let mut written = false;
-            if state.changed().is_some() && points.pass(StorePoint::ChangesDue).is_ok() {
+            let on_file = at.contents == Contents::OnFile;
+            let mut written = None;
+            if on_file || state.changed().is_some() && points.pass(StorePoint::ChangesDue).is_ok() {
                 // The name of the segment that follows is durable first.
                 points.sync(StorePoint::DirectorySync, || sync_parent_dir(paths.path))?;
-                written = at.take_changes(&state, |point| points.pass(point)).is_ok();
+                written = Some(at.take_changes(&state, |point| points.pass(point)));
             }
-            // A file that cannot take them, held by another program for one,
-            // is replaced.
-            if !written {
-                let steps = [
-                    StorePoint::RecoveryImageWritten,
-                    StorePoint::RecoveryCheckpointRenamed,
-                ];
-                save_state_in(points, at, &state, steps)?;
+            match written {
+                Some(Ok(contents)) => brought = contents,
+                Some(Err(error)) if on_file => return Err(error),
+                // A file that cannot take them, held by another program for
+                // one, is replaced.
+                _ => {
+                    let steps = [
+                        StorePoint::RecoveryImageWritten,
+                        StorePoint::RecoveryCheckpointRenamed,
+                    ];
+                    save_state_in(points, at, &state, steps)?;
+                }
             }
         }
         None => {
@@ -4107,7 +4252,7 @@ fn complete_rotation(
         return Err(segment_replaced());
     }
     sync_parent_dir(paths.wal_path)?;
-    Ok(segment)
+    Ok((segment, brought))
 }
 
 struct Cursor<'a> {
@@ -4583,6 +4728,7 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
 mod tests {
     use std::fs::OpenOptions;
 
+    use crate::Contents;
     use mqttiumd_contract::access::AllowAll;
     use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes};
     use mqttiumd_contract::command::UpdateSubscriptions;
@@ -4597,7 +4743,7 @@ mod tests {
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_lab::store::wide_conformance;
     use mqttiumd_store_api::{Budget, DurableState, ReceiptLimit, Shares};
-    use mqttiumd_store_sqlite::{OpenError, SqliteStore, StateFile};
+    use mqttiumd_store_sqlite::{Journal, OpenError, SqliteStore, StateFile};
 
     use super::{
         AdminCommand, AdminDone, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore,
@@ -4690,7 +4836,8 @@ mod tests {
             .unwrap();
         let state = store.store.share_for_file();
         let left = {
-            let mut file = StateFile::open(&path, None, &store.at.lease).unwrap();
+            let mut file =
+                StateFile::open(&path, None, &store.at.lease, Journal::Rollback).unwrap();
             let written = file.write(&state.changed().unwrap()).unwrap();
             written.flush().unwrap();
             [&path, &journal].map(|file| std::fs::read(file).unwrap())
@@ -5242,6 +5389,7 @@ mod tests {
                 temp_dir: own_temp_dir(points, &path).unwrap(),
                 policy: None,
                 lease: Arc::new(lease),
+                contents: Contents::InMemory,
             };
             let opened = complete_rotation(&paths, rotation, &mut at, points);
             assert!(matches!(

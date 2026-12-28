@@ -76,7 +76,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
-          "test": "a_commit_undone_by_a_power_cut_is_made_again"
+          "test": "a_commit_reported_failed_lets_its_contents_go_once_it_is_found"
         }
       ]
     },
@@ -88,7 +88,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
-          "test": "a_commit_undone_by_a_power_cut_is_made_again"
+          "test": "a_start_makes_the_commit_it_finds_durable_first"
         }
       ]
     },

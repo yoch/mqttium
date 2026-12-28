@@ -30,7 +30,7 @@ use mqttiumd_store_api::{
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
 };
-use mqttiumd_store_volatile::{GroupRefused, LOG_MAX_GROUP, LogStore};
+use mqttiumd_store_volatile::{Contents, GroupRefused, LOG_MAX_GROUP, LogStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -62,6 +62,8 @@ fn open_log(
 struct TempLogStore {
     inner: Option<LogStore>,
     dir: PathBuf,
+    /// A checkpoint follows each change, and the contents are in the file alone.
+    on_file: bool,
 }
 
 impl TempLogStore {
@@ -72,7 +74,32 @@ impl TempLogStore {
         Self {
             inner: Some(store),
             dir,
+            on_file: false,
         }
+    }
+
+    fn on_file(incarnation: StoreIncarnation, limits: Limits) -> Self {
+        let dir = temp_dir("filed");
+        let path = dir.join("store.sqlite");
+        let contents = Contents::OnFile;
+        settle();
+        let store = LogStore::open_with_contents(&path, incarnation, limits, None, false, contents);
+        Self {
+            inner: Some(store.expect("log store")),
+            dir,
+            on_file: true,
+        }
+    }
+
+    /// Makes a change, then a checkpoint of it if the contents are in the file.
+    fn change<T>(&mut self, change: impl FnOnce(&mut LogStore) -> T) -> T {
+        let on_file = self.on_file;
+        let store = self.store_mut();
+        let answer = change(store);
+        if on_file {
+            store.compact().expect("a checkpoint");
+        }
+        answer
     }
 
     fn store(&self) -> &LogStore {
@@ -107,8 +134,7 @@ impl DurableStore for TempLogStore {
         after: Option<mqttiumd_contract::ids::DeliveryId>,
         limit: usize,
     ) -> Result<mqttiumd_store_api::PolicyPurgePage, mqttiumd_store_api::ReadError> {
-        self.store_mut()
-            .purge_unreadable(policy, scope, after, limit)
+        self.change(|store| store.purge_unreadable(policy, scope, after, limit))
     }
 
     fn queued_counts(
@@ -139,7 +165,7 @@ impl DurableStore for TempLogStore {
         after: Option<mqttiumd_store_api::ExpiryCursor>,
         limit: u32,
     ) -> Result<mqttiumd_store_api::MessageExpirySweep, mqttiumd_store_api::ReadError> {
-        self.store_mut().expire_messages(now, after, limit)
+        self.change(|store| store.expire_messages(now, after, limit))
     }
 
     fn checkpoint_session_clock(
@@ -155,7 +181,7 @@ impl DurableStore for TempLogStore {
         collection: mqttiumd_contract::receipts::ReceiptCollection,
     ) -> Result<mqttiumd_contract::receipts::ReceiptCollectionReply, mqttiumd_store_api::ReadError>
     {
-        self.store_mut().collect_receipts(collection)
+        self.change(|store| store.collect_receipts(collection))
     }
 
     fn receipt_frontier(
@@ -171,7 +197,7 @@ impl DurableStore for TempLogStore {
         collection: mqttiumd_contract::receipts::ClosedReceiptCollection,
     ) -> Result<mqttiumd_contract::receipts::ClosedReceiptReply, mqttiumd_store_api::ReadError>
     {
-        self.store_mut().collect_closed_receipts(collection)
+        self.change(|store| store.collect_closed_receipts(collection))
     }
 
     fn ledger(
@@ -188,11 +214,11 @@ impl DurableStore for TempLogStore {
         &mut self,
         command: &mqttiumd_contract::command::OpenEpoch,
     ) -> Result<mqttiumd_contract::outcome::OpeningOutcome, mqttiumd_store_api::ReadError> {
-        self.store_mut().open_epoch(command)
+        self.change(|store| store.open_epoch(command))
     }
 
     fn apply(&mut self, command: &Command) -> mqttiumd_store_api::Applied {
-        self.store_mut().apply(command)
+        self.change(|store| store.apply(command))
     }
 
     fn established(
@@ -206,14 +232,14 @@ impl DurableStore for TempLogStore {
         &mut self,
         operation: mqttiumd_contract::ids::OperationId,
     ) -> mqttiumd_store_api::Resolved {
-        self.store_mut().resolve_and_fence(operation)
+        self.change(|store| store.resolve_and_fence(operation))
     }
 
     fn admin(
         &mut self,
         command: AdminCommand,
     ) -> Result<mqttiumd_store_api::AdminDone, mqttiumd_store_api::AdminRefused> {
-        self.store_mut().admin(command)
+        self.change(|store| store.admin(command))
     }
 
     fn recover_with_budget(
@@ -248,6 +274,21 @@ impl DurableStore for TempLogStore {
 #[test]
 fn log_passes_full_store_conformance_suite() {
     conformance::all(&TempLogStore::create);
+}
+
+#[test]
+fn log_with_contents_on_file_passes_the_store_suite() {
+    conformance::all(&TempLogStore::on_file);
+}
+
+#[test]
+fn log_with_contents_on_file_passes_the_retained_suite() {
+    retained_conformance::all(&TempLogStore::on_file);
+}
+
+#[test]
+fn log_with_contents_on_file_passes_the_message_expiry_suite() {
+    retained_conformance::expiry::all(&TempLogStore::on_file);
 }
 
 #[test]

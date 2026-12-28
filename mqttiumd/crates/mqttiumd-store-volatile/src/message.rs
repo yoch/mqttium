@@ -12,6 +12,7 @@ use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_store_api::{PublicationRecord, publication_bytes};
 
 use crate::VolatileStore;
+use crate::content::Content;
 use crate::order::Deliveries;
 
 /// The row of a publication. It does not have its own identity, which its
@@ -131,7 +132,7 @@ pub(crate) struct VPayload {
     /// Its number in the file: the revision of the commit that stored it. A
     /// commit stores one content at most.
     pub number: u64,
-    pub bytes: SharedBytes,
+    pub bytes: Content,
     pub references: u64,
     /// The publications that name it.
     pub publications: u32,

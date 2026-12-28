@@ -109,7 +109,7 @@ impl<'a> StateTables<'a> {
 
     /// The payload row `payload` of publication `publication`, general or
     /// inline.
-    fn payload(
+    pub(crate) fn payload(
         &self,
         publication: &PublicationId,
         payload: &PayloadId,
@@ -744,11 +744,9 @@ pub(crate) fn work_page(
             let publication = tables
                 .publication(&delivery.publication)
                 .ok_or(ReadError::InvalidData)?;
+            let payload_id = publication.payload(delivery.publication);
             let payload = tables
-                .payload(
-                    &delivery.publication,
-                    &publication.payload(delivery.publication),
-                )
+                .payload(&delivery.publication, &payload_id)
                 .ok_or(ReadError::InvalidData)?;
             let properties = publication.properties.as_ref().map_or(0, |p| p.wire_len());
             if publication.topic.len() > STORED_TOPIC_BYTES
@@ -783,7 +781,7 @@ pub(crate) fn work_page(
                     properties: publication.properties.clone(),
                     // Zero-copy Arc clone on the hot delivery path!
                     topic: publication.topic.clone(),
-                    payload: payload.bytes.clone(),
+                    payload: store.bytes_of(payload_id, payload.number, &payload.bytes)?,
                     claim,
                 })
                 .map_err(|_| ReadError::LimitExceeded)?;
@@ -1335,7 +1333,7 @@ pub(crate) fn build_snapshot(
         payloads.insert(
             id,
             PayloadRecord {
-                bytes: record.bytes.clone(),
+                bytes: store.bytes_of(id, record.number, &record.bytes)?,
                 references: record.references,
             },
         );
@@ -1351,7 +1349,7 @@ pub(crate) fn build_snapshot(
         payloads.insert(
             row.payload_id,
             PayloadRecord {
-                bytes: row.payload.clone(),
+                bytes: store.bytes_of(row.payload_id, row.order_rev.get(), &row.payload)?,
                 references: 1,
             },
         );

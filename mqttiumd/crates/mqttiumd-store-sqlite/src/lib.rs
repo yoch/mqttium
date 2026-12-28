@@ -128,7 +128,7 @@ use codec::{
     session_state_code, u64_blob, usize_blob,
 };
 
-pub use changes::{ChangedRows, StaleRow, StateFile, undo_left_changes};
+pub use changes::{ChangedRows, Journal, StaleRow, StateFile, StoredContents, undo_left_changes};
 pub use group::{GroupRefused, MAX_GROUP};
 
 /// Upper bound on entries kept in each per-origin cache (`frontiers`,
@@ -3011,6 +3011,15 @@ impl StoredState {
         Ok((built, stored))
     }
 
+    /// As `read`, without the bytes of the contents (`StoredRows::sizes`).
+    pub fn read_sizes<T>(
+        path: &Path,
+        policy: Option<&StoragePolicy>,
+        build: impl FnOnce(&StoredRows<'_>) -> Result<T, OpenError>,
+    ) -> Result<(T, Self), OpenError> {
+        Self::read_as::<PayloadSize, T>(path, policy, build)
+    }
+
     /// Checks the data set at `path`, whose state is not needed.
     fn check(path: &Path, policy: Option<&StoragePolicy>) -> Result<Self, OpenError> {
         Self::checked(path, policy).map(|(stored, _)| stored)
@@ -3068,6 +3077,20 @@ impl StoredState {
         )?;
         conn.busy_timeout(std::time::Duration::ZERO)?;
         SqliteStore::verified(self.lock, conn, self.expected)
+    }
+
+    /// Its contents, to read before anything is written.
+    pub fn contents(&self) -> Result<StoredContents, OpenError> {
+        StoredContents::unchanged(&self.path)
+    }
+
+    /// Hands the file over to an engine that writes it through its write-ahead
+    /// log, and keeps the one that a killed run left. The state that was read
+    /// survives a power cut from here on.
+    pub fn into_lease_with_log(self) -> Result<WriterLease, OpenError> {
+        let log = self.lock.entry("-wal")?;
+        changes::settle_commit(&self.path, Some(&log))?;
+        Ok(self.lock)
     }
 
     /// Hands the file over to another engine, under the same lease, with what

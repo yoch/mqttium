@@ -1,12 +1,19 @@
 //! The writer of the changes of a state into the file that holds an earlier
 //! one: in one transaction, so that the file holds one state or the other
-//! whatever stops the writer.
+//! whatever stops the writer. And the reader of the contents of that file,
+//! while it is written.
 
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 
-use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
+use mqttiumd_contract::ids::{
+    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
+};
+use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_store_api::ReadError;
 
 use crate::snapshot::{
     ImageParts, content_number, fault_to_open, insert_rows, meta_of, sync_parent_dir,
@@ -48,12 +55,26 @@ pub trait ChangedRows: StateRows {
     fn counted(&self, count: impl FnMut(u64, u64) -> Written) -> Written;
 }
 
-/// The file of a state, open to take its changes in one commit. SQLite keeps
-/// the pages it replaces in a journal beside the file until then: whoever opens
-/// the file after a stop in between puts them back.
+/// What makes a commit whole, and who may read the file meanwhile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Journal {
+    /// SQLite keeps the pages it replaces beside the file until the commit:
+    /// whoever opens the file after a stop in between puts them back. Nobody
+    /// reads the file meanwhile.
+    Rollback,
+    /// SQLite writes the new pages in a log beside the file, which the commit
+    /// ends: until then the others read the file as it was. The pages go into
+    /// the file after.
+    WriteAhead,
+}
+
+/// The file of a state, open to take its changes in one commit.
 #[derive(Debug)]
 pub struct StateFile {
     conn: Connection,
+    path: PathBuf,
+    /// The write-ahead log beside it, if it has one.
+    log: Option<PathBuf>,
     /// Closed after the connection: closing any descriptor of a file drops the
     /// locks SQLite holds on it.
     parts: ImageParts,
@@ -69,18 +90,19 @@ impl StateFile {
         path: &Path,
         policy: Option<&StoragePolicy>,
         lease: &WriterLease,
+        journal: Journal,
     ) -> Result<Self, OpenError> {
-        let parts = ImageParts::of(path)?;
+        let log = match journal {
+            Journal::Rollback => None,
+            Journal::WriteAhead => Some(lease.entry("-wal")?),
+        };
+        let parts = match &log {
+            None => ImageParts::of(path)?,
+            Some(log) => ImageParts::logged(log.clone()),
+        };
         let mut conn = open_to_change(path, lease)?;
         count_steps(&mut conn, STATEMENT_STEPS)?;
-        let journal_mode: String =
-            conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
-        if !journal_mode.eq_ignore_ascii_case("delete") {
-            return Err(OpenError::Setting {
-                name: "journal_mode",
-                read_back: journal_mode,
-            });
-        }
+        set_journal(&conn, journal)?;
         conn.execute_batch("PRAGMA synchronous = FULL")?;
         let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
         if synchronous != 2 {
@@ -93,7 +115,12 @@ impl StateFile {
         if version != security::version(policy) {
             return Err(OpenError::SchemaVersion(version));
         }
-        Ok(Self { conn, parts })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+            log,
+            parts,
+        })
     }
 
     /// The revision of the state in the file.
@@ -101,8 +128,26 @@ impl StateFile {
         (read_meta(&self.conn).map_err(fault_to_open)).map(|meta| meta.revision)
     }
 
-    /// Writes what changed since the state that the file holds. It fails at
-    /// once where another program reads the file, and none can until the end.
+    /// The state that the file holds now survives a power cut, whoever
+    /// committed it.
+    pub fn settle(&self) -> Result<(), OpenError> {
+        settle_commit(&self.path, self.log.as_deref())
+    }
+
+    /// Brings what the write-ahead log holds into the file, and empties it. A
+    /// program that reads the file may prevent it: the log then grows until the
+    /// next time.
+    pub fn empty_log(&self) -> Result<(), OpenError> {
+        if self.log.is_some() {
+            self.conn.busy_timeout(LOG_PATIENCE)?;
+            (self.conn).query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// Writes what changed since the state that the file holds. Without a
+    /// write-ahead log, it fails at once where another program reads the file,
+    /// and none can until the end.
     pub fn write(&mut self, state: &impl ChangedRows) -> Result<WrittenChanges<'_>, OpenError> {
         let tx = self
             .conn
@@ -136,11 +181,104 @@ impl WrittenChanges<'_> {
         Ok(self.0.cache_flush()?)
     }
 
-    /// Commits them. They survive a power cut once the directory is synced: the
-    /// commit is the end of the journal. An error does not tell whether it took
-    /// effect: `StateFile::revision` does, once the file is opened again.
+    /// Commits them. They survive a power cut once `StateFile::settle` ended:
+    /// the commit may be the end of the journal, a change of the directory. An
+    /// error does not tell whether it took effect: `StateFile::revision` does,
+    /// once the file is opened again.
     pub fn commit(self) -> Result<(), OpenError> {
         Ok(self.0.commit()?)
+    }
+}
+
+/// How long the pages of the write-ahead log wait for a read to end.
+const LOG_PATIENCE: Duration = Duration::from_millis(200);
+
+/// How long a read of a content waits for the end of the log to move.
+const READ_PATIENCE: Duration = Duration::from_secs(2);
+
+fn set_journal(conn: &Connection, journal: Journal) -> Result<(), OpenError> {
+    let (set, mode) = match journal {
+        Journal::Rollback => ("PRAGMA journal_mode = DELETE", "delete"),
+        Journal::WriteAhead => ("PRAGMA journal_mode = WAL", "wal"),
+    };
+    let read_back: String = conn.query_row(set, [], |row| row.get(0))?;
+    if !read_back.eq_ignore_ascii_case(mode) {
+        return Err(OpenError::Setting {
+            name: "journal_mode",
+            read_back,
+        });
+    }
+    if journal == Journal::WriteAhead {
+        // The log is brought into the file by `StateFile::empty_log` alone.
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    }
+    Ok(())
+}
+
+/// Syncs the end of a commit into the file at `path`: that of its write-ahead
+/// log if it has one, and the name of its journal.
+pub(crate) fn settle_commit(path: &Path, log: Option<&Path>) -> Result<(), OpenError> {
+    // SQLite has no lock on this file that the end of a descriptor would drop.
+    match log.map(File::open) {
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Some(log) => (log.and_then(|log| log.sync_data())).map_err(OpenError::WriterLock)?,
+        None => {}
+    }
+    sync_parent_dir(path)
+}
+
+/// Reads the contents of the file of a state while a `StateFile` with a
+/// write-ahead log writes it. Each read sees the last commit.
+#[derive(Debug)]
+pub struct StoredContents {
+    conn: Connection,
+}
+
+impl StoredContents {
+    /// Those of a file that nobody writes yet: it is not changed either.
+    pub(crate) fn unchanged(path: &Path) -> Result<Self, OpenError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(READ_PATIENCE)?;
+        Ok(Self { conn })
+    }
+
+    pub fn open(path: &Path, lease: &WriterLease) -> Result<Self, OpenError> {
+        let conn = open_to_change(path, lease)?;
+        conn.busy_timeout(READ_PATIENCE)?;
+        set_journal(&conn, Journal::WriteAhead)?;
+        conn.pragma_update(None, "query_only", true)?;
+        // From its first read on, the end of a `StateFile` is not that of the
+        // last user of the write-ahead log, which removes it.
+        conn.query_row("PRAGMA schema_version", [], |_| Ok(()))?;
+        Ok(Self { conn })
+    }
+
+    /// The bytes of the content `id`, which has this number and this length.
+    pub fn read(
+        &self,
+        number: u64,
+        id: PayloadId,
+        length: usize,
+    ) -> Result<SharedBytes, ReadError> {
+        let number = i64::try_from(number).map_err(|_| ReadError::InvalidData)?;
+        let id = id.to_be_bytes();
+        // The statement ends here, and its transaction with it: one left open
+        // would read the file as it is now for ever.
+        let bytes = (self.conn)
+            .prepare_cached("SELECT bytes FROM payloads WHERE number = ?1 AND id = ?2")
+            .and_then(|mut found| found.query_row(params![number, id.as_slice()], |row| row.get(0)))
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => ReadError::InvalidData,
+                error => crate::Fault::from(error).read_error(),
+            })?;
+        let bytes: Vec<u8> = bytes;
+        if bytes.len() != length {
+            return Err(ReadError::InvalidData);
+        }
+        SharedBytes::tail_of(bytes, 0, length).map_err(|_| ReadError::InvalidData)
     }
 }
 
@@ -154,7 +292,7 @@ fn open_to_change(path: &Path, lease: &WriterLease) -> Result<Connection, OpenEr
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    conn.busy_timeout(std::time::Duration::ZERO)?;
+    conn.busy_timeout(Duration::ZERO)?;
     Ok(conn)
 }
 

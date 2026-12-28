@@ -18,9 +18,12 @@ start syncs it before it relies on it.
 - What a commit writes: a frame is one operation. That the changes written give
   the state is the subject of `proofs/changes` and of
   `a_shared_state_stays_that_of_its_instant_under_every_command`.
-- A commit that a stop leaves in the middle: SQLite undoes it with its journal.
-  The test `a_commit_undone_by_a_power_cut_is_made_again` cuts that journal at
+- A commit that a stop leaves in the middle: SQLite undoes it with its journal,
+  or does not read it in its write-ahead log. The tests
+  `a_commit_undone_by_a_power_cut_is_made_again` and
+  `a_start_makes_the_commit_it_finds_durable_first` cut the one and the other at
   several places.
+- Where the contents of the messages are kept: `contents-on-file` has it.
 - Files changed by another program, and the repair that follows.
 - The size of a log: a rotation may start after any frame.
 
@@ -34,12 +37,12 @@ start syncs it before it relies on it.
 | `FrameFails`, `CutFrame` | A frame whose sync failed is not committed: it is cut before the next frame or the seal (`LogStore::settle_cut`). | `a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal` |
 | `SyncDirectory` | `LogStore::settle_directory` | `a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds` |
 | `Seal`, `NameNext`, `NextNotNamed` | `LogStore::start_rotation` and `LogStore::create_next_segment` | `a_rotation_that_does_not_start_keeps_the_changes` |
-| `CommitChanges` | The worker commits what changed (`StateAt::take_changes`), then syncs the directory. An attempt that follows one reported failed reads which state the file holds. | `a_checkpoint_whose_changes_fail_at_any_step_writes_an_image` |
+| `CommitChanges` | The worker commits what changed (`StateAt::take_changes`), then syncs the directory, and the write-ahead log if it has one (`StateFile::settle`). An attempt that follows one reported failed reads which state the file holds. | `a_checkpoint_whose_changes_fail_at_any_step_writes_an_image` |
 | `ReplaceFile` | An image of the state takes the name of the file (`LogStore::install_prepared`). | `a_reader_that_stays_in_the_file_delays_no_checkpoint` |
 | `Promote` | `LogStore::promote` | `a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds` |
 | `PowerCut` | Everything not synced may be lost, or not. | `a_commit_undone_by_a_power_cut_is_made_again` |
 | `Kill` | The process ends at any step. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
-| `Read` | A start reads the file and the logs, and syncs the end of a log and the directory. | `a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames` |
+| `Read` | A start reads the file and the logs, and syncs the end of a log, that of the write-ahead log of the file and the directory. | `a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames`, `a_start_makes_the_commit_it_finds_durable_first` |
 | `FreshLog` | The file is past the whole log: a new log takes its place. | `a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced` |
 | `StartWritesFile`, `StartSyncsFile` | A start completes a rotation: by the changes, or by an image where they fail. | `a_start_that_cannot_write_the_changes_writes_the_state` |
 | `StartPromotes`, `StartSyncsNames`, `Serve` | It then renames the new log and syncs the directory before it serves. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
