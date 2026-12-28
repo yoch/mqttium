@@ -600,38 +600,35 @@ fn resumed(read: &Read1) {
     );
 }
 
-/// The Will rows of `client_id` in the running broker's SQLite store, read
-/// until there are `want` of them or 2 s have passed: the last count. A Will
-/// is published from such a row, so a session's Will is held exactly while
-/// one is stored.
+/// The Wills of `client_id` in the running broker's store, read until there are
+/// `want` of them or 2 s have passed: the last count. A Will is published from
+/// what the store has of it, so a session's Will is held exactly while one is
+/// stored.
 ///
-/// The rows are read themselves, not through the store's inspector, which
-/// judges the whole store and refuses it for a Will left where none may be:
-/// that Will is what the callers look for. A store that cannot be read is no
-/// count at all, and stops the test at a guard.
-fn stored_wills(broker: &Broker, client_id: &[u8], want: i64) -> i64 {
+/// A store with a Will left where none may be is refused as a whole. That Will
+/// is what the callers look for: it counts for one more than they want. A store
+/// that cannot be read is no count at all, and stops the test at a guard.
+fn stored_wills(broker: &Broker, client_id: &[u8], want: usize) -> usize {
+    use mqttiumd_store_sqlite::OpenError;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let store = broker.dir.join("store.sqlite");
     loop {
-        let count = will_rows(&broker.dir.join("store.sqlite"), client_id);
-        if count == Ok(want) || std::time::Instant::now() >= deadline {
+        let count = match mqttiumd_store_volatile::LogStore::inspect(&store) {
+            Ok(state) => {
+                let wills = state.wills.values();
+                Ok(wills
+                    .filter(|will| will.client_id.as_slice() == client_id)
+                    .count())
+            }
+            Err(OpenError::Read(mqttiumd_store_api::ReadError::InvalidData)) => Ok(want + 1),
+            Err(error) => Err(error),
+        };
+        if matches!(count, Ok(count) if count == want) || std::time::Instant::now() >= deadline {
             return count
-                .unwrap_or_else(|error| panic!("conformance-guard: wills-readable ({error})"));
+                .unwrap_or_else(|error| panic!("conformance-guard: wills-readable ({error:?})"));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-fn will_rows(store: &std::path::Path, client_id: &[u8]) -> rusqlite::Result<i64> {
-    let store = rusqlite::Connection::open_with_flags(
-        store,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    store.busy_timeout(Duration::from_secs(1))?;
-    store.query_row(
-        "SELECT count(*) FROM wills WHERE client_id = ?1",
-        [client_id],
-        |row| row.get(0),
-    )
 }
 
 /// Up to 40 rounds of a fresh marker on `topic`, 50 ms apart; returns the
@@ -677,7 +674,7 @@ fn rounds_with_topics(
 /// MQTT-3.1.2-10, the "once it has been published" half: a Will is
 /// published when its connection is lost, then forty more marker rounds
 /// read no second copy: the Will was removed with its publication.
-fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, i64, usize, Read1) {
+fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, usize, usize, Read1) {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"once-subscriber");
     subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);

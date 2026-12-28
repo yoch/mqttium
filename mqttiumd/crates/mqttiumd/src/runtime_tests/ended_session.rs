@@ -408,7 +408,7 @@ fn a_definitive_refusal_of_an_end_stops_before_a_successor_resumes() {
         );
         assert_eq!(failure.code, "session_close_rejected");
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             !state.sessions.is_empty(),
             "the refused Close ended the stored session"

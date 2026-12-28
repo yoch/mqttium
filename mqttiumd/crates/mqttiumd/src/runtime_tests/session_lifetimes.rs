@@ -130,19 +130,16 @@ fn message(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, bool) {
 
 /// How many messages the store has for each client.
 fn rows(directory: &Path) -> BTreeMap<String, i64> {
-    let store = rusqlite::Connection::open_with_flags(
-        directory.join("store.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let mut rows = store
-        .prepare(
-            "SELECT CAST(client_id AS TEXT), count(*) FROM obligations \
-             JOIN sessions ON target = id GROUP BY client_id",
-        )
-        .unwrap();
-    let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
-    rows.unwrap().map(Result::unwrap).collect()
+    let path = directory.join("store.sqlite");
+    let state = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
+    let mut rows = BTreeMap::new();
+    for owed in state.obligations.values() {
+        let client = &state.sessions[&owed.target].client_id;
+        *rows
+            .entry(String::from_utf8(client.clone()).unwrap())
+            .or_default() += 1;
+    }
+    rows
 }
 
 /// `client` publishes `payload` for the case `index`. Returns whether somebody

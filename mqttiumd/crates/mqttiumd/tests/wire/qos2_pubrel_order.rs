@@ -263,7 +263,7 @@ fn mqtt5_publisher_with_expiry_to_mqtt311_subscriber_preserves_qos2_pubrel_order
     stop_broker(child);
 
     // Inspect SQLite store directly: zero remaining obligations or outbound claims.
-    let inspected = mqttiumd_store_sqlite::SqliteStore::inspect(&db).expect("inspect db");
+    let inspected = mqttiumd_store_volatile::LogStore::inspect(&db).expect("inspect db");
     assert!(
         inspected.obligations.is_empty(),
         "both QoS 2 deliveries must be resolved in store"

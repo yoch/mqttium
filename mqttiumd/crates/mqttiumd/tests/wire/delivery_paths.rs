@@ -111,6 +111,15 @@ impl Broker {
         }
     }
 
+    /// Stops the broker: its database then holds everything.
+    fn stop_and_keep(mut self) -> PathBuf {
+        self.keep_dir = true;
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        assert!(self.child.wait().unwrap().success(), "not a clean stop");
+        self.dir().to_path_buf()
+    }
+
     fn kill_hard(mut self) -> PathBuf {
         self.keep_dir = true;
         let _ = self.child.kill();
@@ -1185,7 +1194,7 @@ fn a_start_gives_no_identifier_that_a_later_message_holds() {
             let (_, _, _, identifier, payload) = decode_v5_publish(first, &body);
             assert_eq!((identifier, payload), (Some(number.into()), vec![number]));
         }
-        let directory = broker.kill_hard();
+        let directory = broker.stop_and_keep();
 
         let stored = rusqlite::Connection::open(directory.join("store.sqlite")).unwrap();
         let last = "DELETE FROM outbound WHERE packet_id = 11";

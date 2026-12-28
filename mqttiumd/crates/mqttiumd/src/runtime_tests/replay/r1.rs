@@ -627,7 +627,7 @@ fn r1_control_a_withheld_open_is_fenced_and_refused() {
             "expect connack A 0x88 # CONNACK 0x88 session present 0",
         ]
     );
-    let sessions = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.0.join("store.sqlite"))
+    let sessions = mqttiumd_store_volatile::LogStore::inspect(&dir.0.join("store.sqlite"))
         .unwrap()
         .sessions;
     assert_eq!(sessions.len(), 1, "B's session only");
@@ -811,7 +811,7 @@ fn r1_trace_actions(live: &Live, store: std::path::PathBuf, records: &Records) -
                         )
                     })
                     .collect();
-                let state = match mqttiumd_store_sqlite::SqliteStore::inspect(&store) {
+                let state = match mqttiumd_store_volatile::LogStore::inspect(&store) {
                     Ok(state) => state,
                     Err(error) => return Some(Err(format!("store unreadable: {error:?}"))),
                 };

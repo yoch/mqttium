@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 
 use mqttiumd_contract::outcome::CommitFacts;
 use mqttiumd_store_api::Decision;
-use mqttiumd_store_sqlite::SqliteStore;
 
 const WAIT: Duration = Duration::from_secs(10);
 const EXPIRY: u32 = 600;
@@ -194,7 +193,7 @@ fn end_of_stream(stream: &mut TcpStream) -> Vec<u8> {
 
 /// The Will publications the store has committed.
 fn published_wills(store: &Path) -> usize {
-    SqliteStore::inspect(store)
+    mqttiumd_store_volatile::LogStore::inspect(store)
         .unwrap()
         .operations
         .values()
@@ -304,7 +303,7 @@ fn a_graceful_stop_keeps_the_session_ended_and_the_will_cancelled() {
     let broker = case.run("cut", DURABLE, &[]);
     let saw_end = end_the_session(&broker, true);
     broker.interrupt(WAIT);
-    let store = SqliteStore::inspect(&case.store()).unwrap();
+    let store = mqttiumd_store_volatile::LogStore::inspect(&case.store()).unwrap();
     assert_eq!(
         store.sessions.len(),
         2,
@@ -455,7 +454,10 @@ mod killed {
         let broker = case.run("cut", DURABLE, &[point]);
         let saw_end = end_the_session(&broker, will);
         broker.held_at(point);
-        let sessions = SqliteStore::inspect(&case.store()).unwrap().sessions.len();
+        let sessions = mqttiumd_store_volatile::LogStore::inspect(&case.store())
+            .unwrap()
+            .sessions
+            .len();
         broker.kill();
         (saw_end, sessions)
     }
@@ -538,7 +540,7 @@ mod killed {
                 monitor_received_will: false,
             }
         );
-        let store = SqliteStore::inspect(&case.store()).unwrap();
+        let store = mqttiumd_store_volatile::LogStore::inspect(&case.store()).unwrap();
         assert!(store.wills.is_empty());
         assert_eq!(published_wills(&case.store()), 0);
     }

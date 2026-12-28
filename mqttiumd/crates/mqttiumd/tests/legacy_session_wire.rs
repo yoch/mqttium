@@ -292,7 +292,7 @@ impl Client {
 /// The durable outbound claims and obligations of the session of
 /// `client_id`, read from the stopped broker's store.
 fn durable_work(dir: &Path, client_id: &str) -> (usize, usize) {
-    let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
+    let state = mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite"))
         .expect("inspect the store");
     let session = state
         .sessions

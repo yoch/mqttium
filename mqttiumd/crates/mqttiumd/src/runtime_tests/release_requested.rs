@@ -362,7 +362,7 @@ fn a_queued_pubrel_of_a_legacy_incumbent_is_resolved_before_the_takeover() {
             runtime.rest_report()
         );
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(
             state
                 .inbound

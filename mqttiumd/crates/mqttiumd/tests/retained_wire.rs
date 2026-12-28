@@ -144,7 +144,7 @@ enum RetainedRow {
 /// Inspects the running (or stopped) broker's SQLite store and returns
 /// whether `topic` currently has a retained row (and, if so, its payload).
 fn retained_row(dir: &Path, topic: &[u8]) -> RetainedRow {
-    let state = match mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite")) {
+    let state = match mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite")) {
         Ok(state) => state,
         Err(error) => return RetainedRow::StoreRefused(format!("{error:?}")),
     };

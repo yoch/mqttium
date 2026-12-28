@@ -1523,7 +1523,7 @@ fn every_acknowledged_qos1_message_is_owed_to_and_reaches_each_subscriber() {
     let store = broker.dir().join("store.sqlite");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let owed = mqttiumd_store_sqlite::SqliteStore::inspect(&store)
+        let owed = mqttiumd_store_volatile::LogStore::inspect(&store)
             .unwrap()
             .obligations
             .len();
@@ -1554,7 +1554,7 @@ fn every_acknowledged_qos1_message_is_owed_to_and_reaches_each_subscriber() {
         resumed.push(stream);
     }
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !mqttiumd_store_sqlite::SqliteStore::inspect(&store)
+    while !mqttiumd_store_volatile::LogStore::inspect(&store)
         .unwrap()
         .obligations
         .is_empty()

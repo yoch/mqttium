@@ -43,6 +43,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The store that a run left at `path`, open again under the limits it has: a
+/// new one if the run ended before it made one.
+fn reopened(path: &std::path::Path) -> mqttiumd_store_volatile::LogStore {
+    use mqttiumd_store_volatile::LogStore;
+    let limits = if path.exists() {
+        LogStore::inspect(path).expect("a store").limits
+    } else {
+        crate::writer::limits(crate::writer::STORED_BYTES)
+    };
+    let first = mqttiumd_contract::ids::StoreIncarnation::new(1);
+    LogStore::open_or_create(path, first, limits, None, false).expect("nobody has it")
+}
+
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
@@ -414,13 +427,10 @@ fn with_runtime_at(
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
     owner.set_retained_in_flight(
-        retained_in_flight(Limits::BOUNDED.in_flight, boot.storage_mode),
+        retained_in_flight(Limits::BOUNDED.in_flight),
         PAYLOAD_BYTES.with(std::cell::Cell::get),
     );
-    owner.set_messages_in_flight(messages_in_flight(
-        Limits::BOUNDED.in_flight,
-        boot.storage_mode,
-    ));
+    owner.set_messages_in_flight(messages_in_flight(Limits::BOUNDED.in_flight));
     // A test that asks for more sessions than the others may have them connected.
     let connections = if max_sessions > 128 { 128 } else { 16 };
     let mut runtime = Runtime {
@@ -2050,7 +2060,7 @@ fn twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page(
             assert_eq!(read_frame(&mut publisher).0, 0x40);
         }
         let before =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(before.obligations.len(), 12);
         assert_eq!(before.outbound.len(), 0);
         let (target, mut subscriber) = peer(runtime);
@@ -2103,7 +2113,7 @@ fn twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page(
         until_without_scan(runtime, |r| {
             r.inflight.is_empty()
                 && r.inputs.is_empty()
-                && mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                && mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                     .unwrap()
                     .obligations
                     .len()
@@ -2127,13 +2137,13 @@ fn twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page(
             r.inputs.is_empty()
                 && r.inflight.is_empty()
                 && r.work_reads.is_empty()
-                && mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                && mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                     .unwrap()
                     .obligations
                     .is_empty()
         });
         let after =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(
             after
                 .operations
@@ -2334,9 +2344,8 @@ fn a_delivery_over_the_subscribers_maximum_packet_size_is_discarded_and_the_sess
                 .collect()
         };
         let obligations = |directory: &Path| {
-            let state =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-                    .unwrap();
+            let state = mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
+                .unwrap();
             (state.obligations.len(), state.outbound.len())
         };
         let subscriber_connect = |max_packet_size| {
@@ -2512,7 +2521,7 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
         }
         runtime.peers.get_mut(&subscriber).unwrap().io.written = held_rx.into();
         let before =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite")).unwrap();
         assert_eq!(before.outbound[&target.delivery].claim, target.claim);
         // Valid PUBACK then ordinary MQTT DISCONNECT in stream order; the
         // runtime's decoder entry point freezes the exact registered target.
@@ -2538,8 +2547,7 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
             runtime.sessions[b"started-subscriber".as_slice()].id,
             session
         );
-        let after =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
+        let after = mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite")).unwrap();
         assert!(
             after.sessions.contains_key(&session),
             "Finish must not be session deletion"
@@ -2639,7 +2647,7 @@ fn a_publish_that_may_have_left_is_sent_again_after_its_lifetime() {
             }
         }
         until(runtime, quiet);
-        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&store).unwrap();
+        let state = mqttiumd_store_volatile::LogStore::inspect(&store).unwrap();
         assert_eq!(state.outbound[&target.delivery].claim, target.claim);
 
         thread::sleep(Duration::from_millis(1_100).saturating_sub(published.elapsed()));
@@ -2656,7 +2664,7 @@ fn a_publish_that_may_have_left_is_sent_again_after_its_lifetime() {
         until(runtime, |r| {
             quiet(r) && r.owner.session_status().outgoing == 0
         });
-        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&store).unwrap();
+        let state = mqttiumd_store_volatile::LogStore::inspect(&store).unwrap();
         assert!(state.outbound.is_empty() && state.obligations.is_empty());
     });
 }
@@ -2700,7 +2708,7 @@ fn a_deferred_subscription_cannot_be_overtaken_by_its_later_unsubscribe() {
             .unwrap();
         until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(state.routes.contains_key(b"t".as_slice()));
         assert!(
             !state.routes.contains_key(b"u".as_slice()),
@@ -3836,7 +3844,7 @@ fn closing_transport_reconciles_late_commit_without_acknowledging_after_disconne
                 .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel)
         );
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(state.inbound.len(), 1, "the late admission remains durable");
 
         client
@@ -3876,7 +3884,7 @@ fn closing_transport_reconciles_late_commit_without_acknowledging_after_disconne
         );
         assert_eq!(read_frame(&mut resumed_client).0, 0x50);
         let after =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(after.inbound, state.inbound);
         assert_eq!(after.publications, state.publications);
         assert_eq!(
@@ -4468,7 +4476,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
             panic!("actual committed outgoing claim");
         };
         let path = directory.join("store.sqlite");
-        let before = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let before = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         assert_eq!(before.outbound[delivery].claim, *claim);
         assert!(
             !runtime.ack_target(*connection, *packet_id).is_some(),
@@ -4493,7 +4501,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
             "publish_retry_changed_the_owned_effect"
         );
         assert!(!runtime.ack_target(*connection, *packet_id).is_some());
-        let blocked_state = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let blocked_state = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         assert_eq!(blocked_state.outbound, before.outbound);
         assert_eq!(blocked_state.obligations, before.obligations);
         let (target, mut receiver, active) = if close_before_enqueue {
@@ -4508,7 +4516,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
             });
             assert_eq!(queued.try_iter().count(), net::OUTPUT_SLOTS);
             drop(original);
-            let persisted = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+            let persisted = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
             assert_eq!(persisted.outbound, before.outbound);
             assert_eq!(persisted.obligations, before.obligations);
 
@@ -4583,7 +4591,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
         until(runtime, |r| {
             r.inflight.is_empty() && r.inputs.is_empty() && r.ack_inputs.is_empty()
         });
-        let final_state = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let final_state = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         assert!(final_state.outbound.is_empty());
         assert!(final_state.obligations.is_empty());
         assert!(runtime.peers.contains_key(&target));
@@ -5118,7 +5126,7 @@ fn a_saturated_four_slot_output_retains_the_committed_puback_until_terminal_fail
                 .any(|e| e["kind"] == "frame_failed" && e["details"]["effect"] == effect)
         );
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(
             state.operations.len(),
             2,
@@ -5246,7 +5254,7 @@ fn a_framed_publish_waiting_for_connack_keeps_its_reader_expiry_origin() {
         });
         assert_eq!(read_frame(&mut client).0, 0x20);
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             state.retained.is_empty(),
             "reader_queue_delay_reset_message_expiry"
@@ -5384,7 +5392,7 @@ fn a_regressed_reader_sample_is_not_reclassified_as_message_expiration() {
             .expect_err("regressed_reader_sample_became_message_expiration");
         assert_eq!(error.code, "session_clock_regressed");
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(state.publications.is_empty());
         assert!(state.retained.is_empty());
     });
@@ -5429,7 +5437,7 @@ fn a_frozen_reader_clock_error_cannot_refresh_a_timed_publish() {
             .expect_err("uncertain_reader_observation_was_refreshed");
         assert_eq!(error.code, "session_clock_unavailable");
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             state.retained.is_empty(),
             "uncertain_reader_observation_created_fresh_retained"
@@ -5588,8 +5596,8 @@ fn cancelled_startup_never_announces_ready_and_opens_no_epoch() {
         Limits::BOUNDED,
     );
     finish_startup_writer(&mut writer);
-    let store = mqttiumd_store_sqlite::SqliteStore::open(&path)
-        .expect("the startup writer is no longer alive");
+    // The startup writer is no longer alive.
+    let store = reopened(&path);
     let state = mqttiumd_store_api::DurableStore::snapshot(&store).unwrap();
     assert_eq!(
         state.ledger.last_opened().get(),
@@ -6029,7 +6037,7 @@ fn established_typed_startup_failure_takes_precedence_over_cancellation() {
     );
     assert!(
         !matches!(
-            mqttiumd_store_sqlite::SqliteStore::open(&path),
+            mqttiumd_store_sqlite::acquire_writer_lock(&path),
             Err(mqttiumd_store_sqlite::OpenError::WriterAlive)
         ),
         "even failed bootstrap releases writer authority"
@@ -6107,7 +6115,7 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
             |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"] == "ready"
         )
     );
-    let store = mqttiumd_store_sqlite::SqliteStore::open(&path).unwrap();
+    let store = reopened(&path);
     let state = mqttiumd_store_api::DurableStore::snapshot(&store).unwrap();
     assert_eq!(
         state.receipt_frontiers.len(),
@@ -6245,7 +6253,7 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
     .unwrap();
     drop(start.boot().expect("the store opens again"));
     reopened.boot.recv().unwrap().unwrap();
-    let durable = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+    let durable = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
     assert!(
         durable.sessions.is_empty(),
         "the zero-expiry session survived the next start: {:?}",
@@ -6590,7 +6598,7 @@ fn a_lost_store_result_record_fails_the_run_and_journals_no_clean_stop() {
             .any(|e| e["kind"] == "stopped"),
         "a clean stopped was journalled after a lost store_result"
     );
-    let durable = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+    let durable = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
     assert_eq!(
         durable.sessions.len(),
         1,
@@ -6897,7 +6905,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             });
         }
         let committed_by = Instant::now() + PATIENCE;
-        while !mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
+        while !mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite"))
             .unwrap()
             .receipt_frontiers
             .values()
@@ -6907,7 +6915,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite"))
                 .unwrap()
                 .receipt_frontiers
                 .values()
@@ -6931,7 +6939,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         // The independent reader establishes the collection actually committed,
         // so a missing collector reply cannot be attributed to unvisited SQL.
         let durable =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite")).unwrap();
         assert!(
             durable
                 .receipt_frontiers
@@ -6976,7 +6984,7 @@ fn a_full_maintenance_input_lane_still_reads_the_real_collector_reply() {
             runtime.queue(Input::MaintainReceipts).unwrap();
         }
         let deadline = Instant::now() + PATIENCE;
-        while mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
+        while mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite"))
             .unwrap()
             .receipt_frontiers
             .is_empty()
@@ -6985,7 +6993,7 @@ fn a_full_maintenance_input_lane_still_reads_the_real_collector_reply() {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite"))
                 .unwrap()
                 .receipt_frontiers
                 .len(),
@@ -7135,7 +7143,7 @@ fn a_no_target_puback_observed_before_the_first_claim_cannot_bind_to_it_later() 
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut receiver).0, 0x90);
         assert!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite"))
                 .unwrap()
                 .outbound
                 .is_empty()
@@ -7160,13 +7168,12 @@ fn a_no_target_puback_observed_before_the_first_claim_cannot_bind_to_it_later() 
             "the first real outgoing claim owns Packet Identifier1"
         );
         let before =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite")).unwrap();
         assert_eq!(before.outbound.len(), 1);
         runtime.queue(stale_copy).unwrap();
         runtime.drain_inputs().unwrap();
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
-        let after =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
+        let after = mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite")).unwrap();
         assert_eq!(
             after.outbound, before.outbound,
             "no_target_puback_rebound: an already observed no-target PUBACK cannot acquire the later claim"
@@ -7177,7 +7184,7 @@ fn a_no_target_puback_observed_before_the_first_claim_cannot_bind_to_it_later() 
         runtime.drain_inputs().unwrap();
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite"))
                 .unwrap()
                 .outbound
                 .is_empty()
@@ -7575,7 +7582,7 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
             "legitimate A PUBACK must finish before the local Written callback can even be collected"
         );
         assert!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite"))
                 .unwrap()
                 .outbound
                 .is_empty()
@@ -7601,7 +7608,7 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
             "known Finish makes the smallest free identifier reusable"
         );
         let before =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite")).unwrap();
         runtime.queue(old_observation).unwrap();
         runtime.drain_inputs().unwrap();
         let (effect, operation, reply) = old_finish.unwrap();
@@ -7614,8 +7621,7 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
             .unwrap();
         runtime.drain_inputs().unwrap();
         until_without_socket_receipts(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
-        let after =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
+        let after = mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite")).unwrap();
         assert_eq!(
             after.outbound, before.outbound,
             "stale_puback_observation_rebound: A's already-associated copy must not finish B"
@@ -7634,7 +7640,7 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
             Some(second_target)
         );
         assert_eq!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite"))
                 .unwrap()
                 .outbound,
             before.outbound,
@@ -7652,7 +7658,7 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
             runtime.drain_inputs().unwrap();
         }
         let final_state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&path.join("store.sqlite")).unwrap();
         assert!(
             final_state.outbound.is_empty()
                 && final_state.obligations.is_empty()
@@ -7698,7 +7704,7 @@ fn ephemeral_sessions_return_owner_cache_and_durable_capacity() {
                     && r.timers.is_empty()
             });
             let durable =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                     .unwrap();
             assert!(
                 durable.sessions.is_empty(),
@@ -7737,7 +7743,7 @@ fn zero_expiry_reconnect_first_resumes_then_ends_the_existing_incarnation() {
         assert_eq!(&body[..2], &[1, 0]);
         assert_eq!(runtime.peers[&current].session, Some(original));
         assert_eq!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                 .unwrap()
                 .routes
                 .len(),
@@ -7751,7 +7757,7 @@ fn zero_expiry_reconnect_first_resumes_then_ends_the_existing_incarnation() {
                 && r.closing_facts() == 0
         });
         let durable =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(durable.sessions.is_empty() && durable.routes.is_empty());
         let (next, mut new_client) = peer(runtime);
         runtime.connect(next, connect_packet(name)).unwrap();
@@ -7813,7 +7819,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut sender).0, 0x40);
         let path = directory.join("store.sqlite");
-        let queued = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let queued = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         assert_eq!(queued.obligations.len(), 1);
         let original = *queued.obligations.keys().next().unwrap();
 
@@ -7833,7 +7839,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
         relay_control_reply(runtime, response);
         runtime.drain_inputs().unwrap();
         assert!(runtime.message_expiry_input.is_none());
-        let expired = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let expired = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         assert!(expired.obligations.is_empty());
         assert_eq!(expired.accounts.references.get(), 0);
 
@@ -7846,7 +7852,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
             .unwrap();
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut sender).0, 0x40);
-        let fresh = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let fresh = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         assert_eq!(fresh.obligations.len(), 1);
         assert_ne!(*fresh.obligations.keys().next().unwrap(), original);
         relay_control_reply(runtime, duplicate);
@@ -7854,7 +7860,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
             runtime.message_expiry_input.is_none(),
             "duplicate_message_expiry_reply_reapplied_removed_ids"
         );
-        let after = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let after = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         assert_eq!(
             after.accounts, fresh.accounts,
             "duplicate_expiry_reply_changed_credits"
@@ -7941,7 +7947,7 @@ fn all_pages_of_a_real_message_expiry_scan_keep_the_first_observation() {
         }
         let path = directory.join("store.sqlite");
         assert_eq!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path)
+            mqttiumd_store_volatile::LogStore::inspect(&path)
                 .unwrap()
                 .retained
                 .len(),
@@ -7970,7 +7976,7 @@ fn all_pages_of_a_real_message_expiry_scan_keep_the_first_observation() {
         );
         runtime.apply_control_response(second).unwrap();
         assert!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path)
+            mqttiumd_store_volatile::LogStore::inspect(&path)
                 .unwrap()
                 .retained
                 .is_empty()
@@ -8184,7 +8190,7 @@ fn disconnect_zero_applies_open_already_relayed_during_its_own_drain() {
                 && r.closing_facts() == 0
         });
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             state.sessions.is_empty(),
             "disconnect_zero_during_open_drain_retained_durable_session"
@@ -8252,7 +8258,7 @@ fn disconnect_zero_before_connack_ends_the_exact_committed_infinite_open() {
                 && r.closing_facts() == 0
         });
         assert!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                 .unwrap()
                 .sessions
                 .is_empty(),
@@ -8319,7 +8325,7 @@ fn closing_an_ephemeral_transport_keeps_accepted_frame_facts_under_input_pressur
                 && r.frames.is_empty()
         });
         let durable =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(durable.sessions.is_empty() && durable.publications.is_empty());
     });
 }
@@ -8810,7 +8816,7 @@ fn graceful_shutdown_finishes_zero_sessions_and_preserves_persistent_state() {
     let directory = Directory::new();
     let clock = || TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap()));
     let stored = |directory: &Path| {
-        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
+        mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap()
     };
     let mut kept = None;
     with_runtime_at(
@@ -8913,7 +8919,7 @@ fn bounded_shutdown_reports_an_authentic_unknown_open_without_fabricating_reject
             "unknown lifecycle keeps its exact operation identity"
         );
         assert!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                 .unwrap()
                 .sessions
                 .contains_key(&session),
@@ -8969,7 +8975,7 @@ fn an_actual_held_work_page_cannot_repopulate_a_retired_session_cache() {
         });
         assert_eq!(read_frame(&mut publisher).0, 0x40);
         let before =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(before.obligations.len(), 1);
         assert!(
             before.outbound.is_empty(),
@@ -9054,7 +9060,7 @@ fn finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport
         });
         assert!(runtime.expiry_timers.is_empty());
         assert!(
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                 .unwrap()
                 .sessions
                 .is_empty()
@@ -9521,7 +9527,7 @@ fn early_finite_disconnect_keeps_observed_time_when_open_result_is_already_relay
                 && r.lifecycle_inflight.is_empty()
         });
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         let detached = state.sessions.values().next().unwrap().detached.unwrap();
         assert_eq!(
             detached.deadline,
@@ -9641,7 +9647,7 @@ fn coalesced_clock_cas_reply_does_not_hide_an_uncheckpointed_interval() {
         assert!(runtime.last_clock_checkpoint.elapsed() < Duration::from_secs(1));
         assert!(!runtime.checkpoint_degraded);
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(state.session_clock.unwrap().logical, 5_000_000_000);
         assert_eq!(runtime.expiry_timers.len(), 1);
     });
@@ -9712,7 +9718,7 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
         assert!(runtime.expiry_timers.is_empty());
         assert_eq!(runtime.peers[&witness].session, Some(retained));
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(state.sessions.len(), 1);
         assert!(state.sessions.contains_key(&retained));
     });
@@ -9751,7 +9757,7 @@ fn normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention(
             }
         ));
         let before =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(before.wills.len(), 1, "will_not_durable_before_open_result");
         relay_control_reply(runtime, actual);
         // No intervening drain: this is the authentic CONNECT-result race.
@@ -9762,7 +9768,7 @@ fn normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention(
                 && r.closing_facts() == 0
         });
         let after =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             after.wills.is_empty(),
             "normal_disconnect_did_not_cancel_exact_will"
@@ -9837,7 +9843,7 @@ fn disconnect_four_before_real_open_reply_survives_source_cleanup_and_admits_onc
                 && r.owner.outbox().is_empty()
         });
         let after =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             after.sessions.is_empty() && after.wills.is_empty(),
             "early_explicit_will_lost_after_source_cleanup"
@@ -9892,7 +9898,7 @@ fn disconnect_with_zero_expiry_ends_the_session(reason: u8, expected_wills: usiz
             body
         };
         let inspect = |directory: &Path| {
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap()
         };
         // No Keep Alive: the monitor stays silent through the whole case,
         // durable commits a loaded disk stretches past 15 s.
@@ -10091,7 +10097,7 @@ fn a_disconnect_cannot_raise_a_zero_session_expiry_whatever_its_reason() {
                     && r.closing_facts() == 0
             });
             let durable =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                     .unwrap();
             assert!(durable.sessions.is_empty(), "reason {reason:#04x}");
         });
@@ -10621,7 +10627,7 @@ fn takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will()
         runtime.close(old, "delayed_old_close").unwrap();
         runtime.drain_inputs().unwrap();
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(state.wills.len(), 1, "old_close_changed_new_will");
         assert_eq!(
             state.wills[&new_open].state,
@@ -10647,7 +10653,7 @@ fn takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will()
             !r.owner.session_status().lifecycle_pending && r.closing_facts() == 0
         });
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(state.wills.is_empty(), "new_normal_close_failed_to_cancel");
     });
 }
@@ -10700,7 +10706,7 @@ fn overlapping_same_client_will_connects_leave_the_replacement_connected() {
         );
         let reply = read_frame(&mut replacement_client);
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(reply.0, 0x20);
         assert_eq!(
             reply.1[1], 0,
@@ -10986,7 +10992,7 @@ fn tls_terminal_writer_cannot_discard_an_already_decoded_normal_disconnect() {
         });
         forwarding.join().unwrap();
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             state.wills.is_empty(),
             "a received normal DISCONNECT must cancel the exact durable Will even when the TLS writer has already terminated"
@@ -11034,7 +11040,7 @@ fn tls_end_of_stream(
 }
 
 fn published_wills(directory: &Path) -> usize {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
         .unwrap()
         .operations
         .values()
@@ -11351,7 +11357,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                 state.inputs.is_empty() && state.ack_inputs.is_empty() && state.inflight.is_empty()
             });
 
-            let before = mqttiumd_store_sqlite::SqliteStore::inspect(&sqlite).unwrap();
+            let before = mqttiumd_store_volatile::LogStore::inspect(&sqlite).unwrap();
             assert_eq!((before.obligations.len(), before.outbound.len()), (1, 1));
             assert_eq!(
                 before.outbound[&old_target.delivery].claim,
@@ -11362,7 +11368,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                 !state.peers.contains_key(&slow) && state.closing_facts() == 0
             });
             assert_eq!(held.try_iter().count(), net::OUTPUT_SLOTS);
-            let offline = mqttiumd_store_sqlite::SqliteStore::inspect(&sqlite).unwrap();
+            let offline = mqttiumd_store_volatile::LogStore::inspect(&sqlite).unwrap();
             assert_eq!(offline.outbound, before.outbound);
             assert_eq!(offline.obligations, before.obligations);
 
@@ -11400,7 +11406,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                 state.inflight.is_empty() && state.inputs.is_empty()
             });
             assert_eq!(read_frame(&mut source), (0x40, vec![0, 8]));
-            let waiting = mqttiumd_store_sqlite::SqliteStore::inspect(&sqlite).unwrap();
+            let waiting = mqttiumd_store_volatile::LogStore::inspect(&sqlite).unwrap();
             assert_eq!((waiting.obligations.len(), waiting.outbound.len()), (2, 1));
             runtime
                 .written_complete(old_target.frame, old_connection, old_completion)
@@ -11422,7 +11428,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                 runtime.owner.puback_target(current, first_id),
                 Some(new_target)
             );
-            let after_late = mqttiumd_store_sqlite::SqliteStore::inspect(&sqlite).unwrap();
+            let after_late = mqttiumd_store_volatile::LogStore::inspect(&sqlite).unwrap();
             assert_eq!(after_late.outbound, waiting.outbound);
             assert_eq!(after_late.obligations, waiting.obligations);
 
@@ -11445,7 +11451,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                     && state.inputs.is_empty()
                     && state.owner.puback_target(current, first_id).is_none()
             });
-            let final_state = mqttiumd_store_sqlite::SqliteStore::inspect(&sqlite).unwrap();
+            let final_state = mqttiumd_store_volatile::LogStore::inspect(&sqlite).unwrap();
             assert!(final_state.outbound.is_empty() && final_state.obligations.is_empty());
             eprintln!(
                 "progression witness {}",
@@ -11522,11 +11528,8 @@ fn direct_runtime<'a>(
     .unwrap();
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
-    owner.set_retained_in_flight(
-        retained_in_flight(limits.in_flight, boot.storage_mode),
-        4 << 20,
-    );
-    owner.set_messages_in_flight(messages_in_flight(limits.in_flight, boot.storage_mode));
+    owner.set_retained_in_flight(retained_in_flight(limits.in_flight), 4 << 20);
+    owner.set_messages_in_flight(messages_in_flight(limits.in_flight));
     owner.enable_inline_claims();
     let mut runtime = Runtime {
         progress: 0,
@@ -11844,7 +11847,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
     direct.finish(&ending).unwrap();
     assert!(ending.steps() > 0, "the last image advanced unseen");
 
-    let saved = mqttiumd_store_sqlite::SqliteStore::inspect(&db_path).unwrap();
+    let saved = mqttiumd_store_volatile::LogStore::inspect(&db_path).unwrap();
     assert!(
         saved.retained.contains_key(b"t".as_slice()),
         "shutdown snapshot must preserve retained message committed via DirectWriter"
@@ -12012,7 +12015,7 @@ fn a_pubrel_judges_what_came_behind_since_the_last_one() {
 fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
     with_runtime(128, |runtime, directory| {
         let routes = |directory: &Path| {
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                 .unwrap()
                 .routes
                 .len()

@@ -266,7 +266,7 @@ fn a_legacy_will_is_published_at_its_qos() {
 fn queued(dir: &Path, want: usize) -> usize {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let count = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
+        let count = mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite"))
             .map_or(usize::MAX, |state| state.obligations.len());
         if count == want || Instant::now() >= deadline {
             return count;

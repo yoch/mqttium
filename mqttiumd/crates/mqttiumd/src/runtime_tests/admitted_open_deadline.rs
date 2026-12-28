@@ -453,7 +453,7 @@ type Held = (
 
 fn held_of(directory: &Path, client_id: &[u8]) -> Held {
     let state =
-        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
     let published = state
         .operations
         .values()

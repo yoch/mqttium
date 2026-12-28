@@ -29,7 +29,8 @@ use mqttiumd_store_api::{
     ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
     SessionClockAnchor, SessionClockReading, SessionState, Shares, WillPage, WorkPage,
 };
-use mqttiumd_store_sqlite::{OpenError, SqliteStore, StateRows};
+use mqttiumd_store_sqlite::{OpenError, StateRows};
+use mqttiumd_store_volatile::{Contents, LogStore};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -51,12 +52,13 @@ use refusals::{Adds, Refusals};
 /// ARC-020, DUR-001, DUR-002). Defaults to `Durable`; never degrades silently.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StorageMode {
-    /// SQLite WAL + `synchronous=FULL` (every commit fsynced before reply).
+    /// Each group of changes is appended to a log (`.mlog`) and synced before
+    /// its reply. The rows are in memory; checkpoints bring what changed into
+    /// the SQLite file, where the contents of the messages are read from then
+    /// on.
     #[default]
     Durable,
-    /// Log-first durable store: CRC-32C-framed append-only journal (`.mlog`)
-    /// with per-group `fdatasync` before reply + indexed in-memory state +
-    /// periodic and shutdown atomic Schema-14 / Schema-15 SQLite checkpoints.
+    /// As `Durable`, with the contents of the messages in memory too.
     Log,
     /// Indexed in-memory `VolatileStore` with optional periodic atomic SQLite
     /// snapshots. Never implicitly substitutes for `Durable`.
@@ -79,8 +81,7 @@ impl StorageMode {
     #[must_use]
     pub const fn durability_guarantee(self) -> &'static str {
         match self {
-            Self::Durable => "per_commit_fsync_wal_full",
-            Self::Log => "per_commit_fdatasync_append_log",
+            Self::Durable | Self::Log => "per_commit_fdatasync_append_log",
             Self::Volatile {
                 snapshot_interval: Some(_),
             } => "periodic_atomic_snapshot",
@@ -104,8 +105,8 @@ impl StorageMode {
 
 #[allow(clippy::large_enum_variant)]
 enum StoreBackend {
-    Durable(SqliteStore),
-    Log(mqttiumd_store_volatile::LogStore),
+    /// The store of the `durable` and `log` modes.
+    Log(LogStore),
     Volatile {
         handle: mqttiumd_store_volatile::VolatileHandle,
         snapshot_interval: Option<Duration>,
@@ -118,7 +119,7 @@ impl StoreBackend {
     /// Whether the medium of the durable store takes no write.
     #[cfg(test)]
     fn refuse_writes(&mut self, refused: bool) {
-        let Self::Durable(store) = self else {
+        let Self::Log(store) = self else {
             panic!("the durable store");
         };
         store.set_durability(if refused {
@@ -131,7 +132,6 @@ impl StoreBackend {
     #[inline]
     fn has_expiring_publications(&self) -> bool {
         match self {
-            Self::Durable(s) => s.has_expiring_publications(),
             Self::Log(s) => s.store().has_expiring_publications(),
             Self::Volatile { handle, .. } => handle.has_expiring_publications(),
         }
@@ -141,7 +141,6 @@ impl StoreBackend {
     #[inline]
     fn held(&self) -> Result<Accounts, ReadError> {
         match self {
-            Self::Durable(s) => s.held(),
             Self::Log(s) => Ok(s.store().usage().0),
             Self::Volatile { handle, .. } => Ok(handle.usage().0),
         }
@@ -150,7 +149,6 @@ impl StoreBackend {
     /// What the store holds of what its limits bound, and these limits.
     fn usage(&self) -> Result<(Accounts, Limits), ReadError> {
         match self {
-            Self::Durable(s) => s.usage(),
             Self::Log(s) => Ok(s.store().usage()),
             Self::Volatile { handle, .. } => Ok(handle.usage()),
         }
@@ -166,7 +164,6 @@ impl StoreBackend {
 
     fn session_clock(&mut self) -> Result<Option<SessionClockAnchor>, OpenError> {
         match self {
-            Self::Durable(s) => s.read_rows(|rows| Ok(rows.meta().session_clock)),
             Self::Log(s) => Ok(s.rows()?.meta().session_clock),
             Self::Volatile { handle, .. } => Ok(handle.rows()?.meta().session_clock),
         }
@@ -174,7 +171,6 @@ impl StoreBackend {
 
     fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
         match self {
-            Self::Durable(s) => s.has_will_for_client(client),
             Self::Log(s) => s.has_will_for_client(client),
             Self::Volatile { handle, .. } => handle.has_will_for_client(client),
         }
@@ -186,7 +182,6 @@ impl StoreBackend {
         command: mqttiumd_contract::command::Command,
     ) -> mqttiumd_store_api::Applied {
         match self {
-            Self::Durable(s) => s.apply(&command),
             Self::Log(s) => s.apply(&command),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.apply_owned(command);
@@ -203,7 +198,6 @@ impl StoreBackend {
         commands: &[&mqttiumd_contract::command::Command],
     ) -> Result<Vec<mqttiumd_store_api::Applied>, mqttiumd_store_sqlite::GroupRefused> {
         match self {
-            Self::Durable(s) => s.apply_group(commands),
             Self::Log(s) => s.apply_group(commands),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.apply_group(commands)?;
@@ -272,7 +266,7 @@ impl StoreBackend {
     /// `None` for one that has.
     fn nothing_to_save(&self) -> Option<&'static str> {
         match self {
-            Self::Durable(_) | Self::Log(_) => Some("each_change_is_on_disk"),
+            Self::Log(_) => Some("each_change_is_on_disk"),
             Self::Volatile {
                 snapshot_interval: None,
                 ..
@@ -312,7 +306,6 @@ impl StoreBackend {
     ) -> Result<(), Failure> {
         self.report_stall(events, now);
         match self {
-            Self::Durable(_) => Ok(()),
             Self::Log(store) => {
                 if !force {
                     return Ok(());
@@ -378,24 +371,19 @@ impl StoreBackend {
         }
     }
 
+    /// Tests: `hook` hears of the steps of each write of a store on disk.
     #[cfg(feature = "test-hooks")]
-    fn set_kill_hook(
-        &mut self,
-        hook: Option<mqttiumd_store_sqlite::kill_points::Hook>,
-    ) -> Result<(), mqttiumd_store_sqlite::OpenError> {
-        match self {
-            Self::Durable(s) => s.set_kill_hook(hook),
-            Self::Log(_) | Self::Volatile { .. } => Ok(()),
-        }
-    }
-
-    #[cfg(feature = "test-hooks")]
-    fn set_receipt_hook(&mut self, hook: Option<mqttiumd_store_sqlite::receipt_points::Hook>) {
-        if let Self::Durable(s) = self {
-            s.set_receipt_hook(hook);
+    fn set_write_hook(&mut self, hook: Option<WriteHook>) {
+        if let Self::Log(s) = self {
+            s.set_write_hook(hook);
         }
     }
 }
+
+#[cfg(feature = "test-hooks")]
+type WriteHook = Box<dyn FnMut(LogWritePoint) + Send>;
+#[cfg(feature = "test-hooks")]
+use mqttiumd_store_volatile::log::LogWritePoint;
 
 /// Tests: a `log` store's checkpoint size read from
 /// `<hooks>/log-checkpoint-bytes`, and its image worker held while
@@ -474,7 +462,6 @@ impl DurableStore for StoreBackend {
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
         match self {
-            Self::Durable(s) => s.read_wills(after, limit, budget),
             Self::Log(s) => s.read_wills(after, limit, budget),
             Self::Volatile { handle, .. } => handle.read_wills(after, limit, budget),
         }
@@ -482,7 +469,6 @@ impl DurableStore for StoreBackend {
 
     fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
         match self {
-            Self::Durable(s) => s.read_will_of(client),
             Self::Log(s) => s.read_will_of(client),
             Self::Volatile { handle, .. } => handle.read_will_of(client),
         }
@@ -495,7 +481,6 @@ impl DurableStore for StoreBackend {
         limit: u32,
     ) -> Result<mqttiumd_store_api::MessageExpirySweep, ReadError> {
         match self {
-            Self::Durable(s) => s.expire_messages(now, after, limit),
             Self::Log(s) => s.expire_messages(now, after, limit),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.expire_messages(now, after, limit)?;
@@ -513,7 +498,6 @@ impl DurableStore for StoreBackend {
         reading: SessionClockReading,
     ) -> Result<SessionClockAnchor, ReadError> {
         match self {
-            Self::Durable(s) => s.checkpoint_session_clock(expected, reading),
             Self::Log(s) => s.checkpoint_session_clock(expected, reading),
             Self::Volatile { handle, dirty, .. } => {
                 let anchor = handle.checkpoint_session_clock(expected, reading)?;
@@ -528,7 +512,6 @@ impl DurableStore for StoreBackend {
         collection: ReceiptCollection,
     ) -> Result<ReceiptCollectionReply, ReadError> {
         match self {
-            Self::Durable(s) => s.collect_receipts(collection),
             Self::Log(s) => s.collect_receipts(collection),
             Self::Volatile { handle, dirty, .. } => {
                 let reply = handle.collect_receipts(collection)?;
@@ -545,7 +528,6 @@ impl DurableStore for StoreBackend {
         origin: mqttiumd_contract::receipts::ReceiptOrigin,
     ) -> Result<Option<mqttiumd_contract::receipts::ReceiptClosure>, ReadError> {
         match self {
-            Self::Durable(s) => s.receipt_frontier(origin),
             Self::Log(s) => s.receipt_frontier(origin),
             Self::Volatile { handle, .. } => handle.receipt_frontier(origin),
         }
@@ -556,7 +538,6 @@ impl DurableStore for StoreBackend {
         collection: ClosedReceiptCollection,
     ) -> Result<ClosedReceiptReply, ReadError> {
         match self {
-            Self::Durable(s) => s.collect_closed_receipts(collection),
             Self::Log(s) => s.collect_closed_receipts(collection),
             Self::Volatile { handle, dirty, .. } => {
                 let reply = handle.collect_closed_receipts(collection)?;
@@ -570,14 +551,12 @@ impl DurableStore for StoreBackend {
 
     fn ledger(&self) -> Result<mqttiumd_contract::command::EpochLedger, ReadError> {
         match self {
-            Self::Durable(s) => s.ledger(),
             Self::Log(s) => s.ledger(),
             Self::Volatile { handle, .. } => handle.ledger(),
         }
     }
     fn limits(&self) -> Result<Limits, ReadError> {
         match self {
-            Self::Durable(s) => s.limits(),
             Self::Log(s) => s.limits(),
             Self::Volatile { handle, .. } => handle.limits(),
         }
@@ -588,7 +567,6 @@ impl DurableStore for StoreBackend {
         command: &mqttiumd_contract::command::OpenEpoch,
     ) -> Result<mqttiumd_contract::outcome::OpeningOutcome, ReadError> {
         match self {
-            Self::Durable(s) => s.open_epoch(command),
             Self::Log(s) => s.open_epoch(command),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.open_epoch(command)?;
@@ -603,7 +581,6 @@ impl DurableStore for StoreBackend {
         command: &mqttiumd_contract::command::Command,
     ) -> mqttiumd_store_api::Applied {
         match self {
-            Self::Durable(s) => s.apply(command),
             Self::Log(s) => s.apply(command),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.apply(command);
@@ -620,7 +597,6 @@ impl DurableStore for StoreBackend {
         operation: OperationId,
     ) -> Result<Option<mqttiumd_contract::outcome::StoreOutcome>, ReadError> {
         match self {
-            Self::Durable(s) => s.established(operation),
             Self::Log(s) => s.established(operation),
             Self::Volatile { handle, .. } => handle.established(operation),
         }
@@ -628,7 +604,6 @@ impl DurableStore for StoreBackend {
 
     fn resolve_and_fence(&mut self, operation: OperationId) -> mqttiumd_store_api::Resolved {
         match self {
-            Self::Durable(s) => s.resolve_and_fence(operation),
             Self::Log(s) => s.resolve_and_fence(operation),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.resolve_and_fence(operation);
@@ -645,7 +620,6 @@ impl DurableStore for StoreBackend {
         command: AdminCommand,
     ) -> Result<AdminDone, mqttiumd_store_api::AdminRefused> {
         match self {
-            Self::Durable(s) => s.admin(command),
             Self::Log(s) => s.admin(command),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.admin(command)?;
@@ -662,7 +636,6 @@ impl DurableStore for StoreBackend {
         budget: ReadBudget,
     ) -> Result<RecoveryPage, RecoveryRefused> {
         match self {
-            Self::Durable(s) => s.recover_with_budget(cursor, limit, budget),
             Self::Log(s) => s.recover_with_budget(cursor, limit, budget),
             Self::Volatile { handle, .. } => handle.recover_with_budget(cursor, limit, budget),
         }
@@ -677,7 +650,6 @@ impl DurableStore for StoreBackend {
         bytes: u64,
     ) -> Result<WorkPage, ReadError> {
         match self {
-            Self::Durable(s) => s.read_work_within(session, after, until, limit, bytes),
             Self::Log(s) => s.read_work_within(session, after, until, limit, bytes),
             Self::Volatile { handle, .. } => {
                 handle.read_work_within(session, after, until, limit, bytes)
@@ -690,7 +662,6 @@ impl DurableStore for StoreBackend {
         budget: ReadBudget,
     ) -> Result<mqttiumd_store_api::DurableState, ReadError> {
         match self {
-            Self::Durable(s) => s.snapshot_with_budget(budget),
             Self::Log(s) => s.snapshot_with_budget(budget),
             Self::Volatile { handle, .. } => handle.snapshot_with_budget(budget),
         }
@@ -698,7 +669,6 @@ impl DurableStore for StoreBackend {
 
     fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         match self {
-            Self::Durable(s) => s.set_access_policy(policy),
             Self::Log(s) => s.set_access_policy(policy),
             Self::Volatile { handle, .. } => handle.set_access_policy(policy),
         }
@@ -706,7 +676,6 @@ impl DurableStore for StoreBackend {
 
     fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
         match self {
-            Self::Durable(s) => s.queued_counts(),
             Self::Log(s) => s.queued_counts(),
             Self::Volatile { handle, .. } => handle.queued_counts(),
         }
@@ -714,7 +683,6 @@ impl DurableStore for StoreBackend {
 
     fn begin_policy_purge(&mut self) {
         match self {
-            Self::Durable(s) => s.begin_policy_purge(),
             Self::Log(s) => s.begin_policy_purge(),
             Self::Volatile { handle, .. } => handle.begin_policy_purge(),
         }
@@ -728,7 +696,6 @@ impl DurableStore for StoreBackend {
         limit: usize,
     ) -> Result<PolicyPurgePage, ReadError> {
         match self {
-            Self::Durable(s) => s.purge_unreadable(policy, scope, after, limit),
             Self::Log(s) => s.purge_unreadable(policy, scope, after, limit),
             Self::Volatile { handle, dirty, .. } => {
                 let page = handle.purge_unreadable(policy, scope, after, limit)?;
@@ -772,11 +739,11 @@ pub(crate) fn owner_request_lanes(
         crate::wake::signalled_with_space(control_slots, requests, space),
     )
 }
-/// Commands one transaction may carry: bounded by both request lane and SQLite group cap.
-const GROUP: usize = if QUEUE < mqttiumd_store_sqlite::MAX_GROUP {
+/// The commands that one commit takes at most.
+pub(crate) const GROUP: usize = if QUEUE < mqttiumd_store_volatile::LOG_MAX_GROUP {
     QUEUE
 } else {
-    mqttiumd_store_sqlite::MAX_GROUP
+    mqttiumd_store_volatile::LOG_MAX_GROUP
 };
 
 /// The longest that the pages of stored messages take between two commits,
@@ -784,15 +751,6 @@ const GROUP: usize = if QUEUE < mqttiumd_store_sqlite::MAX_GROUP {
 /// checkpoint, does not make the next wait as long again.
 const PAGES_MOST: Duration = Duration::from_millis(15);
 
-/// The commands that one commit of this store takes at most.
-pub(crate) fn commit_group(mode: StorageMode) -> usize {
-    match mode {
-        StorageMode::Durable => GROUP,
-        StorageMode::Log | StorageMode::Volatile { .. } => {
-            QUEUE.min(mqttiumd_store_volatile::LOG_MAX_GROUP)
-        }
-    }
-}
 pub const MAX_CLIENT: usize = mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES;
 pub const MAX_TOPIC: usize = mqttiumd_contract::topic::MAX_TOPIC_BYTES;
 pub use mqttiumd_wire::MAX_PAYLOAD;
@@ -1035,16 +993,16 @@ impl Failure {
                  disk (free space, cable, system log)."
             ));
         }
-        // What the other modes save comes from their memory: refused, it says
-        // nothing of the file.
-        let from_memory = phase == ReadPhase::Snapshot && mode != StorageMode::Durable;
+        // What a mode saves comes from its memory: refused, it says nothing of
+        // the file.
+        let from_memory = phase == ReadPhase::Snapshot;
         if cause != ReadError::InvalidData || from_memory {
             return None;
         }
         let found = (self.names.iter())
             .find(|(name, _)| *name == "found")
             .map_or(String::new(), |(_, found)| format!(": {found}"));
-        let last_checkpoint = if mode == StorageMode::Log {
+        let last_checkpoint = if matches!(mode, StorageMode::Durable | StorageMode::Log) {
             format!(
                 "put {db} back without {db}.mlog and {db}.mlog.next. If it is whole, the broker \
                  starts from its last checkpoint: what was acknowledged since is lost. If not, "
@@ -1091,7 +1049,6 @@ pub struct Boot {
     pub grant: EpochGrant,
     pub sessions: BTreeMap<SharedBytes, Session>,
     pub collect_closed: bool,
-    pub sqlite: Option<mqttiumd_store_sqlite::Settings>,
     pub storage_mode: StorageMode,
     pub clock: Arc<BrokerClock>,
     pub civil: CivilClock,
@@ -1101,6 +1058,10 @@ pub struct Boot {
     /// calculated from the machine, and lower than before, or this version
     /// counts more for each message.
     pub over_budget: Vec<OverLimit>,
+    /// The messages that the store holds, one for each receiver, the Wills and
+    /// the retained ones: more than the capacity of the run when it is lower
+    /// than before, and the owner reads them all.
+    pub stored_messages: u64,
 }
 pub enum Request {
     Recovery(Option<RecoveryCursor>),
@@ -1290,20 +1251,15 @@ pub struct Hooks {
 }
 impl Hooks {
     fn supports_store(&self, mode: StorageMode) -> bool {
-        if self.directory.is_none() || mode == StorageMode::Durable {
-            return true;
-        }
-        !self.pause.is_empty()
-            && self.pause.iter().all(|point| match mode {
-                StorageMode::Log => matches!(
-                    point.as_str(),
-                    "log.will.end.before_append"
-                        | "log.will.end.before_sync"
-                        | "log.will.end.after_sync"
-                ),
-                StorageMode::Volatile { .. } => point == "volatile.will.end.before_apply",
-                StorageMode::Durable => true,
-            })
+        const IN_MEMORY: &str = "volatile.will.end.before_apply";
+        let points = &self.pause;
+        self.directory.is_none()
+            || match mode {
+                StorageMode::Durable | StorageMode::Log => points.iter().all(|p| p != IN_MEMORY),
+                StorageMode::Volatile { .. } => {
+                    !points.is_empty() && points.iter().all(|p| p == IN_MEMORY)
+                }
+            }
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1666,8 +1622,7 @@ impl Writer {
         start.clock_start = clock_start;
         let handle = thread::Builder::new()
             .name(match storage_mode {
-                StorageMode::Durable => "sqlite-writer".into(),
-                StorageMode::Log => "log-writer".into(),
+                StorageMode::Durable | StorageMode::Log => "log-writer".into(),
                 StorageMode::Volatile { .. } => "volatile-writer".into(),
             })
             .spawn(move || -> Result<(), Failure> { start.run() })
@@ -1972,8 +1927,8 @@ impl WriterStart {
             log.set_checkpoint_bytes(log_checkpoint_bytes);
         }
         #[cfg(test)]
-        if let StoreBackend::Durable(sqlite) = &mut store {
-            sqlite.set_inline_replays(inline_replays);
+        if let StoreBackend::Log(log) = &mut store {
+            log.set_inline_replays(inline_replays);
         }
         #[cfg(feature = "test-hooks")]
         log_test_controls(&mut store, &hooks);
@@ -1987,7 +1942,7 @@ impl WriterStart {
         let group = if hooks.directory.is_some() || group_of_one_for_test() {
             1
         } else {
-            commit_group(storage_mode)
+            GROUP
         };
         Some(WriterLoop {
             store,
@@ -5004,8 +4959,8 @@ fn trace_page_run(
     result: Result<&PolicyPurgePage, &ReadError>,
 ) -> Option<crate::model_trace::Record> {
     let purging = match store {
-        StoreBackend::Durable(sqlite) => Some(sqlite.policy_purging()),
-        _ => None,
+        StoreBackend::Log(log) => Some(log.store().policy_purging()),
+        StoreBackend::Volatile { .. } => None,
     };
     crate::runtime::reload::trace::exec(
         reconcile.generation,
@@ -5100,21 +5055,17 @@ fn effect_response(
                     "MessageExpire" => "message.delivery.expire.prepared",
                     _ => "finish.prepared",
                 };
-                let hook = Box::new(move |p| {
-                    use mqttiumd_store_sqlite::kill_points::KillPoint;
-                    let point = match p {
-                        KillPoint::CommitPrepared => point,
-                        // SQLite invokes its WAL hook inside COMMIT after the WAL commit.
-                        KillPoint::CommitLogged if kind == "WillEnd" => "will.end.logged",
-                        KillPoint::CommitLogged => return,
+                store.set_write_hook(Some(Box::new(move |at| {
+                    let point = match at {
+                        LogWritePoint::BeforeAppend => point,
+                        LogWritePoint::BeforeSync if kind == "WillEnd" => "will.end.before_sync",
+                        LogWritePoint::AfterSync if kind == "WillEnd" => "will.end.logged",
+                        LogWritePoint::BeforeSync | LogWritePoint::AfterSync => return,
                     };
                     if hc.barrier(point, kind, id, &ev, &stop).is_err() {
                         stop.store(true, Ordering::Relaxed);
                     }
-                });
-                if store.set_kill_hook(Some(hook)).is_err() {
-                    cancel.store(true, Ordering::Relaxed);
-                }
+                })));
             }
             #[cfg(feature = "test-hooks")]
             if kind == "Admission"
@@ -5136,36 +5087,15 @@ fn effect_response(
                 }
             }
             #[cfg(feature = "test-hooks")]
-            if let StoreBackend::Log(log) = store
-                && kind == "WillEnd"
-                && hooks.directory.is_some()
-            {
-                let (hooks, events, cancel) = (hooks.clone(), events.clone(), cancel.clone());
-                log.set_write_hook(Some(Box::new(move |point| {
-                    use mqttiumd_store_volatile::log::LogWritePoint;
-                    let name = match point {
-                        LogWritePoint::BeforeAppend => "log.will.end.before_append",
-                        LogWritePoint::BeforeSync => "log.will.end.before_sync",
-                        LogWritePoint::AfterSync => "log.will.end.after_sync",
-                    };
-                    if hooks.barrier(name, kind, id, &events, &cancel).is_err() {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                })));
-            }
-            #[cfg(feature = "test-hooks")]
             if matches!(store, StoreBackend::Volatile { .. }) {
                 hooks.before_volatile_apply(&command, events, cancel);
             }
             let applied = store.apply(&command);
             #[cfg(feature = "test-hooks")]
-            if let StoreBackend::Log(log) = store {
-                log.set_write_hook(None);
-            }
+            store.set_write_hook(None);
             record_applied(recipe, &applied, events, cancel);
             #[cfg(feature = "test-hooks")]
             {
-                let _ = store.set_kill_hook(None);
                 let point = match kind {
                     "SessionOpen" => Some("session.open.committed"),
                     "WillAdmission" => Some("will.admission.committed"),
@@ -5779,8 +5709,8 @@ fn control_response(
                 let hc = hooks.clone();
                 let ev = events.clone();
                 let stop = cancel.clone();
-                let hook = Box::new(move |point| {
-                    if point == mqttiumd_store_sqlite::kill_points::KillPoint::CommitPrepared
+                store.set_write_hook(Some(Box::new(move |at| {
+                    if at == LogWritePoint::BeforeAppend
                         && hc
                             .barrier_fields(
                                 "message.expire.prepared",
@@ -5796,16 +5726,11 @@ fn control_response(
                     {
                         stop.store(true, Ordering::Relaxed);
                     }
-                });
-                if store.set_kill_hook(Some(hook)).is_err() {
-                    cancel.store(true, Ordering::Relaxed);
-                }
+                })));
             }
             let result = store.expire_messages(now, after, limit);
             #[cfg(feature = "test-hooks")]
-            {
-                let _ = store.set_kill_hook(None);
-            }
+            store.set_write_hook(None);
             if matches!(result, Err(ReadError::Unavailable)) {
                 return ControlResponse::MessageExpiryDeferred { now, after };
             }
@@ -5922,8 +5847,8 @@ fn control_response(
             crate::model_trace::emit(|| trace_lifecycle_served(store, traced, &response));
 
             #[cfg(feature = "test-hooks")]
-            if failed && let StoreBackend::Durable(sqlite) = store {
-                sqlite.set_durability(mqttiumd_store_api::Durability::Available);
+            if failed && let StoreBackend::Log(log) = store {
+                log.set_durability(mqttiumd_store_api::Durability::Available);
             }
             match response {
                 Response::Store {
@@ -5992,15 +5917,20 @@ fn control_response(
                 let hc = hooks.clone();
                 let ev = events.clone();
                 let stop = cancel.clone();
-                store.set_receipt_hook(Some(Box::new(move |point, current| {
-                    let mut details = collection_details(current);
+                store.set_write_hook(Some(Box::new(move |at| {
+                    let point = match at {
+                        LogWritePoint::BeforeAppend => "receipt.close.prepared",
+                        LogWritePoint::BeforeSync => return,
+                        LogWritePoint::AfterSync => "receipt.close.committed",
+                    };
+                    let mut details = collection_details(effective);
                     details["requested_limit"] = json!(collection.limit);
-                    if current.closure.through.get() != 0
+                    if effective.closure.through.get() != 0
                         && hc
                             .barrier_fields(
-                                point.name(),
+                                point,
                                 json!({
-                                    "point": point.name(),
+                                    "point": point,
                                     "command_kind": "ReceiptCollection",
                                     "details": details,
                                 }),
@@ -6017,7 +5947,7 @@ fn control_response(
                 .collect_receipts(effective)
                 .map_err(|e| Failure::read(e, ReadPhase::Maintenance));
             #[cfg(feature = "test-hooks")]
-            store.set_receipt_hook(None);
+            store.set_write_hook(None);
             if events
                 .emit_with("receipt_collection_result", || {
                     json!({
@@ -6090,7 +6020,7 @@ fn fail_lifecycle_medium(store: &mut StoreBackend, hooks: &Hooks, effect: &Effec
     let Some(directory) = hooks.directory.as_ref() else {
         return false;
     };
-    let StoreBackend::Durable(sqlite) = store else {
+    let StoreBackend::Log(log) = store else {
         return false;
     };
     let opens = matches!(
@@ -6100,7 +6030,7 @@ fn fail_lifecycle_medium(store: &mut StoreBackend, hooks: &Hooks, effect: &Effec
     let fail = directory.join("failing-medium").exists()
         || (opens && consume_file(&directory.join("fail-next-session-open")));
     if fail {
-        sqlite.set_durability(mqttiumd_store_api::Durability::Failing);
+        log.set_durability(mqttiumd_store_api::Durability::Failing);
     }
     fail
 }
@@ -6221,21 +6151,6 @@ fn bootstrap_with_clock(
     )
 }
 
-fn create_store(
-    path: &Path,
-    limits: Limits,
-    policy: Option<&mqttiumd_store_sqlite::StoragePolicy>,
-) -> Result<SqliteStore, Failure> {
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
-    let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
-    match policy {
-        Some(policy) => SqliteStore::create_secured(path, incarnation, limits, policy),
-        None => SqliteStore::create(path, incarnation, limits),
-    }
-    .map_err(database_open_error)
-}
-
 fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
     use mqttiumd_store_sqlite::OpenError;
     match error {
@@ -6274,14 +6189,22 @@ pub fn initialize_secured(
     path: &Path,
     policy: &mqttiumd_store_sqlite::StoragePolicy,
 ) -> Result<(), Failure> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| Failure::read(io_cause(error.kind()), ReadPhase::Open))?;
-    // The first run puts the store under its own.
-    drop(create_store(path, limits(STORED_BYTES), Some(policy))?);
+    let refused = |kind| Failure::read(io_cause(kind), ReadPhase::Open);
+    if path.try_exists().map_err(|error| refused(error.kind()))? {
+        return Err(refused(std::io::ErrorKind::AlreadyExists));
+    }
+    // The first run puts the store under its own limits.
+    let limits = limits(STORED_BYTES);
+    let policy = Some(policy.clone());
+    LogStore::open_or_create(path, new_incarnation()?, limits, policy, false)
+        .map_err(database_open_error)?;
     Ok(())
+}
+
+fn new_incarnation() -> Result<StoreIncarnation, Failure> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
+    Ok(StoreIncarnation::new(u64::from_be_bytes(random).max(1)))
 }
 
 /// How the start waits for the civil clock to be set
@@ -6351,23 +6274,8 @@ fn still_starting() -> Result<(), Failure> {
     }
 }
 
-/// Opens the store of the `durable` mode, whose log was taken in. It is looked
-/// at once more, under the lock: a run in `log` mode may have lived at the
-/// first look, and be gone since. (The store of the `volatile` mode does it
-/// by itself.)
-fn open_durable(
-    path: &Path,
-    limits: RunLimits,
-    policy: Option<&mqttiumd_store_sqlite::StoragePolicy>,
-) -> Result<(SqliteStore, Option<SessionClockAnchor>), Failure> {
-    SqliteStore::open_under_if(path, limits, policy, || {
-        mqttiumd_store_volatile::LogStore::holds_no_more(path)
-    })
-    .map_err(database_open_error)
-}
-
-/// Puts into the store what a run of the `log` mode that was killed left in
-/// its log: the other modes do not read it. A stop asked for meanwhile is
+/// Puts into the store what a run of the `durable` or `log` mode that was killed
+/// left in its log: the `volatile` mode does not read it. A stop asked for meanwhile is
 /// heard once the image is written.
 fn take_log_in(
     path: &Path,
@@ -6399,43 +6307,27 @@ fn open_store_and_epoch(
 ) -> Result<(StoreBackend, Boot), Failure> {
     // The state of an existing store is read whole before anything is written:
     // an opened one read it already to compare it with the limits.
-    let mut session_clock = None;
     let mut store = match storage_mode {
-        StorageMode::Durable => {
-            // Existing files, including empty/truncated files, are never silently initialised.
+        StorageMode::Durable | StorageMode::Log => {
             let exists = path
                 .try_exists()
                 .map_err(|e| Failure::read(io_cause(e.kind()), ReadPhase::Open))?;
             if !exists && require_existing {
                 return Err(Failure::plain("existing_database_missing"));
             }
-            take_log_in(path, &limits, policy.as_ref(), clock_wait.events)?;
-            let sqlite = if exists {
-                let (sqlite, clock) = open_durable(path, limits, policy.as_ref())?;
-                session_clock = Some(clock);
-                sqlite
-            } else {
-                create_store(path, limits.limits, policy.as_ref())?
-            };
-            StoreBackend::Durable(sqlite)
-        }
-        StorageMode::Log => {
-            let exists = path
-                .try_exists()
-                .map_err(|e| Failure::read(io_cause(e.kind()), ReadPhase::Open))?;
-            if !exists && require_existing {
-                return Err(Failure::plain("existing_database_missing"));
-            }
-            let mut random = [0u8; 8];
-            getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
-            let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
+            let incarnation = new_incarnation()?;
             #[cfg_attr(not(feature = "bench-stats"), allow(unused_mut))]
-            let mut log_store = mqttiumd_store_volatile::LogStore::open_or_create(
+            let mut log_store = LogStore::open_with_contents(
                 path,
                 incarnation,
                 limits,
                 policy,
                 require_existing,
+                if storage_mode == StorageMode::Durable {
+                    Contents::OnFile
+                } else {
+                    Contents::InMemory
+                },
             )
             .map_err(database_open_error)?;
             #[cfg(feature = "bench-stats")]
@@ -6452,9 +6344,7 @@ fn open_store_and_epoch(
             // Pure in-memory volatile mode (`persistence false` or `--storage-mode volatile`
             // without snapshots or `--existing-db`) never reads, locks, or overwrites any
             // database file on disk.
-            let mut random = [0u8; 8];
-            getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
-            let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
+            let incarnation = new_incarnation()?;
             let handle = mqttiumd_store_volatile::VolatileHandle::in_memory(
                 incarnation,
                 limits.limits,
@@ -6476,9 +6366,7 @@ fn open_store_and_epoch(
                 return Err(Failure::plain("existing_database_missing"));
             }
             take_log_in(path, &limits, policy.as_ref(), clock_wait.events)?;
-            let mut random = [0u8; 8];
-            getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
-            let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
+            let incarnation = new_incarnation()?;
             let handle = mqttiumd_store_volatile::VolatileHandle::open_or_create(
                 path,
                 incarnation,
@@ -6495,12 +6383,8 @@ fn open_store_and_epoch(
             }
         }
     };
-    let session_clock = match session_clock {
-        Some(clock) => clock,
-        None => store
-            .session_clock()
-            .map_err(|e| Failure::read(e.read_error(), ReadPhase::Snapshot))?,
-    };
+    let session_clock =
+        (store.session_clock()).map_err(|e| Failure::read(e.read_error(), ReadPhase::Snapshot))?;
     // The broker's time is established before the cleanup of the new epoch
     // derives any deadline from it, the length of the stop included. Each
     // look at the clock is a step of the opening, which a stop ends.
@@ -6572,29 +6456,22 @@ fn open_store_and_epoch(
         sessions,
         collect_closed,
         over_budget,
+        stored_messages,
     } = Opened::of(&mut store, &limits)
         .map_err(|e| Failure::read(e.read_error(), ReadPhase::Snapshot))?;
-    let sqlite = match &mut store {
-        StoreBackend::Durable(s) => {
-            s.end_opening()
-                .map_err(|e| Failure::read(e, ReadPhase::Opening))?;
-            Some(s.effective_settings().clone())
-        }
-        StoreBackend::Log(_) | StoreBackend::Volatile { .. } => None,
-    };
     Ok((
         store,
         Boot {
             grant,
             sessions,
             collect_closed,
-            sqlite,
             storage_mode,
             clock: Arc::new(BrokerClock::new(clock, clock_anchor)),
             civil,
             system_clock,
             clock_anchor,
             over_budget,
+            stored_messages,
         },
     ))
 }
@@ -6604,12 +6481,12 @@ struct Opened {
     sessions: BTreeMap<SharedBytes, Session>,
     collect_closed: bool,
     over_budget: Vec<OverLimit>,
+    stored_messages: u64,
 }
 
 impl Opened {
     fn of(store: &mut StoreBackend, run: &RunLimits) -> Result<Self, OpenError> {
         match store {
-            StoreBackend::Durable(s) => s.read_rows(|rows| Self::of_rows(rows, run)),
             StoreBackend::Log(s) => Self::of_rows(&s.rows()?, run),
             StoreBackend::Volatile { handle, .. } => Self::of_rows(&handle.rows()?, run),
         }
@@ -6650,12 +6527,22 @@ impl Opened {
             Ok(())
         })?;
         let accounts = state.meta().accounts;
+        let stored_messages = accounts.stored_messages();
+        let allowed = run.limits.references.whole;
+        let count = OverLimit {
+            limit: "references",
+            held: stored_messages,
+            allowed,
+        };
+        let count = (run.calculated_count && stored_messages > allowed).then_some(count);
+        let over_budget = accounts.over_budget(&run.limits.budget);
         Ok(Self {
             sessions,
             collect_closed: origins >= 32
                 || accounts.receipt_slots.get() >= 4096
                 || left > OpenReceipts::LEFT_BYTES,
-            over_budget: accounts.over_budget(&run.limits.budget).collect(),
+            over_budget: over_budget.chain(count).collect(),
+            stored_messages,
         })
     }
 }
@@ -7018,66 +6905,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A run in `log` mode that lives when another one looks at its log, and
-    /// is killed before that one has the lock of the store: the start is
-    /// refused, changes no file and says what to do. The next one finds
+    /// A run in `log` mode that lives when one in `volatile` mode looks at its
+    /// log, and is killed before that one has the lock of the store: the start
+    /// is refused, changes no file and says what to do. The next one finds
     /// everything.
     #[test]
     fn a_log_written_after_it_was_looked_at_refuses_the_start() {
-        let snapshot_interval = Some(Duration::from_secs(3600));
-        let volatile = StorageMode::Volatile { snapshot_interval };
-        for (mode, storage_mode) in [("durable", StorageMode::Durable), ("volatile", volatile)] {
-            let dir = std::env::temp_dir().join(format!(
-                "mqttiumd-late-log-{mode}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&dir).unwrap();
-            let path = dir.join("store.sqlite");
-            let limits = RunLimits::from(limits(STORED_BYTES));
-            let open = |storage_mode| {
-                crate::child_spawns::settle();
-                let opened = bootstrap_bound(
-                    &Progress::default(),
-                    &path,
-                    Arc::new(SystemClock::new().unwrap()),
-                    false,
-                    None,
-                    false,
-                    storage_mode,
-                    limits,
-                    ClockWait::NONE,
-                );
-                opened.unwrap().0
-            };
-            let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened();
-            // The epoch of this run is in its log alone.
-            let first = last_opened(&open(StorageMode::Log));
-            let before = files(&dir);
+        let volatile = StorageMode::Volatile {
+            snapshot_interval: Some(Duration::from_secs(3600)),
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-late-log-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let limits = RunLimits::from(limits(STORED_BYTES));
+        let open = |storage_mode| {
             crate::child_spawns::settle();
-            let refused = if mode == "durable" {
-                open_durable(&path, limits, None).err()
-            } else {
-                let incarnation = StoreIncarnation::new(1);
-                mqttiumd_store_volatile::VolatileHandle::open_or_create(
-                    &path,
-                    incarnation,
-                    limits,
-                    None,
-                    false,
-                )
-                .map_err(database_open_error)
-                .err()
-            };
-            let refused = refused.expect("the log holds more");
-            assert_eq!(refused.code, "store_log_not_in_image", "{mode}");
-            let recovery = ("recovery", "start the broker again".to_owned());
-            assert_eq!(refused.names, [recovery], "{mode}");
-            assert!(files(&dir) == before, "{mode}: a file changed");
-            let next = last_opened(&open(storage_mode));
-            assert_eq!(next.get(), first.get() + 1, "{mode}");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+            let opened = bootstrap_bound(
+                &Progress::default(),
+                &path,
+                Arc::new(SystemClock::new().unwrap()),
+                false,
+                None,
+                false,
+                storage_mode,
+                limits,
+                ClockWait::NONE,
+            );
+            opened.unwrap().0
+        };
+        let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened();
+        // The epoch of this run is in its log alone.
+        let first = last_opened(&open(StorageMode::Log));
+        let before = files(&dir);
+        crate::child_spawns::settle();
+        let first_store = StoreIncarnation::new(1);
+        let refused = mqttiumd_store_volatile::VolatileHandle::open_or_create(
+            &path,
+            first_store,
+            limits,
+            None,
+            false,
+        )
+        .map_err(database_open_error)
+        .err()
+        .expect("the log holds more");
+        assert_eq!(refused.code, "store_log_not_in_image");
+        let recovery = ("recovery", "start the broker again".to_owned());
+        assert_eq!(refused.names, [recovery]);
+        assert!(files(&dir) == before, "a file changed");
+        let next = last_opened(&open(volatile));
+        assert_eq!(next.get(), first.get() + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A store that holds more than the budget calculated for this run starts,
@@ -7115,6 +6997,7 @@ mod tests {
                     RunLimits {
                         limits: limits(stored_bytes),
                         calculated,
+                        calculated_count: false,
                     },
                     ClockWait::NONE,
                 )
@@ -7217,15 +7100,19 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
+            let created = |policy| {
+                let (first, limits) = (StoreIncarnation::new(1), limits(STORED_BYTES));
+                LogStore::open_or_create(&path, first, limits, policy, false)
+            };
             match policy {
                 Some(policy) => initialize_secured(&path, policy).unwrap(),
-                None => drop(create_store(&path, limits(STORED_BYTES), None).unwrap()),
+                None => drop(created(None).unwrap()),
             }
             // `PRAGMA user_version`: four bytes at 60 in the header of the file.
             let mut file = std::fs::read(&path).unwrap();
             file[60..64].copy_from_slice(&version.to_be_bytes());
             std::fs::write(&path, &file).unwrap();
-            let refused = SqliteStore::open_under(&path, limits(STORED_BYTES), policy)
+            let refused = created(policy.cloned())
                 .map_err(database_open_error)
                 .expect_err("another schema");
             assert_eq!(refused.code, "store_format_unsupported");
@@ -7681,7 +7568,7 @@ mod tests {
             digest: None,
         };
         let medium = |store: &mut StoreBackend, durability| match store {
-            StoreBackend::Durable(sqlite) => sqlite.set_durability(durability),
+            StoreBackend::Log(log) => log.set_durability(durability),
             _ => panic!("the durable store"),
         };
 
@@ -7899,10 +7786,10 @@ mod tests {
         }
 
         fn failing(&mut self, failing: bool) {
-            let StoreBackend::Durable(sqlite) = &mut self.store else {
+            let StoreBackend::Log(log) = &mut self.store else {
                 panic!("the durable store");
             };
-            sqlite.set_durability(if failing {
+            log.set_durability(if failing {
                 mqttiumd_store_api::Durability::Failing
             } else {
                 mqttiumd_store_api::Durability::Available
@@ -8214,10 +8101,20 @@ mod tests {
         // 65 durable commits: a loaded runner may take seconds. The wait
         // ends as soon as they are visible.
         let deadline = Instant::now() + Duration::from_secs(30);
-        while SqliteStore::inspect(&db).unwrap().sessions.len() != 65 && Instant::now() < deadline {
+        while mqttiumd_store_volatile::LogStore::inspect(&db)
+            .unwrap()
+            .sessions
+            .len()
+            != 65
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(10));
         }
-        let established = SqliteStore::inspect(&db).unwrap().sessions.len() == 65;
+        let established = mqttiumd_store_volatile::LogStore::inspect(&db)
+            .unwrap()
+            .sessions
+            .len()
+            == 65;
         let collection = ReceiptCollection {
             closure: ReceiptClosure::empty(origin),
             limit: 128,
@@ -8280,7 +8177,11 @@ mod tests {
             ))
             .unwrap();
         let lifecycle_reply = writer.control_receiver.recv_timeout(Duration::from_secs(2));
-        let lifecycle_visible = SqliteStore::inspect(&db).unwrap().sessions.len() == 66;
+        let lifecycle_visible = mqttiumd_store_volatile::LogStore::inspect(&db)
+            .unwrap()
+            .sessions
+            .len()
+            == 66;
         let resolution_effect = EffectId {
             sequence: EffectSeq::new(3),
             ..effect
@@ -8293,7 +8194,7 @@ mod tests {
             ))
             .unwrap();
         let resolution_reply = writer.control_receiver.recv_timeout(Duration::from_secs(2));
-        let session = SqliteStore::inspect(&db)
+        let session = mqttiumd_store_volatile::LogStore::inspect(&db)
             .unwrap()
             .sessions
             .into_iter()
@@ -8339,7 +8240,11 @@ mod tests {
                 .unwrap();
             writer.control_receiver.recv_timeout(Duration::from_secs(2))
         });
-        let close_visible = SqliteStore::inspect(&db).unwrap().sessions.len() == 65;
+        let close_visible = mqttiumd_store_volatile::LogStore::inspect(&db)
+            .unwrap()
+            .sessions
+            .len()
+            == 65;
         // Cleanup before asserting: even the original blocked implementation
         // must release its writer and terminate when the semantic test fails.
         cancel.store(true, Ordering::Relaxed);

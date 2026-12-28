@@ -873,6 +873,7 @@ fn stopped_at(
             ..before.limits
         },
         calculated: true,
+        calculated_count: false,
     };
     let next = [before.limits.into(), roomier.into(), lower][other];
 

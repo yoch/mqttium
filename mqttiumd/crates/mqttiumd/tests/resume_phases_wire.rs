@@ -319,7 +319,7 @@ impl Client {
 /// The durable outbound claims and obligations of the session of
 /// `client_id`, read from the stopped broker's store.
 fn durable_work(dir: &Path, client_id: &str) -> (usize, usize) {
-    let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
+    let state = mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite"))
         .expect("inspect the store");
     let session = state
         .sessions
@@ -661,7 +661,7 @@ fn a_sent_qos2_publish_is_not_expired_on_resume() {
     // The released QoS 2 claim must still survive in the durable store until
     // the matching PUBCOMP is sent and processed.
     let claims_of = |dir: &Path| -> Vec<u16> {
-        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
+        let state = mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite"))
             .expect("inspect the store");
         let session = state
             .sessions

@@ -39,7 +39,7 @@ fn disconnect(runtime: &mut Runtime<'_>, generation: ConnectionGeneration, body:
 }
 
 fn state(directory: &Path) -> mqttiumd_store_api::DurableState {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap()
 }
 
 /// The Will publications the store committed.

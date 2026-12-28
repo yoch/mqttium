@@ -1,8 +1,7 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 1152f5961..a6554d9d4 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -4627,7 +4627,9 @@ impl Owner {
+@@ -6435,7 +6435,9 @@
                              options: change.options,
                          });
                          match (held, granted) {
@@ -13,19 +12,22 @@ index 1152f5961..a6554d9d4 100644
                              (None, Some(route)) => self.push_route(route)?,
                              (Some(index), None) => self.remove_route(index),
                              (None, None) => {}
-diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/pubsub.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/pubsub.rs
-index 423c9ff9..8948c999 100644
---- a/mqttiumd/crates/mqttiumd-store-sqlite/src/pubsub.rs
-+++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/pubsub.rs
-@@ -91,8 +91,10 @@ fn route_updates<'a>(
-                 .optional()?
-                 .is_some();
-             if present {
+diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
+--- a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
++++ b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
+@@ -2408,11 +2408,13 @@
+                     }
+                     delta_total += 1;
+                 }
+-                entry.held = Some(RouteTarget {
 +                // MUTANT MQTT-3.8.4-3 (with the core): an identical filter keeps
 +                // the existing subscription's QoS and options.
-                 conn.prepare_cached(
--                    "UPDATE routes SET qos=?3,options=?4 WHERE topic=?1 AND session=?2",
-+                    "UPDATE routes SET qos=qos,options=options WHERE topic=?1 AND session=?2 AND ?3 = ?3 AND ?4 = ?4",
-                 )?
-                 .execute(params![
-                     topic,
++                entry.held = entry.held.or(Some(RouteTarget {
+                     session,
+                     qos,
+                     options: *options,
+-                });
++                }));
+             } else if entry.held.take().is_some() {
+                 entry.leaves = true;
+                 delta_total -= 1;

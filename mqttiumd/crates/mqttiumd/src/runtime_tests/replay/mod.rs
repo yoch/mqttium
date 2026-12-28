@@ -23,7 +23,7 @@
 //! would. The served loop is `turn_at` then `after_pass`, as
 //! `runtime/start.rs` calls them; the replay leaves out its counters. Not
 //! stepped: the binding of the listener and the readiness records of the
-//! journal (`sqlite_configuration`, `ready`, `will_capabilities`).
+//! journal (`ready`, `will_capabilities`).
 //!
 //! The run's end (`stop-run`) covers the writer suffix of the
 //! product's stop: the cancel flag, the flush of the tallies, the run's outcome by `run_outcome` (the

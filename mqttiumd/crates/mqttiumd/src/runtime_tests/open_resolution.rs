@@ -245,7 +245,7 @@ fn a_persistently_undecided_open_is_closed_silently_and_reconciled_later() {
             );
             assert!(runtime.sessions.is_empty(), "the open was fenced");
             assert!(
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                     .unwrap()
                     .sessions
                     .is_empty()
@@ -439,7 +439,7 @@ fn the_old_will_once_and_the_replacement_intact(
     assert!(stays_silent(runtime, watching), "the Will once");
     assert!(runtime.peers[&new].connected);
     let state =
-        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
     let published: Vec<_> = state
         .operations
         .values()
@@ -619,7 +619,7 @@ fn until_open_committed(
         assert!(Instant::now() < deadline, "the held open never committed");
         pump_timed(runtime);
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         found = state
             .operations
             .keys()
@@ -724,7 +724,7 @@ fn lost_open_replies_in_every_place_still_reconcile_and_admit_one_open_more() {
         });
         assert!(core_faults(directory).is_empty());
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(state.sessions.len(), OPENS + 1);
     });
 }
@@ -1299,7 +1299,7 @@ fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_
         assert!(runtime.peers[&new].connected);
 
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         let published: Vec<_> = state
             .operations
             .values()

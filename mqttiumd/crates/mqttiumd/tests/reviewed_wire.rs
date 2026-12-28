@@ -1274,7 +1274,7 @@ fn filters_installed(level: u8, client_id: &[u8], request: Vec<u8>, topics: &[&[
         }
     }
     // The filters the store holds a route for, once the fence was read.
-    let routes = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+    let routes = mqttiumd_store_volatile::LogStore::inspect(&broker.dir.join("store.sqlite"))
         .unwrap_or_else(|e| panic!("conformance-guard: store-inspected ({e:?})"))
         .routes
         .into_keys()

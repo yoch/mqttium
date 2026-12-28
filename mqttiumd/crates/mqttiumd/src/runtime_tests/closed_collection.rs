@@ -123,7 +123,7 @@ fn every_receipt_of_earlier_runs_is_collected_from_both_stores() {
     assert_eq!(collect(&mut *volatile, epoch), PASSES);
     assert_eq!(volatile.snapshot().unwrap().accounts.receipt_slots.get(), 0);
     drop(volatile);
-    let mut durable = mqttiumd_store_sqlite::SqliteStore::open(&path).unwrap();
+    let mut durable = reopened(&path);
     assert_eq!(collect(&mut durable, epoch), PASSES);
     assert_eq!(durable.snapshot().unwrap().accounts.receipt_slots.get(), 0);
 }

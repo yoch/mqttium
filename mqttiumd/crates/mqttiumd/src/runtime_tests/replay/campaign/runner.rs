@@ -273,7 +273,7 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
         }
     }
     // The reopen: each persistent session the store holds resumes.
-    let Ok(state) = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.0.join("store.sqlite")) else {
+    let Ok(state) = mqttiumd_store_volatile::LogStore::inspect(&dir.0.join("store.sqlite")) else {
         outcome
             .failures
             .push("the store cannot be inspected after the stop".into());
@@ -607,7 +607,7 @@ fn expired_left_oracle(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     if run.result.is_err() || run.world.borrow().stop_result.is_none() {
         return;
     }
-    let Ok(state) = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite")) else {
+    let Ok(state) = mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite")) else {
         outcome
             .failures
             .push("the store cannot be inspected after the reopen".into());
@@ -798,7 +798,7 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     if run.result.is_err() {
         return;
     }
-    let state = match mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite")) {
+    let state = match mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite")) {
         Ok(state) => state,
         Err(error) => {
             outcome

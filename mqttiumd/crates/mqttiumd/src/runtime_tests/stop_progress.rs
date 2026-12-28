@@ -75,9 +75,8 @@ fn a_stop_waits_for_ends_that_are_committed_slowly() {
             assert_eq!(code(stopped), Ok(()));
             assert!(took > BOUND, "no longer than its bound: {took:?}");
             drop(clients);
-            let store =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-                    .unwrap();
+            let store = mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
+                .unwrap();
             assert_eq!(store.sessions.len(), 32);
             assert!(store.sessions.values().all(|held| held.detached.is_some()));
         },
@@ -137,8 +136,7 @@ fn a_stop_commits_no_end_the_next_start_finds_by_itself() {
                 clients.push(open_with_will(runtime, &format!("will-{expiry:?}"), expiry).1);
             }
             let store = || {
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-                    .unwrap()
+                mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap()
             };
             let before = store().revision;
             runtime.shutdown_within(PATIENCE).unwrap();
@@ -231,7 +229,7 @@ fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
         assert_eq!(runtime.lifecycle.closes_waiting(), 0);
         drop(clients);
         let store =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         let held = |prefix: &[u8]| {
             let named = store.sessions.values();
             named
@@ -292,9 +290,8 @@ fn a_stop_leaves_the_wills_to_the_next_start() {
             gate.free();
             assert_eq!(code(stopped), Ok(()));
             drop(clients);
-            let store =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-                    .unwrap();
+            let store = mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
+                .unwrap();
             assert_eq!((store.sessions.len(), store.wills.len()), (3, 6));
         },
     );
@@ -312,7 +309,7 @@ fn a_stop_during_the_read_of_a_will_leaves_it_to_the_next_start() {
         ..connect_packet(b"watcher")
     };
     let store =
-        || mqttiumd_store_sqlite::SqliteStore::inspect(&directory.0.join("store.sqlite")).unwrap();
+        || mqttiumd_store_volatile::LogStore::inspect(&directory.0.join("store.sqlite")).unwrap();
     let run = |test: &mut dyn FnMut(&mut Runtime<'_>)| {
         let writer = TestWriter::DurableGated(Arc::clone(&gate));
         with_runtime_at(
@@ -383,7 +380,7 @@ fn a_stop_does_not_wait_for_a_will_to_be_tried_again() {
         );
         drop(destinations);
         let store =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(store.wills.len(), 1);
     });
     ADMISSION_TARGETS.with(|targets| targets.set(None));
@@ -505,7 +502,7 @@ fn a_stop_gives_up_the_periodic_image_under_way() {
         )
     };
     let sessions = || {
-        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let state = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         state.sessions.len()
     };
     let create = |direct: &mut DirectWriter, range: std::ops::Range<usize>| {

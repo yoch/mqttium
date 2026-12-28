@@ -253,7 +253,7 @@ pub(super) fn durable_exchange_once(
     loop {
         round(runtime, Instant::now());
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         if ready(&state) || Instant::now() >= deadline {
             assert!(
                 ready(&state),
@@ -301,7 +301,7 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches(mo
         release_the_room_holding_the_release(runtime);
         serve_for(runtime, Duration::from_millis(300));
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             state.sessions[&session].detached.is_none(),
             "the detach committed before the release's answer was applied"
@@ -387,7 +387,7 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover(mode: Mode) {
             runtime.rest_report()
         );
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(
             state
                 .inbound

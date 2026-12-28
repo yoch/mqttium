@@ -11,7 +11,7 @@ const OTHER: u8 = b'u';
 /// The retained value of `topic` in the store.
 fn stored(directory: &Path, topic: u8) -> Option<char> {
     let state =
-        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
     let kept = state.retained.get(&[topic][..])?;
     let body = &state.payloads[&state.publications[&kept.publication].payload].bytes;
     Some(char::from(*body.as_slice().last().unwrap()))
@@ -92,9 +92,9 @@ fn a_flow_of_retained_messages_holds_another_client_for_one_commit() {
                 settle(runtime);
                 quiet(runtime);
                 runtime.set_in_flight_limit(MOST_READS);
-                let most = retained_in_flight(MOST_READS, store);
+                let most = retained_in_flight(MOST_READS);
                 runtime.owner.set_retained_in_flight(most, 1 << 20);
-                let most = messages_in_flight(MOST_READS, store);
+                let most = messages_in_flight(MOST_READS);
                 runtime.owner.set_messages_in_flight(most);
                 gate.close();
                 while runtime.deferred_inputs.is_empty() {

@@ -11,7 +11,7 @@ const SENT: usize = 200;
 
 /// The retained payload of `topic` in the store.
 fn stored(directory: &Path, topic: &[u8]) -> bool {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
         .unwrap()
         .retained
         .contains_key(topic)

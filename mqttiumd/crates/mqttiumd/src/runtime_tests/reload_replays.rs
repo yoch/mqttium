@@ -507,7 +507,7 @@ fn refuse_purged(input: &Input) -> bool {
 
 /// The QoS 1 copies the store holds for `session`.
 fn stored_for(directory: &Path, session: mqttiumd_contract::ids::SessionId) -> usize {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
         .unwrap()
         .obligations
         .values()
@@ -877,7 +877,7 @@ fn quiet_for(runtime: &mut Runtime<'_>, client: &mut TcpStream, wait: Duration) 
 
 /// The Wills the store holds.
 fn stored_wills(directory: &Path) -> usize {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
         .unwrap()
         .wills
         .len()

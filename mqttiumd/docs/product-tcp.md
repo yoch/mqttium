@@ -123,7 +123,7 @@ in its `restart_required` record.
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_events_queue_bytes` | Records that wait for the event journal's file, while it is slow or refuses them, before it lacks the next ones and counts them. Not used at `mqttiumd_event_level audit`, where none waits | 1,048,576 bytes | 65,536 to 16,777,216 bytes, and `mqttiumd_events_max_bytes` at most | Raising keeps more records through a longer stall or a longer time without room, for up to twice as much memory while they wait; lowering loses some sooner |
-| `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint writes what changed into the database and the log starts again | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while a checkpoint is written, the two segments may together reach four times the value, and what it writes comes on top, about the size of the database at most) and a longer start-up replay; lowering bounds both, at the cost of more frequent checkpoints |
+| `mqttiumd_log_checkpoint_bytes` | Size of the log of a store, in the `durable` and `log` modes, before a checkpoint writes what changed into the database and the log starts again | 16,777,216 bytes in the `durable` mode, 134,217,728 in the `log` mode | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while a checkpoint is written, the two segments may together reach four times the value, and what it writes comes on top, about the size of the database at most) and a longer start-up replay; lowering bounds both, at the cost of more frequent checkpoints. In the `durable` mode the contents of the messages stay in memory until the checkpoint that writes them: up to about twice the value |
 | `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_clock_timeout` | How long the machine has been up when the start waits no more for the civil clock to be set, after a restart of the machine and only if the store's last anchor knew that clock ([the broker's time](#the-brokers-time-record-0030)) | 60 s | 0 to 600 s; 0 never waits | Raising gives a slow network the time to set the clock of a machine without a battery; lowering opens the broker sooner, and a stop may then not be counted |
 | `mqttiumd_clock_trusted` | Says that the civil clock of this host is right when the broker starts: a stop is then counted, and the start does not wait ([the broker's time](#the-brokers-time-record-0030)) | `false` | `true` or `false` | `true` is for a host without a hardware clock whose time is set by something else than systemd-timesyncd, and for a container on such a host, or where `session_clock_stop_not_counted` comes at each start. If that clock is wrong all the same, sessions and messages may expire early, by its error |
@@ -144,7 +144,7 @@ in its `restart_required` record.
 | `max_inflight_messages` | Messages at QoS 1 and 2 that a client may have sent before their end, announced to an MQTT 5 client as the Receive Maximum; also those an MQTT 3.1.1 client is sent before it acknowledges them. Mosquitto's directive | 20 | 1 to 256; 0 and a larger value are 256 | Raising serves clients that send more at once without waiting, and reserves about 420 bytes of address space for each more of each client of `global_max_clients`. Lowering bounds what one client may hold; a client that sends more than it is told is closed. [Some libraries](#the-window-of-a-client) have more under way by default |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
-| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2, if its session outlives its connection, or that is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a message at QoS 1 or 2 is refused (0x97, or the connection is closed in MQTT 3.1.1: see below the table) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
+| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2, if its session outlives its connection, or that is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a message at QoS 1 or 2 is refused (0x97, or the connection is closed in MQTT 3.1.1: see below the table) | 10 for each client of `global_max_clients`, 65,536 at least; in the `durable` mode, no more than the memory has room for (below the table) | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
 | `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused in the same way. Above 4,096 retained topics an MQTT 3.1.1 client is therefore closed, sends the same message again when it comes back, and is closed again: a site with more must not use this version yet. At most seven eighths of `mqttiumd_max_stored_messages` | 4,096 | 1 to 4,096 | Lowering bounds what one subscription may be sent at once |
 | `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x97, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none: at QoS 1 or 2 the connection of its publisher is closed (DISCONNECT 0x97 in MQTT 5), at QoS 0 there is one `qos0_dropped` record. A SUBSCRIBE of one more client to the same filter is refused (0x97, or 0x80 in MQTT 3.1.1) | 1 for each client of `global_max_clients`: no message has too many | 1 to 1,000,000 | Lowering bounds what one publication may cost |
@@ -184,7 +184,13 @@ holds the store. It is read once, at the start. Where the system does not tell
 that size (the memory, on macOS; a file system that reports none), the stored
 messages may take 256 MiB if nothing is written, and a percentage that is
 written refuses the start (`stored_messages_limit_unmeasured`): a size must be
-given. A message counts its content (its payload, its topic and its
+given. In the `durable` mode the contents of the messages are in the file, and what
+says who has each of them to receive is in memory too, about 400 bytes a
+message. The number of the stored messages is therefore bounded by 19% of the
+memory in that mode, 510,000 on a machine of 1 GiB: a higher
+`mqttiumd_max_stored_messages` is lowered to it, with a warning at the start. A
+store that holds more, since the memory was reduced, starts, says so, and
+refuses what adds to them until enough is released. A message counts its content (its payload, its topic and its
 properties) and 1,280 bytes, and 960 bytes for each receiver after the first.
 A retained message counts, besides, the ClientID and the user of the client
 that sent it. One sent to a new subscriber counts 960 bytes, its topic and
@@ -444,7 +450,7 @@ bytes for 800 receivers counts 768,336: that machine keeps 206 of them, and
 in MQTT 5; in MQTT 3.1.1 its connection is closed without an acknowledgement.
 
 In the `log` mode, what a checkpoint takes while it is written is not in the
-limit: until then the messages that end keep their memory, and the rows that
+limit (in the `durable` mode neither, for the 19% above): until then the messages that end keep their memory, and the rows that
 change are copied. That is at most as much again as the state took when it
 began, and about 60 bytes a message for the thread that writes it. On a
 machine of 512 MiB, write `mqttiumd_stored_messages_limit 17%` in this mode, 12%
@@ -507,8 +513,8 @@ The distributed executable is built with
 
 Start a build in `mqttiumd/` or below: `.cargo/config.toml` there has SQLite
 call `fdatasync`. A build started elsewhere, or with a `LIBSQLITE3_FLAGS` of
-your own, is as safe, but in the `durable` mode a commit then costs one more
-flush of the disk; add `-DHAVE_FDATASYNC=1` to that variable to avoid it.
+your own, is as safe, but a checkpoint in the `durable` and `log` modes then costs more
+flushes of the disk; add `-DHAVE_FDATASYNC=1` to that variable to avoid it.
 
 Database and event paths in these examples must be fresh. The database may be
 absent, with an existing parent directory. A failed open never falls back to
@@ -744,8 +750,7 @@ The end is durable when the lifecycle command commits:
 
 | `--storage-mode` | The end of a session is durable when |
 | - | - |
-| `durable` | the SQLite `COMMIT` returns |
-| `log` | the `fdatasync` of the record returns |
+| `durable`, `log` | the `fdatasync` of the record in the log returns |
 | `volatile` | the next snapshot is written, or never without snapshots |
 
 If the process is lost before that commit, a session opened with a non-zero
@@ -1800,7 +1805,10 @@ something of it while it serves, as they do of Mosquitto:
 
 After SIGUSR1 the file of `volatile` mode may be copied, since each image
 replaces the last one whole. The files of `durable` and `log` modes are
-written all the time: copy them while the broker is stopped.
+written all the time: copy them while the broker is stopped, all of them. They
+are the database `<db>` with its `-wal` and `-shm` files (`durable`), the log
+`<db>.mlog`, with `<db>.mlog.next` while a checkpoint is written, and
+`<db>.mqttiumd-tmp`. A clean stop leaves everything in `<db>`.
 
 ### Stopping the broker
 
@@ -1895,12 +1903,14 @@ systemd waits 90 s for a start and for a stop unless `TimeoutStartSec` and
 the broker a fixed time after its signal, 10 s for Docker and 30 s for
 Kubernetes: raise it (`--stop-timeout`, `terminationGracePeriodSeconds`) above
 the time a stop takes with your clients and your store. In `volatile` mode that
-time must cover one whole image of the store. In `log` mode it must cover two
+time must cover one whole image of the store. In `durable` and `log` modes it must cover two
 checkpoints: the one under way at the signal is finished, and another follows
 if anything was committed since. A checkpoint writes what changed since the
-last one, or a whole image where that is less or where another program is
+last one or, in `log` mode, a whole image where that is less or where another program is
 reading the database. A program that opens the database during a checkpoint
-finds it locked until the end: give it a `busy_timeout`. The journal of a stop
+finds it locked until the end: give it a `busy_timeout`. While the broker runs,
+such a program reads the state of the last checkpoint: what follows is in the
+log alone. The journal of a stop
 shows how long it took: from the `shutdown_step` before the image's record
 (`log_checkpoint_saved` or `volatile_snapshot_saved`, with `forced` true) to
 that record. A broker killed before its end is found in `durable` and `log` modes as after any loss of the
@@ -1910,19 +1920,19 @@ since the last one holds all of it: a broker killed during the last one goes
 back to the snapshot before both.
 
 **Changing the storage mode.** A start in another mode finds what a start in
-the same mode would find, after a clean stop and after a kill. After a kill in
-`log` mode, a start in `durable` mode or in `volatile` mode with snapshots
+the same mode would find, after a clean stop and after a kill. The `durable` and `log` modes have the same files. After a kill in one
+of them, a start in `volatile` mode with snapshots
 first writes into the database what the log holds: it takes that time once, and
 the memory that `log` mode takes for this store. The
 journal then has `log_checkpoint_saved` with `forced` true. A stop asked for
-meanwhile waits for that. What a killed run left in a log that `log` mode
-refuses, damaged or of another store, refuses the start in these modes too, and
-the log is kept. A start in these modes while a broker in `log` mode is still
+meanwhile waits for that. What a killed run left in a log that these modes
+refuse, damaged or of another store, refuses the start in `volatile` mode too, and
+the log is kept. A start in `volatile` mode while a broker in another mode is still
 ending may be refused with `store_log_not_in_image`: start again. `volatile`
 mode without snapshots reads no store.
 
 `mqttiumd policy plan` and `apply` do not write it. They refuse a
-store that a killed `log` mode left, with `store_log_not_in_image`: start the
+store that a killed `durable` or `log` mode left, with `store_log_not_in_image`: start the
 broker on it once and stop it, then run them again.
 
 ## Live receipt retirement
@@ -2121,23 +2131,23 @@ length and named in the same way in every record. A record without
 path looks for the member before it compares. A `counters` summary too long
 for one line is written as several records, each count in one of them.
 
-In `--storage-mode log` five events report the state of the store's
+In the `durable` and `log` storage modes five events report the state of the store's
 files, each at the `ops` level and once per occurrence
 ([record 0075](decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md)):
 
 | Event | Details | Meaning and recovery |
 | - | - | - |
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
-| `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until it is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one checkpoint (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
+| `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until it is written, then the store writes again by itself. At the default size this needs 32 MiB of log in `durable` mode, 256 MiB in `log` mode, during one checkpoint (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
 | `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it; or, with `cause: InvalidData`, a state that no start would accept, a defect of the broker with which every attempt fails, while the files keep every acknowledged write): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
-| `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop, or that of a start in another mode after a kill in `log` mode) |
+| `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop, or that of a start in `volatile` mode after a kill in another one) |
 | `log_store_leftovers` | `images: <count>`, `cleanup: operator` | at start, files `<db>.snapshot.<pid>.<seq>.tmp` beside the database look like checkpoint images an earlier binary left after a crash. They are kept, as is any `-journal` beside them, since a backup can look the same: remove them yourself once you know they are not yours |
 
 The checkpoint of a clean stop that fails is reported as
 `log_checkpoint_failed` with its `cause` and `forced: true`, and the stop
 reports the failure.
 
-A `log` store keeps its temporary files in a directory beside the
+A store in these modes keeps its temporary files in a directory beside the
 database, `<db>.mqttiumd-tmp`, mode `0o700`, marked by a file `owner`. Two
 refusals at start concern it, and the broker does not start until the
 operator acts:
@@ -2160,21 +2170,16 @@ purge of a policy reload (the queued messages the new access rules revoke)
 every 50 ms, the message-expiry pages and the session-clock checkpoint
 every 100 ms, until the store accepts them. Those causes are:
 
-- in `--storage-mode log`, the second segment at its cap while the
+- the second segment at its cap while the
   checkpoint is still being written, or is retried after a failure
   (which has its own records, above);
-- in `--storage-mode log`, a full disk, when the part of the record already
-  written was cut off the log again;
-- in `--storage-mode durable`, a full disk, whether a statement or the
-  commit meets it;
-- in `--storage-mode durable`, a database another program holds locked when
-  the transaction begins.
+- a full disk, when the part of the record already
+  written was cut off the log again.
 
 Anything else stops the broker with its error: a read or a write the
 medium fails otherwise, a file that became read-only, stored rows that do
-not decode, a commit whose outcome is not known, and in
-`--storage-mode log` a record that could not be cut off again, a promotion
-that failed, a directory sync owed or a stall.
+not decode, a commit whose outcome is not known, a record that could not be cut off
+again, a promotion that failed, a directory sync owed or a stall.
 
 While the purge of a reload waits, the new rules stay in force. No stored
 message they revoke starts to be sent, and no live one, with two exceptions:
@@ -2210,7 +2215,7 @@ the store. The files may be whole: do not replace them before you have looked at
 the disk, its free space, its cable and the system log. The steps below are for
 a file that is damaged.
 
-In `durable`:
+Where the database is damaged:
 
 1. Stop the service, so that it is not started again and again. A broker that
    stopped while it was serving may start again and stop at the same place: the
@@ -2232,7 +2237,7 @@ In `durable`:
    counts on its session does so only if it looks at Session Present in the
    CONNACK.
 
-In `log`, the damage may be in the log alone, `<db>.mlog` and `<db>.mlog.next`.
+In the `durable` and `log` modes the damage may be in the log alone, `<db>.mlog` and `<db>.mlog.next`.
 The refused start changed neither.
 
 1. Stop the broker, copy every file whose name begins with that of the
@@ -2437,7 +2442,7 @@ receipt are one admission transaction. QoS2 changes at admission before PUBREC;
 PUBREL only releases its inbound marker. Retained QoS0 uses its own durable
 operation without a Packet Identifier, acknowledgement, inbound slot or Receive
 Maximum credit. As many of its commands are held at once as one commit takes
-(64 with `durable`, 256 with `log` or `volatile`), within their quarter of the
+(256), within their quarter of the
 room of the messages being accepted, and at most half of the commands that the
 store is given at once are theirs. The message of another client, once it is
 given to the store, is thus behind those of one commit at most, however long the
@@ -2485,8 +2490,8 @@ work discovery and claim/Finish or consume-before-QoS0-emission drain the work;
 notifications remain an optimization. A later replace/clear does not rewrite it.
 
 With an access policy a replay serves only the values the subscriber may read
-and whose producer may still write their topic. The log of the `log` storage
-mode records that choice with the SUBSCRIBE when it left a value out: recovery
+and whose producer may still write their topic. The log of the `durable` and `log` storage
+modes records that choice with the SUBSCRIBE when it left a value out: recovery
 serves the same values and does not consult the policy.
 
 Schema8 adds the retained map, replay version and frozen delivery RETAIN flag.

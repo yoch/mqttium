@@ -35,7 +35,7 @@ pub(super) fn pending_will(runtime: &Runtime<'_>) -> Option<(EffectId, Operation
 /// The Will publications of `will` the store committed.
 pub(super) fn published(directory: &Path, will: OperationId) -> usize {
     let state =
-        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
     state
         .operations
         .values()
@@ -301,9 +301,8 @@ fn a_fenced_will_publication_is_published_once_before_any_restart() {
             until(runtime, |r| {
                 r.owner.will_dispatch().is_none() && published(directory, opened_by) == 1
             });
-            let state =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-                    .unwrap();
+            let state = mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
+                .unwrap();
             assert!(state.wills.is_empty(), "the Will is decided");
         },
     );

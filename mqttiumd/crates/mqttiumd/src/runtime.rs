@@ -96,15 +96,15 @@ pub(super) const fn page_quota(in_flight: usize) -> usize {
 /// commit takes, since the command of another client is executed behind them,
 /// and half of the writer's commands at most, the rest is for the others
 /// (`Owner::set_retained_in_flight`).
-fn retained_in_flight(in_flight: usize, store: crate::writer::StorageMode) -> usize {
-    crate::writer::commit_group(store).min(in_flight / 2)
+fn retained_in_flight(in_flight: usize) -> usize {
+    crate::writer::GROUP.min(in_flight / 2)
 }
 /// The messages of the clients with the writer at once: as many as four
 /// commits take, since every other command is executed behind them, and all
 /// but an eighth of the writer's commands at most, the rest is for the others
 /// (`Owner::set_messages_in_flight`).
-fn messages_in_flight(in_flight: usize, store: crate::writer::StorageMode) -> usize {
-    (4 * crate::writer::commit_group(store)).min(in_flight - in_flight / 8)
+fn messages_in_flight(in_flight: usize) -> usize {
+    (4 * crate::writer::GROUP).min(in_flight - in_flight / 8)
 }
 const DEADLINE_INPUTS: usize = 4;
 /// The core's continuations at a time (`Reserved::Continuation`): its
@@ -650,6 +650,17 @@ impl Limits {
         self.outgoing_bindings = settings.capacities.delivery_rows();
         self.turn_work = settings.capacities.turn_work();
         self.settings = settings;
+        self
+    }
+
+    /// These limits, for a store that holds `messages` at its start: when the
+    /// run may have fewer, the owner still has the place to read them.
+    #[must_use]
+    pub fn holding(mut self, messages: u64) -> Self {
+        let held = u32::try_from(messages).unwrap_or(u32::MAX);
+        let capacity = &mut self.settings.capacities.stored_messages;
+        *capacity = held.max(*capacity);
+        self.outgoing_bindings = self.settings.capacities.delivery_rows();
         self
     }
 }

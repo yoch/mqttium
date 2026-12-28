@@ -163,8 +163,9 @@ def takeover(binary, case, pki, allow_drain, *, barrier_delay=0.0):
         assert held["details"]["ciphertext_bytes_sent"] == 3
         if barrier_delay > 0:
             time.sleep(barrier_delay)
-        with closing(sqlite3.connect(broker.db.as_uri() + "?mode=ro", uri=True)) as db:
-            [(packet_id,)] = db.execute("SELECT packet_id FROM outbound").fetchall()
+        [packet_id] = [event["details"]["packet_id"] for event in broker.events()
+                       if event["kind"] == "frame_queued"
+                       and event["details"]["packet_kind"] == "PUBLISH"]
         with ThreadPoolExecutor(max_workers=1) as pool:
             opening = pool.submit(new.open, MONITOR, expiry=600)
             accepted = broker.wait_event("connect_validated", after=int(held["seq"]))
@@ -220,10 +221,11 @@ def main():
     # An independent sensor can publish a fence without reclaiming the target.
     policy["principals"][0]["client_ids"].append(PUBLISHER)
     (pki / "identities.json").write_text(json.dumps(policy))
+    on_disk = (("will.end.prepared", True), ("will.end.before_sync", False), ("will.end.logged", False),
+               ("will.end.committed", False))
     cuts = {
-        "durable": (("will.end.prepared", True), ("will.end.logged", False), ("will.end.committed", False)),
-        "log": (("log.will.end.before_append", True), ("log.will.end.before_sync", False),
-                ("log.will.end.after_sync", False)),
+        "durable": on_disk,
+        "log": on_disk,
         "volatile": (("previous-snapshot", True), ("next-snapshot", False)),
         "volatile-pre-apply": (("volatile.will.end.before_apply", True),),
     }

@@ -621,7 +621,7 @@ impl Config {
     }
 }
 
-pub fn run(config: Config) -> Result<(), Failure> {
+pub fn run(mut config: Config) -> Result<(), Failure> {
     let descriptors = crate::descriptors::raise();
     crate::descriptors::size_table(
         descriptors,
@@ -665,6 +665,8 @@ pub fn run(config: Config) -> Result<(), Failure> {
     for warning in &store_modes.warnings {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
     }
+    config.settings.capacities.in_memory =
+        crate::stored_memory::messages_in_memory(config.storage_mode);
     let settings = config.settings.applied();
     let (mut limits, fewer) = config
         .limits
@@ -800,13 +802,15 @@ pub fn run(config: Config) -> Result<(), Failure> {
             json!({"details": stored.details()}),
         )
         .map_err(event_failure)?;
-    if let Some(warning) = stored.warning() {
+    let fewer_messages = crate::stored_memory::fewer_messages(&config.settings.capacities);
+    for warning in stored.warning().into_iter().chain(fewer_messages) {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
         events
             .emit("startup_warning", json!({"details": {"warning": warning}}))
             .map_err(event_failure)?;
     }
-    let store_limits = stored.limits(limits.capacities());
+    let mut store_limits = stored.limits(limits.capacities());
+    store_limits.calculated_count = config.settings.capacities.lowered().is_some();
     let clean =
         crate::stored_memory::CleanSessions::at_start(config.settings.clean_session_messages_limit)
             .map_err(|failure| refused(&events, failure))?;
@@ -914,7 +918,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         config.require_existing_db,
         config.storage_mode,
         store_access,
-        config.settings.log_checkpoint_bytes,
+        (config.settings).log_checkpoint_bytes_in(config.storage_mode),
         store_limits,
         limits.settings.bounds.clock,
     )
@@ -2552,8 +2556,8 @@ pub(super) fn run_inner_with(
             .map_err(event_failure)?;
     }
     let collect_closed = boot.collect_closed;
-    let sqlite = boot.sqlite.clone();
     let storage_mode = boot.storage_mode;
+    let limits = limits.holding(boot.stored_messages);
     let capacities = *limits.capacities();
     let mut runtime = runtime_on_boot(writer, boot, wake, hooks, events, security, limits)?;
     if !auth.is_empty() {
@@ -2680,37 +2684,11 @@ pub(super) fn run_inner_with(
         advanced();
         reconcile_at_startup(&mut runtime, &cancel, &manager)?;
         announce_clocks(&mut runtime, events, limits, collect_closed)?;
-        if let Some(sqlite) = &sqlite {
-            events
-                .emit(
-                    "sqlite_configuration",
-                    json!({
-                        "details": {
-                            "journal_mode": sqlite.journal_mode,
-                            "synchronous": sqlite.synchronous,
-                            "wal_autocheckpoint": sqlite.wal_autocheckpoint,
-                            "checkpoint_policy": sqlite.checkpoint_policy,
-                            "sqlite_version": sqlite.sqlite_version,
-                            "user_version": sqlite.user_version,
-                            "page_size": sqlite.page_size,
-                            "kill_points": sqlite.kill_points,
-                            "hooks_active": false,
-                            "install_order": "sqlite-autocheckpoint-before-optional-business-hook",
-                        },
-                    }),
-                )
-                .map_err(event_failure)?;
-        }
-        let sqlite_schema = sqlite.as_ref().map_or_else(
-            || {
-                if runtime.listeners.iter().any(|l| l.mode.is_pinned()) {
-                    mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION
-                } else {
-                    mqttiumd_store_sqlite::SCHEMA_VERSION
-                }
-            },
-            |s| s.user_version,
-        );
+        let sqlite_schema = if runtime.listeners.iter().any(|l| l.mode.is_pinned()) {
+            mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION
+        } else {
+            mqttiumd_store_sqlite::SCHEMA_VERSION
+        };
         check_startup_cancel(&cancel)?;
         let sockets = bind_listeners(&binds)?;
         #[cfg(target_os = "linux")]
@@ -3124,13 +3102,10 @@ pub(super) fn runtime_on_boot<'a>(
     owner.set_queue_limit(limits.settings.max_queued_messages);
     owner.set_memory_lines(limits.settings.clean_session_bytes);
     owner.set_retained_in_flight(
-        super::retained_in_flight(limits.in_flight, boot.storage_mode),
+        super::retained_in_flight(limits.in_flight),
         accepting_retained,
     );
-    owner.set_messages_in_flight(super::messages_in_flight(
-        limits.in_flight,
-        boot.storage_mode,
-    ));
+    owner.set_messages_in_flight(super::messages_in_flight(limits.in_flight));
     // The direct writer applies a business Persist when the sink accepts it
     // and queues its answer before any later input: no deadline can fire
     // before that answer (record 0001).

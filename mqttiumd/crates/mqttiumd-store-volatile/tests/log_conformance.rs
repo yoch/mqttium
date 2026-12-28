@@ -3013,6 +3013,7 @@ fn log_of(dir: &Path, state: &mqttiumd_store_api::DurableState) -> LogStore {
     let run = RunLimits {
         limits: state.limits,
         calculated: true,
+        calculated_count: false,
     };
     LogStore::open_or_create(&path, StoreIncarnation::new(999), run, None, true)
         .expect("the log opens")

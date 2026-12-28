@@ -152,7 +152,7 @@ fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
         // this one acts only on a Will's end, which this test has none of.
         Hooks {
             directory: Some(controls.0.clone()),
-            pause: vec!["log.will.end.before_append".to_owned()],
+            pause: vec!["will.end.prepared".to_owned()],
         },
         |runtime, _directory| {
             // A session that outlives its connection: the coordinator owes
@@ -238,7 +238,7 @@ fn a_policy_purge_refused_at_the_log_cap_is_completed_by_the_same_broker() {
         TestWriter::Log,
         Hooks {
             directory: Some(controls.0.clone()),
-            pause: vec!["log.will.end.before_append".to_owned()],
+            pause: vec!["will.end.prepared".to_owned()],
         },
         |runtime, directory| {
             // The per-session count is kept only under a bound.

@@ -50,6 +50,7 @@ use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_store_api::{Decision, DurableState, SessionState};
 use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_volatile::LogStore;
 
 /// Set in the environment of the child: the directory of its store.
 const CHILD: &str = "MQTTIUMD_WRITER_GROUP_KILL_CHILD";
@@ -670,9 +671,7 @@ fn killed_after(take: usize) {
 
     // No intervention between the kill and the restart. The file opens as
     // the product opens it, integrity check included.
-    let store = SqliteStore::open(&path).expect("opened after the kill");
-    let recovered = store.try_snapshot().expect("decodes");
-    drop(store);
+    let recovered = LogStore::inspect(&path).expect("opened after the kill");
     let fixture = Fixture::of(&recovered);
     let commands = fixture.commands();
     // The group the child committed was one group of that size, and every
@@ -696,7 +695,7 @@ fn killed_after(take: usize) {
     // A new worker, a new epoch, and the same commands again.
     let (worker, boot) = Worker::start(&directory, "restart");
     assert!(boot.grant.epoch() > fixture.epoch, "a later epoch");
-    let before = SqliteStore::inspect(&path).expect("read beside the worker");
+    let before = LogStore::inspect(&path).expect("read beside the worker");
     assert_every_member_is_held(&before, &fixture, &commands);
     worker.submit_as_one_group(boot.grant.epoch(), &commands);
     for ((command, reply), sequence) in commands.iter().zip(&decided).zip(1u64..) {
@@ -709,15 +708,14 @@ fn killed_after(take: usize) {
     // Recognised as one group, each member without a write.
     assert_one_group(&worker.events, &commands, false);
     assert_eq!(
-        SqliteStore::inspect(&path).expect("read beside the worker"),
+        LogStore::inspect(&path).expect("read beside the worker"),
         before,
         "presenting the group again changed nothing, the revision included"
     );
     worker.stop();
     settle();
-    let store = SqliteStore::open(&path).expect("opened after the clean stop");
-    assert_eq!(store.try_snapshot().expect("decodes"), before);
-    drop(store);
+    let file = SqliteStore::inspect(&path).expect("read after the clean stop");
+    assert_eq!(file, before);
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
 

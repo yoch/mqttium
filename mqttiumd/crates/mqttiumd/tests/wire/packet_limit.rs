@@ -71,7 +71,7 @@ impl Broker {
     /// The deliveries the store still owes and the claims it holds on them.
     fn owed(&self) -> (usize, usize) {
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&self.dir().join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&self.dir().join("store.sqlite")).unwrap();
         (state.obligations.len(), state.outbound.len())
     }
 

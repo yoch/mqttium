@@ -29,7 +29,7 @@ pub(super) fn until_reconciled(
 }
 
 fn stored(directory: &Path) -> mqttiumd_store_api::DurableState {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap()
 }
 
 pub(super) fn obligations(directory: &Path) -> usize {
@@ -316,7 +316,7 @@ fn reconcile_retained_in_flight_ordering() {
         let (first, body) = served_frame(runtime, &mut sub);
         assert_eq!((first, body.last()), (0x90, Some(&1)), "SUBACK");
         let store =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(
             store.retained.contains_key(b"t".as_slice()),
             "the old retained write did not commit"
@@ -882,7 +882,7 @@ fn will_page_in_flight_at_sighup(case: WillOwner) {
         // The page of a lost connection's Will, read before the reload.
         let (page, _client) = super::reply_permits::held_will_page(runtime);
         let wills = |directory: &Path| {
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                 .unwrap()
                 .wills
                 .len()
@@ -1031,7 +1031,7 @@ fn reconcile_removed_users_will_is_handled_once() {
             "the removed user's Will was published"
         );
         let store =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(store.wills.is_empty(), "the Will was kept");
         assert!(
             store.operations.values().all(|row| !matches!(

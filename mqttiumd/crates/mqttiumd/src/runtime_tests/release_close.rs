@@ -39,7 +39,7 @@ pub(super) fn with_store(
 }
 
 pub(super) fn inspect(directory: &Path) -> mqttiumd_store_api::DurableState {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap()
 }
 
 /// The durable inbound record of `session`'s exchange 7.

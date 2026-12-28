@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use mqttiumd_store_api::{OverLimit, ReadError, ReadPhase, RunLimits};
 use serde_json::json;
 
-use crate::capacities::Capacities;
+use crate::capacities::{Capacities, Written};
 use crate::writer::{Failure, StorageMode, io_cause};
 
 /// `mqttiumd_stored_messages_limit`, `mqttiumd_clean_session_messages_limit` and
@@ -189,6 +189,7 @@ impl Sizing {
         RunLimits {
             limits: crate::writer::run_limits(self.stored(), capacities),
             calculated: self.calculated,
+            calculated_count: false,
         }
     }
 
@@ -249,6 +250,39 @@ impl Sizing {
                 )
             })
     }
+}
+
+/// The stored messages that the memory has room for in `mode`, where nothing
+/// else bounds what they take of it: in the `durable` mode their contents are in
+/// the file alone, and `Sizing` bounds what they take there. The rest of the
+/// quarter is that of `CleanSessions`.
+#[must_use]
+pub fn messages_in_memory(mode: StorageMode) -> Option<u32> {
+    match mode {
+        StorageMode::Durable => memory(Path::new("/")).map(rows_in),
+        StorageMode::Log | StorageMode::Volatile { .. } => None,
+    }
+}
+
+fn rows_in(memory: Medium) -> u32 {
+    /// What a stored message takes of the memory without its content: its rows
+    /// and those that lead to them.
+    const ROWS: u64 = 400;
+    let part = memory.total / 100 * u64::from(25 - CleanSessions::PERCENT);
+    u32::try_from(part / ROWS).unwrap_or(u32::MAX)
+}
+
+/// The warning of a run whose memory has room for fewer stored messages than
+/// the configuration writes.
+#[must_use]
+pub fn fewer_messages(capacities: &Written) -> Option<String> {
+    let written = capacities
+        .stored_messages
+        .filter(|_| capacities.lowered().is_some())?;
+    Some(format!(
+        "mqttiumd_max_stored_messages {written} is lowered to {}, what the memory has room for in the durable mode",
+        capacities.capacities().stored_messages
+    ))
 }
 
 /// What the messages at QoS 1 and 2 of the sessions that end with their
@@ -406,9 +440,20 @@ impl Transit {
     }
 }
 
-/// The warning of a store that opened `over` a share of its budget.
+/// The warning of a store that opened `over` a limit that is calculated.
 #[must_use]
 pub fn over_budget(over: &OverLimit) -> serde_json::Value {
+    if over.limit == "references" {
+        return json!({
+            "warning": format!(
+                "the store holds {} messages, and the memory has room for {} in the durable mode: what adds to them is refused until enough is released",
+                over.held, over.allowed
+            ),
+            "limit": over.limit,
+            "held": over.held.to_string(),
+            "allowed": over.allowed.to_string(),
+        });
+    }
     let (what, until) = match over.limit {
         "retained_bytes" => (
             "retained messages",
@@ -612,6 +657,35 @@ mod tests {
         assert_eq!(details["limit"], "retained_bytes");
         assert_eq!(details["held"], "2000000");
         assert_eq!(details["allowed"], "1024000");
+    }
+
+    /// In the `durable` mode a machine holds as many messages as a part of its
+    /// memory has room for their rows, whatever is written.
+    #[test]
+    fn the_memory_bounds_the_number_of_messages_whose_contents_are_on_file() {
+        let gib = machine("rows", Some(1 << 20), &[]).unwrap();
+        let written = Written {
+            stored_messages: Some(2_000_000),
+            in_memory: Some(rows_in(gib)),
+            ..Written::default()
+        };
+        assert_eq!(written.capacities().stored_messages, 510_027);
+        assert_eq!(
+            fewer_messages(&written).as_deref(),
+            Some(
+                "mqttiumd_max_stored_messages 2000000 is lowered to 510027, what the memory has room for in the durable mode"
+            )
+        );
+        // Not written, nobody asked for more.
+        let calculated = Written {
+            sessions: Some(100_000),
+            stored_messages: None,
+            ..written
+        };
+        assert_eq!(calculated.lowered(), Some(1_000_000));
+        assert_eq!(fewer_messages(&calculated), None);
+        assert!(messages_in_memory(StorageMode::Durable).is_some());
+        assert_eq!(messages_in_memory(StorageMode::Log), None);
     }
 
     /// A machine of `meminfo` KiB, whose files are `files`.

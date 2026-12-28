@@ -73,9 +73,9 @@ use mqttiumd_store_api::{
     SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    ChangedRows, GroupRefused, Journal, OpenError, PreparedImage, StateFile, StateRows,
-    StoragePolicy, StoredContents, StoredState, WriterLease, acquire_writer_lock,
-    prepare_state_image_in, remove_state_sidecars, sync_parent_dir, undo_left_changes,
+    ChangedRows, GroupRefused, Journal, OpenError, PreparedImage, SqliteStore, StateFile,
+    StateRows, StoragePolicy, StoredContents, StoredState, WriterLease, acquire_writer_lock,
+    copy_state, prepare_state_image_in, remove_state_sidecars, sync_parent_dir, undo_left_changes,
 };
 
 use sha2::{Digest, Sha256};
@@ -89,7 +89,7 @@ mod handover;
 
 /// Exact I/O boundaries of one prepared journal frame in instrumented builds.
 #[cfg(feature = "log-write-points")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LogWritePoint {
     /// Before writing any byte of this frame.
     BeforeAppend,
@@ -1456,6 +1456,47 @@ impl LogStore {
         Ok(read_wal_header(&file).is_err()
             || !path.try_exists().map_err(OpenError::WriterLock)?
             || !remaining_is_all_zero(&mut file, WAL_HEADER_LEN, len)?)
+    }
+
+    /// The state that a start would find at `path`, its log included. The store
+    /// may be open: copies of its files are read, and none is changed.
+    pub fn inspect(path: &Path) -> Result<DurableState, OpenError> {
+        static COPIES: AtomicU64 = AtomicU64::new(0);
+        let number = COPIES.fetch_add(1, Ordering::Relaxed);
+        let name = format!("mqttiumd-inspect-{}-{number}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir(&directory).map_err(OpenError::WriterLock)?;
+        let copy = directory.join("copy.sqlite");
+        let mut attempts = 0;
+        let state = loop {
+            let state = Self::inspect_copy(path, &copy);
+            attempts += 1;
+            // The log may have changed its file between two copies.
+            if state.is_ok() || attempts == 5 {
+                break state;
+            }
+            for file in [&copy, &wal_path_for(&copy), &next_path_for(&copy)] {
+                let _ = remove_file(file);
+            }
+        };
+        let _ = std::fs::remove_dir_all(&directory);
+        state
+    }
+
+    fn inspect_copy(path: &Path, copy: &Path) -> Result<DurableState, OpenError> {
+        copy_state(path, copy)?;
+        for (from, to) in [
+            (wal_path_for(path), wal_path_for(copy)),
+            (next_path_for(path), next_path_for(copy)),
+        ] {
+            match std::fs::copy(from, to) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                copied => drop(copied.map_err(OpenError::WriterLock)?),
+            }
+        }
+        let limits = SqliteStore::inspect(copy).map_err(OpenError::Read)?.limits;
+        let store = Self::open_or_create(copy, StoreIncarnation::new(1), limits, None, true)?;
+        store.snapshot().map_err(OpenError::Read)
     }
 
     /// Refuses a store whose log [`holds_more`](Self::holds_more) than its

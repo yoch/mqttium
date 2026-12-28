@@ -627,6 +627,9 @@ pub struct RunLimits {
     /// changed by anyone, so it refuses no store: one that holds more opens,
     /// and only goes down (`exceeds`).
     pub calculated: bool,
+    /// The same of the number of messages, those of the Wills and of the
+    /// retained messages included: it is what the memory has room for.
+    pub calculated_count: bool,
 }
 
 /// Amounts someone wrote.
@@ -635,6 +638,7 @@ impl From<Limits> for RunLimits {
         Self {
             limits,
             calculated: false,
+            calculated_count: false,
         }
     }
 }
@@ -649,7 +653,11 @@ impl RunLimits {
     /// (`exceeds`). The bounds of one message are not compared: they are those
     /// of the next ones.
     pub fn admit(&self, last: &Limits, held: &Held) -> Result<(), OverLimit> {
-        let Self { limits, calculated } = self;
+        let Self {
+            limits,
+            calculated,
+            calculated_count,
+        } = self;
         let accounts = &held.accounts;
         for (limit, held, allowed, last) in [
             (
@@ -707,7 +715,9 @@ impl RunLimits {
                 last.receipt_slots.slots,
             ),
         ] {
-            if allowed < last && held > allowed {
+            let counts_messages =
+                matches!(limit, "references" | "max_wills" | "max_retained_topics");
+            if allowed < last && held > allowed && !(counts_messages && *calculated_count) {
                 return Err(OverLimit {
                     limit,
                     held,
@@ -967,6 +977,13 @@ impl Accounts {
             messages: self.message_share(budget),
             wills: self.will_share(budget),
         }
+    }
+
+    /// The stored messages, one for each receiver, the Wills and the retained
+    /// ones: what `Limits::references` bounds.
+    #[must_use]
+    pub const fn stored_messages(&self) -> u64 {
+        self.recipients().whole()
     }
 
     #[inline]
@@ -2365,7 +2382,11 @@ mod tests {
                 ..Accounts::message(PayloadBytes::new(1_000), References::new(1))
             },
         };
-        let run = |limits, calculated| RunLimits { limits, calculated };
+        let run = |limits, calculated| RunLimits {
+            limits,
+            calculated,
+            calculated_count: false,
+        };
         let higher = Limits {
             budget: Budget::of(last.budget.stored + 1),
             references: Shares::of(last.references.whole + 1),
@@ -2388,6 +2409,29 @@ mod tests {
                 })
             );
         }
+        // The same of the number of messages, whose limits are three.
+        let many = Held {
+            sessions: 0,
+            accounts: Accounts {
+                retained: 9,
+                wills: 9,
+                ..Accounts::message(PayloadBytes::new(9), References::new(9))
+            },
+            ..held
+        };
+        let at_most_8 = Limits {
+            max_retained_topics: 8,
+            max_wills: 8,
+            references: Shares::of(8),
+            ..last
+        };
+        let refused = run(at_most_8, true).admit(&last, &many).unwrap_err();
+        assert_eq!(refused.limit, "max_retained_topics");
+        let calculated = RunLimits {
+            calculated_count: true,
+            ..run(at_most_8, false)
+        };
+        assert_eq!(calculated.admit(&last, &many), Ok(()));
         let budget = |stored| Limits {
             budget: Budget::of(stored),
             ..last

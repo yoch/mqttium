@@ -94,7 +94,7 @@ fn issue_again(runtime: &mut Runtime<'_>) {
 /// The Will publications of `will` the store committed.
 fn published(directory: &Path, will: OperationId) -> usize {
     let state =
-        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
     state
         .operations
         .values()
@@ -154,9 +154,8 @@ fn fenced_twice_then_committed(publish: bool) {
                     && r.owner.will_dispatch().is_none()
                     && published(directory, opened_by) == usize::from(publish)
             });
-            let state =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-                    .unwrap();
+            let state = mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
+                .unwrap();
             assert!(state.sessions.is_empty(), "the session ended");
             assert!(state.wills.is_empty(), "the Will is decided");
             assert_eq!(published(directory, opened_by), usize::from(publish));
@@ -222,7 +221,7 @@ fn a_fenced_detach_is_issued_again_instead_of_stopping_the_broker() {
         issue_again(runtime);
         until(runtime, |r| !r.owner.session_status().lifecycle_pending);
         let durable =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         let detached = durable.sessions[&cached.id]
             .detached
             .expect("the session is detached");
@@ -297,7 +296,7 @@ fn a_fenced_end_retry_leaves_its_turn_to_the_result_it_waits_for() {
         );
         until(runtime, |r| !r.owner.session_status().lifecycle_pending);
         let durable =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(!durable.sessions.contains_key(&session), "it has ended");
         assert_eq!(served_frame(runtime, &mut other_client).0, 0x90);
     });

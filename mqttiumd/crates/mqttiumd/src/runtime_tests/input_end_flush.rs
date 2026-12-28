@@ -406,7 +406,7 @@ fn a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush() {
         closed(runtime, generation);
         until(runtime, |r| !r.owner.session_status().lifecycle_pending);
         let durable =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         let detached = durable.sessions[&session]
             .detached
             .expect("the session is detached");
@@ -663,7 +663,7 @@ fn detached_deadline(
     let deadline = Instant::now() + PATIENCE;
     loop {
         let durable =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         if let Some(detached) = durable.sessions[&session].detached {
             return detached.deadline;
         }

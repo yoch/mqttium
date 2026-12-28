@@ -65,7 +65,7 @@ fn send(
 
 /// Whether the store holds no Will still to be published.
 fn decided(directory: &Path) -> bool {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
         .unwrap()
         .wills
         .is_empty()

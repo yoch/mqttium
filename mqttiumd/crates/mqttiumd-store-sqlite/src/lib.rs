@@ -128,7 +128,9 @@ use codec::{
     session_state_code, u64_blob, usize_blob,
 };
 
-pub use changes::{ChangedRows, Journal, StaleRow, StateFile, StoredContents, undo_left_changes};
+pub use changes::{
+    ChangedRows, Journal, StaleRow, StateFile, StoredContents, copy_state, undo_left_changes,
+};
 pub use group::{GroupRefused, MAX_GROUP};
 
 /// Upper bound on entries kept in each per-origin cache (`frontiers`,

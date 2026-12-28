@@ -102,7 +102,7 @@ fn a_connect_goes_on_once_its_will_is_refused() {
         until(runtime, |r| r.owner.session_owners().len() == 0);
         assert!(runtime.owner.will_operation_is_live(will));
         let state =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(state.wills.is_empty(), "the store has the Will");
         let (_, mut client) = returned(runtime);
         receipt(runtime);

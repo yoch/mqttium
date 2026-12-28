@@ -196,7 +196,6 @@ const OPS_KINDS: &[&str] = &[
     "shutdown_progress",
     "shutdown_step",
     "signal_not_served",
-    "sqlite_configuration",
     "starting",
     "startup_or_runtime_refused",
     "startup_warning",

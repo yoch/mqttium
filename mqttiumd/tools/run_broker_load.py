@@ -208,10 +208,10 @@ def ready(child, directory, kind, version=DEFAULT_REFERENCE):
             if path.exists():
                 rows = {row["kind"]: row for row in events(path) if "details" in row}
                 if "ready" in rows:
-                    if rows["sqlite_configuration"]["details"]["synchronous"] != 2:
-                        raise ValueError("broker did not report synchronous FULL")
+                    if not rows["ready"]["details"]["durability_guarantee"].startswith("per_commit"):
+                        raise ValueError("broker did not report a sync of each commit")
                     return {"pid": rows["ready"]["pid"],
-                            **{key: rows[key]["details"] for key in ("ready", "sqlite_configuration", "tls_profile")}}
+                            **{key: rows[key]["details"] for key in ("ready", "tls_profile")}}
         elif f"mosquitto version {version} running" in (directory / "broker.log").read_text():
             return {"pid": child.pid, "version": version, "persistence": True, "autosave_interval_s": 3600}
         time.sleep(0.01)

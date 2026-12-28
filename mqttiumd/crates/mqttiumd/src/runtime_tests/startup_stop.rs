@@ -77,7 +77,7 @@ fn a_writer_that_refused_its_store_at_start_up_ends_the_journal_with_stopped() {
     crate::child_spawns::settle();
     assert!(
         !matches!(
-            mqttiumd_store_sqlite::SqliteStore::open(&path),
+            mqttiumd_store_sqlite::acquire_writer_lock(&path),
             Err(mqttiumd_store_sqlite::OpenError::WriterAlive)
         ),
         "the joined writer still holds the store"

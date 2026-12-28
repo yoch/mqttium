@@ -317,7 +317,7 @@ fn store_until(
 ) -> (Vec<u16>, usize) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+        let state = mqttiumd_store_volatile::LogStore::inspect(&broker.dir.join("store.sqlite"))
             .expect("inspect the store");
         let session = state
             .sessions

@@ -67,7 +67,7 @@ fn fence_pending_release(runtime: &mut Runtime<'_>) {
 /// The releases the store committed, and the identities it fenced.
 fn releases(directory: &Path) -> (usize, usize) {
     let state =
-        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
     let committed = state
         .operations
         .values()

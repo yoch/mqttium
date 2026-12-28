@@ -7,6 +7,7 @@ use mqttiumd_contract::session::SessionExpiry;
 
 use crate::capacities::{Capacities, Written};
 use crate::stored_memory::SizeSetting;
+use crate::writer::StorageMode;
 
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
@@ -56,9 +57,9 @@ pub struct Settings {
     /// `mqttiumd_events_queue_bytes`: what waits for the event journal's
     /// file at most.
     pub events_queue_bytes: u64,
-    /// `mqttiumd_log_checkpoint_bytes`: the size of a `log` store's log
-    /// before a checkpoint compacts it.
-    pub log_checkpoint_bytes: u64,
+    /// `mqttiumd_log_checkpoint_bytes`: the size of the log of a store before a
+    /// checkpoint; `None`: that of its mode (`log_checkpoint_bytes_in`).
+    pub log_checkpoint_bytes: Option<u64>,
     /// `mqttiumd_stored_messages_limit`: what the stored messages may take
     /// of the memory, or of the file system of a `durable` store; `None`:
     /// 19% of the memory, 25% of the file system, or 256 MiB where the system
@@ -139,7 +140,7 @@ impl Default for Settings {
             check_retain_source: true,
             events_max_bytes: crate::events::MAX_LOG as u64,
             events_queue_bytes: crate::events::QUEUE_BYTES as u64,
-            log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
+            log_checkpoint_bytes: None,
             stored_messages_limit: None,
             clean_session_messages_limit: None,
             transit_messages_limit: None,
@@ -161,6 +162,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The size of the log of a store before a checkpoint. In `durable` mode the
+    /// contents of the messages take as much of the memory until then.
+    #[must_use]
+    pub fn log_checkpoint_bytes_in(&self, mode: StorageMode) -> u64 {
+        const DURABLE: u64 = 16 << 20;
+        self.log_checkpoint_bytes.unwrap_or(match mode {
+            StorageMode::Durable => DURABLE,
+            StorageMode::Log | StorageMode::Volatile { .. } => {
+                mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES
+            }
+        })
+    }
+
     /// The refusal of a journal queue that holds more than a whole segment
     /// of the journal's file, or `None`: the file changes its segment once
     /// at most among the lines it is given together.
@@ -291,9 +305,9 @@ pub const NATIVE: &[Native] = &[
         min: 16 << 20,
         max: 1 << 30,
         unit: "bytes",
-        bounds: "log size before a checkpoint (`mqttiumd_storage_mode log`)",
-        set: |settings, value| settings.log_checkpoint_bytes = value,
-        get: |settings| settings.log_checkpoint_bytes,
+        bounds: "log size before a checkpoint (`mqttiumd_storage_mode durable` and `log`)",
+        set: |settings, value| settings.log_checkpoint_bytes = Some(value),
+        get: |settings| settings.log_checkpoint_bytes_in(StorageMode::Durable),
     },
     Native {
         directive: "mqttiumd_startup_timeout",
@@ -971,7 +985,7 @@ mod tests {
     fn log_checkpoint_bytes_is_the_threshold_of_the_log_store() {
         let dir = directory("log-checkpoint-bytes");
         let (_, settings) = configured(&dir, "mqttiumd_log_checkpoint_bytes 16777216\n");
-        let bytes = settings.unwrap().log_checkpoint_bytes;
+        let bytes = settings.unwrap().log_checkpoint_bytes_in(StorageMode::Log);
         assert_eq!(bytes, 16 << 20);
         let events =
             crate::events::Events::open_at(&dir.join("events.jsonl"), crate::events::Level::Audit)
@@ -984,7 +998,7 @@ mod tests {
             std::sync::Arc::new(crate::session_time::SystemClock::new().unwrap()),
             None,
             false,
-            crate::writer::StorageMode::Log,
+            StorageMode::Log,
         )
         .unwrap();
         let writer_loop = start

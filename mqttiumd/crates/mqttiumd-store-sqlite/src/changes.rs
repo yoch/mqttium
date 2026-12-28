@@ -55,6 +55,19 @@ pub trait ChangedRows: StateRows {
     fn counted(&self, count: impl FnMut(u64, u64) -> Written) -> Written;
 }
 
+/// Writes into the new file `copy` the state that the one at `path` holds now,
+/// its journal included. It may be open and written.
+pub fn copy_state(path: &Path, copy: &Path) -> Result<(), OpenError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(READ_PATIENCE)?;
+    let copy = copy.to_str().ok_or(OpenError::Corrupt)?;
+    conn.execute("VACUUM INTO ?1", [copy])?;
+    Ok(())
+}
+
 /// What makes a commit whole, and who may read the file meanwhile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Journal {

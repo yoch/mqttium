@@ -1560,16 +1560,12 @@ fn groups(dir: &Path) -> Vec<u64> {
         .collect()
 }
 
-/// The commits that the store of `dir` wrote to its write-ahead log. The last
-/// frame of a commit holds the size of the database after it, the others zero;
-/// a frame of an earlier log does not carry the salts of the header.
+/// The commits that the log of the store of `dir` holds: each ends with a mark.
 fn commits(dir: &Path) -> usize {
-    const HEADER: usize = 32;
-    const FRAME: usize = 24;
-    let log = std::fs::read(dir.join("store.sqlite-wal")).unwrap();
-    let page = u32::from_be_bytes(log[8..12].try_into().unwrap()) as usize;
-    (log[HEADER..].chunks_exact(FRAME + page))
-        .filter(|frame| frame[8..16] == log[16..24] && frame[4..8] != [0; 4])
+    let log = std::fs::read(dir.join("store.sqlite.mlog")).unwrap();
+    let mark = mqttiumd_store_api::log_frame::FRAME_FOOTER_MAGIC;
+    log.windows(mark.len())
+        .filter(|bytes| bytes == mark)
         .count()
 }
 

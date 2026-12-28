@@ -527,7 +527,7 @@ fn a_reopened_runtime_holds_the_recovered_revision_and_expiry_timer() {
     let world1 = world(&dir.0, &first);
     run(&world1, &first, &no_actions());
     drop(world1);
-    let stored = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.0.join("store.sqlite"))
+    let stored = mqttiumd_store_volatile::LogStore::inspect(&dir.0.join("store.sqlite"))
         .unwrap()
         .sessions;
     let (id, row) = stored

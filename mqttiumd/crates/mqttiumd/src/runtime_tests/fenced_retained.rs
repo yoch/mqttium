@@ -175,7 +175,7 @@ pub(super) fn deadlines_now(runtime: &mut Runtime<'_>) {
 }
 
 fn retained_topics(directory: &Path) -> Vec<Vec<u8>> {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+    mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
         .unwrap()
         .retained
         .into_keys()

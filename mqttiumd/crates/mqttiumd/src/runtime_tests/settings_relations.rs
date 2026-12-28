@@ -107,7 +107,7 @@ fn closed_frontiers(path: &Path, events: &Events) {
     drop(writer_loop);
     drop(writer);
     crate::child_spawns::settle();
-    let mut store = mqttiumd_store_sqlite::SqliteStore::open(path).unwrap();
+    let mut store = reopened(path);
     for owner in 1..=32 {
         let origin = ReceiptOrigin {
             incarnation,

@@ -133,7 +133,7 @@ fn after_connack(
 /// The Will publications of `will` the store committed.
 fn published(directory: &Path, will: OperationId) -> usize {
     let state =
-        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
     state
         .operations
         .values()

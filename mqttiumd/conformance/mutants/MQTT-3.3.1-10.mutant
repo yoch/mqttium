@@ -1,16 +1,13 @@
-diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index a85877e76..51f4f307f 100644
---- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-+++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -834,7 +834,10 @@ pub(super) fn prepare_mutation(
-     new: Option<Accounts>,
- ) -> Guard<()> {
-     let base = ensure_loaded(conn, caches)?;
--    let old = current_entry(base, group_delta, member_delta, topic).cloned();
-+    // MUTANT MQTT-3.3.1-10: an empty retained PUBLISH leaves the retained message.
-+    let old = current_entry(base, group_delta, member_delta, topic)
-+        .cloned()
-+        .filter(|_| new.is_some());
-     if let Some(old) = old {
-         release_retained(meta, old.accounts())?;
-         // The overlay records only a row the statement removed.
+diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
+--- a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
++++ b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
+@@ -1956,7 +1956,8 @@
+                 read::validate_retained(&self.tables(), ReadBudget::complete())
+                     .map_err(|_| failed)?;
+             }
+-            let existing = self.retained.get(admit.topic.as_slice());
++            // MUTANT MQTT-3.3.1-10: an empty retained PUBLISH leaves the retained message.
++            let existing = (self.retained.get(admit.topic.as_slice())).filter(|_| length > 0);
+             if let Some(old) = existing {
+                 let old_pub = self.publications.get(&old.publication).ok_or(failed)?;
+                 let old_payload = old_pub.payload(old.publication);

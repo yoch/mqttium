@@ -474,6 +474,12 @@ impl VolatileStore {
         self.note_scope_seqs(scope, id.sequence().get(), payload_seq);
     }
 
+    /// Whether a purge of the policy goes on (`begin_policy_purge`).
+    #[must_use]
+    pub const fn policy_purging(&self) -> bool {
+        self.purging
+    }
+
     /// What the store holds of what its limits bound, and these limits.
     #[must_use]
     pub const fn usage(&self) -> (Accounts, Limits) {

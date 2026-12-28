@@ -92,7 +92,7 @@ struct StoreView {
 }
 
 fn durable_state(broker: &Broker) -> DurableState {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+    mqttiumd_store_volatile::LogStore::inspect(&broker.dir.join("store.sqlite"))
         .expect("inspect the store")
 }
 

@@ -1,22 +1,26 @@
-diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-index 7fb82bb2e..8ac9246ba 100644
---- a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-+++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-@@ -253,9 +253,17 @@ pub(super) fn subscribe(
-             return Ok(facts);
+diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
+--- a/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
++++ b/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
+@@ -378,9 +378,21 @@
          };
-         let mut plans = Vec::with_capacity(found.len());
+         let mut reader = Reader::new(self, session, observed, framed)?;
+         let mut served = Vec::with_capacity(found.len());
++        // MUTANT MQTT-3.8.4-3 (first match): an identical filter already held
++        // replays only its first matching retained message.
 +        let mut replayed_walk = None;
          for message in found {
-             let (change, granted) = asked[message.walk];
-+            // MUTANT MQTT-3.8.4-3 (first match): an identical filter already
-+            // held replays only its first matching retained message.
-+            let held = route(conn, update.session, change.topic.as_slice())?.is_some();
+             let (change, most) = asked[message.walk];
+-            served.extend(reader.copy_of(message.topic, message.value, change.options, most)?);
++            let targets = self.routes.get(change.topic.as_slice());
++            let held = targets.is_some_and(|targets| targets.get(session).is_some());
 +            if held && replayed_walk == Some(message.walk) {
 +                continue;
 +            }
-             if reader.reads(message.topic, message.value, change.options)? {
++            let copy = reader.copy_of(message.topic, message.value, change.options, most)?;
++            if copy.is_some() {
 +                replayed_walk = Some(message.walk);
-                 let qos = message.value.qos.min(granted);
-                 plans.push((message.topic, message.value, qos));
-             }
++            }
++            served.extend(copy);
+         }
+         Ok(Replay::AtOnce {
+             served,

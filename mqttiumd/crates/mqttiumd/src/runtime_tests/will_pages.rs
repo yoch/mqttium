@@ -11,35 +11,44 @@ const TOPIC: &[u8] = b"atelier/sensor/status";
 fn lost(count: usize, test: impl FnOnce(&mut Runtime<'_>, &TurnGate, &Path)) {
     let gate = Arc::new(TurnGate::default());
     let writer = TestWriter::DurableGated(Arc::clone(&gate));
-    with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, directory| {
-        runtime.set_limits(Limits::new(128));
-        let sensors: Vec<_> = (0..count)
-            .map(|n| {
-                let (generation, mut client) = peer(runtime);
-                let name = format!("sensor-{n:02}");
-                let mut connect = will_connect(name.as_bytes(), SessionExpiry::After(600));
-                connect.keep_alive = 0;
-                let will = connect.will.as_mut().unwrap();
-                will.payload = SharedBytes::copy_from(name.as_bytes(), 64).unwrap();
-                runtime.connect(generation, connect).unwrap();
-                assert_eq!(served_frame(runtime, &mut client).0, 0x20);
-                (generation, client)
-            })
-            .collect();
-        runtime.owner.set_will_gated(true);
-        for (generation, _) in &sensors {
-            runtime.close(*generation, "test_close").unwrap();
-        }
-        until(runtime, |r| {
-            r.closing_facts() == 0
-                && r.lifecycle_inflight.is_empty()
-                && r.owner.will_discovery_owed()
-        });
-        // The last pass over the Wills is long over.
-        runtime.last_will_scan -= Duration::from_secs(1);
-        test(runtime, &gate, directory);
-        gate.free();
-    });
+    // More messages under way than a commit takes.
+    let most = 2 * crate::writer::GROUP;
+    let exchanges = u32::try_from(most).unwrap();
+    with_runtime_sessions(
+        exchanges,
+        128,
+        writer,
+        Hooks::default(),
+        |runtime, directory| {
+            runtime.set_limits(Limits::new(most));
+            let sensors: Vec<_> = (0..count)
+                .map(|n| {
+                    let (generation, mut client) = peer(runtime);
+                    let name = format!("sensor-{n:02}");
+                    let mut connect = will_connect(name.as_bytes(), SessionExpiry::After(600));
+                    connect.keep_alive = 0;
+                    let will = connect.will.as_mut().unwrap();
+                    will.payload = SharedBytes::copy_from(name.as_bytes(), 64).unwrap();
+                    runtime.connect(generation, connect).unwrap();
+                    assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+                    (generation, client)
+                })
+                .collect();
+            runtime.owner.set_will_gated(true);
+            for (generation, _) in &sensors {
+                runtime.close(*generation, "test_close").unwrap();
+            }
+            until(runtime, |r| {
+                r.closing_facts() == 0
+                    && r.lifecycle_inflight.is_empty()
+                    && r.owner.will_discovery_owed()
+            });
+            // The last pass over the Wills is long over.
+            runtime.last_will_scan -= Duration::from_secs(1);
+            test(runtime, &gate, directory);
+            gate.free();
+        },
+    );
 }
 
 /// The first page is read, and the writer takes nothing more: what goes
@@ -196,7 +205,7 @@ fn a_page_cut_by_two_commits_keeps_its_order() {
     /// What a client may have unanswered, at least.
     const EACH: usize = 8;
     lost(PAGE, |runtime, gate, _| {
-        let messages = mqttiumd_store_sqlite::MAX_GROUP - PAGE / 2;
+        let messages = crate::writer::GROUP - PAGE / 2;
         let mut watching = watcher(runtime);
         let senders: Vec<_> = (0..messages.div_ceil(EACH))
             .map(|n| connected(runtime, format!("sender-{n}").as_bytes()))

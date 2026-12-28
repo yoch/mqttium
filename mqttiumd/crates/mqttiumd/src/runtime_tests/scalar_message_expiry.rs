@@ -75,7 +75,7 @@ fn a_durable_store_arms_the_sweep_only_while_something_can_expire() {
         advance(2_000_000_000);
         let path = directory.join("store.sqlite");
         let retained = || {
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path)
+            mqttiumd_store_volatile::LogStore::inspect(&path)
                 .unwrap()
                 .retained
                 .len()
@@ -215,7 +215,7 @@ fn a_sweep_the_durable_store_refuses_unwritten_is_sent_again_until_it_writes() {
                 .unwrap();
             until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
             let retained = || {
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                     .unwrap()
                     .retained
                     .len()

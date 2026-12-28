@@ -150,7 +150,7 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
     assert!(!journal.iter().any(|e| e["kind"] == "stopped"));
     assert!(
         matches!(
-            mqttiumd_store_sqlite::SqliteStore::open(&path),
+            mqttiumd_store_sqlite::acquire_writer_lock(&path),
             Err(mqttiumd_store_sqlite::OpenError::WriterAlive)
         ),
         "the worker holds the lease"
@@ -160,7 +160,7 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
     crate::child_spawns::settle();
     assert!(
         !matches!(
-            mqttiumd_store_sqlite::SqliteStore::open(&path),
+            mqttiumd_store_sqlite::acquire_writer_lock(&path),
             Err(mqttiumd_store_sqlite::OpenError::WriterAlive)
         ),
         "released once the worker ended"

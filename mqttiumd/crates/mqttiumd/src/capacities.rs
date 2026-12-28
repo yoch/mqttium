@@ -137,6 +137,10 @@ pub struct Written {
     pub wills: Option<u32>,
     /// `mqttiumd_max_receivers`.
     pub receivers: Option<u32>,
+    /// No directive: the stored messages that the memory has room for, where
+    /// nothing else bounds what they take of it. The run has no more, and a
+    /// value written that asks for more is lowered.
+    pub in_memory: Option<u32>,
 }
 
 /// Two configurations are equal when their runs are: a default written is no
@@ -165,12 +169,13 @@ impl Written {
                 .subscriptions
                 .max(SUBSCRIPTIONS_PER_SESSION * sessions)
         });
-        let stored = self
-            .stored_messages
-            .unwrap_or_else(|| default.stored_messages.max(MESSAGES_PER_SESSION * sessions));
+        let asked = self.asked_messages(sessions);
+        let stored = asked.min(self.in_memory.unwrap_or(asked));
         let wills = of_wills(stored);
-        let or = |written: Option<u32>, default: u32, room: u32| {
-            written.unwrap_or_else(|| default.min(room))
+        let or = |written: Option<u32>, default: u32, room: u32| match written {
+            // Above its room without that, it is refused (`refusals`).
+            Some(written) if stored == asked => written,
+            asked => asked.unwrap_or(default).min(room),
         };
         let most = crate::settings::MAX_WINDOW;
         Capacities {
@@ -197,13 +202,33 @@ impl Written {
         }
     }
 
+    fn asked_messages(&self, sessions: u32) -> u32 {
+        self.stored_messages.unwrap_or_else(|| {
+            let default = Capacities::DEFAULT.stored_messages;
+            default.max(MESSAGES_PER_SESSION * sessions)
+        })
+    }
+
+    /// The stored messages that the configuration asks for, when the memory
+    /// has room for fewer.
+    #[must_use]
+    pub fn lowered(&self) -> Option<u32> {
+        let run = self.capacities();
+        let asked = self.asked_messages(run.sessions);
+        (run.stored_messages < asked).then_some(asked)
+    }
+
     /// What the start says of them: each under its directive, whether it is
     /// written, or what each client adds to it.
     #[must_use]
     pub fn line(&self) -> String {
         let run = self.capacities();
+        let lowered = self.lowered();
         let of = |directive: &str, written: Option<u32>, value: u32, each: u32| {
             let why = match written {
+                _ if directive == "mqttiumd_max_stored_messages" && lowered.is_some() => {
+                    " (what the memory has room for)".to_owned()
+                }
                 Some(_) => " (written)".to_owned(),
                 None if each != 0 && value == each * run.sessions => {
                     format!(" ({each} per client)")
@@ -452,6 +477,32 @@ mod tests {
         };
         let run = few.capacities();
         assert_eq!((run.stored_messages, run.wills), (800, 100));
+        // The memory has room for fewer: what is written gives way too.
+        let little = Written {
+            in_memory: Some(8_000),
+            wills: Some(100_000),
+            retained_messages: Some(100_000),
+            ..many
+        };
+        let run = little.capacities();
+        assert_eq!(
+            (run.stored_messages, run.wills, run.retained_messages),
+            (8_000, 1_000, 7_000)
+        );
+        assert_eq!(little.lowered(), Some(1_000_000));
+        let line = little.line();
+        assert!(
+            line.contains("mqttiumd_max_stored_messages 8000 (what the memory has room for), "),
+            "{line}"
+        );
+        let enough = Written {
+            in_memory: Some(1_000_000),
+            ..many
+        };
+        assert_eq!(
+            (enough.capacities(), enough.lowered()),
+            (many.capacities(), None)
+        );
         // Few clients keep the defaults.
         let one = Written {
             sessions: Some(1),

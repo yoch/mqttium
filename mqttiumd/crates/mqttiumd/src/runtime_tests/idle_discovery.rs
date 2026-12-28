@@ -168,7 +168,7 @@ fn the_first_expiring_publication_after_an_idle_interval_is_swept_at_its_time() 
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         let path = directory.join("store.sqlite");
         let retained = || {
-            mqttiumd_store_sqlite::SqliteStore::inspect(&path)
+            mqttiumd_store_volatile::LogStore::inspect(&path)
                 .unwrap()
                 .retained
                 .len()
