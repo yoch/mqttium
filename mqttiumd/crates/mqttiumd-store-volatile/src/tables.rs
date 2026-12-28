@@ -1,10 +1,11 @@
 //! O(1) deterministic internal tables for `VolatileStore`.
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use mqttiumd_contract::command::{FrozenRecipe, Recipe};
 use mqttiumd_contract::flat_map::SegmentedMap;
-use mqttiumd_contract::flat_map::shared::{SharedPlaces, View};
+use mqttiumd_contract::flat_map::shared::{SharedPlaces, View, Walk};
 use mqttiumd_contract::ids::{
     LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
@@ -12,6 +13,7 @@ use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{SessionDetachment, SessionExpiry};
+use mqttiumd_store_api::changes::Taken;
 use mqttiumd_store_api::{Decision, ReadError, RouteTarget, SessionRecord, SessionState};
 
 use crate::note_end_visited;
@@ -350,6 +352,11 @@ impl SessionTable {
             opened_by: self.opened_by.clone(),
         }
     }
+
+    /// What changed so far is known (`Walk::Changed`). To call once shared.
+    pub(crate) fn settle(&mut self) {
+        self.entries.settle();
+    }
 }
 
 /// Sessions to read: those of a [`SessionTable`], or of a [`SessionsView`]
@@ -421,9 +428,10 @@ impl SessionsView {
         }
     }
 
-    /// In no order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (SessionId, &VSession)> + '_ {
-        self.entries.iter().map(|(_, (id, row))| (*id, row))
+    /// The rows of the parts that `walk` visits, in no order.
+    pub(crate) fn iter_of(&self, walk: Walk) -> impl Iterator<Item = (SessionId, &VSession)> + '_ {
+        let rows = self.entries.iter_of(walk);
+        rows.map(|(_, (id, row))| (*id, row))
     }
 
     pub(crate) fn record(&self, id: SessionId, row: &VSession) -> SessionRecord {
@@ -825,6 +833,11 @@ impl<V: Clone> OriginOpTable<V> {
             len: self.len(),
         }
     }
+
+    /// What changed so far is known (`Walk::Changed`). To call once shared.
+    pub(crate) fn settle(&mut self) {
+        self.hot.iter_mut().for_each(|owner| owner.ring.settle());
+    }
 }
 
 /// The operations an [`OriginOpTable`] had when it was shared.
@@ -847,6 +860,41 @@ impl<V> OperationsView<V> {
             .map(|(scope, base, ring)| (*scope, *base, &**ring));
         ordered(self.len, hot, &self.cold)
     }
+
+    /// The operations that `changes` want, in order.
+    pub(crate) fn wanted<'a>(
+        &'a self,
+        changes: &'a Taken<OperationId>,
+    ) -> Vec<(OperationId, &'a V)> {
+        let hot = self
+            .hot
+            .iter()
+            .flat_map(|((incarnation, epoch, owner), base, ring)| {
+                ring.iter_of(Walk::Changed).map(move |(place, value)| {
+                    let sequence = OperationSeq::new(base + place as u64);
+                    (
+                        OperationId::new(*incarnation, *epoch, *owner, sequence),
+                        value,
+                    )
+                })
+            });
+        let hot = hot.filter(|(id, _)| changes.wants(id));
+        let cold = wanted_rows(Some(changes), &self.cold).map(|(id, value)| (*id, value));
+        let mut rows: Vec<_> = hot.chain(cold).collect();
+        rows.sort_unstable_by_key(|(id, _)| *id);
+        rows
+    }
+}
+
+/// The rows of `map` that the changes want, in order: all without changes.
+pub(crate) fn wanted_rows<'a, K: Ord + Clone, V>(
+    changes: Option<&'a Taken<K>>,
+    map: &'a OrderedMap<K, V>,
+) -> impl Iterator<Item = (&'a K, &'a V)> {
+    let noted = changes.map(|changes| changes.noted().iter());
+    let noted = (noted.into_iter().flatten()).filter_map(|key| map.get_key_value(key));
+    // Those past the mark come after those noted.
+    noted.chain(map.from(changes.map_or(Bound::Unbounded, Taken::past)))
 }
 
 /// Helper to check whether a recipe is an open-will lifecycle command.

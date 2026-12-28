@@ -654,3 +654,96 @@ fn places_in_a_row_are_copied_once_and_used_again() {
     assert!(places.parts.len() <= 5);
     assert_eq!(view.iter().count(), 200);
 }
+
+/// A walk of what changed visits every row that came or changed since the last
+/// settling, whatever moved between the parts, and few others.
+#[test]
+fn a_walk_of_what_changed_misses_no_row() {
+    let mut random = random(7);
+    let mut map = Deliveries::<u64>::new();
+    let mut places = SharedPlaces::<u64>::new();
+    let mut touched = BTreeSet::new();
+    let mut placed = BTreeSet::new();
+    // The number of the first place, which moves as those before it go.
+    let mut first = 0;
+    let mut next = 1;
+    for turn in 0..60_000u64 {
+        // The rows that stay grow in number, then all go.
+        let grows = turn < 40_000;
+        if random() % 4 < if grows { 3 } else { 1 } {
+            let epoch = 1 + turn / 20_000;
+            let id = delivery(epoch, 1, next, (random() % 3) as u32);
+            next += 1;
+            map.insert(id, turn);
+            touched.insert(id);
+        } else {
+            let from = delivery(random() % 4, 1, random() % next, 0);
+            let some = map.iter().nth(random() as usize % 64).map(|(id, _)| id);
+            for id in [Some(from), some].into_iter().flatten() {
+                if random().is_multiple_of(2) {
+                    map.remove(&id);
+                } else if let Some(row) = map.get_mut(&id) {
+                    *row = turn;
+                    touched.insert(id);
+                }
+            }
+        }
+        places.push(Some(turn));
+        placed.insert(first + places.len() - 1);
+        let at = random() as usize % places.len();
+        if random().is_multiple_of(3) {
+            places.clear(at);
+        } else if let Some(row) = places.get_mut(at) {
+            *row = turn;
+            placed.insert(first + at);
+        }
+        if places.len() > 1_000 {
+            places.clear(0);
+            first += places.trim();
+        }
+        if !random().is_multiple_of(500) {
+            continue;
+        }
+        // A share that settles nothing hides nothing from the next.
+        drop((map.share(), places.share()));
+        let (view, view_of_places) = (map.share(), places.share());
+        map.settle();
+        places.settle();
+        let walked: BTreeSet<_> = view.iter_of(Walk::Changed).map(|(id, _)| id).collect();
+        touched.retain(|id| map.contains_key(id));
+        assert!(touched.is_subset(&walked));
+        let walked = view_of_places.iter_of(Walk::Changed);
+        let walked: BTreeMap<_, _> = walked.map(|(at, row)| (first + at, *row)).collect();
+        placed.retain(|at| {
+            at.checked_sub(first)
+                .is_some_and(|at| places.get(at).is_some())
+        });
+        assert!(
+            placed
+                .iter()
+                .all(|at| walked.get(at) == places.get(at - first))
+        );
+        touched.clear();
+        placed.clear();
+        let after = (map.share(), places.share());
+        assert_eq!(after.0.iter_of(Walk::Changed).count(), 0);
+        assert_eq!(after.1.iter_of(Walk::Changed).count(), 0);
+    }
+}
+
+/// A large map in which few rows changed is not walked.
+#[test]
+fn a_walk_of_what_changed_visits_few_rows_of_a_large_map() {
+    let mut map = Deliveries::<u64>::new();
+    for number in 0..100_000 {
+        map.insert(delivery(1, 1, number, 0), number);
+    }
+    drop(map.share());
+    map.settle();
+    for number in 100_000..101_000 {
+        map.insert(delivery(1, 1, number, 0), number);
+    }
+    *map.get_mut(&delivery(1, 1, 5, 0)).expect("a row") = 0;
+    let walked = map.share().iter_of(Walk::Changed).count();
+    assert!((1_001..40_000).contains(&walked), "{walked} rows");
+}

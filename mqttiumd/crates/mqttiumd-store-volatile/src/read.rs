@@ -7,6 +7,7 @@ use std::ops::Bound;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes};
 use mqttiumd_contract::command::EpochLedger;
 use mqttiumd_contract::effects::RecoveredFact;
+use mqttiumd_contract::flat_map::shared::Walk;
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PublicationId, Revision, SessionId,
 };
@@ -275,7 +276,7 @@ pub(crate) fn validate_retained(
 /// What the first page of a recovery refuses.
 pub(crate) fn check_inventory_bound(tables: &StateTables<'_>) -> Result<(), ReadError> {
     let mut held = Held::default();
-    deliveries(tables.messages).try_for_each(|(id, message, delivery)| {
+    deliveries(tables.messages, Walk::All).try_for_each(|(id, message, delivery)| {
         held.obligations += 1;
         if delivery.packet_id.is_some() {
             held.claims += 1;
@@ -658,7 +659,7 @@ pub(crate) fn work_page(
     if !store.validated {
         check_inventory_bound(tables)?;
         let place = store.sessions.place(&session);
-        for (id, message, delivery) in deliveries(&store.messages) {
+        for (id, message, delivery) in deliveries(&store.messages, Walk::All) {
             if Some(delivery.target) == place {
                 check_delivery(id.publication, message, delivery)?;
             }
@@ -947,7 +948,7 @@ impl RecoveryRows {
         let room = store.sessions.len()
             + store.streams.len()
             + store.inbound.len()
-            + deliveries(&store.messages).count()
+            + deliveries(&store.messages, Walk::All).count()
             + store.receipt_frontiers.len()
             + store.operations.len()
             + store.fences.len();
@@ -971,7 +972,7 @@ impl RecoveryRows {
                 .keys()
                 .map(|(session, packet)| RowKey::Inbound(*session, *packet)),
         );
-        rows.extend(deliveries(&store.messages).map(|(id, ..)| RowKey::Outbound(id)));
+        rows.extend(deliveries(&store.messages, Walk::All).map(|(id, ..)| RowKey::Outbound(id)));
         rows.extend(
             store
                 .receipt_frontiers
@@ -1271,7 +1272,7 @@ pub(crate) fn build_snapshot(
         add_content(id, shared.held(), &mut meter)?;
     }
     let (mut obligations, mut outbound) = (BTreeMap::new(), BTreeMap::new());
-    for (id, message, delivery) in deliveries(&store.messages) {
+    for (id, message, delivery) in deliveries(&store.messages, Walk::All) {
         meter.field(32, 32)?;
         meter.step(208)?;
         let session = store.sessions.at(delivery.target);

@@ -83,7 +83,7 @@ fn rotation(
     let mut tables = [table(0, 1), table(1, 2)];
     let view = Arc::new(tables.each_mut().map(Part::share));
     for table in &mut tables {
-        if let Part::Shared(_, how) = table {
+        if let Part::Shared(_, how, _) = table {
             *how = copy;
         }
     }

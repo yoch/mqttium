@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
-use mqttiumd_contract::flat_map::shared::View;
+use mqttiumd_contract::flat_map::shared::{View, Walk};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
 };
@@ -28,7 +28,7 @@ use mqttiumd_store_sqlite::{ChangedRows, OpenError, StaleRow, StateMeta, StateRo
 use crate::changes::StateChanges;
 use crate::messages::{Claims, Delivery, Message, Messages, SharedContents, contents, deliveries};
 use crate::read::{self, StateTables};
-use crate::tables::{OperationsView, RouteTargets, SessionsView};
+use crate::tables::{OperationsView, RouteTargets, SessionsView, wanted_rows};
 use crate::{VOperation, VolatileStore};
 
 /// The tables of a store at one revision, to read.
@@ -55,10 +55,19 @@ impl VolatileStore {
     /// from it.
     pub(crate) fn share_for_file(&mut self) -> StateView {
         let changes = self.take_changes();
-        StateView {
-            changes,
-            ..self.share_state()
-        }
+        let state = self.share_state();
+        self.settle();
+        StateView { changes, ..state }
+    }
+
+    /// What the parts of the tables hold is what the file is given: only those
+    /// that change from now on are walked for the next checkpoint. To call once
+    /// the state is shared.
+    pub(crate) fn settle(&mut self) {
+        self.sessions.unwritten().settle();
+        self.operations.unwritten().settle();
+        self.messages.unwritten().settle();
+        self.shared.settle();
     }
 
     /// The state as it is now. No message, session or receipt is copied (the
@@ -153,6 +162,36 @@ impl StateView {
         })
     }
 
+    /// Whether the parts that changed have every row that the file lacks.
+    pub(crate) fn walks_every_change(&self) -> bool {
+        let Some(changes) = &self.changes else {
+            return true;
+        };
+        let rows = |walk| {
+            let sessions = self.sessions.iter_of(walk);
+            let messages = self.messages.iter_of(walk);
+            let contents = contents(&self.messages, &self.shared, walk);
+            let copies = deliveries(&self.messages, walk);
+            let operations = match walk {
+                Walk::All => self.operations.iter_ordered(),
+                Walk::Changed => self.operations.wanted(&changes.operations),
+            };
+            let operations = operations.iter();
+            [
+                (sessions.filter(|(id, _)| changes.sessions.wants(id))).count(),
+                (messages.filter(|(id, _)| changes.publications.wants(id))).count(),
+                (contents.filter(|(_, held)| held.number > changes.since)).count(),
+                (copies.filter(|(id, _, copy)| {
+                    changes.obligations.wants(id)
+                        || copy.packet_id.is_some() && changes.claims.wants(id)
+                }))
+                .count(),
+                (operations.filter(|(id, _)| changes.operations.wants(id))).count(),
+            ]
+        };
+        rows(Walk::All) == rows(Walk::Changed)
+    }
+
     /// Whether the file lacked the message `id`.
     pub(crate) fn lacked(&self, id: &PublicationId) -> bool {
         let changes = self.changes.as_ref().expect("a state shared for its file");
@@ -191,6 +230,11 @@ impl<S: Deref<Target = StateView>> Rows<S> {
     fn changes(&self) -> Option<&StateChanges> {
         self.state.changes.as_ref().filter(|_| self.lacking)
     }
+
+    /// The parts of the tables where the rows to give are.
+    fn walk(&self) -> Walk {
+        self.changes().map_or(Walk::All, |_| Walk::Changed)
+    }
 }
 
 /// Whether a row is one to write: any, or one that the changes want.
@@ -206,7 +250,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
     fn sessions(&self, mut write: impl FnMut(SessionId, &SessionRecord) -> Written) -> Written {
         let changes = self.changes().map(|changes| &changes.sessions);
         let sessions = &self.state.sessions;
-        let mut rows: Vec<_> = (sessions.iter())
+        let mut rows: Vec<_> = (sessions.iter_of(self.walk()))
             .filter(|(id, _)| wanted(changes, id))
             .collect();
         rows.sort_unstable_by_key(|(id, _)| *id);
@@ -215,19 +259,17 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
 
     fn wills(&self, mut write: impl FnMut(OperationId, &WillIntent) -> Written) -> Written {
         let changes = self.changes().map(|changes| &changes.wills);
-        (self.state.wills.iter())
-            .filter(|(id, _)| wanted(changes, id))
-            .try_for_each(|(id, intent)| write(*id, intent))
+        let mut rows = wanted_rows(changes, &self.state.wills);
+        rows.try_for_each(|(id, intent)| write(*id, intent))
     }
 
     fn routes(&self, mut write: impl FnMut(&[u8], usize, &RouteTarget) -> Written) -> Written {
         let changes = self.changes().map(|changes| &changes.routes);
-        (self.state.routes.iter())
-            .filter(|(topic, _)| wanted(changes, topic))
-            .try_for_each(|(topic, targets)| {
-                let topic = topic.as_slice();
-                (targets.iter().enumerate()).try_for_each(|(at, target)| write(topic, at, target))
-            })
+        let mut rows = wanted_rows(changes, &self.state.routes);
+        rows.try_for_each(|(topic, targets)| {
+            let topic = topic.as_slice();
+            (targets.iter().enumerate()).try_for_each(|(at, target)| write(topic, at, target))
+        })
     }
 
     fn operations(
@@ -235,9 +277,12 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         mut write: impl FnMut(OperationId, &OperationRecord) -> Written,
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.operations);
-        let rows = self.state.operations.iter_ordered().into_iter();
-        let mut rows = rows.filter(|(id, _)| wanted(changes, id));
-        rows.try_for_each(|(id, row)| {
+        let operations = &self.state.operations;
+        let rows = match changes {
+            Some(changes) => operations.wanted(changes),
+            None => operations.iter_ordered(),
+        };
+        rows.into_iter().try_for_each(|(id, row)| {
             let record = OperationRecord {
                 recipe: row.recipe.to_canonical_vec(),
                 decision: row.decision,
@@ -248,8 +293,8 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
 
     fn fences(&self, write: impl FnMut(OperationId) -> Written) -> Written {
         let changes = self.changes().map(|changes| &changes.fences);
-        let ids = self.state.fences.keys().copied();
-        ids.filter(|id| wanted(changes, id)).try_for_each(write)
+        let rows = wanted_rows(changes, &self.state.fences);
+        rows.map(|(id, ())| *id).try_for_each(write)
     }
 
     fn receipt_frontiers(&self, write: impl FnMut(&ReceiptClosure) -> Written) -> Written {
@@ -262,7 +307,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.publications);
         let state = &*self.state;
-        let messages = state.messages.iter();
+        let messages = state.messages.iter_of(self.walk());
         let mut rows: Vec<_> = messages.filter(|(id, _)| wanted(changes, id)).collect();
         rows.sort_unstable_by_key(|(id, _)| *id);
         rows.into_iter().try_for_each(|(id, row)| {
@@ -296,7 +341,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         // One that the file holds never changes but in the count of those
         // that hold it (`counted`).
         let since = self.since();
-        let mut rows: Vec<_> = contents(&self.state.messages, &self.state.shared)
+        let mut rows: Vec<_> = contents(&self.state.messages, &self.state.shared, self.walk())
             .filter(|(_, held)| held.number > since)
             .collect();
         rows.sort_unstable_by_key(|(_, held)| held.number);
@@ -327,9 +372,8 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         mut write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.streams);
-        (self.state.streams.iter())
-            .filter(|(key, _)| wanted(changes, key))
-            .try_for_each(|((session, filter), stream)| write(*session, filter.as_slice(), stream))
+        let mut rows = wanted_rows(changes, &self.state.streams);
+        rows.try_for_each(|((session, filter), stream)| write(*session, filter.as_slice(), stream))
     }
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
@@ -350,9 +394,8 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         mut write: impl FnMut(SessionId, InboundPacketId, &InboundRecord) -> Written,
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.inbound);
-        (self.state.inbound.iter())
-            .filter(|(key, _)| wanted(changes, key))
-            .try_for_each(|((session, packet), record)| write(*session, *packet, record))
+        let mut rows = wanted_rows(changes, &self.state.inbound);
+        rows.try_for_each(|((session, packet), record)| write(*session, *packet, record))
     }
 }
 
@@ -425,7 +468,7 @@ impl<S: Deref<Target = StateView>> Rows<S> {
         &self,
         changes: Option<&Taken<DeliveryId>>,
     ) -> Vec<(DeliveryId, &Message, &Delivery)> {
-        let mut rows: Vec<_> = deliveries(&self.state.messages)
+        let mut rows: Vec<_> = deliveries(&self.state.messages, self.walk())
             .filter(|(id, ..)| wanted(changes, id))
             .collect();
         rows.sort_unstable_by_key(|(id, ..)| *id);

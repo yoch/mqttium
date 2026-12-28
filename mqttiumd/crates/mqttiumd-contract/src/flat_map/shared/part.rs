@@ -12,8 +12,8 @@ use super::Arc;
 pub enum Part<T> {
     Own(T),
     /// With the way to copy it, so that a map asks nothing of its entries
-    /// before it shares them.
-    Shared(Arc<T>, fn(&T) -> T),
+    /// before it shares them, and whether it changed since [`Part::settle`].
+    Shared(Arc<T>, fn(&T) -> T, bool),
 }
 
 impl<T: Default> Part<T> {
@@ -22,12 +22,31 @@ impl<T: Default> Part<T> {
     where
         T: Clone,
     {
-        let shared = match mem::replace(self, Self::Own(T::default())) {
-            Self::Own(part) => Arc::new(part),
-            Self::Shared(part, _) => part,
+        let (shared, changed) = match mem::replace(self, Self::Own(T::default())) {
+            Self::Own(part) => (Arc::new(part), true),
+            Self::Shared(part, _, changed) => (part, changed),
         };
-        *self = Self::Shared(Arc::clone(&shared), T::clone);
-        Self::Shared(shared, T::clone)
+        *self = Self::Shared(Arc::clone(&shared), T::clone, changed);
+        Self::Shared(shared, T::clone, changed)
+    }
+
+    /// What changed so far is known: only what changes from now on is
+    /// [`changed`](Self::changed). For a part that was just shared.
+    pub fn settle(&mut self) {
+        if let Self::Shared(_, _, changed) = self {
+            *changed = false;
+        }
+    }
+
+    /// Whether a row of it may have changed since the last
+    /// [`settle`](Self::settle).
+    #[inline]
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        match self {
+            Self::Own(_) => true,
+            Self::Shared(_, _, changed) => *changed,
+        }
     }
 
     #[inline]
@@ -39,7 +58,7 @@ impl<T: Default> Part<T> {
     pub fn read(&self) -> &T {
         match self {
             Self::Own(part) => part,
-            Self::Shared(part, _) => part,
+            Self::Shared(part, ..) => part,
         }
     }
 
@@ -67,7 +86,7 @@ impl<T: Default> Part<T> {
     pub fn into_inner(self) -> T {
         match self {
             Self::Own(part) => part,
-            Self::Shared(part, copy) => Arc::try_unwrap(part).unwrap_or_else(|part| copy(&part)),
+            Self::Shared(part, copy, _) => Arc::try_unwrap(part).unwrap_or_else(|part| copy(&part)),
         }
     }
 }

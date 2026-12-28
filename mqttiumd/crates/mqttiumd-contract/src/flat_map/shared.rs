@@ -31,6 +31,22 @@ use table::Table;
 
 const BLOCK_PLACES: usize = 64;
 
+/// The parts of a map to visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Walk {
+    All,
+    /// Those that may have a row that came or changed since the map was last
+    /// settled (`settle`), with the other rows they have.
+    Changed,
+}
+
+impl Walk {
+    #[inline]
+    fn visits<T: Default>(self, part: &Part<T>) -> bool {
+        self == Self::All || part.changed()
+    }
+}
+
 /// A key, the block it is in, and which of its 64 places it has there.
 pub trait BlockKey: FlatKey {
     fn place(self) -> (u64, usize);
@@ -255,7 +271,18 @@ impl<K: BlockKey, V> SharedMap<K, V> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
-        self.tables.iter().flat_map(|table| table.read().iter())
+        self.iter_of(Walk::All)
+    }
+
+    /// The rows of the parts that `walk` visits.
+    pub fn iter_of(&self, walk: Walk) -> impl Iterator<Item = (&K, &V)> + '_ {
+        let tables = self.tables.iter().filter(move |table| walk.visits(table));
+        tables.flat_map(|table| table.read().iter())
+    }
+
+    /// What changed so far is known ([`Walk::Changed`]). To call once shared.
+    pub fn settle(&mut self) {
+        self.tables.iter_mut().for_each(Part::settle);
     }
 
     pub fn into_entries(self) -> impl Iterator<Item = (K, V)> {
@@ -459,10 +486,21 @@ impl<K: BlockKey, V> SharedSeqMap<K, V> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
-        let rows = |block| Part::<Block<K, V>>::read(block).places.iter().flatten();
-        (self.ring.iter().flat_map(rows))
+        self.iter_of(Walk::All)
+    }
+
+    /// The rows of the parts that `walk` visits.
+    pub fn iter_of(&self, walk: Walk) -> impl Iterator<Item = (&K, &V)> + '_ {
+        let ring = self.ring.iter().filter(move |block| walk.visits(block));
+        (ring.flat_map(|block| block.read().places.iter().flatten()))
             .map(|(key, value)| (key, value))
-            .chain(self.behind.iter())
+            .chain(self.behind.iter_of(walk))
+    }
+
+    /// What changed so far is known ([`Walk::Changed`]). To call once shared.
+    pub fn settle(&mut self) {
+        self.ring.iter_mut().for_each(Part::settle);
+        self.behind.settle();
     }
 
     pub fn into_entries(self) -> impl Iterator<Item = (K, V)> {
@@ -623,10 +661,20 @@ where
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
-        self.scopes.iter().flat_map(|(scope, rows)| {
-            rows.iter()
+        self.iter_of(Walk::All)
+    }
+
+    /// The rows of the parts that `walk` visits.
+    pub fn iter_of(&self, walk: Walk) -> impl Iterator<Item = (K, &V)> + '_ {
+        self.scopes.iter().flat_map(move |(scope, rows)| {
+            rows.iter_of(walk)
                 .map(|(local, value)| (K::from_parts(*scope, *local), value))
         })
+    }
+
+    /// What changed so far is known ([`Walk::Changed`]). To call once shared.
+    pub fn settle(&mut self) {
+        self.scopes.iter_mut().for_each(|(_, rows)| rows.settle());
     }
 
     pub fn into_entries(self) -> impl Iterator<Item = (K, V)> {

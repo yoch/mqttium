@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
+use mqttiumd_contract::flat_map::shared::Walk;
 use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_store_api::changes::{Changes, Taken};
@@ -119,7 +120,8 @@ impl VolatileStore {
     /// The state is the one that the file holds: what changes from now on is
     /// what the file lacks.
     pub(crate) fn follow_file(&mut self) -> Result<(), OpenError> {
-        let numbers = contents(&self.messages, &self.shared).map(|(_, held)| held.number);
+        let numbers =
+            contents(&self.messages, &self.shared, Walk::All).map(|(_, held)| held.number);
         let greatest = numbers.max();
         // A content stored from now on has a greater number.
         if greatest.is_some_and(|number| number > self.revision) {
@@ -140,10 +142,12 @@ impl VolatileStore {
         self.fences.follow(greatest);
         let greatest = self.messages.iter().map(|(id, _)| id).max();
         self.messages.follow(greatest);
-        let greatest = deliveries(&self.messages).map(|(id, ..)| id).max();
+        let greatest = deliveries(&self.messages, Walk::All)
+            .map(|(id, ..)| id)
+            .max();
         self.obligations_by_target.follow(greatest);
-        let claimed =
-            deliveries(&self.messages).filter(|(.., delivery)| delivery.packet_id.is_some());
+        let claimed = deliveries(&self.messages, Walk::All)
+            .filter(|(.., delivery)| delivery.packet_id.is_some());
         let greatest = claimed.map(|(id, ..)| id).max();
         self.claims.follow(greatest);
         let greatest = self.inbound.keys().max().copied();
@@ -153,6 +157,8 @@ impl VolatileStore {
             SharedBytes::copy_from(topic, topic.len()).expect("a topic fits its own length")
         });
         self.retained.follow(greatest);
+        drop(self.share_state());
+        self.settle();
         Ok(())
     }
 

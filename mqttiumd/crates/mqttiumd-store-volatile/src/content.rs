@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use mqttiumd_contract::flat_map::shared::Walk;
 use mqttiumd_contract::ids::{PayloadId, PublicationId};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_store_api::ReadError;
@@ -34,7 +35,7 @@ impl StateView {
     /// The messages that the file lacked of this state. Each content that it
     /// lacked is that of one of them.
     pub(crate) fn brought(&self) -> Vec<PublicationId> {
-        let ids = self.messages.iter().map(|(id, _)| id);
+        let ids = self.messages.iter_of(Walk::Changed).map(|(id, _)| id);
         ids.filter(|id| self.lacked(id)).collect()
     }
 }
@@ -102,8 +103,8 @@ impl VolatileStore {
     /// topic and properties are in memory.
     #[cfg(feature = "log-write-points")]
     pub(crate) fn held_and_filed(&self) -> (usize, usize, usize) {
-        let (held, filed): (Vec<_>, Vec<_>) =
-            contents(&self.messages, &self.shared).partition(|(_, held)| held.bytes.is_some());
+        let (held, filed): (Vec<_>, Vec<_>) = contents(&self.messages, &self.shared, Walk::All)
+            .partition(|(_, held)| held.bytes.is_some());
         let whole = self.messages.iter().filter(|(_, row)| row.rest().is_some());
         (held.len(), filed.len(), whole.count())
     }

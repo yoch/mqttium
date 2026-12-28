@@ -40,6 +40,7 @@ use mqttiumd_contract::command::{
     FinishDelivery, FrozenRecipe, LedgerOpening, OpenEpoch, Recipe, ReleaseInbound,
 };
 use mqttiumd_contract::effects::InboundPhase;
+use mqttiumd_contract::flat_map::shared::Walk;
 use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, LogicalOwnerId, OperationId, OperationSeq, OutboundPacketId,
@@ -841,7 +842,7 @@ impl VolatileStore {
         }
         // No content is without a message, nor in two that do not share it.
         let (mut payloads, mut payload_bytes) = (0, 0);
-        for (_, content) in contents(&messages, &shared) {
+        for (_, content) in contents(&messages, &shared, Walk::All) {
             payloads += 1;
             payload_bytes += u64::from(content.length);
         }

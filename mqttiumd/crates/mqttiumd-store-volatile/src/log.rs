@@ -930,6 +930,7 @@ impl StateAt {
     ) -> Result<Vec<PublicationId>, OpenError> {
         state.check().map_err(OpenError::Read)?;
         let changed = state.lacking().ok_or(OpenError::Corrupt)?;
+        debug_assert!(state.walks_every_change(), "a change in no part that did");
         let policy = self.policy.as_deref();
         let mut file = StateFile::open(&self.path, policy, &self.lease, self.journal())?;
         if !names(&self.path, self.id) {

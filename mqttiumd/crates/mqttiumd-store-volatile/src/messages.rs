@@ -6,7 +6,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use mqttiumd_contract::command::DeliveryCause;
-use mqttiumd_contract::flat_map::shared::ScopedSharedMap;
+use mqttiumd_contract::flat_map::shared::{ScopedSharedMap, Walk};
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, OperationSeq, OutboundPacketId, PayloadId, PayloadSeq, PublicationId,
     Revision, SessionId,
@@ -556,26 +556,29 @@ impl Message {
     }
 }
 
-/// The live deliveries of `messages`.
+/// The live deliveries of the messages in the parts that `walk` visits.
 pub(crate) fn deliveries(
     messages: &Messages,
+    walk: Walk,
 ) -> impl Iterator<Item = (DeliveryId, &Message, &Delivery)> + '_ {
-    messages.iter().flat_map(|(publication, message)| {
+    messages.iter_of(walk).flat_map(|(publication, message)| {
         (message.deliveries_after(None))
             .map(move |(index, delivery)| (DeliveryId { publication, index }, message, delivery))
     })
 }
 
-/// Every content, with its identity where the memory has it.
+/// The contents in the parts that `walk` visits, with their identity where the
+/// memory has it.
 pub(crate) fn contents<'a>(
     messages: &'a Messages,
     shared: &'a SharedContents,
+    walk: Walk,
 ) -> impl Iterator<Item = (Option<PayloadId>, HeldContent<'a>)> + 'a {
-    let own = messages.iter().filter_map(|(id, message)| {
+    let own = messages.iter_of(walk).filter_map(|(id, message)| {
         let payload = message.rest().map(|rest| rest.payload(id));
         Some((payload, message.own_content()?))
     });
-    own.chain(shared.iter().map(|(id, row)| (Some(id), row.held())))
+    own.chain(shared.iter_of(walk).map(|(id, row)| (Some(id), row.held())))
 }
 
 #[cfg(test)]

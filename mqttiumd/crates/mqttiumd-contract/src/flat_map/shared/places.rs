@@ -3,8 +3,8 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use super::View;
 use super::part::Part;
+use super::{View, Walk};
 
 /// The places of a part. Every part but the last has them all.
 const PLACES: usize = 64;
@@ -136,9 +136,22 @@ impl<V> SharedPlaces<V> {
 
     /// Each row with its place.
     pub fn iter(&self) -> impl Iterator<Item = (usize, &V)> + '_ {
-        let places = self.parts.iter().flat_map(|part| part.read());
-        (places.skip(self.gone).enumerate())
-            .filter_map(|(place, row)| row.as_ref().map(|row| (place, row)))
+        self.iter_of(Walk::All)
+    }
+
+    /// The rows of the parts that `walk` visits, each with its place.
+    pub fn iter_of(&self, walk: Walk) -> impl Iterator<Item = (usize, &V)> + '_ {
+        let parts = (0usize..).step_by(PLACES).zip(&self.parts);
+        parts
+            .filter(move |(_, part)| walk.visits(part))
+            .flat_map(|(first, part)| (first..).zip(part.read()))
+            // An empty place is one that is gone too.
+            .filter_map(|(at, row)| Some((at.checked_sub(self.gone)?, row.as_ref()?)))
+    }
+
+    /// What changed so far is known ([`Walk::Changed`]). To call once shared.
+    pub fn settle(&mut self) {
+        self.parts.iter_mut().for_each(Part::settle);
     }
 
     /// The same rows, to read only. This one copies a part when it first

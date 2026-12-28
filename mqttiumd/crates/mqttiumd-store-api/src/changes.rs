@@ -8,6 +8,7 @@
 //! or before it is noted by its key.
 
 use std::collections::BTreeSet;
+use std::ops::Bound;
 
 /// A set of keys. The proof brings its own: a solver cannot follow a tree.
 pub trait Keys<K>: Default {
@@ -96,6 +97,11 @@ impl<K: Ord, N: Keys<K>> Taken<K, N> {
     #[must_use]
     pub fn is_past(&self, key: &K) -> bool {
         self.mark.as_ref() < Some(key)
+    }
+
+    /// Where the rows start that the file never had.
+    pub fn past(&self) -> Bound<&K> {
+        self.mark.as_ref().map_or(Bound::Unbounded, Bound::Excluded)
     }
 
     /// Whether the file lacks the row `key` of the table, or has an older one.

@@ -11,6 +11,7 @@ use super::*;
 use crate::messages::deliveries;
 use mqttiumd_contract::access::AccessCheck;
 use mqttiumd_contract::capacity::BoundedVec;
+use mqttiumd_contract::flat_map::shared::Walk;
 use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, QueuedCount};
 
 /// What one page selected: the deliveries to end, and where the next page
@@ -125,7 +126,7 @@ impl VolatileStore {
             entry.messages += u64::from(!qos0);
             entry.qos0 |= qos0;
         };
-        for (.., delivery) in deliveries(&self.messages) {
+        for (.., delivery) in deliveries(&self.messages, Walk::All) {
             if let Some((target, _)) = self.sessions.at(delivery.target) {
                 visit(*target, delivery.stage == Stage::AtMostOnce);
             }

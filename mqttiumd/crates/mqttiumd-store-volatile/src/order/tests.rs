@@ -9,6 +9,7 @@ use mqttiumd_contract::command::{
     ClaimDelivery, ClaimedPublication, Command, DeliveryCause, FinishDelivery, FrozenRecipe,
     InlineClaim, Recipe,
 };
+use mqttiumd_contract::flat_map::shared::Walk;
 use mqttiumd_contract::ids::{
     OperationId, OutboundPacketId, PayloadId, PayloadSeq, Revision, SessionId,
 };
@@ -384,7 +385,7 @@ impl Run {
 
 /// The order is that of the messages, and each has its deliveries in order.
 fn check_order(store: &VolatileStore) {
-    let live: BTreeSet<_> = deliveries(&store.messages).map(|(id, ..)| id).collect();
+    let live: BTreeSet<_> = deliveries(&store.messages, Walk::All).map(|(id, ..)| id).collect();
     let publications: BTreeSet<_> = store.messages.iter().map(|(id, _)| id).collect();
     assert!(store.publication_order.from(None).eq(publications));
     let ordered = store.deliveries_after(None).map(|(id, ..)| id);
@@ -404,7 +405,7 @@ fn purge_by_definition(
     after: Option<DeliveryId>,
     limit: usize,
 ) -> (Vec<DeliveryId>, Option<DeliveryId>) {
-    let mut keys: Vec<_> = deliveries(&store.messages)
+    let mut keys: Vec<_> = deliveries(&store.messages, Walk::All)
         .map(|(id, ..)| id)
         .filter(|delivery| after.is_none_or(|after| *delivery > after))
         .collect();
@@ -490,7 +491,7 @@ fn sweep_by_definition(
         retained += (store.retained.values())
             .filter(|value| value.publication == id)
             .count() as u32;
-        let (sent, waiting): (Vec<_>, Vec<_>) = deliveries(&store.messages)
+        let (sent, waiting): (Vec<_>, Vec<_>) = deliveries(&store.messages, Walk::All)
             .map(|(id, ..)| id)
             .filter(|delivery| delivery.publication == id)
             .partition(|delivery| is_claimed(store, delivery));
@@ -622,7 +623,7 @@ fn a_sweep_page_of_a_large_state_walks_its_own_publications() {
 fn the_first_page_of_a_long_queue_walks_its_own_deliveries() {
     for waiting in [20, 10_000] {
         let store = large(waiting);
-        let (.., row) = deliveries(&store.messages).next().expect("one");
+        let (.., row) = deliveries(&store.messages, Walk::All).next().expect("one");
         let (target, _) = *store.sessions.at(row.target).expect("its session");
         let (walked, page) = steps(|| store.read_work(target, None, 8).unwrap());
         assert_eq!(page.items.as_slice().len(), 8);
