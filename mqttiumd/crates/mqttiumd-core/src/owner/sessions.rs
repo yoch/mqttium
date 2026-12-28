@@ -4516,8 +4516,8 @@ mod tests {
     /// group commit was durable while both answers were lost
     /// (`PendingOrUnknown`, a logged commit whose call failed). The owner
     /// knows nothing yet and keeps both flights; each is resolved by its
-    /// own `ResolveAndFence`, answered from its receipt as the SQLite store
-    /// answers it (`a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts`):
+    /// own `ResolveAndFence`, answered from its receipt as the store answers
+    /// it (`openings_are_decided_once` of `mqttiumd-store-volatile`):
     /// the fresh open refused at capacity, the resume committed. The owner
     /// then holds what the store holds, in either order of resolution.
     #[test]

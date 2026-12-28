@@ -1,11 +1,19 @@
-//! Bounded durable Will intentions; the installing Open is their causal identity.
-use super::*;
-use mqttiumd_contract::admission::WillMessage;
-use mqttiumd_contract::session::{SessionAction, SessionChange, SessionLifecycle};
+//! The rows of the Wills. The operation that opened its session is the identity
+//! of each.
+
+use rusqlite::Connection;
+
+use mqttiumd_contract::ids::{OperationId, SessionId};
+use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::will::{
     MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillSpec, WillState,
 };
-use mqttiumd_store_api::WillPage;
+use mqttiumd_store_api::{OpenReceipts, ReadBudget, ReadError};
+
+use crate::codec::Corrupt;
+use crate::error::Fault;
+use crate::meta::Meta;
+use crate::{Written, reader, sessions};
 
 fn state(raw: i64) -> Result<WillState, Fault> {
     match raw {
@@ -14,6 +22,7 @@ fn state(raw: i64) -> Result<WillState, Fault> {
         _ => Err(Fault::Corrupt),
     }
 }
+
 fn retain(raw: i64) -> Result<bool, Fault> {
     match raw {
         0 => Ok(false),
@@ -21,12 +30,14 @@ fn retain(raw: i64) -> Result<bool, Fault> {
         _ => Err(Fault::Corrupt),
     }
 }
+
 fn qos(raw: i64) -> Result<Qos, Fault> {
     u8::try_from(raw)
         .ok()
         .and_then(Qos::from_wire)
         .ok_or(Fault::Corrupt)
 }
+
 fn metadata(
     conn: &Connection,
     row: &rusqlite::Row<'_>,
@@ -86,6 +97,7 @@ fn metadata(
         .ok_or(ReadError::LimitExceeded)?;
     Ok((id, session, state, retain, bytes))
 }
+
 fn build(
     conn: &Connection,
     row: &rusqlite::Row<'_>,
@@ -125,31 +137,19 @@ fn build(
         },
     })
 }
-/// The columns `metadata` and `build` read, for the rows a query names.
-macro_rules! select {
-    ($rows:literal) => {
-        concat!(
-            "SELECT id,session,state,client_id,topic,payload,retain,qos,owner FROM wills ",
-            $rows
-        )
-    };
-}
-/// The pending ones after an identity, by the index that holds no other: the
-/// armed ones, one for each connected client at most, are not walked.
-const PENDING: &str =
-    select!("INDEXED BY wills_pending WHERE state=2 AND id>?1 ORDER BY id LIMIT ?2");
-/// The Will of one client, by its index.
-const OF_CLIENT: &str = select!("WHERE client_id=?1");
 
 /// Gives each Will to `take`, in the order of their identities.
-pub(super) fn each(
+pub(crate) fn each(
     conn: &Connection,
     meta: &Meta,
     budget: ReadBudget,
     mut take: impl FnMut(OperationId, &WillIntent) -> Written,
 ) -> Written {
     let mut statement = conn
-        .prepare_cached(select!("ORDER BY id"))
+        .prepare(
+            "SELECT id,session,state,client_id,topic,payload,retain,qos,owner \
+             FROM wills ORDER BY id",
+        )
         .map_err(Fault::from)?;
     let mut rows = statement.query([]).map_err(Fault::from)?;
     let mut meter = reader::Meter::new(budget);
@@ -161,280 +161,9 @@ pub(super) fn each(
     Ok(())
 }
 
-pub(super) fn page(
-    conn: &Connection,
-    meta: &Meta,
-    after: Option<OperationId>,
-    limit: usize,
-    budget: ReadBudget,
-) -> Result<WillPage, Fault> {
-    if limit == 0 || limit > budget.max_rows {
-        return Err(ReadError::LimitExceeded.into());
-    }
-    let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
-    let after = after.map(OperationId::to_be_bytes);
-    // No identity is before the empty one.
-    let after = after.as_ref().map_or(&[][..], |id| id.as_slice());
-    let mut statement = conn.prepare_cached(PENDING)?;
-    let mut rows = statement.query(params![after, past(limit)])?;
-    let mut meter = reader::Meter::new(budget);
-    let mut more = false;
-    while let Some(row) = rows.next()? {
-        let (_, _, _, _, bytes) = metadata(conn, row, meta)?;
-        if items.len() == limit || meter.ends_before(bytes) {
-            more = true;
-            break;
-        }
-        meter.charge(bytes)?;
-        items
-            .try_push(build(conn, row, meta, budget)?)
-            .map_err(|_| ReadError::AllocationFailed)?;
-    }
-    let next = more
-        .then(|| items.as_slice().last().map(|i| i.id))
-        .flatten();
-    Ok(WillPage { items, next })
-}
-
-/// The Will of `client`.
-pub(super) fn of(
-    conn: &Connection,
-    meta: &Meta,
-    client: &[u8],
-) -> Result<Option<WillIntent>, Fault> {
-    let mut statement = conn.prepare_cached(OF_CLIENT)?;
-    let mut rows = statement.query([client])?;
-    rows.next()?
-        .map(|row| build(conn, row, meta, ReadBudget::PAGE))
-        .transpose()
-}
-
-/// Whether `client` still has a Will.
-pub(super) fn has_client(conn: &Connection, client: &[u8]) -> Result<bool, Fault> {
-    exists(conn, "SELECT 1 FROM wills WHERE client_id = ?1", client)
-}
-
-pub(super) fn recover(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
-    let mut statement = conn.prepare_cached(select!("ORDER BY id"))?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        metadata(conn, row, meta)?;
-    }
-    drop(rows);
-    drop(statement);
-    conn.prepare_cached("UPDATE wills SET state=2 WHERE state=1")?
-        .execute([])?;
-    Ok(())
-}
-
-pub(super) fn open(
-    conn: &Connection,
-    meta: &mut Meta,
-    stored: &mut counts::Stored,
-    command: &SessionLifecycle,
-) -> Guard<CommitFacts> {
-    let SessionAction::OpenWillAt {
-        owner,
-        client_id,
-        expected,
-        clean_start,
-        expiry,
-        now,
-        will,
-    } = &command.action
-    else {
-        return refused(RejectReason::PreconditionFailed);
-    };
-    let command_owner = owner.as_ref();
-    let owner = command_owner.map(SharedBytes::as_slice);
-    // Before anything else is decided for this Open, and before any delete.
-    let current = sessions::owned_session(conn, meta, client_id.as_slice(), owner)?;
-    if has_client(conn, client_id.as_slice())? {
-        return refused(RejectReason::PreconditionFailed);
-    }
-    if let Some(spec) = will
-        && (spec.topic.len() > meta.limits.max_topic_bytes
-            || spec.payload.len() > meta.limits.max_payload_bytes)
-    {
-        return refused(RejectReason::PreconditionFailed);
-    }
-    let legacy = SessionLifecycle {
-        operation: command.operation,
-        action: SessionAction::OpenAt {
-            client_id: client_id.clone(),
-            expected: *expected,
-            clean_start: *clean_start,
-            expiry: *expiry,
-            now: *now,
-        },
-    };
-    let facts = sessions::stage_owned(conn, meta, stored, &legacy, owner, Some(current))?;
-    if let (Some(spec), CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. })) =
-        (will, facts)
-    {
-        // The deliveries of the session this one replaces have left.
-        let content = will_content(spec, client_id, command_owner);
-        charge(meta, Accounts::will(content))?;
-        conn.prepare_cached(
-            "INSERT INTO wills(id,session,state,retain,qos,owner,client_id,topic,payload) \
-             VALUES(?1,?2,1,?3,?4,?5,?6,?7,?8)",
-        )?
-        .execute(params![
-            command.operation.to_be_bytes().as_slice(),
-            session.to_be_bytes().as_slice(),
-            i64::from(spec.retain),
-            i64::from(spec.qos.to_wire()),
-            owner,
-            client_id.as_slice(),
-            spec.topic.as_slice(),
-            spec.payload.as_slice(),
-        ])?;
-    }
-    Ok(facts)
-}
-
-/// The statement that deletes the Wills a condition names, and returns the
-/// content of each (`will_content`).
-macro_rules! removal {
-    ($which:literal) => {
-        concat!(
-            "DELETE FROM wills ",
-            $which,
-            " RETURNING length(payload)+length(topic)+length(client_id)+coalesce(length(owner),0)"
-        )
-    };
-}
-pub(super) use removal;
-
-/// Removes the Wills a `removal!` names, and what they take from the account;
-/// how many there were.
-pub(super) fn remove(
-    conn: &Connection,
-    meta: &mut Meta,
-    delete: &str,
-    key: impl rusqlite::Params,
-) -> Result<u64, Fault> {
-    let mut statement = conn.prepare_cached(delete)?;
-    let mut rows = statement.query(key)?;
-    let mut removed = 0;
-    while let Some(row) = rows.next()? {
-        let content = u64::try_from(row.get::<_, i64>(0)?).map_err(|_| Corrupt)?;
-        meta.accounts = meta
-            .accounts
-            .released(Accounts::will(content))
-            .ok_or(Fault::Corrupt)?;
-        removed += 1;
-    }
-    Ok(removed)
-}
-
-pub(super) fn end(
-    conn: &Connection,
-    meta: &mut Meta,
-    stored: &mut counts::Stored,
-    command: &SessionLifecycle,
-) -> Guard<CommitFacts> {
-    let SessionAction::EndWill {
-        guard,
-        expiry,
-        observed_at,
-        publish,
-    } = command.action
-    else {
-        return refused(RejectReason::PreconditionFailed);
-    };
-    let binding: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT opened_by FROM sessions WHERE id=?1 AND state=1 AND detached_by IS NULL",
-            [guard.session.to_be_bytes().as_slice()],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    if binding.as_deref()
-        != guard
-            .opened_by
-            .as_ref()
-            .map(|id| id.to_be_bytes())
-            .as_ref()
-            .map(<[u8; 32]>::as_slice)
-        || guard.opened_by.is_none()
-    {
-        return refused(RejectReason::PreconditionFailed);
-    }
-    let key = guard
-        .opened_by
-        .ok_or(Abort::Refused(RejectReason::PreconditionFailed))?
-        .to_be_bytes();
-    if publish {
-        conn.prepare_cached("UPDATE wills SET state=2 WHERE id=?1 AND session=?2 AND state=1")?
-            .execute(params![
-                key.as_slice(),
-                guard.session.to_be_bytes().as_slice()
-            ])?;
-    } else {
-        remove(
-            conn,
-            meta,
-            removal!("WHERE id=?1 AND session=?2 AND state=1"),
-            params![key.as_slice(), guard.session.to_be_bytes().as_slice()],
-        )?;
-    }
-    let detach = SessionLifecycle {
-        operation: command.operation,
-        action: SessionAction::Detach {
-            guard,
-            expiry,
-            observed_at,
-        },
-    };
-    sessions::stage(conn, meta, stored, &detach)
-}
-
-pub(super) fn publish(
-    conn: &Connection,
-    meta: &mut Meta,
-    caches: &mut StoreCaches,
-    delta: &TxDelta,
-    member_delta: &mut TxDelta,
-    value: &WillMessage<'_>,
-    payload: Option<&SharedBytes>,
-) -> Guard<CommitFacts> {
-    let mut statement = conn.prepare_cached(select!("WHERE id=?1"))?;
-    let mut rows = statement.query([value.will.to_be_bytes().as_slice()])?;
-    let Some(row) = rows.next()? else {
-        return refused(RejectReason::PreconditionFailed);
-    };
-    let intent = build(conn, row, meta, ReadBudget::PAGE)?;
-    let Some(admit) = value.admission(&intent, payload) else {
-        return refused(RejectReason::PreconditionFailed);
-    };
-    drop(rows);
-    drop(statement);
-    // The message takes the place its Will held.
-    if remove(
-        conn,
-        meta,
-        removal!("WHERE id=?1 AND state=2"),
-        [value.will.to_be_bytes().as_slice()],
-    )? != 1
-    {
-        return refused(RejectReason::PreconditionFailed);
-    }
-    stage_publication(conn, meta, caches, delta, member_delta, admit, payload)?;
-    Ok(CommitFacts::WillPublished {
-        will: value.will,
-        publication: value.publication,
-    })
-}
-
-pub(super) fn is_open_will_recipe(receipt: &[u8]) -> bool {
-    receipt.get(6) == Some(&8) && matches!(receipt.get(39), Some(5 | 7 | 8))
-}
-
-/// The receipts of the openings a file holds, counted no further than one
-/// past what a store admits.
-fn open_receipts(conn: &Connection) -> Result<OpenReceipts, Fault> {
+/// Refuses a file with more receipts of openings than a store admits, counted no
+/// further than one past it.
+pub(crate) fn check_open_receipts(conn: &Connection) -> Result<(), Fault> {
     let mut held = OpenReceipts::default();
     let mut statement = conn.prepare_cached(
         "SELECT length(recipe) FROM operations \
@@ -446,63 +175,5 @@ fn open_receipts(conn: &Connection) -> Result<OpenReceipts, Fault> {
         held = held.and(usize::try_from(length).map_err(|_| Corrupt)?);
         held.within()?;
     }
-    Ok(held)
-}
-
-/// Refuses a file that holds more of them than a store admits.
-pub(super) fn check_open_receipts(conn: &Connection) -> Result<(), Fault> {
-    open_receipts(conn).map(drop)
-}
-
-/// Whether there is room for `receipt`. The openings are
-/// bounded before a new receipt is created: exhaustion returns unknown,
-/// leaving the small reserved fence path available. The count is guarded by
-/// `StoreCaches` (`PRAGMA data_version` + staged delta).
-pub(super) fn receipt_capacity_cached(
-    conn: &Connection,
-    receipt: &[u8],
-    caches: &mut StoreCaches,
-    delta: &TxDelta,
-) -> Result<bool, Fault> {
-    let held = match caches.open_receipts {
-        Some(held) => held,
-        None => *caches.open_receipts.insert(open_receipts(conn)?),
-    };
-    let opening = is_open_will_recipe(receipt).then_some(receipt.len());
-    Ok(held.plus(delta.open_receipts).has_room(opening)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The reads of a Will reach it by an index: none walks the others.
-    #[test]
-    fn a_will_is_reached_by_its_index() {
-        let conn = Connection::open_in_memory().expect("database");
-        conn.execute_batch(schema::TABLES).expect("tables");
-        conn.execute_batch(schema::INDEXES).expect("indexes");
-        for (sql, index) in [
-            (PENDING, "wills_pending (id>?)"),
-            (OF_CLIENT, "wills_by_client (client_id=?)"),
-            (
-                "UPDATE wills SET state=2 WHERE session=?1 AND state=1",
-                "wills_by_session (session=?)",
-            ),
-        ] {
-            let mut plan = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .expect("plan");
-            let unbound = vec![rusqlite::types::Value::Null; plan.parameter_count()];
-            let steps: Vec<String> = plan
-                .query_map(rusqlite::params_from_iter(unbound), |row| row.get(3))
-                .expect("steps")
-                .collect::<Result<_, _>>()
-                .expect("details");
-            assert!(
-                matches!(steps.as_slice(), [step] if step.starts_with("SEARCH") && step.ends_with(index)),
-                "{sql}: {steps:?}"
-            );
-        }
-    }
+    Ok(())
 }

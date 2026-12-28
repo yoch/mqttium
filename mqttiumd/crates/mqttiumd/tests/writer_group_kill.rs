@@ -49,7 +49,7 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_store_api::{Decision, DurableState, SessionState};
-use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_sqlite::inspect;
 use mqttiumd_store_volatile::LogStore;
 
 /// Set in the environment of the child: the directory of its store.
@@ -714,7 +714,7 @@ fn killed_after(take: usize) {
     );
     worker.stop();
     settle();
-    let file = SqliteStore::inspect(&path).expect("read after the clean stop");
+    let file = inspect(&path).expect("read after the clean stop");
     assert_eq!(file, before);
     std::fs::remove_dir_all(directory).expect("cleanup");
 }

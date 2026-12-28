@@ -365,7 +365,7 @@
             "test": "copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_id"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/session_lifecycle.rs",
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/sessions.rs",
             "test": "replacement_at_the_full_session_quota_reuses_only_its_own_slot"
           },
           {
@@ -469,8 +469,8 @@
             "test": "takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/will.rs",
-            "test": "both_stores_publish_after_restart_and_cancel_normal_disconnect"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/will.rs",
+            "test": "a_restart_publishes_the_will_and_a_normal_end_drops_it"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
@@ -628,8 +628,8 @@
             "assertion": "will-published-retained"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/will.rs",
-            "test": "both_stores_keep_retained_will_after_source_and_delivery_cleanup"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/will.rs",
+            "test": "a_retained_will_stays_after_its_session_its_copies_and_its_receipts"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
@@ -1230,7 +1230,7 @@
             "test": "zero_expiry_reconnect_first_resumes_then_ends_the_existing_incarnation"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/session_lifecycle.rs",
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/sessions.rs",
             "test": "replacement_at_the_full_session_quota_reuses_only_its_own_slot"
           }
         ],
@@ -1362,7 +1362,7 @@
             "test": "copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_id"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/session_lifecycle.rs",
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/sessions.rs",
             "test": "replacement_at_the_full_session_quota_reuses_only_its_own_slot"
           }
         ],
@@ -1733,12 +1733,8 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_survives_without_targets_and_producer"
-          },
-          {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_replacement_clear_and_replay_freeze"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
@@ -1759,17 +1755,17 @@
             "assertion": "cleared-no-retained"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_replacement_clear_and_replay_freeze"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-            "test": "empty_retained_clear_still_creates_its_live_publication"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_message_expiry_suite"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_removes_the_retained_message`, SQLite store): after a retained r/c then an empty retained r/c, a new subscriber reads first the live publication sent after its SUBACK, no retained message (`cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant` (shared with the 3.1.1 row): the empty PUBLISH leaves the retained message. The live zero-length delivery to existing targets stays cited below. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_removes_the_retained_message`, durable store): after a retained r/c then an empty retained r/c, a new subscriber reads first the live publication sent after its SUBACK, no retained message (`cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant` (shared with the 3.1.1 row): the empty PUBLISH leaves the retained message. The live zero-length delivery to existing targets stays cited below. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
         "id": "MQTT-3.3.1-7",
@@ -1783,8 +1779,8 @@
             "assertion": "empty-retained-not-stored"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_replacement_clear_and_replay_freeze"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           }
         ],
         "evidence_kind": "direct",
@@ -1819,12 +1815,8 @@
             "assertion": "rh0-retained-sent"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_survives_without_targets_and_producer"
-          },
-          {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "thirty_two_topics_and_ordered_options"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
@@ -1851,8 +1843,8 @@
             "assertion": "rh1-existing-not-replayed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "quota_full_replacement_and_no_local_client_identity"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/wire/session_wire.rs",
@@ -1875,13 +1867,13 @@
             "assertion": "rh2-no-retained"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "thirty_two_topics_and_ordered_options"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_2_sends_no_retained_message`, SQLite store): with a retained message on r/h (a Retain Handling 0 subscriber gets it, guard), a new subscriber with Retain Handling 2 reads first the live publication sent after its SUBACK, no retained replay (`rh2-no-retained`). Store diff mutant `MQTT-3.3.1-11.mutant` (`mqttiumd-store-sqlite/src/retained.rs`): Retain Handling 2 replays. The volatile store's copy of the rule (`mqttiumd-store-volatile`) is not exercised here. Previous note: Store level, asserted through one filter subscribed three times (Retain Handling 2, 1, 0): only the last adds replays."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_2_sends_no_retained_message`, durable store): with a retained message on r/h (a Retain Handling 0 subscriber gets it, guard), a new subscriber with Retain Handling 2 reads first the live publication sent after its SUBACK, no retained replay (`rh2-no-retained`). Store diff mutant `MQTT-3.3.1-11.mutant` (`mqttiumd-store-sqlite/src/retained.rs`): Retain Handling 2 replays. The volatile store's copy of the rule (`mqttiumd-store-volatile`) is not exercised here. Previous note: Store level, asserted through one filter subscribed three times (Retain Handling 2, 1, 0): only the last adds replays."
       },
       {
         "id": "MQTT-3.3.1-12",
@@ -1899,8 +1891,8 @@
             "test": "live_rap_is_or_of_eligible_contributions_only"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/will.rs",
-            "test": "both_stores_keep_retained_will_after_source_and_delivery_cleanup"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/will.rs",
+            "test": "a_retained_will_stays_after_its_session_its_copies_and_its_receipts"
           }
         ],
         "evidence_kind": "direct",
@@ -1923,8 +1915,8 @@
             "test": "live_rap_is_or_of_eligible_contributions_only"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/will.rs",
-            "test": "both_stores_keep_retained_will_after_source_and_delivery_cleanup"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/will.rs",
+            "test": "a_retained_will_stays_after_its_session_its_copies_and_its_receipts"
           }
         ],
         "evidence_kind": "direct",
@@ -2043,8 +2035,8 @@
             "test": "expired_retained_publication_never_reaches_the_first_socket_attempt"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-            "test": "offline_expiry_removes_pending_copies"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_message_expiry_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/wire/restart_time_wire.rs",
@@ -2842,8 +2834,8 @@
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "quota_full_replacement_and_no_local_client_identity"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           }
         ],
         "evidence_kind": "direct",
@@ -2978,8 +2970,8 @@
             "assertion": "rh0-resubscribe-resends-every-match"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "thirty_two_topics_and_ordered_options"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
@@ -3006,8 +2998,8 @@
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "thirty_two_topics_and_ordered_options"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/wire/reactor_wake.rs",
@@ -3086,8 +3078,8 @@
             "test": "eligible_overlap_uses_maximum_qos_before_publish_cap"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_survives_without_targets_and_producer"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           }
         ],
         "evidence_kind": "direct",
@@ -3285,7 +3277,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 5: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: an UNSUBSCRIBE that removes a filter abandons the deliveries its session has started, whose acknowledgements are ignored. The running broker's SQLite store is read too: the started claim is durable after the UNSUBACK, and once the exchange ends the session has no claim or obligation (baseline assertions, no claim of their own). Not witnessed: a resume across a broker restart (see design 1, `resume_phases_wire.rs`). Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
+        "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 5: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: an UNSUBSCRIBE that removes a filter abandons the deliveries its session has started, whose acknowledgements are ignored. The running broker's store is read too: the started claim is durable after the UNSUBACK, and once the exchange ends the session has no claim or obligation (baseline assertions, no claim of their own). Not witnessed: a resume across a broker restart (see design 1, `resume_phases_wire.rs`). Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
       },
       {
         "id": "MQTT-3.10.4-4",
@@ -3663,8 +3655,8 @@
             "test": "normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/will.rs",
-            "test": "both_stores_publish_after_restart_and_cancel_normal_disconnect"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/will.rs",
+            "test": "a_restart_publishes_the_will_and_a_normal_end_drops_it"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
@@ -4207,8 +4199,8 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-            "test": "zero_replacement_at_capacity_and_qos2_continuation"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_message_expiry_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
@@ -4275,7 +4267,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (design 6, `crates/mqttiumd/tests/negative_ack_wire.rs`): a persistent MQTT 5 subscriber answers the first send of a QoS 1 PUBLISH with PUBACK 0x80, or of a QoS 2 PUBLISH with PUBREC 0x80. After a PINGRESP fence, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no retransmission (`negative-puback-retires`, `negative-pubrec-retires`; diff mutants `MQTT-4.4.0-2-puback` and `-pubrec`: the negative acknowledgement ignored), and the negative PUBREC is followed by the PINGRESP, not a PUBREL (`negative-pubrec-no-pubrel`; mutant `-pubrel`: PUBREL prepared). The running broker's SQLite store is read after each: the session has no claim or obligation left (baseline assertions). Not witnessed: a resume across a broker restart. The owner test stays as complementary evidence. Previous note: Core level: a PUBACK with 0x80 finishes the delivery. The same rule for a refusing PUBREC (`after_pubrec`) is not asserted."
+        "note": "Certified on the wire (design 6, `crates/mqttiumd/tests/negative_ack_wire.rs`): a persistent MQTT 5 subscriber answers the first send of a QoS 1 PUBLISH with PUBACK 0x80, or of a QoS 2 PUBLISH with PUBREC 0x80. After a PINGRESP fence, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no retransmission (`negative-puback-retires`, `negative-pubrec-retires`; diff mutants `MQTT-4.4.0-2-puback` and `-pubrec`: the negative acknowledgement ignored), and the negative PUBREC is followed by the PINGRESP, not a PUBREL (`negative-pubrec-no-pubrel`; mutant `-pubrel`: PUBREL prepared). The running broker's store is read after each: the session has no claim or obligation left (baseline assertions). Not witnessed: a resume across a broker restart. The owner test stays as complementary evidence. Previous note: Core level: a PUBACK with 0x80 finishes the delivery. The same rule for a refusing PUBREC (`after_pubrec`) is not asserted."
       },
       {
         "id": "MQTT-4.5.0-1",
@@ -5560,8 +5552,8 @@
             "assertion": "legacy-will-published-retained"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/will.rs",
-            "test": "both_stores_keep_retained_will_after_source_and_delivery_cleanup"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/will.rs",
+            "test": "a_retained_will_stays_after_its_session_its_copies_and_its_receipts"
           }
         ],
         "evidence_kind": "direct",
@@ -6004,7 +5996,7 @@
             "assertion": "clean-session-present-0"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/session_lifecycle.rs",
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/sessions.rs",
             "test": "replacement_at_the_full_session_quota_reuses_only_its_own_slot"
           },
           {
@@ -6220,13 +6212,13 @@
             "assertion": "retained-qos-kept"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_survives_without_targets_and_producer"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_retained_message_keeps_its_qos_2`, level 4, SQLite store): a retained QoS 2 publication is replayed to a new subscriber granted QoS 2 as a QoS 2 PUBLISH with RETAIN 1 (`retained-qos-kept`), which a value stored at QoS 1 could not give. Store diff mutant `MQTT-3.3.1-5.mutant`: replay capped at QoS 1. Previous note: Store level: the retained message is kept with its QoS, without subscribers and after its producer is gone."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_retained_message_keeps_its_qos_2`, level 4, durable store): a retained QoS 2 publication is replayed to a new subscriber granted QoS 2 as a QoS 2 PUBLISH with RETAIN 1 (`retained-qos-kept`), which a value stored at QoS 1 could not give. Store diff mutant `MQTT-3.3.1-5.mutant`: replay capped at QoS 1. Previous note: Store level: the retained message is kept with its QoS, without subscribers and after its producer is gone."
       },
       {
         "id": "MQTT-3.3.1-6",
@@ -6240,12 +6232,8 @@
             "assertion": "legacy-new-subscription-replay"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_survives_without_targets_and_producer"
-          },
-          {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "thirty_two_topics_and_ordered_options"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
@@ -6284,8 +6272,8 @@
             "assertion": "legacy-replay-retain-1"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_survives_without_targets_and_producer"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           }
         ],
         "evidence_kind": "direct",
@@ -6325,17 +6313,17 @@
             "assertion": "legacy-cleared-no-retained"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_replacement_clear_and_replay_freeze"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-            "test": "empty_retained_clear_still_creates_its_live_publication"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_message_expiry_suite"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_removes_the_retained_message`, level 4, SQLite store): after a retained r/c then an empty retained r/c, a new level-4 subscriber reads first the live publication sent after its SUBACK (`legacy-cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant`. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_removes_the_retained_message`, level 4, durable store): after a retained r/c then an empty retained r/c, a new level-4 subscriber reads first the live publication sent after its SUBACK (`legacy-cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant`. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
         "id": "MQTT-3.3.1-11",
@@ -6349,8 +6337,8 @@
             "assertion": "legacy-empty-retained-not-stored"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_replacement_clear_and_replay_freeze"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           }
         ],
         "evidence_kind": "direct",
@@ -6654,8 +6642,8 @@
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "thirty_two_topics_and_ordered_options"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
@@ -6734,8 +6722,8 @@
             "test": "eligible_overlap_uses_maximum_qos_before_publish_cap"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-            "test": "retained_survives_without_targets_and_producer"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+            "test": "log_with_contents_on_file_passes_the_retained_suite"
           }
         ],
         "evidence_kind": "direct",
@@ -6896,7 +6884,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 4: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: an UNSUBSCRIBE that removes a filter abandons the deliveries its session has started, whose acknowledgements are ignored. The running broker's SQLite store is read too: the started claim is durable after the UNSUBACK, and once the exchange ends the session has no claim or obligation (baseline assertions, no claim of their own). Not witnessed: a resume across a broker restart (see design 1, `resume_phases_wire.rs`). Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
+        "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 4: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: an UNSUBSCRIBE that removes a filter abandons the deliveries its session has started, whose acknowledgements are ignored. The running broker's store is read too: the started claim is durable after the UNSUBACK, and once the exchange ends the session has no claim or obligation (baseline assertions, no claim of their own). Not witnessed: a resume across a broker restart (see design 1, `resume_phases_wire.rs`). Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
       },
       {
         "id": "MQTT-3.10.4-4",
@@ -7066,8 +7054,8 @@
             "test": "normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/will.rs",
-            "test": "both_stores_publish_after_restart_and_cancel_normal_disconnect"
+            "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/will.rs",
+            "test": "a_restart_publishes_the_will_and_a_normal_end_drops_it"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/tests/mqtt311_codec.rs",
@@ -7335,7 +7323,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_held_release",
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:must_wait"
         ],
-        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server. Record 0050 keeps the order whatever the reading: the core holds a PUBACK that would overtake the answer of an earlier publication of the same connection and releases it in its turn. Asserted in the core with the results of two admissions applied in reverse order, and with a chain of three released by the receipts; on real sockets, with the committed result of the first admission kept unknown by a test barrier and then resolved by the SQLite store, no acknowledgement leaves before that of the first publication, in both protocol versions (instrumented build). The independent audit of 8e4303d, 21 November 2026, had observed 8 then 7 for publications received as 7 then 8. Partial: the order is that of one connection; across a takeover by another connection each has its own, and the oracle has no assertion on it."
+        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server. Record 0050 keeps the order whatever the reading: the core holds a PUBACK that would overtake the answer of an earlier publication of the same connection and releases it in its turn. Asserted in the core with the results of two admissions applied in reverse order, and with a chain of three released by the receipts; on real sockets, with the committed result of the first admission kept unknown by a test barrier and then resolved by the store, no acknowledgement leaves before that of the first publication, in both protocol versions (instrumented build). The independent audit of 8e4303d, 21 November 2026, had observed 8 then 7 for publications received as 7 then 8. Partial: the order is that of one connection; across a takeover by another connection each has its own, and the oracle has no assertion on it."
       },
       {
         "id": "MQTT-4.6.0-3",
@@ -7365,7 +7353,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_held_release",
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:must_wait"
         ],
-        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server. Record 0050 keeps the order whatever the reading: the core holds a PUBREC that would overtake the answer of an earlier publication of the same connection and releases it in its turn. Asserted in the core with the results of two admissions applied in reverse order, and with a chain of three released by the receipts; on real sockets, with the committed result of the first admission kept unknown by a test barrier and then resolved by the SQLite store, no acknowledgement leaves before that of the first publication, in both protocol versions (instrumented build); on the bench, scenario ORDER-A through the real core on both stores. The independent audit of 8e4303d, 21 November 2026, had observed 8 then 7 for publications received as 7 then 8. Partial: the order is that of one connection; across a takeover by another connection each has its own, and the oracle has no assertion on it."
+        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server. Record 0050 keeps the order whatever the reading: the core holds a PUBREC that would overtake the answer of an earlier publication of the same connection and releases it in its turn. Asserted in the core with the results of two admissions applied in reverse order, and with a chain of three released by the receipts; on real sockets, with the committed result of the first admission kept unknown by a test barrier and then resolved by the store, no acknowledgement leaves before that of the first publication, in both protocol versions (instrumented build); on the bench, scenario ORDER-A through the real core on both stores. The independent audit of 8e4303d, 21 November 2026, had observed 8 then 7 for publications received as 7 then 8. Partial: the order is that of one connection; across a takeover by another connection each has its own, and the oracle has no assertion on it."
       },
       {
         "id": "MQTT-4.6.0-4",
@@ -7387,7 +7375,7 @@
           }
         ],
         "evidence_kind": "partial",
-        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server for its deliveries. The core sends the PUBREL of a delivery only when no PUBREL of an earlier PUBREC of the same session is still being prepared: asserted in the core with two preparations answered by the store in reverse order (the probe of the independent audit, which showed 2 then 1 before the correction). On real sockets, with the committed result of the first preparation kept unknown by a test barrier and then resolved by the SQLite store, no PUBREL leaves while the earlier one is unknown and the two leave in the order of the PUBRECs, in both versions (instrumented build; the test fails on the core before the correction). A resumed session that answers a backlog of twelve QoS 2 deliveries receives its PUBRELs in the order of its PUBRECs. Partial: two deliveries of one session under the barrier; not asserted at a takeover nor across a crash between two preparations."
+        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server for its deliveries. The core sends the PUBREL of a delivery only when no PUBREL of an earlier PUBREC of the same session is still being prepared: asserted in the core with two preparations answered by the store in reverse order (the probe of the independent audit, which showed 2 then 1 before the correction). On real sockets, with the committed result of the first preparation kept unknown by a test barrier and then resolved by the store, no PUBREL leaves while the earlier one is unknown and the two leave in the order of the PUBRECs, in both versions (instrumented build; the test fails on the core before the correction). A resumed session that answers a backlog of twelve QoS 2 deliveries receives its PUBRELs in the order of its PUBRECs. Partial: two deliveries of one session under the barrier; not asserted at a takeover nor across a crash between two preparations."
       },
       {
         "id": "MQTT-4.6.0-5",

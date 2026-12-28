@@ -3,10 +3,10 @@
 //!
 //! Every method of `DurableStore` is one step in the single order of
 //! authority (DEM-011). The deterministic store (`MemoryStore`, in
-//! `mqttiumd-lab`) and the SQLite store (`mqttiumd-store-sqlite`) realise
-//! it, and pass the same contract tests (`mqttiumd_lab::store::conformance`).
-//! It lives in a crate of its own so that the bench can depend on both
-//! stores, and the SQLite store on this interface alone.
+//! `mqttiumd-lab`) and the stores of the product (`mqttiumd-store-volatile`)
+//! realise it, and pass the same contract tests
+//! (`mqttiumd_lab::store::conformance`). It lives in a crate of its own so
+//! that the bench can depend on both, and the stores on this interface alone.
 
 #![forbid(unsafe_code)]
 

@@ -5,11 +5,15 @@
 
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
-use mqttiumd_lab::store::account_conformance;
-use mqttiumd_lab::store::conformance::{self, World};
+use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::session::SessionExpiry;
+use mqttiumd_lab::store::account_conformance::{self, end_will};
+use mqttiumd_lab::store::conformance::{self, World, operation_id};
 use mqttiumd_lab::store::durable::{
     DurableStore, Limits, MAX_CLIENT_ID_BYTES, MemoryStore, ReadBudget, ReadError, RecoveryRefused,
 };
+use mqttiumd_lab::store::ownership_conformance::{self, open_command, opened};
+use mqttiumd_lab::store::retained_conformance::expiry;
 
 fn memory(incarnation: StoreIncarnation, limits: Limits) -> MemoryStore {
     MemoryStore::create(incarnation, limits)
@@ -312,4 +316,83 @@ fn a_never_started_claim_is_ended_once_by_its_guarded_finish() {
             timed,
         );
     }
+}
+
+#[test]
+fn ownership_conformance_on_the_oracle() {
+    ownership_conformance::all(&memory);
+}
+
+#[test]
+fn the_longest_subscriptions_fit_the_budget_of_a_collection() {
+    conformance::a_maximum_product_subscription_prefix_fits_the_collection_budget(&memory);
+}
+
+/// A route on what is not a filter would match nothing and be seen by nobody.
+#[test]
+fn an_invalid_filter_is_refused_by_every_whole_read() {
+    let mut state = World::new(&memory).store.snapshot().expect("healthy");
+    let (_, targets) = state.routes.pop_first().expect("a route");
+    state.routes.insert(b"a#".to_vec(), targets);
+    refused_whole(&MemoryStore::reopen(state));
+}
+
+/// The next run does not take such a session for one that ended.
+#[test]
+fn an_impossible_deadline_is_refused_before_a_run_can_erase_the_session() {
+    let mut world = World::new(&memory);
+    let set = (world.store).checkpoint_session_clock(None, expiry::reading(expiry::at(0)));
+    set.expect("a clock");
+    let open = open_command(world.epoch, 1, b"client", None, None, false, None);
+    let guard = opened(world.store.apply(&open).reply(), world.epoch, 1);
+    let end = end_will(
+        operation_id(world.epoch, 2),
+        guard,
+        SessionExpiry::After(1),
+        false,
+    );
+    assert!(world.store.apply(&end).committed_now());
+    let mut state = world.store.snapshot().expect("healthy");
+    let session = state.sessions.get_mut(&guard.session).expect("kept");
+    session.detached.as_mut().expect("detached").deadline = Some(0);
+    let mut store = MemoryStore::reopen(state);
+    refused_whole(&store);
+    let work = store.read_work(guard.session, None, 8);
+    assert_eq!(work, Err(ReadError::InvalidData));
+    let before = store.ledger();
+    let next = conformance::opening_command(&store);
+    assert_eq!(store.open_epoch(&next), Err(ReadError::InvalidData));
+    assert_eq!(store.ledger(), before);
+}
+
+fn refused_whole(store: &MemoryStore) {
+    assert_eq!(store.snapshot(), Err(ReadError::InvalidData));
+    let refused = RecoveryRefused::Read(ReadError::InvalidData);
+    assert_eq!(store.recover(None, 8), Err(refused));
+}
+
+/// The bytes of a page of Wills are counted before they are copied.
+#[test]
+fn a_page_of_wills_over_its_bytes_is_refused() {
+    let mut world = World::new(&memory);
+    let will = ownership_conformance::will(conformance::TOPIC, Qos::AtLeastOnce, false);
+    let open = open_command(world.epoch, 1, b"client", None, None, false, Some(will));
+    let guard = opened(world.store.apply(&open).reply(), world.epoch, 1);
+    let end = end_will(
+        operation_id(world.epoch, 2),
+        guard,
+        SessionExpiry::Never,
+        true,
+    );
+    assert!(world.store.apply(&end).committed_now());
+    let page = |max_bytes| {
+        let budget = ReadBudget {
+            max_rows: 1,
+            max_bytes,
+            max_field_bytes: 32_768,
+        };
+        world.store.read_wills(None, 1, budget)
+    };
+    assert_eq!(page(100), Err(ReadError::LimitExceeded));
+    assert_eq!(page(1 << 20).expect("fits").items.len(), 1);
 }

@@ -3,7 +3,7 @@
 //! and the retained mutation is still owed: an empty payload removes the
 //! retained message of its topic (MQTT 5 [MQTT-3.3.1-6]; MQTT 3.1.1
 //! [MQTT-3.3.1-7] removes it even where the new QoS 0 value is
-//! discarded). On the real writer and SQLite store, a fresh subscriber
+//! discarded). On the real writer and durable store, a fresh subscriber
 //! must not receive the value the clear replaced.
 use super::external_release::connected;
 use super::lifecycle_tables::{group, queue_expiries, quiet_connect, sample, settle};

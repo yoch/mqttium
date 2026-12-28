@@ -3,8 +3,8 @@
 //! `DurableStore` and the types it speaks in live in `mqttiumd-store-api`
 //! and are re-exported here, so that every path `store::durable::…`
 //! keeps naming them. `MemoryStore` is the deterministic realisation of
-//! the trait; the SQLite store of lot L7 realises it in
-//! `mqttiumd-store-sqlite`, and both pass the same suite (`conformance`).
+//! the trait; the stores of `mqttiumd-store-volatile` realise it too, and
+//! all pass the same suite (`conformance`).
 //!
 //! A command is prepared against the committed state, on a staged copy
 //! that nothing else can see, and the copy replaces the committed state

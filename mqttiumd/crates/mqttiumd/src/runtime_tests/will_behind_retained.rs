@@ -1,7 +1,7 @@
 //! A retained Will published during a constant flow of retained QoS 0
 //! messages: the Will goes to the store behind the commands in flight when it
 //! is read (record 0071), and does not wait for the end of the flow. On the
-//! real writer and SQLite store.
+//! real writer and durable store.
 use super::*;
 
 const WILL: &[u8] = b"atelier/presence/status";

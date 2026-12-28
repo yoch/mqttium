@@ -58,42 +58,34 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The job `runtime` plays the tests of the product, in its two builds.
       - run: cargo test --workspace --exclude mqttiumd --locked
-      # The kill points of the SQLite store exist in a build with the feature
-      # `kill-points` only, which no manifest may turn on: a product build
-      # never carries them. The tests of the two crates that have it are run
-      # with it, among them a child killed with every row of a command written
-      # and COMMIT not called; the others were played by the step above.
+      # The kill points of the store exist in a build with their feature only
+      # (`log-write-points`, which `kill-points` of the bench turns on), which
+      # no manifest may turn on: a product build never carries them. The tests
+      # of the bench are run with them.
       - name: Kill points stay out of the product and hold in the store
         run: |
           tools/check_kill_points.sh
           cargo clippy --workspace --all-targets --features mqttiumd-lab/kill-points --locked -- -D warnings
-          cargo test -p mqttiumd-store-sqlite -p mqttiumd-lab --features mqttiumd-lab/kill-points --locked
+          cargo test -p mqttiumd-lab --features mqttiumd-lab/kill-points --locked
       # The fault points of the log store exist with its feature
-      # `log-write-points` only, which neither run above turns on for the
-      # store's own tests: its unit tests, and the programs that exist only
+      # `log-write-points` only, which neither run above plays the store's
+      # own tests with: its unit tests, and the programs that exist only
       # with the feature, its fault, rotation and checkpoint tests.
       - name: Fault points of the log store
         run: >-
           cargo test -p mqttiumd-store-volatile --features log-write-points --locked
-          --lib --test log_faults --test log_rotation --test log_changes
-      # Two tests need features of the SQLite store that no run above turns
-      # on alone: the statement profile (`stmt-trace`), and the refusal of a
-      # bench whose store carries kill points through Cargo's feature
-      # unification, without the bench's own feature. One build serves both.
-      - name: Statement profile and feature unification
-        # Each named test must execute, and a failure of cargo is the step's.
+          --lib --test log_faults --test log_rotation --test log_changes --test engine
+      # A bench whose store carries kill points through Cargo's feature
+      # unification, without the bench's own feature, refuses to run.
+      - name: Feature unification
+        # The named test must execute, and a failure of cargo is the step's.
         run: |
           set -o pipefail
-          cargo test -p mqttiumd-store-sqlite -p mqttiumd-lab --locked \
-            --features mqttiumd-store-sqlite/stmt-trace,mqttiumd-store-sqlite/kill-points \
-            --test stmt_profile --test bench_inflight -- --exact \
-            profile_qos1_exchange_statements \
-            profile_retained_statements \
-            retained_hot_paths_avoid_full_retained_scans_and_redundant_reads \
-            what_ends_a_publication_does_not_read_the_others \
+          cargo test -p mqttiumd-lab --locked \
+            --features mqttiumd-store-volatile/log-write-points \
+            --test bench_inflight -- --exact \
             dependency_feature_unification_cannot_silently_change_the_rebuilt_binary \
             2>&1 | tee "$RUNNER_TEMP/store-features.log"
-          grep -q '^test result: ok. 4 passed' "$RUNNER_TEMP/store-features.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/store-features.log"
       - name: Validate the contracts and scenario P1-02
         run: >-
@@ -164,19 +156,19 @@ jobs:
             tools/run_campaign.sh "tests/scenarios/$scenario.json" \
               "$RUNNER_TEMP/campaigns/sim-store/$(basename "$scenario")"
           done
-      - name: Campaigns on the SQLite store
+      - name: Campaigns on the log store
         run: |
           for scenario in p1/P1-02 p1/P1-02b p1/WIDE-A p1/ANNOTATED-A qabs/QABS-A qabs/QABS-B qabs/QABS-C audit/F3-steady-lag audit/P1-02b-interposed; do
             tools/run_campaign.sh "tests/scenarios/$scenario.json" \
-              "$RUNNER_TEMP/campaigns/sqlite/$(basename "$scenario")" 1 sqlite
+              "$RUNNER_TEMP/campaigns/log/$(basename "$scenario")" 1 log
           done
       # The loop must reject a defect: each mutation of tests/mutants/loop
       # is applied in a temporary worktree, played, and judged by the
       # oracle of this tree, and must be refused for its own reason.
       - name: The loop rejects its mutants on the deterministic store
         run: tools/run_loop_mutants.sh
-      - name: The loop rejects its mutants on the SQLite store
-        run: tools/run_loop_mutants.sh --backend sqlite
+      - name: The loop rejects its mutants on the log store
+        run: tools/run_loop_mutants.sh --backend log
       # A result qualifies only for a run whose binary was rebuilt from the
       # archive the campaign keeps (record 0017). The step fails unless the
       # oracle writes a qualifying PASS that `validate` accepts and that
@@ -184,7 +176,7 @@ jobs:
       # gives the binary the manifest names.
       - name: A rebuilt campaign qualifies on both stores
         run: |
-          for backend in sim-store sqlite; do
+          for backend in sim-store log; do
             tools/run_qualifying_campaign.sh tests/scenarios/p1/P1-02.json \
               "$RUNNER_TEMP/campaigns/qualifying/$backend" 1 "$backend"
           done
@@ -195,14 +187,14 @@ jobs:
       # another oracle than the one the manifest identifies, a kept
       # modification missing.
       - name: Recompute refuses a degraded qualifying campaign
-        run: tools/run_recompute_reception.sh "$RUNNER_TEMP/campaigns/recompute" sqlite
-      # The first real crash: P1-02 on SQLite with the core and the store
+        run: tools/run_recompute_reception.sh "$RUNNER_TEMP/campaigns/recompute" log
+      # The first real crash: P1-02 on the log store with the core and the store
       # in a child process, killed by SIGKILL after the commit and outside
-      # any transaction, then started again on the same file. The rebuilt
+      # any transaction, then started again on the same files. The rebuilt
       # run must qualify and stand at `recompute`; a second run, traced by
       # strace when the runner has it, must show the kill and the wait
       # status as the kernel reports them, with the same trace.
-      - name: A child killed by SIGKILL recovers on the same SQLite file
+      - name: A child killed by SIGKILL recovers on the same files
         run: |
           tools/run_killed_campaign.sh tests/scenarios/p1/P1-02.json \
             "$RUNNER_TEMP/campaigns/killed"
@@ -210,10 +202,6 @@ jobs:
         run: |
           python tools/test_transactional_negative.py
           tools/run_transactional_reception.sh "$RUNNER_TEMP/campaigns/transactions"
-      - name: Bounded exploratory process kills
-        run: tools/run_k2a_sweep.sh "$RUNNER_TEMP/campaigns/k2a"
-      - name: Artificial WAL prefix images
-        run: tools/run_wal_prefix_experiment.sh "$RUNNER_TEMP/campaigns/wal-prefixes"
       - name: Keep the campaign directories
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

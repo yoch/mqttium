@@ -1,7 +1,7 @@
 //! A Will whose outcome is unknown, as when its answer is lost: the store may
 //! have published it, and the broker asks for its receipt ten seconds later.
 //! It holds its client, and nobody else at the door. On the real writer and
-//! SQLite store.
+//! durable store.
 use super::*;
 
 const TOPIC: &[u8] = b"atelier/sensor/status";

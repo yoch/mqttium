@@ -31,8 +31,8 @@ pub const BUILD_FEATURES: &[&str] = if cfg!(feature = "kill-points") {
 /// A dependency feature unified by Cargo must not be lost at rebuild.
 /// The forwarding lab feature is the one supported invocation.
 pub fn check_features() -> Result<(), String> {
-    if mqttiumd_store_sqlite::KILL_POINTS_ENABLED != cfg!(feature = "kill-points") {
-        return Err("Cargo feature unification enabled SQLite kill-points without the lab feature; rebuild mqttiumd-lab with --features kill-points".to_owned());
+    if mqttiumd_store_volatile::LOG_WRITE_POINTS_ENABLED != cfg!(feature = "kill-points") {
+        return Err("Cargo feature unification enabled the write points of the log store without the lab feature; rebuild mqttiumd-lab with --features kill-points".to_owned());
     }
     Ok(())
 }

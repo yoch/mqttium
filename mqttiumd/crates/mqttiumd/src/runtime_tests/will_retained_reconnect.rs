@@ -2,7 +2,7 @@
 //! refuses it for a full retained inventory (record 0037): when a retained
 //! topic is cleared, the Will is read again at once, not at its retry
 //! deadline (record 0071), and the reconnect is answered right after,
-//! within the CONNECT deadline. On the real writer and SQLite store, its
+//! within the CONNECT deadline. On the real writer and durable store, its
 //! retained inventory filled to its last topic.
 use super::*;
 

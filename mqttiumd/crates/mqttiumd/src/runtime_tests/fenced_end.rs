@@ -1,7 +1,7 @@
 //! A session end whose resolution fenced it (ADR 0071) never executed,
 //! and the end is still owed: the owner keeps it and issues it again after
 //! the resolution delay, under a fresh operation, with the disposition the
-//! client chose. On the real writer and SQLite store: two fences in a row,
+//! client chose. On the real writer and durable store: two fences in a row,
 //! then a commit, then a reopen of the same store. A Will on loss is
 //! published once (MQTT-3.1.2-8); a normal DISCONNECT publishes none
 //! (MQTT-3.14.4-3), before the reopen and after it.

@@ -13,7 +13,6 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/ownership.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs"
   ],
   "replays": [
@@ -64,10 +63,6 @@
     {
       "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
       "test": "ownership_conformance_on_the_volatile_store"
-    },
-    {
-      "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/ownership.rs",
-      "test": "ownership_conformance_on_sqlite"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
@@ -507,10 +502,6 @@
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
           "test": "ownership_conformance_on_the_volatile_store"
-        },
-        {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/ownership.rs",
-          "test": "ownership_conformance_on_sqlite"
         }
       ]
     },

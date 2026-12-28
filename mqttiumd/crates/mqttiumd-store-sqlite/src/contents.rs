@@ -12,47 +12,15 @@
 //! compares it, here and in each join. A name whose content has left finds
 //! none, and never that of another message.
 
-use super::*;
+use rusqlite::Connection;
 
-/// Stores `bytes`, the content `payload`, held `refs` times. Its number.
-pub(crate) fn add(
-    conn: &Connection,
-    payload: &[u8; 32],
-    refs: u64,
-    bytes: &[u8],
-) -> rusqlite::Result<i64> {
-    conn.prepare_cached("INSERT INTO payloads (id, refs, bytes) VALUES (?1, ?2, ?3)")?
-        .insert(params![payload, u64_blob(refs), bytes])
-}
+use mqttiumd_contract::ids::PayloadId;
+use mqttiumd_store_api::{Accounts, InventoryRows, PayloadSize, ReadBudget, ReadError};
 
-/// The references to the content `payload`, and its length. None without it
-/// under this number.
-pub(crate) fn held(
-    conn: &Connection,
-    number: Option<i64>,
-    payload: &[u8; 32],
-) -> Result<Option<(u64, u64)>, Fault> {
-    let mut statement = conn
-        .prepare_cached("SELECT refs, length(bytes) FROM payloads WHERE number = ?1 AND id = ?2")?;
-    let mut rows = statement.query(params![number, payload])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let refs = blob_u64(reader::borrow_blob(row, 0, 8)?)?;
-    let length = u64::try_from(row.get::<_, i64>(1)?).map_err(|_| Corrupt)?;
-    Ok(Some((refs, length)))
-}
-
-#[cfg(test)]
-thread_local! {
-    static COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The counts this thread has written since the last call.
-#[cfg(test)]
-pub(crate) fn take_counts() -> usize {
-    COUNTS.with(std::cell::Cell::take)
-}
+use crate::codec::{Corrupt, u64_blob};
+use crate::error::Fault;
+use crate::reader;
+use crate::stored_rows::{self, ReadPayload};
 
 /// Writes how many hold the content `number`, over the count that is there.
 ///
@@ -62,8 +30,6 @@ pub(crate) fn take_counts() -> usize {
 /// length of a value cannot change this way, and is read here. The handle is
 /// closed at once, so that no other change of the row finds it open.
 pub(crate) fn count(conn: &Connection, number: i64, refs: u64) -> Result<(), Fault> {
-    #[cfg(test)]
-    COUNTS.with(|counts| counts.set(counts.get() + 1));
     let mut place = conn.blob_open("main", "payloads", "refs", number, false)?;
     let refs = u64_blob(refs);
     if place.len() != refs.len() {
@@ -72,18 +38,6 @@ pub(crate) fn count(conn: &Connection, number: i64, refs: u64) -> Result<(), Fau
     place.write_at(&refs, 0)?;
     place.close()?;
     Ok(())
-}
-
-/// The content `number`, that nothing holds any more, leaves.
-pub(crate) fn remove(conn: &Connection, number: i64) -> Result<(), Fault> {
-    let removed = conn
-        .prepare_cached("DELETE FROM payloads WHERE number = ?1")?
-        .execute([number])?;
-    if removed == 1 {
-        Ok(())
-    } else {
-        Err(Fault::Corrupt)
-    }
 }
 
 /// The contents of a file, from the one pass that a start makes over them. The
@@ -166,5 +120,71 @@ impl Contents {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::blob_u64;
+    use crate::schema;
+    use rusqlite::params;
+
+    /// A table with one content, held three times.
+    fn stored(bytes: &[u8]) -> (Connection, i64) {
+        let conn = Connection::open_in_memory().expect("memory");
+        conn.execute_batch(schema::TABLES).expect("tables");
+        let number = conn
+            .prepare("INSERT INTO payloads (id, refs, bytes) VALUES (?1, ?2, ?3)")
+            .and_then(|mut add| add.insert(params![[7_u8; 32], u64_blob(3), bytes]))
+            .expect("stored");
+        (conn, number)
+    }
+
+    /// The count of a content is written over the one that is there: the savepoint
+    /// and the transaction under way undo it, as they undo a statement.
+    #[test]
+    fn a_count_written_in_place_is_undone_with_what_holds_it() {
+        let bytes = vec![9; 100_000];
+        let (conn, number) = stored(&bytes);
+        let held = || -> Option<u64> {
+            let refs: Vec<u8> = conn
+                .query_row("SELECT refs FROM payloads", [], |row| row.get(0))
+                .expect("readable");
+            blob_u64(&refs).ok()
+        };
+        let run = |sql| conn.execute_batch(sql).expect("run");
+        let count = |refs| super::count(&conn, number, refs).expect("written");
+        run("BEGIN; SAVEPOINT member");
+        count(2);
+        assert_eq!(held(), Some(2));
+        run("ROLLBACK TO member");
+        assert_eq!(held(), Some(3));
+        count(u64::MAX);
+        run("RELEASE member; COMMIT");
+        assert_eq!(held(), Some(u64::MAX));
+        run("BEGIN");
+        count(1);
+        run("ROLLBACK");
+        assert_eq!(held(), Some(u64::MAX));
+        let stored: Vec<u8> = conn
+            .query_row("SELECT bytes FROM payloads", [], |row| row.get(0))
+            .expect("read");
+        assert_eq!(stored, bytes);
+    }
+
+    /// The place of a count has eight bytes, which the write itself does not
+    /// check.
+    #[test]
+    fn a_count_is_never_written_where_none_fits() {
+        let (conn, number) = stored(b"content");
+        assert!(count(&conn, number + 1, 2).is_err());
+        for refs in ["zeroblob(7)", "zeroblob(9)", "x''"] {
+            conn.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints=ON; UPDATE payloads SET refs={refs}"
+            ))
+            .expect("damaged");
+            assert!(matches!(count(&conn, number, 2), Err(Fault::Corrupt)));
+        }
     }
 }

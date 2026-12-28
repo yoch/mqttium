@@ -65,15 +65,15 @@ pub struct Request {
     /// The slug the run is named by; derived from the scenario and the
     /// seed when absent.
     pub run_id: Option<String>,
-    /// The durable store the campaign runs on: `sim-store`, or `sqlite`
-    /// once lot L7 provides it.
+    /// The durable store the campaign runs on: `sim-store`, `log`, or
+    /// `log-group`, whose writer commits in groups.
     pub backend: String,
     /// The packed source this binary was built from by `run --rebuild`,
     /// copied into the campaign as `source.tar`.
     pub built_from: Option<PathBuf>,
     /// Where the process under test runs: `in-process`, in the process of
     /// the supervisor (the default), or `child`, in a child process driven
-    /// by the control protocol (SQLite only).
+    /// by the control protocol (the log store only).
     pub process: String,
 }
 
@@ -407,33 +407,33 @@ pub fn execute(request: &Request) -> Result<Report, String> {
     super::rebuild::check_features()?;
     refuse_inside_work_tree(&request.root, &request.out)?;
     match (request.process.as_str(), request.backend.as_str()) {
-        ("in-process", _) | ("child", "sqlite") => {}
-        ("child", super::backend::SQLITE_GROUP) => {
+        ("in-process", _) | ("child", super::backend::LOG) => {}
+        ("child", super::backend::LOG_GROUP) => {
             return Err(format!(
-                "--process child runs on sqlite only; the writer of {} commits in groups in the process of the bench, and a group is not played across the control protocol",
-                super::backend::SQLITE_GROUP
+                "--process child runs on log only; the writer of {} commits in groups in the process of the bench, and a group is not played across the control protocol",
+                super::backend::LOG_GROUP
             ));
         }
         ("child", other) => {
             return Err(format!(
-                "--process child runs on sqlite only; {other} lives in the process that runs it"
+                "--process child runs on log only; {other} lives in the process that runs it"
             ));
         }
         (other, _) => return Err(format!("unknown process {other}: in-process or child")),
     }
     match request.backend.as_str() {
         "sim-store" => execute_with(request, Memory),
-        "sqlite" => execute_with(
+        super::backend::LOG => execute_with(
             request,
-            super::backend::Sqlite::new(request.out.join("store").join("mqttiumd.sqlite")),
+            super::backend::Log::new(request.out.join("store").join("mqttiumd.sqlite")),
         ),
-        super::backend::SQLITE_GROUP => execute_with(
+        super::backend::LOG_GROUP => execute_with(
             request,
-            super::backend::Sqlite::grouped(request.out.join("store").join("mqttiumd.sqlite")),
+            super::backend::Log::grouped(request.out.join("store").join("mqttiumd.sqlite")),
         ),
         other => Err(format!(
-            "unknown backend {other}: sim-store, sqlite or {}",
-            super::backend::SQLITE_GROUP
+            "unknown backend {other}: sim-store, log or {}",
+            super::backend::LOG_GROUP
         )),
     }
 }
@@ -557,10 +557,10 @@ fn execute_with<B: Backend>(request: &Request, mut backend: B) -> Result<Report,
             });
         if needs_hook
             && (request.process != "child"
-                || request.backend != "sqlite"
+                || request.backend != super::backend::LOG
                 || !cfg!(feature = "kill-points"))
         {
-            return Err("transaction kill points require --backend sqlite --process child and a lab build with --features kill-points".to_owned());
+            return Err("transaction kill points require --backend log --process child and a lab build with --features kill-points".to_owned());
         }
     }
     fs::create_dir_all(out).map_err(|error| io(out, error))?;
@@ -842,6 +842,8 @@ fn execute_with<B: Backend>(request: &Request, mut backend: B) -> Result<Report,
     if let Ok(entries) = fs::read_dir(out.join("store")) {
         let mut stored: Vec<String> = entries
             .filter_map(Result::ok)
+            // The log store keeps a directory for what it is writing.
+            .filter(|entry| entry.path().is_file())
             .map(|entry| format!("store/{}", entry.file_name().to_string_lossy()))
             .collect();
         stored.sort();
@@ -867,7 +869,7 @@ fn execute_with<B: Backend>(request: &Request, mut backend: B) -> Result<Report,
         "run_id": run_id,
         "scenario": scenario.id,
         "covers": {
-            "backend": backend_name,
+            "backend": requested_as,
             "commit": if grouped {
                 super::backend::GROUP_COMMIT
             } else {
@@ -883,7 +885,7 @@ fn execute_with<B: Backend>(request: &Request, mut backend: B) -> Result<Report,
         // the bench about itself, which no trace record carries.
         "store_groups": if grouped { json!({
             "requested_as": requested_as,
-            "max_commands": mqttiumd_store_sqlite::MAX_GROUP.to_string(),
+            "max_commands": mqttiumd_store_volatile::LOG_MAX_GROUP.to_string(),
             "groups": outcome.groups.groups.to_string(),
             "groups_of_more_than_one": outcome.groups.shared.to_string(),
             "commands": outcome.groups.commands.to_string(),

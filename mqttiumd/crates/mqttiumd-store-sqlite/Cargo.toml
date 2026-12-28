@@ -1,6 +1,6 @@
 [package]
 name = "mqttiumd-store-sqlite"
-description = "The SQLite store of mqttiumd: one file, one writer, WAL and synchronous FULL read back (DEM-011)."
+description = "The SQLite file of mqttiumd: its format, and the state of a store written and read whole (DEM-011)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,32 +21,7 @@ sha2 = "=0.11.1"
 workspace = true
 
 [dev-dependencies]
-# The contract tests and the deterministic store, for the conformance and
-# differential tests and the measurement. A dev-dependency only: the bench
-# depends on this crate.
+# The reference store, which makes the states that the tests write.
 mqttiumd-lab = { path = "../mqttiumd-lab" }
-# Writes a foreign schema version into a file, for the refusal test, and
-# counts the statements that a command runs.
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache", "trace"] }
-# The measurement example writes its report as JSON.
-serde_json = "1"
-
-[features]
-# The kill points of the bench (plan L7-kill-inside-a-transaction). Off by
-# default; a build of the product never enables it.
-kill-points = []
-# Statement-level SQLite profile trace for tests/benchmarks only. Off by
-# default; never enabled in distribution builds.
-stmt-trace = ["rusqlite/trace"]
-
-[[test]]
-name = "kill_points"
-required-features = ["kill-points"]
-
-[[test]]
-name = "temporary_files"
-required-features = ["kill-points"]
-
-[[test]]
-name = "stmt_profile"
-required-features = ["stmt-trace"]
+# The store that starts on a file.
+mqttiumd-store-volatile = { path = "../mqttiumd-store-volatile" }

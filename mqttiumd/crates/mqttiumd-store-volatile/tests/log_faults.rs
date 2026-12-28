@@ -27,9 +27,9 @@ use mqttiumd_store_api::{
     AdminCommand, AdminDone, Applied, Budget, Decision, DurableState, DurableStore, Limits,
     ReceiptLimit, RunLimits, Shares, UnknownCause,
 };
-use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
-use mqttiumd_store_volatile::LogStore;
-use mqttiumd_store_volatile::log::{LogWritePoint, StoreHook, StorePoint};
+use mqttiumd_store_sqlite::{acquire_writer_lock, save_state_atomic};
+use mqttiumd_store_volatile::log::{ChangesGate, LogWritePoint, StoreHook, StorePoint};
+use mqttiumd_store_volatile::{Contents, LogStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -734,7 +734,7 @@ fn a_change_of_limits_stopped_at_any_step_replays_the_same_answers() {
     }
 }
 
-/// The last commits of a killed `durable` run are in the write-ahead log of
+/// The last checkpoint of a killed `durable` run is in the write-ahead log of
 /// its file, whose name goes when a checkpoint takes the place of the file.
 /// Opened in the log mode, it loses none of them, wherever the opening stops.
 #[test]
@@ -748,13 +748,24 @@ fn a_killed_file_opened_as_a_log_keeps_its_last_commits() {
     ] {
         stopped_at_each_step(&|path| {
             let live = suffixed(path, ".live");
-            let refusal = history(&|incarnation, limits| {
-                SqliteStore::create(&live, incarnation, limits).expect("a file")
+            let mut refusal = history(&|incarnation, limits| {
+                let contents = Contents::OnFile;
+                LogStore::open_with_contents(&live, incarnation, limits, None, false, contents)
+                    .expect("a file")
             });
-            // As a kill leaves them: nothing closed the file.
-            for name in ["", "-wal"] {
-                std::fs::copy(suffixed(&live, name), suffixed(path, name)).unwrap();
-            }
+            // As a kill leaves them: nothing closed the file. Its log, where
+            // the same commits are until the checkpoint ends, is left out.
+            let names = ["", "-wal"].map(|name| (suffixed(&live, name), suffixed(path, name)));
+            let copied: ChangesGate = Arc::new(move |point| {
+                if point == StorePoint::ChangesCommitted {
+                    for (live, left) in &names {
+                        std::fs::copy(live, left)?;
+                    }
+                }
+                Ok(())
+            });
+            refusal.world.store.set_changes_gate(Some(copied));
+            refusal.world.store.compact().expect("a checkpoint");
             assert_ne!(std::fs::metadata(suffixed(path, "-wal")).unwrap().len(), 0);
             refusal.left()
         });

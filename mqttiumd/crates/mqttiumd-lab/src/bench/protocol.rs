@@ -181,7 +181,7 @@ pub enum Report {
         action_sequence: u64,
         last_emission: Option<u64>,
     },
-    /// The action is still in flight inside SQLite. Every frame through
+    /// The action is still in flight inside the store. Every frame through
     /// last_emission was accepted by the surviving collector and its ack
     /// consumed by the child. Only SIGKILL may follow this report.
     Parked {

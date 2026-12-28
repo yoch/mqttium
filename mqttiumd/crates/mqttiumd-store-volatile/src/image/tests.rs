@@ -33,12 +33,12 @@ use mqttiumd_store_api::{
     WorkPage, will_content,
 };
 use mqttiumd_store_sqlite::{
-    Journal, SqliteStore, StateFile, StoredState, WriterLease, acquire_writer_lock,
-    save_state_atomic,
+    Journal, StateFile, StoredState, WriterLease, acquire_writer_lock, inspect, save_state_atomic,
 };
 
 use super::*;
-use crate::content::Content;
+use crate::LogStore;
+use crate::content::{Content, Contents};
 use crate::tables::{VRecipe, VSession};
 use crate::witness::CachedBounds;
 
@@ -162,7 +162,7 @@ impl Imaged {
         let written = file.write(&Rows { state, lacking }).unwrap();
         written.commit().unwrap();
         drop(file);
-        let held = SqliteStore::inspect(&self.path);
+        let held = inspect(&self.path);
         assert_eq!(held, self.store.snapshot());
     }
 
@@ -562,9 +562,11 @@ fn opening(view: &StateView, path: &Path) -> Result<(), ReadError> {
     let read = StoredState::read(path, None, |rows| VolatileStore::of_rows(rows))
         .map(|(store, _)| store)
         .map_err(|error| error.read_error());
-    // A start of the durable store keeps none of these rows, and refuses the same.
-    let durable =
-        SqliteStore::open_under(path, view.meta.limits, None).map_err(|error| error.read_error());
+    // A start whose contents stay in the file refuses the same.
+    let (incarnation, limits) = (view.meta.ledger.incarnation(), view.meta.limits);
+    let contents = Contents::OnFile;
+    let durable = LogStore::open_with_contents(path, incarnation, limits, None, true, contents)
+        .map_err(|error| error.read_error());
     assert_eq!(durable.err(), read.as_ref().err().copied(), "{path:?}");
     let store = read?;
     let mut cursor = None;

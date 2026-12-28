@@ -15,10 +15,9 @@ use mqttiumd_lab::store::conformance::{
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{AdminCommand, AdminDone, Applied, DurableStore, Limits, ReceiptLimit};
-use mqttiumd_store_sqlite::SqliteStore;
 use mqttiumd_store_volatile::{LogStore, VolatileStore};
 
-/// The most commands that the writer gives to SQLite at once.
+/// The most commands that the writer gives to a store at once.
 const TOGETHER: usize = 64;
 
 fn limits(max_subscriptions: usize, of_one_session: usize) -> Limits {
@@ -103,7 +102,7 @@ fn kept(from: Revision, replies: &[Applied]) -> usize {
     kept
 }
 
-/// Plays `group` as one group in memory, on the log and on SQLite, and one
+/// Plays `group` as one group in memory and on the log, and one
 /// command after the other in the reference store. All answer the same, hold
 /// the same, and the log gives the same again when it is read back.
 fn everywhere(
@@ -130,11 +129,6 @@ fn everywhere(
     let (mut memory, _) = prepared(VolatileStore::create(INCARNATION, limits));
     assert_eq!(memory.store.apply_group(&refs).expect("a group"), expected);
     assert_eq!(memory.store.snapshot().as_ref(), Ok(&state));
-    let (mut sqlite, _) = prepared(
-        SqliteStore::create(&dir.join("sql.sqlite"), INCARNATION, limits).expect("a database"),
-    );
-    assert_eq!(sqlite.store.apply_group(&refs).expect("a group"), expected);
-    assert_eq!(sqlite.store.snapshot().as_ref(), Ok(&state));
     let (mut log, _) = prepared(log_at(&log_path, false));
     assert_eq!(log.store.apply_group(&refs).expect("a group"), expected);
     assert_eq!(log.store.snapshot().as_ref(), Ok(&state));

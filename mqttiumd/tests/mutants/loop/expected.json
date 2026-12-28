@@ -1,7 +1,7 @@
 {
   "format": "mqttiumd-lab.loop-mutants",
   "version": 1,
-  "description": "Mutations of the real loop of lot L4: each patch, applied to a temporary worktree of the repository, is played by the runner and judged by the oracle of the unmodified tree. A rejected mutation must get the verdict, the assertion with its status (FAIL unless `assertion_status` says otherwise) and a reason holding the fragment below; when `stopped` is given, the campaign must also say that the run stopped, with that fragment. An entry that names `backends` is played only on those (`tools/run_loop_mutants.sh --backend <name>`); one that names none, on every backend. An entry that names `process` is played with `--process` of that value (the process under test in a child process). An entry that names `runner_backend` is played by the runner with `--backend` of that value, on the runs its `backends` select: the writer of `sqlite-group` commits the commands waiting together in one transaction of the SQLite store (record 0045), and its mutation is played when the script runs for `sqlite`. A known survivor is reported and does not fail the run until the finding it names is merged.",
+  "description": "Mutations of the real loop of lot L4: each patch, applied to a temporary worktree of the repository, is played by the runner and judged by the oracle of the unmodified tree. A rejected mutation must get the verdict, the assertion with its status (FAIL unless `assertion_status` says otherwise) and a reason holding the fragment below; when `stopped` is given, the campaign must also say that the run stopped, with that fragment. An entry that names `backends` is played only on those (`tools/run_loop_mutants.sh --backend <name>`); one that names none, on every backend. An entry that names `process` is played with `--process` of that value (the process under test in a child process). An entry that names `runner_backend` is played by the runner with `--backend` of that value, on the runs its `backends` select: the writer of `log-group` commits the commands waiting together in one frame of the log store (record 0045), and its mutation is played when the script runs for `log`. A known survivor is reported and does not fail the run until the finding it names is merged.",
   "mutants": [
     {
       "id": "m1-payload-owed-lost",
@@ -15,17 +15,17 @@
       "backends": [
         "sim-store"
       ],
-      "not_on": "the mutation is in the deterministic store, which the SQLite backend does not run; m1s is its equivalent there"
+      "not_on": "the mutation is in the deterministic store, which the log backend does not run; m1s is its equivalent there"
     },
     {
-      "id": "m1s-payload-owed-lost-sqlite",
-      "patch": "m1s-payload-owed-lost-sqlite.mutant",
-      "mutation": "the SQLite store deletes every payload when it releases an inbound exchange, those its obligations still owe included",
+      "id": "m1s-payload-owed-lost-log",
+      "patch": "m1s-payload-owed-lost-log.mutant",
+      "mutation": "the log store loses every payload when it releases an inbound exchange, those its obligations still owe included",
       "scenario": "tests/scenarios/p1/P1-02.json",
       "backends": [
-        "sqlite"
+        "log"
       ],
-      "not_on": "the mutation is in the SQLite store, which the deterministic backend does not run; m1 is its equivalent there",
+      "not_on": "the mutation is in the log store, which the deterministic backend does not run; m1 is its equivalent there",
       "expect": "rejected",
       "verdict": "INCONCLUSIVE",
       "assertion": "same_required_obligations_at_both_checkpoints",
@@ -79,18 +79,18 @@
     {
       "id": "g1-group-answered-without-commit",
       "patch": "g1-group-answered-without-commit.mutant",
-      "mutation": "SqliteStore::apply_group rolls the transaction of a group back and answers every member as if the group had committed",
+      "mutation": "LogStore::apply_group does not write the frame of a group and answers every member as if the group had committed",
       "scenario": "tests/scenarios/group/GROUP-ACK.json",
       "backends": [
-        "sqlite"
+        "log"
       ],
-      "runner_backend": "sqlite-group",
-      "not_on": "the mutation is in the group commit of the SQLite store, which the deterministic backend does not run",
+      "runner_backend": "log-group",
+      "not_on": "the mutation is in the group commit of the log store, which the deterministic backend does not run",
       "expect": "rejected",
       "verdict": "FAIL",
       "assertion": "one_admission_per_observed_inbound_exchange",
       "reason": "was acknowledged and has no admission",
-      "note": "Two admissions wait together and commit as one group; the store answers both Committed and holds neither. Each exchange is acknowledged by a PUBREC the peer observes, and the inspections that follow show no admission, no obligation and no recipe: same_required_obligations_at_both_checkpoints and same_recipe_for_op_A fail too. The run ends there, so the trace is complete and the rejection is a FAIL. Played with one transaction for each command (--backend sqlite), the same patch is not reached and the run passes: a group of one is apply."
+      "note": "Two admissions wait together and commit as one group; the store answers both Committed and holds neither. Each exchange is acknowledged by a PUBREC the peer observes, and the inspections that follow show no admission, no obligation and no recipe: same_required_obligations_at_both_checkpoints and same_recipe_for_op_A fail too. The run ends there, so the trace is complete and the rejection is a FAIL. Played with one frame for each command (--backend log), the same patch is not reached and the run passes: a group of one is apply."
     },
     {
       "id": "n1-decisive-record-withheld-by-the-child",
@@ -98,10 +98,10 @@
       "mutation": "the child process never relays its StoreCommitStable record: the decisive record of the commit is missing when the supervisor kills it",
       "scenario": "tests/scenarios/p1/P1-02.json",
       "backends": [
-        "sqlite"
+        "log"
       ],
       "process": "child",
-      "not_on": "the mutation is in the child process, which runs on sqlite only",
+      "not_on": "the mutation is in the child process, which runs on log only",
       "expect": "rejected",
       "verdict": "INCONCLUSIVE",
       "assertion": "trace_complete",
@@ -116,10 +116,10 @@
       "mutation": "the child restarted after the kill opens another file, a copy of the data set taken before anything was committed",
       "scenario": "tests/scenarios/p1/P1-02.json",
       "backends": [
-        "sqlite"
+        "log"
       ],
       "process": "child",
-      "not_on": "the mutation is in the child process, which runs on sqlite only",
+      "not_on": "the mutation is in the child process, which runs on log only",
       "expect": "rejected",
       "verdict": "FAIL",
       "assertion": "one_admission_per_observed_inbound_exchange",
@@ -131,10 +131,10 @@
       "mutation": "at CrashBroker the supervisor sends no signal: it closes the standard input of the child, which exits on its own",
       "scenario": "tests/scenarios/p1/P1-02.json",
       "backends": [
-        "sqlite"
+        "log"
       ],
       "process": "child",
-      "not_on": "the mutation is in the child process, which runs on sqlite only",
+      "not_on": "the mutation is in the child process, which runs on log only",
       "expect": "rejected",
       "verdict": "INCONCLUSIVE",
       "assertion": "trace_complete",
@@ -149,10 +149,10 @@
       "mutation": "at CrashBroker the supervisor sends no signal and takes whatever wait status it gets for a kill",
       "scenario": "tests/scenarios/p1/P1-02.json",
       "backends": [
-        "sqlite"
+        "log"
       ],
       "process": "child",
-      "not_on": "the mutation is in the child process, which runs on sqlite only",
+      "not_on": "the mutation is in the child process, which runs on log only",
       "expect": "rejected",
       "note": "Since decision 0019 the bench writes BrokerKilled from the wait status it observed. A child that exited has no terminating signal: the record states signal 0, which the contract refuses, and the oracle concludes nothing from the trace. Closed by BrokerKilled; an assertion of lot L3 on a child-process run may make it a FAIL.",
       "verdict": "INCONCLUSIVE",
@@ -166,10 +166,10 @@
       "mutation": "the supervisor kills the child for real but writes no BrokerKilled in the trace",
       "scenario": "tests/scenarios/p1/P1-02.json",
       "backends": [
-        "sqlite"
+        "log"
       ],
       "process": "child",
-      "not_on": "the mutation is in the child process mode, which runs on sqlite only",
+      "not_on": "the mutation is in the child process mode, which runs on log only",
       "expect": "rejected",
       "verdict": "INCONCLUSIVE",
       "assertion": "broker_killed_for_real",
@@ -183,10 +183,10 @@
       "mutation": "the supervisor kills the child by SIGKILL but writes in BrokerKilled a signal other than the one the wait status showed (15)",
       "scenario": "tests/scenarios/p1/P1-02.json",
       "backends": [
-        "sqlite"
+        "log"
       ],
       "process": "child",
-      "not_on": "the mutation is in the child process mode, which runs on sqlite only",
+      "not_on": "the mutation is in the child process mode, which runs on log only",
       "expect": "rejected",
       "verdict": "FAIL",
       "assertion": "broker_killed_for_real",

@@ -2,9 +2,13 @@
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Row};
 
-use mqttiumd_store_api::{ReadBudget, ReadError, STORED_TOPIC_BYTES};
+use mqttiumd_store_api::{MAX_CLIENT_ID_BYTES, ReadBudget, ReadError, STORED_TOPIC_BYTES};
 
-use super::{Fault, MAX_CLIENT_ID_BYTES, Meta};
+use crate::contents::Contents;
+use crate::error::Fault;
+use crate::meta::Meta;
+use crate::stored_rows::ReadPayload;
+use crate::will;
 
 /// A driver closure can carry a read cause without copying the bad value.
 #[derive(Debug)]
@@ -113,18 +117,6 @@ pub(crate) fn borrow_blob<'a>(
     Ok(bytes)
 }
 
-/// As [`borrow_blob`], for a field that may be NULL.
-pub(crate) fn borrow_optional_blob<'a>(
-    row: &'a Row<'_>,
-    index: usize,
-    max: usize,
-) -> Result<Option<&'a [u8]>, Fault> {
-    match row.get_ref(index)? {
-        ValueRef::Null => Ok(None),
-        _ => borrow_blob(row, index, max).map(Some),
-    }
-}
-
 /// A topic name read back: the name of an outgoing PUBLISH, validated once
 /// for its row (`valid_name`), never again per target.
 pub(crate) fn topic_name<'a>(
@@ -181,11 +173,6 @@ impl Meter {
         }
     }
 
-    /// Whether a page that has rows ends before one of `bytes`.
-    pub(crate) fn ends_before(&self, bytes: usize) -> bool {
-        self.rows != 0 && bytes > self.budget.max_bytes.saturating_sub(self.bytes)
-    }
-
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), ReadError> {
         self.charge_rows(1, bytes)
     }
@@ -204,7 +191,7 @@ impl Meter {
 
     /// Count every selected column without copying it. SQL scalar cells cost
     /// eight bytes; nullable cells cost zero when absent.
-    pub(super) fn row(&mut self, row: &Row<'_>, fields: &[(usize, usize)]) -> Result<(), Fault> {
+    pub(crate) fn row(&mut self, row: &Row<'_>, fields: &[(usize, usize)]) -> Result<(), Fault> {
         let mut bytes = 128usize;
         for index in 0..row.as_ref().column_count() {
             let size = match row.get_ref(index)? {
@@ -232,13 +219,13 @@ impl Meter {
 
 /// Preflight the frozen read snapshot, with a stop at the first row or field
 /// beyond budget. Materialisation happens only after the whole preflight.
-pub(super) fn snapshot<P: super::ReadPayload>(
+pub(crate) fn snapshot<P: ReadPayload>(
     conn: &Connection,
     meta: &Meta,
-    contents: &super::contents::Contents,
+    contents: &Contents,
     budget: ReadBudget,
 ) -> Result<(), Fault> {
-    super::will::check_open_receipts(conn)?;
+    will::check_open_receipts(conn)?;
     let mut meter = Meter::new(budget);
     budget.check_field(8)?;
     if meta.ledger.opened_by().is_some() {

@@ -1,17 +1,17 @@
 # Scenarios of group commit
 
 Scenarios with two commands outstanding at once, for the grouped writer of
-the bench (`--backend sqlite-group`, record 0045). They are played by the
+the bench (`--backend log-group`, record 0045). They are played by the
 runner of lot L4 (`tools/run_campaign.sh <scenario> <directory> 1
-sqlite-group`) and judged by the oracle like any other. They use the
+log-group`) and judged by the oracle like any other. They use the
 existing vocabulary and the fixture `three-persistent-sessions`, and they
-also run, and pass, with one transaction for each command (`sqlite`,
+also run, and pass, with one transaction for each command (`log`,
 `sim-store`).
 
 No scenario of `p1/`, `qabs/` or `audit/` has two commands outstanding:
 each has one client and one exchange, so a grouped writer commits them in
 groups of one, which is `apply`, and their traces are the same bytes as on
-`sqlite` (`crates/mqttiumd-lab/tests/bench_group.rs`). Playing them in
+`log` (`crates/mqttiumd-lab/tests/bench_group.rs`). Playing them in
 that mode shows nothing about a group.
 
 Here one client opens two QoS 2 exchanges. Each admission is held in the

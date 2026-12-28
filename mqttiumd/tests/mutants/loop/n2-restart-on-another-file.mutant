@@ -1,20 +1,23 @@
 diff --git a/mqttiumd/crates/mqttiumd-lab/src/bench/child.rs b/mqttiumd/crates/mqttiumd-lab/src/bench/child.rs
 --- a/mqttiumd/crates/mqttiumd-lab/src/bench/child.rs
 +++ b/mqttiumd/crates/mqttiumd-lab/src/bench/child.rs
-@@ -1340,7 +1340,15 @@
+@@ -1376,7 +1376,18 @@
                      if process.is_some() || u64::from(rank) != arguments.rank {
                          return Err(stop("a start-up of another rank, or a second one"));
                      }
--                    let store = mqttiumd_store_sqlite::SqliteStore::open(&arguments.store)
-+                    // MUTANT N2: the restarted child opens another file, a copy
+-                    let opened = open_log(&arguments.store).and_then(|store| {
++                    // MUTANT N2: the restarted child opens other files, a copy
 +                    // of the data set taken before anything was committed.
 +                    let other = arguments.store.with_file_name("other.sqlite");
 +                    if arguments.rank == 0 {
-+                        std::fs::copy(&arguments.store, &other)
-+                            .map_err(|error| stop(format!("copy: {error}")))?;
++                        for end in ["", ".mlog"] {
++                            let named = |path: &Path| format!("{}{end}", path.display());
++                            std::fs::copy(named(&arguments.store), named(&other))
++                                .map_err(|error| stop(format!("copy: {error}")))?;
++                        }
 +                    }
 +                    let opened = if arguments.rank == 0 { &arguments.store } else { &other };
-+                    let store = mqttiumd_store_sqlite::SqliteStore::open(opened)
-                         .map_err(|error| {
-                             Stop::read(
-                                 error.read_error(),
++                    let opened = open_log(opened).and_then(|store| {
+                         let settings = log_settings(&store, &arguments.store)?;
+                         Ok((store, settings))
+                     });

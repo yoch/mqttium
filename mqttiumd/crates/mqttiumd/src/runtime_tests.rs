@@ -1784,10 +1784,8 @@ fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
 
 /// The session opens of a burst are committed as one group on the durable
 /// store too, and the members after one that installs a Will are answered
-/// like it: every connection gets its CONNACK. The SQLite store answered
-/// `PendingOrUnknown` to every member after the first Will of a group, and
-/// those opens stayed in flight; the burst above runs on the log store
-/// and without Wills.
+/// like it: every connection gets its CONNACK. The burst above runs
+/// without Wills.
 #[test]
 fn a_burst_of_session_opens_with_wills_is_one_group_of_the_durable_store() {
     with_runtime(128, |runtime, directory| {

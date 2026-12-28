@@ -10,7 +10,7 @@
 //! - `evidence`: the store snapshot and the trace records of the adapter,
 //!   in the formats of lot L3.
 //! - `conformance`: the contract tests, written against `DurableStore`
-//!   so that the SQLite store of lot L7 passes them unchanged.
+//!   so that every store passes them unchanged.
 //! - `child_spawns`: what the tests that spawn a child beside a test
 //!   reopening a store take, on either side.
 

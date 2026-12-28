@@ -46,14 +46,9 @@ fn the_child_gives_the_same_evidence_as_the_in_process_runner() {
     for scenario in SCENARIOS {
         let child_out = bench_support::fresh("child");
         let local_out = bench_support::fresh("local");
-        let child = execute_with_lab(&request(scenario, child_out.clone(), "sqlite", "child"));
-        let local = execute(&request(
-            scenario,
-            local_out.clone(),
-            "sqlite",
-            "in-process",
-        ))
-        .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+        let child = execute_with_lab(&request(scenario, child_out.clone(), "log", "child"));
+        let local = execute(&request(scenario, local_out.clone(), "log", "in-process"))
+            .unwrap_or_else(|error| panic!("{scenario}: {error}"));
         assert_eq!(child.stopped, None, "{scenario}");
         assert_eq!(local.stopped, None, "{scenario}");
         let read = |out: &PathBuf, path: &str| std::fs::read(out.join(path)).unwrap();
@@ -191,7 +186,7 @@ fn the_child_mode_is_refused_on_the_deterministic_store() {
     let out = bench_support::fresh("child-sim");
     let refused =
         execute(&request(SCENARIOS[0], out.clone(), "sim-store", "child")).expect_err("refused");
-    assert!(refused.contains("sqlite only"), "{refused}");
+    assert!(refused.contains("log only"), "{refused}");
     assert!(!out.exists());
 }
 
@@ -264,7 +259,7 @@ fn a_child_that_never_speaks_stops_the_run_at_its_deadline() {
 #[test]
 fn the_crash_of_a_child_is_a_real_sigkill_and_the_next_child_reads_the_same_file() {
     let out = bench_support::fresh("killed");
-    let report = execute_with_lab(&request(SCENARIOS[0], out.clone(), "sqlite", "child"));
+    let report = execute_with_lab(&request(SCENARIOS[0], out.clone(), "log", "child"));
     assert_eq!(report.stopped, None);
     let campaign: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.join("campaign.json")).unwrap()).unwrap();
@@ -338,18 +333,18 @@ fn the_crash_of_a_child_is_a_real_sigkill_and_the_next_child_reads_the_same_file
     // Replayed, it runs in a child again: the recorded command says so.
     let replay = campaign["commands"]["replay"].as_str().unwrap();
     assert!(replay.contains(" --process child"), "{replay}");
-    assert!(replay.contains(" --backend sqlite"), "{replay}");
+    assert!(replay.contains(" --backend log"), "{replay}");
     let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A second child started while the first lives is refused by the store:
-/// the writer lock of the SQLite file is held for the life of the first.
+/// the writer lock of the file is held for the life of the first.
 #[test]
 fn a_second_child_on_the_same_file_while_the_first_lives_is_refused() {
     // A campaign leaves the data set, the contracts and the scenario.
     let out = bench_support::fresh("two-writers");
     let campaign =
-        execute(&request(SCENARIOS[1], out.clone(), "sqlite", "in-process")).expect("a campaign");
+        execute(&request(SCENARIOS[1], out.clone(), "log", "in-process")).expect("a campaign");
     assert_eq!(campaign.stopped, None);
     let schema = mqttiumd_lab::strict::parse(
         &std::fs::read(bench_support::root().join("contracts/schema/v1/trace-record.schema.json"))
@@ -457,8 +452,7 @@ fn an_inspection_between_the_kill_and_the_restart_is_refused() {
     )
     .unwrap();
     let out = bench_support::fresh("inspect-after-kill");
-    let refused =
-        execute(&request(&relative, out.clone(), "sqlite", "child")).expect_err("refused");
+    let refused = execute(&request(&relative, out.clone(), "log", "child")).expect_err("refused");
     let _ = std::fs::remove_file(root.join(&relative));
     assert!(
         refused.contains("only RestartBroker may follow"),

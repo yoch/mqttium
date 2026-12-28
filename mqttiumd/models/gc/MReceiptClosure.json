@@ -9,9 +9,8 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/retained.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -121,8 +120,8 @@
       "invariant": "DeletedOnlyAfterClosure",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs",
-          "test": "live_bounded_prefix"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_store_suite"
         }
       ]
     },
@@ -133,8 +132,8 @@
       "invariant": "PublicationIdentityUnique",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs",
-          "test": "holes_and_identity_guards"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_store_suite"
         }
       ]
     },
@@ -145,8 +144,8 @@
       "invariant": "PayloadIdentityUnique",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs",
-          "test": "holes_and_identity_guards"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_store_suite"
         }
       ]
     },
@@ -157,8 +156,8 @@
       "invariant": "PayloadIdentityUnique",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-          "test": "an_admission_without_targets_holds_no_payload_bytes"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_store_suite"
         }
       ]
     },
@@ -169,8 +168,8 @@
       "invariant": "CreditsExact",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs",
-          "test": "live_bounded_prefix"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_store_suite"
         }
       ]
     },
@@ -181,8 +180,8 @@
       "invariant": "PublicationIdentityUnique",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "the_identities_of_a_page_are_closed_with_its_receipt"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/retained.rs",
+          "test": "a_large_replay_comes_in_pages"
         }
       ]
     }

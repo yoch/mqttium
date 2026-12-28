@@ -30,11 +30,16 @@ use mqttiumd_store_api::{
     RetainedRecord, RouteTarget, SessionClockAnchor, SessionRecord,
 };
 
-use crate::{
-    Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code, count_steps,
-    create_meta, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
-    qos_code, schema, security, session_state_code, sessions, u64_blob,
+use crate::codec::{
+    cause_code, exchange_blob, inbound_phase_code, obligation_phase_code, qos_code,
+    session_state_code, u64_blob,
 };
+use crate::error::Fault;
+use crate::lease::parent_dir;
+use crate::meta::{Meta, create_meta};
+use crate::receipts::insert_operation;
+use crate::stored_state::{STATEMENT_STEPS, count_steps};
+use crate::{OpenError, StoragePolicy, WriterLease, schema, security, sessions};
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -218,11 +223,7 @@ fn create_temp_with_permissions(
 /// (the current one for a bare name) and syncs it. Used after a rename
 /// that replaces a file of the store.
 pub fn sync_parent_dir(path: &Path) -> Result<(), OpenError> {
-    let dir = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(dir)
+    File::open(parent_dir(path))
         .and_then(|handle| handle.sync_all())
         .map_err(OpenError::WriterLock)
 }
@@ -242,7 +243,7 @@ pub fn save_state_atomic(
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<(), OpenError> {
-    let tmp = prepare_state_image(path, state, policy, lease)?;
+    let tmp = prepare_image_at(sibling_temp_path(path), path, state, policy, lease)?.path;
     if let Err(error) = remove_state_sidecars(path, lease) {
         let _ = remove_file(&tmp);
         return Err(error);
@@ -255,21 +256,6 @@ pub fn save_state_atomic(
     Ok(())
 }
 
-/// Writes `state` as a complete database image into a new sibling
-/// temporary file of `path`, synced, and returns the temporary path.
-/// Nothing at `path` changes: the caller installs the image by renaming it
-/// over `path` after [`remove_state_sidecars`], then syncs the directory,
-/// or removes it. The caller must hold the exclusive `WriterLease` for
-/// `path`; the image takes the permissions of the file it will replace.
-pub fn prepare_state_image(
-    path: &Path,
-    state: &impl StateRows,
-    policy: Option<&StoragePolicy>,
-    lease: &WriterLease,
-) -> Result<PathBuf, OpenError> {
-    prepare_image_at(sibling_temp_path(path), path, state, policy, lease).map(|image| image.path)
-}
-
 /// A database image written and synced under a temporary name, with the
 /// descriptor it was synced through: the identity of that descriptor is
 /// the file written, whatever the name holds later.
@@ -279,9 +265,13 @@ pub struct PreparedImage {
     pub file: File,
 }
 
-/// [`prepare_state_image`] with the image created in `dir`, a directory of
-/// the caller on the file system of `path` (`snapshot.<pid>.<seq>.tmp`),
-/// and its synced descriptor kept open.
+/// Writes `state` as a complete database image into a new temporary file
+/// (`snapshot.<pid>.<seq>.tmp`) in `dir`, a directory of the caller on the
+/// file system of `path`, synced, with its descriptor kept open.
+/// Nothing at `path` changes: the caller installs the image by renaming it
+/// over `path` after [`remove_state_sidecars`], then syncs the directory,
+/// or removes it. The caller must hold the exclusive `WriterLease` for
+/// `path`; the image takes the permissions of the file it will replace.
 pub fn prepare_state_image_in(
     dir: &Path,
     path: &Path,
@@ -485,13 +475,8 @@ pub(crate) fn meta_of(values: &StateMeta) -> Meta {
         revision: values.revision,
         limits: values.limits,
         accounts: values.accounts,
-        before: values.accounts,
         next_session: values.next_session,
         route_revision: values.route_revision,
-        expiring_staged: 0,
-        sessions_staged: 0,
-        routes_staged: 0,
-        released: crate::released::Released::default(),
     }
 }
 
@@ -768,7 +753,7 @@ pub(crate) fn fault_to_open(fault: Fault) -> OpenError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SqliteStore, acquire_writer_lock};
+    use crate::acquire_writer_lock;
 
     fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
         let mut name = path.as_os_str().to_os_string();
@@ -782,6 +767,7 @@ mod tests {
     };
     use mqttiumd_contract::packet::{Qos, SharedBytes};
     use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, WillIntent, WillSpec};
+    use mqttiumd_lab::store::durable::MemoryStore;
     use mqttiumd_store_api::progress::Progress;
     use mqttiumd_store_api::{Budget, DurableStore, Limits, PayloadRecord, ReceiptLimit, Shares};
     use std::cell::RefCell;
@@ -815,9 +801,9 @@ mod tests {
         let dir = temp_dir("parts");
         let db = dir.join("state.sqlite");
         let incarnation = StoreIncarnation::new(3);
-        let store = SqliteStore::create(&db, incarnation, test_limits()).unwrap();
+        let store = MemoryStore::create(incarnation, test_limits());
         let mut state = store.snapshot().unwrap();
-        let lease = store.into_lease().unwrap();
+        let lease = acquire_writer_lock(&db).unwrap();
         let owner = LogicalOwnerId::new(0);
         let mut wills = state.clone();
         for sequence in 1..=40 {
@@ -829,7 +815,7 @@ mod tests {
             let id = PayloadId::new(incarnation, RunEpoch::new(1), owner, sequence);
             state.payloads.insert(id, row);
         }
-        let write = || drop(prepare_state_image(&db, &state, None, &lease).unwrap());
+        let write = || save_state_atomic(&db, &state, None, &lease).unwrap();
         write();
         assert!(PARTS.take().is_empty(), "no opening, one sync");
         let opening = Progress::default();
@@ -861,7 +847,7 @@ mod tests {
             };
             wills.wills.insert(id, intent);
         }
-        opening.watch(|| drop(prepare_state_image(&db, &wills, None, &lease).unwrap()));
+        opening.watch(|| save_state_atomic(&db, &wills, None, &lease).unwrap());
         let parts = PARTS.take();
         assert_eq!(parts.len(), 1);
         assert!(parts[0] >= 16 * PAYLOAD, "the Wills: {} bytes", parts[0]);
@@ -904,9 +890,10 @@ mod tests {
     fn save_state_atomic_preserves_existing_permissions_and_rejects_symlinks() {
         let dir = temp_dir("perms");
         let db = dir.join("state.sqlite");
-        let store = SqliteStore::create(&db, StoreIncarnation::new(1), test_limits()).unwrap();
+        let store = MemoryStore::create(StoreIncarnation::new(1), test_limits());
         let state = store.snapshot().unwrap();
-        let lease = store.into_lease().unwrap();
+        let lease = acquire_writer_lock(&db).unwrap();
+        save_state_atomic(&db, &state, None, &lease).unwrap();
 
         for mode in [0o600u32, 0o640u32] {
             std::fs::set_permissions(&db, Permissions::from_mode(mode)).unwrap();
@@ -959,9 +946,9 @@ mod tests {
     fn save_state_atomic_fails_cleanly_on_unwritable_dir_and_verifies_parent_fsync() {
         let dir = temp_dir("fsync");
         let db = dir.join("state.sqlite");
-        let store = SqliteStore::create(&db, StoreIncarnation::new(2), test_limits()).unwrap();
+        let store = MemoryStore::create(StoreIncarnation::new(2), test_limits());
         let state = store.snapshot().unwrap();
-        let lease = store.into_lease().unwrap();
+        let lease = acquire_writer_lock(&db).unwrap();
         save_state_atomic(&db, &state, None, &lease).unwrap();
         let before = std::fs::read(&db).unwrap();
 
@@ -984,44 +971,6 @@ mod tests {
         }
 
         drop(lease);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The state is handed over to an engine that replaces the database
-    /// file and deletes its write-ahead log. Nothing committed may then be
-    /// in that log only, also when SQLite did not empty it at the close
-    /// because another connection, a reader such as `inspect`, was open.
-    #[test]
-    fn handing_the_state_over_leaves_no_commit_in_the_write_ahead_log() {
-        use mqttiumd_store_api::{AdminCommand, DurableStore};
-
-        let dir = temp_dir("handover");
-        let db = dir.join("state.sqlite");
-        let mut store = SqliteStore::create(&db, StoreIncarnation::new(3), test_limits()).unwrap();
-        store
-            .admin(AdminCommand::CreateSession {
-                client_id: b"client".to_vec(),
-            })
-            .expect("a session");
-        let reader = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let _: i64 = reader
-            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
-            .unwrap();
-
-        let state = store.snapshot().unwrap();
-        let lease = store.into_lease().unwrap();
-        let log = sidecar_path(&db, "-wal");
-        let left = std::fs::metadata(&log).map_or(0, |meta| meta.len());
-        assert_eq!(left, 0, "bytes left in the write-ahead log");
-
-        // The main file alone holds the state.
-        drop(reader);
-        drop(lease);
-        remove_if_exists(&log).unwrap();
-        remove_if_exists(&sidecar_path(&db, "-shm")).unwrap();
-        let reopened = SqliteStore::open(&db).expect("the main file opens alone");
-        assert_eq!(reopened.try_snapshot().unwrap(), state);
-        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

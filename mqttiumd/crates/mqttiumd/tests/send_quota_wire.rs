@@ -308,7 +308,7 @@ impl Client {
 
 /// The Packet Identifiers of the outbound claims, and the number of
 /// obligations, of the session of `client_id` in the running broker's
-/// SQLite store, read every 20 ms for at most 5 s until `done` holds; the
+/// durable store, read every 20 ms for at most 5 s until `done` holds; the
 /// last reading either way.
 fn store_until(
     broker: &Broker,

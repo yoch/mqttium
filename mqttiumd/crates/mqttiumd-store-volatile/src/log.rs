@@ -73,9 +73,9 @@ use mqttiumd_store_api::{
     SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    ChangedRows, GroupRefused, Journal, OpenError, PreparedImage, SqliteStore, StateFile,
-    StateRows, StoragePolicy, StoredContents, StoredState, WriterLease, acquire_writer_lock,
-    copy_state, prepare_state_image_in, remove_state_sidecars, sync_parent_dir, undo_left_changes,
+    ChangedRows, Journal, OpenError, PreparedImage, StateFile, StateRows, StoragePolicy,
+    StoredContents, StoredState, WriterLease, acquire_writer_lock, copy_state, inspect,
+    prepare_state_image_in, remove_state_sidecars, sync_parent_dir, undo_left_changes,
 };
 
 use sha2::{Digest, Sha256};
@@ -83,7 +83,7 @@ use sha2::{Digest, Sha256};
 use crate::content::{Brought, Contents};
 use crate::image::StateView;
 use crate::replay::{Framed, Page, Replay};
-use crate::{Owners, Ruling, VolatileStore};
+use crate::{GroupRefused, Owners, Ruling, VolatileStore};
 
 mod handover;
 
@@ -1527,7 +1527,7 @@ impl LogStore {
                 return Err(segment_replaced());
             }
         }
-        let limits = SqliteStore::inspect(copy).map_err(OpenError::Read)?.limits;
+        let limits = inspect(copy).map_err(OpenError::Read)?.limits;
         Self::open_or_create(copy, StoreIncarnation::new(1), limits, None, true)
     }
 
@@ -3322,10 +3322,10 @@ impl LogStore {
 
     /// Applies up to [`LOG_MAX_GROUP`] commands in one `fdatasync`ed WAL frame.
     ///
-    /// Exact parity with `SqliteStore::apply_group`: read-only groups execute
-    /// without disk I/O (even under `Durability::Failing`); groups that need a
-    /// write either commit durably as one atomic frame or leave state untouched
-    /// and answer `PendingOrUnknown` for every member.
+    /// Read-only groups execute without disk I/O (even under
+    /// `Durability::Failing`); groups that need a write either commit durably
+    /// as one atomic frame or leave state untouched and answer
+    /// `PendingOrUnknown` for every member.
     ///
     /// Three exceptions: a group whose frame would exceed `MAX_FRAME_BYTES`
     /// is committed as two groups, the first half before the second; so is
@@ -4822,7 +4822,7 @@ mod tests {
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_lab::store::wide_conformance;
     use mqttiumd_store_api::{Budget, DurableState, ReceiptLimit, Shares};
-    use mqttiumd_store_sqlite::{Journal, OpenError, SqliteStore, StateFile};
+    use mqttiumd_store_sqlite::{Journal, OpenError, StateFile, inspect};
 
     use super::{
         AdminCommand, AdminDone, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore,
@@ -4930,7 +4930,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         store.install_prepared(&image).unwrap();
         let expected = store.snapshot().unwrap();
-        assert_eq!(SqliteStore::inspect(&path).unwrap(), expected);
+        assert_eq!(inspect(&path).unwrap(), expected);
         drop(store);
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -5649,8 +5649,8 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         use mqttiumd_lab::store::conformance::{World, fixture_limits};
+        use mqttiumd_lab::store::durable::MemoryStore;
         use mqttiumd_store_api::{Applied, DurableStore, UnknownCause};
-        use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
 
         use super::LogStore;
 
@@ -5688,22 +5688,15 @@ mod tests {
         let first = world.store.apply(&committed);
         assert!(first.committed_now(), "{first:?}");
 
-        // Snapshot at u64::MAX and compare against SQLite on the same state.
+        // Compare against the reference store, which holds the same at u64::MAX.
         let mut state = world.store.snapshot().expect("snapshot");
         let saved_revision = state.revision;
         state.revision = u64::MAX;
-        let sql_dir = TempDir::new("sqlite");
-        let sql_path = sql_dir.0.join("store.sqlite");
-        let lease = acquire_writer_lock(&sql_path).expect("lease");
-        save_state_atomic(&sql_path, &state, None, &lease).expect("save");
-        drop(lease);
-        let mut sql = SqliteStore::open(&sql_path).expect("open sqlite");
+        let mut reference = MemoryStore::reopen(state);
 
         let fresh = world.admission(2, 8, b"payload", &[world.c]);
-        let expected_group = sql
-            .apply_group(&[&committed, &fresh])
-            .expect("sqlite group");
-        let expected_single = sql.apply(&fresh);
+        let expected_group = [&committed, &fresh].map(|command| reference.apply(command));
+        let expected_single = reference.apply(&fresh);
         assert!(!expected_group[0].wrote() && !expected_group[0].committed_now());
         assert_eq!(
             expected_group[1],

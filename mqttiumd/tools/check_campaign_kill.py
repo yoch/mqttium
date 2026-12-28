@@ -3,9 +3,9 @@
 
     python3 tools/check_campaign_kill.py <campaign directory> [--strace <log>]
 
-A campaign played with `--process child` on the SQLite store kills the
+A campaign played with `--process child` on the log store kills the
 process that runs the core and the store with SIGKILL where the scenario
-crashes the broker, and starts another one on the same file. This check
+crashes the broker, and starts another one on the same files. This check
 reads what the campaign kept and says whether it is that execution, and
 not a dropped object or a clean stop:
 
@@ -17,8 +17,8 @@ not a dropped object or a clean stop:
   whose wait status is signal 9 (record 0019); it is followed by a
   BrokerRecovered, and no record of the killed incarnation of the child
   follows it;
-- the store of the campaign is one SQLite file with its writer's lock
-  file, the same before and after the kill.
+- the store of the campaign is one file with its log and its writer's
+  lock file, the same before and after the kill.
 
 With `--strace`, the log of `strace -f -e trace=kill,wait4` of the run is
 an outside witness: for each kill the campaign records, the log must hold
@@ -62,8 +62,8 @@ def recorded_kills(campaign: pathlib.Path) -> list[dict]:
     covers = summary["covers"]
     if covers.get("process") != "child":
         fail(f"the process under test did not run in a child: {covers.get('process')!r}")
-    if covers.get("backend") != "sqlite":
-        fail(f"the store is not SQLite: {covers.get('backend')!r}")
+    if covers.get("backend") != "log":
+        fail(f"the store is not the log store: {covers.get('backend')!r}")
     kills = summary.get("kills") or []
     for kill in kills:
         status = kill.get("wait_status") or {}
@@ -114,11 +114,12 @@ def check_trace(campaign: pathlib.Path, kills: list[dict]) -> None:
 
 
 def check_store(campaign: pathlib.Path) -> str:
-    """One database, with the lock file of its writer."""
+    """One database, with its log and the lock file of its writer."""
     store = sorted(path.name for path in (campaign / "store").iterdir())
     databases = [name for name in store if name.endswith(".sqlite")]
-    if len(databases) != 1 or f"{databases[0]}.writer-lock" not in store:
-        fail(f"the store is not one database with its writer's lock: {store}")
+    beside = [f"{name}{end}" for name in databases for end in (".mlog", ".writer-lock")]
+    if len(databases) != 1 or not set(beside) <= set(store):
+        fail(f"the store is not one database with its log and its writer's lock: {store}")
     return databases[0]
 
 

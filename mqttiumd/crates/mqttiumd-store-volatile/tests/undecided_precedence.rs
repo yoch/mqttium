@@ -1,7 +1,6 @@
 //! Which cause an undecided answer names when several apply, on every store
-//! that realises the store interface: SQLite (`apply` and `apply_group`),
-//! the volatile store, the log store (each `apply` and `apply_group`) and
-//! the lab's model (`apply`). The answers are compared with `==`, cause
+//! that realises the store interface: the volatile store and the log store
+//! (each `apply` and `apply_group`) and the lab's model (`apply`). The answers are compared with `==`, cause
 //! included.
 //!
 //! The order every store follows, for a command not already decided:
@@ -21,7 +20,7 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
     Applied, Durability, DurableState, DurableStore, Limits, ReceiptLimit, UnknownCause,
 };
-use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
+use mqttiumd_store_sqlite::{acquire_writer_lock, save_state_atomic};
 use mqttiumd_store_volatile::VolatileStore;
 use mqttiumd_store_volatile::log::LogStore;
 
@@ -53,8 +52,6 @@ impl Drop for TempDir {
 
 /// The same commands, given in one group and one at a time, on every store.
 struct Stores {
-    sqlite_group: SqliteStore,
-    sqlite: SqliteStore,
     volatile_group: VolatileStore,
     volatile: VolatileStore,
     log_group: LogStore,
@@ -62,10 +59,6 @@ struct Stores {
     model: MemoryStore,
     // Dropped last so every store closes its files before the directories go.
     _dirs: Vec<TempDir>,
-}
-
-fn sqlite_at(path: &Path, incarnation: StoreIncarnation, limits: Limits) -> SqliteStore {
-    SqliteStore::create(path, incarnation, limits).expect("sqlite store")
 }
 
 fn log_at(path: &Path, incarnation: StoreIncarnation, limits: Limits) -> LogStore {
@@ -86,25 +79,15 @@ impl Stores {
     fn new(limits: Limits) -> (Self, World<MemoryStore>) {
         let model = World::with_limits(&MemoryStore::create, limits);
         let mut dirs = Vec::new();
-        let sqlite_world = |dirs: &mut Vec<TempDir>, name: &str| {
-            let dir = TempDir::new(name);
-            let path = dir.path();
-            dirs.push(dir);
-            World::with_limits(&|i, l| sqlite_at(&path, i, l), limits).store
-        };
         let log_world = |dirs: &mut Vec<TempDir>, name: &str| {
             let dir = TempDir::new(name);
             let path = dir.path();
             dirs.push(dir);
             World::with_limits(&|i, l| log_at(&path, i, l), limits).store
         };
-        let sqlite_group = sqlite_world(&mut dirs, "sqlite-group");
-        let sqlite = sqlite_world(&mut dirs, "sqlite");
         let log_group = log_world(&mut dirs, "log-group");
         let log = log_world(&mut dirs, "log");
         let stores = Self {
-            sqlite_group,
-            sqlite,
             volatile_group: World::with_limits(&VolatileStore::create, limits).store,
             volatile: World::with_limits(&VolatileStore::create, limits).store,
             log_group,
@@ -118,15 +101,6 @@ impl Stores {
     /// Every store reopened on `state`.
     fn reopened(state: &DurableState) -> Self {
         let mut dirs = Vec::new();
-        let sqlite = |dirs: &mut Vec<TempDir>, name: &str| {
-            let dir = TempDir::new(name);
-            let path = dir.path();
-            dirs.push(dir);
-            let lease = acquire_writer_lock(&path).expect("a lease");
-            save_state_atomic(&path, state, None, &lease).expect("saved");
-            drop(lease);
-            SqliteStore::open(&path).expect("reopened")
-        };
         let log = |dirs: &mut Vec<TempDir>, name: &str| {
             let dir = TempDir::new(name);
             let path = dir.path();
@@ -137,13 +111,9 @@ impl Stores {
             let incarnation = state.ledger.incarnation();
             log_at(&path, incarnation, state.limits)
         };
-        let sqlite_group = sqlite(&mut dirs, "sqlite-group");
-        let sqlite = sqlite(&mut dirs, "sqlite");
         let log_group = log(&mut dirs, "log-group");
         let log = log(&mut dirs, "log");
         Self {
-            sqlite_group,
-            sqlite,
             volatile_group: VolatileStore::reopen(state.clone()),
             volatile: VolatileStore::reopen(state.clone()),
             log_group,
@@ -154,8 +124,6 @@ impl Stores {
     }
 
     fn durability(&mut self, durability: Durability) {
-        self.sqlite_group.set_durability(durability);
-        self.sqlite.set_durability(durability);
         self.volatile_group.set_durability(durability);
         self.volatile.set_durability(durability);
         self.log_group.set_durability(durability);
@@ -171,16 +139,6 @@ impl Stores {
             one_at_a_time(&mut self.model, commands),
             expected,
             "the model"
-        );
-        assert_eq!(
-            one_at_a_time(&mut self.sqlite, commands),
-            expected,
-            "SQLite, apply"
-        );
-        assert_eq!(
-            self.sqlite_group.apply_group(&members).expect("bounded"),
-            expected,
-            "SQLite, apply_group"
         );
         assert_eq!(
             one_at_a_time(&mut self.volatile, commands),
@@ -219,8 +177,6 @@ fn a_group_that_needs_no_write_keeps_its_answers_on_a_failing_medium() {
     let once = std::slice::from_ref(&committed);
     let first = one_at_a_time(&mut stores.model, once);
     assert!(first[0].committed_now(), "{first:?}");
-    assert_eq!(one_at_a_time(&mut stores.sqlite_group, once), first);
-    assert_eq!(one_at_a_time(&mut stores.sqlite, once), first);
     assert_eq!(one_at_a_time(&mut stores.volatile_group, once), first);
     assert_eq!(one_at_a_time(&mut stores.volatile, once), first);
     assert_eq!(one_at_a_time(&mut stores.log_group, once), first);

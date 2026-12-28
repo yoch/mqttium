@@ -1,4 +1,4 @@
-//! Real child/supervisor reception of semantic SQLite read failures.
+//! Real child/supervisor reception of semantic read failures of the store.
 //!
 //! Each case copies a closed, checkpointed fixture. Faults here are deliberate
 //! storage-image mutations, not process crashes or qualifying business runs.
@@ -14,7 +14,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::bench::backend::{Backend, Sqlite};
+use mqttiumd_contract::opening::OpeningAttempt;
+use mqttiumd_lab::bench::backend::{Backend, Log, open_log};
 use mqttiumd_lab::bench::campaign::Setup;
 use mqttiumd_lab::bench::child::Config;
 use mqttiumd_lab::bench::collector::{Collector, KindTable};
@@ -22,7 +23,8 @@ use mqttiumd_lab::bench::runner::{Plan, run};
 use mqttiumd_lab::bench::scenario::Scenario;
 use mqttiumd_lab::store::durable::{DurableState, Limits};
 use mqttiumd_store_api::ReadError;
-use mqttiumd_store_sqlite::{SqliteStore, writer_lock_path};
+use mqttiumd_store_sqlite::writer_lock_path;
+use mqttiumd_store_volatile::LogStore;
 use rusqlite::{Connection, OpenFlags, types::Value as SqlValue};
 use serde_json::{Value, json};
 
@@ -50,29 +52,23 @@ struct Case {
     valid_pages: usize,
 }
 
-const CASES: [Case; 8] = [
+const CASES: [Case; 7] = [
+    // The log store reads every row when it opens: a damaged one is refused
+    // there, before an epoch is opened or a page given.
     Case {
-        name: "route-before-first-page",
+        name: "damaged-route",
         mutation: Mutation::Route,
         page: 64,
         code: Some("InvalidData"),
-        phase: Some("Recovery"),
+        phase: Some("Open"),
         valid_pages: 0,
-    },
-    Case {
-        name: "route-after-valid-page",
-        mutation: Mutation::Route,
-        page: 3,
-        code: Some("InvalidData"),
-        phase: Some("Recovery"),
-        valid_pages: 1,
     },
     Case {
         name: "client-id-over-limit",
         mutation: Mutation::ClientLimit,
         page: 64,
         code: Some("LimitExceeded"),
-        phase: Some("Recovery"),
+        phase: Some("Open"),
         valid_pages: 0,
     },
     Case {
@@ -182,23 +178,27 @@ fn tables(path: &Path) -> Vec<(String, Vec<Vec<SqlValue>>)> {
     }).collect()
 }
 
-fn meta(path: &Path) -> (u64, u64, Option<Vec<u8>>) {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap()
-        .query_row(
-            "SELECT last_opened,revision,opened_by FROM meta",
-            [],
-            |row| {
-                let epoch: Vec<u8> = row.get(0)?;
-                let revision: Vec<u8> = row.get(1)?;
-                Ok((
-                    u64::from_be_bytes(epoch.try_into().unwrap()),
-                    u64::from_be_bytes(revision.try_into().unwrap()),
-                    row.get(2)?,
-                ))
-            },
-        )
-        .unwrap()
+/// The last epoch, the revision and the opening command of the store whose
+/// file, before any mutation, is `file` and whose log is `log`: a start is
+/// first in the log.
+fn opening(out: &Path, file: &Path, log: &Path) -> (u64, u64, Option<OpeningAttempt>) {
+    let copy = out.join("opening");
+    fs::create_dir_all(&copy).unwrap();
+    let path = copy.join("store.sqlite");
+    fs::copy(file, &path).unwrap();
+    fs::copy(log, log_of(&path)).unwrap();
+    let state = LogStore::inspect(&path).unwrap();
+    fs::remove_dir_all(&copy).unwrap();
+    let ledger = &state.ledger;
+    (
+        ledger.last_opened().get(),
+        state.revision,
+        ledger.opened_by(),
+    )
+}
+
+fn log_of(file: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.mlog", file.display()))
 }
 
 fn corrupt(path: &Path, mutation: Mutation) {
@@ -235,12 +235,12 @@ fn corrupt(path: &Path, mutation: Mutation) {
 /// The real external reader is called after mutating an isolated image at an
 /// idle inspection seam. There is no substitute empty/error-returning reader.
 struct ReceptionBackend {
-    inner: Sqlite,
+    inner: Log,
     mutation: Mutation,
     inspected: Cell<bool>,
 }
 impl Backend for ReceptionBackend {
-    type Store = SqliteStore;
+    type Store = LogStore;
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -248,13 +248,13 @@ impl Backend for ReceptionBackend {
         &mut self,
         incarnation: StoreIncarnation,
         limits: Limits,
-    ) -> Result<SqliteStore, ReadError> {
+    ) -> Result<LogStore, ReadError> {
         self.inner.create(incarnation, limits)
     }
-    fn reopen_after_crash(&mut self, store: SqliteStore) -> Result<SqliteStore, ReadError> {
+    fn reopen_after_crash(&mut self, store: LogStore) -> Result<LogStore, ReadError> {
         self.inner.reopen_after_crash(store)
     }
-    fn inspect(&self, store: Option<&SqliteStore>) -> Result<DurableState, ReadError> {
+    fn inspect(&self, store: Option<&LogStore>) -> Result<DurableState, ReadError> {
         if !self.inspected.replace(true) {
             match self.mutation {
                 Mutation::InspectRoute => corrupt(&self.inner.path, Mutation::InspectRoute),
@@ -316,11 +316,11 @@ fn receive(root: &Path, out: &Path, case: Case) {
     let scenario = Scenario::read(&document).unwrap();
     let fixture = read_json(&out.join(FIXTURE));
     let source_path = out.join("baseline.sqlite");
-    let mut source_backend = Sqlite::new(source_path.clone());
+    let mut source_backend = Log::new(source_path.clone());
     let Setup {
         mut settings,
         population,
-        store,
+        mut store,
     } = Setup::from_fixture(
         &mut source_backend,
         &fixture,
@@ -329,6 +329,7 @@ fn receive(root: &Path, out: &Path, case: Case) {
         scenario.faults.len(),
     )
     .unwrap();
+    store.compact().unwrap();
     drop(store);
     // Explicitly document the reference image as a closed, checkpointed DB.
     let source_connection = Connection::open(&source_path).unwrap();
@@ -339,12 +340,12 @@ fn receive(root: &Path, out: &Path, case: Case) {
     let database = out.join("store/case.sqlite");
     fs::create_dir_all(database.parent().unwrap()).unwrap();
     fs::copy(&source_path, &database).unwrap();
-    let mut sqlite = Sqlite::new(database.clone());
-    let store = sqlite
-        .reopen_after_crash(SqliteStore::open(&database).unwrap())
+    let mut backend = Log::new(database.clone());
+    let store = backend
+        .reopen_after_crash(open_log(&database).unwrap())
         .unwrap();
     let reference = tables(&database);
-    let initial_meta = meta(&database);
+    let initial = opening(out, &source_path, &log_of(&database));
     let retained_database = if case.mutation == Mutation::Access {
         out.join("retained-inaccessible.sqlite")
     } else if case.mutation == Mutation::InspectAccess {
@@ -400,7 +401,7 @@ fn receive(root: &Path, out: &Path, case: Case) {
     let outcome = run(Plan {
         scenario: &scenario,
         backend: ReceptionBackend {
-            inner: sqlite,
+            inner: backend,
             mutation: case.mutation,
             inspected: Cell::new(false),
         },
@@ -494,10 +495,15 @@ fn receive(root: &Path, out: &Path, case: Case) {
                 "StoreCommitStable" | "PublicationAdmitted" | "PeerPacketObserved" | "FrameWritten"
             )
         )));
-        let now = meta(&retained_database);
+        let log = if case.mutation == Mutation::InspectAccess {
+            log_of(&retained_database)
+        } else {
+            log_of(&database)
+        };
+        let now = opening(out, &source_path, &log);
         let opened = case.phase != Some("Open");
-        assert_eq!(now.0, initial_meta.0 + u64::from(opened));
-        assert_eq!(now.1, initial_meta.1 + u64::from(opened));
+        assert_eq!(now.0, initial.0 + u64::from(opened));
+        assert_eq!(now.1, initial.1 + u64::from(opened));
         assert_eq!(now.2.is_some(), opened);
         let durable = tables(&retained_database);
         if case.mutation == Mutation::InspectRoute {
@@ -629,7 +635,7 @@ fn a_collector_refusal_cannot_erase_a_confirmed_sigkill() {
     let scenario = Scenario::read(&read_json(&out.join(SCENARIO))).unwrap();
     let fixture = read_json(&out.join(FIXTURE));
     let database = out.join("store/case.sqlite");
-    let mut backend = Sqlite::new(database.clone());
+    let mut backend = Log::new(database.clone());
     let Setup {
         settings,
         population,
@@ -693,8 +699,7 @@ fn a_collector_refusal_cannot_erase_a_confirmed_sigkill() {
         !Path::new(&format!("/proc/{}", pids[0])).exists(),
         "the killed child was reaped"
     );
-    let reopened =
-        SqliteStore::open(&database).expect("the killed child's writer lock is released");
+    let reopened = open_log(&database).expect("the killed child's writer lock is released");
     let durable = mqttiumd_store_api::DurableStore::snapshot(&reopened).unwrap();
     assert_eq!(
         durable.publications.len(),

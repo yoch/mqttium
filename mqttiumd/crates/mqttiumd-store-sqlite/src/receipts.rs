@@ -1,33 +1,340 @@
-//! Bounded retirement controls. These have no OperationId or recursive receipt.
-use super::*;
-use mqttiumd_contract::ids::{LogicalOwnerId, PayloadSeq, PublicationSeq};
-use mqttiumd_contract::receipts::{
-    MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS, RECEIPT_WINDOW, ReceiptCollectionRefusal,
+//! The receipts of the operations, and how far those of each origin were
+//! collected.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, params};
+
+use mqttiumd_contract::ids::{
+    DeliveryId, LogicalOwnerId, OperationId, OperationSeq, OutboundPacketId, PayloadSeq,
+    PublicationId, PublicationSeq, Revision, RunEpoch, SessionId,
 };
+use mqttiumd_contract::outcome::{CommitFacts, ReplayOrder};
+use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
+use mqttiumd_store_api::{Decision, ReadBudget, ReadError};
 
-// Compiled, narrow system-reception mutations. Ordinary builds keep all guards.
-pub(crate) const MUTANT_DELETE_WITHOUT_CLOSURE: bool = false;
-pub(crate) const MUTANT_ALLOW_OLD_PUBLICATION: bool = false;
-pub(crate) const MUTANT_ALLOW_OLD_PAYLOAD: bool = false;
-pub(crate) const MUTANT_DOUBLE_RECEIPT_CREDIT: bool = false;
+use crate::codec::{Corrupt, blob_exchange, blob_u64, codes_reason, exchange_blob, reason_codes};
+use crate::error::Fault;
+use crate::meta::Meta;
+use crate::{reader, sessions};
 
-fn origin_bounds(origin: ReceiptOrigin, through: OperationSeq) -> ([u8; 32], [u8; 32]) {
-    (
-        OperationId::new(
-            origin.incarnation,
-            origin.epoch,
-            origin.owner,
-            OperationSeq::new(0),
-        )
-        .to_be_bytes(),
-        OperationId::new(origin.incarnation, origin.epoch, origin.owner, through).to_be_bytes(),
-    )
+pub(crate) fn decision_of(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<DecisionColumns> {
+    Ok(DecisionColumns {
+        decision: row.get(first)?,
+        publication: reader::optional_blob(row, first + 1, 32)?,
+        exchange: reader::optional_blob(row, first + 2, 16)?,
+        reason: row.get(first + 3)?,
+        resource: row.get(first + 4)?,
+        facts: reader::optional_blob(row, first + 5, 96)?,
+    })
 }
 
-pub(crate) fn decode_frontier(
-    row: &rusqlite::Row<'_>,
-    meta: &Meta,
-) -> Result<ReceiptClosure, Fault> {
+pub(crate) struct DecisionColumns {
+    decision: i64,
+    publication: Option<Vec<u8>>,
+    exchange: Option<Vec<u8>>,
+    reason: Option<i64>,
+    resource: Option<i64>,
+    facts: Option<Vec<u8>>,
+}
+
+const DECISION_ADMITTED: i64 = 1;
+const DECISION_RELEASED: i64 = 2;
+const DECISION_REJECTED: i64 = 3;
+
+impl DecisionColumns {
+    pub(crate) fn decode(&self) -> Result<Decision, Corrupt> {
+        let exchange = || blob_exchange(self.exchange.as_deref().ok_or(Corrupt)?);
+        match self.decision {
+            DECISION_ADMITTED => Ok(Decision::Committed(CommitFacts::PublicationAdmitted {
+                publication: PublicationId::from_be_slice(
+                    self.publication.as_deref().ok_or(Corrupt)?,
+                )
+                .map_err(|_| Corrupt)?,
+                exchange: exchange()?,
+            })),
+            DECISION_RELEASED => Ok(Decision::Committed(CommitFacts::InboundReleased {
+                exchange: exchange()?,
+            })),
+            DECISION_REJECTED => Ok(Decision::Rejected(codes_reason(
+                self.reason.ok_or(Corrupt)?,
+                self.resource,
+            )?)),
+            4..=15 => Ok(Decision::Committed(decode_facts(
+                self.decision,
+                self.facts.as_deref().ok_or(Corrupt)?,
+            )?)),
+            _ => Err(Corrupt),
+        }
+    }
+}
+
+pub(crate) fn insert_operation(
+    conn: &Connection,
+    operation: OperationId,
+    recipe: &[u8],
+    decision: Decision,
+) -> Result<(), Fault> {
+    let (code, publication, exchange, reason, resource, facts) = match decision {
+        Decision::Committed(CommitFacts::PublicationAdmitted {
+            publication,
+            exchange,
+        }) => (
+            DECISION_ADMITTED,
+            Some(publication.to_be_bytes()),
+            Some(exchange_blob(exchange)),
+            None,
+            None,
+            None,
+        ),
+        Decision::Committed(CommitFacts::InboundReleased { exchange }) => (
+            DECISION_RELEASED,
+            None,
+            Some(exchange_blob(exchange)),
+            None,
+            None,
+            None,
+        ),
+        Decision::Committed(facts) => {
+            let (code, bytes) = facts_blob(facts).ok_or(Fault::Corrupt)?;
+            (code, None, None, None, None, Some(bytes))
+        }
+        Decision::Rejected(rejected) => {
+            let (reason, resource) = reason_codes(rejected);
+            (DECISION_REJECTED, None, None, Some(reason), resource, None)
+        }
+    };
+    conn.prepare_cached(
+        "INSERT INTO operations(id,decision,publication,exchange,reason,resource,recipe,facts) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    )?
+    .execute(params![
+        operation.to_be_bytes().as_slice(),
+        code,
+        publication.as_ref().map(<[u8; 32]>::as_slice),
+        exchange.as_ref().map(<[u8; 16]>::as_slice),
+        reason,
+        resource,
+        recipe,
+        facts
+    ])?;
+    Ok(())
+}
+
+/// None for facts that have columns of their own.
+/// Decision4: session8 + routeRevision8 + replayed4 + replayedQos0:4 + paged1 +
+/// order8. Older inline receipts have no order (zero). Decisions5/6: publication32 + index4 + target8 +
+/// packet2 + claim32. Decision14: session8 + served4 + replayed4 + exhausted1.
+/// Decision15: publication32 + value1.
+/// Every integer is big-endian.
+fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let code = match facts {
+        CommitFacts::WillPublished { will, publication } => {
+            bytes.extend_from_slice(&will.to_be_bytes());
+            bytes.extend_from_slice(&publication.to_be_bytes());
+            12
+        }
+        CommitFacts::SessionLifecycle(change) => return Some((8, sessions::encode(change))),
+        CommitFacts::RetainedQos0Stored { publication } => {
+            bytes.extend_from_slice(&publication.to_be_bytes());
+            9
+        }
+        CommitFacts::RetainedQos0Short { publication, value } => {
+            bytes.extend_from_slice(&publication.to_be_bytes());
+            bytes.push(value.into());
+            15
+        }
+        CommitFacts::DeliveryConsumed { delivery, target } => {
+            bytes.extend_from_slice(&delivery.publication.to_be_bytes());
+            bytes.extend_from_slice(&delivery.index.to_be_bytes());
+            bytes.extend_from_slice(&target.to_be_bytes());
+            7
+        }
+        CommitFacts::SubscriptionsChanged {
+            session,
+            route_revision,
+            replayed,
+            replayed_qos0,
+            replay_order,
+        } => {
+            bytes.extend_from_slice(&session.to_be_bytes());
+            bytes.extend_from_slice(&route_revision.to_be_bytes());
+            bytes.extend_from_slice(&replayed.to_be_bytes());
+            bytes.extend_from_slice(&replayed_qos0.to_be_bytes());
+            bytes.push(replay_order.cutoff_rev().is_some().into());
+            let order = replay_order.order_rev().unwrap_or(Revision::new(0));
+            bytes.extend_from_slice(&order.to_be_bytes());
+            4
+        }
+        CommitFacts::ReplayPageServed {
+            session,
+            served,
+            replayed,
+            exhausted,
+        } => {
+            bytes.extend_from_slice(&session.to_be_bytes());
+            bytes.extend_from_slice(&served.to_be_bytes());
+            bytes.extend_from_slice(&replayed.to_be_bytes());
+            bytes.push(exhausted.into());
+            14
+        }
+        CommitFacts::DeliveryClaimed {
+            delivery,
+            target,
+            packet_id,
+            claim,
+        }
+        | CommitFacts::DeliveryFinished {
+            delivery,
+            target,
+            packet_id,
+            claim,
+        }
+        | CommitFacts::DeliveryPubrelReady {
+            delivery,
+            target,
+            packet_id,
+            claim,
+        }
+        | CommitFacts::DeliveryExpired {
+            delivery,
+            target,
+            packet_id,
+            claim,
+        } => {
+            bytes.extend_from_slice(&delivery.publication.to_be_bytes());
+            bytes.extend_from_slice(&delivery.index.to_be_bytes());
+            bytes.extend_from_slice(&target.to_be_bytes());
+            bytes.extend_from_slice(&packet_id.get().to_be_bytes());
+            bytes.extend_from_slice(&claim.to_be_bytes());
+            match facts {
+                CommitFacts::DeliveryClaimed { .. } => 5,
+                CommitFacts::DeliveryFinished { .. } => 6,
+                CommitFacts::DeliveryExpired { .. } => 11,
+                CommitFacts::DeliveryPubrelReady { .. } => 13,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((code, bytes))
+}
+
+fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corrupt> {
+    if code == 12 && bytes.len() == 64 {
+        return Ok(CommitFacts::WillPublished {
+            will: OperationId::from_be_slice(&bytes[..32]).map_err(|_| Corrupt)?,
+            publication: PublicationId::from_be_slice(&bytes[32..]).map_err(|_| Corrupt)?,
+        });
+    }
+    if code == 9 {
+        return Ok(CommitFacts::RetainedQos0Stored {
+            publication: PublicationId::from_be_slice(bytes).map_err(|_| Corrupt)?,
+        });
+    }
+    if code == 15 {
+        let (value, publication) = bytes.split_last().ok_or(Corrupt)?;
+        return Ok(CommitFacts::RetainedQos0Short {
+            publication: PublicationId::from_be_slice(publication).map_err(|_| Corrupt)?,
+            value: match value {
+                0 => false,
+                1 => true,
+                _ => return Err(Corrupt),
+            },
+        });
+    }
+    if code == 8 {
+        return sessions::decode(bytes);
+    }
+    if code == 7 && bytes.len() == 44 {
+        return Ok(CommitFacts::DeliveryConsumed {
+            delivery: DeliveryId {
+                publication: PublicationId::from_be_slice(&bytes[..32]).map_err(|_| Corrupt)?,
+                index: u32::from_be_bytes(bytes[32..36].try_into().map_err(|_| Corrupt)?),
+            },
+            target: SessionId::from_be_slice(&bytes[36..44]).map_err(|_| Corrupt)?,
+        });
+    }
+    if code == 4 && bytes.len() == 33 {
+        let replayed = u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| Corrupt)?);
+        let replayed_qos0 = u32::from_be_bytes(bytes[20..24].try_into().map_err(|_| Corrupt)?);
+        let inline = replayed != 0 || replayed_qos0 != 0;
+        let replay_order = match (bytes[24], blob_u64(&bytes[25..])?, inline) {
+            // Earlier receipts also used zero when they queued inline copies.
+            (0, 0, _) => ReplayOrder::None,
+            (0, rev, true) => ReplayOrder::Inline(Revision::new(rev)),
+            (1, rev, false) if rev > 0 => ReplayOrder::Pages(Revision::new(rev)),
+            _ => return Err(Corrupt),
+        };
+        return Ok(CommitFacts::SubscriptionsChanged {
+            session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
+            route_revision: Revision::new(blob_u64(&bytes[8..16])?),
+            replayed,
+            replayed_qos0,
+            replay_order,
+        });
+    }
+    if code == 14 && bytes.len() == 17 {
+        return Ok(CommitFacts::ReplayPageServed {
+            session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
+            served: u32::from_be_bytes(bytes[8..12].try_into().map_err(|_| Corrupt)?),
+            replayed: u32::from_be_bytes(bytes[12..16].try_into().map_err(|_| Corrupt)?),
+            exhausted: match bytes[16] {
+                0 => false,
+                1 => true,
+                _ => return Err(Corrupt),
+            },
+        });
+    }
+    if !matches!(code, 5 | 6 | 11 | 13) || bytes.len() != 78 {
+        return Err(Corrupt);
+    }
+    let delivery = DeliveryId {
+        publication: PublicationId::from_be_slice(&bytes[..32]).map_err(|_| Corrupt)?,
+        index: u32::from_be_bytes(bytes[32..36].try_into().map_err(|_| Corrupt)?),
+    };
+    let target = SessionId::from_be_slice(&bytes[36..44]).map_err(|_| Corrupt)?;
+    let packet_id = OutboundPacketId::new(u16::from_be_bytes(
+        bytes[44..46].try_into().map_err(|_| Corrupt)?,
+    ))
+    .ok_or(Corrupt)?;
+    let claim = OperationId::from_be_slice(&bytes[46..78]).map_err(|_| Corrupt)?;
+    Ok(if code == 5 {
+        CommitFacts::DeliveryClaimed {
+            delivery,
+            target,
+            packet_id,
+            claim,
+        }
+    } else if code == 6 {
+        CommitFacts::DeliveryFinished {
+            delivery,
+            target,
+            packet_id,
+            claim,
+        }
+    } else if code == 13 {
+        CommitFacts::DeliveryPubrelReady {
+            delivery,
+            target,
+            packet_id,
+            claim,
+        }
+    } else {
+        CommitFacts::DeliveryExpired {
+            delivery,
+            target,
+            packet_id,
+            claim,
+        }
+    })
+}
+
+fn decode_frontier(row: &rusqlite::Row<'_>, meta: &Meta) -> Result<ReceiptClosure, Fault> {
     let value =
         |index| -> Result<u64, Fault> { Ok(blob_u64(reader::borrow_blob(row, index, 8)?)?) };
     let origin = ReceiptOrigin {
@@ -44,44 +351,6 @@ pub(crate) fn decode_frontier(
         publication_through: PublicationSeq::new(value(3)?),
         payload_through: PayloadSeq::new(value(4)?),
     })
-}
-
-pub(crate) fn frontier(
-    conn: &Connection,
-    meta: &Meta,
-    origin: ReceiptOrigin,
-) -> Result<Option<ReceiptClosure>, Fault> {
-    if origin.incarnation != meta.ledger.incarnation() {
-        return Err(Fault::Corrupt);
-    }
-    let mut statement = conn.prepare_cached("SELECT \
-                                             epoch,owner,consumed_through,publication_through,payload_through \
-                                             FROM receipt_origins \
-                                             WHERE epoch=?1 AND owner=?2")?;
-    let mut rows = statement.query(params![
-        origin.epoch.to_be_bytes().as_slice(),
-        origin.owner.to_be_bytes().as_slice()
-    ])?;
-    rows.next()?
-        .map(|row| decode_frontier(row, meta))
-        .transpose()
-}
-
-pub(crate) fn frontier_cached(
-    conn: &Connection,
-    meta: &Meta,
-    caches: &mut StoreCaches,
-    origin: ReceiptOrigin,
-) -> Result<Option<ReceiptClosure>, Fault> {
-    if origin.incarnation != meta.ledger.incarnation() {
-        return Err(Fault::Corrupt);
-    }
-    if let Some(&cached) = caches.frontiers.get(&origin) {
-        return Ok(cached);
-    }
-    let loaded = frontier(conn, meta, origin)?;
-    caches.insert_frontier(origin, loaded);
-    Ok(loaded)
 }
 
 pub(crate) fn all_frontiers(
@@ -109,396 +378,90 @@ pub(crate) fn all_frontiers(
     Ok(out)
 }
 
-pub(crate) fn capacity(
-    conn: &Connection,
-    meta: &Meta,
-    operation: OperationId,
-    class: Option<ReceiptClass>,
-) -> Result<bool, Fault> {
-    let closure = frontier(conn, meta, ReceiptOrigin::of(operation))?;
-    capacity_with_frontier(conn, meta, operation, class, closure)
-}
+#[cfg(test)]
+mod facts_codec_tests {
+    use super::*;
 
-pub(crate) fn capacity_with_frontier(
-    conn: &Connection,
-    meta: &Meta,
-    operation: OperationId,
-    class: Option<ReceiptClass>,
-    closure: Option<ReceiptClosure>,
-) -> Result<bool, Fault> {
-    if let Some(closure) = closure {
-        let span = operation
-            .sequence()
-            .get()
-            .checked_sub(closure.through.get());
-        if span.is_none_or(|span| span > RECEIPT_WINDOW as u64) {
-            return Ok(false);
+    /// The last eight bytes carry the order of inline copies too. They are 0 in
+    /// the receipts written before.
+    #[test]
+    fn inline_order_in_the_old_receipt_slot() {
+        for (q1, q0) in [(1, 0), (0, 1)] {
+            let facts = |replay_order| CommitFacts::SubscriptionsChanged {
+                session: SessionId::new(7),
+                route_revision: Revision::new(9),
+                replayed: q1,
+                replayed_qos0: q0,
+                replay_order,
+            };
+            let ordered = facts(ReplayOrder::Inline(Revision::new(57)));
+            let (code, mut bytes) = facts_blob(ordered).unwrap();
+            assert_eq!((code, bytes.len(), bytes[24]), (4, 33, 0));
+            assert_eq!(&bytes[25..], &57u64.to_be_bytes());
+            assert_eq!(decode_facts(code, &bytes), Ok(ordered));
+            bytes[24] = 1;
+            assert!(decode_facts(code, &bytes).is_err());
+            bytes[24..].fill(0);
+            assert_eq!(decode_facts(code, &bytes), Ok(facts(ReplayOrder::None)));
         }
     }
-    if class.is_some_and(ReceiptClass::starts_work)
-        && !meta
-            .limits
-            .receipt_slots
-            .has_room_for_new_work(meta.accounts.receipt_slots)
-    {
-        let enabled: bool = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM receipt_origins LIMIT 1)")?
-            .query_row([], |row| row.get(0))?;
-        if enabled {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
 
-fn initial_compatible(conn: &Connection, origin: ReceiptOrigin) -> Result<bool, Fault> {
-    let (first, last) = origin_bounds(origin, OperationSeq::new(u64::MAX));
-    let zero = OperationId::new(
-        origin.incarnation,
-        origin.epoch,
-        origin.owner,
-        OperationSeq::new(0),
-    );
-    if exists(
-        conn,
-        "SELECT 1 FROM operations WHERE id=?1",
-        &zero.to_be_bytes(),
-    )? || fenced(conn, zero)?
-        || exists(conn, "SELECT 1 FROM publications WHERE id=?1", &first)?
-    {
-        return Ok(false);
-    }
-    let budget = ReadBudget::complete();
-    let mut meter = reader::Meter::new(budget);
-    let mut statement = conn.prepare_cached("SELECT \
-                                             id,recipe,decision,publication,exchange,reason,resource,facts \
-                                             FROM operations WHERE id>=?1 AND id<=?2 \
-                                             ORDER BY id")?;
-    let mut rows = statement.query(params![first.as_slice(), last.as_slice()])?;
-    while let Some(row) = rows.next()? {
-        let bytes = reader::borrow_blob(row, 1, budget.max_field_bytes)?;
-        meter.charge(
-            128usize
-                .checked_add(bytes.len())
-                .ok_or(ReadError::LimitExceeded)?,
-        )?;
-        let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-            .map_err(|_| Fault::Corrupt)?;
-        let decision = decision_of(row, 2)?.decode()?;
-        if let Some(admit) = retained::receipt_bounds(operation, bytes, decision)?
-            && (admit.first.sequence().get() == 0
-                || admit.payload.is_some_and(|p| p.sequence().get() == 0))
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-// At most 2*(limit+1) fixed-size keys are copied, then a combined limit is applied.
-fn receipt_keys(
-    conn: &Connection,
-    first: &[u8],
-    last: &[u8],
-    limit: u16,
-) -> Result<Vec<(OperationId, bool)>, Fault> {
-    let ceiling = usize::from(limit) + 1;
-    let mut keys = Vec::new();
-    keys.try_reserve_exact(ceiling * 2)
-        .map_err(|_| ReadError::AllocationFailed)?;
-    for (table, fence) in [("operations", false), ("fences", true)] {
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT id FROM {table} WHERE id>=?1 AND id<=?2 ORDER BY id LIMIT ?3"
-        ))?;
-        let mut rows = statement.query(params![
-            first,
-            last,
-            i64::try_from(ceiling).map_err(|_| Fault::Corrupt)?
-        ])?;
-        while let Some(row) = rows.next()? {
-            keys.push((
-                OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                    .map_err(|_| Fault::Corrupt)?,
-                fence,
-            ));
-        }
-    }
-    keys.sort_unstable();
-    if keys.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(Fault::Corrupt);
-    }
-    Ok(keys)
-}
-
-/// Removes the receipts and the fences of `keys`, which come in order and are
-/// all those between the first and the last of them: one range of each table,
-/// whose count is checked.
-fn remove_keys(
-    conn: &Connection,
-    meta: &mut Meta,
-    keys: &[(OperationId, bool)],
-) -> Result<u64, Fault> {
-    if let (Some((first, _)), Some((last, _))) = (keys.first(), keys.last()) {
-        let fences = keys.iter().filter(|(_, fence)| *fence).count();
-        for (count, sql) in [
-            (
-                keys.len() - fences,
-                "DELETE FROM operations WHERE id>=?1 AND id<=?2",
-            ),
-            (fences, "DELETE FROM fences WHERE id>=?1 AND id<=?2"),
+    /// The facts of a subscription change keep through the stored receipt the
+    /// number of copies its retained replay queued at QoS 1 or 2 (the
+    /// per-session queue bound settles its reservation from it), that of
+    /// messages published at QoS 0, and whether the rest comes in pages.
+    #[test]
+    fn subscription_facts_round_trip_with_the_replayed_counts() {
+        for (replayed, replayed_qos0, cutoff_rev) in [
+            (0, 0, None),
+            (u32::MAX, 1, None),
+            (1, u32::MAX, None),
+            (0, 0, Some(1)),
+            (0, 0, Some(u64::MAX)),
         ] {
-            if count == 0 {
-                continue;
+            let facts = CommitFacts::SubscriptionsChanged {
+                session: SessionId::new(7),
+                route_revision: Revision::new(9),
+                replayed,
+                replayed_qos0,
+                replay_order: cutoff_rev
+                    .map_or(ReplayOrder::None, |n| ReplayOrder::Pages(Revision::new(n))),
+            };
+            let (code, bytes) = facts_blob(facts).expect("stored");
+            let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9];
+            stored.extend_from_slice(&replayed.to_be_bytes());
+            stored.extend_from_slice(&replayed_qos0.to_be_bytes());
+            stored.push(u8::from(cutoff_rev.is_some()));
+            stored.extend_from_slice(&cutoff_rev.unwrap_or(0).to_be_bytes());
+            assert_eq!((code, &bytes), (4, &stored));
+            assert_eq!(decode_facts(code, &bytes), Ok(facts));
+            for short in 0..bytes.len() {
+                assert!(decode_facts(code, &bytes[..short]).is_err());
             }
-            let removed = conn
-                .prepare_cached(sql)?
-                .execute([first.to_be_bytes(), last.to_be_bytes()])?;
-            if removed != count {
-                return Err(Fault::Corrupt);
+            for paged in [stored[24] ^ 1, 2] {
+                stored[24] = paged;
+                assert!(decode_facts(code, &stored).is_err());
             }
         }
     }
-    let removed = u64::try_from(keys.len()).map_err(|_| Fault::Corrupt)?;
-    let mut retained = meta
-        .accounts
-        .receipt_slots
-        .get()
-        .checked_sub(removed)
-        .ok_or(Fault::Corrupt)?;
-    if MUTANT_DOUBLE_RECEIPT_CREDIT {
-        retained = retained.saturating_sub(removed);
-    }
-    meta.accounts.receipt_slots = ReceiptSlots::new(retained);
-    Ok(retained)
-}
 
-pub(crate) fn prepare(
-    conn: &Connection,
-    meta: &mut Meta,
-    collection: ReceiptCollection,
-) -> Result<(ReceiptCollectionReply, bool), Fault> {
-    let refused = |why| Ok((ReceiptCollectionReply::Refused(why), false));
-    let request = collection.closure;
-    let origin = request.origin;
-    if collection.limit == 0 || collection.limit > MAX_COLLECTION_ROWS {
-        return refused(ReceiptCollectionRefusal::LimitExceeded);
-    }
-    if origin.incarnation != meta.ledger.incarnation() {
-        return refused(ReceiptCollectionRefusal::OriginMismatch);
-    }
-    if origin.epoch > meta.ledger.last_opened() {
-        return refused(ReceiptCollectionRefusal::FutureEpoch);
-    }
-    if origin.epoch.get() == 0 || origin.epoch <= meta.collected_through {
-        return refused(ReceiptCollectionRefusal::InvalidFrontier);
-    }
-    let stored = frontier(conn, meta, origin)?;
-    if stored.is_none() {
-        let count: i64 = conn.query_row(
-            "SELECT count(*) FROM (SELECT 1 FROM receipt_origins LIMIT ?1)",
-            [i64::try_from(MAX_RECEIPT_ORIGINS + 1).map_err(|_| Fault::Corrupt)?],
-            |row| row.get(0),
-        )?;
-        if count >= MAX_RECEIPT_ORIGINS as i64 {
-            return refused(ReceiptCollectionRefusal::OriginCapacity);
-        }
-        if !initial_compatible(conn, origin)? {
-            return refused(ReceiptCollectionRefusal::InvalidFrontier);
+    #[test]
+    fn page_facts_round_trip() {
+        for exhausted in [false, true] {
+            let facts = CommitFacts::ReplayPageServed {
+                session: SessionId::new(7),
+                served: 3,
+                replayed: 2,
+                exhausted,
+            };
+            let (code, mut bytes) = facts_blob(facts).expect("stored");
+            let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, 2];
+            stored.push(u8::from(exhausted));
+            assert_eq!((code, &bytes), (14, &stored));
+            assert_eq!(decode_facts(code, &bytes), Ok(facts));
+            assert!(decode_facts(code, &bytes[..16]).is_err());
+            bytes[16] = 2;
+            assert!(decode_facts(code, &bytes).is_err());
         }
     }
-    let prior = stored.unwrap_or(ReceiptClosure::empty(origin));
-    let closure = if request.through <= prior.through {
-        if request.publication_through > prior.publication_through
-            || request.payload_through > prior.payload_through
-        {
-            return refused(ReceiptCollectionRefusal::InvalidFrontier);
-        }
-        prior
-    } else {
-        let span = request
-            .through
-            .get()
-            .checked_sub(prior.through.get())
-            .ok_or(Fault::Corrupt)?;
-        if span > u64::from(MAX_COLLECTION_ROWS) {
-            return refused(ReceiptCollectionRefusal::LimitExceeded);
-        }
-        if request.publication_through < prior.publication_through
-            || request.payload_through < prior.payload_through
-        {
-            return refused(ReceiptCollectionRefusal::InvalidFrontier);
-        }
-        if let Some(why) = refusal(conn, &prior, &request)? {
-            return refused(why);
-        }
-        request
-    };
-    let (first, last) = origin_bounds(origin, closure.through);
-    let mut keys = receipt_keys(conn, &first, &last, collection.limit)?;
-    let more = keys.len() > usize::from(collection.limit);
-    keys.truncate(usize::from(collection.limit));
-    let removed = u16::try_from(keys.len()).map_err(|_| Fault::Corrupt)?;
-    let changed = stored != Some(closure) || removed != 0;
-    if changed && (!MUTANT_DELETE_WITHOUT_CLOSURE || stored.is_none()) {
-        conn.prepare_cached("INSERT INTO \
-                             receipt_origins(epoch,owner,consumed_through,publication_through,payload_through) \
-                             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(epoch,owner) DO UPDATE \
-                             SET \
-                             consumed_through=excluded.consumed_through,publication_through=excluded.publication_through,payload_through=excluded.payload_through")?
-            .execute(params![origin.epoch.to_be_bytes().as_slice(),origin.owner.to_be_bytes().as_slice(),closure.through.to_be_bytes().as_slice(),closure.publication_through.to_be_bytes().as_slice(),closure.payload_through.to_be_bytes().as_slice()])?;
-    }
-    let retained = remove_keys(conn, meta, &keys)?;
-    Ok((
-        ReceiptCollectionReply::Applied {
-            closure,
-            removed,
-            retained,
-            more,
-        },
-        changed,
-    ))
-}
-
-/// Why the receipts after `prior` cannot be closed as `request` asks: each
-/// number up to `request.through` has a receipt or a fence, and no receipt
-/// witnesses an identity above the ones it closes. Both tables are read once,
-/// side by side.
-fn refusal(
-    conn: &Connection,
-    prior: &ReceiptClosure,
-    request: &ReceiptClosure,
-) -> Result<Option<ReceiptCollectionRefusal>, Fault> {
-    let origin = request.origin;
-    let operation = |seq| {
-        OperationId::new(
-            origin.incarnation,
-            origin.epoch,
-            origin.owner,
-            OperationSeq::new(seq),
-        )
-    };
-    let numbers = prior.through.get() + 1..=request.through.get();
-    let range = [numbers.start(), numbers.end()].map(|seq| operation(*seq).to_be_bytes());
-    let mut receipts = conn.prepare_cached(
-        "SELECT id,recipe,decision,publication,exchange,reason,resource,facts \
-         FROM operations WHERE id>=?1 AND id<=?2 ORDER BY id",
-    )?;
-    let mut receipts = receipts.query(range)?;
-    let mut fences =
-        conn.prepare_cached("SELECT id FROM fences WHERE id>=?1 AND id<=?2 ORDER BY id")?;
-    let mut fences = fences.query(range)?;
-    let (mut receipt, mut fence) = (receipts.next()?, fences.next()?);
-    let mut meter = reader::Meter::new(ReadBudget::COLLECTION);
-    for operation in numbers.map(operation) {
-        let id = operation.to_be_bytes();
-        let is_next = |row: Option<&rusqlite::Row<'_>>| -> Result<bool, Fault> {
-            row.map_or(Ok(false), |row| Ok(reader::borrow_blob(row, 0, 32)? == id))
-        };
-        match (is_next(receipt)?, is_next(fence)?, receipt) {
-            (true, true, _) => return Err(Fault::Corrupt),
-            (true, false, Some(row)) => {
-                let recipe = reader::borrow_blob(row, 1, ReadBudget::COLLECTION.max_field_bytes)?;
-                meter.charge(
-                    128usize
-                        .checked_add(recipe.len())
-                        .ok_or(ReadError::LimitExceeded)?,
-                )?;
-                let decision = decision_of(row, 2)?.decode()?;
-                if let Some(admit) = retained::receipt_bounds(operation, recipe, decision)?
-                    && (admit.last.sequence() > request.publication_through
-                        || admit
-                            .payload
-                            .is_some_and(|p| p.sequence() > request.payload_through))
-                {
-                    return Ok(Some(ReceiptCollectionRefusal::InvalidFrontier));
-                }
-                receipt = receipts.next()?;
-            }
-            (false, true, _) => {
-                meter.charge(32)?;
-                fence = fences.next()?;
-            }
-            _ => return Ok(Some(ReceiptCollectionRefusal::Gap)),
-        }
-    }
-    Ok(None)
-}
-
-pub(crate) fn prepare_closed(
-    conn: &Connection,
-    meta: &mut Meta,
-    collection: ClosedReceiptCollection,
-) -> Result<(ClosedReceiptReply, bool), Fault> {
-    let refused = |why| Ok((ClosedReceiptReply::Refused(why), false));
-    if collection.limit == 0 || collection.limit > MAX_COLLECTION_ROWS {
-        return refused(ReceiptCollectionRefusal::LimitExceeded);
-    }
-    if meta.ledger.phase_of(collection.through) != EpochPhase::Closed {
-        return refused(ReceiptCollectionRefusal::FutureEpoch);
-    }
-    let through = collection.through.max(meta.collected_through);
-    let incarnation = meta.ledger.incarnation();
-    let first = OperationId::new(
-        incarnation,
-        RunEpoch::new(1),
-        LogicalOwnerId::new(0),
-        OperationSeq::new(0),
-    )
-    .to_be_bytes();
-    let last = OperationId::new(
-        incarnation,
-        through,
-        LogicalOwnerId::new(u64::MAX),
-        OperationSeq::new(u64::MAX),
-    )
-    .to_be_bytes();
-    let mut keys = receipt_keys(conn, &first, &last, collection.limit)?;
-    let mut origins = Vec::new();
-    origins
-        .try_reserve_exact(usize::from(collection.limit) + 1)
-        .map_err(|_| ReadError::AllocationFailed)?;
-    let mut statement = conn.prepare_cached(
-        "SELECT epoch,owner FROM receipt_origins \
-         WHERE epoch>=?1 AND epoch<=?2 \
-         ORDER BY epoch,owner LIMIT ?3",
-    )?;
-    let mut rows = statement.query(params![
-        RunEpoch::new(1).to_be_bytes().as_slice(),
-        through.to_be_bytes().as_slice(),
-        i64::from(collection.limit) + 1
-    ])?;
-    while let Some(row) = rows.next()? {
-        origins.push((reader::copy_blob(row, 0, 8)?, reader::copy_blob(row, 1, 8)?));
-    }
-    let more = keys
-        .len()
-        .checked_add(origins.len())
-        .ok_or(ReadError::LimitExceeded)?
-        > usize::from(collection.limit);
-    keys.truncate(usize::from(collection.limit));
-    origins.truncate(usize::from(collection.limit) - keys.len());
-    let removed = u16::try_from(keys.len()).map_err(|_| Fault::Corrupt)?;
-    let removed_origins = u16::try_from(origins.len()).map_err(|_| Fault::Corrupt)?;
-    let changed = through != meta.collected_through || removed != 0 || removed_origins != 0;
-    let retained = remove_keys(conn, meta, &keys)?;
-    for (epoch, owner) in origins {
-        if conn
-            .prepare_cached("DELETE FROM receipt_origins WHERE epoch=?1 AND owner=?2")?
-            .execute(params![epoch, owner])?
-            != 1
-        {
-            return Err(Fault::Corrupt);
-        }
-    }
-    meta.collected_through = through;
-    Ok((
-        ClosedReceiptReply::Applied {
-            through,
-            removed,
-            removed_origins,
-            retained,
-            more,
-        },
-        changed,
-    ))
 }

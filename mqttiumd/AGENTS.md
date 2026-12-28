@@ -38,17 +38,19 @@ directories are generated and never committed.
 ```bash
 tools/run_campaign.sh tests/scenarios/p1/P1-02.json /tmp/p1-02        # seed 1
 tools/run_campaign.sh tests/scenarios/qabs/QABS-B.json /tmp/qabs-b 7  # another seed
-tools/run_campaign.sh tests/scenarios/p1/P1-02.json /tmp/p1-02-sqlite 1 sqlite
+tools/run_campaign.sh tests/scenarios/p1/P1-02.json /tmp/p1-02-log 1 log
 ```
 
 The fourth argument names the store: `sim-store` (the default) or
-`sqlite`, the store of `crates/mqttiumd-store-sqlite` in one file of the
-campaign. On both, a crash of a scenario is simulated inside one
-process: the adapter is dropped and the store recovered or reopened. No
-process is killed and nothing is shown about `fsync` or power loss.
+`log`, the log store of `crates/mqttiumd-store-volatile`, with the contents
+of the messages in its file, as the mode `durable` of the product. The
+contracts name a store in a file `sqlite`: so do the trace and the manifest.
+On both, a crash of a scenario is simulated inside one process: the adapter
+is dropped and the store recovered or reopened. No process is killed and
+nothing is shown about `fsync` or power loss.
 
-A third value, `sqlite-group`, is the SQLite store behind a writer of the
-bench that commits the commands waiting together in one transaction
+A third value, `log-group`, is the log store behind a writer of the
+bench that commits the commands waiting together in one frame
 (record 0045). It runs in-process only, and only the scenarios of
 `tests/scenarios/group/` reach a group of more than one command; their
 README states what such a run shows and what it does not.
@@ -63,15 +65,15 @@ second time from the archive to compare it with the one the manifest
 names. The campaign directory must be outside the work tree:
 
 ```bash
-tools/run_qualifying_campaign.sh tests/scenarios/p1/P1-02.json /tmp/p1-02-q 1 sqlite
+tools/run_qualifying_campaign.sh tests/scenarios/p1/P1-02.json /tmp/p1-02-q 1 log
 ```
 
 By default the process under test runs inside the runner and a crash is
-simulated. On the SQLite store it can run in a child process
+simulated. On the log store it can run in a child process
 (`--process child`, the fifth argument of the two scripts above): the
 supervisor then kills that child with SIGKILL where the scenario crashes
 the broker, waits for its end by that signal, and starts another child on
-the same database file. The script below plays such a run rebuilt from
+the same files. The script below plays such a run rebuilt from
 its source, which must qualify, and plays it again under `strace` to keep
 the kernel's account of the kill; `tools/check_campaign_kill.py` checks
 both. It shows the loss of the process after a commit, outside any
@@ -91,7 +93,7 @@ the clean tree and one from a modified worktree, degrades independent
 copies, and requires each refusal for its own reason:
 
 ```bash
-tools/run_recompute_reception.sh /tmp/recompute-reception sqlite
+tools/run_recompute_reception.sh /tmp/recompute-reception log
 ```
 
 The command a campaign records in `campaign.json` (`commands.replay`)
@@ -120,7 +122,7 @@ failing assertion and its reason with `expected.json`:
 
 ```bash
 tools/run_loop_mutants.sh
-tools/run_loop_mutants.sh --backend sqlite
+tools/run_loop_mutants.sh --backend log
 ```
 
 `proofs/` is a workspace of its own, so the four commands above do not see

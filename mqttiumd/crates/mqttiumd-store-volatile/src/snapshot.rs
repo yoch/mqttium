@@ -1,4 +1,4 @@
-//! File-backed handle pairing `VolatileStore` with `SqliteStore`'s exclusive
+//! File-backed handle pairing `VolatileStore` with the exclusive
 //! writer lease and atomic snapshot writer.
 
 use std::ops::{Deref, DerefMut};

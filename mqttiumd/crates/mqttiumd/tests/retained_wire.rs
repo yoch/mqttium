@@ -1,5 +1,5 @@
 //! Retained messages read on the wire (slice 4 of lot 13), at level 5 and
-//! at level 4, on the SQLite store: Retain Handling 2, the removal by an
+//! at level 4, on the durable store: Retain Handling 2, the removal by an
 //! empty retained PUBLISH, the stored QoS, the RETAIN flag of a replay and
 //! the replay that a repeated identical SUBSCRIBE causes.
 //!
@@ -141,7 +141,7 @@ enum RetainedRow {
     StoreRefused(String),
 }
 
-/// Inspects the running (or stopped) broker's SQLite store and returns
+/// Inspects the running (or stopped) broker's durable store and returns
 /// whether `topic` currently has a retained row (and, if so, its payload).
 fn retained_row(dir: &Path, topic: &[u8]) -> RetainedRow {
     let state = match mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite")) {
@@ -582,7 +582,7 @@ fn an_empty_retained_publish_removes_the_retained_message() {
     ];
     let after_clear = retained_row(&broker.dir, b"r/c");
     let reads = drained_after_subscribe(&broker, V5, b"r/c", 0x01);
-    // Drop clients, restart the broker on the same SQLite store, and verify a
+    // Drop clients, restart the broker on the same durable store, and verify a
     // fresh subscriber still observes no retained message after recovery.
     drop(existing);
     drop(control);

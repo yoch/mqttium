@@ -2,15 +2,15 @@
 # Runs one campaign with the runner of the bench, then has the oracle
 # judge the directory it wrote (lot L4). Run from the mqttiumd directory:
 #
-#   tools/run_campaign.sh <scenario> <empty campaign directory> [seed] [sim-store|sqlite|sqlite-group] [in-process|child]
+#   tools/run_campaign.sh <scenario> <empty campaign directory> [seed] [sim-store|log|log-group] [in-process|child]
 #
-# sqlite-group is the SQLite store with a writer that commits the commands
-# waiting together in one transaction (record 0045); it runs in-process
+# log-group is the log store with a writer that commits the commands
+# waiting together in one frame of its log (record 0045); it runs in-process
 # only. The scenarios of tests/scenarios/group/ reach a group of two.
 #
 # The fifth argument is where the process under test runs: inside the
 # runner (the default: a crash is simulated), or in a child process on
-# the SQLite store, where a crash is a SIGKILL of that child.
+# the log store, where a crash is a SIGKILL of that child.
 #
 # The runner computes no verdict. The exit status is the oracle's:
 # 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 OUT_OF_SCOPE; 70 when the oracle
@@ -20,7 +20,7 @@
 set -euo pipefail
 
 if [[ $# -lt 2 || $# -gt 5 ]]; then
-    echo "usage: tools/run_campaign.sh <scenario> <empty campaign directory> [seed] [sim-store|sqlite|sqlite-group] [in-process|child]" >&2
+    echo "usage: tools/run_campaign.sh <scenario> <empty campaign directory> [seed] [sim-store|log|log-group] [in-process|child]" >&2
     exit 2
 fi
 scenario=$1

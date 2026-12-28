@@ -37,7 +37,7 @@ impl Drop for Directory {
     }
 }
 
-/// A broker on the SQLite store of `dir` (created or reopened).
+/// A broker on the durable store of `dir` (created or reopened).
 fn start_broker(dir: &Path) -> Broker {
     let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
     command.args([

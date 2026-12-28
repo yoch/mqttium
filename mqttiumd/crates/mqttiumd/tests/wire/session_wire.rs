@@ -385,10 +385,6 @@ fn a_second_connect_and_a_takeover_each_publish_the_will_once() {
 /// before any CONNACK is read, so the broker takes several in one pass and
 /// commits their session opens as one group of its store. Each one is
 /// answered, and each Will is published once when its connection is lost.
-///
-/// The SQLite store left undecided every member of a group that came
-/// after one installing a Will: those connections got no CONNACK and were
-/// closed at the CONNECT deadline.
 #[test]
 fn a_burst_of_connections_with_wills_is_answered_whole() {
     const BURST: usize = 16;

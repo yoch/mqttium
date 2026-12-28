@@ -20,8 +20,8 @@ wrong assertion or failed clean positive aborts the reception.
 | `continuous-domain-progress-lost` | `continuous_domain_progress_lost` | Repeated same-domain reopen must account elapsed ticks so a detached session actually expires rather than surviving indefinitely. |
 
 `expected.json` names the exact test and package for each patch. The first
-three are pure owner transition tests; the fourth exercises both stores and
-SQLite reopen through public store APIs with an injected clock domain. They
+three are pure owner transition tests; the fourth opens the log store again
+through its public API with an injected clock domain. They
 are implementation controls, separate from the real-client reception,
 per-process crash witnesses, finite specification-model mutations and existing
 independent-oracle qualifications.

@@ -196,7 +196,7 @@ impl StoreBackend {
     fn apply_group(
         &mut self,
         commands: &[&mqttiumd_contract::command::Command],
-    ) -> Result<Vec<mqttiumd_store_api::Applied>, mqttiumd_store_sqlite::GroupRefused> {
+    ) -> Result<Vec<mqttiumd_store_api::Applied>, mqttiumd_store_volatile::GroupRefused> {
         match self {
             Self::Log(s) => s.apply_group(commands),
             Self::Volatile { handle, dirty, .. } => {

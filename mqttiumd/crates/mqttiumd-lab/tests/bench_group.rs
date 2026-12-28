@@ -1,7 +1,7 @@
 //! Group commit judged by the oracle (record 0045).
 //!
-//! On the backend `sqlite-group` the store adapter of the bench commits
-//! the commands that wait together through `SqliteStore::apply_group`, and
+//! On the backend `log-group` the store adapter of the bench commits
+//! the commands that wait together through `LogStore::apply_group`, and
 //! the oracle judges the trace of such a run as it judges any other, up to
 //! the acknowledgements the peers observed.
 //!
@@ -26,7 +26,7 @@ use bench_support::{Campaign, judge, not_passing, records, root, run_scenario_on
 use mqttiumd_lab::bench::campaign::{Request, execute};
 use serde_json::Value;
 
-const GROUP: &str = "sqlite-group";
+const GROUP: &str = "log-group";
 /// The scenarios with two admissions waiting together.
 const GROUPED: [&str; 3] = [
     "tests/scenarios/group/GROUP-A.json",
@@ -111,9 +111,9 @@ fn a_group_of_two_is_committed_and_the_oracle_passes_the_run() {
             "{scenario}: the second admission is committed before the first is answered"
         );
 
-        // What the campaign says of itself. The store is SQLite; the
-        // writer is named where the run is asked for and replayed.
-        assert_eq!(summary["covers"]["backend"], "sqlite");
+        // What the campaign says of itself: the store and its writer, as
+        // the run is asked for and replayed.
+        assert_eq!(summary["covers"]["backend"], GROUP);
         assert!(
             summary["covers"]["commit"]
                 .as_str()
@@ -123,7 +123,7 @@ fn a_group_of_two_is_committed_and_the_oracle_passes_the_run() {
         assert!(
             summary["commands"]["replay"]
                 .as_str()
-                .is_some_and(|replay| replay.contains(" --backend sqlite-group ")),
+                .is_some_and(|replay| replay.contains(" --backend log-group ")),
             "{scenario}: the replay names the writer"
         );
         let header = &records(&campaign.trace())[0];
@@ -152,13 +152,13 @@ fn a_group_of_two_is_committed_and_the_oracle_passes_the_run() {
     }
 }
 
-/// The same scenarios with one transaction for each command, on SQLite
-/// and on the deterministic store: the oracle passes them too, and no
+/// The same scenarios with one transaction for each command, on the log
+/// store and on the deterministic store: the oracle passes them too, and no
 /// commit comes before the result of the one before it.
 #[test]
 fn the_group_scenarios_pass_with_one_transaction_for_each_command() {
     for scenario in GROUPED {
-        for backend in ["sqlite", "sim-store"] {
+        for backend in ["log", "sim-store"] {
             let campaign = run_scenario_on(scenario, 1, "group-alone", backend);
             assert_eq!(campaign.report.stopped, None, "{scenario} on {backend}");
             assert_eq!(summary(&campaign)["store_groups"], Value::Null);
@@ -186,7 +186,7 @@ fn the_group_scenarios_pass_with_one_transaction_for_each_command() {
 fn a_scenario_with_one_command_at_a_time_is_unchanged_by_the_grouped_writer() {
     for scenario in ALONE {
         let grouped = run_scenario_on(scenario, 1, "alone-grouped", GROUP);
-        let alone = run_scenario_on(scenario, 1, "alone-sqlite", "sqlite");
+        let alone = run_scenario_on(scenario, 1, "alone-log", "log");
         assert_eq!(grouped.report.stopped, alone.report.stopped, "{scenario}");
         // QABS-C never lets its one command enter the writer.
         let largest = summary(&grouped)["store_groups"]["largest_group"].clone();

@@ -1,4 +1,4 @@
-//! Same bounded intent authority as SQLite; no source-session lifetime dependency.
+//! Same bounded intent authority as the stores of the product; no source-session lifetime dependency.
 use super::*;
 use mqttiumd_contract::command::{Costs, InlineClaim, PayloadRef, Recipe, Target};
 use mqttiumd_contract::wide::WideWill;

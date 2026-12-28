@@ -2,14 +2,14 @@
 # Plays the mutations of the real loop (lot L4) and checks that the oracle
 # rejects each for its own reason. Run from the mqttiumd directory:
 #
-#   tools/run_loop_mutants.sh [--backend sim-store|sqlite]
+#   tools/run_loop_mutants.sh [--backend sim-store|log]
 #
 # The runner plays every mutation on the backend given (sim-store when
 # none is); an entry that names `backends` is played only on those. An
 # entry that names `runner_backend` is played by the runner on that
 # backend instead, on the runs its `backends` select: the mutation of the
-# grouped writer (sqlite-group, record 0045) is played with the SQLite
-# mutations.
+# grouped writer (log-group, record 0045) is played with the mutations of
+# the log store.
 # Each mutation of tests/mutants/loop/ is a unified diff named *.mutant
 # (the root .gitignore ignores *.patch and *.diff as review artefacts). It
 # is applied to a temporary worktree of the repository, never to the
@@ -28,7 +28,7 @@ if [[ ${1:-} == --backend ]]; then
     backend=${2:?--backend needs a name}
     shift 2
 fi
-[[ $# -eq 0 ]] || { echo "usage: $0 [--backend sim-store|sqlite]" >&2; exit 64; }
+[[ $# -eq 0 ]] || { echo "usage: $0 [--backend sim-store|log]" >&2; exit 64; }
 here=$(pwd)
 expected=tests/mutants/loop/expected.json
 repository=$(git rev-parse --show-toplevel)

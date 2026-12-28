@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Plays a scenario on the SQLite store with the process under test in a
+# Plays a scenario on the log store with the process under test in a
 # child process, killed by a real SIGKILL where the scenario crashes the
-# broker and started again on the same database file. Run from the
+# broker and started again on the same files. Run from the
 # mqttiumd directory, on a clean checkout:
 #
 #   tools/run_killed_campaign.sh <scenario> <empty directory> [seed]
@@ -28,7 +28,7 @@
 # and checked, and the script says that the kill has no outside witness.
 #
 # What this shows: the loss of the process and of its volatile state
-# at the scenario's declared barrier, and recovery on the same file. The
+# at the scenario's declared barrier, and recovery on the same files. The
 # K1/K2b scenarios require a build with kill-points; the wrapper selects it
 # explicitly. Nothing about power loss or torn writes: the kernel and its
 # page cache survive.
@@ -51,7 +51,7 @@ fail() {
     exit 1
 }
 
-tools/run_qualifying_campaign.sh "$scenario" "$out/qualifying" "$seed" sqlite child ||
+tools/run_qualifying_campaign.sh "$scenario" "$out/qualifying" "$seed" log child ||
     fail "the rebuilt run with a killed child does not qualify"
 python3 tools/check_campaign_kill.py "$out/qualifying" ||
     fail "the qualifying campaign does not record the kill of its child"
@@ -70,7 +70,7 @@ cargo build -q -p mqttiumd-lab --locked "${feature_arguments[@]}"
 lab=$(cargo metadata --format-version 1 --no-deps --locked |
     python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")/debug/mqttiumd-lab
 arguments=(run --contracts contracts/v1 --scenario "$scenario" --seed "$seed"
-    --backend sqlite --process child --out "$out/witnessed")
+    --backend log --process child --out "$out/witnessed")
 witness=()
 if command -v strace >/dev/null; then
     witness=(strace -f -qq -e trace=kill,wait4 -e signal=none -o "$out/kill-witness.strace")

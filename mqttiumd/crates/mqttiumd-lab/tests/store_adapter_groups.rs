@@ -6,7 +6,7 @@
 //! function that commits a group applies its commands one after the other
 //! and records how it was called: these tests are about the adapter, not
 //! about a store. `tests/bench_group.rs` plays the same adapter on
-//! `SqliteStore::apply_group`.
+//! `LogStore::apply_group`.
 
 use std::cell::RefCell;
 

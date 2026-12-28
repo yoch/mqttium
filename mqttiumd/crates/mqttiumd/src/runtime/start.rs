@@ -782,7 +782,6 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
             json!({
                 "details": {
                     "test_hooks": cfg!(feature="test-hooks"),
-                    "sqlite_kill_points": mqttiumd_store_sqlite::KILL_POINTS_ENABLED,
                 },
             }),
         )

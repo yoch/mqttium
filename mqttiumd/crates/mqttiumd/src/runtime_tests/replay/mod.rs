@@ -462,7 +462,7 @@ impl Drop for Directory {
 }
 
 /// The world of one replay of `schedule`, on the store and journal of
-/// `dir`: a stepped writer on a durable SQLite store with no hooks directory.
+/// `dir`: a stepped writer on a durable store with no hooks directory.
 /// The virtual clock is frozen before anything is built, so every actor's first reading is its base.
 /// The owners' side of the writer lives as long as the test process, as
 /// the runtime borrows it.

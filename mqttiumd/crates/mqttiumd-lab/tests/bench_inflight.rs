@@ -1,4 +1,4 @@
-//! A command parked inside SQLite stays in flight until SIGKILL.
+//! A command parked inside the store stays in flight until SIGKILL.
 #[path = "bench_support.rs"]
 mod bench_support;
 
@@ -34,7 +34,7 @@ fn transaction_points_are_refused_before_writing_without_the_child_and_feature()
             out: out.clone(),
             seed: 1,
             run_id: None,
-            backend: "sqlite".to_owned(),
+            backend: "log".to_owned(),
             built_from: None,
             process: process.to_owned(),
         };
@@ -59,7 +59,7 @@ fn acknowledged_transaction_points_kill_and_recover_without_finishing_the_comman
                 "--contracts",
                 "contracts/v1",
                 "--backend",
-                "sqlite",
+                "log",
                 "--process",
                 "child",
             ])
@@ -117,7 +117,10 @@ fn acknowledged_transaction_points_kill_and_recover_without_finishing_the_comman
             let transaction = &campaign["kills"][0]["transaction"];
             assert_eq!(transaction["point"], point);
             assert_eq!(transaction["evidence_retained_before_ack"], true);
-            assert_eq!(transaction["backend_settings"]["wal_autocheckpoint"], 0);
+            assert_eq!(
+                transaction["backend_settings"]["checkpoint_bytes"],
+                u64::MAX
+            );
             assert_eq!(
                 transaction["backend_settings"]["checkpoint_policy"],
                 "disabled-while-kill-hook-armed"
@@ -158,27 +161,13 @@ fn acknowledged_transaction_points_kill_and_recover_without_finishing_the_comman
     }
 }
 
-/// Run explicitly with --features mqttiumd-store-sqlite/kill-points,
+/// Run explicitly with --features mqttiumd-store-volatile/log-write-points,
 /// without the lab's feature, to exercise Cargo's dependency unification.
 #[cfg(not(feature = "kill-points"))]
 #[test]
 fn dependency_feature_unification_cannot_silently_change_the_rebuilt_binary() {
-    use mqttiumd_contract::ids::StoreIncarnation;
     use mqttiumd_lab::bench::campaign::{Request, execute};
-    use mqttiumd_lab::store::conformance::fixture_limits;
-    let probe = bench_support::fresh("unified-probe").with_extension("sqlite");
-    let store = mqttiumd_store_sqlite::SqliteStore::create(
-        &probe,
-        StoreIncarnation::new(1),
-        fixture_limits(),
-    )
-    .unwrap();
-    let instrumented = store.effective_settings().kill_points;
-    drop(store);
-    for suffix in ["", "-wal", "-shm", ".writer-lock"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", probe.display()));
-    }
-    if !instrumented {
+    if !mqttiumd_store_volatile::LOG_WRITE_POINTS_ENABLED {
         return;
     }
     let out = bench_support::fresh("unified-refused");
@@ -189,7 +178,7 @@ fn dependency_feature_unification_cannot_silently_change_the_rebuilt_binary() {
         out: out.clone(),
         seed: 1,
         run_id: None,
-        backend: "sqlite".to_owned(),
+        backend: "log".to_owned(),
         built_from: None,
         process: "in-process".to_owned(),
     };

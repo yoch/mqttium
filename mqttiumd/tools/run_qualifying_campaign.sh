@@ -2,7 +2,7 @@
 # Runs one campaign whose result can qualify, and checks that it does
 # (record 0017). Run from the mqttiumd directory, on a clean checkout:
 #
-#   tools/run_qualifying_campaign.sh <scenario> <empty campaign directory> [seed] [sim-store|sqlite] [in-process|child] [auto|normal|kill-points]
+#   tools/run_qualifying_campaign.sh <scenario> <empty campaign directory> [seed] [sim-store|log] [in-process|child] [auto|normal|kill-points]
 #
 # 1. `run --rebuild` builds the lab binary from an archive of the recorded
 #    content, kept in the campaign as source.tar, and plays the scenario
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 if [[ $# -lt 2 || $# -gt 6 ]]; then
-    echo "usage: tools/run_qualifying_campaign.sh <scenario> <empty campaign directory> [seed] [sim-store|sqlite] [in-process|child] [auto|normal|kill-points]" >&2
+    echo "usage: tools/run_qualifying_campaign.sh <scenario> <empty campaign directory> [seed] [sim-store|log] [in-process|child] [auto|normal|kill-points]" >&2
     exit 2
 fi
 scenario=$1

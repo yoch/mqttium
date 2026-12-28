@@ -4,7 +4,7 @@
 # qualifying run no longer holds. Run from the mqttiumd directory, on a
 # clean checkout:
 #
-#   tools/run_recompute_reception.sh <empty directory> [sim-store|sqlite]
+#   tools/run_recompute_reception.sh <empty directory> [sim-store|log]
 #
 # 1. A qualifying campaign of P1-02 is produced with the oracle of this
 #    checkout (tools/run_qualifying_campaign.sh).
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-    echo "usage: tools/run_recompute_reception.sh <empty directory> [sim-store|sqlite]" >&2
+    echo "usage: tools/run_recompute_reception.sh <empty directory> [sim-store|log]" >&2
     exit 2
 fi
 out=$1

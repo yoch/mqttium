@@ -3,7 +3,7 @@
 //!
 //! The supervisor starts the same binary with the subcommand `child`. The
 //! child runs the real path (the core, the store adapter with its
-//! injection layer, the SQLite store, the timer and the transport) and
+//! injection layer, the log store, the timer and the transport) and
 //! takes one action at a time on its standard input. Its evidence leaves
 //! it on one Unix socket per origin, in a directory only the supervisor's
 //! user can enter; the supervisor reads each socket on a reader of its
@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use mqttiumd_contract::ids::{ConnectionGeneration, SessionId};
 
-use super::backend::sqlite_settings;
+use super::backend::{log_settings, open_log};
 use super::campaign::settings_of;
 use super::collector::{Cause, Collector, KindTable, Origin};
 use super::failure::{ControlCode, ControlPhase};
@@ -47,6 +47,7 @@ use super::protocol::{
 use super::runner::{Population, bound_exchanges, specification};
 use super::scenario::Scenario;
 use mqttiumd_store_api::ReadPhase;
+use mqttiumd_store_volatile::LogStore;
 
 /// How long the supervisor waits for one frame of a child before it stops
 /// the run.
@@ -84,7 +85,7 @@ pub struct Config {
     pub scenario: String,
     pub seed: u64,
     pub run_id: String,
-    /// The SQLite file of the data set.
+    /// The file of the data set, its log beside it.
     pub store: PathBuf,
     /// The clients and the sessions the fixture installed.
     pub sessions: Vec<(String, SessionId)>,
@@ -204,7 +205,7 @@ pub struct Child {
     /// Whether the last action ended: every frame read, acknowledged,
     /// ordered and kept in the trace.
     ended: bool,
-    /// A command still owns its SQLite stack, after the retained hit's ack.
+    /// A command still owns its stack in the store, after the retained hit's ack.
     parked: Option<Value>,
     /// Each non-ack action consumes one serial, including empty actions.
     next_action: u64,
@@ -460,7 +461,7 @@ impl Child {
         loop {
             // Retain the ordered prefix outside the child BEFORE its ack.
             // In particular FaultHit is durable to the surviving process
-            // while the child is still executing the SQLite callback.
+            // while the child is still executing the callback of the store.
             for (origin, line) in self
                 .sequencer
                 .take_contiguous()
@@ -558,7 +559,7 @@ impl Child {
                             let settings: Value = serde_json::from_str(&settings)
                                 .map_err(|why| stop(format!("transaction settings: {why}")))?;
                             if settings["kill_points"] != true
-                                || settings["wal_autocheckpoint"] != 0
+                                || settings["checkpoint_bytes"] != u64::MAX
                             {
                                 return Err(stop(
                                     "transaction park has incompatible effective settings",
@@ -1152,8 +1153,8 @@ impl Relay {
     }
 }
 
-/// Owned IO can be reached from rusqlite's Send callback without unsafe,
-/// a second reader, or a lock held by the action that entered SQLite.
+/// Owned IO can be reached from the Send callback of the store without unsafe,
+/// a second reader, or a lock held by the action that entered the store.
 struct ChildIo {
     relay: Relay,
     actions: BufReader<std::io::Stdin>,
@@ -1162,21 +1163,24 @@ struct ChildIo {
 
 #[cfg(feature = "kill-points")]
 fn arm_transaction_barrier(
-    current: &mut Process<mqttiumd_store_sqlite::SqliteStore>,
+    current: &mut Process<LogStore>,
+    path: &Path,
     choice: &Choice,
     books: &Books,
     io: &Arc<Mutex<ChildIo>>,
     action_sequence: u64,
 ) -> Result<bool, Stop> {
     use crate::store::adapter::FaultPoint;
-    use mqttiumd_store_sqlite::kill_points::KillPoint;
+    use mqttiumd_store_volatile::log::LogWritePoint;
 
     let Some(prepared) = current.prepare_transaction_barrier(choice, books)? else {
         return Ok(false);
     };
     let wanted = match prepared.point {
-        FaultPoint::CommitPrepared => KillPoint::CommitPrepared,
-        FaultPoint::CommitLogged => KillPoint::CommitLogged,
+        // The command is ruled and its frame made; no byte of it is written.
+        FaultPoint::CommitPrepared => LogWritePoint::BeforeAppend,
+        // Its frame is whole and synced; nobody has its result.
+        FaultPoint::CommitLogged => LogWritePoint::AfterSync,
         _ => return Err(stop("an unexpected transaction point")),
     };
     let io = Arc::clone(io);
@@ -1195,71 +1199,72 @@ fn arm_transaction_barrier(
         .keys()
         .filter_map(|id| u32::try_from(*id).ok())
         .collect();
-    current
-        .store_mut_for_kill_hook()
-        .set_kill_hook(Some(Box::new(move |point| {
-            if point != wanted {
-                return;
-            }
-            let outcome = (|| -> Result<(), String> {
-                let mut io = io.lock().map_err(|_| "the child IO lock is poisoned")?;
-                let ChildIo {
-                    relay,
-                    actions,
-                    reports,
-                } = &mut *io;
-                // The record was prepared earlier, but its bytes leave the
-                // process only NOW, from the actual SQLite callback.
-                relay.send_lines(&prepared.lines, actions)?;
-                relay.drain(actions)?;
-                let fault = u32::try_from(prepared.scenario_fault)
-                    .map_err(|_| "transaction fault index does not fit")?;
-                write_frame(
-                    reports,
-                    &Report::State {
-                        busy: true,
-                        halted: true,
-                        armed,
-                        barrier: Some(fault),
-                        hits: hits.clone(),
-                        held: held.clone(),
-                    }
-                    .encode(),
-                )
-                .map_err(|why| why.to_string())?;
-                write_frame(
-                    reports,
-                    &Report::Parked {
-                        action_sequence,
-                        last_emission: relay.last.ok_or("transaction hit was not emitted")?,
-                        fault,
-                        point: prepared.point.name().to_owned(),
-                        settings: for_hook
-                            .lock()
-                            .map_err(|_| "settings lock poisoned")?
-                            .to_string(),
-                    }
-                    .encode(),
-                )
-                .map_err(|why| why.to_string())?;
-                // An outstanding SQLite call has no action reply. This read
-                // parks its stack until SIGKILL; EOF or any extra action is
-                // an explicit protocol failure, never a completed command.
-                match read_frame(actions).map_err(|why| why.to_string())? {
-                    None => Err("the supervisor closed a parked transaction".to_owned()),
-                    Some(_) => Err("an action followed a parked transaction".to_owned()),
+    let store = current.store_mut_for_kill_hook();
+    // Nothing but the command writes while the point is armed.
+    store.set_checkpoint_bytes(u64::MAX);
+    store.set_write_hook(Some(Box::new(move |point| {
+        if point != wanted {
+            return;
+        }
+        let outcome = (|| -> Result<(), String> {
+            let mut io = io.lock().map_err(|_| "the child IO lock is poisoned")?;
+            let ChildIo {
+                relay,
+                actions,
+                reports,
+            } = &mut *io;
+            // The record was prepared earlier, but its bytes leave the
+            // process only NOW, from the actual callback of the store.
+            relay.send_lines(&prepared.lines, actions)?;
+            relay.drain(actions)?;
+            let fault = u32::try_from(prepared.scenario_fault)
+                .map_err(|_| "transaction fault index does not fit")?;
+            write_frame(
+                reports,
+                &Report::State {
+                    busy: true,
+                    halted: true,
+                    armed,
+                    barrier: Some(fault),
+                    hits: hits.clone(),
+                    held: held.clone(),
                 }
-            })();
-            eprintln!(
-                "mqttiumd-lab child: {}",
-                outcome.expect_err("a parked callback cannot finish")
-            );
-            std::process::exit(70);
-        })))
-        .map_err(|why| stop(format!("arming the SQLite point: {why:?}")))?;
+                .encode(),
+            )
+            .map_err(|why| why.to_string())?;
+            write_frame(
+                reports,
+                &Report::Parked {
+                    action_sequence,
+                    last_emission: relay.last.ok_or("transaction hit was not emitted")?,
+                    fault,
+                    point: prepared.point.name().to_owned(),
+                    settings: for_hook
+                        .lock()
+                        .map_err(|_| "settings lock poisoned")?
+                        .to_string(),
+                }
+                .encode(),
+            )
+            .map_err(|why| why.to_string())?;
+            // An outstanding call of the store has no action reply. This read
+            // parks its stack until SIGKILL; EOF or any extra action is
+            // an explicit protocol failure, never a completed command.
+            match read_frame(actions).map_err(|why| why.to_string())? {
+                None => Err("the supervisor closed a parked transaction".to_owned()),
+                Some(_) => Err("an action followed a parked transaction".to_owned()),
+            }
+        })();
+        eprintln!(
+            "mqttiumd-lab child: {}",
+            outcome.expect_err("a parked callback cannot finish")
+        );
+        std::process::exit(70);
+    })));
     *effective
         .lock()
-        .map_err(|_| stop("settings lock poisoned"))? = sqlite_settings(current.store());
+        .map_err(|_| stop("settings lock poisoned"))? = log_settings(current.store(), path)
+        .map_err(|why| stop(format!("the settings of an armed store: {why:?}")))?;
     Ok(true)
 }
 
@@ -1332,7 +1337,7 @@ pub fn serve(arguments: &Arguments) -> Result<(), String> {
         collector.restart_process();
     }
     let mut books = Books::new(scenario.faults.len());
-    let mut process: Option<Process<mqttiumd_store_sqlite::SqliteStore>> = None;
+    let mut process: Option<Process<LogStore>> = None;
     let mut offered: Vec<Choice> = Vec::new();
     let mut published: Vec<String> = Vec::new();
     let mut next_action = 0_u64;
@@ -1371,16 +1376,13 @@ pub fn serve(arguments: &Arguments) -> Result<(), String> {
                     if process.is_some() || u64::from(rank) != arguments.rank {
                         return Err(stop("a start-up of another rank, or a second one"));
                     }
-                    let store = mqttiumd_store_sqlite::SqliteStore::open(&arguments.store)
-                        .map_err(|error| {
-                            Stop::read(
-                                error.read_error(),
-                                ReadPhase::Open,
-                                arguments.rank + 1,
-                                None,
-                            )
-                        })?;
-                    let read_back = sqlite_settings(&store).to_string();
+                    let opened = open_log(&arguments.store).and_then(|store| {
+                        let settings = log_settings(&store, &arguments.store)?;
+                        Ok((store, settings))
+                    });
+                    let (store, settings_read) = opened.map_err(|error| {
+                        Stop::read(error, ReadPhase::Open, arguments.rank + 1, None)
+                    })?;
                     let mut startup = Vec::new();
                     let started = Process::start(
                         store,
@@ -1394,7 +1396,7 @@ pub fn serve(arguments: &Arguments) -> Result<(), String> {
                     others.push(Report::Started {
                         epoch: started.epoch().get(),
                         startup,
-                        settings: read_back,
+                        settings: settings_read.to_string(),
                     });
                     process = Some(started);
                 }
@@ -1403,9 +1405,7 @@ pub fn serve(arguments: &Arguments) -> Result<(), String> {
                     return Err(stop("an acknowledgement outside an action"));
                 }
                 Action::Inspect => {
-                    return Err(stop(
-                        "the supervisor inspects the SQLite store itself, read-only",
-                    ));
+                    return Err(stop("the supervisor inspects the store itself, read-only"));
                 }
                 other => {
                     let current = process
@@ -1431,6 +1431,7 @@ pub fn serve(arguments: &Arguments) -> Result<(), String> {
                                 }
                                 arm_transaction_barrier(
                                     current,
+                                    &arguments.store,
                                     &choice,
                                     &books,
                                     &io,
@@ -1440,12 +1441,7 @@ pub fn serve(arguments: &Arguments) -> Result<(), String> {
                             let written = current.perform(&choice, &mut collector, &mut books)?;
                             #[cfg(feature = "kill-points")]
                             if armed {
-                                current
-                                    .store_mut_for_kill_hook()
-                                    .set_kill_hook(None)
-                                    .map_err(|why| {
-                                        stop(format!("disarming a missed point: {why:?}"))
-                                    })?;
+                                current.store_mut_for_kill_hook().set_write_hook(None);
                                 return Err(stop(
                                     "the armed transaction kill point was not reached",
                                 ));

@@ -19,6 +19,7 @@ use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{
     self, World, fixture_limits, operation_id, power_cuts, publication_id,
 };
+use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::ownership_conformance::{open_command, opened};
 use mqttiumd_lab::store::{
     account_conformance, bounds_conformance, limits_conformance, retained_conformance,
@@ -27,9 +28,7 @@ use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, Durability, DurableStore, Limits, ReceiptLimit, RunLimits,
     Shares,
 };
-use mqttiumd_store_sqlite::{
-    OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
-};
+use mqttiumd_store_sqlite::{OpenError, StoragePolicy, acquire_writer_lock, save_state_atomic};
 use mqttiumd_store_volatile::{Contents, GroupRefused, LOG_MAX_GROUP, LogStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -307,20 +306,16 @@ fn log_passes_full_message_expiry_conformance_suite() {
 }
 
 #[test]
-fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
+fn log_apply_group_matches_the_reference_and_recovers_after_uncompacted_crash() {
     let dir = temp_dir("diff-group");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let limits = fixture_limits();
 
     let mut log_world = World::with_limits(
         &|incarnation, lim| open_log(&log_path, incarnation, lim, None, false).expect("log"),
         limits,
     );
-    let mut sql_world = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite"),
-        limits,
-    );
+    let mut reference = World::with_limits(&MemoryStore::create, limits);
 
     // Oversized group refused without mutation.
     let c0 = log_world.admission(1, 7, b"one", &[log_world.b]);
@@ -371,19 +366,19 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
     let batch = [&a1, &a2, &a_dup, &a_bad, &claim, &finish];
 
     let log_replies = log_world.store.apply_group(&batch).expect("log group");
-    let sql_replies = sql_world.store.apply_group(&batch).expect("sqlite group");
-    assert_eq!(log_replies, sql_replies);
-    let expected = sql_world.store.snapshot().expect("sql snapshot");
+    let expected = batch.map(|command| reference.store.apply(command));
+    assert_eq!(log_replies, expected);
+    let expected = reference.store.snapshot().expect("reference snapshot");
     assert_eq!(log_world.store.snapshot().expect("log snapshot"), expected);
 
     // Failing durability on a write group leaves state & WAL intact and answers Unknown.
     let wal_before = log_world.store.wal_len();
     let fresh = log_world.admission(6, 9, b"gamma", &[log_world.c]);
     log_world.store.set_durability(Durability::Failing);
-    sql_world.store.set_durability(Durability::Failing);
+    reference.store.set_durability(Durability::Failing);
     let log_fail = log_world.store.apply_group(&[&a1, &fresh]).unwrap();
-    let sql_fail = sql_world.store.apply_group(&[&a1, &fresh]).unwrap();
-    assert_eq!(log_fail, sql_fail);
+    // A member needs a write: its answer is that of the whole group.
+    assert_eq!(log_fail, [reference.store.apply(&fresh); 2]);
     assert!(log_fail.iter().all(|r| matches!(
         r.reply(),
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
@@ -393,8 +388,7 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
 
     // Read-only group on failing medium still answers established outcomes.
     let log_ro = log_world.store.apply_group(&[&a1, &a2]).unwrap();
-    let sql_ro = sql_world.store.apply_group(&[&a1, &a2]).unwrap();
-    assert_eq!(log_ro, sql_ro);
+    assert_eq!(log_ro, [&a1, &a2].map(|c| reference.store.apply(c)));
 
     // Simulate sudden crash WITHOUT calling compact(): drop LogStore and reopen!
     drop(log_world);
@@ -403,11 +397,10 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
     assert_eq!(
         reopened.snapshot().expect("recovered snapshot"),
         expected,
-        "crash recovery from uncompacted .mlog must match SQLite byte-for-byte"
+        "crash recovery from uncompacted .mlog must match the reference"
     );
 
     drop(reopened);
-    drop(sql_world);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -710,19 +703,20 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     let target_b = world.b;
     drop(world);
 
-    // Plain SQLite open MUST be refused (Schema 15 on disk).
-    settle();
+    // An open without the policy MUST be refused (Schema 15 on disk).
     assert!(matches!(
-        SqliteStore::open(&path),
+        open_log(&path, StoreIncarnation::new(99), limits, None, true),
         Err(OpenError::SchemaVersion(
             mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION
         ))
     ));
-    // Secured SQLite open sees the exact compacted state.
-    settle();
-    let sql = SqliteStore::open_secured(&path, &policy).expect("open_secured");
-    assert_eq!(sql.snapshot().unwrap(), expected);
-    drop(sql);
+    // The file alone holds the exact compacted state.
+    let alone = dir.join("alone.sqlite");
+    std::fs::copy(&path, &alone).unwrap();
+    let secured = Some(policy.clone());
+    let opened = open_log(&alone, StoreIncarnation::new(99), limits, secured, true).expect("open");
+    assert_eq!(opened.snapshot().unwrap(), expected);
+    drop(opened);
 
     // Simulate crash between checkpoint rename (rev = R > 0) and WAL rotation
     // (stale .mlog header still claiming base_revision = 0 with stale bytes).
@@ -768,12 +762,11 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
 }
 
 #[test]
-fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
+fn claimed_publication_matches_the_reference_and_recovers_after_crash() {
     use mqttiumd_contract::command::{ClaimedPublication, FinishDelivery, InlineClaim};
 
     let dir = temp_dir("claimed-pub");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let limits = fixture_limits();
 
     let mut log_world = World::with_limits(
@@ -784,10 +777,7 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
         },
         limits,
     );
-    let mut sql_world = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite store"),
-        limits,
-    );
+    let mut reference = World::with_limits(&MemoryStore::create, limits);
 
     let make_claimed = |world: &World<LogStore>, seq: u64, in_pi: u16, out_pi: u16, body: &[u8]| {
         let base = world.admission(seq, in_pi, body, &[world.b]);
@@ -834,11 +824,8 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
         .store
         .apply_group(&[&c1, &c_dup_pi, &c2, &fin1])
         .expect("log group");
-    let sql_replies = sql_world
-        .store
-        .apply_group(&[&c1, &c_dup_pi, &c2, &fin1])
-        .expect("sql group");
-    assert_eq!(log_replies, sql_replies);
+    let expected = [&c1, &c_dup_pi, &c2, &fin1].map(|command| reference.store.apply(command));
+    assert_eq!(log_replies, expected);
     assert!(log_replies[0].committed_now());
     assert!(matches!(
         log_replies[1].reply(),
@@ -849,7 +836,7 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
     assert!(log_replies[2].committed_now());
     assert!(log_replies[3].committed_now());
 
-    let expected = sql_world.store.snapshot().expect("sql snapshot");
+    let expected = reference.store.snapshot().expect("reference snapshot");
     assert_eq!(log_world.store.snapshot().expect("log snapshot"), expected);
     // Delivery 1 was finished; delivery 3 remains claimed with packet_id 12 and claim = op 3.
     assert_eq!(expected.outbound.len(), 1);
@@ -889,24 +876,23 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
         digest: None,
     };
     let r_log = reopened.apply(&fin2);
-    let r_sql = sql_world.store.apply(&fin2);
-    assert_eq!(r_log, r_sql);
+    let r_reference = reference.store.apply(&fin2);
+    assert_eq!(r_log, r_reference);
     assert!(r_log.committed_now());
     assert_eq!(
         reopened.snapshot().unwrap(),
-        sql_world.store.snapshot().unwrap()
+        reference.store.snapshot().unwrap()
     );
     assert!(reopened.snapshot().unwrap().outbound.is_empty());
 
     drop(reopened);
-    drop(sql_world);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The copies of a QoS 2 message have ended: it waits for its PUBREL without
-/// its content, whose number the SQLite store gives to the next message. A log
-/// has no such number, and its image gives new ones: replayed after a crash,
-/// then read from its image, it holds what the SQLite store does.
+/// its content. A log has no number for it, and its image gives new ones:
+/// replayed after a crash, then read from its image, it holds what the
+/// reference store does.
 #[test]
 fn a_message_that_lost_its_content_is_replayed_beside_the_next() {
     let dir = temp_dir("number-again");
@@ -916,12 +902,7 @@ fn a_message_that_lost_its_content_is_replayed_beside_the_next() {
         &|incarnation, limits| open_log(&path, incarnation, limits, None, false).expect("log"),
         limits,
     );
-    let mut sql = World::with_limits(
-        &|incarnation, limits| {
-            SqliteStore::create(&dir.join("sql.sqlite"), incarnation, limits).expect("sqlite")
-        },
-        limits,
-    );
+    let mut reference = World::with_limits(&MemoryStore::create, limits);
     let (epoch, target) = (log.epoch, log.b);
     let delivery = DeliveryId {
         publication: publication_id(epoch, 1),
@@ -956,9 +937,9 @@ fn a_message_that_lost_its_content_is_replayed_beside_the_next() {
     let release = log.release(5, 7, 1);
     for command in [&first, claim, finish, &next] {
         assert!(log.store.apply(command).committed_now());
-        assert!(sql.store.apply(command).committed_now());
+        assert!(reference.store.apply(command).committed_now());
     }
-    let expected = sql.store.snapshot().expect("state");
+    let expected = reference.store.snapshot().expect("state");
     assert_eq!(
         (expected.publications.len(), expected.payloads.len()),
         (2, 1)
@@ -972,18 +953,18 @@ fn a_message_that_lost_its_content_is_replayed_beside_the_next() {
     store.compact().expect("the checkpoint is made");
     let mut store = reopen(store);
     assert_eq!(store.snapshot().expect("state"), expected);
-    assert_eq!(store.apply(&release), sql.store.apply(&release));
+    assert_eq!(store.apply(&release), reference.store.apply(&release));
     let store = reopen(store);
     assert_eq!(
         store.snapshot().expect("state"),
-        sql.store.snapshot().expect("state")
+        reference.store.snapshot().expect("state")
     );
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
+fn multi_claimed_publication_matches_the_reference_and_recovers_after_crash() {
     use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots};
     use mqttiumd_contract::command::{
         ClaimDelivery, FinishDelivery, InlineClaim, MultiClaimedPublication,
@@ -991,7 +972,6 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
 
     let dir = temp_dir("multi-claimed-pub");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let mut limits = fixture_limits();
     limits.exchange_slots = ExchangeSlots::new(16);
     limits.references = Shares::of(16);
@@ -1004,13 +984,10 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
         },
         limits,
     );
-    let mut sql_world = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite store"),
-        limits,
-    );
+    let mut reference = World::with_limits(&MemoryStore::create, limits);
     // Open two extra active subscriber sessions (c and d) on both stores so we test 1:3 fan-out
     // with partial claiming (claim b and d inline, leave c unclaimed as an ordinary obligation).
-    let open_pair = |log_w: &mut World<LogStore>, sql_w: &mut World<SqliteStore>, name: &[u8]| {
+    let open_pair = |log_w: &mut World<LogStore>, other: &mut World<MemoryStore>, name: &[u8]| {
         let cmd = AdminCommand::CreateSession {
             client_id: name.to_vec(),
         };
@@ -1019,16 +996,17 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
         else {
             panic!("expected SessionCreated");
         };
-        let mqttiumd_store_api::AdminDone::SessionCreated { session: s_sql, .. } =
-            sql_w.store.admin(cmd).expect("open sql")
+        let mqttiumd_store_api::AdminDone::SessionCreated {
+            session: s_other, ..
+        } = other.store.admin(cmd).expect("open reference")
         else {
             panic!("expected SessionCreated");
         };
-        assert_eq!(s_log, s_sql);
+        assert_eq!(s_log, s_other);
         s_log
     };
-    let sub_c = open_pair(&mut log_world, &mut sql_world, b"sub-c");
-    let sub_d = open_pair(&mut log_world, &mut sql_world, b"sub-d");
+    let sub_c = open_pair(&mut log_world, &mut reference, b"sub-c");
+    let sub_d = open_pair(&mut log_world, &mut reference, b"sub-d");
 
     let make_multi =
         |world: &World<LogStore>, seq: u64, in_pi: u16, claims: &[(u16, u16)], body: &[u8]| {
@@ -1099,11 +1077,8 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
         .store
         .apply_group(&[&m1, &m_dup, &m2, &fin_b])
         .expect("log group");
-    let sql_replies = sql_world
-        .store
-        .apply_group(&[&m1, &m_dup, &m2, &fin_b])
-        .expect("sql group");
-    assert_eq!(log_replies, sql_replies);
+    let expected = [&m1, &m_dup, &m2, &fin_b].map(|command| reference.store.apply(command));
+    assert_eq!(log_replies, expected);
     assert!(log_replies[0].committed_now());
     assert!(matches!(
         log_replies[1].reply(),
@@ -1114,7 +1089,7 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
     assert!(log_replies[2].committed_now());
     assert!(log_replies[3].committed_now());
 
-    let expected = sql_world.store.snapshot().expect("sql snapshot");
+    let expected = reference.store.snapshot().expect("reference snapshot");
     assert_eq!(log_world.store.snapshot().expect("log snapshot"), expected);
     // 1 remaining outbound from m1 (sub_d) + 3 from m2 (b, c, d) = 4 outbound rows;
     // m1's sub_c remains an unclaimed obligation.
@@ -1170,16 +1145,15 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
     };
     for cmd in [&claim_c, &fin_d] {
         let r_log = reopened.apply(cmd);
-        let r_sql = sql_world.store.apply(cmd);
-        assert_eq!(r_log, r_sql);
+        let r_reference = reference.store.apply(cmd);
+        assert_eq!(r_log, r_reference);
         assert!(r_log.committed_now());
     }
     assert_eq!(
         reopened.snapshot().unwrap(),
-        sql_world.store.snapshot().unwrap()
+        reference.store.snapshot().unwrap()
     );
     drop(reopened);
-    drop(sql_world);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2229,7 +2203,7 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
 }
 
 #[test]
-fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log_and_sqlite() {
+fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log_and_reference() {
     use mqttiumd_contract::capacity::BoundedVec;
     use mqttiumd_contract::command::{InlineClaim, MultiClaimedPublication};
     use mqttiumd_contract::ids::{
@@ -2243,17 +2217,13 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
 
     let dir = temp_dir("multi-owner-sharding");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let limits = fixture_limits();
 
     let mut log_world = World::with_limits(
         &|incarnation, lim| open_log(&log_path, incarnation, lim, None, false).expect("log store"),
         limits,
     );
-    let mut sql_world = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite store"),
-        limits,
-    );
+    let mut reference = World::with_limits(&MemoryStore::create, limits);
     let sub_c = SessionId::new(3);
     let sub_d = SessionId::new(4);
     for (seq, name) in [(100u64, b"sub-c".as_slice()), (101u64, b"sub-d".as_slice())] {
@@ -2271,7 +2241,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
             payload: None,
             digest: None,
         };
-        assert_eq!(log_world.store.apply(&open), sql_world.store.apply(&open));
+        assert_eq!(log_world.store.apply(&open), reference.store.apply(&open));
     }
 
     let owner_op = |owner: u64, seq: u64| {
@@ -2312,7 +2282,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
         payload: base.payload,
         digest: None,
     };
-    assert_eq!(log_world.store.apply(&multi), sql_world.store.apply(&multi));
+    assert_eq!(log_world.store.apply(&multi), reference.store.apply(&multi));
 
     // Delivery Shard 1 (LogicalOwnerId(1)) finishes delivery index 0 (b, claimed by Owner 0 op 1)
     // and claims+finishes unclaimed delivery index 2 (d) using its own OperationIds.
@@ -2367,8 +2337,8 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
     };
     for cmd in [&fin_b, &fin_c, &claim_d] {
         let r_log = log_world.store.apply(cmd);
-        let r_sql = sql_world.store.apply(cmd);
-        assert_eq!(r_log, r_sql);
+        let r_reference = reference.store.apply(cmd);
+        assert_eq!(r_log, r_reference);
         assert!(r_log.committed_now());
     }
 
@@ -2388,12 +2358,15 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
             limit: 64,
         };
         let r_log = log_world.store.collect_receipts(col).expect("log collect");
-        let r_sql = sql_world.store.collect_receipts(col).expect("sql collect");
-        assert_eq!(r_log, r_sql);
+        let r_reference = reference
+            .store
+            .collect_receipts(col)
+            .expect("reference collect");
+        assert_eq!(r_log, r_reference);
         assert!(matches!(r_log, ReceiptCollectionReply::Applied { .. }));
     }
 
-    let expected = sql_world.store.snapshot().expect("sql snapshot");
+    let expected = reference.store.snapshot().expect("reference snapshot");
     assert_eq!(log_world.store.snapshot().expect("log snapshot"), expected);
     assert_eq!(expected.outbound.len(), 1);
     assert_eq!(
@@ -2405,7 +2378,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
         owner_op(2, 2)
     );
 
-    // Crash & recover uncompacted .mlog, then compact and re-verify against SQLite.
+    // Crash & recover uncompacted .mlog, then compact and re-verify against the reference.
     drop(log_world);
     let mut reopened = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
         .expect("reopen uncompacted");
@@ -2417,7 +2390,6 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
     assert_eq!(reopened2.snapshot().expect("compacted snapshot"), expected);
 
     drop(reopened2);
-    drop(sql_world);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2680,16 +2652,12 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
 fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_different_recipes() {
     let dir = temp_dir("same-operation");
     let log_path = dir.join("log.sqlite");
-    let sql_path = dir.join("sql.sqlite");
     let limits = fixture_limits();
     let mut log_world = World::with_limits(
         &|incarnation, lim| open_log(&log_path, incarnation, lim, None, false).expect("log"),
         limits,
     );
-    let mut sql_world = World::with_limits(
-        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite"),
-        limits,
-    );
+    let mut reference = World::with_limits(&MemoryStore::create, limits);
     let first = log_world.admission(1, 7, b"alpha", &[log_world.b]);
     let conflicting = log_world.admission(1, 7, b"another payload", &[log_world.c]);
     assert_eq!(
@@ -2702,16 +2670,15 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
         .store
         .apply_group(&[&first, &conflicting])
         .expect("log group");
-    let sql_replies = sql_world
-        .store
-        .apply_group(&[&first, &conflicting])
-        .expect("sqlite group");
-    assert_eq!(log_replies, sql_replies);
+    let expected = [&first, &conflicting].map(|command| reference.store.apply(command));
+    assert_eq!(log_replies, expected);
     assert!(log_replies[0].committed_now(), "{:?}", log_replies[0]);
     let expected = log_world.store.snapshot().expect("the acknowledged state");
-    assert_eq!(sql_world.store.snapshot().expect("sqlite state"), expected);
+    assert_eq!(
+        reference.store.snapshot().expect("reference state"),
+        expected
+    );
     drop(log_world);
-    drop(sql_world);
 
     let reopened = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
         .expect("the log the store wrote opens again");
