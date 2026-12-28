@@ -1,13 +1,17 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
-@@ -2829,6 +2829,11 @@
+@@ -2459,6 +2459,15 @@
          self.dec_inbound_pub(publication);
          self.accounts = next_accounts;
          self.discard_completed_publication(publication);
 +        // MUTANT M1 (log store): the payload still owed by its obligations is
 +        // lost, and the account agrees: nothing but the obligation says so.
-+        self.payloads = ScopedSharedMap::new().into();
++        let ids: Vec<_> = self.messages.iter().map(|(id, _)| id).collect();
++        for id in ids {
++            let message = self.messages.unwritten().get_mut(&id);
++            message.expect("listed above").drop_content();
++        }
 +        self.accounts.payloads = 0;
 +        self.accounts.payload_bytes = PayloadBytes::ZERO;
          Ok(CommitFacts::InboundReleased {

@@ -1,7 +1,7 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
-@@ -1940,7 +1940,7 @@
+@@ -1747,7 +1747,7 @@
          );
          // The client a retained value keeps: that of the Will it was, or of
          // the session that sent it.
@@ -10,7 +10,7 @@ diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crate
              Some(match admit.will_source {
                  Some(source) => source,
                  None => {
-@@ -2066,7 +2066,10 @@
+@@ -1862,7 +1862,10 @@
          } else {
              None
          };
@@ -25,20 +25,20 @@ diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crate
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/read.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/read.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/read.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/read.rs
-@@ -327,7 +327,6 @@
-             || publication.topic.as_slice() != topic
-             || !publication.retain
-             || publication.retained_version().is_some()
--            || payload.bytes.is_empty()
-             || payload.references == 0
+@@ -260,7 +260,6 @@
+             || message.topic().map(SharedBytes::as_slice) != Some(topic)
+             || !message.retain()
+             || message.retained_version().is_some()
+-            || held.length == 0
+             || held.holders == 0
          {
              return Err(ReadError::InvalidData);
-@@ -635,7 +634,7 @@
-             .ok_or(ReadError::InvalidData)?;
-         if payload.references < references
-             || payload.bytes.len() > STORED_PAYLOAD_BYTES
--            || retained && payload.bytes.is_empty()
-+            || retained && payload.references == 0
+@@ -542,7 +541,7 @@
+         let held = held.ok_or(ReadError::InvalidData)?;
+         if held.holders < references
+             || held.length as usize > STORED_PAYLOAD_BYTES
+-            || retained && held.length == 0
++            || retained && held.holders == 0
          {
              return Err(ReadError::InvalidData);
          }

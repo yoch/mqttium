@@ -1,7 +1,7 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
-@@ -1956,7 +1956,8 @@
+@@ -1763,7 +1763,8 @@
                  read::validate_retained(&self.tables(), ReadBudget::complete())
                      .map_err(|_| failed)?;
              }
@@ -9,5 +9,5 @@ diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crate
 +            // MUTANT MQTT-3.3.1-10: an empty retained PUBLISH leaves the retained message.
 +            let existing = (self.retained.get(admit.topic.as_slice())).filter(|_| length > 0);
              if let Some(old) = existing {
-                 let old_pub = self.publications.get(&old.publication).ok_or(failed)?;
-                 let old_payload = old_pub.payload(old.publication);
+                 let old_pub = self.messages.get(&old.publication).ok_or(failed)?;
+                 let held = old_pub.held(old.publication, &self.shared).ok_or(failed)?;

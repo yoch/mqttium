@@ -1,12 +1,12 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
-@@ -257,6 +257,8 @@
+@@ -256,6 +256,8 @@
              (Some(_), None) => false,
              (Some(expiry), Some(now)) => expiry.state(now) != ExpiryState::Expired,
          };
 +        // MUTANT MQTT-3.3.1-5: the retained message is replayed at QoS 1 at most.
 +        let most = most.min(Qos::AtLeastOnce);
-         Ok(fresh.then(|| (value.publication, message.qos.min(most))))
+         Ok(fresh.then_some((value.publication, most)))
      }
  }
