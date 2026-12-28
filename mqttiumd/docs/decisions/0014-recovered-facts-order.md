@@ -3,6 +3,8 @@
 Status: **Accepted** (21 November 2026, by the repository owner;
 proposed 15 November 2026, lot L1 with lots L2 and L3, first wave). Recorded by the integration owner.
 
+Amended 28 December 2026, by the project owner (the order of the outgoing deliveries).
+
 ## Context
 
 After a restart the core must prepare an admission: targets, route
@@ -24,7 +26,9 @@ operations, and neither routes nor limits.
   `Session`, `InboundExchange`, `Operation`. Ranks never decrease; `Epoch`,
   `Limits` and `RouteTable` appear at most once; routes are sorted by the
   bytes of their topic, and the targets of one topic keep the order in
-  which they were added.
+  which they were added. The outgoing deliveries come in the order of their
+  identities, each once: the core checks it as it reads them, and keeps no list
+  of those it has read.
 - `RecoveryOrder::admit` is that rule, written once for the store that
   writes the facts, the readers of a trace and the core that consumes
   them. A refusal changes nothing. It checks one page when it starts fresh

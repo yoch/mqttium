@@ -171,14 +171,12 @@ selects the result of a `Persist` or of a `ResolveAndFence` about a
 matching operation; without it, every result about a matching operation
 counts, in the order they become ready.
 
-**Inside the transaction** (record 0020, proposed). Two points of the
-SQLite store carry the command and offer only a barrier:
-`store.commit.prepared`, before the commit of the transaction, and
-`store.commit.logged`, SQLite WAL hook after commit and release of its
-write lock, before the outcome is available to the adapter. These in-flight
-command barriers require the broker to run as a child process. The WAL hook
-observes an already committed transaction; it does not locate a kill inside
-the SQLite COMMIT call.
+**Inside a commit** (record 0020, proposed). Two points of the store carry
+the command and offer only a barrier: `store.commit.prepared`, before its
+record is written in the log, and `store.commit.logged`, after the sync of
+that record, before the outcome is available to the adapter. These in-flight
+command barriers require the broker to run as a child process. Neither locates
+a kill inside the write or the sync.
 
 **Typed read and collection failures** (record 0021, proposed).
 `DurableReadFailed` preserves a stable code, read phase, process incarnation

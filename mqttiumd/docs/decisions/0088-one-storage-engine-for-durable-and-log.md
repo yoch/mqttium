@@ -6,6 +6,9 @@ Status: **Accepted** (28 December 2026, by the project owner). Applies to `mqtti
 `durable` it replaces the engine of records 0045 and 0052, and the row `durable`
 of the tables of records 0055 and 0059.
 
+Amended 28 December 2026, by the project owner (points 2 to 4: what leaves the
+memory in `durable`, and the parts of the memory for the messages and the Wills).
+
 ## Decision
 
 1. **The two modes have the same engine and the same files.** A commit is one
@@ -14,22 +17,24 @@ of the tables of records 0055 and 0059.
    answers (record 0075). What is promised after a kill or a power cut is the
    same in both: everything that was answered, in one state.
 
-2. **They differ in where the contents of the messages are.** In `log` they stay
-   in memory. In `durable` a content leaves the memory once the database holds it
-   for good, and is read there when it is sent. The rest stays in memory: what
-   says who has which message to receive.
+2. **They differ in where the messages are.** In `log` they stay in memory. In
+   `durable` what never changes of a message, its topic, its properties and its
+   content, leaves the memory once the database holds it for good, and is read
+   there when it is sent. What stays in memory: who has which message to
+   receive, the topic of each retained message, and the Wills.
 
-3. **A content is never in neither place.** It leaves the memory only after the
-   checkpoint that wrote it is durable, and only if its message is still stored.
-   The database is then written in WAL, so that it is read while a checkpoint is
-   written.
+3. **What is read there is never in neither place.** It leaves the memory only
+   after the checkpoint that wrote it is durable, and only if its message is still
+   stored. The database is then written in WAL, so that it is read while a
+   checkpoint is written.
 
-4. **In `durable` the number of the stored messages is limited by the memory
-   too:** 19 % of it, at 450 bytes a message, that is about 450,000 on a machine of
-   1 GiB. A higher `mqttiumd_max_stored_messages` is lowered to it, with a warning
-   at the start. A store that holds more, since the memory was reduced, starts, and
-   refuses what adds to it until enough is released. What the contents take stays
-   limited by `mqttiumd_stored_messages_limit`, 25 % of the file system.
+4. **In `durable` the memory limits the number of the stored messages, and what
+   the Wills take.** The messages have 14 % of it, at 300 bytes a message, that is
+   about 500,000 on a machine of 1 GiB. A higher `mqttiumd_max_stored_messages` is
+   lowered to it, with a warning at the start. The Wills have 5 % of it, 53 MB on
+   that machine. A store that holds more, since the memory was reduced, starts, and
+   refuses what adds to it until enough is released. What the messages take of the
+   disk stays limited by `mqttiumd_stored_messages_limit`, 25 % of the file system.
 
 5. **The log of `durable` is 16 MiB before a checkpoint,** 128 MiB in `log`: the
    contents wait in memory until then. `mqttiumd_log_checkpoint_bytes` changes it.

@@ -97,7 +97,7 @@
     {
       "decision": "0014",
       "path": "docs/decisions/0014-recovered-facts-order.md",
-      "sha256": "108db37a0c834d7a7cefb403865619d087b893238e3b1e79231d9e1474b7b917"
+      "sha256": "3707daa9c25a8c243383be9248d16ff26f0eb05e6b5076b108b0c661b3d2ad44"
     },
     {
       "decision": "0015",
@@ -302,12 +302,12 @@
     {
       "decision": "0056",
       "path": "docs/decisions/0056-claimed-publication-and-core-optimizations.md",
-      "sha256": "43230a31540b6aeb401c18d4357c74846369f31c5a154cc7ad470124ee3b7061"
+      "sha256": "eb194c823a600e15ebee0b142f47427bc885aba0fd72a4b84077ed8f3fcf178e"
     },
     {
       "decision": "0057",
       "path": "docs/decisions/0057-flatmap-direct-volatile-and-zero-alloc-framing.md",
-      "sha256": "eae2cdb8bf6e4c850e2a3388e903e9d5c506c6ec2eb55dd09189309b2d6f49ef"
+      "sha256": "bc087c05e856bd1c08c4da219db4006f34a502b8de5d0a4468879341e7087112"
     },
     {
       "decision": "0058",
@@ -447,7 +447,7 @@
     {
       "decision": "0088",
       "path": "docs/decisions/0088-one-storage-engine-for-durable-and-log.md",
-      "sha256": "9e7e7b5724e8becce7be684dac4b98efd010523a3cc78bb66dcc6327645eb2fb"
+      "sha256": "18088fb81b9bf50cbc6498559f34cc2ee0f2f4c932c5a957d77c16bf7d62ed65"
     }
   ],
   "entries": [
