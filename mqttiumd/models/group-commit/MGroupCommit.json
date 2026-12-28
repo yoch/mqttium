@@ -1,7 +1,7 @@
 {
   "module": "MGroupCommit.tla",
   "status": "refinement",
-  "summary": "Group commit of the SQLite store for one caller (SqliteStore::apply_group in group.rs, record 0045; delivered by commit_pass in writer.rs on the single reply lane of the default single-owner runtime): the members of a group run in one transaction with a savepoint each, a refused member is undone alone, the answers leave only after the one COMMIT, a kill before it loses the whole group with no answer handed over, a commit that failed makes every member unknown, and so does a commit that is durable and whose call returns an error; the caller then reconciles each member by its identity, which never gives an operation a second effect. Outside the model: the groups of the log and volatile stores (LogStore::apply_group, VolatileStore::apply_group), and with --delivery-shards K >= 1 the formation of a group from 1 + K owner lanes (the answers of several owners are released in each owner's order: Owner, overridden by the trace check of replay R3).",
+  "summary": "LogStore::apply_group. A synced frame is replayable before the live decisions run in order. Crash recovery includes a whole uncertain tail or none. Ordered split calls may keep just their first frame. Retries and fences reconcile by operation identity.",
   "issues": [
     648
   ],
@@ -68,9 +68,21 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs",
       "test": "r3_records_the_trace_of_an_answer_published_before_its_commit"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/faults.rs",
+      "test": "openings_are_decided_once"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/group.rs",
+      "test": "claims_finishes_and_subscription_changes_see_the_earlier_members"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/group.rs",
+      "test": "varied_groups_equal_their_sequential_application"
     }
   ],
-  "not_replayed": "A worker that publishes an answer before the store call (the writer mutant AnswerBeforeCommit, the worker side of mut-release-before-commit) is recorded by replay R3 and its trace is refused by the trace check (models/group-commit/trace); no test replays an answer released by apply_group itself before its commit or at a savepoint (mut-release-at-savepoint): apply_group returns its answers only after the commit, so that defect cannot be driven without changing the function. No test replays mut-uncertain-is-not-committed: the store recognises an operation by its receipt whatever the caller believes, so a second effect cannot be driven without removing the recognition reads; the replays show the recognition instead. No test fences a member after a commit that failed through the product worker (reach-fence-after-failure is replayed on the store alone, by a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain). No test makes the meta row of a group fail to be written. The tests of commit_error_tests.rs run in a build with the feature kill-points.",
+  "not_replayed": "The tests exercise the real sync, cut, retry and kill paths. R3 checks the recorded call boundary, including a writer answer before the call. Dropping a suffix, reversing replay, forgetting an identity, inventing a certain refusal and skipping a refusal receipt are model mutations only. Split is one representative cut, independent of the encoding threshold.",
   "configs": [
     {
       "config": "MGroupCommit-safety.cfg",
@@ -78,15 +90,12 @@
       "invariants": [
         "TypeOK",
         "AckAfterCommit",
-        "NothingReleasedInTransaction",
         "GroupAtomic",
-        "CrashBeforeCommitLosesGroup",
-        "CommitFailureSaysNothingCertain",
-        "NoPartialMemberCommitted",
-        "RefusalIsolated",
-        "UncertainCommitSaysNothingCertain",
+        "ReplayAgrees",
+        "FailureUnknown",
         "ReconciledFromDisk",
-        "NoSecondEffect"
+        "NoSecondEffect",
+        "RefusalIsolated"
       ]
     },
     {
@@ -95,15 +104,12 @@
       "invariants": [
         "TypeOK",
         "AckAfterCommit",
-        "NothingReleasedInTransaction",
         "GroupAtomic",
-        "CrashBeforeCommitLosesGroup",
-        "CommitFailureSaysNothingCertain",
-        "NoPartialMemberCommitted",
-        "RefusalIsolated",
-        "UncertainCommitSaysNothingCertain",
+        "ReplayAgrees",
+        "FailureUnknown",
         "ReconciledFromDisk",
-        "NoSecondEffect"
+        "NoSecondEffect",
+        "RefusalIsolated"
       ]
     },
     {
@@ -112,15 +118,12 @@
       "invariants": [
         "TypeOK",
         "AckAfterCommit",
-        "NothingReleasedInTransaction",
         "GroupAtomic",
-        "CrashBeforeCommitLosesGroup",
-        "CommitFailureSaysNothingCertain",
-        "NoPartialMemberCommitted",
-        "RefusalIsolated",
-        "UncertainCommitSaysNothingCertain",
+        "ReplayAgrees",
+        "FailureUnknown",
         "ReconciledFromDisk",
-        "NoSecondEffect"
+        "NoSecondEffect",
+        "RefusalIsolated"
       ]
     },
     {
@@ -129,15 +132,40 @@
       "invariants": [
         "TypeOK",
         "AckAfterCommit",
-        "NothingReleasedInTransaction",
         "GroupAtomic",
-        "CrashBeforeCommitLosesGroup",
-        "CommitFailureSaysNothingCertain",
-        "NoPartialMemberCommitted",
-        "RefusalIsolated",
-        "UncertainCommitSaysNothingCertain",
+        "ReplayAgrees",
+        "FailureUnknown",
         "ReconciledFromDisk",
-        "NoSecondEffect"
+        "NoSecondEffect",
+        "RefusalIsolated"
+      ]
+    },
+    {
+      "config": "MGroupCommit-safety-split.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "AckAfterCommit",
+        "GroupAtomic",
+        "ReplayAgrees",
+        "FailureUnknown",
+        "ReconciledFromDisk",
+        "NoSecondEffect",
+        "RefusalIsolated"
+      ]
+    },
+    {
+      "config": "MGroupCommit-safety-split-repeat.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "AckAfterCommit",
+        "GroupAtomic",
+        "ReplayAgrees",
+        "FailureUnknown",
+        "ReconciledFromDisk",
+        "NoSecondEffect",
+        "RefusalIsolated"
       ]
     },
     {
@@ -151,11 +179,6 @@
       "invariant": "NoMixedGroupWitness"
     },
     {
-      "config": "MGroupCommit-reach-crash-after-partial-release.cfg",
-      "expect": "violation",
-      "invariant": "NoCrashAfterPartialReleaseWitness"
-    },
-    {
       "config": "MGroupCommit-reach-recognised-in-group.cfg",
       "expect": "violation",
       "invariant": "NoRecognisedInGroupWitness"
@@ -166,44 +189,19 @@
       "invariant": "NoNothingToCommitWitness"
     },
     {
+      "config": "MGroupCommit-reach-empty-cut.cfg",
+      "expect": "violation",
+      "invariant": "NoEmptyCutWitness"
+    },
+    {
       "config": "MGroupCommit-reach-commit-failure.cfg",
       "expect": "violation",
       "invariant": "NoCommitFailureWitness"
     },
     {
-      "config": "MGroupCommit-mut-release-before-commit.cfg",
+      "config": "MGroupCommit-reach-crash-after-partial-release.cfg",
       "expect": "violation",
-      "invariant": "CommitFailureSaysNothingCertain"
-    },
-    {
-      "config": "MGroupCommit-mut-release-before-commit-ack.cfg",
-      "expect": "violation",
-      "invariant": "AckAfterCommit"
-    },
-    {
-      "config": "MGroupCommit-mut-release-before-commit-uncertain.cfg",
-      "expect": "violation",
-      "invariant": "UncertainCommitSaysNothingCertain"
-    },
-    {
-      "config": "MGroupCommit-mut-refusal-aborts-group.cfg",
-      "expect": "violation",
-      "invariant": "RefusalIsolated"
-    },
-    {
-      "config": "MGroupCommit-mut-refusal-aborts-group-ack.cfg",
-      "expect": "violation",
-      "invariant": "AckAfterCommit"
-    },
-    {
-      "config": "MGroupCommit-mut-release-at-savepoint.cfg",
-      "expect": "violation",
-      "invariant": "CrashBeforeCommitLosesGroup"
-    },
-    {
-      "config": "MGroupCommit-mut-release-at-savepoint-open.cfg",
-      "expect": "violation",
-      "invariant": "NothingReleasedInTransaction"
+      "invariant": "NoCrashAfterPartialReleaseWitness"
     },
     {
       "config": "MGroupCommit-reach-uncertain-commit.cfg",
@@ -216,7 +214,37 @@
       "invariant": "NoFenceAfterFailureWitness"
     },
     {
-      "config": "MGroupCommit-mut-uncertain-is-not-committed.cfg",
+      "config": "MGroupCommit-reach-split.cfg",
+      "expect": "violation",
+      "invariant": "NoSplitWitness"
+    },
+    {
+      "config": "MGroupCommit-mut-release-before-sync.cfg",
+      "expect": "violation",
+      "invariant": "AckAfterCommit"
+    },
+    {
+      "config": "MGroupCommit-mut-prefix.cfg",
+      "expect": "violation",
+      "invariant": "GroupAtomic"
+    },
+    {
+      "config": "MGroupCommit-mut-reverse.cfg",
+      "expect": "violation",
+      "invariant": "ReplayAgrees"
+    },
+    {
+      "config": "MGroupCommit-mut-skip-refusal.cfg",
+      "expect": "violation",
+      "invariant": "RefusalIsolated"
+    },
+    {
+      "config": "MGroupCommit-mut-certain.cfg",
+      "expect": "violation",
+      "invariant": "FailureUnknown"
+    },
+    {
+      "config": "MGroupCommit-mut-forget.cfg",
       "expect": "violation",
       "invariant": "NoSecondEffect"
     }

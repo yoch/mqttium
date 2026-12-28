@@ -364,7 +364,7 @@ Replayed by `purge_claims_nothing_new_between_pages_in_log_storage`,
 `purge_fences_claims_until_its_last_page`
 (`ownership_conformance_on_the_log_store`,
 `ownership_conformance_on_the_volatile_store`,
-`ownership_conformance_on_sqlite`).
+`ownership_conformance_on_the_log_store`).
 
 **`released-fence-on-page-answer`** (`NoForbiddenClaim`): the first page
 is deferred after the policy was installed; the fence goes up only on a
@@ -476,7 +476,7 @@ two TLC runs (legality without coverage, then coverage) on
 **What it establishes, and only that.** The recorded run `full`
 (`reload_records_a_trace_of_the_policy_reload_family`,
 `crates/mqttiumd/src/runtime_tests/reload_trace.rs`: the coordinator and
-the threaded writer stepped on SQLite under the replay's frozen clock,
+the threaded writer stepped on the durable log store under the replay's frozen clock,
 `runtime_tests/replay`) is, in its recorded order, an execution of
 MPolicyReload (two SIGHUPs, two pages per event, one deferral, a removed
 principal with a bound session, a touched CONNECT; no claim, sweep, Will,
@@ -504,7 +504,7 @@ real threads.
 name to its run and planted defect, and the traces identical to the kept
 `trace/*.ndjson`.
 
-**Scope.** K = 0, SQLite, from the run at rest after its set-up (not
+**Scope.** K = 0, durable log store (trace label `sqlite`), from the run at rest after its set-up (not
 recorded: the password check of `alice`'s CONNECT runs on the
 verification pool's threads), the coordinator about to make a pass, to the
 run at rest with no event under way. The recording keeps the records of
@@ -520,7 +520,7 @@ record begins is the model's 0 (`GenBase`).
 | `Head` | coord | `Runtime::turn_from`, after `dispatch` | `CoordHead`; receives the answer to a page exactly when the model's answer was delivered (`reconcile_page_done` took it) | the state below |
 | `Step` | coord | `Runtime::turn_from`, after `reload_progress` | `CoordStep`; sends a page exactly when the model's lane grew (`reload_send_page` accepted) | the state below |
 | `Drain` | coord | `Runtime::served_end`, the pass's end decided | `CoordDrain`: a wait is the model's (`phase` "sleep"), armed at the deferred page's instant, which the code's wait does not pass; another pass is accepted whether the model goes on or waits there | the state below; how the pass ends (`signal`, `scan`, `progress`, `untried`, `wait`), `reload_immediate_work` (equal to `ImmediateWorkCode` after the step), `reload_due` in milliseconds from the pass, whether the wait ends no later |
-| `Exec` | writer | the writer's `Request::PolicyReconcile` arm, its page run or deferred | `WriterExec` of the page at the head of the lane | the request's generation, whether it resumes after a cursor, the store's answer (`deferred`, `more`, `done`), a copy removed, `SqliteStore::policy_purging` after it |
+| `Exec` | writer | the writer's `Request::PolicyReconcile` arm, its page run or deferred | `WriterExec` of the page at the head of the lane | the request's generation, whether it resumes after a cursor, the store's answer (`deferred`, `more`, `done`), a copy removed, `log.store().policy_purging()` after it |
 | `Deliver` | writer | `WriterLoop::turn`, the answer moved to the coordinator's lane | `WriterDeliverResp` | the generation |
 | `Sighup` | env | the replay, before `ReloadRequest::raise` | `RaiseSighup` | nothing |
 | `Connect` | client | the replay, the CONNECT queued for the coordinator and signalled | `ConnectArrives` | nothing |
@@ -562,15 +562,15 @@ malformed.
 | `CoordHead` | `Runtime::writer_results` (`Runtime::reconcile_page_done`; the sweep's answer in `Runtime::apply_control_response`), `Runtime::reload_if_asked` with `ReloadRequest::take` and `Runtime::reload_begin` (`Owner::set_will_gated`, the removed principal's connections closed without Will), `Runtime::dispatch` | `a_second_sighup_taken_at_the_end_of_the_first_event_completes`, `a_purge_page_read_before_a_sweeps_answer_loses_neither`, `reconcile_flushes_drafted_persist_behind_refused_frame` |
 | `CoordStep` | `Runtime::reload_progress`: the flush judged by `Outbox::business_persists`, `Runtime::reload_send_page` (`page_out`, `retry_at`, `page_blocked`), `Runtime::reload_revocations` with `Owner::opening_owners`, `Runtime::reload_done`, `Runtime::reload_complete` (a pending SIGHUP's `Runtime::reload_read` before the held CONNECTs are released) | `a_reload_ends_after_revoking_the_session_of_a_removed_user`, `reconcile_waits_for_an_open_in_flight_of_a_removed_user`, `reconcile_second_sighup_refuses_a_held_connect_its_file_removes`, `reconcile_second_sighup_holds_a_held_connect_its_file_narrows` |
 | `CoordDrain` | `Runtime::drain_inputs` (`Runtime::reload_expired_take`, `Runtime::reload_expired_refused`), `Runtime::reload_hold`, `Runtime::reload_rehold`; `Runtime::served_end`, `Runtime::end_pass`, `Runtime::pass_runnable` with `Runtime::reload_immediate_work`, `Runtime::wait_bound` with `Runtime::reload_due` | `a_reload_ends_after_revoking_the_session_of_a_removed_user`, `reconcile_a_user_connecting_between_swap_and_purge_is_held`, `reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge`, `reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge` |
-| `WriterExec` | the writer's `Request::PolicyReconcile` arm (`writer.rs`: the policy installed, `SqliteStore::begin_policy_purge`, `VolatileStore::begin_policy_purge`, `LogStore::begin_policy_purge`, then `SqliteStore::purge_unreadable`, `VolatileStore::purge_unreadable` or the log store's `LogStore::fenced_until_last`, or the test seam's deferral); a business `Persist` committed and answered | `purge_claims_nothing_new_while_its_first_page_is_deferred`, `reconcile_selection_before_swap_commits_before_purge`, `ownership_conformance_on_sqlite` |
-| `WriterDeliverResp` | the writer sending `Response::PolicyReconcileDone` on its response channel and signalling the coordinator | `purge_claims_nothing_new_while_its_first_page_is_deferred`, `reconcile_selection_before_swap_commits_before_purge`, `ownership_conformance_on_sqlite` |
+| `WriterExec` | the writer's `Request::PolicyReconcile` arm (`writer.rs`: the policy installed, `VolatileStore::begin_policy_purge`, `LogStore::begin_policy_purge`, then `LogStore::purge_unreadable`, `VolatileStore::purge_unreadable` or the log store's `LogStore::fenced_until_last`, or the test seam's deferral); a business `Persist` committed and answered | `purge_claims_nothing_new_while_its_first_page_is_deferred`, `reconcile_selection_before_swap_commits_before_purge`, `ownership_conformance_on_the_log_store` |
+| `WriterDeliverResp` | the writer sending `Response::PolicyReconcileDone` on its response channel and signalling the coordinator | `purge_claims_nothing_new_while_its_first_page_is_deferred`, `reconcile_selection_before_swap_commits_before_purge`, `ownership_conformance_on_the_log_store` |
 | `LaneFills` | the writer's ordinary lane refusing `try_send` as full (`page_blocked`) | `a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room` |
 | `WriterFrees` | the writer's answer to other traffic, which signals the coordinator | `a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room` |
 | `FrameFlushed` | a client that did not read its frame reads it at last (it may never) | `reconcile_completes_while_a_client_does_not_read` |
 | `StoreAnswers` | the store's answer to the removed principal's open, to its connection's detach, or to `Input::RevokeSession` | `reconcile_waits_for_an_open_in_flight_of_a_removed_user`, `a_reload_ends_after_revoking_the_session_of_a_removed_user` |
 | `LcFills` | other session expiries taking the lifecycle's room (`LifecycleQueue::expiries_waiting` at `SESSIONS`) | `a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once` |
 | `LcFrees` | the store's answer to those expiries, which signals the coordinator | not replayed: an expiry leaves the room when the core accepts it, before the store's answer (`reach-late-room-answer`) |
-| `Claim` | a delivery shard's claim, refused as fenced (`RejectReason::Fenced`) by the SQLite store (`pubsub.rs`) and the volatile store while `purging` and the copy is unreadable | `reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge`, `purge_claims_nothing_new_between_pages_in_log_storage` |
+| `Claim` | a delivery shard's claim, refused as fenced (`RejectReason::Fenced`) by the log and volatile stores while `purging` and the copy is unreadable | `reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge`, `purge_claims_nothing_new_between_pages_in_log_storage` |
 | `ConnectArrives` | a CONNECT of a touched principal read by the coordinator (`Event::touches`) | `reconcile_a_user_connecting_between_swap_and_purge_is_held` |
 | `BarrierAnswered` | an admitted open's Will barrier answered (the open taken from the lifecycle queue is the drain's) | `reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge`, `reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge` |
 | `WillDue` | a Will becoming due (its delay elapsed, or its client lost), planned by the owner only while not gated (`Owner::set_will_gated`, `Runtime::continue_will_discovery`) | `a_will_due_during_an_event_is_published_once_the_event_ends` |

@@ -1,16 +1,16 @@
 # Concurrent distinct-client session opening batch
 
 `MSessionOpenBatch` models bounded concurrent `SessionLifecycle` `Open` flights
-for distinct clients committed together via `Writer::apply_group` (reserve R4 of
+for distinct clients committed together via `LogStore::apply_group` (reserve R4 of
 `docs/missions/L11-optimisation.md`, amending `LIFECYCLE_IN_FLIGHT = 1` of
 ADR 0048).
 
 Lot 14, slice 2, separated the store's durable decision from what the owner
 knows. Each flight carries its receipt (`durable`: none, committed, refused,
 fenced) apart from its stage. Under `Faults`, a group commit can be durable
-while every answer is lost or unknown (a logged commit whose call fails,
-record 0045: `PendingOrUnknown` for every member), and a group can roll
-back. A flight whose answer did not come times out and is resolved by the
+while every answer is lost or unknown (a failed sync and cut whose
+complete frame survives restart). A successful cut leaves no decision.
+A flight whose answer did not come times out and is resolved by the
 store: from its receipt when one exists, otherwise by a fence that makes it
 certainly refused. Before Lot 14, `ResolveIndeterminate` always refused;
 that is now the mutant `ResolveRefuses`, and guessing the other way is
@@ -44,7 +44,7 @@ so that the trace check below can take the step a record names.
   when answers are lost and a flight is resolved after its deadline?
   (`KnowledgeMatchesDecision`)
 - Is the mixed at-capacity group committed while every answer is lost in the
-  model, and is a rolled-back member resolved? (`NeverMixedBatchUnanswered`
+  model, and is a member of a discarded frame resolved? (`NeverMixedBatchUnanswered`
   violated in `reach-mixed-unanswered`, `NeverRollbackResolved` violated in
   `reach-rollback-resolved`)
 
@@ -56,7 +56,7 @@ so that the trace check below can take the step a record names.
 | `reach-batch` | `none` | `NeverBatched` violated (batch >= 2 reachable) |
 | `reach-mixed-capacity` | `none` | `NeverMixedCapacityBatch` violated (at-capacity refusal + detached resume in one batch reachable) |
 | `reach-mixed-unanswered` | `none`, `Faults` | `NeverMixedBatchUnanswered` violated (that group durable, every answer lost) |
-| `reach-rollback-resolved` | `none`, `Faults` | `NeverRollbackResolved` violated (a rolled-back member fenced and refused) |
+| `reach-rollback-resolved` | `none`, `Faults` | `NeverRollbackResolved` violated (a member of a discarded frame fenced and refused) |
 | `mut-same-client` | `AllowSameClient` | `AtMostOneFlightPerClient` violated |
 | `mut-no-capacity` | `NoCapacityGuard` | `NoUnexpectedBatchRefusal` violated |
 | `mut-exclusive-overlap` | `AllowExclusiveOverlap` | `NoExclusiveOverlap` violated |
@@ -87,7 +87,7 @@ coverage) on the trace specification `trace/MSessionOpenBatchTrace.tla`,
 five verdicts.
 
 **What it establishes, and only that.** The recorded run of replay R1
-(`runtime_tests/replay/r1.rs`, K = 0 on SQLite: two fresh opens committed
+(`runtime_tests/replay/r1.rs`, K = 0 on the durable log store: two fresh opens committed
 in one writer group, the answer of A's lost, A resolved from its receipt)
 and the recorded run of its refused control (A withheld from the group,
 never executed, fenced and refused), each in the order its steps were
@@ -110,7 +110,7 @@ planted defect) and to get its verdict (`accepted`, `accepted`,
 
 **Scope and initial state.** Two clients (`r1-a`, `r1-b`), the product's
 capacity (`Capacities::sessions`, 4096 by default) and the owner's
-`MAX_CONCURRENT_SESSION_OPENS` (32), SQLite, from the replay's
+`MAX_CONCURRENT_SESSION_OPENS` (32), durable log store (trace label `sqlite`), from the replay's
 `trace-begin` (the coordinator listening, the store fresh: `Init`) to its
 `trace-settled` (no open left undecided, read before the stop). TLC runs
 with `Faults = TRUE` and no mutation. The header names the run (`replay`,
@@ -147,7 +147,7 @@ no flight.
 | `OwnerResult` | coordinator | `Runtime::drain_inputs`, the owner's step of a store result of an open it holds, applied | a known reply: `ApplyResultOf(f)`, the reply equal to the owner's knowledge in the model; unknown: a stutter, the flight unanswered | operation, the reply the owner stepped (after the runtime received it), whether the operation is still in flight, the owner's session count (`session_status`) |
 | `ResolveAsk` | coordinator | `Sink::submit_lifecycle`, a `ResolveAndFence` taken by the control lane | `TimeoutAndResolveOf(f)`, only after that operation's answer was read unknown | operation |
 | `Resolve` | writer | `control_response`, a lifecycle `ResolveAndFence` answered | `ResolveIndeterminateOf(f)` | operation, its receipt before and after (read from the store), the outcome replied, the store's sessions |
-| `Settled` | coordinator | the replay's `trace-settled`, the last record | a stutter: no flight left | the owner's sessions (the coordinator's cache) and count, whether an open is pending, the store's sessions and incarnation read from its file on a read-only connection (`SqliteStore::inspect`); each session as its client, session id and opening operation. The owner's bindings must equal the store's, each opened by the operation whose commit the owner applied; a client keeps the session id it was first seen with. It is the only record of its label |
+| `Settled` | coordinator | the replay's `trace-settled`, the last record | a stutter: no flight left | the owner's sessions (the coordinator's cache) and count, whether an open is pending, the store's sessions and incarnation read back with the log (`LogStore::inspect`); each session as its client, session id and opening operation. The owner's bindings must equal the store's, each opened by the operation whose commit the owner applied; a client keeps the session id it was first seen with. It is the only record of its label |
 
 The durable receipt and the delivered reply are read apart, from the
 store and where the owner steps it, and compared with the model
@@ -161,7 +161,7 @@ answer of that operation is pending, and every answer is stepped by the
 end. The stutters named in the table are the only ones. `SubmitOther`
 (another lifecycle command), `GroupTakenOther` (a group of another
 command) and `GroupCommitOther` (a commit of another command, or of opens
-not in one transaction) are emitted but refused as unsupported.
+not in one frame) are emitted but refused as unsupported.
 
 **Mandatory actions.** R1: `SubmitBatchOpen`, `GroupCommitBatch`, a group
 of two (`BatchOfTwo`), a committed member whose answer did not come
@@ -203,10 +203,10 @@ real-thread runs.
 | `SubmitBatchOpen` | `Owner::plan_session_open` (batchable fresh/non-destructive open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
 | `SubmitExclusiveOpen` | `Owner::plan_session_open` (exclusive takeover / destructive clean-start / at-capacity open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
 | `SubmitExclusiveClose` | `Owner::plan_session_end`, `Owner::plan_session_detach`, `Owner::plan_session_expire` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
-| `GroupCommitBatch` | `writer.rs` batching consecutive `ControlRequest::Lifecycle(Persist)` via `StoreBackend::apply_group`; unanswered: `SqliteStore::apply_group` answering `PendingOrUnknown` for a durable commit, or one member's answer lost (replay R1) | `burst_of_distinct_session_opens_batches_into_fewer_log_commits`, `a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records` (mixed at-capacity group, a replay), `at_capacity_fresh_open_and_detached_resume_share_one_log_group` (its wire answers and reopen), `a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts` (unanswered), `r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt` (one answer lost, a replay) |
-| `GroupRollback` | `SqliteStore::apply_group` whose transaction rolls back, every member answered `PendingOrUnknown` | none deterministic (sidecar, `not_replayed`) |
+| `GroupCommitBatch` | `writer.rs` batching consecutive `ControlRequest::Lifecycle(Persist)` via `LogStore::apply_group`. Unanswered opens include a frame recovered after `LogStore::apply_group` answered `PendingOrUnknown`, or one member's answer lost (replay R1) | `burst_of_distinct_session_opens_batches_into_fewer_log_commits`, `a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records` (mixed at-capacity group, a replay), `at_capacity_fresh_open_and_detached_resume_share_one_log_group` (its wire answers and reopen), `openings_are_decided_once` (unanswered), `r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt` (one answer lost, a replay) |
+| `GroupRollback` | `LogStore::apply_group` whose failed frame is cut, every member answered `PendingOrUnknown` | none deterministic (sidecar, `not_replayed`) |
 | `CommitExclusive` | `writer.rs` `control_response` single exclusive lifecycle commit | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
 | `TimeoutAndResolve` | `Owner::plan_session_deadline` emitting `ResolveAndFence` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts`, `a_mixed_batch_answered_unknown_is_resolved_from_each_receipt` |
-| `ResolveIndeterminate` | store `resolve_and_fence` answering from the receipt, or fencing; `Owner::plan_session_result` applying it | `a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts` (store), `a_mixed_batch_answered_unknown_is_resolved_from_each_receipt` (owner) |
+| `ResolveIndeterminate` | store `resolve_and_fence` answering from the receipt, or fencing; `Owner::plan_session_result` applying it | `openings_are_decided_once` (store), `a_mixed_batch_answered_unknown_is_resolved_from_each_receipt` (owner) |
 | `ApplyResult` | `Owner::plan_session_result`, `Owner::apply_session` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts` |
 | `Done` | quiescent state (`flights = {}`) | `burst_of_distinct_session_opens_batches_into_fewer_log_commits` |
