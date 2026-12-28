@@ -34,7 +34,7 @@ use mqttiumd_store_api::{
 
 use crate::VolatileStore;
 use crate::messages::{
-    Claims, Delivery, HeldContent, Message, Messages, SharedContents, Stage, contents, deliveries,
+    Claims, Delivery, HeldContent, Message, Messages, SharedContents, Stage, deliveries,
 };
 use crate::tables::{RouteTargets, SessionRows, VSession};
 
@@ -274,16 +274,42 @@ pub(crate) fn validate_retained(
 
 /// What the first page of a recovery refuses.
 pub(crate) fn check_inventory_bound(tables: &StateTables<'_>) -> Result<(), ReadError> {
-    check_inventory(tables)?;
-    deliveries(tables.messages)
-        .filter(|(.., delivery)| delivery.packet_id.is_some())
-        .try_for_each(|(id, message, delivery)| {
-            delivery_claim(tables, id, message, delivery).map(drop)
-        })
+    let mut held = Held::default();
+    deliveries(tables.messages).try_for_each(|(id, message, delivery)| {
+        held.obligations += 1;
+        if delivery.packet_id.is_some() {
+            held.claims += 1;
+            delivery_claim(tables, id, message, delivery)?;
+        }
+        Ok(())
+    })?;
+    check_inventory(tables, &held)
+}
+
+/// What the messages of a state hold, counted in one walk.
+#[derive(Default)]
+struct Held {
+    /// Their deliveries, and those that are claimed.
+    obligations: usize,
+    claims: usize,
+    contents: usize,
+    content_bytes: u64,
+    own_bytes: u64,
+}
+
+impl Held {
+    fn content(&mut self, length: u32) -> Result<(), ReadError> {
+        if length as usize > STORED_PAYLOAD_BYTES {
+            return Err(ReadError::LimitExceeded);
+        }
+        self.contents += 1;
+        self.content_bytes += u64::from(length);
+        Ok(())
+    }
 }
 
 /// Every rule of an inventory but those of the claims.
-fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
+fn check_inventory(tables: &StateTables<'_>, messages: &Held) -> Result<(), ReadError> {
     validate_wills(tables)?;
     // An instant says something only beside the broker's time.
     if tables.session_clock.is_none()
@@ -330,11 +356,6 @@ fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
             return Err(ReadError::InvalidData);
         }
     }
-    let (mut obligations, mut claims) = (0, 0);
-    for (.., delivery) in deliveries(tables.messages) {
-        obligations += 1;
-        claims += usize::from(delivery.packet_id.is_some());
-    }
     let held = InventoryRows {
         routes: tables
             .routes
@@ -343,10 +364,10 @@ fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
         sessions: tables.sessions.len,
         replay_streams: tables.streams.len(),
         inbound: tables.inbound,
-        obligations,
+        obligations: messages.obligations,
         receipts: tables.receipts,
         receipt_origins: tables.receipt_frontiers.len(),
-        claims,
+        claims: messages.claims,
         retained: tables.retained.len(),
         wills: tables.wills.len(),
     };
@@ -407,11 +428,17 @@ fn check_owner(owner: Option<&[u8]>) -> Result<(), ReadError> {
 /// What the file holds is counted as its reading does (`check_row_counts` of
 /// `mqttiumd-store-sqlite`): the messages, the Wills and the retained messages.
 pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
-    check_inventory(tables)?;
+    let mut messages = Held::default();
+    (tables.messages.iter())
+        .try_for_each(|(id, message)| check_message(tables, id, message, &mut messages))?;
+    for (_, content) in tables.shared.iter() {
+        step()?;
+        messages.content(content.held().length)?;
+    }
+    check_inventory(tables, &messages)?;
     validate_retained(tables, ReadBudget::complete())?;
-    let payloads = contents(tables.messages, tables.shared).count();
     let most = InventoryRows::FORMAT;
-    if tables.messages.len() > most.publications() || payloads > most.obligations {
+    if tables.messages.len() > most.publications() || messages.contents > most.obligations {
         return Err(ReadError::LimitExceeded);
     }
     for (_, session) in tables.sessions.iter() {
@@ -422,11 +449,11 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         check_owner(session.owner.as_ref().map(SharedBytes::as_slice))?;
     }
     let mut held = Accounts {
-        payloads: payloads as u64,
-        payload_bytes: PayloadBytes::ZERO,
+        payloads: messages.contents as u64,
+        payload_bytes: PayloadBytes::new(messages.content_bytes),
         publication_bytes: (tables.streams.values())
             .map(ReplayStreamRecord::own_bytes)
-            .sum(),
+            .fold(messages.own_bytes, |held, bytes| held + bytes),
         wills: tables.wills.len() as u64,
         will_bytes: 0,
         retained: 0,
@@ -452,13 +479,24 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
             return Err(ReadError::InvalidData);
         }
     }
-    for (_, message) in tables.messages.iter() {
-        step()?;
-        held.publication_bytes += message.own_bytes();
-        // One that the file holds for good was checked before it left.
-        let Some(rest) = message.rest() else {
-            continue;
-        };
+    if held != *tables.accounts {
+        return Err(ReadError::InvalidData);
+    }
+    Ok(())
+}
+
+/// The rules of the message `id`, of its own content and of its deliveries,
+/// which `held` then counts.
+fn check_message(
+    tables: &StateTables<'_>,
+    id: PublicationId,
+    message: &Message,
+    held: &mut Held,
+) -> Result<(), ReadError> {
+    step()?;
+    held.own_bytes += message.own_bytes();
+    // One that the file holds for good was checked before it left.
+    if let Some(rest) = message.rest() {
         let (topic, properties) = (&rest.topic, rest.properties.as_deref());
         let bytes = properties.map_or(0, PublishProperties::wire_len);
         if topic.len() > STORED_TOPIC_BYTES || bytes > MAX_CANONICAL_PROPERTY_BYTES {
@@ -468,27 +506,32 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
             return Err(ReadError::InvalidData);
         }
     }
-    let mut payload_bytes = 0u64;
-    for (_, held) in contents(tables.messages, tables.shared) {
-        step()?;
-        if held.length as usize > STORED_PAYLOAD_BYTES {
-            return Err(ReadError::LimitExceeded);
-        }
-        payload_bytes += u64::from(held.length);
+    let own = message.own_content();
+    if let Some(own) = &own {
+        held.content(own.length)?;
     }
-    held.payload_bytes = PayloadBytes::new(payload_bytes);
-    if held != *tables.accounts {
+    let stored = match message.shared_payload(id) {
+        Some(shared) => tables.shared.contains_key(&shared),
+        None => own.is_some(),
+    };
+    if !stored && message.count() != 0 {
         return Err(ReadError::InvalidData);
     }
-    for (id, message, delivery) in deliveries(tables.messages) {
-        step()?;
-        check_delivery(id.publication, message, delivery)?;
-        if message.held(id.publication, tables.shared).is_none() {
-            return Err(ReadError::InvalidData);
-        }
-        delivery_claim(tables, id, message, delivery)?;
-    }
-    Ok(())
+    message
+        .deliveries_after(None)
+        .try_for_each(|(index, delivery)| {
+            if index != 0 {
+                step()?;
+            }
+            let id = DeliveryId {
+                publication: id,
+                index,
+            };
+            held.obligations += 1;
+            held.claims += usize::from(delivery.packet_id.is_some());
+            check_delivery(id.publication, message, delivery)?;
+            delivery_claim(tables, id, message, delivery).map(drop)
+        })
 }
 
 /// Whether a sweep can read the message `id`, `visited` copies of which it

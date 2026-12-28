@@ -863,6 +863,11 @@ const ACCEPTED: &[(&str, Damage)] = &[
     ("a message that nothing holds", |f| {
         f.store.retained.unwritten().remove(conformance::TOPIC);
     }),
+    ("a retained message with a copy that waits", |f| {
+        let copy = *f.copy(f.waiting);
+        f.message(f.retained).add_delivery(1, copy);
+        f.kept().holders += 1;
+    }),
 ];
 
 type Miscount = fn(&mut Accounts);
@@ -922,6 +927,59 @@ fn a_state_is_refused_where_the_opening_of_its_image_would_be() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(wrong.is_empty(), "(check, opened): {wrong:#?}");
+}
+
+/// The messages that the file alone has are held against the rules that do
+/// not need what left the memory.
+#[test]
+fn a_state_whose_messages_have_left_the_memory_is_refused_as_well() {
+    let left = || {
+        let mut f = furnished();
+        for id in [f.claimed.publication, f.retained] {
+            let is_retained = id == f.retained;
+            let claims = f.store.claims.unwritten();
+            let message = f.store.messages.unwritten().get_mut(&id).unwrap();
+            message.leave_memory(id, is_retained, claims);
+            assert!(message.rest().is_none());
+        }
+        f
+    };
+    assert_eq!(left().store.share_state().check(), Ok(()));
+    let damages: &[(&str, Damage)] = &[
+        ("a claim that is lost", |f| {
+            f.store.claims.unwritten().remove(&f.claimed);
+        }),
+        ("a claim of a copy of QoS 0", |f| {
+            f.copy(f.claimed).stage = Stage::AtMostOnce;
+        }),
+        ("a wait for PUBCOMP on a copy never sent", |f| {
+            f.copy(f.waiting).stage = Stage::AwaitPubcomp;
+        }),
+        ("a retained copy of a message that is not", |f| {
+            f.copy(f.waiting).retain = true;
+        }),
+        ("a session that ended, with copies", |f| {
+            f.session(f.target).state = SessionState::Terminal;
+        }),
+        ("a retained message without its payload", |f| {
+            let id = f.retained;
+            let payload = f.message(id).shared_payload(id).unwrap();
+            f.store.shared.remove(&payload);
+        }),
+        ("a retained message that is not stored", |f| {
+            f.store.messages.unwritten().remove(&f.retained);
+        }),
+        ("a copy that no account counts", |f| {
+            f.message(f.claimed.publication).end_delivery(0);
+            f.message(f.claimed.publication).end_delivery(1);
+        }),
+    ];
+    for (what, damage) in damages {
+        let mut damaged = left();
+        damage(&mut damaged);
+        let checked = damaged.store.share_state().check();
+        assert_eq!(checked, Err(ReadError::InvalidData), "{what}");
+    }
 }
 
 /// More rows than an opening reads are not written either.
