@@ -1,5 +1,6 @@
 //! The stored messages: one row for a publication, its content and its
-//! deliveries.
+//! deliveries. What never changes of it is behind a pointer, and leaves the
+//! memory once the file holds it for good (`content`).
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -19,7 +20,6 @@ use mqttiumd_store_api::{
     ObligationPhase, ObligationRecord, OutboundRecord, PublicationRecord, publication_bytes,
 };
 
-use crate::content::Content;
 use crate::tables::VSession;
 
 pub(crate) type Messages = ScopedSharedMap<PublicationId, Message>;
@@ -28,44 +28,57 @@ pub(crate) type Messages = ScopedSharedMap<PublicationId, Message>;
 /// retained message share its content.
 pub(crate) type SharedContents = ScopedSharedMap<PayloadId, SharedContent>;
 
-/// The operation that claimed a delivery, where it is not the one that stored
-/// the message.
+/// The operation that claimed a delivery, where the message does not say it:
+/// it is another than the one that stored it, or the rest has left.
 pub(crate) type Claims = ScopedSharedMap<DeliveryId, OperationId>;
 
 /// A message. It does not have its own identity, which its methods ask for.
 #[derive(Clone, Debug)]
 pub(crate) struct Message {
-    /// The numbers of its operation and of its payload, both of its scope
-    /// unless `More::names` says others.
-    operation: OperationSeq,
-    payload: PayloadSeq,
-    pub source: SessionId,
     /// The revision of the commit that made its deliveries.
     pub order_rev: Revision,
+    /// None once the file alone has it.
+    rest: Option<Arc<Rest>>,
+    more: Option<Box<More>>,
+    /// Of its content.
+    length: u32,
+    /// What it holds beside its content (`publication_bytes`).
+    own: u32,
+    /// Its delivery of index 0, until that one ends.
+    first: Option<Delivery>,
+}
+
+/// What never changes of a message, and is needed to send it, not to end it.
+#[derive(Clone, Debug)]
+pub(crate) struct Rest {
+    /// The numbers of its operation and of its payload, both of its scope
+    /// unless `others` says them.
+    operation: OperationSeq,
+    payload: PayloadSeq,
+    others: Option<Box<(OperationId, PayloadId)>>,
+    pub source: SessionId,
     pub topic: SharedBytes,
-    /// `Apart` if nobody holds it any more, or if the RETAIN flag is set.
-    pub content: Content,
-    /// Its delivery of the lowest index, until that one ends.
-    first: Option<(u32, Delivery)>,
+    pub properties: Option<Arc<PublishProperties>>,
+    /// None if no delivery holds it, or if the RETAIN flag is set
+    /// (`SharedContents`).
+    pub content: Option<SharedBytes>,
     pub qos: Qos,
     pub retain: bool,
-    more: Option<Box<More>>,
 }
 
 /// What few messages have.
 #[derive(Clone, Debug, Default)]
 struct More {
-    properties: Option<Arc<PublishProperties>>,
     expiry: Option<MessageExpiry>,
     names: Option<Box<Names>>,
-    /// The deliveries after the first, by index.
+    /// The deliveries after that of index 0, by index.
     deliveries: OrderedMap<u32, Delivery>,
 }
 
 #[derive(Clone, Debug)]
 struct Names {
-    operation: OperationId,
-    payload: PayloadId,
+    /// The content it shares, if its rest has left.
+    shared: Option<PayloadId>,
     /// The retained message it is a copy of.
     retained_version: Option<PublicationId>,
     /// The number of its own content in the file.
@@ -119,7 +132,9 @@ pub(crate) struct SharedContent {
     /// Its number in the file: the revision of the commit that stored it. A
     /// commit stores one content at most.
     pub number: u64,
-    pub content: Content,
+    /// None once the file alone has them.
+    pub bytes: Option<SharedBytes>,
+    pub length: u32,
     /// How many deliveries and retained values hold it.
     pub holders: u64,
 }
@@ -129,7 +144,8 @@ impl SharedContent {
     pub(crate) fn held(&self) -> HeldContent<'_> {
         HeldContent {
             number: self.number,
-            content: &self.content,
+            bytes: self.bytes.as_ref(),
+            length: self.length,
             holders: self.holders,
         }
     }
@@ -139,38 +155,80 @@ impl SharedContent {
 #[derive(Clone, Copy)]
 pub(crate) struct HeldContent<'a> {
     pub number: u64,
-    pub content: &'a Content,
+    /// None if the file alone has them.
+    pub bytes: Option<&'a SharedBytes>,
+    pub length: u32,
     pub holders: u64,
 }
 
-impl Message {
-    /// The message `id`, without a content nor a delivery.
+impl Rest {
+    /// That of the message `id`, without a content.
     #[inline]
     pub(crate) fn new(
         id: PublicationId,
         (operation, payload): (OperationId, PayloadId),
         source: SessionId,
         topic: SharedBytes,
+        properties: Option<Arc<PublishProperties>>,
         (qos, retain): (Qos, bool),
-        order_rev: Revision,
     ) -> Self {
-        let mut message = Self {
+        let others = operation.scope() != id.scope() || payload.scope() != id.scope();
+        Self {
             operation: operation.sequence(),
             payload: payload.sequence(),
+            others: others.then(|| Box::new((operation, payload))),
             source,
-            order_rev,
             topic,
-            content: Content::Apart,
-            first: None,
+            properties,
+            content: None,
             qos,
             retain,
-            more: None,
-        };
-        if operation.scope() != id.scope() || payload.scope() != id.scope() {
-            let names = message.names(id);
-            (names.operation, names.payload) = (operation, payload);
         }
-        message
+    }
+
+    /// That of the message `id`, whose row in the file is `row`.
+    pub(crate) fn of(id: PublicationId, row: &PublicationRecord) -> Self {
+        let topic = SharedBytes::copy_from(&row.topic, row.topic.len());
+        Self::new(
+            id,
+            (row.operation, row.payload),
+            row.source,
+            topic.expect("a topic fits its own length"),
+            row.properties.clone(),
+            (row.qos, row.retain),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn operation(&self, id: PublicationId) -> OperationId {
+        let of_scope = || OperationId::from_parts(id.scope(), self.operation);
+        (self.others.as_ref()).map_or_else(of_scope, |others| others.0)
+    }
+
+    #[inline]
+    pub(crate) fn payload(&self, id: PublicationId) -> PayloadId {
+        let of_scope = || PayloadId::from_parts(id.scope(), self.payload);
+        (self.others.as_ref()).map_or_else(of_scope, |others| others.1)
+    }
+
+    fn own_bytes(&self) -> u64 {
+        publication_bytes(self.topic.as_slice(), self.properties.as_deref())
+    }
+}
+
+impl Message {
+    /// A message without a delivery, whose content has this length.
+    #[inline]
+    pub(crate) fn new(order_rev: Revision, rest: Rest, length: u32) -> Self {
+        let own = u32::try_from(rest.own_bytes());
+        Self {
+            order_rev,
+            own: own.expect("a topic and its properties are bounded"),
+            rest: Some(Arc::new(rest)),
+            more: None,
+            length,
+            first: None,
+        }
     }
 
     /// The copy `id` that `operation` makes of this message, the retained
@@ -181,26 +239,26 @@ impl Message {
         operation: OperationId,
         version: PublicationId,
         order_rev: Revision,
-    ) -> Self {
-        let mut copy = Self::new(
+    ) -> Option<Self> {
+        let rest = self.rest()?;
+        let rest = Rest::new(
             id,
-            (operation, self.payload(version)),
-            self.source,
-            self.topic.clone(),
-            (self.qos, true),
-            order_rev,
+            (operation, rest.payload(version)),
+            rest.source,
+            rest.topic.clone(),
+            rest.properties.clone(),
+            (rest.qos, true),
         );
-        copy.names(id).retained_version = Some(version);
-        copy.set_properties(self.properties().cloned());
+        let mut copy = Self::new(order_rev, rest, self.length);
+        copy.set_retained_version(version);
         copy.set_expiry(self.expiry());
-        copy
+        Some(copy)
     }
 
     #[cold]
-    fn names(&mut self, id: PublicationId) -> &mut Names {
+    fn names(&mut self) -> &mut Names {
         let names = Names {
-            operation: self.operation(id),
-            payload: self.payload(id),
+            shared: None,
             retained_version: None,
             number: self.number(),
         };
@@ -212,20 +270,57 @@ impl Message {
         self.more.as_ref()?.names.as_deref()
     }
 
+    /// What never changes of it, if it is in memory.
     #[inline]
-    pub(crate) fn operation(&self, id: PublicationId) -> OperationId {
-        self.named().map_or_else(
-            || OperationId::from_parts(id.scope(), self.operation),
-            |names| names.operation,
-        )
+    pub(crate) fn rest(&self) -> Option<&Rest> {
+        self.rest.as_deref()
     }
 
+    /// What never changes of the message `id` leaves the memory: the file
+    /// holds it for good, with the claims of its operation.
+    pub(crate) fn leave_memory(&mut self, id: PublicationId, claims: &mut Claims) {
+        let Some(rest) = self.rest.take() else {
+            return;
+        };
+        for (index, delivery) in self.deliveries_after(None) {
+            let delivery_id = DeliveryId {
+                publication: id,
+                index,
+            };
+            if delivery.packet_id.is_some() && !claims.contains_key(&delivery_id) {
+                claims.insert(delivery_id, rest.operation(id));
+            }
+        }
+        if rest.retain {
+            self.names().shared = Some(rest.payload(id));
+        }
+    }
+
+    /// Nobody holds its own content any more.
+    pub(crate) fn drop_content(&mut self) {
+        if let Some(rest) = &mut self.rest
+            && rest.content.is_some()
+        {
+            Arc::make_mut(rest).content = None;
+        }
+    }
+
+    /// Its RETAIN flag.
     #[inline]
-    pub(crate) fn payload(&self, id: PublicationId) -> PayloadId {
-        self.named().map_or_else(
-            || PayloadId::from_parts(id.scope(), self.payload),
-            |names| names.payload,
-        )
+    pub(crate) fn retain(&self) -> bool {
+        match self.rest() {
+            Some(rest) => rest.retain,
+            None => self.named().is_some_and(|names| names.shared.is_some()),
+        }
+    }
+
+    /// The content it shares, if its RETAIN flag is set.
+    #[inline]
+    pub(crate) fn shared_payload(&self, id: PublicationId) -> Option<PayloadId> {
+        match self.rest() {
+            Some(rest) => rest.retain.then(|| rest.payload(id)),
+            None => self.named()?.shared,
+        }
     }
 
     #[inline]
@@ -233,22 +328,22 @@ impl Message {
         self.named().and_then(|names| names.retained_version)
     }
 
-    pub(crate) fn set_retained_version(&mut self, id: PublicationId, version: PublicationId) {
-        self.names(id).retained_version = Some(version);
+    pub(crate) fn set_retained_version(&mut self, version: PublicationId) {
+        self.names().retained_version = Some(version);
     }
 
     /// The number of its own content in the file: that of the commit, but in
     /// a file that an older build wrote.
     #[inline]
-    fn number(&self) -> u64 {
+    pub(crate) fn number(&self) -> u64 {
         self.named()
             .map_or(self.order_rev.get(), |names| names.number)
     }
 
-    /// Its deliveries are of the commit `order_rev`, its content is not.
-    pub(crate) fn set_order_rev(&mut self, id: PublicationId, order_rev: Revision) {
-        if !matches!(self.content, Content::Apart) && self.order_rev != order_rev {
-            self.names(id);
+    /// Its deliveries are of the commit `order_rev`, its content may not be.
+    pub(crate) fn set_order_rev(&mut self, order_rev: Revision) {
+        if self.order_rev != order_rev && !self.retain() {
+            self.names();
         }
         self.order_rev = order_rev;
     }
@@ -264,21 +359,16 @@ impl Message {
         }
     }
 
-    #[inline]
-    pub(crate) fn properties(&self) -> Option<&Arc<PublishProperties>> {
-        self.more.as_ref()?.properties.as_ref()
-    }
-
-    pub(crate) fn set_properties(&mut self, properties: Option<Arc<PublishProperties>>) {
-        if properties.is_some() {
-            self.more.get_or_insert_default().properties = properties;
-        }
-    }
-
     /// What it holds beside its content (`publication_bytes`).
     #[inline]
     pub(crate) fn own_bytes(&self) -> u64 {
-        publication_bytes(self.topic.as_slice(), self.properties().map(Arc::as_ref))
+        u64::from(self.own)
+    }
+
+    /// The length of its content.
+    #[inline]
+    pub(crate) fn length(&self) -> u32 {
+        self.length
     }
 
     /// Its content, unless it has left.
@@ -288,33 +378,41 @@ impl Message {
         id: PublicationId,
         shared: &'a SharedContents,
     ) -> Option<HeldContent<'a>> {
-        if let Content::Apart = self.content {
-            return shared.get(&self.payload(id)).map(SharedContent::held);
+        match self.shared_payload(id) {
+            Some(payload) => shared.get(&payload).map(SharedContent::held),
+            None => self.own_content(),
         }
-        self.own_content()
     }
 
-    /// Its content, if it is in its row.
+    /// Its content, if it does not share it: its deliveries hold it.
     #[inline]
     pub(crate) fn own_content(&self) -> Option<HeldContent<'_>> {
-        (!matches!(self.content, Content::Apart)).then(|| HeldContent {
+        let bytes = match self.rest() {
+            Some(rest) => Some(rest.content.as_ref()?),
+            None if self.retain() => return None,
+            None => None,
+        };
+        let holders = self.count() as u64;
+        (holders != 0).then(|| HeldContent {
             number: self.number(),
-            content: &self.content,
-            holders: self.count() as u64,
+            bytes,
+            length: self.length,
+            holders,
         })
     }
 
-    pub(crate) fn record(&self, id: PublicationId) -> PublicationRecord {
+    /// The row of the message `id` in the file; `rest` is its own.
+    pub(crate) fn record(&self, id: PublicationId, rest: &Rest) -> PublicationRecord {
         PublicationRecord {
             expiry: self.expiry(),
-            properties: self.properties().cloned(),
+            properties: rest.properties.clone(),
             retained_version: self.retained_version(),
-            operation: self.operation(id),
-            source: self.source,
-            topic: self.topic.as_slice().to_vec(),
-            qos: self.qos,
-            retain: self.retain,
-            payload: self.payload(id),
+            operation: rest.operation(id),
+            source: rest.source,
+            topic: rest.topic.as_slice().to_vec(),
+            qos: rest.qos,
+            retain: rest.retain,
+            payload: rest.payload(id),
         }
     }
 
@@ -330,51 +428,46 @@ impl Message {
         &self,
         after: Option<u32>,
     ) -> impl Iterator<Item = (u32, &Delivery)> + '_ {
-        let first = self.first.iter().map(|(index, delivery)| (index, delivery));
-        let first = first.filter(move |(index, _)| Some(**index) > after);
+        let first = self.first.iter().filter(move |_| after.is_none());
         let more = self.more.iter().flat_map(move |more| {
             (more.deliveries).from(after.as_ref().map_or(Bound::Unbounded, Bound::Excluded))
         });
-        (first.chain(more)).map(|(index, delivery)| (*index, delivery))
+        (first.map(|delivery| (0, delivery)))
+            .chain(more.map(|(index, delivery)| (*index, delivery)))
     }
 
     #[inline]
     pub(crate) fn delivery(&self, index: u32) -> Option<&Delivery> {
-        match &self.first {
-            Some((first, delivery)) if *first == index => Some(delivery),
+        match index {
+            0 => self.first.as_ref(),
             _ => self.more.as_ref()?.deliveries.get(&index),
         }
     }
 
     #[inline]
     pub(crate) fn delivery_mut(&mut self, index: u32) -> Option<&mut Delivery> {
-        match &mut self.first {
-            Some((first, delivery)) if *first == index => Some(delivery),
+        match index {
+            0 => self.first.as_mut(),
             _ => self.more.as_mut()?.deliveries.get_mut(&index),
         }
     }
 
-    /// Adds a delivery of a message that has lost none.
     #[inline]
     pub(crate) fn add_delivery(&mut self, index: u32, delivery: Delivery) {
-        let Some(first) = &mut self.first else {
-            self.first = Some((index, delivery));
-            return;
-        };
-        let mut further = (index, delivery);
-        if index < first.0 {
-            std::mem::swap(first, &mut further);
+        if index == 0 {
+            self.first = Some(delivery);
+        } else {
+            let more = self.more.get_or_insert_default();
+            more.deliveries.insert(index, delivery);
         }
-        let more = self.more.get_or_insert_default();
-        more.deliveries.insert(further.0, further.1);
     }
 
     #[inline]
     pub(crate) fn end_delivery(&mut self, index: u32) -> Option<Delivery> {
-        if let Some((_, delivery)) = self.first.take_if(|(first, _)| *first == index) {
-            return Some(delivery);
+        match index {
+            0 => self.first.take(),
+            _ => self.more.as_mut()?.deliveries.remove(&index),
         }
-        self.more.as_mut()?.deliveries.remove(&index)
     }
 
     /// The row of `delivery`, which is to `session`.
@@ -418,15 +511,16 @@ impl Message {
             target: *target,
             target_revision: session.revision,
             packet_id: delivery.packet_id?,
-            claim: self.claimant(id, claims),
+            claim: self.claimant(id, claims)?,
         })
     }
 
-    /// The operation that claimed the delivery `id`, which is claimed.
+    /// The operation that claimed the delivery `id`, which is claimed. It is in
+    /// `claims` if the rest has left.
     #[inline]
-    pub(crate) fn claimant(&self, id: DeliveryId, claims: &Claims) -> OperationId {
+    pub(crate) fn claimant(&self, id: DeliveryId, claims: &Claims) -> Option<OperationId> {
         let other = claims.get(&id).copied();
-        other.unwrap_or_else(|| self.operation(id.publication))
+        other.or_else(|| Some(self.rest()?.operation(id.publication)))
     }
 }
 
@@ -440,14 +534,16 @@ pub(crate) fn deliveries(
     })
 }
 
-/// Every content, with its identity.
+/// Every content, with its identity where the memory has it.
 pub(crate) fn contents<'a>(
     messages: &'a Messages,
     shared: &'a SharedContents,
-) -> impl Iterator<Item = (PayloadId, HeldContent<'a>)> + 'a {
-    let own = messages.iter();
-    own.filter_map(|(id, message)| Some((message.payload(id), message.own_content()?)))
-        .chain(shared.iter().map(|(id, row)| (id, row.held())))
+) -> impl Iterator<Item = (Option<PayloadId>, HeldContent<'a>)> + 'a {
+    let own = messages.iter().filter_map(|(id, message)| {
+        let payload = message.rest().map(|rest| rest.payload(id));
+        Some((payload, message.own_content()?))
+    });
+    own.chain(shared.iter().map(|(id, row)| (Some(id), row.held())))
 }
 
 #[cfg(test)]

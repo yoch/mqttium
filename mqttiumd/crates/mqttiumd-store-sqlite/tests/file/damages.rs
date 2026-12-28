@@ -377,6 +377,19 @@ fn a_start_refuses_a_content_that_is_not_the_one_it_names() {
     );
 }
 
+/// The deliveries of a message are made by one commit, which the store has once.
+#[test]
+fn a_message_with_deliveries_of_two_commits_is_refused() {
+    let damage = "UPDATE obligations SET order_rev=x'0000000000000001' WHERE idx=1";
+    refused_by(
+        By::Start,
+        &states::message(2),
+        "",
+        damage,
+        ReadError::InvalidData,
+    );
+}
+
 /// No key refuses two contents of one identity: the reading of a whole state
 /// does, where the second would hide the first.
 #[test]

@@ -1,6 +1,6 @@
 //! The writer of the changes of a state into the file that holds an earlier
 //! one: in one transaction, so that the file holds one state or the other
-//! whatever stops the writer. And the reader of the contents of that file,
+//! whatever stops the writer. And the reader of the messages of that file,
 //! while it is written.
 
 use std::fs::File;
@@ -13,13 +13,14 @@ use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
 };
 use mqttiumd_contract::packet::SharedBytes;
-use mqttiumd_store_api::ReadError;
+use mqttiumd_store_api::{PublicationRecord, ReadBudget, ReadError};
 
 use crate::error::Fault;
 use crate::meta::{read_meta, write_meta, write_run};
 use crate::snapshot::{
     ImageParts, content_number, fault_to_open, insert_rows, meta_of, sync_parent_dir,
 };
+use crate::stored_rows::publication;
 use crate::stored_state::{STATEMENT_STEPS, count_steps};
 use crate::{
     OpenError, StateRows, StoragePolicy, WriterLease, Written, contents, security, sessions,
@@ -201,7 +202,7 @@ impl WrittenChanges<'_> {
 /// How long the pages of the write-ahead log wait for a read to end.
 const LOG_PATIENCE: Duration = Duration::from_millis(200);
 
-/// How long a read of a content waits for the end of the log to move.
+/// How long a read of a message waits for the end of the log to move.
 const READ_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Has each commit of `conn` synced, and reads it back.
@@ -248,7 +249,7 @@ pub(crate) fn settle_commit(path: &Path, log: Option<&Path>) -> Result<(), OpenE
     sync_parent_dir(path)
 }
 
-/// Reads the contents of the file of a state while a `StateFile` with a
+/// Reads the messages of the file of a state while a `StateFile` with a
 /// write-ahead log writes it. Each read sees the last commit.
 #[derive(Debug)]
 pub struct StoredContents {
@@ -277,6 +278,24 @@ impl StoredContents {
         Ok(Self { conn })
     }
 
+    /// The message `id`, without its content.
+    pub fn publication(&self, id: PublicationId) -> Result<PublicationRecord, ReadError> {
+        let sql = "SELECT id, operation, source, topic, qos, retain, payload, retained_version, \
+                   expiry_from, expiry_interval, properties FROM publications WHERE id = ?1";
+        let id = id.to_be_bytes();
+        // The statement ends here, and its transaction with it: one left open
+        // would read the file as it is now for ever.
+        let found = (self.conn).prepare_cached(sql).and_then(|mut found| {
+            found.query_row([id.as_slice()], |row| {
+                Ok(publication(row, ReadBudget::complete()))
+            })
+        });
+        let (_, record) = found
+            .map_err(not_found)?
+            .map_err(|fault| fault.read_error())?;
+        Ok(record)
+    }
+
     /// The bytes of the content `id`, which has this number and this length.
     pub fn read(
         &self,
@@ -286,20 +305,23 @@ impl StoredContents {
     ) -> Result<SharedBytes, ReadError> {
         let number = i64::try_from(number).map_err(|_| ReadError::InvalidData)?;
         let id = id.to_be_bytes();
-        // The statement ends here, and its transaction with it: one left open
-        // would read the file as it is now for ever.
         let bytes = (self.conn)
             .prepare_cached("SELECT bytes FROM payloads WHERE number = ?1 AND id = ?2")
             .and_then(|mut found| found.query_row(params![number, id.as_slice()], |row| row.get(0)))
-            .map_err(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => ReadError::InvalidData,
-                error => Fault::from(error).read_error(),
-            })?;
+            .map_err(not_found)?;
         let bytes: Vec<u8> = bytes;
         if bytes.len() != length {
             return Err(ReadError::InvalidData);
         }
         SharedBytes::tail_of(bytes, 0, length).map_err(|_| ReadError::InvalidData)
+    }
+}
+
+/// The error of a read of one row, which the file must have.
+fn not_found(error: rusqlite::Error) -> ReadError {
+    match error {
+        rusqlite::Error::QueryReturnedNoRows => ReadError::InvalidData,
+        error => Fault::from(error).read_error(),
     }
 }
 

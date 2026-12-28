@@ -39,8 +39,8 @@ use mqttiumd_store_sqlite::{
 
 use super::*;
 use crate::LogStore;
-use crate::content::{Content, Contents};
-use crate::messages::{SharedContent, Stage};
+use crate::content::Contents;
+use crate::messages::{Rest, SharedContent, Stage};
 use crate::tables::{VRecipe, VSession};
 use crate::witness::CachedBounds;
 
@@ -444,7 +444,7 @@ fn furnished() -> Furnished {
     let inline = conformance::publication_id(epoch, 3);
     store.revision += 1;
     let scope = inline.scope();
-    let mut message = Message::new(
+    let mut rest = Rest::new(
         inline,
         (
             conformance::operation_id(epoch, 3),
@@ -452,26 +452,26 @@ fn furnished() -> Furnished {
         ),
         world.producer,
         bytes(conformance::TOPIC),
+        None,
         (Qos::AtLeastOnce, false),
-        Revision::new(store.revision),
     );
-    message.content = Content::Held(bytes(b"live"));
+    rest.content = Some(bytes(b"live"));
+    let mut message = Message::new(Revision::new(store.revision), rest, 4);
     message.add_delivery(0, sent(2));
     store.messages.unwritten().insert(inline, message);
     let retained = conformance::publication_id(epoch, 2);
     let message = store.messages.unwritten().get_mut(&retained).unwrap();
-    let number = message.own_content().unwrap().number;
-    let content = std::mem::replace(&mut message.content, Content::Apart);
-    message.retain = true;
+    let row = SharedContent {
+        number: message.number(),
+        bytes: message.own_content().unwrap().bytes.cloned(),
+        length: message.length(),
+        holders: 1,
+    };
+    message.change_rest(|rest| (rest.content, rest.retain) = (None, true));
     for index in 0..2 {
         message.end_delivery(index).unwrap();
     }
-    let row = SharedContent {
-        number,
-        content,
-        holders: 1,
-    };
-    let payload = message.payload(retained);
+    let payload = message.shared_payload(retained).unwrap();
     store.shared.insert(payload, row);
     store.retained.unwritten().insert(
         conformance::TOPIC,
@@ -528,7 +528,7 @@ impl Furnished {
     /// The content of the retained message.
     fn kept(&mut self) -> &mut SharedContent {
         let id = self.retained;
-        let payload = self.message(id).payload(id);
+        let payload = self.message(id).shared_payload(id).unwrap();
         self.store.shared.get_mut(&payload).unwrap()
     }
 
@@ -644,14 +644,15 @@ type Damage = fn(&mut Furnished);
 /// What an opening refuses, one damage each.
 const REFUSED: &[(&str, Damage)] = &[
     ("a copy of a message without its payload", |f| {
-        f.message(f.claimed.publication).content = Content::Apart;
+        f.message(f.claimed.publication)
+            .change_rest(|rest| rest.content = None);
     }),
     ("a retained copy of a message that is not", |f| {
         f.copy(f.waiting).retain = true;
     }),
     ("a copy of a replayed message without its flag", |f| {
         let (id, version) = (f.claimed.publication, f.retained);
-        f.message(id).set_retained_version(id, version);
+        f.message(id).set_retained_version(version);
     }),
     ("a wait for PUBCOMP on a copy never sent", |f| {
         f.copy(f.waiting).stage = Stage::AwaitPubcomp;
@@ -714,11 +715,12 @@ const REFUSED: &[(&str, Damage)] = &[
         f.store.routes.unwritten().insert(bytes(b"a/#/b"), targets);
     }),
     ("a message of no topic name", |f| {
-        f.message(f.claimed.publication).topic = bytes(b"a/+");
+        f.message(f.claimed.publication)
+            .change_rest(|rest| rest.topic = bytes(b"a/+"));
     }),
     ("a message with properties, but none", |f| {
         f.message(f.claimed.publication)
-            .set_properties(Some(Arc::default()));
+            .change_rest(|rest| rest.properties = Some(Arc::default()));
     }),
     ("a message that expires, without a clock", |f| {
         f.set_expiry();
@@ -752,24 +754,26 @@ const REFUSED: &[(&str, Damage)] = &[
     }),
     ("a retained message without its payload", |f| {
         let id = f.retained;
-        let payload = f.message(id).payload(id);
+        let payload = f.message(id).shared_payload(id).unwrap();
         f.store.shared.remove(&payload);
     }),
     ("a retained message of an empty payload", |f| {
-        f.kept().content = Content::Held(bytes(b""));
+        (f.kept().bytes, f.kept().length) = (Some(bytes(b"")), 0);
     }),
     ("a retained message whose payload nothing holds", |f| {
         f.kept().holders = 0;
     }),
     ("a retained message of another topic", |f| {
-        f.message(f.retained).topic = bytes(b"elsewhere");
+        f.message(f.retained)
+            .change_rest(|rest| rest.topic = bytes(b"elsewhere"));
     }),
     ("a retained message without its flag", |f| {
-        f.message(f.retained).retain = false;
+        f.message(f.retained)
+            .change_rest(|rest| rest.retain = false);
     }),
     ("a retained message that is a replay", |f| {
         let (id, version) = (f.retained, f.claimed.publication);
-        f.message(id).set_retained_version(id, version);
+        f.message(id).set_retained_version(version);
     }),
     ("a retained message of no client", |f| {
         f.change_kept(|kept| kept.producer_client_id.clear());

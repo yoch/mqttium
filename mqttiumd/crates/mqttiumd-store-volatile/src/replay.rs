@@ -249,12 +249,13 @@ impl<'a> Reader<'a> {
         }
         let message = self.store.messages.get(&value.publication);
         let message = message.ok_or(FAILED)?;
+        let rest = message.rest().ok_or(FAILED)?;
         let fresh = match (message.expiry(), self.observed) {
             (None, _) => true,
             (Some(_), None) => false,
             (Some(expiry), Some(now)) => expiry.state(now) != ExpiryState::Expired,
         };
-        Ok(fresh.then(|| (value.publication, message.qos.min(most))))
+        Ok(fresh.then(|| (value.publication, rest.qos.min(most))))
     }
 }
 
@@ -283,13 +284,11 @@ impl VolatileStore {
     }
 
     /// What the access policy and the settings of this run decide of
-    /// `recipe`, a command not settled yet. The log asks before it writes, and
-    /// its frame says it: a recovery has neither the policy, nor a purge under
-    /// way, nor those settings.
+    /// `recipe`, a command not settled yet and that no purge refuses
+    /// (`fenced_by_purge`). The log asks before it writes, and its frame says
+    /// it: a recovery has neither the policy nor those settings.
     pub(crate) fn ruling(&self, recipe: &Recipe) -> Ruling {
-        if self.fenced_by_purge(recipe) {
-            Ruling::Fenced
-        } else if let Some(replay) = recipe.replay_subscriptions() {
+        if let Some(replay) = recipe.replay_subscriptions() {
             Ruling::Subscribe(self.replay_of(replay, observed(recipe), self.inline_replays, None))
         } else if let Recipe::ReplayPage(page) = recipe {
             Ruling::Page(self.page_of(page, None))
@@ -433,7 +432,10 @@ impl VolatileStore {
                 PublicationSeq::new(sequence),
             );
             let source = self.messages.get(version).ok_or(FAILED)?;
-            if self.messages.contains_key(&id) || source.held(*version, &self.shared).is_none() {
+            if self.messages.contains_key(&id)
+                || source.rest().is_none()
+                || source.held(*version, &self.shared).is_none()
+            {
                 return Err(FAILED);
             }
             copies.costs.publication_bytes += source.own_bytes();
@@ -455,8 +457,9 @@ impl VolatileStore {
     ) {
         let target = self.sessions.place(&session).expect("an active session");
         for (id, version, qos) in copies.rows {
-            let source = self.messages.get(&version).expect("preflighted message");
-            let mut copy = source.copy(id, operation, version, order_rev);
+            let source = self.messages.get(&version);
+            let copy = source.and_then(|source| source.copy(id, operation, version, order_rev));
+            let mut copy = copy.expect("preflighted message");
             copy.add_delivery(
                 0,
                 Delivery {
@@ -466,7 +469,8 @@ impl VolatileStore {
                     retain: true,
                 },
             );
-            let content = self.shared.get_mut(&copy.payload(id));
+            let payload = copy.shared_payload(id).expect("a copy shares its content");
+            let content = self.shared.get_mut(&payload);
             let content = content.expect("preflighted content");
             content.holders += 1;
             let (number, holders) = (content.number, content.holders);

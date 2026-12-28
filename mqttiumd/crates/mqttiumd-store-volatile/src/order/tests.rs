@@ -415,7 +415,7 @@ fn purge_by_definition(
     keys.retain(|delivery| {
         let (message, row) = store.delivery(delivery).unwrap();
         let (_, target) = store.sessions.at(row.target).unwrap();
-        let topic = &message.topic;
+        let topic = &message.rest().unwrap().topic;
         row.packet_id.is_none()
             && !Hides.can_read(None, target.client_id.as_slice(), topic.as_slice())
     });

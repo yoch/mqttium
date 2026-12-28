@@ -153,11 +153,10 @@ impl StateView {
         })
     }
 
-    /// The revision of the state in the file, which lacks the contents of a
-    /// greater number.
-    pub(crate) fn written_before(&self) -> u64 {
+    /// Whether the file lacked the message `id`.
+    pub(crate) fn lacked(&self, id: &PublicationId) -> bool {
         let changes = self.changes.as_ref().expect("a state shared for its file");
-        changes.since
+        changes.publications.wants(id)
     }
 
     /// The rows that the file lacks, when that is less to write than every
@@ -267,8 +266,10 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         let mut rows: Vec<_> = messages.filter(|(id, _)| wanted(changes, id)).collect();
         rows.sort_unstable_by_key(|(id, _)| *id);
         rows.into_iter().try_for_each(|(id, row)| {
+            // The file has those whose rest is not in memory.
+            let rest = row.rest().ok_or(OpenError::Corrupt)?;
             let content = row.held(id, &state.shared).map(|held| held.number);
-            write(id, &row.record(id), content)
+            write(id, &row.record(id, rest), content)
         })
     }
 
@@ -280,7 +281,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
                 // The text of its message, which it shares.
                 let message = self.state.messages.get(&row.publication);
                 changes.is_none_or(|changes| {
-                    message.is_some_and(|message| changes.wants(&message.topic))
+                    (message.and_then(Message::rest)).is_some_and(|rest| changes.wants(&rest.topic))
                 })
             })
             .collect();
@@ -301,7 +302,9 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         rows.sort_unstable_by_key(|(_, held)| held.number);
         rows.into_iter().try_for_each(|(id, held)| {
             // The file has what the store holds no longer.
-            let bytes = held.content.held().ok_or(OpenError::Corrupt)?.clone();
+            let (Some(id), Some(bytes)) = (id, held.bytes.cloned()) else {
+                return Err(OpenError::Corrupt);
+            };
             let references = held.holders;
             write(held.number, id, &PayloadRecord { bytes, references })
         })
@@ -338,7 +341,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
                 let session = self.state.sessions.at(delivery.target);
                 let session = session.ok_or(OpenError::Corrupt)?;
                 let claim = message.claim(id, delivery, claims, session);
-                claim.map_or(Ok(()), |claim| write(id, &claim))
+                write(id, &claim.ok_or(OpenError::Corrupt)?)
             })
     }
 

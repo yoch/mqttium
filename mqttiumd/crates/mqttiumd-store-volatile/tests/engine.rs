@@ -21,6 +21,9 @@ mod group;
 #[cfg(feature = "log-write-points")]
 #[path = "engine/kills.rs"]
 mod kills;
+#[cfg(feature = "log-write-points")]
+#[path = "engine/memory.rs"]
+mod memory;
 #[path = "engine/pubsub.rs"]
 mod pubsub;
 #[path = "engine/receipts.rs"]
@@ -134,6 +137,12 @@ impl Files {
     fn checkpoint(&self, store: &mut LogStore) {
         if self.case.checkpointed {
             store.compact().expect("a checkpoint");
+            #[cfg(feature = "log-write-points")]
+            if self.case.contents == Contents::OnFile {
+                let (contents, _, whole) = store.held_and_filed();
+                let retained = store.store().usage().0.retained;
+                assert_eq!((contents, whole as u64), (0, retained), "in memory");
+            }
         }
     }
 

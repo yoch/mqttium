@@ -97,10 +97,7 @@ pub enum GroupRefused {
 pub const LOG_WRITE_POINTS_ENABLED: bool = cfg!(feature = "log-write-points");
 
 use changes::Noted;
-use content::Content;
-use messages::{
-    Claims, Delivery, HeldContent, Message, Messages, SharedContent, SharedContents, Stage,
-};
+use messages::{Claims, Delivery, Message, Messages, Rest, SharedContent, SharedContents, Stage};
 use order::PublicationOrder;
 use replay::{Page, Replay, Streams};
 use session_work::SessionObligations;
@@ -143,7 +140,7 @@ enum Established {
     Absent,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CommitErr {
     Refused(RejectReason),
     NotWritten(UnknownCause),
@@ -249,9 +246,10 @@ pub struct VolatileStore {
         OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
         (SessionId, InboundPacketId),
     >,
-    /// The contents that the file holds and that are still in memory.
-    leaving: Vec<content::Brought>,
-    /// The file, for the contents that are no longer in memory.
+    /// The messages that the file holds for good and that have not left the
+    /// memory yet.
+    leaving: Vec<PublicationId>,
+    /// The file, for what is no longer in memory.
     filed: Option<StoredContents>,
     // Maintained secondary indices for O(1)/O(log N) operations:
     pub(crate) active_sessions: usize,
@@ -442,7 +440,8 @@ impl VolatileStore {
 
     #[inline]
     fn insert_message(&mut self, id: PublicationId, message: Message) {
-        self.note_identities(id, message.payload(id));
+        let rest = message.rest().expect("a new message is in memory");
+        self.note_identities(id, rest.payload(id));
         self.expiring_publications += usize::from(message.expiry().is_some());
         self.publication_order.insert(id);
         self.messages.change(&id).insert(id, message);
@@ -638,26 +637,40 @@ impl VolatileStore {
     /// never in memory twice. A state is refused whose deliveries and claims
     /// are not of one of its messages and one of its sessions.
     pub fn of_rows(state: &impl StateRows) -> Result<Self, OpenError> {
-        Self::of_rows_and(state, |take| {
+        Self::of_rows_and(state, Contents::InMemory, |take| {
             state.payloads(|number, id, row| {
-                take(number, id, Content::Held(row.bytes.clone()), row.references)
+                let length = u32::try_from(row.bytes.len()).map_err(|_| OpenError::Corrupt)?;
+                let content = SharedContent {
+                    number,
+                    bytes: Some(row.bytes.clone()),
+                    length,
+                    holders: row.references,
+                };
+                take(id, content)
             })
         })
     }
 
-    /// As `of_rows`, for a file whose contents stay in it.
+    /// As `of_rows`, for a file whose messages stay in it.
     pub(crate) fn of_rows_on_file(state: &StoredRows<'_>) -> Result<Self, OpenError> {
-        Self::of_rows_and(state, |take| {
+        Self::of_rows_and(state, Contents::OnFile, |take| {
             state.sizes(|number, id, row| {
                 let length = u32::try_from(row.length).map_err(|_| OpenError::Corrupt)?;
-                take(number, id, Content::Filed(length), row.references)
+                let content = SharedContent {
+                    number,
+                    bytes: None,
+                    length,
+                    holders: row.references,
+                };
+                take(id, content)
             })
         })
     }
 
     fn of_rows_and(
         state: &impl StateRows,
-        contents: impl FnOnce(&mut dyn FnMut(u64, PayloadId, Content, u64) -> Written) -> Written,
+        kept: Contents,
+        contents: impl FnOnce(&mut dyn FnMut(PayloadId, SharedContent) -> Written) -> Written,
     ) -> Result<Self, OpenError> {
         let meta = state.meta();
         let mut active_sessions = 0usize;
@@ -732,36 +745,27 @@ impl VolatileStore {
             Ok(())
         })?;
         let mut shared = SharedContents::new();
-        contents(&mut |number, id, content, holders| {
-            let row = SharedContent {
-                number,
-                content,
-                holders,
-            };
-            shared.insert(id, row);
+        contents(&mut |id, content| {
+            shared.insert(id, content);
             Ok(())
         })?;
         let mut messages = Messages::new();
+        let mut claims = Claims::new();
         let mut publication_order = PublicationOrder::default();
         let mut expiring_publications = 0usize;
         state.publications(|id, row, _| {
-            let topic = SharedBytes::copy_from(&row.topic, row.topic.len())
-                .expect("in-memory topic fits its own length");
+            let mut rest = Rest::of(id, row);
             let own = (!row.retain).then(|| shared.remove(&row.payload)).flatten();
-            let number = own.as_ref().map_or(0, |own| own.number);
-            let mut message = Message::new(
-                id,
-                (row.operation, row.payload),
-                row.source,
-                topic,
-                (row.qos, row.retain),
-                Revision::new(number),
-            );
-            message.content = own.map_or(Content::Apart, |own| own.content);
+            let (number, length) = own.as_ref().map_or((0, 0), |own| (own.number, own.length));
+            rest.content = own.and_then(|own| own.bytes);
+            let mut message = Message::new(Revision::new(number), rest, length);
             message.set_expiry(row.expiry);
-            message.set_properties(row.properties.clone());
             if let Some(version) = row.retained_version {
-                message.set_retained_version(id, version);
+                message.set_retained_version(version);
+            }
+            // The one that may be the retained value of its topic stays.
+            if kept == Contents::OnFile && !(row.retain && row.retained_version.is_none()) {
+                message.leave_memory(id, &mut claims);
             }
             expiring_publications += usize::from(row.expiry.is_some());
             publication_order.insert(id);
@@ -774,7 +778,7 @@ impl VolatileStore {
             let message = messages.get_mut(&id.publication);
             let message = message.ok_or(OpenError::Corrupt)?;
             if message.count() == 0 {
-                message.set_order_rev(id.publication, row.order_rev);
+                message.set_order_rev(row.order_rev);
             }
             let stage = match row.phase {
                 ObligationPhase::Pending => Stage::from(row.qos),
@@ -797,18 +801,18 @@ impl VolatileStore {
                 .insert(row.place(id));
             Ok(())
         })?;
-        // A content in the row of its message is held by its deliveries.
+        // A content that a message does not share, whose number is never 0, is
+        // held by its deliveries.
         if messages.iter().any(|(_, message)| {
-            !message.retain && matches!(message.content, Content::Apart) != (message.count() == 0)
+            !message.retain() && (message.number() == 0) != (message.count() == 0)
         }) {
             return Err(OpenError::Corrupt);
         }
         let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
-        let mut claims = Claims::new();
         state.outbound(|id, row| {
             let message = messages.get_mut(&id.publication);
             let message = message.ok_or(OpenError::Corrupt)?;
-            let of_message = message.operation(id.publication) == row.claim;
+            let operation = message.rest().map(|rest| rest.operation(id.publication));
             let delivery = message.delivery_mut(id.index).ok_or(OpenError::Corrupt)?;
             let session = sessions.get(&row.target).ok_or(OpenError::Corrupt)?;
             if sessions.place(&row.target) != Some(delivery.target)
@@ -817,7 +821,7 @@ impl VolatileStore {
                 return Err(OpenError::Corrupt);
             }
             delivery.packet_id = Some(row.packet_id);
-            if !of_message {
+            if operation != Some(row.claim) {
                 claims.insert(id, row.claim);
             }
             outbound_by_target_pi.insert((row.target, row.packet_id));
@@ -843,7 +847,7 @@ impl VolatileStore {
         let mut retained = RetainedTrie::default();
         state.retained(|topic, row| {
             let of = messages.get(&row.publication);
-            match of.map(|of| &of.topic) {
+            match of.and_then(Message::rest).map(|rest| &rest.topic) {
                 Some(shared) if shared.as_slice() == topic => {
                     retained.insert_shared(shared.clone(), row.clone());
                 }
@@ -910,6 +914,17 @@ impl VolatileStore {
             recovery: std::cell::RefCell::default(),
             recovery_read: core::cell::Cell::new(0),
         };
+        if kept == Contents::OnFile {
+            // The retained values are known only now.
+            let whole = store
+                .messages
+                .iter()
+                .filter(|(_, row)| row.rest().is_some());
+            let whole: Vec<_> = whole.map(|(id, _)| id).collect();
+            for id in whole {
+                store.leave_memory(id);
+            }
+        }
         if !dup_active_client
             && all_receipts_valid
             && read::check_inventory_bound(&store.tables()).is_ok()
@@ -1266,16 +1281,18 @@ impl VolatileStore {
     }
 
     /// The message `id` leaves unless a delivery, an exchange or a retained
-    /// value refers to it.
+    /// value refers to it. An exchange alone keeps no content.
     #[inline]
     fn discard_completed_publication(&mut self, id: PublicationId) {
         let Some(message) = self.messages.get(&id) else {
             return;
         };
-        if message.count() != 0
-            || (!self.inbound_by_pub.is_empty() && self.inbound_by_pub.contains_key(&id))
-            || self.is_retained(id)
-        {
+        if message.count() != 0 || self.is_retained(id) {
+            return;
+        }
+        if !self.inbound_by_pub.is_empty() && self.inbound_by_pub.contains_key(&id) {
+            let message = self.messages.unwritten().get_mut(&id);
+            message.expect("just read").drop_content();
             return;
         }
         self.accounts.publication_bytes -= message.own_bytes();
@@ -1284,11 +1301,12 @@ impl VolatileStore {
         self.messages.change(&id).remove(&id);
     }
 
-    /// Whether the stored message `id` is the retained one of its topic.
+    /// Whether the stored message `id` is the retained one of its topic, whose
+    /// rest is always in memory.
     pub(crate) fn is_retained(&self, id: PublicationId) -> bool {
-        let message = self.messages.get(&id).filter(|message| message.retain);
-        message
-            .and_then(|message| self.retained.get(message.topic.as_slice()))
+        let rest = self.messages.get(&id).and_then(Message::rest);
+        rest.filter(|rest| rest.retain)
+            .and_then(|rest| self.retained.get(rest.topic.as_slice()))
             .is_some_and(|retained| retained.publication == id)
     }
 
@@ -1306,12 +1324,17 @@ impl VolatileStore {
             let id = old.publication;
             let message = self.messages.get(&id).expect("validated retained message");
             let held = message.held(id, &self.shared).expect("its content");
-            let bytes = held.content.len() as u64 + message.own_bytes();
+            // Its content has left the memory: the file holds it for good.
+            let filed = held.bytes.is_none();
+            let bytes = u64::from(held.length) + message.own_bytes();
             self.accounts = (self.accounts)
                 .released(old.accounts(bytes))
                 .expect("counted retained message");
             self.leave_content(id);
             self.discard_completed_publication(id);
+            if filed {
+                self.leave_memory(id);
+            }
         }
     }
 
@@ -1320,31 +1343,26 @@ impl VolatileStore {
     /// from the memory and from the account.
     #[inline]
     fn leave_content(&mut self, id: PublicationId) {
-        let message = self.messages.unwritten().get_mut(&id);
-        let message = message.expect("preflighted message");
-        let (number, length, holders) = if let Some(own) = message.own_content() {
-            let left = (own.number, own.content.len(), own.holders);
-            if left.2 == 0 {
-                message.content = Content::Apart;
+        let message = self.messages.get(&id).expect("preflighted message");
+        let (number, length, holders) = match message.shared_payload(id) {
+            None => (message.number(), message.length(), message.count() as u64),
+            Some(payload) => {
+                let row = self.shared.get_mut(&payload);
+                let row = row.expect("preflighted content");
+                row.holders -= 1;
+                let left = (row.number, row.length, row.holders);
+                if row.holders == 0 {
+                    self.shared.remove(&payload);
+                }
+                left
             }
-            left
-        } else {
-            let payload = message.payload(id);
-            let row = self.shared.get_mut(&payload);
-            let row = row.expect("preflighted content");
-            row.holders -= 1;
-            let left = (row.number, row.content.len(), row.holders);
-            if left.2 == 0 {
-                self.shared.remove(&payload);
-            }
-            left
         };
         self.note_count(number, holders);
         self.accounts.references = References::new(self.accounts.references.get() - 1);
         if holders == 0 {
             self.accounts.payloads -= 1;
             self.accounts.payload_bytes =
-                PayloadBytes::new(self.accounts.payload_bytes.get() - length as u64);
+                PayloadBytes::new(self.accounts.payload_bytes.get() - u64::from(length));
         }
     }
 
@@ -1380,7 +1398,7 @@ impl VolatileStore {
         let held = message.held(delivery.publication, &self.shared);
         let held = held.ok_or(broken)?;
         let next_refs = held.holders.checked_sub(1).ok_or(broken)?;
-        let length = held.content.len() as u64;
+        let length = u64::from(held.length);
         let holds = Accounts {
             exchange_slots: ExchangeSlots::new(u64::from(row.packet_id.is_some())),
             ..delivery_holds(length, next_refs == 0)
@@ -1434,8 +1452,8 @@ impl VolatileStore {
         // Check aggregate decrements don't underflow.
         let mut ex_sub = markers as u64;
         let mut ref_sub = 0u64;
-        // The holders each content loses, and those it has.
-        let mut payload_drops: BTreeMap<PayloadId, (u64, HeldContent<'_>)> = BTreeMap::new();
+        // The holders each shared content loses.
+        let mut shared_drops: BTreeMap<PayloadId, u64> = BTreeMap::new();
         // The holders each publication loses: exchanges and deliveries.
         let mut left: BTreeMap<PublicationId, (u32, usize)> = BTreeMap::new();
         for key in &marker_keys {
@@ -1450,34 +1468,39 @@ impl VolatileStore {
             ref_sub = ref_sub.checked_add(1).ok_or(broken)?;
             left.entry(delivery.publication).or_default().1 += 1;
             let id = delivery.publication;
-            let held = message.held(id, &self.shared).ok_or(broken)?;
-            let drops = payload_drops.entry(message.payload(id));
-            drops.or_insert((0, held)).0 += 1;
+            message.held(id, &self.shared).ok_or(broken)?;
+            if let Some(payload) = message.shared_payload(id) {
+                *shared_drops.entry(payload).or_default() += 1;
+            }
         }
-        let (mut payloads_sub, mut bytes_sub) = (0u64, 0u64);
-        for (drops, held) in payload_drops.into_values() {
-            if held.holders < drops {
+        // The contents that lose their last holder leave with it.
+        let mut contents = Vec::new();
+        for (payload, drops) in shared_drops {
+            let content = self.shared.get(&payload).ok_or(broken)?;
+            if content.holders < drops {
                 return Err(broken);
             }
-            if held.holders == drops {
-                payloads_sub += 1;
-                bytes_sub = bytes_sub
-                    .checked_add(held.content.len() as u64)
-                    .ok_or(broken)?;
+            if content.holders == drops {
+                contents.push(content.length);
             }
         }
-        // Those that lose their last one leave with it. The replays end.
+        // So do the messages. The replays end.
         let mut own_sub = self.streams.own_bytes(session);
         for (id, (markers, deliveries)) in left {
             let exchanges = self.inbound_by_pub.get(&id).copied().unwrap_or(0);
             let message = self.messages.get(&id).ok_or(broken)?;
+            if let Some(own) = message.own_content()
+                && own.holders == deliveries as u64
+            {
+                contents.push(own.length);
+            }
             if markers == exchanges && deliveries == message.count() && !self.is_retained(id) {
                 own_sub += message.own_bytes();
             }
         }
         let holds = Accounts {
-            payloads: payloads_sub,
-            payload_bytes: PayloadBytes::new(bytes_sub),
+            payloads: contents.len() as u64,
+            payload_bytes: PayloadBytes::new(contents.into_iter().map(u64::from).sum()),
             publication_bytes: own_sub,
             references: References::new(ref_sub),
             exchange_slots: ExchangeSlots::new(ex_sub),
@@ -1634,7 +1657,8 @@ impl VolatileStore {
             return Err(failed);
         }
         let bytes = payload.as_ref().ok_or(failed)?;
-        let length = u64::try_from(bytes.len()).map_err(|_| failed)?;
+        let stored_length = u32::try_from(bytes.len()).map_err(|_| failed)?;
+        let length = u64::from(stored_length);
         if length != admit.payload.length.get()
             || (admit.will_source.is_none() && bytes.len() > self.limits.max_payload_bytes)
         {
@@ -1707,7 +1731,7 @@ impl VolatileStore {
                 if held.holders == 0 {
                     return Err(failed);
                 }
-                let (length, own_bytes) = (held.content.len() as u64, old_pub.own_bytes());
+                let (length, own_bytes) = (u64::from(held.length), old_pub.own_bytes());
                 let mut old_message = delivery_holds(length, held.holders == 1);
                 // Its deliveries, or its exchange, may keep the publication.
                 if old_pub.count() == 0 && !self.inbound_by_pub.contains_key(&old.publication) {
@@ -1840,29 +1864,30 @@ impl VolatileStore {
         }
         if kept {
             let order_rev = self.commit_revision();
-            let mut message = Message::new(
+            let mut rest = Rest::new(
                 admit.publication,
                 (operation, admit.payload.id),
                 admit.source_session,
                 admit.topic.clone(),
+                admit.properties.cloned(),
                 (admit.qos, admit.retain),
-                order_rev,
             );
-            message.set_expiry(admit.expiry);
-            message.set_properties(admit.properties.cloned());
             if reference_count > 0 {
-                let content = Content::Held(payload.take().expect("preflighted payload"));
+                let bytes = payload.take().expect("preflighted payload");
                 if admit.retain {
                     let row = SharedContent {
                         number: order_rev.get(),
-                        content,
+                        bytes: Some(bytes),
+                        length: stored_length,
                         holders: reference_count,
                     };
                     self.shared.insert(admit.payload.id, row);
                 } else {
-                    message.content = content;
+                    rest.content = Some(bytes);
                 }
             }
+            let mut message = Message::new(order_rev, rest, stored_length);
+            message.set_expiry(admit.expiry);
             let mut claims = inline_claims.iter().peekable();
             let targets = (!expired).then(|| targets.iter(admit.publication));
             for (at, (target, retain)) in targets.into_iter().flatten().enumerate() {
@@ -2133,34 +2158,39 @@ impl VolatileStore {
     /// the event finish. The command is refused as fenced, so its claimant
     /// keeps the delivery and claims it again later, by when the purge has
     /// ended it.
-    fn unfenced(&self, target: SessionId, delivery: DeliveryId) -> Result<(), RejectReason> {
+    fn unfenced(&self, target: SessionId, delivery: DeliveryId) -> Step<()> {
         if self.purging
             && let Some(policy) = self.access.0.as_deref()
             && let Some(target) = self.sessions.get(&target)
             && let Some(message) = self.messages.get(&delivery.publication)
-            && !policy.can_read(
-                target.owner.as_ref().map(SharedBytes::as_slice),
-                target.client_id.as_slice(),
-                message.topic.as_slice(),
-            )
         {
-            return Err(RejectReason::Fenced);
+            let rest = self.rest_of(delivery.publication, message);
+            let rest = rest.map_err(UnknownCause::Read)?;
+            let owner = target.owner.as_ref().map(SharedBytes::as_slice);
+            if !policy.can_read(owner, target.client_id.as_slice(), rest.topic.as_slice()) {
+                return Err(CommitErr::Refused(RejectReason::Fenced));
+            }
         }
         Ok(())
     }
 
     /// Whether the fence of a purge refuses `recipe`, a command not settled
-    /// yet, and nothing before it does. The log asks before it writes:
-    /// recovery knows neither the purge nor the policy, and would execute
-    /// the command.
-    pub(crate) fn fenced_by_purge(&self, recipe: &Recipe) -> bool {
+    /// yet, and nothing before it does; or why nothing says it. The log asks
+    /// before it writes: recovery knows neither the purge nor the policy, and
+    /// would execute the command.
+    pub(crate) fn fenced_by_purge(&self, recipe: &Recipe) -> Result<bool, UnknownCause> {
+        if !self.purging || self.ledger.phase_of(recipe.operation().epoch()) != EpochPhase::Open {
+            return Ok(false);
+        }
         let checked = match recipe {
-            Recipe::ClaimDelivery(claim) if self.purging => self.check_claim(claim),
-            Recipe::ConsumeDelivery(consume) if self.purging => self.check_consume(consume),
-            _ => return false,
+            Recipe::ClaimDelivery(claim) => self.check_claim(claim),
+            Recipe::ConsumeDelivery(consume) => self.check_consume(consume),
+            _ => return Ok(false),
         };
-        checked == Err(RejectReason::Fenced)
-            && self.ledger.phase_of(recipe.operation().epoch()) == EpochPhase::Open
+        match checked {
+            Err(CommitErr::NotWritten(cause)) => Err(cause),
+            checked => Ok(checked == Err(CommitErr::Refused(RejectReason::Fenced))),
+        }
     }
 
     /// Whether the fence of a purge may refuse `recipe` after other commands
@@ -2182,9 +2212,10 @@ impl VolatileStore {
     }
 
     /// What the rows, then the fence of a purge, say of a claim.
-    fn check_claim(&self, command: &ClaimDelivery) -> Result<(), RejectReason> {
-        let failed = RejectReason::PreconditionFailed;
-        self.active_session(command.target, command.target_revision)?;
+    fn check_claim(&self, command: &ClaimDelivery) -> Step<()> {
+        let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
+        self.active_session(command.target, command.target_revision)
+            .map_err(CommitErr::Refused)?;
         let (_, row) = self.delivery(&command.delivery).ok_or(failed)?;
         if self.sessions.place(&command.target) != Some(row.target)
             || matches!(row.stage, Stage::AtMostOnce | Stage::AwaitPubcomp)
@@ -2199,9 +2230,10 @@ impl VolatileStore {
     }
 
     /// The same of a consumption.
-    fn check_consume(&self, command: &ConsumeDelivery) -> Result<(), RejectReason> {
-        let failed = RejectReason::PreconditionFailed;
-        self.active_session(command.target, command.target_revision)?;
+    fn check_consume(&self, command: &ConsumeDelivery) -> Step<()> {
+        let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
+        self.active_session(command.target, command.target_revision)
+            .map_err(CommitErr::Refused)?;
         let (_, row) = self.delivery(&command.delivery).ok_or(failed)?;
         if self.sessions.place(&command.target) != Some(row.target)
             || row.stage == Stage::AwaitPubcomp
@@ -2216,7 +2248,7 @@ impl VolatileStore {
     }
 
     fn exec_claim(&mut self, command: &ClaimDelivery) -> Step<CommitFacts> {
-        self.check_claim(command).map_err(CommitErr::Refused)?;
+        self.check_claim(command)?;
         let next_accounts = self
             .charged(
                 self.accounts,
@@ -2253,7 +2285,7 @@ impl VolatileStore {
         let (message, row) = self.delivery(&command.delivery)?;
         let named = self.sessions.place(&command.target) == Some(row.target)
             && row.packet_id == Some(command.packet_id)
-            && message.claimant(command.delivery, &self.claims) == command.claim;
+            && message.claimant(command.delivery, &self.claims) == Some(command.claim);
         named.then_some((message, row))
     }
 
@@ -2270,7 +2302,7 @@ impl VolatileStore {
             .accounts
             .released(Accounts {
                 exchange_slots: ExchangeSlots::new(1),
-                ..delivery_holds(held.content.len() as u64, last)
+                ..delivery_holds(u64::from(held.length), last)
             })
             .ok_or(failed)?;
         self.charged(left, Accounts::RECEIPT)
@@ -2336,7 +2368,7 @@ impl VolatileStore {
 
     fn exec_consume(&mut self, command: &ConsumeDelivery) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        self.check_consume(command).map_err(CommitErr::Refused)?;
+        self.check_consume(command)?;
         self.preflight_end_obligation(command.delivery)
             .map_err(|_| failed)?;
         let _check_receipt = self
@@ -2892,7 +2924,7 @@ impl VolatileStore {
                     let own = message.and_then(Message::own_content);
                     let shared = || self.shared.get(&pid).map(SharedContent::held);
                     match own.or_else(shared) {
-                        Some(held) if held.content.len() == bytes.len() => {
+                        Some(held) if held.length as usize == bytes.len() => {
                             match self.bytes_of(pid, held) {
                                 Ok(stored) => stored == *bytes,
                                 Err(error) => return Applied::unknown(UnknownCause::Read(error)),
@@ -3112,8 +3144,10 @@ impl DurableStore for VolatileStore {
                 break;
             }
             // The retained value goes with the last copies.
-            if self.is_retained(id) {
-                retained_topics_to_release.push(message.topic.clone());
+            if self.is_retained(id)
+                && let Some(rest) = message.rest()
+            {
+                retained_topics_to_release.push(rest.topic.clone());
                 result.retained_removed += 1;
             }
             if room == 0 {

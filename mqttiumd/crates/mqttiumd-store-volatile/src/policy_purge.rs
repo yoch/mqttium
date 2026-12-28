@@ -54,15 +54,17 @@ impl VolatileStore {
                     .iter()
                     .any(|principal| principal.as_ref().map(SharedBytes::as_slice) == owner),
             };
-            if !in_scope
-                || policy.can_read(owner, target.client_id.as_slice(), message.topic.as_slice())
-            {
+            if !in_scope {
+                continue;
+            }
+            let rest = self.rest_of(id.publication, message)?;
+            if policy.can_read(owner, target.client_id.as_slice(), rest.topic.as_slice()) {
                 continue;
             }
             removed.push(ExpiredDelivery {
                 delivery: id,
                 target: *session,
-                payload_len: held.content.len() as u64,
+                payload_len: u64::from(held.length),
                 qos: delivery.stage.qos(),
             });
         }

@@ -1,4 +1,6 @@
-//! The bytes of the stored messages: in memory, or in the file alone.
+//! What never changes of the stored messages: in memory, or in the file alone.
+
+use std::borrow::Cow;
 
 use mqttiumd_contract::ids::{PayloadId, PublicationId};
 use mqttiumd_contract::packet::SharedBytes;
@@ -8,85 +10,42 @@ use mqttiumd_store_sqlite::StoredContents;
 
 use crate::VolatileStore;
 use crate::image::StateView;
-use crate::messages::HeldContent;
 #[cfg(feature = "log-write-points")]
 use crate::messages::contents;
+use crate::messages::{HeldContent, Message, Rest};
 
-/// The content of a message. What counts it needs no byte of it.
-#[derive(Clone, Debug)]
-pub(crate) enum Content {
-    Held(SharedBytes),
-    /// The file holds it for good, this long.
-    Filed(u32),
-    /// It is in the table of the shared contents, or nowhere any more.
-    Apart,
-}
-
-impl Content {
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Held(bytes) => bytes.len(),
-            Self::Filed(length) => *length as usize,
-            Self::Apart => 0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub(crate) const fn held(&self) -> Option<&SharedBytes> {
-        match self {
-            Self::Held(bytes) => Some(bytes),
-            Self::Filed(_) | Self::Apart => None,
-        }
-    }
-}
-
-/// Where the bytes of the messages are once a checkpoint wrote them.
+/// Where the messages are once a checkpoint wrote them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Contents {
-    /// In memory, as every row.
+    /// In memory, whole.
     InMemory,
-    /// In the file alone, where each is read when it is needed. The rows stay
-    /// in memory.
+    /// In the file, where what never changes of each, its topic, its
+    /// properties and its content, is read when it is sent. The rows stay in
+    /// memory with what ends a message.
     OnFile,
 }
 
-/// A content that a checkpoint brought to the file.
-#[derive(Debug)]
-pub(crate) enum Brought {
-    Own(PublicationId),
-    Shared(PayloadId),
-}
-
-/// How many contents leave the memory after each commit, more than it stores:
-/// the messages that arrive do not wait for those of a whole checkpoint.
+/// How many messages leave the memory after each commit, more than it stores:
+/// those that arrive do not wait for those of a whole checkpoint.
 const LEAVE_TOGETHER: usize = 2 * crate::LOG_MAX_GROUP;
 
 impl StateView {
-    /// The contents that the file lacked of this state.
-    pub(crate) fn brought(&self) -> Vec<Brought> {
-        let since = self.written_before();
-        let own = (self.messages.iter())
-            .filter(|(_, row)| (row.own_content()).is_some_and(|own| own.number > since));
-        let shared = (self.shared.iter()).filter(|(_, row)| row.number > since);
-        (own.map(|(id, _)| Brought::Own(id)))
-            .chain(shared.map(|(id, _)| Brought::Shared(id)))
-            .collect()
+    /// The messages that the file lacked of this state. Each content that it
+    /// lacked is that of one of them.
+    pub(crate) fn brought(&self) -> Vec<PublicationId> {
+        let ids = self.messages.iter().map(|(id, _)| id);
+        ids.filter(|id| self.lacked(id)).collect()
     }
 }
 
 impl VolatileStore {
-    /// The file holds these for good: they leave the memory, some after each
-    /// commit.
-    pub(crate) fn file_holds(&mut self, brought: Vec<Brought>) {
+    /// The file holds these messages for good: they leave the memory, some
+    /// after each commit.
+    pub(crate) fn file_holds(&mut self, brought: Vec<PublicationId>) {
         self.leaving.extend(brought);
     }
 
-    /// Lets go some of the contents that the file holds.
+    /// Lets go some of the messages that the file holds.
     #[inline]
     pub(crate) fn let_some_go(&mut self) {
         if !self.leaving.is_empty() {
@@ -96,36 +55,68 @@ impl VolatileStore {
 
     pub(crate) fn let_go(&mut self, most: usize) {
         let from = self.leaving.len().saturating_sub(most);
-        for brought in self.leaving.split_off(from) {
-            // The row may have gone.
-            let content = match brought {
-                Brought::Own(id) => {
-                    (self.messages.unwritten().get_mut(&id)).map(|row| &mut row.content)
-                }
-                Brought::Shared(id) => self.shared.get_mut(&id).map(|row| &mut row.content),
-            };
-            if let Some(content) = content
-                && let Content::Held(bytes) = content
-                && let Ok(length) = u32::try_from(bytes.len())
-            {
-                *content = Content::Filed(length);
-            }
+        for id in self.leaving.split_off(from) {
+            self.leave_memory(id);
         }
         if self.leaving.is_empty() {
             self.leaving = Vec::new();
         }
     }
 
-    #[cfg(feature = "log-write-points")]
-    pub(crate) fn contents_held_and_filed(&self) -> (usize, usize) {
-        let (held, filed): (Vec<_>, Vec<_>) = contents(&self.messages, &self.shared)
-            .partition(|(_, held)| held.content.held().is_some());
-        (held.len(), filed.len())
+    /// The file holds the message `id` for good, unless it has gone: its
+    /// content leaves the memory, and all that never changes of it but in the
+    /// retained value of a topic, which a replay copies.
+    pub(crate) fn leave_memory(&mut self, id: PublicationId) {
+        let is_retained = self.is_retained(id);
+        let Some(message) = self.messages.unwritten().get_mut(&id) else {
+            return;
+        };
+        if let Some(payload) = message.shared_payload(id)
+            && let Some(shared) = self.shared.get_mut(&payload)
+        {
+            shared.bytes = None;
+        }
+        if !is_retained {
+            message.leave_memory(id, self.claims.unwritten());
+        }
     }
 
-    /// The contents that are not in memory are read from this file.
+    /// The contents in memory, those in the file alone, and the messages whose
+    /// topic and properties are in memory.
+    #[cfg(feature = "log-write-points")]
+    pub(crate) fn held_and_filed(&self) -> (usize, usize, usize) {
+        let (held, filed): (Vec<_>, Vec<_>) =
+            contents(&self.messages, &self.shared).partition(|(_, held)| held.bytes.is_some());
+        let whole = self.messages.iter().filter(|(_, row)| row.rest().is_some());
+        (held.len(), filed.len(), whole.count())
+    }
+
+    /// What is not in memory is read from this file.
     pub(crate) fn read_contents_from(&mut self, file: Option<StoredContents>) {
         self.filed = file;
+    }
+
+    /// What never changes of `message`, which is `id`.
+    #[inline]
+    pub(crate) fn rest_of<'a>(
+        &self,
+        id: PublicationId,
+        message: &'a Message,
+    ) -> Result<Cow<'a, Rest>, ReadError> {
+        match message.rest() {
+            Some(rest) => Ok(Cow::Borrowed(rest)),
+            None => self.read_rest(id, message).map(Cow::Owned),
+        }
+    }
+
+    #[cold]
+    fn read_rest(&self, id: PublicationId, message: &Message) -> Result<Rest, ReadError> {
+        let file = self.filed.as_ref().ok_or(ReadError::Unavailable)?;
+        let row = file.publication(id)?;
+        if row.own_bytes() != message.own_bytes() {
+            return Err(ReadError::InvalidData);
+        }
+        Ok(Rest::of(id, &row))
     }
 
     /// The bytes of the content `id`.
@@ -135,15 +126,14 @@ impl VolatileStore {
         id: PayloadId,
         held: HeldContent<'_>,
     ) -> Result<SharedBytes, ReadError> {
-        match held.content {
-            Content::Held(bytes) => Ok(bytes.clone()),
-            Content::Filed(length) => self.read_filed(id, held.number, *length),
-            Content::Apart => Err(ReadError::InvalidData),
+        match held.bytes {
+            Some(bytes) => Ok(bytes.clone()),
+            None => self.read_bytes(id, held.number, held.length),
         }
     }
 
     #[cold]
-    fn read_filed(
+    fn read_bytes(
         &self,
         id: PayloadId,
         number: u64,
@@ -153,3 +143,6 @@ impl VolatileStore {
         file.read(number, id, length as usize)
     }
 }
+
+#[cfg(test)]
+mod tests;

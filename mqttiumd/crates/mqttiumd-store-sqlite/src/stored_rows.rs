@@ -455,7 +455,7 @@ fn operation(row: &Row<'_>, budget: ReadBudget) -> Result<(OperationId, Operatio
     Ok((operation_id(row, 0)?, record))
 }
 
-fn publication(
+pub(crate) fn publication(
     row: &Row<'_>,
     budget: ReadBudget,
 ) -> Result<(PublicationId, PublicationRecord), Fault> {

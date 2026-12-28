@@ -14,27 +14,37 @@ fn publication(epoch: u64, sequence: u64) -> PublicationId {
     )
 }
 
+fn operation(epoch: u64, sequence: u64) -> OperationId {
+    OperationId::from_parts(publication(epoch, 0).scope(), OperationSeq::new(sequence))
+}
+
 /// The message `id` of the commit 9, stored by the operation 4 of the run
 /// `epoch` with the payload 5 of that run.
-fn message(id: PublicationId, epoch: u64) -> Message {
-    let scope = publication(epoch, 0).scope();
-    let operation = OperationId::from_parts(scope, OperationSeq::new(4));
-    let payload = PayloadId::from_parts(scope, PayloadSeq::new(5));
-    let topic = SharedBytes::copy_from(b"t", 1).unwrap();
-    let mut message = Message::new(
+fn message(id: PublicationId, epoch: u64, retain: bool) -> Message {
+    let payload = PayloadId::from_parts(publication(epoch, 0).scope(), PayloadSeq::new(5));
+    let text = SharedBytes::copy_from(b"t", 1).unwrap();
+    let mut rest = Rest::new(
         id,
-        (operation, payload),
+        (operation(epoch, 4), payload),
         SessionId::new(1),
-        topic.clone(),
-        (Qos::AtLeastOnce, false),
-        Revision::new(9),
+        text.clone(),
+        None,
+        (Qos::AtLeastOnce, retain),
     );
     assert_eq!(
-        (message.operation(id), message.payload(id)),
-        (operation, payload)
+        (rest.operation(id), rest.payload(id)),
+        (operation(epoch, 4), payload)
     );
-    message.content = Content::Held(topic);
-    message
+    rest.content = (!retain).then_some(text);
+    Message::new(Revision::new(9), rest, 1)
+}
+
+impl Message {
+    pub(crate) fn change_rest(&mut self, change: impl FnOnce(&mut Rest)) {
+        let rest = Arc::make_mut(self.rest.as_mut().unwrap());
+        change(rest);
+        self.own = u32::try_from(rest.own_bytes()).unwrap();
+    }
 }
 
 fn delivery(target: u32) -> Delivery {
@@ -46,11 +56,13 @@ fn delivery(target: u32) -> Delivery {
     }
 }
 
-/// What a message that waits takes: its row, and that of each delivery after
-/// the first.
+/// What a message that waits takes: its row, that of each delivery after the
+/// first, and its rest until the file alone has it.
 #[test]
 fn the_rows_are_small() {
-    assert_eq!(size_of::<Message>(), 96);
+    assert_eq!(size_of::<Message>(), 40);
+    assert_eq!(size_of::<Rest>(), 88);
+    assert_eq!(size_of::<More>(), 64);
     assert_eq!(size_of::<(u32, Delivery)>(), 12);
 }
 
@@ -59,7 +71,7 @@ fn the_rows_are_small() {
 #[test]
 fn the_deliveries_of_a_message_are_in_the_order_of_their_indexes() {
     for indexes in [&[7][..], &[0, 1, 2], &[200, 3, u32::MAX, 64, 0]] {
-        let mut message = message(publication(1, 1), 1);
+        let mut message = message(publication(1, 1), 1, false);
         let mut held = BTreeMap::new();
         for (target, index) in (0..).zip(indexes) {
             message.add_delivery(*index, delivery(target));
@@ -84,38 +96,69 @@ fn the_deliveries_of_a_message_are_in_the_order_of_their_indexes() {
 }
 
 /// A claim is by the operation of the message, or by the one that is noted.
+/// The first is noted when the message leaves the memory.
 #[test]
 fn a_claim_names_the_operation_that_made_it() {
     let id = publication(1, 1);
-    let mut message = message(id, 1);
-    message.add_delivery(0, delivery(0));
-    let place = DeliveryId {
-        publication: id,
-        index: 0,
-    };
+    let mut message = message(id, 1, false);
     let mut claims = Claims::new();
-    assert_eq!(message.claimant(place, &claims), message.operation(id));
-    let later = OperationId::from_parts(publication(2, 0).scope(), OperationSeq::new(1));
-    claims.insert(place, later);
-    assert_eq!(message.claimant(place, &claims), later);
+    let place = |index| DeliveryId {
+        publication: id,
+        index,
+    };
+    for index in 0..4 {
+        let packet_id = OutboundPacketId::new(1).filter(|_| index != 3);
+        let delivery = Delivery {
+            packet_id,
+            ..delivery(index)
+        };
+        message.add_delivery(index, delivery);
+    }
+    claims.insert(place(1), operation(2, 1));
+    let expected = [operation(1, 4), operation(2, 1), operation(1, 4)];
+    for _ in 0..2 {
+        for (index, claimant) in (0..).zip(expected) {
+            assert_eq!(message.claimant(place(index), &claims), Some(claimant));
+        }
+        message.leave_memory(id, &mut claims);
+        assert!(message.rest().is_none());
+    }
+    assert_eq!(
+        message.claimant(place(3), &claims),
+        None,
+        "it is not claimed"
+    );
 }
 
 /// The number of a content is the commit of its message, or the one that an
-/// older build gave it. The names of another run are kept whole.
+/// older build gave it. What tells a content stays when the message leaves the
+/// memory.
 #[test]
-fn what_is_not_of_the_commit_of_a_message_is_kept() {
-    for epoch in [1, 2] {
+fn a_message_out_of_memory_still_names_its_content() {
+    for (epoch, retain) in [(1, false), (2, false), (1, true), (2, true)] {
         let id = publication(1, 1);
-        let mut message = message(id, epoch);
-        let names = (message.operation(id), message.payload(id));
+        let mut message = message(id, epoch, retain);
+        let payload = message.rest().unwrap().payload(id);
         message.add_delivery(0, delivery(0));
-        assert_eq!(message.own_content().map(|own| own.number), Some(9));
-        message.set_order_rev(id, Revision::new(30));
-        assert_eq!(message.own_content().map(|own| own.number), Some(9));
-        let copy = message.copy(publication(1, 2), names.0, id, Revision::new(31));
-        assert_eq!(copy.payload(publication(1, 2)), names.1);
-        assert_eq!(copy.cause(), DeliveryCause::RetainedReplay);
-        message.set_retained_version(id, publication(1, 3));
-        assert_eq!((message.operation(id), message.payload(id)), names);
+        assert_eq!(message.number(), 9);
+        message.set_order_rev(Revision::new(30));
+        let copy = message.copy(publication(1, 2), operation(1, 6), id, Revision::new(31));
+        let mut copy = copy.unwrap();
+        for _ in 0..2 {
+            assert_eq!(copy.shared_payload(publication(1, 2)), Some(payload));
+            assert_eq!(copy.cause(), DeliveryCause::RetainedReplay);
+            assert_eq!(message.shared_payload(id), retain.then_some(payload));
+            assert_eq!((message.retain(), copy.retain()), (retain, true));
+            assert_eq!((message.own_bytes(), copy.own_bytes()), (1, 1));
+            let own = message.own_content().map(|own| (own.number, own.length));
+            assert_eq!(own, (!retain).then_some((9, 1)));
+            message.leave_memory(id, &mut Claims::new());
+            copy.leave_memory(publication(1, 2), &mut Claims::new());
+        }
+        assert!(
+            message
+                .copy(id, operation(1, 7), id, Revision::new(32))
+                .is_none()
+        );
     }
 }

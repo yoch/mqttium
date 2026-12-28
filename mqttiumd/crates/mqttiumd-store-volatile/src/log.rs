@@ -80,7 +80,7 @@ use mqttiumd_store_sqlite::{
 
 use sha2::{Digest, Sha256};
 
-use crate::content::{Brought, Contents};
+use crate::content::Contents;
 use crate::image::StateView;
 use crate::replay::{Framed, Page, Replay};
 use crate::{GroupRefused, Owners, Ruling, VolatileStore};
@@ -920,14 +920,14 @@ impl StateAt {
         )
     }
 
-    /// Commits into the file what it lacks of `state`, durably: the contents
+    /// Commits into the file what it lacks of `state`, durably: the messages
     /// that may leave the memory then. After an error the file holds the state
     /// it had or this one, and an image of this one may replace it.
     fn take_changes(
         &self,
         state: &StateView,
         mut at: impl FnMut(StorePoint) -> std::io::Result<()>,
-    ) -> Result<Vec<Brought>, OpenError> {
+    ) -> Result<Vec<PublicationId>, OpenError> {
         state.check().map_err(OpenError::Read)?;
         let changed = state.lacking().ok_or(OpenError::Corrupt)?;
         let policy = self.policy.as_deref();
@@ -1231,7 +1231,7 @@ type ImageWorker = (JoinHandle<()>, ImageDone);
 /// What a worker wrote.
 enum Written {
     /// The changes, into `<path>` itself, with these contents.
-    Changes(Vec<Brought>),
+    Changes(Vec<PublicationId>),
     /// The synced image of the whole state, to install.
     Image(PreparedImage),
 }
@@ -1629,11 +1629,12 @@ impl LogStore {
         Self::open_for(path, incarnation, &run, None, false, contents, points)
     }
 
-    /// The contents of messages in memory, and those that are in the file alone.
+    /// The contents of messages in memory, those that are in the file alone, and
+    /// the messages whose topic and properties are in memory.
     #[cfg(feature = "log-write-points")]
     #[must_use]
-    pub fn contents_held_and_filed(&self) -> (usize, usize) {
-        self.store.contents_held_and_filed()
+    pub fn held_and_filed(&self) -> (usize, usize, usize) {
+        self.store.held_and_filed()
     }
 
     /// Observes the store points while the hook is installed.
@@ -3685,7 +3686,12 @@ impl DurableStore for LogStore {
         if self.durability == Durability::Failing {
             return self.on_failing_medium(std::slice::from_ref(&command))[0];
         }
-        let ruling = self.store.ruling(command.recipe.get());
+        let recipe = command.recipe.get();
+        let ruling = match self.store.fenced_by_purge(recipe) {
+            Ok(true) => Ruling::Fenced,
+            Ok(false) => self.store.ruling(recipe),
+            Err(cause) => return Applied::unknown(cause),
+        };
         self.prepare_frame(1, |buf| {
             encode_ruled_record(buf, command, &ruling);
         });
@@ -4276,7 +4282,7 @@ fn complete_rotation(
     rotation: ReadRotation,
     at: &mut StateAt,
     points: &mut Points,
-) -> Result<(Segment, Vec<Brought>), OpenError> {
+) -> Result<(Segment, Vec<PublicationId>), OpenError> {
     let next_id = rotation.next_id;
     // Cut to its valid end and synced before any name changes.
     let segment = rotation.next.kept(points)?;

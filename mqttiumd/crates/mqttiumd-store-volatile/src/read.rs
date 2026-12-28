@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::Arc;
 
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes};
 use mqttiumd_contract::command::EpochLedger;
@@ -30,12 +29,12 @@ use mqttiumd_store_api::{
     OpenReceipts, OperationRecord, PayloadRecord, ReadBudget, ReadError, RecoveryCursor,
     RecoveryPage, RecoveryRefused, ReplayStreamRecord, RetainedRecord, RouteTarget,
     STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES, SessionClockAnchor, SessionState, WillPage, WorkPage,
-    publication_bytes, will_content,
+    will_content,
 };
 
 use crate::VolatileStore;
 use crate::messages::{
-    Claims, Delivery, Message, Messages, SharedContents, Stage, contents, deliveries,
+    Claims, Delivery, HeldContent, Message, Messages, SharedContents, Stage, contents, deliveries,
 };
 use crate::tables::{RouteTargets, SessionRows, VSession};
 
@@ -169,7 +168,7 @@ pub(crate) fn delivery_claim(
         };
     };
     let claim = DeliveryClaim {
-        operation: message.claimant(id, tables.claims),
+        operation: (message.claimant(id, tables.claims)).ok_or(ReadError::InvalidData)?,
         packet_id,
         await_pubcomp,
     };
@@ -188,7 +187,7 @@ pub(crate) fn check_delivery(
     delivery: &Delivery,
 ) -> Result<(), ReadError> {
     let replayed = message.retained_version();
-    if (delivery.retain && !message.retain)
+    if (delivery.retain && !message.retain())
         || replayed.is_some_and(|version| version == id || !delivery.retain)
     {
         return Err(ReadError::InvalidData);
@@ -251,6 +250,7 @@ pub(crate) fn validate_retained(
         let message = message.ok_or(ReadError::InvalidData)?;
         let held = message.held(record.publication, tables.shared);
         let held = held.ok_or(ReadError::InvalidData)?;
+        let rest = message.rest().ok_or(ReadError::InvalidData)?;
         if topic.is_empty()
             || topic.contains(&0)
             || std::str::from_utf8(topic).is_err()
@@ -258,15 +258,15 @@ pub(crate) fn validate_retained(
             || record.producer_client_id.is_empty()
             || record.producer_client_id.contains(&0)
             || std::str::from_utf8(&record.producer_client_id).is_err()
-            || message.topic.as_slice() != topic
-            || !message.retain
+            || rest.topic.as_slice() != topic
+            || !rest.retain
             || message.retained_version().is_some()
-            || held.content.is_empty()
+            || held.length == 0
             || held.holders == 0
         {
             return Err(ReadError::InvalidData);
         }
-        if held.content.len() > STORED_PAYLOAD_BYTES {
+        if held.length as usize > STORED_PAYLOAD_BYTES {
             return Err(ReadError::LimitExceeded);
         }
     }
@@ -443,8 +443,8 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         let message = tables.messages.get(&record.publication);
         let message = message.ok_or(ReadError::InvalidData)?;
         let content = message.held(record.publication, tables.shared);
-        let content = content.ok_or(ReadError::InvalidData)?.content;
-        let bytes = content.len() as u64 + message.own_bytes();
+        let content = content.ok_or(ReadError::InvalidData)?;
+        let bytes = u64::from(content.length) + message.own_bytes();
         let more = held.with(record.accounts(bytes));
         held = more.map_err(|_| ReadError::InvalidData)?;
     }
@@ -454,9 +454,13 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         }
     }
     for (_, message) in tables.messages.iter() {
-        let topic = &message.topic;
-        let properties = message.properties().map(Arc::as_ref);
         step()?;
+        held.publication_bytes += message.own_bytes();
+        // One that the file holds for good was checked before it left.
+        let Some(rest) = message.rest() else {
+            continue;
+        };
+        let (topic, properties) = (&rest.topic, rest.properties.as_deref());
         let bytes = properties.map_or(0, PublishProperties::wire_len);
         if topic.len() > STORED_TOPIC_BYTES || bytes > MAX_CANONICAL_PROPERTY_BYTES {
             return Err(ReadError::LimitExceeded);
@@ -464,15 +468,14 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         if !valid_name(topic.as_slice()) || properties.is_some_and(PublishProperties::is_empty) {
             return Err(ReadError::InvalidData);
         }
-        held.publication_bytes += publication_bytes(topic.as_slice(), properties);
     }
     let mut payload_bytes = 0u64;
     for (_, held) in contents(tables.messages, tables.shared) {
         step()?;
-        if held.content.len() > STORED_PAYLOAD_BYTES {
+        if held.length as usize > STORED_PAYLOAD_BYTES {
             return Err(ReadError::LimitExceeded);
         }
-        payload_bytes += held.content.len() as u64;
+        payload_bytes += u64::from(held.length);
     }
     held.payload_bytes = PayloadBytes::new(payload_bytes);
     if held != *tables.accounts {
@@ -497,13 +500,15 @@ pub(crate) fn check_message_candidate(
     visited: u64,
 ) -> Result<(), ReadError> {
     let publication = store.messages.get(&id).ok_or(ReadError::InvalidData)?;
-    let topic = publication.topic.as_slice();
-    if topic.is_empty()
-        || topic.len() > STORED_TOPIC_BYTES
-        || topic.contains(&0)
-        || topic.iter().any(|b| matches!(b, b'+' | b'#'))
-        || std::str::from_utf8(topic).is_err()
-    {
+    // One that is not in memory was checked before it left.
+    let topic = publication.rest().map(|rest| rest.topic.as_slice());
+    if topic.is_some_and(|topic| {
+        topic.is_empty()
+            || topic.len() > STORED_TOPIC_BYTES
+            || topic.contains(&0)
+            || topic.iter().any(|b| matches!(b, b'+' | b'#'))
+            || std::str::from_utf8(topic).is_err()
+    }) {
         return Err(ReadError::InvalidData);
     }
     let mut references = visited;
@@ -519,9 +524,9 @@ pub(crate) fn check_message_candidate(
                 continue;
             }
             if retained
-                || !publication.retain
+                || !publication.retain()
                 || publication.retained_version().is_some()
-                || rtopic != topic
+                || topic != Some(rtopic)
                 || value.producer_client_id.is_empty()
                 || value.producer_client_id.len() > MAX_CLIENT_ID_BYTES
                 || value.producer_client_id.contains(&0)
@@ -537,8 +542,8 @@ pub(crate) fn check_message_candidate(
         let held = publication.held(id, &store.shared);
         let held = held.ok_or(ReadError::InvalidData)?;
         if held.holders < references
-            || held.content.len() > STORED_PAYLOAD_BYTES
-            || retained && held.content.is_empty()
+            || held.length as usize > STORED_PAYLOAD_BYTES
+            || retained && held.length == 0
         {
             return Err(ReadError::InvalidData);
         }
@@ -647,14 +652,15 @@ pub(crate) fn work_page(
             let row = row.ok_or(ReadError::InvalidData)?;
             let held = message.held(id, &store.shared);
             let held = held.ok_or(ReadError::InvalidData)?;
-            let properties = message.properties().map_or(0, |p| p.wire_len());
-            if message.topic.len() > STORED_TOPIC_BYTES
-                || held.content.len() > STORED_PAYLOAD_BYTES
+            let rest = store.rest_of(id, message)?;
+            let properties = rest.properties.as_ref().map_or(0, |p| p.wire_len());
+            if rest.topic.len() > STORED_TOPIC_BYTES
+                || held.length as usize > STORED_PAYLOAD_BYTES
                 || properties > MAX_CANONICAL_PROPERTY_BYTES
             {
                 return Err(ReadError::LimitExceeded);
             }
-            let (topic, payload_len) = (message.topic.len(), held.content.len());
+            let (topic, payload_len) = (rest.topic.len(), held.length as usize);
             match mqttiumd_store_api::work_row(bytes, taken, topic, payload_len, properties) {
                 Ok(total) => taken = total,
                 Err(row) => {
@@ -675,10 +681,9 @@ pub(crate) fn work_page(
                     cause: message.cause(),
                     retain: row.retain,
                     expiry: message.expiry(),
-                    properties: message.properties().cloned(),
-                    // Zero-copy Arc clone on the hot delivery path!
-                    topic: message.topic.clone(),
-                    payload: store.bytes_of(message.payload(id), held)?,
+                    properties: rest.properties.clone(),
+                    topic: rest.topic.clone(),
+                    payload: store.bytes_of(rest.payload(id), held)?,
                     claim,
                 })
                 .map_err(|_| ReadError::LimitExceeded)?;
@@ -1185,38 +1190,42 @@ pub(crate) fn build_snapshot(
         )?;
     }
     let mut publications = BTreeMap::new();
-    for (id, record) in store.messages.iter() {
+    let mut payloads = BTreeMap::new();
+    let mut add_content = |id, held: HeldContent<'_>, meter: &mut ReadMeter| {
+        let length = held.length as usize;
         meter.field(32, 32)?;
-        meter.field(record.topic.len(), STORED_TOPIC_BYTES)?;
-        let props_bytes = record.properties().map_or(0, |p| p.wire_len());
+        meter.field(length, STORED_PAYLOAD_BYTES)?;
+        let charged = 168usize.checked_add(length);
+        meter.step(charged.ok_or(ReadError::LimitExceeded)?)?;
+        let record = PayloadRecord {
+            bytes: store.bytes_of(id, held)?,
+            references: held.holders,
+        };
+        payloads.insert(id, record);
+        Ok::<_, ReadError>(())
+    };
+    for (id, message) in store.messages.iter() {
+        let rest = store.rest_of(id, message)?;
+        meter.field(32, 32)?;
+        meter.field(rest.topic.len(), STORED_TOPIC_BYTES)?;
+        let props_bytes = rest.properties.as_ref().map_or(0, |p| p.wire_len());
         if props_bytes > 0 {
             meter.field(props_bytes, MAX_CANONICAL_PROPERTY_BYTES)?;
         }
         meter.step(
             248usize
-                .checked_add(if record.expiry().is_some() { 12 } else { 0 })
-                .and_then(|n| n.checked_add(record.topic.len()))
+                .checked_add(if message.expiry().is_some() { 12 } else { 0 })
+                .and_then(|n| n.checked_add(rest.topic.len()))
                 .and_then(|n| n.checked_add(props_bytes))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        publications.insert(id, record.record(id));
+        publications.insert(id, message.record(id, &rest));
+        if let Some(own) = message.own_content() {
+            add_content(rest.payload(id), own, &mut meter)?;
+        }
     }
-    let mut payloads = BTreeMap::new();
-    for (id, held) in contents(&store.messages, &store.shared) {
-        meter.field(32, 32)?;
-        meter.field(held.content.len(), STORED_PAYLOAD_BYTES)?;
-        meter.step(
-            168usize
-                .checked_add(held.content.len())
-                .ok_or(ReadError::LimitExceeded)?,
-        )?;
-        payloads.insert(
-            id,
-            PayloadRecord {
-                bytes: store.bytes_of(id, held)?,
-                references: held.holders,
-            },
-        );
+    for (id, shared) in store.shared.iter() {
+        add_content(id, shared.held(), &mut meter)?;
     }
     let (mut obligations, mut outbound) = (BTreeMap::new(), BTreeMap::new());
     for (id, message, delivery) in deliveries(&store.messages) {

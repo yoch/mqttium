@@ -16,8 +16,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mqttiumd_contract::capacity::ExchangeSlots;
-use mqttiumd_contract::ids::{SessionId, StoreIncarnation};
+use mqttiumd_contract::capacity::{ExchangeSlots, References};
+use mqttiumd_contract::command::{
+    AdmitPublication, AnnotatedPublication, ClaimedPublication, Command, FrozenRecipe, InlineClaim,
+    Recipe,
+};
+use mqttiumd_contract::ids::{OutboundPacketId, SessionId, StoreIncarnation};
+use mqttiumd_contract::properties::PublishProperties;
+use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
@@ -149,7 +155,53 @@ fn injected() -> std::io::Error {
     std::io::Error::other("injected")
 }
 
-/// A store whose file holds many more rows than change until a rotation.
+fn altered(message: &Command, change: impl FnOnce(AdmitPublication) -> Recipe) -> Command {
+    let mut canonical = Vec::new();
+    let recipe = message.recipe.get();
+    (recipe.encode_canonical(&mut canonical)).expect("well formed");
+    let Ok(Recipe::AdmitPublication(admission)) = Recipe::decode_canonical(&canonical, 16, 1024)
+    else {
+        panic!("not an admission");
+    };
+    Command {
+        recipe: FrozenRecipe::freeze(change(admission)).expect("well formed"),
+        ..message.clone()
+    }
+}
+
+/// This message, sent at once to its receiver as the packet `packet`.
+fn claimed(message: &Command, packet: u16) -> Command {
+    altered(message, |admission| {
+        Recipe::ClaimedPublication(ClaimedPublication {
+            admission,
+            claim: InlineClaim {
+                target_index: 0,
+                packet_id: OutboundPacketId::new(packet).expect("not zero"),
+            },
+        })
+    })
+}
+
+/// This message with a property, retained in place of the one before it.
+fn retained(message: &Command) -> Command {
+    altered(message, |mut admission| {
+        admission.retain = true;
+        admission.costs.references = References::new(2);
+        Recipe::AnnotatedPublication(AnnotatedPublication {
+            properties: Arc::new(PublishProperties {
+                correlation_data: Some(admission.topic.clone()),
+                ..PublishProperties::default()
+            }),
+            inner: Box::new(Recipe::RetainedPublication(RetainedPublication {
+                admission,
+                retain_targets: RetainMask::EMPTY,
+            })),
+        })
+    })
+}
+
+/// A store whose file holds many more rows than change until a rotation. One
+/// message in four is sent at once, and one takes the place of the retained one.
 struct Run {
     world: World<LogStore>,
     sequence: u64,
@@ -213,6 +265,11 @@ impl Run {
         // Each message has a content of its own.
         let content = [self.sequence.to_be_bytes(); 25].concat();
         let command = world.admission(self.sequence, packet, &content, &[world.b]);
+        let command = match self.sequence % 4 {
+            1 => claimed(&command, packet),
+            3 => retained(&command),
+            _ => command,
+        };
         assert!(world.store.apply(&command).committed_now());
     }
 
@@ -408,7 +465,10 @@ fn killed_twice(contents: Contents) {
 
 /// The contents in memory, and those in the file alone.
 fn held(run: &Run) -> (usize, usize) {
-    run.world.store.contents_held_and_filed()
+    let (held, filed, whole) = run.world.store.held_and_filed();
+    let alone = whole - held;
+    assert!(alone <= 1, "{alone}: the retained value keeps its topic");
+    (held, filed)
 }
 
 /// What a checkpoint brought to the file leaves the memory after its end, and
