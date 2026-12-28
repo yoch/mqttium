@@ -58,16 +58,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The job `runtime` plays the tests of the product, in its two builds.
       - run: cargo test --workspace --exclude mqttiumd --locked
-      # The kill points of the stores exist in a build with their features
-      # only (`kill-points`, `log-write-points`), which no manifest may turn
-      # on: a product build never carries them. The tests of the SQLite store
-      # and of the bench are run with them, among them a child killed before
-      # its command is written; the others were played by the step above.
+      # The kill points of the store exist in a build with their feature only
+      # (`log-write-points`, which `kill-points` of the bench turns on), which
+      # no manifest may turn on: a product build never carries them. The tests
+      # of the bench are run with them.
       - name: Kill points stay out of the product and hold in the store
         run: |
           tools/check_kill_points.sh
-          cargo clippy --workspace --all-targets --features mqttiumd-lab/kill-points,mqttiumd-store-sqlite/kill-points --locked -- -D warnings
-          cargo test -p mqttiumd-store-sqlite -p mqttiumd-lab --features mqttiumd-lab/kill-points,mqttiumd-store-sqlite/kill-points --locked
+          cargo clippy --workspace --all-targets --features mqttiumd-lab/kill-points --locked -- -D warnings
+          cargo test -p mqttiumd-lab --features mqttiumd-lab/kill-points --locked
       # The fault points of the log store exist with its feature
       # `log-write-points` only, which neither run above plays the store's
       # own tests with: its unit tests, and the programs that exist only
@@ -76,24 +75,17 @@ jobs:
         run: >-
           cargo test -p mqttiumd-store-volatile --features log-write-points --locked
           --lib --test log_faults --test log_rotation --test log_changes --test engine
-      # Two tests need features of the stores that no run above turns on
-      # alone: the statement profile (`stmt-trace`), and the refusal of a
-      # bench whose store carries kill points through Cargo's feature
-      # unification, without the bench's own feature. One build serves both.
-      - name: Statement profile and feature unification
-        # Each named test must execute, and a failure of cargo is the step's.
+      # A bench whose store carries kill points through Cargo's feature
+      # unification, without the bench's own feature, refuses to run.
+      - name: Feature unification
+        # The named test must execute, and a failure of cargo is the step's.
         run: |
           set -o pipefail
-          cargo test -p mqttiumd-store-sqlite -p mqttiumd-lab --locked \
-            --features mqttiumd-store-sqlite/stmt-trace,mqttiumd-store-volatile/log-write-points \
-            --test stmt_profile --test bench_inflight -- --exact \
-            profile_qos1_exchange_statements \
-            profile_retained_statements \
-            retained_hot_paths_avoid_full_retained_scans_and_redundant_reads \
-            what_ends_a_publication_does_not_read_the_others \
+          cargo test -p mqttiumd-lab --locked \
+            --features mqttiumd-store-volatile/log-write-points \
+            --test bench_inflight -- --exact \
             dependency_feature_unification_cannot_silently_change_the_rebuilt_binary \
             2>&1 | tee "$RUNNER_TEMP/store-features.log"
-          grep -q '^test result: ok. 4 passed' "$RUNNER_TEMP/store-features.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/store-features.log"
       - name: Validate the contracts and scenario P1-02
         run: >-
@@ -210,10 +202,6 @@ jobs:
         run: |
           python tools/test_transactional_negative.py
           tools/run_transactional_reception.sh "$RUNNER_TEMP/campaigns/transactions"
-      - name: Bounded exploratory process kills
-        run: tools/run_k2a_sweep.sh "$RUNNER_TEMP/campaigns/k2a"
-      - name: Artificial WAL prefix images
-        run: tools/run_wal_prefix_experiment.sh "$RUNNER_TEMP/campaigns/wal-prefixes"
       - name: Keep the campaign directories
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

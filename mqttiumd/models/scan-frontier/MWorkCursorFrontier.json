@@ -13,7 +13,7 @@
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/will.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/retained.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -117,7 +117,7 @@
       "invariant": "RespectsFrontier",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/retained.rs",
           "test": "a_large_replay_comes_in_pages"
         }
       ]

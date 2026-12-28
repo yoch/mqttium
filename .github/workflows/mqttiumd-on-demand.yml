@@ -45,7 +45,7 @@ on:
         type: string
         default: ""
       feature:
-        description: "test-hooks: mqttiumd; kill-points: mqttiumd-lab, mqttiumd-store-sqlite; both: workspace"
+        description: "test-hooks: mqttiumd; kill-points: mqttiumd-lab; both: workspace"
         required: true
         type: choice
         options: [none, test-hooks, kill-points]

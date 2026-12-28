@@ -11,8 +11,8 @@
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs"
   ],
   "mutant_actions": {
     "CommitWill": "will-overtakes-claim only: a Will with a lane of its own",
@@ -275,8 +275,8 @@
       "invariant": "WireFollowsCommits",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-          "test": "a_session_is_served_in_the_order_of_the_commits"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_store_suite"
         }
       ]
     },
@@ -287,8 +287,8 @@
       "invariant": "WireFollowsCommits",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "a_page_is_for_the_first_replay_of_its_session"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },

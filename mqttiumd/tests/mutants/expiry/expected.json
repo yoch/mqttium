@@ -39,12 +39,12 @@
     {
       "name": "continuous-domain-progress-lost",
       "patch": "continuous-domain-progress-lost.mutant",
-      "package": "mqttiumd-store-sqlite",
+      "package": "mqttiumd-store-volatile",
       "target": [
         "--test",
-        "session_lifecycle"
+        "engine"
       ],
-      "test": "continuous_domain_progress_prevents_expired_session_resurrection",
+      "test": "sessions::continuous_domain_progress_prevents_expired_session_resurrection",
       "reason": "continuous_domain_progress_lost",
       "source": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs"
     }

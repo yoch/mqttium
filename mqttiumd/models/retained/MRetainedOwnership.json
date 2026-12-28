@@ -8,7 +8,8 @@
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -76,8 +77,8 @@
       "invariant": "ReferencesExact",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "retained_replacement_clear_and_replay_freeze"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_retained_suite"
         }
       ]
     },
@@ -88,8 +89,8 @@
       "invariant": "FrozenReplay",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "retained_replacement_clear_and_replay_freeze"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_retained_suite"
         }
       ]
     },
@@ -100,12 +101,8 @@
       "invariant": "NoReexecution",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "rejected_replay_ranges_remain_reserved"
-        },
-        {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "collected_retained_identities_never_execute_again"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_retained_suite"
         }
       ]
     },
@@ -116,8 +113,8 @@
       "invariant": "RetainedIndependentOfProducer",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "retained_survives_without_targets_and_producer"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_retained_suite"
         }
       ]
     },
@@ -128,8 +125,8 @@
       "invariant": "NoStaleStreamDuplicate",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "a_replay_asked_for_again_without_a_topic_ends"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },

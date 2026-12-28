@@ -9,11 +9,10 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
     "mqttiumd/crates/mqttiumd/tests/limits_wire.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs"
   ],
   "mutant_actions": {},
   "witnesses": {
@@ -537,7 +536,7 @@
           "test": "a_will_keeps_its_place_when_it_becomes_a_message"
         },
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
           "test": "a_full_store_takes_the_client_that_empties_it"
         },
         {
@@ -557,10 +556,6 @@
           "test": "a_will_keeps_its_place_when_it_becomes_a_message"
         },
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-          "test": "wills_never_pass_a_limit"
-        },
-        {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
           "test": "wills_never_pass_a_limit"
         }
@@ -572,10 +567,6 @@
       "expect": "violation",
       "invariant": "SameLimitsOpenAccepts",
       "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-          "test": "wills_never_pass_a_limit"
-        },
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
           "test": "wills_never_pass_a_limit"
@@ -643,10 +634,6 @@
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
           "test": "a_log_that_counted_less_opens_under_the_same_limit"
-        },
-        {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-          "test": "a_file_that_counted_less_opens_under_the_same_limit"
         }
       ]
     },
@@ -669,8 +656,8 @@
       "invariant": "OneCopyAndOneCursorAbove",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "a_page_is_for_the_first_replay_of_its_session"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },
@@ -681,8 +668,8 @@
       "invariant": "OneCopyAndOneCursorAbove",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "a_full_store_serves_one_message_at_a_time"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },
@@ -693,8 +680,8 @@
       "invariant": "EveryCopyCanLeave",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "a_full_store_serves_one_message_at_a_time"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },
@@ -705,8 +692,8 @@
       "invariant": "BudgetExact",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "the_place_of_a_replay_is_counted"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },
@@ -717,8 +704,8 @@
       "invariant": "BudgetExact",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "the_place_of_a_replay_is_counted"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },
@@ -729,8 +716,8 @@
       "invariant": "BudgetExact",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "the_place_of_a_replay_is_counted"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },
@@ -741,8 +728,8 @@
       "invariant": "BudgetExact",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "the_place_of_a_replay_is_counted"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     },
@@ -753,8 +740,8 @@
       "invariant": "BudgetExact",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-          "test": "the_place_of_a_replay_is_counted"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_serves_large_replays_in_pages"
         }
       ]
     }

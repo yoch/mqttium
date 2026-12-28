@@ -9,8 +9,8 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/wide_commands.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-    "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs"
+    "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -96,7 +96,7 @@
       "invariant": "DigestMismatchDetected",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
           "test": "wide_publications_are_those_of_the_reference"
         }
       ]

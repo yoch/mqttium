@@ -8,9 +8,9 @@
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/src/commit_error_tests.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/replay/log_group.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay/r1.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay/r1.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/faults.rs"
   ],
   "replays": [
     {
@@ -34,8 +34,8 @@
       "test": "a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd-store-sqlite/src/commit_error_tests.rs",
-      "test": "a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts"
+      "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/faults.rs",
+      "test": "openings_are_decided_once"
     },
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",

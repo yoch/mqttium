@@ -19,7 +19,7 @@ git rev-parse HEAD >"$out/revision.txt"
 git diff --binary HEAD -- . >"$out/tracked-changes.patch"
 rustc --version --verbose >"$out/rustc.txt"
 
-cargo test --locked -p mqttiumd-store-sqlite --test reader_errors -- --nocapture \
+cargo test --locked -p mqttiumd-store-sqlite --test file damages:: -- --nocapture \
     >"$out/store-readers.log" 2>&1
 cargo test --locked -p mqttiumd-lab --lib review_control_probe -- --nocapture \
     >"$out/process-control.log" 2>&1

@@ -8,14 +8,12 @@
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
     "mqttiumd/crates/mqttiumd/src/net.rs",
     "mqttiumd/crates/mqttiumd/src/net.rs",
     "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs"
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -160,12 +158,8 @@
       "invariant": "PublicationExpiryFixed",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-          "test": "thirty_two_timed_replays_keep_original_ttl"
-        },
-        {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-          "test": "shared_refs_replay_and_source_end"
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "log_with_contents_on_file_passes_the_message_expiry_suite"
         }
       ]
     },
@@ -239,10 +233,6 @@
       "expect": "violation",
       "invariant": "WideRetainedSingleAndFinal",
       "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
-          "test": "wide_publications_are_those_of_the_reference"
-        },
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
           "test": "wide_publications_are_those_of_the_reference"
