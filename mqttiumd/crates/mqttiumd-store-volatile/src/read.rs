@@ -901,16 +901,16 @@ impl RecoveryRows {
                     .get(&ReceiptOrigin::of(*operation))
                     .is_some_and(|closure| operation.sequence() <= closure.through)
         };
+        let room = store.sessions.len()
+            + store.streams.len()
+            + store.inbound.len()
+            + deliveries(&store.messages).count()
+            + store.receipt_frontiers.len()
+            + store.operations.len()
+            + store.fences.len();
         let mut rows = Vec::new();
-        rows.try_reserve_exact(
-            store.sessions.len()
-                + store.streams.len()
-                + store.inbound.len()
-                + store.receipt_frontiers.len()
-                + store.operations.len()
-                + store.fences.len(),
-        )
-        .map_err(|_| ReadError::AllocationFailed)?;
+        rows.try_reserve_exact(room)
+            .map_err(|_| ReadError::AllocationFailed)?;
         rows.extend(
             store
                 .sessions
@@ -950,6 +950,7 @@ impl RecoveryRows {
                 .filter(|id| older(id))
                 .map(|id| RowKey::Fence(*id)),
         );
+        debug_assert!(rows.len() <= room, "rows without their room");
         rows.sort_unstable();
         Ok(Self {
             revision: store.revision,
