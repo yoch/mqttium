@@ -25,11 +25,20 @@ diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crate
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/read.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/read.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/read.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/read.rs
-@@ -635,7 +635,6 @@
+@@ -327,7 +327,6 @@
+             || publication.topic.as_slice() != topic
+             || !publication.retain
+             || publication.retained_version().is_some()
+-            || payload.bytes.is_empty()
+             || payload.references == 0
+         {
+             return Err(ReadError::InvalidData);
+@@ -635,7 +634,7 @@
              .ok_or(ReadError::InvalidData)?;
          if payload.references < references
              || payload.bytes.len() > STORED_PAYLOAD_BYTES
 -            || retained && payload.bytes.is_empty()
++            || retained && payload.references == 0
          {
              return Err(ReadError::InvalidData);
          }
