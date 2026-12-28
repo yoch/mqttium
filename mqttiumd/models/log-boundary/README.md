@@ -1,0 +1,59 @@
+# The files of a store in `log` mode (`log-boundary`)
+
+`MLogBoundary` follows the three files of a store in `log` mode, and their
+names, across a rotation: the state file, the log and its successor. It shows
+that the state file only ever moves from the base of one log to the base of the
+next, whether a checkpoint commits what changed in it or replaces it by an
+image, and that this is enough: after any number of power cuts and kills, one in
+the start that follows another among them, a start serves everything that was
+answered, once, and never refuses the store.
+
+A name is visible as soon as it changes, and survives a power cut once the
+directory is synced. A cut leaves either name, and either end of a log whose
+last frame was not synced. A kill leaves what was visible, not yet durable: a
+start syncs it before it relies on it.
+
+## Not modelled
+
+- What a commit writes: a frame is one operation. That the changes written give
+  the state is the subject of `proofs/changes` and of
+  `a_shared_state_stays_that_of_its_instant_under_every_command`.
+- A commit that a stop leaves in the middle: SQLite undoes it with its journal.
+  The test `a_commit_undone_by_a_power_cut_is_made_again` cuts that journal at
+  several places.
+- Files changed by another program, and the repair that follows.
+- The size of a log: a rotation may start after any frame.
+
+## Correspondence
+
+`MLogBoundary`:
+
+| Model action | In the broker | Replay |
+| --- | --- | --- |
+| `WriteFrame`, `SyncFrame` | A group is appended, synced, applied in memory and answered (`LogStore::apply_group`), once no sync of the directory is owed (`LogStore::settle_directory`). | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
+| `FrameFails`, `CutFrame` | A frame whose sync failed is not committed: it is cut before the next frame or the seal (`LogStore::settle_cut`). | `a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal` |
+| `SyncDirectory` | `LogStore::settle_directory` | `a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds` |
+| `Seal`, `NameNext`, `NextNotNamed` | `LogStore::start_rotation` and `LogStore::create_next_segment` | `a_rotation_that_does_not_start_keeps_the_changes` |
+| `CommitChanges` | The worker commits what changed (`StateAt::take_changes`), then syncs the directory. An attempt that follows one reported failed reads which state the file holds. | `a_checkpoint_whose_changes_fail_at_any_step_writes_an_image` |
+| `ReplaceFile` | An image of the state takes the name of the file (`LogStore::install_prepared`). | `a_reader_that_stays_in_the_file_delays_no_checkpoint` |
+| `Promote` | `LogStore::promote` | `a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds` |
+| `PowerCut` | Everything not synced may be lost, or not. | `a_commit_undone_by_a_power_cut_is_made_again` |
+| `Kill` | The process ends at any step. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
+| `Read` | A start reads the file and the logs, and syncs the end of a log and the directory. | `a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames` |
+| `FreshLog` | The file is past the whole log: a new log takes its place. | `a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced` |
+| `StartWritesFile`, `StartSyncsFile` | A start completes a rotation: by the changes, or by an image where they fail. | `a_start_that_cannot_write_the_changes_writes_the_state` |
+| `StartPromotes`, `StartSyncsNames`, `Serve` | It then renames the new log and syncs the directory before it serves. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
+| `CommitPiece` | none: a start commits a log whole | none |
+| `Done` | none: the bound on operations | none |
+
+## Configurations
+
+- `MLogBoundary-repaired-cuts.cfg` and `MLogBoundary-repaired-kills-and-cuts.cfg`
+  pass.
+- `MLogBoundary-mut-answer-before-name.cfg`: a frame answered in the new log
+  before its name is durable is lost with that name.
+- `MLogBoundary-mut-seal-before-cut.cfg`: a log sealed with a frame that its
+  writer gave up no longer ends where the next one begins, and the start refuses
+  the pair.
+- `MLogBoundary-comparison-commit-in-pieces.cfg`: a start that commits a long log
+  by parts, killed between two of them, leaves a file at the base of neither log.
