@@ -1,12 +1,9 @@
 //! Several commands in one group are answered, and leave the state, as if
 //! they came one after the other.
-use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes, References, Resource};
-use mqttiumd_contract::command::UpdateSubscriptions;
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, Resource};
 use mqttiumd_contract::ids::{Revision, RunEpoch, SessionId};
 use mqttiumd_contract::outcome::{CommitFacts, StoreViolation};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
-use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication};
 use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
@@ -109,33 +106,8 @@ pub(super) fn with_a_stale_receiver<S>(world: &World<S>, sequence: u64, packet: 
 
 /// The admission `sequence` as a retained publication on its own topic.
 fn retained<S>(world: &World<S>, sequence: u64, payload: &[u8]) -> Command {
-    let plain = world.admission(
-        sequence,
-        u16::try_from(sequence).expect("fits"),
-        payload,
-        &[],
-    );
-    let mut canonical = Vec::new();
-    plain
-        .recipe
-        .get()
-        .encode_canonical(&mut canonical)
-        .expect("well formed");
-    let Ok(Recipe::AdmitPublication(mut admission)) = Recipe::decode_canonical(&canonical, 16, 256)
-    else {
-        panic!("not an admission");
-    };
-    admission.retain = true;
-    admission.costs.references = References::new(1);
-    Command {
-        recipe: FrozenRecipe::freeze(Recipe::RetainedPublication(RetainedPublication {
-            admission,
-            retain_targets: mqttiumd_contract::retained::RetainMask::EMPTY,
-        }))
-        .expect("well formed"),
-        payload: plain.payload,
-        digest: None,
-    }
+    let packet = u16::try_from(sequence).expect("fits");
+    kept(&world.admission(sequence, packet, payload, &[]), None)
 }
 
 #[test]
@@ -149,24 +121,8 @@ fn retained_publications_and_their_replay_commit_as_one_group() {
         };
         let mut twin = Twin::new(case, limits);
         let world = &twin.sequential;
-        let replay = command(Recipe::ReplaySubscriptions(ReplaySubscriptions {
-            update: UpdateSubscriptions {
-                operation: operation_id(world.epoch, 2),
-                session: world.b,
-                session_revision: Revision::new(1),
-                route_revision: world.route_revision,
-                changes: BoundedVec::from_slice(
-                    &[GrantedSubscriptionChange {
-                        topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
-                        granted: Some(Qos::AtMostOnce),
-                        options: SubscriptionOptions::DEFAULT,
-                    }],
-                    8,
-                )
-                .expect("fits"),
-            },
-            first_publication: publication_id(world.epoch, 1000),
-        }));
+        let (routes, qos) = (world.route_revision, Qos::AtMostOnce);
+        let replay = replay(world.epoch, 2, world.b, routes, 1000, qos, &[TOPIC]);
         // The second member replaces the value the first one retained, and the
         // replay freezes what the two members before it left.
         let commands = [

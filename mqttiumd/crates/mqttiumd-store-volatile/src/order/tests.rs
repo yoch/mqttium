@@ -643,3 +643,17 @@ fn a_sweep_page_of_a_large_state_walks_its_own_publications() {
         );
     }
 }
+
+/// So does a page of the queue of one client: the first one costs the same
+/// however many messages wait.
+#[test]
+fn the_first_page_of_a_long_queue_walks_its_own_deliveries() {
+    for waiting in [20, 10_000] {
+        let store = large(waiting);
+        let target = store.obligations.iter().next().expect("one").1.target;
+        let (walked, page) = steps(|| store.read_work(target, None, 8).unwrap());
+        assert_eq!(page.items.as_slice().len(), 8);
+        assert!(page.next.is_some());
+        assert!((8..=9).contains(&walked), "{waiting} wait, {walked} steps");
+    }
+}

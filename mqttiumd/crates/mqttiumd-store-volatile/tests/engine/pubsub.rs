@@ -4,7 +4,7 @@ use mqttiumd_contract::capacity::Resource;
 use mqttiumd_contract::command::{ConsumeDelivery, DeliveryCause};
 use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{OperationSeq, PayloadSeq, PublicationSeq};
-use mqttiumd_contract::outcome::{CommitFacts, Knowledge};
+use mqttiumd_contract::outcome::{CommitFacts, Knowledge, StoreViolation};
 use mqttiumd_contract::receipts::ReceiptOrigin;
 use mqttiumd_lab::store::conformance::a_never_started_claim_is_ended_once_by_its_guarded_finish;
 
@@ -354,5 +354,99 @@ fn a_recovered_claim_holds_its_packet_number_until_its_end() {
         assert!(state.outbound.is_empty() && state.obligations.is_empty());
         assert!(state.publications.is_empty() && state.payloads.is_empty());
         assert_eq!(state.accounts.exchange_slots, ExchangeSlots::ZERO);
+    });
+}
+
+/// `session` subscribes to `filter`, at this QoS and with these options.
+fn granted(
+    twin: &Twin,
+    sequence: u64,
+    session: SessionId,
+    filter: &[u8],
+    (qos, options): (Qos, u8),
+) -> Command {
+    let change = GrantedSubscriptionChange {
+        topic: SharedBytes::copy_from(filter, 256).expect("fits"),
+        granted: Some(qos),
+        options: SubscriptionOptions::from_bits(options).expect("known"),
+    };
+    command(Recipe::UpdateSubscriptions(UpdateSubscriptions {
+        operation: operation_id(twin.model.epoch, sequence),
+        session,
+        session_revision: Revision::new(1),
+        route_revision: twin.state().route_revision,
+        changes: BoundedVec::from_slice(&[change], 1).expect("fits"),
+    }))
+}
+
+/// The QoS and the options of the route of `session` on `filter`.
+fn options(state: &DurableState, filter: &[u8], session: SessionId) -> (Qos, u8) {
+    let mut targets = state.routes[filter].iter();
+    let target = targets.find(|target| target.session == session);
+    let target = target.expect("subscribed");
+    (target.qos, target.options.bits())
+}
+
+#[test]
+fn the_options_of_a_subscription_are_the_last_ones_given() {
+    each_case(|case| {
+        let mut twin = Twin::new(case, many_receipts());
+        let (b, filter) = (twin.model.b, b"sensor/+".as_slice());
+        let first = (Qos::AtLeastOnce, 4);
+        let subscribe = granted(&twin, 1, b, filter, first);
+        assert!(twin.apply(&subscribe).committed_now());
+        let mut twin = twin.reopen();
+        assert_eq!(options(&twin.state(), filter, b), first);
+        let found = recovered(&mut twin, 8).iter().any(|fact| {
+            matches!(fact, RecoveredFact::Route { topic, options, .. }
+                if topic.as_slice() == filter && options.bits() == 4)
+        });
+        assert!(found, "a run that starts reads them");
+        assert!(!twin.apply(&subscribe).committed_now());
+        let next = [
+            (Qos::AtMostOnce, 44),
+            (Qos::AtLeastOnce, 0),
+            (Qos::AtLeastOnce, 20),
+        ];
+        for (sequence, given) in (2..).zip(next) {
+            let subscribe = granted(&twin, sequence, b, filter, given);
+            assert!(twin.apply(&subscribe).committed_now());
+            let state = twin.state();
+            assert_eq!(state.routes[filter].len(), 1);
+            assert_eq!(options(&state, filter, b), given);
+        }
+        twin.reopen();
+    });
+}
+
+/// What was routed under the options before stays as it was, and neither
+/// command is decided again.
+#[test]
+fn new_options_leave_the_messages_already_routed() {
+    each_case(|case| {
+        let mut twin = Twin::new(case, many_receipts());
+        let (b, c) = (twin.model.b, twin.model.c);
+        let message = twin.model.admission(1, 7, b"before", &[b, c]);
+        assert!(twin.apply(&message).committed_now());
+        let before = twin.state();
+        let given = (Qos::AtMostOnce, 4);
+        let change = granted(&twin, 2, b, TOPIC, given);
+        // Another change under the same operation.
+        let other = granted(&twin, 2, b, TOPIC, (Qos::AtMostOnce, 8));
+        assert!(twin.apply(&change).committed_now());
+        let mut twin = twin.reopen();
+        let known = twin.resolve(operation(&change)).outcome;
+        assert_eq!(twin.apply(&change).reply(), StoreReply::Outcome(known));
+        let after = twin.state();
+        assert_eq!(options(&after, TOPIC, b), given);
+        assert_eq!(after.obligations, before.obligations);
+        assert_eq!(after.payloads, before.payloads);
+        assert_eq!(after.publications, before.publications);
+        assert_eq!(after.inbound, before.inbound);
+        assert_eq!(after.outbound, before.outbound);
+        let mismatch = StoreReply::Violation(StoreViolation::RecipeMismatch);
+        assert_eq!(twin.apply(&other).reply(), mismatch);
+        assert!(!twin.apply(&message).committed_now());
+        assert_eq!(twin.state(), after);
     });
 }

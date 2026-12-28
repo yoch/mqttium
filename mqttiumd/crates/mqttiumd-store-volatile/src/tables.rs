@@ -641,6 +641,8 @@ impl Iterator for SessionObligationIter<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        #[cfg(test)]
+        crate::order::STEPS.with(|steps| steps.set(steps.get() + 1));
         match self {
             Self::Small(q, idx) => {
                 let item = q.get(*idx).copied()?;

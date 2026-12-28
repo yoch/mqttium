@@ -7,6 +7,13 @@
 //! file, and the store opens again from its log alone and from a checkpoint
 //! ([`each_case`]).
 
+#[path = "engine/contents.rs"]
+mod contents;
+#[path = "engine/expiry.rs"]
+mod expiry;
+#[cfg(feature = "log-write-points")]
+#[path = "engine/faults.rs"]
+mod faults;
 #[path = "engine/files.rs"]
 mod files;
 #[path = "engine/group.rs"]
@@ -18,23 +25,36 @@ mod kills;
 mod pubsub;
 #[path = "engine/receipts.rs"]
 mod receipts;
+#[path = "engine/retained.rs"]
+mod retained;
 #[path = "engine/sessions.rs"]
 mod sessions;
+#[path = "engine/steps.rs"]
+mod steps;
+#[path = "engine/targets.rs"]
+mod targets;
+#[path = "engine/will.rs"]
+mod will;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, References};
 use mqttiumd_contract::command::{
-    ChangeSubscriptions, ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe,
+    AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, FinishDelivery, FrozenRecipe,
+    Recipe, UpdateSubscriptions,
 };
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, OutboundPacketId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
+use mqttiumd_contract::message_expiry::{ExpiringAdmission, ExpiringPublication, MessageExpiry};
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{SubscriptionChange, WorkItem};
+use mqttiumd_contract::pubsub::{
+    GrantedSubscriptionChange, SubscriptionChange, SubscriptionOptions, WorkItem,
+};
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptCollection, ReceiptCollectionReply};
+use mqttiumd_contract::retained::{ReplaySubscriptions, RetainMask, RetainedPublication};
 use mqttiumd_lab::store::child_spawns::settle;
 use mqttiumd_lab::store::conformance::{
     INCARNATION, TOPIC, World, accounts_match_what_is_held, altered, fixture_limits, open,
@@ -354,6 +374,78 @@ fn route(
         session_revision: Revision::new(1),
         route_revision: routes,
         changes: BoundedVec::from_slice(&[change], 1).expect("fits"),
+    }))
+}
+
+/// This message, as it is once retained on its topic, where nothing was if it
+/// is empty; with this lifetime if it has one.
+fn kept(message: &Command, expiry: Option<MessageExpiry>) -> Command {
+    kept_as(message, expiry, |_| {})
+}
+
+/// The same with a last change, which may be one that no client can send.
+fn kept_as(
+    message: &Command,
+    expiry: Option<MessageExpiry>,
+    change: impl FnOnce(&mut AdmitPublication),
+) -> Command {
+    let mut canonical = Vec::new();
+    let recipe = message.recipe.get();
+    recipe
+        .encode_canonical(&mut canonical)
+        .expect("well formed");
+    let Ok(Recipe::AdmitPublication(mut admission)) =
+        Recipe::decode_canonical(&canonical, 16, 1024)
+    else {
+        panic!("not an admission");
+    };
+    admission.retain = true;
+    let value = u64::from(admission.payload.length.get() != 0);
+    admission.costs.references = References::new(admission.targets.len() as u64 + value);
+    change(&mut admission);
+    let publication = RetainedPublication {
+        admission,
+        retain_targets: RetainMask::EMPTY,
+    };
+    Command {
+        payload: message.payload.clone(),
+        ..command(match expiry {
+            None => Recipe::RetainedPublication(publication),
+            Some(expiry) => Recipe::ExpiringPublication(ExpiringPublication {
+                admission: ExpiringAdmission::Qos12(publication),
+                expiry,
+            }),
+        })
+    }
+}
+
+/// `session` subscribes to `filters`, and what is retained there is replayed
+/// to it in publications numbered from `first`.
+fn replay(
+    epoch: RunEpoch,
+    sequence: u64,
+    session: SessionId,
+    routes: Revision,
+    first: u64,
+    qos: Qos,
+    filters: &[&[u8]],
+) -> Command {
+    let changes: Vec<_> = (filters.iter())
+        .map(|filter| GrantedSubscriptionChange {
+            topic: SharedBytes::copy_from(filter, 256).expect("fits"),
+            granted: Some(qos),
+            options: SubscriptionOptions::DEFAULT,
+        })
+        .collect();
+    command(Recipe::ReplaySubscriptions(ReplaySubscriptions {
+        update: UpdateSubscriptions {
+            operation: operation_id(epoch, sequence),
+            session,
+            session_revision: Revision::new(1),
+            route_revision: routes,
+            changes: BoundedVec::from_slice(&changes, 8).expect("fits"),
+        },
+        first_publication: publication_id(epoch, first),
     }))
 }
 
