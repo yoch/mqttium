@@ -39,7 +39,8 @@ impl ChangedRows for Replaced<'_> {
         (state.publications.keys()).try_for_each(|id| delete(StaleRow::Publication(*id)))?;
         (state.payloads.keys().zip(1..)).try_for_each(|(_, at)| delete(StaleRow::Payload(at)))?;
         (state.retained.keys()).try_for_each(|topic| delete(StaleRow::Retained(topic)))?;
-        (state.obligations.keys()).try_for_each(|id| delete(StaleRow::Delivery(*id)))?;
+        (state.obligations.keys()).try_for_each(|id| delete(StaleRow::Obligation(*id)))?;
+        (state.outbound.keys()).try_for_each(|id| delete(StaleRow::Claim(*id)))?;
         (state.replay_streams.keys())
             .try_for_each(|(id, filter)| delete(StaleRow::ReplayStream(*id, filter)))?;
         (state.inbound.keys()).try_for_each(|(id, packet)| delete(StaleRow::Inbound(*id, *packet)))

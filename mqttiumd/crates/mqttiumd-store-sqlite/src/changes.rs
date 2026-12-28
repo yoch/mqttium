@@ -38,8 +38,8 @@ pub enum StaleRow<'a> {
     /// A content, by its number.
     Payload(u64),
     Retained(&'a [u8]),
-    /// A delivery, and its claim.
-    Delivery(DeliveryId),
+    Obligation(DeliveryId),
+    Claim(DeliveryId),
     ReplayStream(SessionId, &'a [u8]),
     Inbound(SessionId, InboundPacketId),
 }
@@ -354,11 +354,13 @@ fn delete_stale(tx: &Connection, state: &impl ChangedRows) -> Written {
             StaleRow::Publication(id) => publications.execute([id.to_be_bytes().as_slice()]),
             StaleRow::Payload(number) => payloads.execute([content_number(number)?]),
             StaleRow::Retained(topic) => retained.execute([topic]),
-            StaleRow::Delivery(id) => {
+            StaleRow::Obligation(id) => {
                 let publication = id.publication.to_be_bytes();
-                let key = params![publication.as_slice(), i64::from(id.index)];
-                outbound.execute(key)?;
-                obligations.execute(key)
+                obligations.execute(params![publication.as_slice(), i64::from(id.index)])
+            }
+            StaleRow::Claim(id) => {
+                let publication = id.publication.to_be_bytes();
+                outbound.execute(params![publication.as_slice(), i64::from(id.index)])
             }
             StaleRow::ReplayStream(session, filter) => {
                 streams.execute(params![session.to_be_bytes().as_slice(), filter])

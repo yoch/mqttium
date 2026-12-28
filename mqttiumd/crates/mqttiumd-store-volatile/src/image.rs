@@ -5,7 +5,7 @@
 //! reads it. A part of a table is copied when the store first changes it
 //! meanwhile (`flat_map::shared`, `ordered_map`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use mqttiumd_contract::flat_map::shared::View;
@@ -85,8 +85,8 @@ impl VolatileStore {
             receipt_frontiers: self.receipt_frontiers.clone(),
             retained: (*self.retained).clone(),
             messages: self.messages.unwritten().share(),
-            shared: self.shared.unwritten().share(),
-            claims: self.claims.share(),
+            shared: self.shared.share(),
+            claims: self.claims.unwritten().share(),
             inbound: (*self.inbound).clone(),
         }
     }
@@ -153,10 +153,11 @@ impl StateView {
         })
     }
 
-    /// The numbers of the contents that the file lacks.
-    pub(crate) fn new_contents(&self) -> &Taken<u64> {
+    /// The revision of the state in the file, which lacks the contents of a
+    /// greater number.
+    pub(crate) fn written_before(&self) -> u64 {
         let changes = self.changes.as_ref().expect("a state shared for its file");
-        &changes.payloads
+        changes.since
     }
 
     /// The rows that the file lacks, when that is less to write than every
@@ -291,11 +292,11 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         &self,
         mut write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written,
     ) -> Written {
-        let changes = self.changes().map(|changes| &changes.payloads);
         // One that the file holds never changes but in the count of those
         // that hold it (`counted`).
+        let since = self.since();
         let mut rows: Vec<_> = contents(&self.state.messages, &self.state.shared)
-            .filter(|(_, held)| changes.is_none_or(|changes| changes.is_past(&held.number)))
+            .filter(|(_, held)| held.number > since)
             .collect();
         rows.sort_unstable_by_key(|(_, held)| held.number);
         rows.into_iter().try_for_each(|(id, held)| {
@@ -310,7 +311,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         &self,
         mut write: impl FnMut(DeliveryId, &ObligationRecord) -> Written,
     ) -> Written {
-        let changes = self.changes().map(|changes| &changes.deliveries);
+        let changes = self.changes().map(|changes| &changes.obligations);
         (self.deliveries(changes).into_iter()).try_for_each(|(id, message, delivery)| {
             let session = self.state.sessions.at(delivery.target);
             let session = session.ok_or(OpenError::Corrupt)?;
@@ -329,7 +330,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
     }
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
-        let changes = self.changes().map(|changes| &changes.deliveries);
+        let changes = self.changes().map(|changes| &changes.claims);
         let claims = &self.state.claims;
         (self.deliveries(changes).into_iter())
             .filter(|(.., delivery)| delivery.packet_id.is_some())
@@ -389,44 +390,33 @@ impl<S: Deref<Target = StateView>> ChangedRows for Rows<S> {
         publications
             .map(|id| StaleRow::Publication(*id))
             .try_for_each(&mut each)?;
-        let deliveries = changes.deliveries.noted().iter();
-        deliveries
-            .map(|id| StaleRow::Delivery(*id))
+        let obligations = changes.obligations.noted().iter();
+        obligations
+            .map(|id| StaleRow::Obligation(*id))
             .try_for_each(&mut each)?;
+        let claims = changes.claims.noted().iter();
+        (claims.map(|id| StaleRow::Claim(*id))).try_for_each(&mut each)?;
         let streams = changes.streams.noted().iter();
         (streams.map(|(session, filter)| StaleRow::ReplayStream(*session, filter.as_slice())))
             .try_for_each(&mut each)?;
         let inbound = changes.inbound.noted().iter();
         (inbound.map(|(session, packet)| StaleRow::Inbound(*session, *packet)))
             .try_for_each(&mut each)?;
-        let held: BTreeSet<_> = self
-            .held_contents(changes)
-            .map(|(number, _)| number)
-            .collect();
-        (changes.payloads.noted().difference(&held))
-            .try_for_each(|number| each(StaleRow::Payload(*number)))
+        (changes.counts.iter())
+            .filter(|(_, holders)| **holders == 0)
+            .try_for_each(|(number, _)| each(StaleRow::Payload(*number)))
     }
 
     fn counted(&self, mut count: impl FnMut(u64, u64) -> Written) -> Written {
         self.changes().map_or(Ok(()), |changes| {
-            let mut held = self.held_contents(changes);
-            held.try_for_each(|(number, references)| count(number, references))
+            (changes.counts.iter())
+                .filter(|(_, holders)| **holders != 0)
+                .try_for_each(|(number, holders)| count(*number, *holders))
         })
     }
 }
 
 impl<S: Deref<Target = StateView>> Rows<S> {
-    /// The contents of the file that are noted and still there: the number of
-    /// each, and how many hold it.
-    fn held_contents<'a>(
-        &'a self,
-        changes: &'a StateChanges,
-    ) -> impl Iterator<Item = (u64, u64)> + 'a {
-        let held = contents(&self.state.messages, &self.state.shared);
-        held.map(|(_, held)| (held.number, held.holders))
-            .filter(|(number, _)| changes.payloads.noted().contains(number))
-    }
-
     /// The deliveries that `changes` want, in order.
     fn deliveries(
         &self,

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{PayloadBytes, References};
-use mqttiumd_contract::command::{Command, EpochLedger, OpenEpoch};
+use mqttiumd_contract::command::{
+    ClaimDelivery, Command, EpochLedger, FinishDelivery, FrozenRecipe, OpenEpoch, Recipe,
+};
 use mqttiumd_contract::ids::{
     LogicalOwnerId, OutboundPacketId, PayloadSeq, Revision, RunEpoch, StoreIncarnation,
 };
@@ -324,6 +326,65 @@ fn a_shared_state_stays_that_of_its_instant_under_every_command() {
     retained_conformance::expiry::all(&Imaged::create);
 }
 
+/// A claim, then a step of its exchange, each write their own row. The count
+/// of the content is the one at the end.
+#[test]
+fn a_claim_does_not_write_its_delivery_again() {
+    let mut world = conformance::World::new(&VolatileStore::create);
+    let admission = world.admission(1, 1, b"x", &[world.b, world.c]);
+    let admission = conformance::altered(&admission, |admit| {
+        admit.targets.as_mut_slice()[0].effective_qos = Qos::ExactlyOnce;
+    });
+    assert!(world.store.apply(&admission).committed_now());
+    world.store.follow_file().unwrap();
+    let number = world.store.revision;
+    let delivery = DeliveryId {
+        publication: conformance::publication_id(world.epoch, 1),
+        index: 0,
+    };
+    let [claim, released, finished] =
+        [2, 3, 4].map(|at| conformance::operation_id(world.epoch, at));
+    let sent = |operation| FinishDelivery {
+        operation,
+        delivery,
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        claim,
+    };
+    let claimed = ClaimDelivery {
+        operation: claim,
+        delivery,
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+    };
+    for (recipe, rows, counts) in [
+        (Recipe::ClaimDelivery(claimed), (false, true), None),
+        (Recipe::PreparePubrel(sent(released)), (true, false), None),
+        (
+            Recipe::FinishDelivery(sent(finished)),
+            (true, true),
+            Some((number, 1)),
+        ),
+    ] {
+        let reply = world.store.apply(&Command {
+            recipe: FrozenRecipe::freeze(recipe).unwrap(),
+            payload: None,
+            digest: None,
+        });
+        assert!(reply.committed_now(), "{reply:?}");
+        let changes = world.store.take_changes().unwrap();
+        let written = (
+            changes.obligations.wants(&delivery),
+            changes.claims.wants(&delivery),
+        );
+        assert_eq!(written, rows);
+        assert!(changes.counts.into_iter().eq(counts));
+        assert!(changes.publications.noted().is_empty());
+    }
+}
+
 /// The same of the replays under way, which come in pages.
 #[test]
 fn a_file_follows_the_replays_under_way() {
@@ -379,7 +440,7 @@ fn furnished() -> Furnished {
     let messages = store.messages.unwritten();
     let message = messages.get_mut(&claimed.publication).unwrap();
     *message.delivery_mut(claimed.index).unwrap() = sent(1);
-    store.claims.insert(claimed, will);
+    store.claims.unwritten().insert(claimed, will);
     let inline = conformance::publication_id(epoch, 3);
     store.revision += 1;
     let scope = inline.scope();
@@ -411,7 +472,7 @@ fn furnished() -> Furnished {
         holders: 1,
     };
     let payload = message.payload(retained);
-    store.shared.unwritten().insert(payload, row);
+    store.shared.insert(payload, row);
     store.retained.unwritten().insert(
         conformance::TOPIC,
         RetainedRecord {
@@ -468,7 +529,7 @@ impl Furnished {
     fn kept(&mut self) -> &mut SharedContent {
         let id = self.retained;
         let payload = self.message(id).payload(id);
-        self.store.shared.unwritten().get_mut(&payload).unwrap()
+        self.store.shared.get_mut(&payload).unwrap()
     }
 
     fn session(&mut self, id: SessionId) -> &mut VSession {
@@ -602,7 +663,7 @@ const REFUSED: &[(&str, Damage)] = &[
         let (_, epoch, owner) = f.will.scope();
         let other = StoreIncarnation::new(77);
         let of_another = OperationId::new(other, epoch, owner, f.will.sequence());
-        f.store.claims.insert(f.claimed, of_another);
+        f.store.claims.unwritten().insert(f.claimed, of_another);
     }),
     ("a session that ended, with copies", |f| {
         f.session(f.target).state = SessionState::Terminal;
@@ -692,7 +753,7 @@ const REFUSED: &[(&str, Damage)] = &[
     ("a retained message without its payload", |f| {
         let id = f.retained;
         let payload = f.message(id).payload(id);
-        f.store.shared.unwritten().remove(&payload);
+        f.store.shared.remove(&payload);
     }),
     ("a retained message of an empty payload", |f| {
         f.kept().content = Content::Held(bytes(b""));

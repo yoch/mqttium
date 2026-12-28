@@ -224,6 +224,8 @@ pub struct VolatileStore {
     pub(crate) revision: u64,
     /// The revision of the state in the file, for a store that has one.
     written: u64,
+    /// How many hold each content of that file, by number, if it changed.
+    counts: BTreeMap<u64, u64>,
     pub(crate) limits: Limits,
     pub(crate) accounts: Accounts,
     pub(crate) next_session: SessionId,
@@ -240,9 +242,9 @@ pub struct VolatileStore {
     pub(crate) streams: Noted<Streams, (SessionId, SharedBytes)>,
     pub(crate) wills: Noted<Wills, OperationId>,
     pub(crate) messages: Noted<Messages, PublicationId>,
-    /// Noted by the number of each content in the file, shared or not.
-    pub(crate) shared: Noted<SharedContents, u64>,
-    pub(crate) claims: Claims,
+    pub(crate) shared: SharedContents,
+    /// The changes noted are those of every claim, in this table or not.
+    pub(crate) claims: Noted<Claims, DeliveryId>,
     pub(crate) inbound: Noted<
         OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
         (SessionId, InboundPacketId),
@@ -477,6 +479,7 @@ impl VolatileStore {
             collected_through: RunEpoch::new(0),
             revision: 0,
             written: 0,
+            counts: BTreeMap::new(),
             limits,
             accounts: Accounts::NONE,
             next_session: SessionId::new(1),
@@ -492,8 +495,8 @@ impl VolatileStore {
             streams: Streams::default().into(),
             wills: Wills::default().into(),
             messages: Messages::new().into(),
-            shared: SharedContents::new().into(),
-            claims: Claims::new(),
+            shared: SharedContents::new(),
+            claims: Claims::new().into(),
             inbound: OrderedMap::default().into(),
             leaving: Vec::new(),
             filed: None,
@@ -861,6 +864,7 @@ impl VolatileStore {
             collected_through: meta.collected_through,
             revision: meta.revision,
             written: 0,
+            counts: BTreeMap::new(),
             limits: meta.limits,
             accounts: meta.accounts,
             next_session: meta.next_session,
@@ -876,8 +880,8 @@ impl VolatileStore {
             streams: streams.into(),
             wills: wills.into(),
             messages: messages.into(),
-            shared: shared.into(),
-            claims,
+            shared,
+            claims: claims.into(),
             inbound: inbound.into(),
             leaving: Vec::new(),
             filed: None,
@@ -1326,16 +1330,16 @@ impl VolatileStore {
             left
         } else {
             let payload = message.payload(id);
-            let shared = self.shared.unwritten();
-            let row = shared.get_mut(&payload).expect("preflighted content");
+            let row = self.shared.get_mut(&payload);
+            let row = row.expect("preflighted content");
             row.holders -= 1;
             let left = (row.number, row.content.len(), row.holders);
             if left.2 == 0 {
-                shared.remove(&payload);
+                self.shared.remove(&payload);
             }
             left
         };
-        self.shared.touch(&number);
+        self.note_count(number, holders);
         self.accounts.references = References::new(self.accounts.references.get() - 1);
         if holders == 0 {
             self.accounts.payloads -= 1;
@@ -1361,7 +1365,7 @@ impl VolatileStore {
             work.remove(&place);
         }
         if let Some(packet_id) = ended.packet_id {
-            self.claims.remove(&id);
+            self.claims.change(&id).remove(&id);
             self.outbound_by_target_pi.remove(&(*session, packet_id));
             self.accounts.exchange_slots =
                 ExchangeSlots::new(self.accounts.exchange_slots.get() - 1);
@@ -1847,16 +1851,14 @@ impl VolatileStore {
             message.set_expiry(admit.expiry);
             message.set_properties(admit.properties.cloned());
             if reference_count > 0 {
-                let number = order_rev.get();
                 let content = Content::Held(payload.take().expect("preflighted payload"));
-                self.shared.touch(&number);
                 if admit.retain {
                     let row = SharedContent {
-                        number,
+                        number: order_rev.get(),
                         content,
                         holders: reference_count,
                     };
-                    self.shared.unwritten().insert(admit.payload.id, row);
+                    self.shared.insert(admit.payload.id, row);
                 } else {
                     message.content = content;
                 }
@@ -1884,6 +1886,7 @@ impl VolatileStore {
                         delivery: target.delivery,
                     });
                 if let Some(packet_id) = packet_id {
+                    self.claims.touch(&target.delivery);
                     self.outbound_by_target_pi
                         .insert((target.session, packet_id));
                 }
@@ -2227,13 +2230,13 @@ impl VolatileStore {
         let _next_rev = self.next_revision()?;
 
         self.accounts = next_accounts;
-        self.obligations_by_target.touch(&command.delivery);
         (self.messages.unwritten())
             .get_mut(&command.delivery.publication)
             .and_then(|message| message.delivery_mut(command.delivery.index))
             .expect("checked delivery")
             .packet_id = Some(command.packet_id);
-        self.claims.insert(command.delivery, command.operation);
+        let claims = self.claims.change(&command.delivery);
+        claims.insert(command.delivery, command.operation);
         self.outbound_by_target_pi
             .insert((command.target, command.packet_id));
         Ok(CommitFacts::DeliveryClaimed {

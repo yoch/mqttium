@@ -69,10 +69,10 @@ const LEAVE_TOGETHER: usize = 2 * crate::LOG_MAX_GROUP;
 impl StateView {
     /// The contents that the file lacked of this state.
     pub(crate) fn brought(&self) -> Vec<Brought> {
-        let numbers = self.new_contents();
+        let since = self.written_before();
         let own = (self.messages.iter())
-            .filter(|(_, row)| (row.own_content()).is_some_and(|own| numbers.is_past(&own.number)));
-        let shared = (self.shared.iter()).filter(|(_, row)| numbers.is_past(&row.number));
+            .filter(|(_, row)| (row.own_content()).is_some_and(|own| own.number > since));
+        let shared = (self.shared.iter()).filter(|(_, row)| row.number > since);
         (own.map(|(id, _)| Brought::Own(id)))
             .chain(shared.map(|(id, _)| Brought::Shared(id)))
             .collect()
@@ -102,9 +102,7 @@ impl VolatileStore {
                 Brought::Own(id) => {
                     (self.messages.unwritten().get_mut(&id)).map(|row| &mut row.content)
                 }
-                Brought::Shared(id) => {
-                    (self.shared.unwritten().get_mut(&id)).map(|row| &mut row.content)
-                }
+                Brought::Shared(id) => self.shared.get_mut(&id).map(|row| &mut row.content),
             };
             if let Some(content) = content
                 && let Content::Held(bytes) = content

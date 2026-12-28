@@ -1,6 +1,7 @@
 //! The tables of the store, each with what changed of it since its rows were
 //! last written to the file (`mqttiumd_store_api::changes`).
 
+use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
@@ -88,10 +89,11 @@ pub(crate) struct StateChanges {
     pub fences: Taken<OperationId>,
     pub retained: Taken<SharedBytes>,
     pub publications: Taken<PublicationId>,
-    /// By the number of the content in the file.
-    pub payloads: Taken<u64>,
-    /// The delivery and its claim.
-    pub deliveries: Taken<DeliveryId>,
+    pub obligations: Taken<DeliveryId>,
+    pub claims: Taken<DeliveryId>,
+    /// How many hold each content of the file for which that changed, by its
+    /// number. None: the content left.
+    pub counts: BTreeMap<u64, u64>,
     pub inbound: Taken<(SessionId, InboundPacketId)>,
 }
 
@@ -106,8 +108,9 @@ impl StateChanges {
             + self.fences.noted().len()
             + self.retained.noted().len()
             + self.publications.noted().len()
-            + self.payloads.noted().len()
-            + self.deliveries.noted().len()
+            + self.obligations.noted().len()
+            + self.claims.noted().len()
+            + self.counts.len()
             + self.inbound.noted().len()
     }
 }
@@ -122,7 +125,6 @@ impl VolatileStore {
         if greatest.is_some_and(|number| number > self.revision) {
             return Err(OpenError::Corrupt);
         }
-        self.shared.follow(greatest);
         self.written = self.revision;
         let greatest = self.sessions.iter().map(|(id, _)| *id).max();
         self.sessions.follow(greatest);
@@ -140,6 +142,10 @@ impl VolatileStore {
         self.messages.follow(greatest);
         let greatest = deliveries(&self.messages).map(|(id, ..)| id).max();
         self.obligations_by_target.follow(greatest);
+        let claimed =
+            deliveries(&self.messages).filter(|(.., delivery)| delivery.packet_id.is_some());
+        let greatest = claimed.map(|(id, ..)| id).max();
+        self.claims.follow(greatest);
         let greatest = self.inbound.keys().max().copied();
         self.inbound.follow(greatest);
         let topics = self.retained.iter().map(|(topic, _)| topic);
@@ -164,9 +170,18 @@ impl VolatileStore {
             fences: self.fences.take()?,
             retained: self.retained.take()?,
             publications: self.messages.take()?,
-            payloads: self.shared.take()?,
-            deliveries: self.obligations_by_target.take()?,
+            obligations: self.obligations_by_target.take()?,
+            claims: self.claims.take()?,
+            counts: std::mem::take(&mut self.counts),
             inbound: self.inbound.take()?,
         })
+    }
+
+    /// The content `number` is held by `holders` now.
+    #[inline]
+    pub(crate) fn note_count(&mut self, number: u64, holders: u64) {
+        if number <= self.written {
+            self.counts.insert(number, holders);
+        }
     }
 }

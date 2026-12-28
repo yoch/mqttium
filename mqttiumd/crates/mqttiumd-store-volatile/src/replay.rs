@@ -466,11 +466,11 @@ impl VolatileStore {
                     retain: true,
                 },
             );
-            let content = self.shared.unwritten().get_mut(&copy.payload(id));
+            let content = self.shared.get_mut(&copy.payload(id));
             let content = content.expect("preflighted content");
             content.holders += 1;
-            let number = content.number;
-            self.shared.touch(&number);
+            let (number, holders) = (content.number, content.holders);
+            self.note_count(number, holders);
             self.insert_message(id, copy);
             let delivery = DeliveryId {
                 publication: id,
