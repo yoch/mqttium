@@ -1,0 +1,639 @@
+//! The checkpoints of the `log` store that write into its file what changed
+//! since the one before: a process killed at each of their steps and again at
+//! each step of the recoveries that follow, a commit that a power cut undid,
+//! failures reported before and after they took effect, a file replaced and a
+//! reader that holds it.
+//!
+//! A killed process is a copy of its files as they are at that instant, which
+//! another store opens.
+
+#![cfg(feature = "log-write-points")]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use mqttiumd_contract::capacity::ExchangeSlots;
+use mqttiumd_contract::ids::{SessionId, StoreIncarnation};
+use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
+};
+use mqttiumd_store_sqlite::{OpenError, SqliteStore};
+use mqttiumd_store_volatile::LogStore;
+use mqttiumd_store_volatile::log::{ChangesGate, CheckpointStats, StoreHook, StorePoint};
+
+/// The log grows by this much before a rotation.
+const THRESHOLD: u64 = 2048;
+/// Far longer than any wait of these tests.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The steps of the worker.
+const STEPS: [StorePoint; 3] = [
+    StorePoint::ChangesOpened,
+    StorePoint::ChangesWritten,
+    StorePoint::ChangesCommitted,
+];
+
+/// The directory of a store, removed with it unless its test fails.
+struct Files(PathBuf);
+
+impl Files {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("mqttiumd-log-changes-{}-{number}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        Self(dir)
+    }
+
+    fn store(&self) -> PathBuf {
+        self.0.join("store.sqlite")
+    }
+
+    /// Holds what a commit replaces in the file, until it ends.
+    fn journal(&self) -> PathBuf {
+        self.0.join("store.sqlite-journal")
+    }
+
+    fn next(&self) -> PathBuf {
+        self.0.join("store.sqlite.mlog.next")
+    }
+
+    /// Takes copies of the files, for as long as they are there.
+    fn copier(&self) -> impl Fn() -> Self + Send + 'static {
+        let files = std::mem::ManuallyDrop::new(Self(self.0.clone()));
+        move || files.copy()
+    }
+
+    /// The files as they are now.
+    fn copy(&self) -> Self {
+        fn copy(from: &Path, to: &Path) {
+            let mode = std::fs::metadata(from).expect("a directory").permissions();
+            std::fs::set_permissions(to, mode).expect("its permissions");
+            for entry in std::fs::read_dir(from).expect("a directory") {
+                let entry = entry.expect("an entry");
+                let to = to.join(entry.file_name());
+                if entry.file_type().expect("a type").is_dir() {
+                    std::fs::create_dir_all(&to).expect("a directory");
+                    copy(&entry.path(), &to);
+                } else {
+                    std::fs::copy(entry.path(), &to).expect("a copy");
+                }
+            }
+        }
+        let files = Self::new();
+        copy(&self.0, &files.0);
+        files
+    }
+
+    fn try_open(&self, hook: StoreHook) -> Result<LogStore, OpenError> {
+        let incarnation = StoreIncarnation::new(1);
+        LogStore::open_or_create_with_store_hook(
+            &self.store(),
+            incarnation,
+            limits(),
+            None,
+            false,
+            hook,
+        )
+    }
+
+    fn open(&self, hook: StoreHook) -> LogStore {
+        self.try_open(hook)
+            .unwrap_or_else(|error| panic!("{}: {error:?}", self.0.display()))
+    }
+
+    fn revision(&self) -> u64 {
+        SqliteStore::inspect(&self.store())
+            .expect("the file")
+            .revision
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        budget: Budget::of(1024 * 1024),
+        references: Shares::of(1024),
+        exchange_slots: ExchangeSlots::new(1024),
+        receipt_slots: ReceiptLimit::of(1024),
+        max_sessions: 1024,
+        ..fixture_limits()
+    }
+}
+
+fn injected() -> std::io::Error {
+    std::io::Error::other("injected")
+}
+
+/// A store whose file holds many more rows than change until a rotation.
+struct Run {
+    world: World<LogStore>,
+    sequence: u64,
+    /// Sessions that the file holds.
+    leaving: Vec<SessionId>,
+    /// The checkpoints made before the run.
+    before: CheckpointStats,
+    files: Files,
+}
+
+impl Run {
+    fn new(hook: impl FnMut(StorePoint) -> std::io::Result<()> + Send + 'static) -> Self {
+        let files = Files::new();
+        let world = World::with_limits(&|_, _| files.open(Box::new(|_| Ok(()))), limits());
+        let leaving = Vec::new();
+        let mut run = Self {
+            world,
+            sequence: 0,
+            leaving,
+            before: CheckpointStats::default(),
+            files,
+        };
+        for n in 0..60 {
+            let session = run.create(&format!("base-{n}"));
+            run.leaving.push(session);
+        }
+        for _ in 0..40 {
+            run.publish();
+        }
+        let store = &mut run.world.store;
+        store.compact().expect("a checkpoint");
+        store.set_checkpoint_bytes(store.wal_len() + THRESHOLD);
+        store.set_store_hook(Some(Box::new(hook)));
+        run.before = store.checkpoint_stats();
+        run
+    }
+
+    fn create(&mut self, name: &str) -> SessionId {
+        let client_id = name.as_bytes().to_vec();
+        match self
+            .world
+            .store
+            .admin(AdminCommand::CreateSession { client_id })
+        {
+            Ok(AdminDone::SessionCreated { session, .. }) => session,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn publish(&mut self) {
+        self.sequence += 1;
+        let packet = u16::try_from(self.sequence).expect("small");
+        let world = &mut self.world;
+        let command = world.admission(self.sequence, packet, &[0x5a; 200], &[world.b]);
+        assert!(world.store.apply(&command).committed_now());
+    }
+
+    /// A message, then a new session or the end of one that the file holds.
+    fn step(&mut self) {
+        self.publish();
+        if self.sequence.is_multiple_of(2) {
+            self.create(&format!("new-{}", self.sequence));
+        } else if let Some(session) = self.leaving.pop() {
+            (self
+                .world
+                .store
+                .admin(AdminCommand::DeleteSession { session }))
+            .expect("deleted");
+        }
+    }
+
+    /// The checkpoints started, those that failed and those that wrote the
+    /// changes alone.
+    fn checkpoints(&self) -> (u64, u64, u64) {
+        let (now, before) = (self.world.store.checkpoint_stats(), self.before);
+        (
+            now.rotations - before.rotations,
+            now.failures - before.failures,
+            now.changes - before.changes,
+        )
+    }
+
+    fn step_until(&mut self, reached: impl Fn(&Self) -> bool) {
+        for _ in 0..64 {
+            if reached(self) {
+                return;
+            }
+            self.step();
+            self.worker_ends();
+        }
+        panic!("not reached: {:?}", self.world.store.checkpoint_stats());
+    }
+
+    fn worker_ends(&self) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.world.store.image_in_progress() {
+            assert!(Instant::now() < deadline, "the worker ends");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn state(&self) -> DurableState {
+        self.world.store.snapshot().expect("a state")
+    }
+
+    /// Steps until a rotation started and is complete.
+    fn rotate(&mut self) {
+        let (before, ..) = self.checkpoints();
+        self.step_until(|run| run.checkpoints().0 > before);
+        self.step_until(|run| !run.files.next().exists());
+    }
+
+    /// The store closed, then opened, holds the state it had.
+    fn reopens(self) {
+        let expected = self.state();
+        let Self { world, files, .. } = self;
+        drop(world);
+        killed_again(&files, &expected, 0, "closed");
+    }
+}
+
+/// Opens copies of the store that a killed process left in `files`: one that
+/// writes the changes into the file and one that replaces it. The state is
+/// `expected`, as it is for `kills` processes more, one after the other, each
+/// killed at any step of the start before.
+fn killed_again(files: &Files, expected: &DurableState, kills: u32, what: &str) {
+    for changes in [true, false] {
+        let what = format!("{what}, then {}", if changes { "changes" } else { "image" });
+        let started = files.copy();
+        let left = Arc::new(Mutex::new(Vec::new()));
+        let (copy, taken) = (started.copier(), Arc::clone(&left));
+        let mut store = started.open(Box::new(move |point| {
+            if kills > 0 {
+                taken.lock().unwrap().push((point, copy()));
+            }
+            match point {
+                StorePoint::ChangesDue if !changes => Err(injected()),
+                _ => Ok(()),
+            }
+        }));
+        store.set_store_hook(None);
+        assert_eq!(store.snapshot().as_ref(), Ok(expected), "{what}");
+        assert!(!started.next().exists(), "{what}: the rotation is complete");
+        let client_id = b"after".to_vec();
+        (store.admin(AdminCommand::CreateSession { client_id })).expect("a write");
+        let after = store.snapshot();
+        drop(store);
+        let again = started.open(Box::new(|_| Ok(())));
+        assert_eq!(again.snapshot(), after, "{what}, again");
+        let left = std::mem::take(&mut *left.lock().unwrap());
+        for (point, files) in left {
+            killed_again(
+                &files,
+                expected,
+                kills - 1,
+                &format!("{what} up to {point:?}"),
+            );
+        }
+    }
+}
+
+/// Holds the first worker at `at` until it is told to go on.
+fn held_at(at: StorePoint) -> (ChangesGate, Receiver<()>, Sender<()>) {
+    let (reach, reached) = channel();
+    let (go, wait) = channel();
+    let wait = Mutex::new(Some(wait));
+    let gate: ChangesGate = Arc::new(move |point| {
+        if point == at
+            && let Some(wait) = wait.lock().unwrap().take()
+        {
+            let _ = reach.send(());
+            let _ = wait.recv_timeout(PATIENCE);
+        }
+        Ok(())
+    });
+    (gate, reached, go)
+}
+
+/// The files and the state of a process killed while its worker is at `at`,
+/// `more` messages after the new log started.
+fn killed_at(at: StorePoint, more: usize) -> (Files, DurableState) {
+    run_killed_at(Run::new(|_| Ok(())), at, more)
+}
+
+fn run_killed_at(mut run: Run, at: StorePoint, more: usize) -> (Files, DurableState) {
+    let (gate, reached, go) = held_at(at);
+    run.world.store.set_changes_gate(Some(gate));
+    while !run.files.next().exists() {
+        run.step();
+    }
+    reached
+        .recv_timeout(PATIENCE)
+        .expect("the worker gets there");
+    for _ in 0..more {
+        run.step();
+    }
+    let (left, expected) = (run.files.copy(), run.state());
+    go.send(()).expect("the worker waits");
+    run.worker_ends();
+    run.step_until(|run| !run.files.next().exists());
+    assert_eq!(run.checkpoints().1, 0);
+    assert!(!run.files.journal().exists());
+    run.reopens();
+    (left, expected)
+}
+
+#[test]
+fn a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing() {
+    std::thread::scope(|scope| {
+        for at in STEPS {
+            for more in [0, 4] {
+                scope.spawn(move || {
+                    let (left, expected) = killed_at(at, more);
+                    killed_again(&left, &expected, 2, &format!("{at:?} and {more}"));
+                });
+            }
+        }
+    });
+}
+
+/// A start whose file cannot take the changes replaces the file, before their
+/// commit or after it.
+#[test]
+fn a_start_that_cannot_write_the_changes_writes_the_state() {
+    let (left, expected) = killed_at(StorePoint::ChangesOpened, 4);
+    let start = |left: &Files, mut fails: Box<dyn FnMut(StorePoint) -> bool + Send>| {
+        let images = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&images);
+        let store = left.open(Box::new(move |point| {
+            if point == StorePoint::RecoveryImageWritten {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            if fails(point) {
+                Err(injected())
+            } else {
+                Ok(())
+            }
+        }));
+        assert_eq!(store.snapshot().as_ref(), Ok(&expected));
+        drop(store);
+        killed_again(left, &expected, 1, "after a failure in a start");
+        images.load(Ordering::Relaxed)
+    };
+    let images = start(&left.copy(), Box::new(|_| false));
+    assert_eq!(images, 0, "no image where nothing fails");
+    for at in [
+        StorePoint::ChangesOpened,
+        StorePoint::ChangesWritten,
+        StorePoint::ChangesCommitted,
+    ] {
+        let images = start(&left.copy(), Box::new(move |point| point == at));
+        assert_eq!(images, 1, "{at:?}");
+    }
+    // Another program begins to write in the file.
+    let files = left.copy();
+    let mut other = Some(rusqlite::Connection::open(files.store()).expect("a program"));
+    let (held, holds) = channel();
+    let images = start(
+        &files,
+        Box::new(move |point| {
+            if point == StorePoint::RecoveryCheckpointing
+                && let Some(other) = other.take()
+            {
+                other.execute_batch("BEGIN IMMEDIATE").expect("its write");
+                held.send(other).expect("the test keeps it");
+            }
+            false
+        }),
+    );
+    assert_eq!(images, 1, "the file is held");
+    drop(holds);
+}
+
+/// A power cut before a commit is durable leaves the file as it was: the journal
+/// puts back what it holds, and is only cut where the file has not changed yet.
+#[test]
+fn a_commit_undone_by_a_power_cut_is_made_again() {
+    let (written, expected) = killed_at(StorePoint::ChangesWritten, 4);
+    let file_at = |at| killed_at(at, 4).0;
+    let (before, committed) = (
+        file_at(StorePoint::ChangesOpened),
+        file_at(StorePoint::ChangesCommitted),
+    );
+    let content = |files: &Files| std::fs::read(files.store()).expect("the file");
+    assert_ne!(content(&written), content(&before), "a part is written");
+    let journal = std::fs::read(written.journal()).expect("a journal");
+    let whole = journal.len();
+    assert!(whole > 8192, "{whole}");
+    let cut = [0, 27, 28, 512, 513, whole / 2, whole - 1];
+    let left = (cut.map(|kept| (&before, kept)).into_iter())
+        .chain([&before, &written, &committed].map(|files| (files, whole)));
+    for (files, kept) in left {
+        let left = written.copy();
+        std::fs::copy(files.store(), left.store()).expect("the file");
+        std::fs::write(left.journal(), &journal[..kept]).expect("its journal");
+        let read = left.copy();
+        let reader = rusqlite::Connection::open(read.store()).expect("a reader");
+        let revision: Vec<u8> = reader
+            .query_row("SELECT revision FROM meta", [], |row| row.get(0))
+            .expect("a revision");
+        assert_eq!(
+            revision,
+            before.revision().to_be_bytes(),
+            "{kept} of {whole}"
+        );
+        killed_again(&left, &expected, 1, &format!("{kept} of {whole} kept"));
+    }
+}
+
+/// The checkpoints write what changed, not the state, while that is less.
+#[test]
+fn a_checkpoint_writes_what_changed_while_it_is_less_than_the_state() {
+    let images = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&images);
+    let mut run = Run::new(move |point| {
+        if point == StorePoint::ImageWritten {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    for _ in 0..4 {
+        run.rotate();
+    }
+    assert_eq!(run.checkpoints(), (4, 0, 4));
+    assert_eq!(images.load(Ordering::Relaxed), 0);
+    let expected = run.state();
+    drop(run.world);
+    killed_again(&run.files, &expected, 0, "closed");
+}
+
+/// Where the changes fail, before or after their commit, an image is written at
+/// once; if that fails too, the next attempt writes the changes, once.
+#[test]
+fn a_checkpoint_whose_changes_fail_at_any_step_writes_an_image() {
+    for at in STEPS {
+        for image_fails in [false, true] {
+            let what = format!("{at:?}, the image fails: {image_fails}");
+            let mut fails = image_fails;
+            let mut run = Run::new(move |point| {
+                if point == StorePoint::ImageWritten && std::mem::take(&mut fails) {
+                    return Err(injected());
+                }
+                Ok(())
+            });
+            let first = Mutex::new(true);
+            let gate: ChangesGate = Arc::new(move |point| {
+                if point == at && std::mem::take(&mut *first.lock().unwrap()) {
+                    return Err(injected());
+                }
+                Ok(())
+            });
+            run.world.store.set_changes_gate(Some(gate));
+            run.world.store.set_retry_pause(Duration::ZERO);
+            run.rotate();
+            let failed = u64::from(image_fails);
+            assert_eq!(run.checkpoints(), (1, failed, failed), "{what}");
+            run.rotate();
+            assert_eq!(run.checkpoints(), (2, failed, 1 + failed), "{what}");
+            run.reopens();
+        }
+    }
+}
+
+/// A rotation that does not start loses nothing of what changed: it is the only
+/// failure, and the next ones write the changes.
+#[test]
+fn a_rotation_that_does_not_start_keeps_the_changes() {
+    for at in [
+        StorePoint::Identifying,
+        StorePoint::Sealing,
+        StorePoint::NextWritten,
+        StorePoint::NextRenamed,
+        StorePoint::NextDirSync,
+    ] {
+        let mut first = true;
+        let mut run = Run::new(move |point| {
+            if point == at && std::mem::take(&mut first) {
+                return Err(injected());
+            }
+            Ok(())
+        });
+        run.world.store.set_retry_pause(Duration::ZERO);
+        for _ in 0..48 {
+            run.step();
+            run.worker_ends();
+        }
+        let (started, failed, changes) = run.checkpoints();
+        assert!(
+            changes >= 3,
+            "{at:?}: {started} started, {changes} of changes"
+        );
+        assert!(failed <= 1, "{at:?}: {failed} failed");
+        run.reopens();
+    }
+}
+
+/// The changes are not in the file before the name of the log that follows is
+/// durable: a power cut could take that name, and the frames of the log with
+/// it, from a file already past them.
+#[test]
+fn the_file_takes_no_change_before_the_next_log_has_a_durable_name() {
+    let broken = Arc::new(Mutex::new(true));
+    let failing = Arc::clone(&broken);
+    let mut run = Run::new(move |point| match point {
+        StorePoint::NextDirSync | StorePoint::DirectorySync if *failing.lock().unwrap() => {
+            Err(injected())
+        }
+        _ => Ok(()),
+    });
+    let before = run.files.revision();
+    for _ in 0..64 {
+        // Refused once the name is there and not durable.
+        let client_id = format!("early-{}", run.world.store.wal_len()).into_bytes();
+        let created = (run.world.store).admin(AdminCommand::CreateSession { client_id });
+        run.worker_ends();
+        if created.is_err() && run.files.next().exists() {
+            break;
+        }
+    }
+    assert!(run.files.next().exists());
+    let _ = run.world.store.compact();
+    run.worker_ends();
+    assert_eq!(run.files.revision(), before);
+    *broken.lock().unwrap() = false;
+    run.rotate();
+    assert!(run.files.revision() > before);
+    run.reopens();
+
+    // The same of a start.
+    let (left, expected) = killed_at(StorePoint::ChangesOpened, 4);
+    let before = left.revision();
+    left.try_open(Box::new(|point| match point {
+        StorePoint::DirectorySync => Err(injected()),
+        _ => Ok(()),
+    }))
+    .expect_err("a name that is not durable");
+    assert_eq!(left.revision(), before);
+    killed_again(&left, &expected, 0, "a start refused");
+}
+
+/// Another file under the name of the store, at any step, is not taken for
+/// the one that was written.
+#[test]
+fn a_file_replaced_during_a_checkpoint_does_not_hold_it() {
+    for at in STEPS {
+        let mut run = Run::new(|_| Ok(()));
+        let path = run.files.store();
+        let first = Mutex::new(true);
+        let gate: ChangesGate = Arc::new(move |point| {
+            if point == at && std::mem::take(&mut *first.lock().unwrap()) {
+                let other = path.with_extension("other");
+                std::fs::copy(&path, &other)?;
+                std::fs::rename(&other, &path)?;
+            }
+            Ok(())
+        });
+        run.world.store.set_changes_gate(Some(gate));
+        run.world.store.set_retry_pause(Duration::ZERO);
+        run.rotate();
+        // Before its commit SQLite sees the change of name, and an image follows
+        // at once. After it, the writer does.
+        let failed = u64::from(at != StorePoint::ChangesOpened);
+        assert_eq!(run.checkpoints(), (1, failed, 0), "{at:?}");
+        run.rotate();
+        assert_eq!(run.checkpoints(), (2, failed, 1), "{at:?}");
+        run.reopens();
+    }
+}
+
+/// A reader that stays in the file keeps the state it reads and delays no
+/// checkpoint: an image takes the name of that file, and the changes go into the
+/// image from then on.
+#[test]
+fn a_reader_that_stays_in_the_file_delays_no_checkpoint() {
+    let mut run = Run::new(|_| Ok(()));
+    let read = |reader: &rusqlite::Connection| -> Vec<u8> {
+        (reader.query_row("SELECT revision FROM meta", [], |row| row.get(0))).expect("a revision")
+    };
+    let open = |run: &Run| rusqlite::Connection::open(run.files.store()).expect("a reader");
+    let mut readers = Vec::new();
+    for images in 1..=3 {
+        let reader = open(&run);
+        reader.execute_batch("BEGIN").expect("a read");
+        let revision = read(&reader);
+        readers.push((reader, revision));
+        run.rotate();
+        run.rotate();
+        assert_eq!(run.checkpoints(), (2 * images, 0, images));
+        for (reader, revision) in &readers {
+            assert_eq!(read(reader), *revision);
+        }
+        assert!(readers.last().expect("one").1 < read(&open(&run)));
+        for beside in ["-journal", "-wal", "-shm"] {
+            let beside = run.files.0.join(format!("store.sqlite{beside}"));
+            assert!(!beside.exists(), "{beside:?}");
+        }
+    }
+    run.reopens();
+}

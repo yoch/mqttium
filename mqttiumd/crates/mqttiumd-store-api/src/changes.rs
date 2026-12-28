@@ -92,10 +92,16 @@ pub struct Taken<K, N = BTreeSet<K>> {
 }
 
 impl<K: Ord, N: Keys<K>> Taken<K, N> {
+    /// Whether the file never had a row `key`.
+    #[must_use]
+    pub fn is_past(&self, key: &K) -> bool {
+        self.mark.as_ref() < Some(key)
+    }
+
     /// Whether the file lacks the row `key` of the table, or has an older one.
     #[must_use]
     pub fn wants(&self, key: &K) -> bool {
-        self.mark.as_ref() < Some(key) || self.noted.holds(key)
+        self.is_past(key) || self.noted.holds(key)
     }
 
     /// The rows that the file may hold and that are no longer the same.

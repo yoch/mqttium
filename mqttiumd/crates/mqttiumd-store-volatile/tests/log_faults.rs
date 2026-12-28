@@ -112,6 +112,15 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The checkpoints replace the file by an image of the whole state, as where
+/// it cannot take the changes since the last one.
+fn whole_image(point: StorePoint) -> std::io::Result<()> {
+    match point {
+        StorePoint::ChangesDue => Err(std::io::Error::other("an image")),
+        _ => Ok(()),
+    }
+}
+
 /// A hook that fails `point` while `broken` holds.
 fn failing(point: StorePoint, broken: &Arc<Mutex<bool>>) -> StoreHook {
     failing_any(&[point], broken)
@@ -125,7 +134,7 @@ fn failing_any(points: &[StorePoint], broken: &Arc<Mutex<bool>>) -> StoreHook {
         if points.contains(&at) && *broken.lock().unwrap() {
             return Err(std::io::Error::other("injected"));
         }
-        Ok(())
+        whole_image(at)
     })
 }
 
@@ -253,7 +262,7 @@ fn image_vanishes(dir: PathBuf) -> StoreHook {
                 }
             }
         }
-        Ok(())
+        whole_image(point)
     })
 }
 
@@ -763,7 +772,7 @@ fn a_rotation_left_half_done_is_completed_before_a_change_of_limits() {
                 // No image is installed.
                 let hook: StoreHook = Box::new(|point| match point {
                     StorePoint::ImageWritten => Err(std::io::Error::other("injected")),
-                    _ => Ok(()),
+                    _ => whole_image(point),
                 });
                 let mut log = LogStore::open_or_create_with_store_hook(
                     path,

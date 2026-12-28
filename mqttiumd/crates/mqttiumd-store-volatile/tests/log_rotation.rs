@@ -224,6 +224,9 @@ struct Script {
     probes: Vec<(StorePoint, String)>,
     /// Every point passed, in order.
     seen: Vec<StorePoint>,
+    /// The file takes the changes since the last checkpoint. Otherwise an
+    /// image of the whole state replaces it, as where it cannot take them.
+    changes: bool,
 }
 
 const CRASH: &str = "crash at a rotation point";
@@ -235,6 +238,9 @@ fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
     let script = Arc::clone(script);
     Box::new(move |point| {
         let mut s = script.lock().unwrap();
+        if point == StorePoint::ChangesDue && !s.changes {
+            return Err(std::io::Error::other("an image"));
+        }
         s.seen.push(point);
         let copies: Vec<(PathBuf, PathBuf)> = s
             .copy_at
@@ -3575,7 +3581,8 @@ fn a_reopen_at_the_cap_while_no_image_can_be_written_is_refused_then_recovers() 
     let temps = suffixed(&crashed.path, ".mqttiumd-tmp");
     std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(0o500)).unwrap();
     let before = crashed.files();
-    let refused = crashed.open();
+    let script = Arc::new(Mutex::new(Script::default()));
+    let refused = open_scripted(&crashed.path, &script).map_err(|error| error.expect("no crash"));
     std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(0o700)).unwrap();
     let error = refused.expect_err("the open is refused while no image can be written");
     let named = temps.display().to_string();

@@ -123,7 +123,7 @@ in its `restart_required` record.
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_events_queue_bytes` | Records that wait for the event journal's file, while it is slow or refuses them, before it lacks the next ones and counts them. Not used at `mqttiumd_event_level audit`, where none waits | 1,048,576 bytes | 65,536 to 16,777,216 bytes, and `mqttiumd_events_max_bytes` at most | Raising keeps more records through a longer stall or a longer time without room, for up to twice as much memory while they wait; lowering loses some sooner |
-| `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the two segments may together reach four times the value, and the image comes on top) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
+| `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint writes what changed into the database and the log starts again | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while a checkpoint is written, the two segments may together reach four times the value, and what it writes comes on top, about the size of the database at most) and a longer start-up replay; lowering bounds both, at the cost of more frequent checkpoints |
 | `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_clock_timeout` | How long the machine has been up when the start waits no more for the civil clock to be set, after a restart of the machine and only if the store's last anchor knew that clock ([the broker's time](#the-brokers-time-record-0030)) | 60 s | 0 to 600 s; 0 never waits | Raising gives a slow network the time to set the clock of a machine without a battery; lowering opens the broker sooner, and a stop may then not be counted |
 | `mqttiumd_clock_trusted` | Says that the civil clock of this host is right when the broker starts: a stop is then counted, and the start does not wait ([the broker's time](#the-brokers-time-record-0030)) | `false` | `true` or `false` | `true` is for a host without a hardware clock whose time is set by something else than systemd-timesyncd, and for a container on such a host, or where `session_clock_stop_not_counted` comes at each start. If that clock is wrong all the same, sessions and messages may expire early, by its error |
@@ -443,12 +443,12 @@ bytes for 800 receivers counts 768,336: that machine keeps 206 of them, and
 71 at the default number. A new one past that is refused, 0x97 at QoS 1 or 2
 in MQTT 5; in MQTT 3.1.1 its connection is closed without an acknowledgement.
 
-In the `log` mode, what an image of the store takes while it is written is not
-in the limit: until then the messages that end keep their memory, and the rows
-that change are copied. That is at most as much again as the state took when
-it began, and about 60 bytes a message for the thread that writes it. On a
+In the `log` mode, what a checkpoint takes while it is written is not in the
+limit: until then the messages that end keep their memory, and the rows that
+change are copied. That is at most as much again as the state took when it
+began, and about 60 bytes a message for the thread that writes it. On a
 machine of 512 MiB, write `mqttiumd_stored_messages_limit 17%` in this mode, 12%
-with a TLS listener, so that an image leaves the system enough.
+with a TLS listener, so that a checkpoint leaves the system enough.
 
 **A store under other limits.** The limits belong to the run, not to the store.
 The same or higher ones never refuse a start. An amount lower than at the last
@@ -1895,12 +1895,15 @@ systemd waits 90 s for a start and for a stop unless `TimeoutStartSec` and
 the broker a fixed time after its signal, 10 s for Docker and 30 s for
 Kubernetes: raise it (`--stop-timeout`, `terminationGracePeriodSeconds`) above
 the time a stop takes with your clients and your store. In `volatile` mode that
-time must cover one whole image of the store, and in `log` mode two: the one
-under way at the signal is finished, and another follows if anything was
-committed since. The journal of a stop shows how long it took: from the
-`shutdown_step` before the image's record (`log_checkpoint_saved` or
-`volatile_snapshot_saved`, with `forced` true) to that record. A broker killed
-before its end is found in `durable` and `log` modes as after any loss of the
+time must cover one whole image of the store. In `log` mode it must cover two
+checkpoints: the one under way at the signal is finished, and another follows
+if anything was committed since. A checkpoint writes what changed since the
+last one, or a whole image where that is less or where another program is
+reading the database. A program that opens the database during a checkpoint
+finds it locked until the end: give it a `busy_timeout`. The journal of a stop
+shows how long it took: from the `shutdown_step` before the image's record
+(`log_checkpoint_saved` or `volatile_snapshot_saved`, with `forced` true) to
+that record. A broker killed before its end is found in `durable` and `log` modes as after any loss of the
 process; in `volatile` mode everything since the last whole snapshot is lost. A
 periodic snapshot under way at the signal is given up and none starts after it,
 since the last one holds all of it: a broker killed during the last one goes
@@ -1909,16 +1912,16 @@ back to the snapshot before both.
 **Changing the storage mode.** A start in another mode finds what a start in
 the same mode would find, after a clean stop and after a kill. After a kill in
 `log` mode, a start in `durable` mode or in `volatile` mode with snapshots
-first writes a whole image of the store, or two if one was being written: it
-takes that time once, and the memory that `log` mode takes for this store. The
+first writes into the database what the log holds: it takes that time once, and
+the memory that `log` mode takes for this store. The
 journal then has `log_checkpoint_saved` with `forced` true. A stop asked for
-meanwhile waits for the image. What a killed run left in a log that `log` mode
+meanwhile waits for that. What a killed run left in a log that `log` mode
 refuses, damaged or of another store, refuses the start in these modes too, and
 the log is kept. A start in these modes while a broker in `log` mode is still
 ending may be refused with `store_log_not_in_image`: start again. `volatile`
 mode without snapshots reads no store.
 
-`mqttiumd policy plan` and `apply` do not write that image. They refuse a
+`mqttiumd policy plan` and `apply` do not write it. They refuse a
 store that a killed `log` mode left, with `store_log_not_in_image`: start the
 broker on it once and stop it, then run them again.
 
@@ -2125,14 +2128,14 @@ files, each at the `ops` level and once per occurrence
 | Event | Details | Meaning and recovery |
 | - | - | - |
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
-| `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
+| `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until it is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one checkpoint (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
 | `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it; or, with `cause: InvalidData`, a state that no start would accept, a defect of the broker with which every attempt fails, while the files keep every acknowledged write): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
 | `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop, or that of a start in another mode after a kill in `log` mode) |
+| `log_store_leftovers` | `images: <count>`, `cleanup: operator` | at start, files `<db>.snapshot.<pid>.<seq>.tmp` beside the database look like checkpoint images an earlier binary left after a crash. They are kept, as is any `-journal` beside them, since a backup can look the same: remove them yourself once you know they are not yours |
 
 The checkpoint of a clean stop that fails is reported as
 `log_checkpoint_failed` with its `cause` and `forced: true`, and the stop
 reports the failure.
-| `log_store_leftovers` | `images: <count>`, `cleanup: operator` | at start, files `<db>.snapshot.<pid>.<seq>.tmp` beside the database look like checkpoint images an earlier binary left after a crash. They are kept, as is any `-journal` beside them, since a backup can look the same: remove them yourself once you know they are not yours |
 
 A `log` store keeps its temporary files in a directory beside the
 database, `<db>.mqttiumd-tmp`, mode `0o700`, marked by a file `owner`. Two
@@ -2158,7 +2161,7 @@ every 50 ms, the message-expiry pages and the session-clock checkpoint
 every 100 ms, until the store accepts them. Those causes are:
 
 - in `--storage-mode log`, the second segment at its cap while the
-  checkpoint image is still being written, or is retried after a failure
+  checkpoint is still being written, or is retried after a failure
   (which has its own records, above);
 - in `--storage-mode log`, a full disk, when the part of the record already
   written was cut off the log again;
@@ -2186,10 +2189,10 @@ once the purge has ended by itself. A clock checkpoint deferred long enough
 is reported late (`session_clock_degraded`), as any late one. A
 message-expiry page that waits leaves no record of its own.
 
-A broker restarted while its second segment is at its cap and the image
-still cannot be written (the file system of `<db>.mqttiumd-tmp` full)
-does not start: the open's recovery must write that image first. The
-error names that directory; both segments are kept, and the next start
+A broker restarted while its second segment is at its cap and the checkpoint
+still cannot be written (the file system of `<db>` full)
+does not start: the open's recovery must write that checkpoint first. The
+error names `<db>.mqttiumd-tmp`, on the same file system; both segments are kept, and the next start
 after space is freed recovers every acknowledged write.
 
 ### A damaged store

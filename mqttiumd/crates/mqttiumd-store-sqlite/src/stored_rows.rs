@@ -45,7 +45,7 @@ pub(crate) trait ReadPayload: Clone {
 }
 
 impl ReadPayload for PayloadRecord {
-    const SELECT: &'static str = "SELECT id, refs, bytes FROM payloads ORDER BY number";
+    const SELECT: &'static str = "SELECT id, refs, bytes, number FROM payloads ORDER BY number";
 
     fn given(contents: &Contents) -> (u64, u64) {
         (contents.bytes, contents.longest)
@@ -124,11 +124,11 @@ impl<'c> StoredRows<'c> {
 
     fn payloads_as<P: ReadPayload>(
         &self,
-        mut write: impl FnMut(PayloadId, &P) -> Written,
+        mut write: impl FnMut(u64, PayloadId, &P) -> Written,
     ) -> Written {
         self.each(P::SELECT, |row| {
             let (id, record) = payload(row, self.budget)?;
-            write(id, &record)
+            write(content_number(row.get(3)?)?, id, &record)
         })
     }
 
@@ -148,7 +148,7 @@ impl<'c> StoredRows<'c> {
         })?;
         self.operations(|_, _| Ok(()))?;
         self.fences(|_| Ok(()))?;
-        self.publications(|_, _| Ok(()))?;
+        self.publications(|_, _, _| Ok(()))?;
         self.obligations(|_, _| Ok(()))?;
         self.outbound(|_, _| Ok(()))?;
         self.inbound(|_, _, _| Ok(()))?;
@@ -209,11 +209,11 @@ impl<'c> StoredRows<'c> {
             state.fences.insert(id);
             Ok(())
         })?;
-        self.publications(|id, row| {
+        self.publications(|id, row, _| {
             state.publications.insert(id, row.clone());
             Ok(())
         })?;
-        self.payloads_as(|id, row: &P| {
+        self.payloads_as(|_, id, row: &P| {
             if state.payloads.insert(id, row.clone()).is_some() {
                 return Err(Fault::Corrupt.into());
             }
@@ -322,13 +322,14 @@ impl StateRows for StoredRows<'_> {
 
     fn publications(
         &self,
-        mut write: impl FnMut(PublicationId, &PublicationRecord) -> Written,
+        mut write: impl FnMut(PublicationId, &PublicationRecord, Option<u64>) -> Written,
     ) -> Written {
         let sql = "SELECT id, operation, source, topic, qos, retain, payload, retained_version, \
-                   expiry_from, expiry_interval, properties FROM publications ORDER BY id";
+                   expiry_from, expiry_interval, properties, content FROM publications ORDER BY id";
         self.each(sql, |row| {
             let (id, record) = publication(row, self.budget)?;
-            write(id, &record)
+            let content = row.get::<_, Option<i64>>(11)?.map(content_number);
+            write(id, &record, content.transpose()?)
         })
     }
 
@@ -336,7 +337,7 @@ impl StateRows for StoredRows<'_> {
         retained::each(self.conn, |topic, entry| write(topic, &entry.record()))
     }
 
-    fn payloads(&self, write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written {
+    fn payloads(&self, write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written) -> Written {
         self.payloads_as(write)
     }
 
@@ -411,6 +412,11 @@ fn optional_publication_id(row: &Row<'_>, index: usize) -> Result<Option<Publica
 
 fn payload_id(row: &Row<'_>, index: usize) -> Result<PayloadId, Fault> {
     PayloadId::from_be_slice(reader::borrow_blob(row, index, 32)?).map_err(|_| Fault::Corrupt)
+}
+
+/// The number SQLite has for a content.
+fn content_number(number: i64) -> Result<u64, Fault> {
+    u64::try_from(number).map_err(|_| Fault::Corrupt)
 }
 
 fn number(row: &Row<'_>, index: usize) -> Result<u64, Fault> {

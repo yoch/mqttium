@@ -8785,7 +8785,8 @@ mod tests {
             .checkpoint_session_clock(None, clock_reading(1))
             .unwrap();
         log.set_store_hook(Some(Box::new(move |point| {
-            if point == StorePoint::ImageWritten && failing.load(Ordering::SeqCst) {
+            let written = matches!(point, StorePoint::ChangesDue | StorePoint::ImageWritten);
+            if written && failing.load(Ordering::SeqCst) {
                 Err(std::io::Error::other("injected image failure"))
             } else {
                 Ok(())
@@ -9069,6 +9070,9 @@ mod tests {
         // The image is written in the store's temporary directory.
         let scanned = dir.join("store.sqlite.mqttiumd-tmp");
         log.set_store_hook(Some(Box::new(move |point| {
+            if point == StorePoint::ChangesDue {
+                return Err(std::io::Error::other("an image"));
+            }
             if point == StorePoint::CheckpointRenaming {
                 for entry in std::fs::read_dir(&scanned)? {
                     let entry = entry?;

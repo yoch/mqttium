@@ -1,8 +1,9 @@
 //! The shared state against the state a copy gives at the same instant.
 
 use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{PayloadBytes, References};
@@ -17,10 +18,13 @@ use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
+use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{MAX_SESSION_OWNER_BYTES, SessionDetachment, SessionExpiry};
 use mqttiumd_contract::will::WillState;
-use mqttiumd_lab::store::{conformance, ownership_conformance, retained_conformance};
+use mqttiumd_lab::store::{
+    conformance, ownership_conformance, replay_conformance, retained_conformance,
+};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, DurableState, DurableStore,
     ExpiryCursor, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase,
@@ -28,7 +32,9 @@ use mqttiumd_store_api::{
     RecoveryRefused, Resolved, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
     WorkPage, will_content,
 };
-use mqttiumd_store_sqlite::{SqliteStore, StoredState, acquire_writer_lock, save_state_atomic};
+use mqttiumd_store_sqlite::{
+    SqliteStore, StateFile, StoredState, WriterLease, acquire_writer_lock, save_state_atomic,
+};
 
 use super::*;
 use crate::tables::{VRecipe, VSession};
@@ -44,6 +50,7 @@ fn note<K: Ord + Debug, V>(table: &mut BTreeMap<K, V>, key: K, row: V) -> Writte
 
 /// The rows as the writer of an image receives them.
 fn state(view: &StateView) -> DurableState {
+    let view = view.all();
     let meta = view.meta();
     let mut state = DurableState {
         ledger: meta.ledger,
@@ -81,9 +88,12 @@ fn state(view: &StateView) -> DurableState {
             Ok(())
         }),
         view.receipt_frontiers(|row| note(&mut s.receipt_frontiers, row.origin, *row)),
-        view.publications(|id, row| note(&mut s.publications, id, row.clone())),
+        view.publications(|id, row, _| note(&mut s.publications, id, row.clone())),
         view.retained(|topic, row| note(&mut s.retained, topic.to_vec(), row.clone())),
-        view.payloads(|id, row| note(&mut s.payloads, id, row.clone())),
+        view.payloads(|_, id, row| {
+            assert_eq!(s.payloads.insert(id, row.clone()), None);
+            Ok(())
+        }),
         view.obligations(|id, row| note(&mut s.obligations, id, *row)),
         view.replay_streams(|session, filter, row| {
             note(
@@ -106,17 +116,33 @@ fn state(view: &StateView) -> DurableState {
 
 /// A store whose state is shared before each command. The last four views
 /// are read again before the next one: each must hold what a copy did at
-/// its instant, whatever the commands since have changed.
+/// its instant, whatever the commands since have changed. A file that takes
+/// only what changed, after one command or several, holds the state too.
 struct Imaged {
     store: VolatileStore,
     views: Vec<(StateView, DurableState)>,
+    path: PathBuf,
+    lease: WriterLease,
+    commands: usize,
 }
 
 impl Imaged {
     fn create(incarnation: StoreIncarnation, limits: Limits) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("mqttiumd-changes-{}-{number}", std::process::id());
+        let path = std::env::temp_dir().join(name).join("store.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut store = VolatileStore::create(incarnation, limits);
+        store.follow_file().expect("an empty file");
+        let lease = acquire_writer_lock(&path).unwrap();
+        save_state_atomic(&path, &store.share_for_file().all(), None, &lease).unwrap();
         Self {
-            store: VolatileStore::create(incarnation, limits),
+            store,
             views: Vec::new(),
+            path,
+            lease,
+            commands: 0,
         }
     }
 
@@ -127,8 +153,23 @@ impl Imaged {
         }
     }
 
+    fn write_file(&mut self) {
+        let state = &self.store.share_for_file();
+        let mut file = StateFile::open(&self.path, None, &self.lease).unwrap();
+        let lacking = true;
+        let written = file.write(&Rows { state, lacking }).unwrap();
+        written.commit().unwrap();
+        drop(file);
+        let held = SqliteStore::inspect(&self.path);
+        assert_eq!(held, self.store.snapshot());
+    }
+
     fn change(&mut self) -> &mut VolatileStore {
         self.read_views();
+        self.commands += 1;
+        if matches!(self.commands % 12, 0 | 1 | 2 | 4 | 7) {
+            self.write_file();
+        }
         if self.views.len() == 4 {
             self.views.remove(1);
         }
@@ -142,6 +183,8 @@ impl Drop for Imaged {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             self.read_views();
+            self.write_file();
+            std::fs::remove_dir_all(self.path.parent().unwrap()).unwrap();
         }
     }
 }
@@ -279,6 +322,18 @@ fn a_shared_state_stays_that_of_its_instant_under_every_command() {
     retained_conformance::expiry::all(&Imaged::create);
 }
 
+/// The same of the replays under way, which come in pages.
+#[test]
+fn a_file_follows_the_replays_under_way() {
+    let paged = |incarnation, limits| {
+        let mut imaged = Imaged::create(incarnation, limits);
+        imaged.store.set_inline_replays(InlineBounds::FORMAT);
+        imaged
+    };
+    replay_conformance::a_replay_asked_for_again_without_a_topic_ends(&paged);
+    replay_conformance::the_end_of_a_session_ends_its_replays(&paged);
+}
+
 /// A state with one row of each kind, whose image opens, and the identities
 /// of those that the damages change.
 struct Furnished {
@@ -320,8 +375,9 @@ fn furnished() -> Furnished {
         packet_id: OutboundPacketId::new(1).unwrap(),
         claim: will,
     };
-    store.obligations.set_claim(claimed, outbound);
+    store.obligations.unwritten().set_claim(claimed, outbound);
     let inline = conformance::publication_id(epoch, 3);
+    store.revision += 1;
     store.inline_live.insert(
         inline,
         InlineLive {
@@ -343,10 +399,15 @@ fn furnished() -> Furnished {
     );
     let retained = conformance::publication_id(epoch, 2);
     for index in 0..2 {
-        store.obligations.remove(&copy(2, index));
+        store.obligations.unwritten().remove(&copy(2, index));
     }
-    store.publications.get_mut(&retained).unwrap().retain = true;
-    store.retained.insert(
+    store
+        .publications
+        .unwritten()
+        .get_mut(&retained)
+        .unwrap()
+        .retain = true;
+    store.retained.unwritten().insert(
         conformance::TOPIC,
         RetainedRecord {
             publication: retained,
@@ -359,9 +420,11 @@ fn furnished() -> Furnished {
         cutoff_rev: Revision::new(store.revision),
         after_topic: Some(conformance::TOPIC.to_vec()),
     };
-    (store.streams).insert(target, bytes(conformance::TOPIC), replay);
-    store.sessions.set_opened_by(owner, Some(will));
-    store.wills.insert(WillIntent {
+    (store.streams)
+        .unwritten()
+        .insert(target, bytes(conformance::TOPIC), replay);
+    store.sessions.unwritten().set_opened_by(owner, Some(will));
+    store.wills.unwritten().insert(WillIntent {
         id: will,
         session: owner,
         client_id: store.sessions.get(&owner).unwrap().client_id.clone(),
@@ -389,11 +452,11 @@ fn bytes(bytes: &[u8]) -> SharedBytes {
 
 impl Furnished {
     fn copy(&mut self, id: DeliveryId) -> &mut ObligationRecord {
-        self.store.obligations.get_mut(&id).unwrap()
+        self.store.obligations.unwritten().get_mut(&id).unwrap()
     }
 
     fn change_claim(&mut self, change: impl FnOnce(&mut OutboundRecord)) {
-        let held = &mut self.store.obligations;
+        let held = self.store.obligations.unwritten();
         let (record, claim) = held.remove(&self.claimed).unwrap();
         let mut claim = claim.unwrap();
         change(&mut claim);
@@ -402,28 +465,36 @@ impl Furnished {
     }
 
     fn message(&mut self, id: PublicationId) -> &mut VPublication {
-        self.store.publications.get_mut(&id).unwrap()
+        self.store.publications.unwritten().get_mut(&id).unwrap()
     }
 
     fn payload(&mut self, id: PublicationId) -> &mut VPayload {
         let payload = self.message(id).payload(id);
-        self.store.payloads.get_mut(&payload).unwrap()
+        self.store.payloads.unwritten().get_mut(&payload).unwrap()
     }
 
     fn session(&mut self, id: SessionId) -> &mut VSession {
-        self.store.sessions.get_mut(&id).unwrap()
+        self.store.sessions.unwritten().get_mut(&id).unwrap()
     }
 
     fn change_kept(&mut self, change: impl FnOnce(&mut RetainedRecord)) {
-        let mut kept = self.store.retained.remove(conformance::TOPIC).unwrap();
+        let mut kept = self
+            .store
+            .retained
+            .unwritten()
+            .remove(conformance::TOPIC)
+            .unwrap();
         change(&mut kept);
-        self.store.retained.insert(conformance::TOPIC, kept);
+        self.store
+            .retained
+            .unwritten()
+            .insert(conformance::TOPIC, kept);
     }
 
     fn change_will(&mut self, change: impl FnOnce(&mut WillIntent)) {
-        let mut will = self.store.wills.remove(self.will).unwrap();
+        let mut will = self.store.wills.unwritten().remove(self.will).unwrap();
         change(&mut will);
-        self.store.wills.insert(will);
+        self.store.wills.unwritten().insert(will);
     }
 
     /// The accounts of what is stored now: a damage is refused for itself.
@@ -480,7 +551,7 @@ impl Furnished {
 /// if the tables of the file refuse a row: there is no image to open.
 fn opens(view: &StateView, path: &Path) -> Option<Result<(), ReadError>> {
     let lease = acquire_writer_lock(path).unwrap();
-    let written = save_state_atomic(path, view, None, &lease);
+    let written = save_state_atomic(path, &view.all(), None, &lease);
     drop(lease);
     written.is_ok().then(|| opening(view, path))
 }
@@ -491,7 +562,7 @@ fn opening(view: &StateView, path: &Path) -> Result<(), ReadError> {
         .map_err(|error| error.read_error());
     // A start of the durable store keeps none of these rows, and refuses the same.
     let durable =
-        SqliteStore::open_under(path, view.meta().limits, None).map_err(|error| error.read_error());
+        SqliteStore::open_under(path, view.meta.limits, None).map_err(|error| error.read_error());
     assert_eq!(durable.err(), read.as_ref().err().copied(), "{path:?}");
     let store = read?;
     let mut cursor = None;
@@ -510,12 +581,15 @@ type Damage = fn(&mut Furnished);
 /// What an opening refuses, one damage each.
 const REFUSED: &[(&str, Damage)] = &[
     ("a copy of no message", |f| {
-        f.store.publications.remove(&f.claimed.publication);
+        f.store
+            .publications
+            .unwritten()
+            .remove(&f.claimed.publication);
     }),
     ("a copy of a message without its payload", |f| {
         let id = f.claimed.publication;
         let payload = f.message(id).payload(id);
-        f.store.payloads.remove(&payload);
+        f.store.payloads.unwritten().remove(&payload);
     }),
     ("a retained copy of a message that is not", |f| {
         f.copy(f.waiting).retain = true;
@@ -542,8 +616,11 @@ const REFUSED: &[(&str, Damage)] = &[
         f.copy(f.claimed).phase = ObligationPhase::AwaitPubcomp;
     }),
     ("a claim of no copy", |f| {
-        let (_, claim) = f.store.obligations.remove(&f.claimed).unwrap();
-        f.store.obligations.set_claim(f.claimed, claim.unwrap());
+        let (_, claim) = f.store.obligations.unwritten().remove(&f.claimed).unwrap();
+        f.store
+            .obligations
+            .unwritten()
+            .set_claim(f.claimed, claim.unwrap());
     }),
     ("a claim of a copy of QoS 0", |f| {
         f.copy(f.claimed).qos = Qos::AtMostOnce;
@@ -587,7 +664,10 @@ const REFUSED: &[(&str, Damage)] = &[
     }),
     ("a session opened by a run to come", |f| {
         let to_come = f.to_come();
-        f.store.sessions.set_opened_by(f.target, Some(to_come));
+        f.store
+            .sessions
+            .unwritten()
+            .set_opened_by(f.target, Some(to_come));
     }),
     ("a session of a client identifier too long", |f| {
         f.session(f.target).client_id = bytes(&vec![b'c'; MAX_CLIENT_ID_BYTES + 1]);
@@ -599,14 +679,19 @@ const REFUSED: &[(&str, Damage)] = &[
         f.session(f.target).owner = Some(bytes(&[b'o'; MAX_SESSION_OWNER_BYTES + 1]));
     }),
     ("a route to a session that ended", |f| {
-        let targets = f.store.routes.get_mut(conformance::TOPIC).unwrap();
+        let targets = f
+            .store
+            .routes
+            .unwritten()
+            .get_mut(conformance::TOPIC)
+            .unwrap();
         let mut target = *targets.iter().next().unwrap();
         target.session = SessionId::new(77);
         targets.push(target);
     }),
     ("a route of no filter", |f| {
         let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
-        f.store.routes.insert(bytes(b"a/#/b"), targets);
+        f.store.routes.unwritten().insert(bytes(b"a/#/b"), targets);
     }),
     ("a message of no topic name", |f| {
         f.message(f.claimed.publication).topic = bytes(b"a/+");
@@ -618,29 +703,36 @@ const REFUSED: &[(&str, Damage)] = &[
         f.set_expiry();
     }),
     ("a replay that outlives its subscription", |f| {
-        f.store.routes.remove(conformance::TOPIC);
+        f.store.routes.unwritten().remove(conformance::TOPIC);
     }),
     ("a replay that started after this state", |f| {
         let to_come = Revision::new(f.store.revision + 1);
-        (f.store.streams).start(f.target, &bytes(conformance::TOPIC), to_come);
+        (f.store.streams)
+            .unwritten()
+            .start(f.target, &bytes(conformance::TOPIC), to_come);
     }),
     ("a replay that has gone on before an older one ended", |f| {
         let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
-        f.store.routes.insert(bytes(b"later/#"), targets);
+        f.store
+            .routes
+            .unwritten()
+            .insert(bytes(b"later/#"), targets);
         f.store.revision += 1;
         let replay = ReplayStreamRecord {
             cutoff_rev: Revision::new(f.store.revision),
             after_topic: Some(b"later/1".to_vec()),
         };
-        (f.store.streams).insert(f.target, bytes(b"later/#"), replay);
+        (f.store.streams)
+            .unwritten()
+            .insert(f.target, bytes(b"later/#"), replay);
     }),
     ("a retained message that is not stored", |f| {
-        f.store.publications.remove(&f.retained);
+        f.store.publications.unwritten().remove(&f.retained);
     }),
     ("a retained message without its payload", |f| {
         let id = f.retained;
         let payload = f.message(id).payload(id);
-        f.store.payloads.remove(&payload);
+        f.store.payloads.unwritten().remove(&payload);
     }),
     ("a retained message of an empty payload", |f| {
         f.payload(f.retained).bytes = bytes(b"");
@@ -665,13 +757,18 @@ const REFUSED: &[(&str, Damage)] = &[
         f.change_kept(|kept| kept.producer_owner = Some(vec![0xff]));
     }),
     ("an armed Will of a session that ended", |f| {
-        f.store.sessions.remove(&f.owner);
-        f.store.obligations.remove(&f.waiting);
+        f.store.sessions.unwritten().remove(&f.owner);
+        f.store.obligations.unwritten().remove(&f.waiting);
         let topic = conformance::TOPIC;
-        f.store.routes.get_mut(topic).unwrap().remove(f.owner);
+        f.store
+            .routes
+            .unwritten()
+            .get_mut(topic)
+            .unwrap()
+            .remove(f.owner);
     }),
     ("an armed Will of an earlier connection", |f| {
-        f.store.sessions.set_opened_by(f.owner, None);
+        f.store.sessions.unwritten().set_opened_by(f.owner, None);
     }),
     ("an armed Will of another client", |f| {
         f.change_will(|will| will.client_id = bytes(b"another"));
@@ -712,7 +809,7 @@ const REFUSED: &[(&str, Damage)] = &[
             let seq = 100 + seq;
             let open =
                 ownership_conformance::open_command(epoch, seq, b"c", None, None, true, None);
-            f.store.operations.insert(
+            f.store.operations.unwritten().insert(
                 conformance::operation_id(epoch, seq),
                 VOperation {
                     canonical_len: u32::try_from(open.recipe.canonical_len()).unwrap(),
@@ -738,7 +835,7 @@ const ACCEPTED: &[(&str, Damage)] = &[
         f.set_expiry();
     }),
     ("a message that nothing holds", |f| {
-        f.store.retained.remove(conformance::TOPIC);
+        f.store.retained.unwritten().remove(conformance::TOPIC);
     }),
 ];
 

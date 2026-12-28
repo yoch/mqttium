@@ -139,6 +139,13 @@ impl Streams {
         row.own_bytes()
     }
 
+    /// The filters whose replay to `session` is under way.
+    pub(crate) fn filters_of(&self, session: SessionId) -> Vec<SharedBytes> {
+        let all = (session, Revision::new(0))..=(session, Revision::new(u64::MAX));
+        let filters = self.served.range(all).flat_map(|(_, filters)| filters);
+        filters.cloned().collect()
+    }
+
     /// Every replay of `session` ends: what they took of the memory of the
     /// messages.
     pub(crate) fn stop_all(&mut self, session: SessionId) -> u64 {
@@ -471,10 +478,13 @@ impl VolatileStore {
         order_rev: Revision,
     ) {
         for (id, copy, qos) in copies.rows {
-            let payload = self.payloads.get_mut(&copy.payload(id));
+            let payloads = self.payloads.unwritten();
+            let payload = payloads.get_mut(&copy.payload(id));
             let payload = payload.expect("preflighted payload");
             payload.references += 1;
             payload.publications += 1;
+            let number = payload.number;
+            self.payloads.touch(&number);
             self.insert_publication(id, copy);
             let delivery = DeliveryId {
                 publication: id,
@@ -489,11 +499,23 @@ impl VolatileStore {
                 phase: ObligationPhase::Pending,
                 order_rev,
             };
-            self.obligations.insert(delivery, obligation);
+            self.obligations
+                .change(&delivery)
+                .insert(delivery, obligation);
             self.obligations_by_target
                 .get_or_insert_default(session)
                 .insert(obligation.place(delivery));
         }
+    }
+
+    /// The replay of `filter` to `session` ends, if one is under way: what it
+    /// took of the memory of the messages.
+    pub(crate) fn stop_replay(&mut self, session: SessionId, filter: &SharedBytes) -> u64 {
+        if self.streams.len() == 0 {
+            return 0;
+        }
+        let row = (session, filter.clone());
+        self.streams.change(&row).stop(session, filter)
     }
 
     /// Whether a replay may be served to `session`.
@@ -557,9 +579,10 @@ impl VolatileStore {
         for (change, owed) in changes.iter().zip(owed) {
             if owed.is_some() && in_pages {
                 let filter = text_of(&self.routes, change.topic.as_slice());
-                self.streams.start(update.session, &filter, revision);
+                let row = (update.session, filter);
+                self.streams.change(&row).start(row.0, &row.1, revision);
             } else if owed.is_some() || change.granted.is_none() {
-                self.streams.stop(update.session, &change.topic);
+                self.stop_replay(update.session, &change.topic);
             }
         }
         self.accounts = accounts;
@@ -608,7 +631,8 @@ impl VolatileStore {
             replayed: copies.above_qos0,
             exhausted: after.is_none(),
         };
-        self.streams.go_on(command.session, &command.filter, after);
+        let row = (command.session, command.filter.clone());
+        self.streams.change(&row).go_on(row.0, &row.1, after);
         self.queue(copies, session, command.expected_cutoff_rev);
         Ok(facts)
     }

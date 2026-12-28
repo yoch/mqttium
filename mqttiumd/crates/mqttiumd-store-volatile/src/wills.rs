@@ -62,12 +62,10 @@ impl Wills {
         }
     }
 
-    /// No client is connected any more.
-    pub(crate) fn set_all_pending(&mut self) {
+    /// The Wills of the clients that are connected.
+    pub(crate) fn armed(&self) -> Vec<OperationId> {
         let armed = self.rows.keys().filter(|id| !self.pending.contains(id));
-        for id in armed.copied().collect::<Vec<_>>() {
-            self.set_pending(id);
-        }
+        armed.copied().collect()
     }
 
     pub(crate) fn remove(&mut self, id: OperationId) -> Option<WillIntent> {
@@ -138,7 +136,7 @@ mod tests {
             let ids: Vec<_> = wills.rows().keys().copied().collect();
             let id = ids[next(ids.len() as u64) as usize];
             match next(40) {
-                0 => wills.set_all_pending(),
+                0 => (wills.armed().into_iter()).for_each(|will| wills.set_pending(will)),
                 1..=12 => wills.set_pending(id),
                 13..=24 => {
                     assert_eq!(wills.remove(id).map(|removed| removed.id), Some(id));

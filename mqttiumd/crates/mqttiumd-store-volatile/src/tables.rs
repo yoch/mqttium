@@ -378,6 +378,10 @@ pub(crate) struct SessionsView {
 }
 
 impl SessionsView {
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
     /// The place of each session, for [`rows`](Self::rows): the index of the
     /// table is not shared.
     pub(crate) fn places(&self) -> SegmentedMap<SessionId, u32> {

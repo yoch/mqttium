@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod changes;
 #[cfg(test)]
 mod filter_text;
 mod image;
@@ -79,6 +80,7 @@ use mqttiumd_store_sqlite::StateRows;
 pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolicy};
 pub use snapshot::VolatileHandle;
 
+use changes::Noted;
 use message::{Names, VPayload, VPublication};
 use obligations::Obligations;
 use order::{Deliveries, PublicationOrder};
@@ -142,6 +144,7 @@ impl InlineLive {
 
     pub(crate) fn payload_row(&self) -> VPayload {
         VPayload {
+            number: self.order_rev.get(),
             bytes: self.payload.clone(),
             references: 1,
             publications: 1,
@@ -271,25 +274,31 @@ pub struct VolatileStore {
     pub(crate) ledger: EpochLedger,
     pub(crate) collected_through: RunEpoch,
     pub(crate) revision: u64,
+    /// The revision of the state in the file, for a store that has one.
+    written: u64,
     pub(crate) limits: Limits,
     pub(crate) accounts: Accounts,
     pub(crate) next_session: SessionId,
     pub(crate) session_clock: Option<SessionClockAnchor>,
     pub(crate) route_revision: Revision,
-    pub(crate) sessions: SessionTable,
-    pub(crate) routes: OrderedMap<SharedBytes, RouteTargets>,
-    pub(crate) operations: OriginOpTable<VOperation>,
-    pub(crate) fences: OrderedMap<OperationId, ()>,
+    pub(crate) sessions: Noted<SessionTable, SessionId>,
+    pub(crate) routes: Noted<OrderedMap<SharedBytes, RouteTargets>, SharedBytes>,
+    pub(crate) operations: Noted<OriginOpTable<VOperation>, OperationId>,
+    pub(crate) fences: Noted<OrderedMap<OperationId, ()>, OperationId>,
     pub(crate) receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
     pub(crate) hot_frontier: Option<(ReceiptOrigin, ReceiptClosure)>,
     /// By topic; each shares its text with the message it names.
-    pub(crate) retained: RetainedTrie<RetainedRecord>,
-    pub(crate) streams: Streams,
-    pub(crate) wills: Wills,
-    pub(crate) publications: ScopedSharedMap<PublicationId, VPublication>,
-    pub(crate) payloads: ScopedSharedMap<PayloadId, VPayload>,
-    pub(crate) obligations: Obligations,
-    pub(crate) inbound: OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
+    pub(crate) retained: Noted<RetainedTrie<RetainedRecord>, SharedBytes>,
+    pub(crate) streams: Noted<Streams, (SessionId, SharedBytes)>,
+    pub(crate) wills: Noted<Wills, OperationId>,
+    pub(crate) publications: Noted<ScopedSharedMap<PublicationId, VPublication>, PublicationId>,
+    /// Noted by the number of each content in the file.
+    pub(crate) payloads: Noted<ScopedSharedMap<PayloadId, VPayload>, u64>,
+    pub(crate) obligations: Noted<Obligations, DeliveryId>,
+    pub(crate) inbound: Noted<
+        OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
+        (SessionId, InboundPacketId),
+    >,
     /// Live one-to-one QoS 1 inline claims, by publication (`InlineLive`).
     pub(crate) inline_live: ScopedSharedMap<PublicationId, InlineLive>,
     // Maintained secondary indices for O(1)/O(log N) operations:
@@ -479,7 +488,7 @@ impl VolatileStore {
             self.expiring_publications += 1;
         }
         self.publication_order.insert(id);
-        if let Some(prev) = self.publications.insert(id, publication)
+        if let Some(prev) = self.publications.change(&id).insert(id, publication)
             && prev.expiry.is_some()
         {
             self.expiring_publications = self.expiring_publications.saturating_sub(1);
@@ -489,7 +498,7 @@ impl VolatileStore {
     /// The publication leaves, and the account with it.
     #[inline]
     fn remove_publication(&mut self, id: &PublicationId) -> Option<VPublication> {
-        let removed = self.publications.remove(id)?;
+        let removed = self.publications.change(id).remove(id)?;
         self.accounts.publication_bytes -= removed.own_bytes();
         self.publication_order.remove(*id);
         if removed.expiry.is_some() {
@@ -528,11 +537,14 @@ impl VolatileStore {
             index: 0,
         };
         self.publication_order.insert(publication);
-        self.publications
-            .insert(publication, row.publication(publication));
-        self.obligations.insert(delivery, row.obligation());
-        self.obligations.set_claim(delivery, row.outbound());
-        self.payloads.insert(row.payload_id, row.payload_row());
+        // The same rows, kept elsewhere: nothing changes for the file.
+        let publications = self.publications.unwritten();
+        publications.insert(publication, row.publication(publication));
+        let obligations = self.obligations.unwritten();
+        obligations.insert(delivery, row.obligation());
+        obligations.set_claim(delivery, row.outbound());
+        let payloads = self.payloads.unwritten();
+        payloads.insert(row.payload_id, row.payload_row());
     }
 
     /// Moves every inline row to the general tables. Representation only:
@@ -638,24 +650,25 @@ impl VolatileStore {
             ledger: EpochLedger::fresh(incarnation),
             collected_through: RunEpoch::new(0),
             revision: 0,
+            written: 0,
             limits,
             accounts: Accounts::NONE,
             next_session: SessionId::new(1),
             session_clock: None,
             route_revision: Revision::new(0),
-            sessions: SessionTable::new(limits.max_sessions),
-            routes: OrderedMap::default(),
-            operations: OriginOpTable::new(),
-            fences: OrderedMap::default(),
+            sessions: SessionTable::new(limits.max_sessions).into(),
+            routes: OrderedMap::default().into(),
+            operations: OriginOpTable::new().into(),
+            fences: OrderedMap::default().into(),
             receipt_frontiers: BTreeMap::new(),
             hot_frontier: None,
-            retained: RetainedTrie::default(),
-            streams: Streams::default(),
-            wills: Wills::default(),
-            publications: ScopedSharedMap::new(),
-            payloads: ScopedSharedMap::new(),
-            obligations: Obligations::default(),
-            inbound: OrderedMap::default(),
+            retained: RetainedTrie::default().into(),
+            streams: Streams::default().into(),
+            wills: Wills::default().into(),
+            publications: ScopedSharedMap::new().into(),
+            payloads: ScopedSharedMap::new().into(),
+            obligations: Obligations::default().into(),
+            inbound: OrderedMap::default().into(),
             inline_live: ScopedSharedMap::new(),
             active_sessions: 0,
             active_by_client: BTreeMap::new(),
@@ -872,7 +885,7 @@ impl VolatileStore {
         let mut publication_order = PublicationOrder::default();
         let mut names_of_none: ScopedSeqMap<PayloadId, u32> = ScopedSeqMap::with_limit(rows);
         let mut expiring_publications = 0usize;
-        state.publications(|id, row| {
+        state.publications(|id, row, _| {
             let topic = SharedBytes::copy_from(&row.topic, row.topic.len())
                 .expect("in-memory topic fits its own length");
             *names_of_none.get_or_insert_default(row.payload) += 1;
@@ -896,10 +909,11 @@ impl VolatileStore {
             Ok(())
         })?;
         let mut payloads = ScopedSharedMap::new();
-        state.payloads(|id, row| {
+        state.payloads(|number, id, row| {
             payloads.insert(
                 id,
                 VPayload {
+                    number,
                     bytes: row.bytes.clone(),
                     references: row.references,
                     publications: names_of_none.remove(&id).unwrap_or(0),
@@ -970,24 +984,25 @@ impl VolatileStore {
             ledger: meta.ledger,
             collected_through: meta.collected_through,
             revision: meta.revision,
+            written: 0,
             limits: meta.limits,
             accounts: meta.accounts,
             next_session: meta.next_session,
             session_clock: meta.session_clock,
             route_revision: meta.route_revision,
-            sessions,
-            routes,
-            operations,
-            fences,
+            sessions: sessions.into(),
+            routes: routes.into(),
+            operations: operations.into(),
+            fences: fences.into(),
             receipt_frontiers,
             hot_frontier,
-            retained,
-            streams,
-            wills,
-            publications,
-            payloads,
-            obligations,
-            inbound,
+            retained: retained.into(),
+            streams: streams.into(),
+            wills: wills.into(),
+            publications: publications.into(),
+            payloads: payloads.into(),
+            obligations: obligations.into(),
+            inbound: inbound.into(),
             inline_live: ScopedSharedMap::new(),
             active_sessions,
             active_by_client,
@@ -1340,7 +1355,7 @@ impl VolatileStore {
         if let Some(bounds) = witness_bounds {
             self.record_witness(ReceiptOrigin::of(operation), bounds);
         }
-        self.operations.insert(
+        self.operations.change(&operation).insert(
             operation,
             VOperation {
                 recipe,
@@ -1355,7 +1370,8 @@ impl VolatileStore {
         // Read in place: a VOperation (160 bytes) is not moved out to be
         // dropped.
         let mut opening = None;
-        self.operations.discard_with(operation, |record| {
+        let operations = self.operations.change(operation);
+        operations.discard_with(operation, |record| {
             if record.recipe.is_open_will() {
                 opening = Some(record.canonical_len as usize);
             }
@@ -1432,7 +1448,7 @@ impl VolatileStore {
     #[inline]
     fn end_delivery_of_pub(&mut self, delivery: DeliveryId) -> bool {
         let id = delivery.publication;
-        if let Some(row) = self.publications.get_mut(&id) {
+        if let Some(row) = self.publications.unwritten().get_mut(&id) {
             row.deliveries.remove(delivery.index);
             return row.deliveries.is_empty();
         }
@@ -1469,22 +1485,15 @@ impl VolatileStore {
         }
     }
 
-    fn release_retained_in_place(&mut self, topic: &[u8]) {
-        if let Some(old) = self.retained.remove(topic) {
+    fn release_retained_in_place(&mut self, topic: &SharedBytes) {
+        if let Some(old) = self.retained.change(topic).remove(topic.as_slice()) {
             let publication = self
                 .publications
                 .get(&old.publication)
                 .expect("validated retained publication");
             let payload_id = publication.payload(old.publication);
             let own_bytes = publication.own_bytes();
-            let (payload_len, free_payload) = {
-                let payload = self
-                    .payloads
-                    .get_mut(&payload_id)
-                    .expect("validated retained payload");
-                payload.references -= 1;
-                (payload.bytes.len() as u64, payload.references == 0)
-            };
+            let (payload_len, free_payload) = self.leave_payload(&payload_id);
             self.accounts = (self.accounts)
                 .released(old.accounts(payload_len + own_bytes))
                 .expect("counted retained message");
@@ -1494,6 +1503,19 @@ impl VolatileStore {
                 self.remove_payload(payload_id);
             }
         }
+    }
+
+    /// One of those who hold `payload` leaves it. Its length, and whether
+    /// nobody holds it any more.
+    #[inline]
+    fn leave_payload(&mut self, payload: &PayloadId) -> (u64, bool) {
+        let payloads = self.payloads.unwritten();
+        let row = payloads.get_mut(payload).expect("preflighted payload");
+        row.references -= 1;
+        let left = (row.bytes.len() as u64, row.references == 0);
+        let number = row.number;
+        self.payloads.touch(&number);
+        left
     }
 
     /// One of those who hold a payload of `length` bytes leaves it; the
@@ -1511,6 +1533,7 @@ impl VolatileStore {
     fn end_obligation_in_place(&mut self, delivery: DeliveryId) {
         let (record, claim) = self
             .obligations
+            .change(&delivery)
             .remove(&delivery)
             .expect("preflighted obligation");
         if let Some(set) = self.obligations_by_target.get_mut(&record.target) {
@@ -1528,14 +1551,7 @@ impl VolatileStore {
             .get(&delivery.publication)
             .expect("preflighted publication")
             .payload(delivery.publication);
-        let (length, free_payload) = {
-            let payload = self
-                .payloads
-                .get_mut(&payload_id)
-                .expect("preflighted payload");
-            payload.references -= 1;
-            (payload.bytes.len() as u64, payload.references == 0)
-        };
+        let (length, free_payload) = self.leave_payload(&payload_id);
         self.release_reference(length, free_payload);
         if no_more_obligations {
             self.discard_completed_publication_known(delivery.publication, true);
@@ -1671,13 +1687,14 @@ impl VolatileStore {
 
     /// `session` leaves the subscribers of `topic`, and the filter goes with
     /// its last one. Whether it was one of them.
-    fn leave_route(&mut self, topic: &[u8], session: SessionId) -> bool {
-        let Some(targets) = self.routes.get_mut(topic) else {
+    fn leave_route(&mut self, topic: &SharedBytes, session: SessionId) -> bool {
+        let routes = self.routes.change(topic);
+        let Some(targets) = routes.get_mut(topic.as_slice()) else {
             return false;
         };
         let left = targets.remove(session);
         if targets.is_empty() {
-            self.routes.remove(topic);
+            routes.remove(topic.as_slice());
         }
         left
     }
@@ -1695,12 +1712,13 @@ impl VolatileStore {
         } = cancellation;
         if let Some(will) = self.armed_will(session) {
             note_end_visited(1);
-            self.wills.set_pending(will);
+            self.wills.change(&will).set_pending(will);
         }
         let markers = marker_keys.len() as u32;
         let deliveries = delivery_keys.len() as u32;
         for key in marker_keys {
-            let marker = self.inbound.remove(&key).expect("preflighted inbound");
+            let marker = self.inbound.change(&key).remove(&key);
+            let marker = marker.expect("preflighted inbound");
             self.dec_inbound_pub(marker.publication);
             self.accounts.exchange_slots =
                 ExchangeSlots::new(self.accounts.exchange_slots.get() - 1);
@@ -1710,10 +1728,13 @@ impl VolatileStore {
             self.end_obligation_in_place(delivery);
         }
         self.obligations_by_target.remove(&session);
-        self.accounts.publication_bytes -= self.streams.stop_all(session);
+        for filter in self.streams.filters_of(session) {
+            self.streams.touch(&(session, filter));
+        }
+        self.accounts.publication_bytes -= self.streams.unwritten().stop_all(session);
         if let Some(topics) = self.routes_by_session.remove(&session) {
             for topic in topics {
-                if self.leave_route(topic.as_slice(), session) {
+                if self.leave_route(&topic, session) {
                     self.total_routes -= 1;
                 }
             }
@@ -1724,7 +1745,7 @@ impl VolatileStore {
                 .checked_next()
                 .expect("preflighted route_revision");
         }
-        if let Some(removed) = self.sessions.remove(&session)
+        if let Some(removed) = self.sessions.change(&session).remove(&session)
             && removed.state == SessionState::Active
         {
             self.active_sessions -= 1;
@@ -2072,6 +2093,9 @@ impl VolatileStore {
             self.note_identities(admit.publication, admit.payload.id);
             self.paths.compact += 1;
             let order_rev = self.commit_revision();
+            self.publications.touch(&admit.publication);
+            self.payloads.touch(&order_rev.get());
+            self.obligations.touch(&target.delivery);
             self.inline_live.insert(
                 admit.publication,
                 InlineLive {
@@ -2108,7 +2132,7 @@ impl VolatileStore {
 
         // --- Infallible mutation phase ---
         if release_old_retained {
-            self.release_retained_in_place(admit.topic.as_slice());
+            self.release_retained_in_place(admit.topic);
         }
         if kept {
             self.insert_publication(
@@ -2134,9 +2158,11 @@ impl VolatileStore {
         }
         if reference_count > 0 {
             let owned_bytes = payload.take().expect("preflighted payload");
-            self.payloads.insert(
+            let number = self.commit_revision().get();
+            self.payloads.change(&number).insert(
                 admit.payload.id,
                 VPayload {
+                    number,
                     bytes: owned_bytes,
                     references: reference_count,
                     publications: 1,
@@ -2157,7 +2183,8 @@ impl VolatileStore {
                     phase: ObligationPhase::Pending,
                     order_rev,
                 };
-                self.obligations.insert(target.delivery, obligation);
+                let obligations = self.obligations.change(&target.delivery);
+                obligations.insert(target.delivery, obligation);
                 self.obligations_by_target
                     .get_or_insert_default(target.session)
                     .insert(obligation.place(target.delivery));
@@ -2165,7 +2192,7 @@ impl VolatileStore {
         }
         for claim in inline_claims {
             let target = &listed[usize::from(claim.target_index)];
-            self.obligations.set_claim(
+            self.obligations.change(&target.delivery).set_claim(
                 target.delivery,
                 OutboundRecord {
                     target: target.session,
@@ -2178,7 +2205,7 @@ impl VolatileStore {
                 .insert((target.session, claim.packet_id));
         }
         if let Some((slot, exchange, digest)) = inbound_slot {
-            self.inbound.insert(
+            self.inbound.change(&slot).insert(
                 slot,
                 InboundRecord {
                     exchange,
@@ -2194,11 +2221,12 @@ impl VolatileStore {
         }
         self.accounts = final_accounts;
         if let Some((producer_client_id, producer_owner)) = retained_producer {
-            self.retained.insert_shared(
+            let stored_rev = self.commit_revision();
+            self.retained.change(admit.topic).insert_shared(
                 admit.topic.clone(),
                 RetainedRecord {
                     publication: admit.publication,
-                    stored_rev: self.commit_revision(),
+                    stored_rev,
                     producer_client_id,
                     producer_owner,
                 },
@@ -2386,11 +2414,12 @@ impl VolatileStore {
                 ..
             } = change;
             if leaves {
-                self.leave_route(topic.as_slice(), session);
-                self.accounts.publication_bytes -= self.streams.stop(session, topic);
+                self.leave_route(topic, session);
+                self.accounts.publication_bytes -= self.stop_replay(session, topic);
             }
             if let Some(target) = held {
                 self.routes
+                    .change(&filter)
                     .get_or_insert_default(filter.clone())
                     .set(target);
                 self.routes_by_session
@@ -2516,7 +2545,7 @@ impl VolatileStore {
         let _next_rev = self.next_revision()?;
 
         self.accounts = next_accounts;
-        self.obligations.set_claim(
+        self.obligations.change(&command.delivery).set_claim(
             command.delivery,
             OutboundRecord {
                 target: command.target,
@@ -2566,6 +2595,9 @@ impl VolatileStore {
             .inline_live
             .remove(&command.delivery.publication)
             .expect("checked inline row");
+        self.publications.touch(&command.delivery.publication);
+        self.payloads.touch(&row.order_rev.get());
+        self.obligations.touch(&command.delivery);
         if let Some(set) = self.obligations_by_target.get_mut(&row.target) {
             set.remove(&WorkCursor {
                 order_rev: row.order_rev,
@@ -2612,8 +2644,7 @@ impl VolatileStore {
             .ok_or(failed)?
             .payload(command.delivery.publication);
         let payload = self.payloads.get(&payload_id).ok_or(failed)?;
-        let next_payload_refs = payload.references.checked_sub(1).ok_or(failed)?;
-        let free_payload = next_payload_refs == 0;
+        let free_payload = payload.references.checked_sub(1).ok_or(failed)? == 0;
         // The delivery leaves the account, then its receipt is charged.
         let left = self
             .accounts
@@ -2628,7 +2659,9 @@ impl VolatileStore {
         let _next_rev = self.next_revision()?;
 
         // --- Infallible single-pass mutation ---
-        self.obligations.remove(&command.delivery);
+        self.obligations
+            .change(&command.delivery)
+            .remove(&command.delivery);
         if let Some(set) = self.obligations_by_target.get_mut(&obligation.target) {
             set.remove(&obligation.place(command.delivery));
         }
@@ -2636,10 +2669,7 @@ impl VolatileStore {
         self.outbound_by_target_pi
             .remove(&(command.target, command.packet_id));
         if !free_payload {
-            self.payloads
-                .get_mut(&payload_id)
-                .expect("preflighted payload")
-                .references = next_payload_refs;
+            self.leave_payload(&payload_id);
         }
         self.accounts = next_accounts;
         if no_more_obligations {
@@ -2670,6 +2700,7 @@ impl VolatileStore {
         let _next_rev = self.next_revision()?;
 
         self.obligations
+            .change(&command.delivery)
             .get_mut(&command.delivery)
             .expect("preflighted")
             .phase = ObligationPhase::AwaitPubcomp;
@@ -2752,7 +2783,7 @@ impl VolatileStore {
             .map_err(CommitErr::Refused)?;
         let _next_rev = self.next_revision()?;
 
-        self.inbound.remove(&slot);
+        self.inbound.change(&slot).remove(&slot);
         self.dec_inbound_pub(publication);
         self.accounts = next_accounts;
         self.discard_completed_publication(publication);
@@ -2929,18 +2960,19 @@ impl VolatileStore {
                 let (session, revision, session_present) = if !creating_new {
                     let id = current_id.expect("present");
                     let rev = {
-                        let row = self.sessions.get_mut(&id).expect("present");
+                        let row = self.sessions.change(&id).get_mut(&id).expect("present");
                         row.expiry = *expiry;
                         row.detached = None;
                         row.revision
                     };
-                    self.sessions.set_opened_by(id, Some(command.operation));
+                    let sessions = self.sessions.change(&id);
+                    sessions.set_opened_by(id, Some(command.operation));
                     (id, rev, true)
                 } else {
                     let session = self.next_session;
                     self.next_session = session.checked_next().expect("preflighted");
                     let revision = Revision::new(1);
-                    self.sessions.insert(
+                    self.sessions.change(&session).insert(
                         session,
                         VSession::new(
                             client_id.clone(),
@@ -2959,7 +2991,7 @@ impl VolatileStore {
                 if let Some(spec) = will {
                     self.accounts.wills += 1;
                     self.accounts.will_bytes += will_content(spec, client_id, owner);
-                    self.wills.insert(WillIntent {
+                    self.wills.change(&command.operation).insert(WillIntent {
                         id: command.operation,
                         session,
                         client_id: client_id.clone(),
@@ -3033,7 +3065,7 @@ impl VolatileStore {
                     if !publish {
                         self.remove_will(will_id);
                     } else {
-                        self.wills.set_pending(will_id);
+                        self.wills.change(&will_id).set_pending(will_id);
                     }
                 }
                 let change = if let Some(plan) = cancel_plan {
@@ -3048,7 +3080,8 @@ impl VolatileStore {
                         operation: command.operation,
                         deadline,
                     };
-                    let row = self.sessions.get_mut(&guard.session).expect("present");
+                    let sessions = self.sessions.change(&guard.session);
+                    let row = sessions.get_mut(&guard.session).expect("present");
                     row.expiry = *expiry;
                     row.detached = Some(Box::new(detached));
                     SessionChange::Detached {
@@ -3153,7 +3186,7 @@ impl VolatileStore {
 
     /// Removes the Will `id`, if there is one, with its accounting.
     fn remove_will(&mut self, id: OperationId) {
-        if let Some(removed) = self.wills.remove(id) {
+        if let Some(removed) = self.wills.change(&id).remove(id) {
             self.accounts.wills -= 1;
             self.accounts.will_bytes -=
                 will_content(&removed.spec, &removed.client_id, removed.owner.as_ref());
@@ -3519,7 +3552,7 @@ impl DurableStore for VolatileStore {
         }
         let next_rev = self.next_revision().map_err(|_| ReadError::Unavailable)?;
         for topic in retained_topics_to_release {
-            self.release_retained_in_place(topic.as_slice());
+            self.release_retained_in_place(&topic);
         }
         for ended in result.removed.as_slice() {
             self.end_obligation_in_place(ended.delivery);
@@ -3722,7 +3755,7 @@ impl DurableStore for VolatileStore {
         self.set_frontier(origin, closure);
         for (operation, fence) in keys {
             if fence {
-                self.fences.remove(&operation);
+                self.fences.change(&operation).remove(&operation);
             } else {
                 self.remove_operation(&operation);
             }
@@ -3851,7 +3884,7 @@ impl DurableStore for VolatileStore {
         self.collected_through = through;
         for (id, fence) in keys {
             if fence {
-                self.fences.remove(&id);
+                self.fences.change(&id).remove(&id);
             } else {
                 self.remove_operation(&id);
             }
@@ -3941,9 +3974,11 @@ impl DurableStore for VolatileStore {
                 self.hot_scope = None;
                 self.hot_max_pub_seq = 0;
                 self.hot_max_payload_seq = 0;
-                self.wills.set_all_pending();
+                for will in self.wills.armed() {
+                    self.wills.change(&will).set_pending(will);
+                }
                 for (id, detach) in to_detach {
-                    if let Some(row) = self.sessions.get_mut(&id) {
+                    if let Some(row) = self.sessions.change(&id).get_mut(&id) {
                         row.detached = Some(Box::new(detach));
                     }
                 }
@@ -3986,7 +4021,7 @@ impl DurableStore for VolatileStore {
                     return settled(StoreOutcome::PendingOrUnknown);
                 };
                 self.accounts = next_accounts;
-                self.fences.insert(operation, ());
+                self.fences.change(&operation).insert(operation, ());
                 self.revision = next_rev;
                 Resolved {
                     outcome: StoreOutcome::RejectedCertain(RejectReason::Fenced),
@@ -4020,7 +4055,7 @@ impl DurableStore for VolatileStore {
                 let cid = SharedBytes::copy_from(&client_id, MAX_CLIENT_ID_BYTES)
                     .map_err(|_| AdminRefused::ClientIdTooLong)?;
                 self.next_session = next_session;
-                self.sessions.insert(
+                self.sessions.change(&session).insert(
                     session,
                     VSession::new(
                         cid.clone(),
@@ -4074,6 +4109,7 @@ impl DurableStore for VolatileStore {
                     .map_err(|_| AdminRefused::WriteFailed)?;
                 let filter = text_of(&self.routes, &topic);
                 self.routes
+                    .change(&filter)
                     .get_or_insert_default(filter.clone())
                     .push(RouteTarget {
                         session,
@@ -4132,7 +4168,7 @@ impl DurableStore for VolatileStore {
                 }
                 let fences = self.fences.keys().filter(|op| retired(op)).copied();
                 for op in fences.collect::<Vec<_>>() {
-                    self.fences.remove(&op);
+                    self.fences.change(&op).remove(&op);
                 }
                 if self
                     .hot_witness

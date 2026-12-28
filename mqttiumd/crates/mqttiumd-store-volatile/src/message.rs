@@ -128,6 +128,9 @@ impl VPublication {
 /// The row of a payload.
 #[derive(Clone, Debug)]
 pub(crate) struct VPayload {
+    /// Its number in the file: the revision of the commit that stored it. A
+    /// commit stores one content at most.
+    pub number: u64,
     pub bytes: SharedBytes,
     pub references: u64,
     /// The publications that name it.
@@ -137,7 +140,7 @@ pub(crate) struct VPayload {
 impl VolatileStore {
     /// Counts one more publication that names `payload`.
     pub(crate) fn name_payload(&mut self, payload: PayloadId) {
-        match self.payloads.get_mut(&payload) {
+        match self.payloads.unwritten().get_mut(&payload) {
             Some(row) => row.publications += 1,
             None => *self.names_of_none.get_or_insert_default(payload) += 1,
         }
@@ -145,7 +148,7 @@ impl VolatileStore {
 
     /// A publication that named `payload` is gone.
     pub(crate) fn unname_payload(&mut self, payload: PayloadId) {
-        if let Some(row) = self.payloads.get_mut(&payload) {
+        if let Some(row) = self.payloads.unwritten().get_mut(&payload) {
             row.publications = row.publications.saturating_sub(1);
         } else if let Some(count) = self.names_of_none.get_mut(&payload) {
             *count -= 1;
@@ -158,10 +161,11 @@ impl VolatileStore {
     /// Nothing holds `payload` any more. An exchange may still keep a
     /// publication that names it.
     pub(crate) fn remove_payload(&mut self, payload: PayloadId) {
-        if let Some(row) = self.payloads.remove(&payload)
-            && row.publications != 0
-        {
-            self.names_of_none.insert(payload, row.publications);
+        if let Some(row) = self.payloads.unwritten().remove(&payload) {
+            self.payloads.touch(&row.number);
+            if row.publications != 0 {
+                self.names_of_none.insert(payload, row.publications);
+            }
         }
     }
 }

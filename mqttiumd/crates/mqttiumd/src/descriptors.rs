@@ -18,7 +18,8 @@ use nix::unistd::close;
 /// - the store (9): its lease and its directory; the SQLite database and
 ///   its two sidecars, or the log's segment and the next one; a
 ///   checkpoint or snapshot image, its SQLite journal, and a file or
-///   directory opened to sync it;
+///   directory opened to sync it, or the database, its journal and the
+///   directory for what a checkpoint of the log changes in it;
 /// - the timer of the boot-time clock (1), a file read at a reload (1), the
 ///   `pid_file` or the connection that ends an accept, at the stop (1).
 ///

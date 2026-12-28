@@ -7,6 +7,7 @@
 //! `WriterLease`, atomically renames over the target path, and syncs the
 //! parent directory.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, Permissions, remove_file};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -30,9 +31,9 @@ use mqttiumd_store_api::{
 };
 
 use crate::{
-    Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code, contents,
-    count_steps, create_meta, exchange_blob, inbound_phase_code, insert_operation,
-    obligation_phase_code, qos_code, schema, security, session_state_code, sessions, u64_blob,
+    Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code, count_steps,
+    create_meta, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
+    qos_code, schema, security, session_state_code, sessions, u64_blob,
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -65,12 +66,14 @@ pub trait StateRows {
     fn operations(&self, write: impl FnMut(OperationId, &OperationRecord) -> Written) -> Written;
     fn fences(&self, write: impl FnMut(OperationId) -> Written) -> Written;
     fn receipt_frontiers(&self, write: impl FnMut(&ReceiptClosure) -> Written) -> Written;
+    /// With the number of its content, if it is still stored.
     fn publications(
         &self,
-        write: impl FnMut(PublicationId, &PublicationRecord) -> Written,
+        write: impl FnMut(PublicationId, &PublicationRecord, Option<u64>) -> Written,
     ) -> Written;
     fn retained(&self, write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written;
-    fn payloads(&self, write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written;
+    /// The contents, each with its number.
+    fn payloads(&self, write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written) -> Written;
     fn obligations(&self, write: impl FnMut(DeliveryId, &ObligationRecord) -> Written) -> Written;
     fn replay_streams(
         &self,
@@ -131,17 +134,24 @@ impl StateRows for DurableState {
 
     fn publications(
         &self,
-        mut write: impl FnMut(PublicationId, &PublicationRecord) -> Written,
+        mut write: impl FnMut(PublicationId, &PublicationRecord, Option<u64>) -> Written,
     ) -> Written {
-        (self.publications.iter()).try_for_each(|(id, row)| write(*id, row))
+        // The number of a content is its place, from 1.
+        let numbers: BTreeMap<_, _> = self.payloads.keys().zip(1..).collect();
+        (self.publications.iter())
+            .try_for_each(|(id, row)| write(*id, row, numbers.get(&row.payload).copied()))
     }
 
     fn retained(&self, mut write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
         (self.retained.iter()).try_for_each(|(topic, row)| write(topic, row))
     }
 
-    fn payloads(&self, mut write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written {
-        (self.payloads.iter()).try_for_each(|(id, payload)| write(*id, payload))
+    fn payloads(
+        &self,
+        mut write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written,
+    ) -> Written {
+        (self.payloads.iter().zip(1..))
+            .try_for_each(|((id, payload), number)| write(number, *id, payload))
     }
 
     fn obligations(
@@ -337,8 +347,9 @@ fn naming(path: &Path, error: OpenError) -> OpenError {
     }
 }
 
-/// Removes any stale WAL/SHM sidecars of `path` before an image replaces
-/// it, so that no reader or next opener sees a mismatched WAL header.
+/// Removes any stale sidecars of `path`, its write-ahead log or its journal,
+/// before an image replaces it, so that no reader or next opener reads them
+/// into the image.
 /// The caller presents the exclusive `WriterLease` of `path`: a lease of
 /// another store (another file name, or the same name in another
 /// directory, however `path` spells it) is refused before anything is
@@ -348,7 +359,9 @@ pub fn remove_state_sidecars(path: &Path, lease: &WriterLease) -> Result<(), Ope
     if !lease.holds(path) {
         return Err(OpenError::WriterAlive);
     }
-    remove_if_exists(&lease.entry("-wal")?).and_then(|()| remove_if_exists(&lease.entry("-shm")?))
+    ["-wal", "-shm", "-journal"]
+        .into_iter()
+        .try_for_each(|end| remove_if_exists(&lease.entry(end)?))
 }
 
 /// What an image written by an opening hands to the medium at once.
@@ -358,14 +371,15 @@ const IMAGE_PART: usize = 16 * 1024 * 1024;
 /// rows brought this much of the clients' bytes, and each part is a step. The
 /// sync of a whole image can last longer than a start waits without a step.
 /// It still ends the image (`prepare_image_at`), with less left to write.
-struct ImageParts {
+#[derive(Debug)]
+pub(crate) struct ImageParts {
     /// The image, when the work of this thread is watched.
     image: Option<File>,
     unsynced: usize,
 }
 
 impl ImageParts {
-    fn of(tmp: &Path) -> Result<Self, OpenError> {
+    pub(crate) fn of(tmp: &Path) -> Result<Self, OpenError> {
         let image = watched().then(|| File::open(tmp)).transpose();
         Ok(Self {
             image: image.map_err(OpenError::WriterLock)?,
@@ -424,7 +438,23 @@ fn write_snapshot_file(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(schema::TABLES)?;
     let values = state.meta();
-    let meta = Meta {
+    create_meta(&tx, &meta_of(&values)).map_err(fault_to_open)?;
+    if let Some(policy) = policy {
+        policy.install(&tx)?;
+    }
+    if let Some(anchor) = values.session_clock {
+        sessions::write_clock(&tx, anchor)?;
+    }
+    insert_rows(&tx, state, &mut parts)?;
+    tx.execute_batch(schema::INDEXES)?;
+    tx.pragma_update(None, "user_version", expected_version)?;
+    tx.commit()?;
+    conn.close().map_err(|(_, error)| OpenError::Sql(error))?;
+    Ok(())
+}
+
+pub(crate) fn meta_of(values: &StateMeta) -> Meta {
+    Meta {
         ledger: values.ledger,
         collected_through: values.collected_through,
         revision: values.revision,
@@ -437,17 +467,15 @@ fn write_snapshot_file(
         sessions_staged: 0,
         routes_staged: 0,
         released: crate::released::Released::default(),
-    };
-    create_meta(&tx, &meta).map_err(fault_to_open)?;
-
-    if let Some(policy) = policy {
-        policy.install(&tx)?;
     }
+}
 
-    if let Some(anchor) = values.session_clock {
-        sessions::write_clock(&tx, anchor)?;
-    }
-
+/// Inserts the rows of `state`.
+pub(crate) fn insert_rows(
+    tx: &Connection,
+    state: &impl StateRows,
+    parts: &mut ImageParts,
+) -> Written {
     {
         let mut stmt = tx.prepare(
             "INSERT INTO sessions (id, revision, state, expiry, opened_by, detached_by, deadline, client_id, owner)
@@ -469,7 +497,7 @@ fn write_snapshot_file(
                 row.owner.as_deref(),
             ])?;
             let owner = row.owner.as_ref().map_or(0, |name| name.len());
-            parts.written(&tx, row.client_id.len() + owner)
+            parts.written(tx, row.client_id.len() + owner)
         })?;
     }
 
@@ -499,7 +527,7 @@ fn write_snapshot_file(
             ])?;
             let owner = intent.owner.as_ref().map_or(0, |name| name.len());
             let will = intent.spec.topic.len() + intent.spec.payload.len();
-            parts.written(&tx, intent.client_id.len() + owner + will)
+            parts.written(tx, intent.client_id.len() + owner + will)
         })?;
     }
 
@@ -516,13 +544,13 @@ fn write_snapshot_file(
                 qos_code(target.qos),
                 i64::from(target.options.bits()),
             ])?;
-            parts.written(&tx, topic.len())
+            parts.written(tx, topic.len())
         })?;
     }
 
     state.operations(|operation, record| {
-        insert_operation(&tx, operation, &record.recipe, record.decision).map_err(fault_to_open)?;
-        parts.written(&tx, record.recipe.len())
+        insert_operation(tx, operation, &record.recipe, record.decision).map_err(fault_to_open)?;
+        parts.written(tx, record.recipe.len())
     })?;
 
     {
@@ -550,17 +578,19 @@ fn write_snapshot_file(
         })?;
     }
 
-    // The contents first: the row of a publication names its own. Their numbers
-    // are found by their identities, in memory for as long as the publications
-    // are written.
-    let contents = usize::try_from(values.accounts.payloads).unwrap_or(0);
-    let mut numbers = Vec::with_capacity(contents);
-    state.payloads(|id, payload| {
-        let (refs, bytes) = (payload.references, payload.bytes.as_slice());
-        numbers.push((id, contents::add(&tx, &id.to_be_bytes(), refs, bytes)?));
-        parts.written(&tx, bytes.len())
-    })?;
-    numbers.sort_unstable();
+    {
+        let mut stmt =
+            tx.prepare("INSERT INTO payloads (number, id, refs, bytes) VALUES (?1, ?2, ?3, ?4)")?;
+        state.payloads(|number, id, payload| {
+            stmt.execute(params![
+                content_number(number)?,
+                id.to_be_bytes().as_slice(),
+                u64_blob(payload.references).as_slice(),
+                payload.bytes.as_slice(),
+            ])?;
+            parts.written(tx, payload.bytes.len())
+        })?;
+    }
 
     {
         let mut stmt = tx.prepare(
@@ -569,7 +599,7 @@ fn write_snapshot_file(
                   expiry_from, expiry_interval, topic, properties, content)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
-        state.publications(|id, pub_row| {
+        state.publications(|id, pub_row, content| {
             let rv = pub_row.retained_version.map(|v| v.to_be_bytes());
             let exp_from = pub_row.expiry.map(|e| u64_blob(e.observed.logical));
             let exp_interval = pub_row.expiry.map(|e| i64::from(e.interval));
@@ -585,7 +615,6 @@ fn write_snapshot_file(
             } else {
                 None
             };
-            let content = numbers.binary_search_by_key(&pub_row.payload, |(id, _)| *id);
             stmt.execute(params![
                 id.to_be_bytes().as_slice(),
                 pub_row.operation.to_be_bytes().as_slice(),
@@ -598,10 +627,10 @@ fn write_snapshot_file(
                 exp_interval,
                 pub_row.topic.as_slice(),
                 props_blob.as_deref(),
-                content.ok().map(|at| numbers[at].1),
+                content.map(content_number).transpose()?,
             ])?;
             let properties = props_blob.as_ref().map_or(0, Vec::len);
-            parts.written(&tx, pub_row.topic.len() + properties)
+            parts.written(tx, pub_row.topic.len() + properties)
         })?;
     }
 
@@ -656,7 +685,7 @@ fn write_snapshot_file(
                 row.after_topic.as_deref(),
             ])?;
             let after = row.after_topic.as_ref().map_or(0, Vec::len);
-            parts.written(&tx, filter.len() + after)
+            parts.written(tx, filter.len() + after)
         })?;
     }
 
@@ -695,15 +724,15 @@ fn write_snapshot_file(
             Ok(())
         })?;
     }
-
-    tx.execute_batch(schema::INDEXES)?;
-    tx.pragma_update(None, "user_version", expected_version)?;
-    tx.commit()?;
-    conn.close().map_err(|(_, error)| OpenError::Sql(error))?;
     Ok(())
 }
 
-fn fault_to_open(fault: Fault) -> OpenError {
+/// A content as SQLite numbers its row.
+pub(crate) fn content_number(number: u64) -> Result<i64, OpenError> {
+    i64::try_from(number).map_err(|_| OpenError::Corrupt)
+}
+
+pub(crate) fn fault_to_open(fault: Fault) -> OpenError {
     match fault {
         Fault::Sql(error) => OpenError::Sql(error),
         Fault::Corrupt => OpenError::Corrupt,
@@ -882,16 +911,19 @@ mod tests {
         let other_lease = acquire_writer_lock(&other).unwrap();
         let wal = sidecar_path(&db, "-wal");
         let shm = sidecar_path(&db, "-shm");
-        std::fs::write(&wal, b"live").unwrap();
-        std::fs::write(&shm, b"live").unwrap();
+        let journal = sidecar_path(&db, "-journal");
+        let sidecars = [&wal, &shm, &journal];
+        for sidecar in sidecars {
+            std::fs::write(sidecar, b"live").unwrap();
+        }
         assert!(matches!(
             remove_state_sidecars(&db, &other_lease),
             Err(OpenError::WriterAlive)
         ));
-        assert!(wal.exists() && shm.exists(), "nothing removed");
+        assert!(sidecars.iter().all(|sidecar| sidecar.exists()));
         let lease = acquire_writer_lock(&db).unwrap();
         remove_state_sidecars(&db, &lease).unwrap();
-        assert!(!wal.exists() && !shm.exists());
+        assert!(!sidecars.iter().any(|sidecar| sidecar.exists()));
         drop(lease);
         drop(other_lease);
         let _ = std::fs::remove_dir_all(&dir);

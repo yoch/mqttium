@@ -73,8 +73,9 @@ use mqttiumd_store_api::{
     SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    GroupRefused, OpenError, PreparedImage, StateRows, StoragePolicy, StoredState, WriterLease,
-    acquire_writer_lock, prepare_state_image_in, remove_state_sidecars, sync_parent_dir,
+    ChangedRows, GroupRefused, OpenError, PreparedImage, StateFile, StateRows, StoragePolicy,
+    StoredState, WriterLease, acquire_writer_lock, prepare_state_image_in, remove_state_sidecars,
+    sync_parent_dir, undo_left_changes,
 };
 
 use sha2::{Digest, Sha256};
@@ -124,6 +125,19 @@ pub enum StorePoint {
     /// The worker of the checkpoint image was started, on the writer. An
     /// error is ignored: the point exists for a crash with a worker running.
     WorkerStarted,
+    /// Before the changes since the last checkpoint are written into
+    /// `<path>`, on the writer or in a recovery. An error, here as at the three
+    /// points that follow: an image of the whole state replaces that file.
+    ChangesDue,
+    /// `<path>` is open to take the changes, on the worker or in a recovery
+    /// as the two points that follow.
+    ChangesOpened,
+    /// The changes are in `<path>` and what they replace in its journal: an
+    /// opening undoes them.
+    ChangesWritten,
+    /// They are committed, before the directory sync that makes the end of the
+    /// journal durable.
+    ChangesCommitted,
     /// The checkpoint image is synced under its temporary name. An error:
     /// its rename fails and does not take effect.
     ImageWritten,
@@ -191,8 +205,11 @@ pub enum StorePoint {
     /// meanwhile.
     FreshLogRenamed,
     /// An open that writes a whole state, that of a new store or the one under
-    /// other limits, renamed its image over `<path>`, before the directory
-    /// sync and the log that starts there. An error: the open stops.
+    /// other limits, has its image synced under a temporary name. An error:
+    /// the open stops.
+    StateWritten,
+    /// That image was renamed over `<path>`, before the directory sync and the
+    /// log that starts there. An error: the open stops.
     StateRenamed,
     /// The bytes of a frame are written and synced. An error: the sync is
     /// reported failed, and the bytes stay in the file.
@@ -207,6 +224,11 @@ pub enum StorePoint {
 /// I/O while the writer keeps committing.
 #[cfg(feature = "log-write-points")]
 pub type ImageGate = Arc<dyn Fn() + Send + Sync>;
+
+/// Called by the checkpoint worker, on its thread, at the points of the
+/// changes, in instrumented builds.
+#[cfg(feature = "log-write-points")]
+pub type ChangesGate = Arc<dyn Fn(StorePoint) -> std::io::Result<()> + Send + Sync>;
 
 /// The hook of the store points, in instrumented builds.
 #[cfg(feature = "log-write-points")]
@@ -268,6 +290,8 @@ pub struct CheckpointStats {
     pub harvests: u64,
     pub harvest_us_total: u64,
     pub harvest_us_max: u64,
+    /// Checkpoints that wrote into the file what changed since the one before.
+    pub changes: u64,
     /// Attempts of a checkpoint that failed (image, installation, worker).
     pub failures: u64,
     /// Frames that reached the cap and took the remaining steps of the
@@ -488,7 +512,12 @@ fn image_replaced() -> OpenError {
 /// directory (`own_temp_dir`). Either check failing, or the identity of the
 /// image unreadable, is an error; the image is removed only when it was not
 /// renamed.
-fn rename_pinned(points: &mut Points, image: &PreparedImage, path: &Path) -> Result<(), OpenError> {
+/// Gives the identity of the image.
+fn rename_pinned(
+    points: &mut Points,
+    image: &PreparedImage,
+    path: &Path,
+) -> Result<Option<FileId>, OpenError> {
     let id = match image_id(points, image) {
         Ok(id) => id,
         Err(error) => {
@@ -506,7 +535,7 @@ fn rename_pinned(points: &mut Points, image: &PreparedImage, path: &Path) -> Res
     if !still_names(path, id) {
         return Err(image_replaced());
     }
-    Ok(())
+    Ok(id)
 }
 
 /// A new segment's temporary name, in the temporary directory of the store.
@@ -845,39 +874,95 @@ fn remove_leftover_temps(temp_dir: &Path) {
     }
 }
 
-/// The image of `state`, written in the temporary directory of the store. A
-/// state that no opening would accept is not written.
-fn prepare_image(
-    temp_dir: &Path,
-    path: &Path,
-    state: &StateView,
-    policy: Option<&StoragePolicy>,
-    lease: &WriterLease,
-) -> Result<PreparedImage, OpenError> {
-    state.check().map_err(OpenError::Read)?;
-    prepare_state_image_in(temp_dir, path, state, policy, lease)
+/// The file of a store, which its checkpoints are written into.
+#[derive(Clone)]
+struct StateAt {
+    path: PathBuf,
+    /// The file that `path` names.
+    id: Option<FileId>,
+    temp_dir: PathBuf,
+    policy: Option<StoragePolicy>,
+    /// Shared with the checkpoint worker, which holds it until it exits.
+    lease: Arc<WriterLease>,
 }
 
+impl StateAt {
+    /// The image of `state`, written in the temporary directory of the store.
+    /// A state that no opening would accept is not written.
+    fn image(&self, state: &StateView) -> Result<PreparedImage, OpenError> {
+        state.check().map_err(OpenError::Read)?;
+        // An attempt to change the file it replaces may have ended in the middle.
+        if names(&self.path, self.id) {
+            undo_left_changes(&self.path, &self.lease)?;
+        }
+        let policy = self.policy.as_ref();
+        prepare_state_image_in(
+            &self.temp_dir,
+            &self.path,
+            &state.all(),
+            policy,
+            &self.lease,
+        )
+    }
+
+    /// Commits into the file what it lacks of `state`, durably. After an error
+    /// the file holds the state it had or this one, and an image of this one may
+    /// replace it.
+    fn take_changes(
+        &self,
+        state: &StateView,
+        mut at: impl FnMut(StorePoint) -> std::io::Result<()>,
+    ) -> Result<(), OpenError> {
+        state.check().map_err(OpenError::Read)?;
+        let changed = state.changed().ok_or(OpenError::Corrupt)?;
+        let mut file = StateFile::open(&self.path, self.policy.as_ref(), &self.lease)?;
+        if !names(&self.path, self.id) {
+            return Err(state_replaced());
+        }
+        at(StorePoint::ChangesOpened).map_err(OpenError::WriterLock)?;
+        // An attempt reported failed may have committed them.
+        let held = file.revision()?;
+        if held == changed.since() || held != changed.meta().revision {
+            let written = file.write(&changed)?;
+            #[cfg(feature = "log-write-points")]
+            written.flush()?;
+            at(StorePoint::ChangesWritten).map_err(OpenError::WriterLock)?;
+            written.commit()?;
+        }
+        at(StorePoint::ChangesCommitted).map_err(OpenError::WriterLock)?;
+        sync_parent_dir(&self.path)
+    }
+}
+
+fn state_replaced() -> OpenError {
+    OpenError::WriterLock(std::io::Error::other("checkpoint_replaced"))
+}
+
+/// The points of an open that writes a whole state by itself.
+const OWN_STEPS: [StorePoint; 2] = [StorePoint::StateWritten, StorePoint::StateRenamed];
+
 /// Saves `state` at `path` as `save_state_atomic` does, its image written
-/// in the temporary directory of the store.
+/// in the temporary directory of the store: one that cannot be written (no
+/// space, a read-only medium) names the file that failed. The two points are
+/// passed before the rename and after it.
 fn save_state_in(
     points: &mut Points,
-    temp_dir: &Path,
-    path: &Path,
+    at: &mut StateAt,
     state: &StateView,
-    policy: Option<&StoragePolicy>,
-    lease: &WriterLease,
+    [written, renamed]: [StorePoint; 2],
 ) -> Result<(), OpenError> {
-    let image = prepare_image(temp_dir, path, state, policy, lease)?;
-    if let Err(error) = remove_state_sidecars(path, lease) {
+    let image = at.image(state)?;
+    let ready = points
+        .pass(written)
+        .map_err(OpenError::WriterLock)
+        .and_then(|()| remove_state_sidecars(&at.path, &at.lease));
+    if let Err(error) = ready {
         let _ = remove_file(&image.path);
         return Err(error);
     }
-    rename_pinned(points, &image, path)?;
-    points
-        .pass(StorePoint::StateRenamed)
-        .map_err(OpenError::WriterLock)?;
-    sync_parent_dir(path)
+    at.id = rename_pinned(points, &image, &at.path)?;
+    points.pass(renamed).map_err(OpenError::WriterLock)?;
+    sync_parent_dir(&at.path)
 }
 
 /// The keyed check of the footers of one log: HMAC-SHA-256 (RFC 2104)
@@ -1069,8 +1154,8 @@ enum Checkpoint {
         state: Arc<StateView>,
         retry_at: u64,
     },
-    /// The image of the state at `R1` is being written by the worker under
-    /// a temporary name. Its result is the path of the synced image.
+    /// The worker writes the state at `R1`: what changed into `<path>`, or
+    /// an image of the whole under a temporary name.
     Writing {
         state: Arc<StateView>,
         worker: JoinHandle<()>,
@@ -1121,8 +1206,16 @@ enum Repair {
 /// A started image worker, and what its end is known by.
 type ImageWorker = (JoinHandle<()>, ImageDone);
 
+/// What a worker wrote.
+enum Written {
+    /// The changes, into `<path>` itself.
+    Changes,
+    /// The synced image of the whole state, to install.
+    Image(PreparedImage),
+}
+
 /// What the worker publishes once its image is written, or failed.
-type ImageResult = Result<PreparedImage, OpenError>;
+type ImageResult = Result<Written, OpenError>;
 
 /// How far a rotation may be advanced, and whether it may wait.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1172,9 +1265,7 @@ enum NextFailure {
 /// calls `fdatasync` before mutating the indexed in-memory [`VolatileStore`].
 pub struct LogStore {
     store: VolatileStore,
-    path: PathBuf,
-    /// The temporary directory the store owns (`own_temp_dir`).
-    temp_dir: PathBuf,
+    at: StateAt,
     wal_path: PathBuf,
     wal: File,
     /// The keyed check of the footers of the current `.mlog`.
@@ -1186,9 +1277,6 @@ pub struct LogStore {
     /// zero-filled from `wal_len` by `ensure_preallocated`.
     cut_pending: bool,
     checkpoint_bytes: u64,
-    policy: Option<StoragePolicy>,
-    /// Shared with the checkpoint worker, which holds it until it exits.
-    lease: Arc<WriterLease>,
     durability: Durability,
     /// Length of the segment appended to at which the next rotation starts.
     compact_at: u64,
@@ -1264,6 +1352,8 @@ pub struct LogStore {
     #[cfg(feature = "log-write-points")]
     image_gate: Option<ImageGate>,
     #[cfg(feature = "log-write-points")]
+    changes_gate: Option<ChangesGate>,
+    #[cfg(feature = "log-write-points")]
     teardown_gate: Option<ImageGate>,
     #[cfg(feature = "log-write-points")]
     write_hook: Option<Box<dyn FnMut(LogWritePoint) + Send>>,
@@ -1273,9 +1363,9 @@ pub struct LogStore {
 impl std::fmt::Debug for LogStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogStore")
-            .field("path", &self.path)
+            .field("path", &self.at.path)
             .field("wal_len", &self.wal_len)
-            .field("secured", &self.policy.is_some())
+            .field("secured", &self.at.policy.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1467,20 +1557,20 @@ impl LogStore {
                 remove_leftover_temps(&temp_dir);
                 let left_beside = images_left_beside(path);
                 let mut store = VolatileStore::create(incarnation, run.limits);
-                save_state_in(
-                    &mut points,
-                    &temp_dir,
-                    path,
-                    &store.share_state(),
-                    policy.as_ref(),
-                    &lease,
-                )?;
+                store.follow_file()?;
+                let mut at = StateAt {
+                    path: path.to_path_buf(),
+                    id: None,
+                    temp_dir,
+                    policy,
+                    lease: Arc::new(lease),
+                };
+                save_state_in(&mut points, &mut at, &store.share_for_file(), OWN_STEPS)?;
                 let (wal, footer_key) =
-                    write_fresh_wal_atomic(&mut points, &temp_dir, &wal_path, incarnation, 0)?;
+                    write_fresh_wal_atomic(&mut points, &at.temp_dir, &wal_path, incarnation, 0)?;
                 return Ok(Self {
                     store,
-                    path: path.to_path_buf(),
-                    temp_dir,
+                    at,
                     wal_path,
                     wal,
                     footer_key,
@@ -1488,8 +1578,6 @@ impl LogStore {
                     wal_alloc_len: WAL_HEADER_LEN,
                     cut_pending: false,
                     checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
-                    policy,
-                    lease: Arc::new(lease),
                     durability: Durability::Available,
                     compact_at: DEFAULT_CHECKPOINT_BYTES,
                     next_path,
@@ -1525,6 +1613,8 @@ impl LogStore {
                     #[cfg(feature = "log-write-points")]
                     image_gate: None,
                     #[cfg(feature = "log-write-points")]
+                    changes_gate: None,
+                    #[cfg(feature = "log-write-points")]
                     teardown_gate: None,
                     #[cfg(feature = "log-write-points")]
                     write_hook: None,
@@ -1537,6 +1627,7 @@ impl LogStore {
         // before anything is written: a refusal changes nothing of the store.
         let (mut store, checkpoint) =
             StoredState::read(path, policy.as_ref(), |rows| VolatileStore::of_rows(rows))?;
+        store.follow_file()?;
         let checkpoint_rev = store.revision;
         let incarnation = store.ledger.incarnation();
         let paths = LogPaths {
@@ -1553,18 +1644,21 @@ impl LogStore {
         let temp_dir = own_temp_dir(&mut points, path)?;
         remove_leftover_temps(&temp_dir);
         let left_beside = images_left_beside(path);
+        let Named::File(id) = named(path).map_err(OpenError::WriterLock)? else {
+            return Err(OpenError::Corrupt);
+        };
+        let mut at = StateAt {
+            path: path.to_path_buf(),
+            id,
+            temp_dir,
+            policy,
+            lease: Arc::new(lease),
+        };
         let (segment, wal_base_rev) = match read {
             // A rotation in progress is completed first.
             LogRead::Rotation(rotation) => {
                 let base = rotation.next.base_revision;
-                let segment = complete_rotation(
-                    &paths,
-                    rotation,
-                    &temp_dir,
-                    policy.as_ref(),
-                    &lease,
-                    &mut points,
-                )?;
+                let segment = complete_rotation(&paths, rotation, &mut at, &mut points)?;
                 (segment, base)
             }
             LogRead::Log(log) => {
@@ -1594,7 +1688,7 @@ impl LogStore {
                 }
                 let (file, key) = write_fresh_wal_atomic(
                     &mut points,
-                    &temp_dir,
+                    &at.temp_dir,
                     &wal_path,
                     incarnation,
                     checkpoint_rev,
@@ -1617,8 +1711,7 @@ impl LogStore {
 
         Ok(Self {
             store,
-            path: path.to_path_buf(),
-            temp_dir,
+            at,
             wal_path,
             wal,
             footer_key,
@@ -1626,8 +1719,6 @@ impl LogStore {
             wal_alloc_len,
             cut_pending: false,
             checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
-            policy,
-            lease: Arc::new(lease),
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
             next_path,
@@ -1663,6 +1754,8 @@ impl LogStore {
             #[cfg(feature = "log-write-points")]
             image_gate: None,
             #[cfg(feature = "log-write-points")]
+            changes_gate: None,
+            #[cfg(feature = "log-write-points")]
             teardown_gate: None,
             #[cfg(feature = "log-write-points")]
             write_hook: None,
@@ -1678,17 +1771,11 @@ impl LogStore {
         if !self.store.adopt(run)? {
             return Ok(());
         }
-        save_state_in(
-            &mut self.points,
-            &self.temp_dir,
-            &self.path,
-            &self.store.share_state(),
-            self.policy.as_ref(),
-            &self.lease,
-        )?;
+        let state = self.store.share_for_file();
+        save_state_in(&mut self.points, &mut self.at, &state, OWN_STEPS)?;
         (self.wal, self.footer_key) = write_fresh_wal_atomic(
             &mut self.points,
-            &self.temp_dir,
+            &self.at.temp_dir,
             &self.wal_path,
             self.store.ledger.incarnation(),
             self.store.revision,
@@ -1883,6 +1970,13 @@ impl LogStore {
     #[cfg(feature = "log-write-points")]
     pub fn take_cap_wait_asked(&mut self) -> Option<Duration> {
         self.cap_wait_asked.take()
+    }
+
+    /// Installs the function the checkpoint worker calls at the points of the
+    /// changes.
+    #[cfg(feature = "log-write-points")]
+    pub fn set_changes_gate(&mut self, gate: Option<ChangesGate>) {
+        self.changes_gate = gate;
     }
 
     /// Installs the gate the checkpoint worker passes before writing.
@@ -2111,7 +2205,7 @@ impl LogStore {
             sealed_len,
             next_id: next.id,
             checkpoint: Checkpoint::Pending {
-                state: Arc::new(self.store.share_state()),
+                state: Arc::new(self.store.share_for_file()),
                 retry_at: 0,
             },
         });
@@ -2129,7 +2223,7 @@ impl LogStore {
         base_revision: u64,
     ) -> Result<NextSegment, NextFailure> {
         let key = fresh_footer_key().map_err(NextFailure::NotNamed)?;
-        let tmp = wal_temp_path(&self.temp_dir);
+        let tmp = wal_temp_path(&self.at.temp_dir);
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -2208,7 +2302,7 @@ impl LogStore {
         if !still_names(tmp, id) {
             return Install::Unexplained;
         }
-        let prepared = remove_state_sidecars(&self.path, &self.lease).and_then(|()| {
+        let prepared = remove_state_sidecars(&self.at.path, &self.at.lease).and_then(|()| {
             self.points
                 .pass(StorePoint::ImageWritten)
                 .map_err(OpenError::WriterLock)
@@ -2222,43 +2316,47 @@ impl LogStore {
             // Replaced or removed since it was synced: not installed.
             return Install::Unexplained;
         }
-        let renamed = std::fs::rename(tmp, &self.path)
+        let renamed = std::fs::rename(tmp, &self.at.path)
             .and_then(|()| self.points.pass(StorePoint::CheckpointRenamed));
         match renamed {
-            Ok(()) if still_names(&self.path, id) => {}
+            Ok(()) if still_names(&self.at.path, id) => {}
             // Reported failed, it took effect.
-            Err(_) if names(&self.path, id) => {}
+            Err(_) if names(&self.at.path, id) => {}
             Err(error) if names(tmp, id) => {
                 let _ = remove_file(tmp);
                 return Install::NotInstalled(OpenError::WriterLock(error));
             }
             _ => return Install::Unexplained,
         }
+        self.at.id = id;
         let synced = self.points.pass(StorePoint::CheckpointDirSync).is_ok()
-            && sync_parent_dir(&self.path).is_ok();
+            && sync_parent_dir(&self.at.path).is_ok();
         Install::Installed { synced }
     }
 
     /// Writes and installs a checkpoint of the current state at `<path>`, on
     /// this thread.
     fn write_checkpoint(&mut self) -> Result<(), OpenError> {
-        let image = prepare_image(
-            &self.temp_dir,
-            &self.path,
-            &self.store.share_state(),
-            self.policy.as_ref(),
-            &self.lease,
-        )?;
+        let state = self.store.share_for_file();
+        let image = self.at.image(&state)?;
         self.install_prepared(&image)
     }
 
-    /// Starts the worker that writes the image of `state`. It holds a
-    /// share of the lease until its image ends; it renames nothing.
-    fn spawn_image(&self, state: &Arc<StateView>) -> Result<ImageWorker, OpenError> {
-        let path = self.path.clone();
-        let temp_dir = self.temp_dir.clone();
-        let policy = self.policy.clone();
-        let lease = Arc::clone(&self.lease);
+    /// Starts the worker that writes `state`: its changes into `<path>`, or an
+    /// image where that file cannot take them, held by a reader for one, or
+    /// where they are more to write. It holds a share of the lease until it
+    /// ends; it renames nothing.
+    fn spawn_image(&mut self, state: &Arc<StateView>) -> Result<ImageWorker, OpenError> {
+        let changes_due = state.changed().is_some()
+            && names(&self.at.path, self.at.id)
+            && self.points.pass(StorePoint::ChangesDue).is_ok();
+        if changes_due {
+            // The names the checkpoint relies on are durable before it is.
+            self.settle_directory()?;
+        }
+        let at = self.at.clone();
+        #[cfg(feature = "log-write-points")]
+        let changes = self.changes_gate.clone();
         #[cfg(feature = "log-write-points")]
         let gate = self.image_gate.clone();
         #[cfg(feature = "log-write-points")]
@@ -2271,11 +2369,22 @@ impl LogStore {
                 if let Some(gate) = gate {
                     gate();
                 }
-                prepare_image(&temp_dir, &path, state, policy.as_ref(), &lease)
+                let pass = |point| {
+                    #[cfg(feature = "log-write-points")]
+                    if let Some(changes) = &changes {
+                        return changes(point);
+                    }
+                    let _ = point;
+                    Ok(())
+                };
+                if changes_due && at.take_changes(state, pass).is_ok() {
+                    return Ok(Written::Changes);
+                }
+                at.image(state).map(Written::Image)
             })
         };
         let after = move |unsent: Option<ImageResult>| {
-            if let Some(Ok(image)) = unsent {
+            if let Some(Ok(Written::Image(image))) = unsent {
                 // The store is gone: its image is not installed.
                 let _ = remove_file(&image.path);
             }
@@ -2414,11 +2523,16 @@ impl LogStore {
                     self.ended_workers.push(worker);
                     self.image_joined();
                     let installed = match published {
-                        Ok(Ok(image)) => self.install_prepared(&image),
+                        Ok(Ok(Written::Image(image))) => self.install_prepared(&image),
+                        Ok(Ok(Written::Changes)) if names(&self.at.path, self.at.id) => {
+                            self.stats.changes += 1;
+                            Ok(())
+                        }
+                        Ok(Ok(Written::Changes)) => Err(state_replaced()),
                         Ok(Err(error)) => Err(error),
                         Err(()) => {
                             // Its image, if it made one, is left behind.
-                            remove_leftover_temps(&self.temp_dir);
+                            remove_leftover_temps(&self.at.temp_dir);
                             Err(OpenError::WriterLock(std::io::Error::other(
                                 "checkpoint_worker_panicked",
                             )))
@@ -2620,11 +2734,11 @@ impl LogStore {
             unreachable!("matched above");
         };
         match done.wait() {
-            Ok(Ok(image)) => {
+            Ok(Ok(Written::Image(image))) => {
                 let _ = remove_file(&image.path);
             }
-            Ok(Err(_)) => {}
-            Err(_) => remove_leftover_temps(&self.temp_dir),
+            Ok(Ok(Written::Changes) | Err(_)) => {}
+            Err(_) => remove_leftover_temps(&self.at.temp_dir),
         }
         rotation.checkpoint = Checkpoint::Pending { state, retry_at: 0 };
         self.image_joined();
@@ -2742,7 +2856,7 @@ impl LogStore {
             let incarnation = self.store.ledger.incarnation();
             let (wal, footer_key) = write_fresh_wal_atomic(
                 &mut self.points,
-                &self.temp_dir,
+                &self.at.temp_dir,
                 &self.wal_path,
                 incarnation,
                 revision,
@@ -3911,7 +4025,7 @@ fn read_rotation(
         if store.revision != new.base_revision {
             return Err(OpenError::Corrupt);
         }
-        Some(Box::new(store.share_state()))
+        Some(Box::new(store.share_for_file()))
     } else if checkpoint_rev == new.base_revision {
         None
     } else {
@@ -3942,9 +4056,7 @@ fn read_rotation(
 fn complete_rotation(
     paths: &LogPaths<'_>,
     rotation: ReadRotation,
-    temp_dir: &Path,
-    policy: Option<&StoragePolicy>,
-    lease: &WriterLease,
+    at: &mut StateAt,
     points: &mut Points,
 ) -> Result<Segment, OpenError> {
     let next_id = rotation.next_id;
@@ -3955,26 +4067,21 @@ fn complete_rotation(
             points
                 .pass(StorePoint::RecoveryCheckpointing)
                 .map_err(OpenError::WriterLock)?;
-            // `save_state_atomic`, step by step: the image synced under
-            // its temporary name, the sidecars removed, the rename, the
-            // directory sync.
-            // An image that cannot be written (no space, a read-only
-            // medium) refuses the open: the error names the file that
-            // failed (`prepare_state_image_in`).
-            let image = prepare_image(temp_dir, paths.path, &state, policy, lease)?;
-            let installed = points
-                .pass(StorePoint::RecoveryImageWritten)
-                .map_err(OpenError::WriterLock)
-                .and_then(|()| remove_state_sidecars(paths.path, lease));
-            if let Err(error) = installed {
-                let _ = remove_file(&image.path);
-                return Err(error);
+            let mut written = false;
+            if state.changed().is_some() && points.pass(StorePoint::ChangesDue).is_ok() {
+                // The name of the segment that follows is durable first.
+                points.sync(StorePoint::DirectorySync, || sync_parent_dir(paths.path))?;
+                written = at.take_changes(&state, |point| points.pass(point)).is_ok();
             }
-            rename_pinned(points, &image, paths.path)?;
-            points
-                .pass(StorePoint::RecoveryCheckpointRenamed)
-                .map_err(OpenError::WriterLock)?;
-            sync_parent_dir(paths.path)?;
+            // A file that cannot take them, held by another program for one,
+            // is replaced.
+            if !written {
+                let steps = [
+                    StorePoint::RecoveryImageWritten,
+                    StorePoint::RecoveryCheckpointRenamed,
+                ];
+                save_state_in(points, at, &state, steps)?;
+            }
         }
         None => {
             points
@@ -4490,16 +4597,16 @@ mod tests {
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_lab::store::wide_conformance;
     use mqttiumd_store_api::{Budget, DurableState, ReceiptLimit, Shares};
-    use mqttiumd_store_sqlite::OpenError;
+    use mqttiumd_store_sqlite::{OpenError, SqliteStore, StateFile};
 
     use super::{
         AdminCommand, AdminDone, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore,
         Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_FOOTER_MAGIC, FRAME_HEADER_LEN, FooterKey,
         FrozenRecipe, Limits, LogPaths, LogRead, LogStore, MessageTime, Ordering, Points, Qos,
-        ReadError, Recipe, SharedBytes, StoredState, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore,
-        complete_rotation, crc32c, decode_wal_header, encode_command_record,
-        encode_expire_messages_record, encode_wal_header, is_cut_write, own_temp_dir, read_log,
-        replay_frame_body, seal_segment, tags_equal,
+        ReadError, Recipe, SharedBytes, StateAt, StoredState, TAG_COMMAND, TAG_SERVED_REPLAY,
+        VolatileStore, complete_rotation, crc32c, decode_wal_header, encode_command_record,
+        encode_expire_messages_record, encode_wal_header, file_id, is_cut_write, own_temp_dir,
+        read_log, replay_frame_body, seal_segment, tags_equal,
     };
     use super::{InlineBounds, Path, TAG_REPLAY_IN_PAGES};
     use super::{next_path_for, wal_path_for};
@@ -4560,6 +4667,45 @@ mod tests {
         let expected = store.snapshot().unwrap();
         drop(store);
         assert_eq!(open().unwrap().snapshot().unwrap(), expected);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Changes left in the middle, by an attempt that could not undo them, are
+    /// undone before an image takes the place of the file: their journal would
+    /// be read into it.
+    #[test]
+    fn an_image_replaces_no_file_beside_its_journal() {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-left-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let journal = directory.join("store.db-journal");
+        let mut store =
+            LogStore::open_or_create(&path, StoreIncarnation::new(1), limits(), None, false)
+                .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let client_id = b"new".to_vec();
+        store
+            .admin(AdminCommand::CreateSession { client_id })
+            .unwrap();
+        let state = store.store.share_for_file();
+        let left = {
+            let mut file = StateFile::open(&path, None, &store.at.lease).unwrap();
+            let written = file.write(&state.changed().unwrap()).unwrap();
+            written.flush().unwrap();
+            [&path, &journal].map(|file| std::fs::read(file).unwrap())
+        };
+        assert_ne!(left[0], before);
+        assert!(!journal.exists(), "undone where nothing fails");
+        std::fs::write(&path, &left[0]).unwrap();
+        std::fs::write(&journal, &left[1]).unwrap();
+        let image = store.at.image(&state).unwrap();
+        assert!(!journal.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        store.install_prepared(&image).unwrap();
+        let expected = store.snapshot().unwrap();
+        assert_eq!(SqliteStore::inspect(&path).unwrap(), expected);
+        drop(store);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -5077,6 +5223,7 @@ mod tests {
             let (mut store, stored) =
                 StoredState::read(&path, None, |rows| VolatileStore::of_rows(rows)).unwrap();
             let (revision, incarnation) = (store.revision, store.ledger.incarnation());
+            store.follow_file().unwrap();
             damage(&mut store);
             let paths = LogPaths {
                 path: &path,
@@ -5089,8 +5236,14 @@ mod tests {
             };
             let lease = stored.into_lease().unwrap();
             let points = &mut Points::default();
-            let temp_dir = own_temp_dir(points, &path).unwrap();
-            let opened = complete_rotation(&paths, rotation, &temp_dir, None, &lease, points);
+            let mut at = StateAt {
+                path: path.clone(),
+                id: file_id(&std::fs::metadata(&path).unwrap()),
+                temp_dir: own_temp_dir(points, &path).unwrap(),
+                policy: None,
+                lease: Arc::new(lease),
+            };
+            let opened = complete_rotation(&paths, rotation, &mut at, points);
             assert!(matches!(
                 opened.err(),
                 Some(OpenError::Read(ReadError::InvalidData))

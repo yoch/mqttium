@@ -37,8 +37,11 @@ fn subscribed(store: &mut VolatileStore, n: u64) -> SessionId {
         LogicalOwnerId::new(0),
         OperationSeq::new(session.get()),
     );
-    store.sessions.set_opened_by(session, Some(opened_by));
-    store.wills.insert(WillIntent {
+    store
+        .sessions
+        .unwritten()
+        .set_opened_by(session, Some(opened_by));
+    store.wills.unwritten().insert(WillIntent {
         id: opened_by,
         session,
         client_id: bytes(&client),

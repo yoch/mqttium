@@ -37,6 +37,6 @@ fails = ["C4: the mark is the greatest key"]
 # Only what is noted is written.
 [[mutants]]
 name = "a-new-row-is-not-written"
-find = "self.mark.as_ref() < Some(key) || self.noted.holds(key)"
+find = "self.is_past(key) || self.noted.holds(key)"
 replace = "self.noted.holds(key)"
 fails = ["C2: the file follows"]
