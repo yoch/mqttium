@@ -1,19 +1,15 @@
 //! O(1) deterministic internal tables for `VolatileStore`.
 
-use std::collections::{BTreeSet, VecDeque};
-use std::ops::Bound;
 use std::sync::Arc;
 
 use mqttiumd_contract::command::{FrozenRecipe, Recipe};
 use mqttiumd_contract::flat_map::SegmentedMap;
 use mqttiumd_contract::flat_map::shared::{SharedPlaces, View};
 use mqttiumd_contract::ids::{
-    DeliveryId, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
-    StoreIncarnation,
+    LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::packet::SharedBytes;
-use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{SessionDetachment, SessionExpiry};
 use mqttiumd_store_api::{Decision, ReadError, RouteTarget, SessionRecord, SessionState};
@@ -531,127 +527,6 @@ impl RouteTargets {
     }
 }
 
-/// The pending deliveries of a session, in the order it is served
-/// (`WorkCursor`).
-///
-/// Live traffic, whose deliveries commit one after the other, stays in
-/// `Small(VecDeque)` with O(1) push-back and O(1) pop-front and zero
-/// allocations after warm-up, spilling cleanly to `Large(BTreeSet)` only when
-/// a session accumulates more than `PROMOTE_THRESHOLD` obligations.
-#[derive(Clone, Debug)]
-pub(crate) enum SessionObligations {
-    Small(VecDeque<WorkCursor>),
-    Large(BTreeSet<WorkCursor>),
-}
-
-impl Default for SessionObligations {
-    #[inline]
-    fn default() -> Self {
-        Self::Small(VecDeque::new())
-    }
-}
-
-impl SessionObligations {
-    const PROMOTE_THRESHOLD: usize = 128;
-
-    #[inline]
-    pub(crate) fn insert(&mut self, place: WorkCursor) {
-        match self {
-            Self::Small(q) => {
-                if q.back().is_none_or(|b| *b < place) {
-                    q.push_back(place);
-                } else if q.back() == Some(&place) {
-                    return;
-                } else {
-                    let pos = q.partition_point(|x| *x < place);
-                    if q.get(pos) == Some(&place) {
-                        return;
-                    }
-                    q.insert(pos, place);
-                }
-                if q.len() > Self::PROMOTE_THRESHOLD {
-                    let set: BTreeSet<WorkCursor> = q.drain(..).collect();
-                    *self = Self::Large(set);
-                }
-            }
-            Self::Large(set) => {
-                set.insert(place);
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn remove(&mut self, place: &WorkCursor) -> bool {
-        match self {
-            Self::Small(q) => {
-                if q.front() == Some(place) {
-                    q.pop_front();
-                    return true;
-                }
-                if q.back() == Some(place) {
-                    q.pop_back();
-                    return true;
-                }
-                let pos = q.partition_point(|x| x < place);
-                if q.get(pos) == Some(place) {
-                    q.remove(pos);
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Large(set) => set.remove(place),
-        }
-    }
-
-    pub(crate) fn deliveries(&self) -> Vec<DeliveryId> {
-        match self {
-            Self::Small(q) => q.iter().map(|place| place.delivery).collect(),
-            Self::Large(set) => set.iter().map(|place| place.delivery).collect(),
-        }
-    }
-
-    pub(crate) fn iter_after(&self, after: Option<WorkCursor>) -> SessionObligationIter<'_> {
-        match self {
-            Self::Small(q) => {
-                let start = match after {
-                    None => 0,
-                    Some(prev) => q.partition_point(|x| *x <= prev),
-                };
-                SessionObligationIter::Small(q, start)
-            }
-            Self::Large(set) => {
-                let range = match after {
-                    None => (Bound::Unbounded, Bound::Unbounded),
-                    Some(prev) => (Bound::Excluded(prev), Bound::Unbounded),
-                };
-                SessionObligationIter::Large(set.range(range))
-            }
-        }
-    }
-}
-
-pub(crate) enum SessionObligationIter<'a> {
-    Small(&'a VecDeque<WorkCursor>, usize),
-    Large(std::collections::btree_set::Range<'a, WorkCursor>),
-}
-
-impl Iterator for SessionObligationIter<'_> {
-    type Item = WorkCursor;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Small(q, idx) => {
-                let item = q.get(*idx).copied()?;
-                *idx += 1;
-                Some(item)
-            }
-            Self::Large(range) => range.next().copied(),
-        }
-    }
-}
-
 /// What comes before the sequence of an operation.
 type Scope = (StoreIncarnation, RunEpoch, LogicalOwnerId);
 
@@ -960,7 +835,6 @@ pub(crate) fn is_open_will(recipe: &Recipe) -> bool {
 mod tests {
     use std::collections::BTreeMap;
 
-    use mqttiumd_contract::ids::{PublicationId, PublicationSeq};
     use mqttiumd_contract::packet::Qos;
     use mqttiumd_contract::pubsub::SubscriptionOptions;
 
@@ -980,40 +854,6 @@ mod tests {
             LogicalOwnerId::new(0),
             OperationSeq::new(seq),
         )
-    }
-
-    /// Against an ordered set: a row that does not go last, as one of a
-    /// replay, takes its place among the others, in both forms of the table.
-    #[test]
-    fn the_deliveries_of_a_session_are_those_of_an_ordered_set() {
-        let place = |order_rev, publication| WorkCursor {
-            order_rev: Revision::new(order_rev),
-            delivery: DeliveryId {
-                publication: PublicationId::new(
-                    StoreIncarnation::new(1),
-                    RunEpoch::new(1),
-                    LogicalOwnerId::new(0),
-                    PublicationSeq::new(publication),
-                ),
-                index: 0,
-            },
-        };
-        let mut rows = SessionObligations::default();
-        let mut model = BTreeSet::new();
-        for step in 0..2 * SessionObligations::PROMOTE_THRESHOLD as u64 {
-            // The live ones go last; every third is of an earlier revision.
-            let row = place(if step % 3 == 2 { step / 2 } else { step }, 1_000 - step);
-            rows.insert(row);
-            model.insert(row);
-            if step % 4 == 3 {
-                let gone = *model.iter().nth(model.len() / 2).expect("a row");
-                assert!(model.remove(&gone) && rows.remove(&gone) && !rows.remove(&gone));
-            }
-            assert!(rows.iter_after(None).eq(model.iter().copied()));
-            let after = (Bound::Excluded(row), Bound::Unbounded);
-            assert!(rows.iter_after(Some(row)).eq(model.range(after).copied()));
-        }
-        assert!(matches!(rows, SessionObligations::Large(_)));
     }
 
     /// Against a plain list searched from end to end: the same subscribers,

@@ -23,6 +23,7 @@ mod read;
 mod replay;
 #[cfg(test)]
 mod session_end_size;
+mod session_work;
 mod snapshot;
 mod tables;
 mod wills;
@@ -89,7 +90,8 @@ use message::{Names, VPayload, VPublication};
 use obligations::Obligations;
 use order::{Deliveries, PublicationOrder};
 use replay::{Page, Replay, Streams};
-use tables::{OriginOpTable, RouteTargets, SessionObligations, SessionTable, VRecipe, VSession};
+use session_work::SessionObligations;
+use tables::{OriginOpTable, RouteTargets, SessionTable, VRecipe, VSession};
 use wills::Wills;
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
 
