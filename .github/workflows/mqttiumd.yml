@@ -75,7 +75,7 @@ jobs:
       - name: Fault points of the log store
         run: >-
           cargo test -p mqttiumd-store-volatile --features log-write-points --locked
-          --lib --test log_faults --test log_rotation --test log_changes
+          --lib --test log_faults --test log_rotation --test log_changes --test engine
       # Two tests need features of the stores that no run above turns on
       # alone: the statement profile (`stmt-trace`), and the refusal of a
       # bench whose store carries kill points through Cargo's feature
