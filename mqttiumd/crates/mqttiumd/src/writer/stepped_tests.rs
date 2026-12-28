@@ -19,7 +19,7 @@ fn directory(name: &str) -> PathBuf {
 }
 
 /// A writer built as `spawn_configured` builds it, on a durable
-/// durable store in `dir` with no hooks directory, without its thread.
+/// SQLite store in `dir` with no hooks directory, without its thread.
 fn stepped(dir: &Path, require_existing: bool) -> (Writer, WriterStart) {
     let clock = Arc::new(SystemClock::new().unwrap());
     Writer::stepped(
@@ -1254,7 +1254,7 @@ fn group_trace_header(planted: &str) -> String {
         "scope": {
     "lanes":[0],
             "clients": ["gc-a", "gc-b", "gc-c"],
-            "store": "sqlite",
+            "store": "log",
             "group": GROUP,
             "replay": "r3-group-commit-trace",
             "planted": planted,
@@ -1316,11 +1316,11 @@ fn r3_recorded(
     ));
     read.extend(traced_receive(&writer));
     WRITER_MUTANT.with(|planted| planted.set(None));
-    // The writer is gone; the store is read from its file on a connection
-    // of its own.
+    // The writer is gone; the store is read from its files, as a start reads
+    // them.
     drop(writer_loop);
-    let state =
-        mqttiumd_store_sqlite::inspect(&dir.join("store.sqlite")).expect("the store reads back");
+    let state = mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite"))
+        .expect("the store reads back");
     let mut decisions: Vec<serde_json::Value> = state
         .operations
         .iter()
