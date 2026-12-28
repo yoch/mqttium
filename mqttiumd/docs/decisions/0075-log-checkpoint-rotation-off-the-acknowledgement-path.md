@@ -18,6 +18,9 @@ mode serves what the log holds).
 Amended 26 December 2026, by the project owner (the state of an image
 is shared with the writer, not copied by it).
 
+Amended 28 December 2026, by the project owner (a checkpoint writes what
+changed since the last one).
+
 ## Context
 
 In `--storage-mode log` the store appends each committed group to
@@ -255,6 +258,33 @@ with its two syncs.
   loses none, a second attempt finds the view whole, and the writer, whose
   image is installed, does not free the state: at most the part it has
   just copied.
+
+### What a checkpoint writes
+
+Where this record says that the worker writes an image and that the writer
+installs it, the worker first tries to write into `<path>` what changed since
+the last checkpoint. Everything else stands.
+
+- `<path>` moves from the base of `.mlog` to that of `.mlog.next` in one SQLite
+  transaction. It is never between the two, so recovery reads the same two
+  cases (`C = R0`, `C = R1`), however many crashes came before.
+- The rows of `<path>` that changed or went since the last checkpoint are
+  deleted, then those of the state at `R1` that it lacks are inserted. A
+  message that came and went in between is never written.
+- The pages replaced are kept in `<path>-journal` until the commit, which
+  removes it. A crash before that is undone by the next opening. The directory
+  is synced before the changes are written, since the name of `.mlog.next` must
+  be durable first, and after the commit, since a journal that came back would
+  undo it. Only then is `.mlog.next` renamed over `.mlog`.
+- The image is written, and installed by its rename, where another file has the
+  name `<path>`, where the changes are at least as many rows as the state has,
+  where another program reads `<path>`, and at once after an attempt that
+  failed. An open does the same.
+- An image replaces `<path>` only once no journal is beside it.
+- No format changes. An older binary opens `<path>` as before.
+
+The proof `changes`, the model `log-boundary` and `tests/log_changes.rs` cover
+this section.
 
 ### The worker and its lifetime
 
