@@ -211,7 +211,7 @@ pinned by its file name to its family, replay and planted defect, and the
 traces identical to the kept `trace/*.ndjson`.
 
 **Scope.** Lanes 0 (coordinator), 1 and 2 (shards), clients `gc-a`,
-`gc-b`, `gc-c`, SQLite, the group bound 64, from the booted writer before
+`gc-b`, `gc-c`, SQLite, the group bound 256, from the booted writer before
 its first pass to the store read back once every answer was received. The
 constants are read from the one `GroupFormed` record: `NumMembers`,
 `Repeats` (the members presenting member 1's operation; a repeat of any

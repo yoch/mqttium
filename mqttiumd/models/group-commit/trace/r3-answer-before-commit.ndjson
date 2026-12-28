@@ -1,4 +1,4 @@
-{"family":"group-commit","schema":"mqttiumd-trace/v1","scope":{"clients":["gc-a","gc-b","gc-c"],"from":"the stepped writer booted on a fresh store, no pass ran","group":64,"lanes":[0],"order":"one thread: emission order","planted":"answer-before-commit","replay":"r3-group-commit-trace","store":"sqlite","to":"every answer received, the store read from its file"}}
+{"family":"group-commit","schema":"mqttiumd-trace/v1","scope":{"clients":["gc-a","gc-b","gc-c"],"from":"the stepped writer booted on a fresh store, no pass ran","group":256,"lanes":[0],"order":"one thread: emission order","planted":"answer-before-commit","replay":"r3-group-commit-trace","store":"sqlite","to":"every answer received, the store read from its file"}}
 {"action":"Submit","actor":"coord","obs":{"client":"gc-a","effect":"1:0:1","op":"1:0:1:1"},"ord":1,"seq":0}
 {"action":"Submit","actor":"coord","obs":{"client":"gc-b","effect":"1:0:2","op":"1:0:1:2"},"ord":2,"seq":1}
 {"action":"Submit","actor":"coord","obs":{"client":"gc-a","effect":"1:0:3","op":"1:0:1:1"},"ord":3,"seq":2}

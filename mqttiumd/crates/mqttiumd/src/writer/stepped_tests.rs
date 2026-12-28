@@ -1316,10 +1316,10 @@ fn r3_recorded(
     ));
     read.extend(traced_receive(&writer));
     WRITER_MUTANT.with(|planted| planted.set(None));
-    // The writer is gone; the store is read from its file on a connection
-    // of its own.
+    // The writer is gone; the store is read from its files, as a start reads
+    // them.
     drop(writer_loop);
-    let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
+    let state = mqttiumd_store_volatile::LogStore::inspect(&dir.join("store.sqlite"))
         .expect("the store reads back");
     let mut decisions: Vec<serde_json::Value> = state
         .operations

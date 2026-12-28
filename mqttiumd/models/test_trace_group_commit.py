@@ -495,7 +495,7 @@ class GroupCommit(unittest.TestCase):
                 self.malformed(edited(R3, change), "header")
 
     def test_a_scope_value_of_another_json_type_is_refused(self):
-        for key, value in (("lanes", [False]), ("group", 64.0), ("store", ["sqlite"])):
+        for key, value in (("lanes", [False]), ("group", 256.0), ("store", ["sqlite"])):
             with self.subTest(key=key):
 
                 def change(header, _, key=key, value=value):
