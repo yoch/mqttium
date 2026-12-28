@@ -32,7 +32,7 @@ use mqttiumd_store_api::progress::{Progress, advance};
 use mqttiumd_store_api::{
     AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
 };
-use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
+use mqttiumd_store_sqlite::{OpenError, StoragePolicy, apply_policy, inspect, inspect_policy};
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
 use mqttiumd_store_volatile::{Contents, LogStore, VolatileHandle};
 
@@ -1008,9 +1008,9 @@ fn a_policy_changed_before_the_names_of_the_log_are_undone_is_kept() {
     let backup = dir.join("backup");
     std::fs::create_dir(&backup).unwrap();
     std::fs::set_permissions(&backup, PermissionsExt::from_mode(0o700)).unwrap();
-    let state = SqliteStore::inspect_policy(&path, &old).unwrap();
+    let state = inspect_policy(&path, &old).unwrap();
     let copy = backup.join("before.sqlite");
-    SqliteStore::apply_policy(&path, &old, &new, &state, &copy, |_| {}).unwrap();
+    apply_policy(&path, &old, &new, &state, &copy, |_| {}).unwrap();
 
     std::fs::rename(&wal, suffixed(&path, ".mlog.next")).unwrap();
     std::fs::rename(&sealed, &wal).unwrap();
@@ -2447,7 +2447,7 @@ fn an_image_is_the_state_at_its_rotation_whatever_comes_and_goes_since() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(traffic.world.store.checkpoint_stats().rotations, 1);
-    assert_eq!(SqliteStore::inspect(&path).unwrap(), then);
+    assert_eq!(inspect(&path).unwrap(), then);
 
     let now = traffic.world.store.snapshot().unwrap();
     assert_ne!(now, then);
@@ -4014,7 +4014,7 @@ fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
     let log = open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect("log reopen");
     let by_log = log.snapshot().unwrap();
     drop(log);
-    let by_checkpoint = SqliteStore::inspect(&path).expect("checkpoint alone");
+    let by_checkpoint = inspect(&path).expect("checkpoint alone");
     assert_eq!(by_log, expected, "the log adds nothing to the checkpoint");
     assert_eq!(by_checkpoint, expected, "the checkpoint holds the state");
 }

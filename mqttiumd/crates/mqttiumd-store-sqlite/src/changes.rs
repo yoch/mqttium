@@ -15,12 +15,14 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_store_api::ReadError;
 
+use crate::error::Fault;
+use crate::meta::{read_meta, write_meta, write_run};
 use crate::snapshot::{
     ImageParts, content_number, fault_to_open, insert_rows, meta_of, sync_parent_dir,
 };
+use crate::stored_state::{STATEMENT_STEPS, count_steps};
 use crate::{
-    OpenError, STATEMENT_STEPS, StateRows, StoragePolicy, WriterLease, Written, contents,
-    count_steps, read_meta, security, sessions, write_meta, write_run,
+    OpenError, StateRows, StoragePolicy, WriterLease, Written, contents, security, sessions,
 };
 
 /// The key of a row that a file may hold and that is no longer the same.
@@ -116,14 +118,7 @@ impl StateFile {
         let mut conn = open_to_change(path, lease)?;
         count_steps(&mut conn, STATEMENT_STEPS)?;
         set_journal(&conn, journal)?;
-        conn.execute_batch("PRAGMA synchronous = FULL")?;
-        let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
-        if synchronous != 2 {
-            return Err(OpenError::Setting {
-                name: "synchronous",
-                read_back: synchronous.to_string(),
-            });
-        }
+        sync_fully(&conn)?;
         let version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != security::version(policy) {
             return Err(OpenError::SchemaVersion(version));
@@ -209,6 +204,19 @@ const LOG_PATIENCE: Duration = Duration::from_millis(200);
 /// How long a read of a content waits for the end of the log to move.
 const READ_PATIENCE: Duration = Duration::from_secs(2);
 
+/// Has each commit of `conn` synced, and reads it back.
+pub(crate) fn sync_fully(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch("PRAGMA synchronous = FULL")?;
+    let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    if synchronous != 2 {
+        return Err(OpenError::Setting {
+            name: "synchronous",
+            read_back: synchronous.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn set_journal(conn: &Connection, journal: Journal) -> Result<(), OpenError> {
     let (set, mode) = match journal {
         Journal::Rollback => ("PRAGMA journal_mode = DELETE", "delete"),
@@ -285,7 +293,7 @@ impl StoredContents {
             .and_then(|mut found| found.query_row(params![number, id.as_slice()], |row| row.get(0)))
             .map_err(|error| match error {
                 rusqlite::Error::QueryReturnedNoRows => ReadError::InvalidData,
-                error => crate::Fault::from(error).read_error(),
+                error => Fault::from(error).read_error(),
             })?;
         let bytes: Vec<u8> = bytes;
         if bytes.len() != length {

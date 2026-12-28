@@ -1319,8 +1319,8 @@ fn r3_recorded(
     // The writer is gone; the store is read from its file on a connection
     // of its own.
     drop(writer_loop);
-    let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
-        .expect("the store reads back");
+    let state =
+        mqttiumd_store_sqlite::inspect(&dir.join("store.sqlite")).expect("the store reads back");
     let mut decisions: Vec<serde_json::Value> = state
         .operations
         .iter()
@@ -2087,7 +2087,7 @@ fn a_writer_told_to_stop_starts_no_periodic_image() {
     };
     create(b"served");
     let sessions = || {
-        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        let state = mqttiumd_store_sqlite::inspect(&path).unwrap();
         state.sessions.len()
     };
     assert_eq!(sessions(), 1, "an image is owed at each interval");
@@ -2124,7 +2124,7 @@ fn a_refusal_of_the_store_is_a_step_of_a_stop() {
     assert_eq!(steps_of_an_open(1), 0, "nobody waits for the store yet");
     cancel.store(true, Ordering::Relaxed);
     assert_eq!([2, 3].map(&mut steps_of_an_open), [1, 1]);
-    let store = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite")).unwrap();
+    let store = mqttiumd_store_sqlite::inspect(&dir.join("store.sqlite")).unwrap();
     assert!(store.sessions.is_empty(), "nothing was refused");
     drop(writer_loop);
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,7 +1,6 @@
 //! The store side of a policy reconcile in the in-memory store: the purge of
 //! queued, never-claimed deliveries a target may no longer read, and the
-//! per-target count of durable QoS 1/2 obligations read at recovery. Same
-//! rules as the SQLite store (`mqttiumd-store-sqlite/src/policy_purge.rs`):
+//! per-target count of durable QoS 1/2 obligations read at recovery. Its rules:
 //! key order, `limit` deliveries visited per page, a claimed copy kept, no
 //! time guard, no receipt, a page run again removes nothing more.
 //!

@@ -3,7 +3,7 @@
 use crate::security::{Policy, PolicyRoom, bounded_file, parse_fingerprint};
 use mqttiumd_store_sqlite::{
     PolicyInventory, PolicyMaintenanceError, PolicyTransition, PolicyTransitionPoint,
-    SECURE_SCHEMA_VERSION, SqliteStore,
+    SECURE_SCHEMA_VERSION, apply_policy, inspect_policy, policy_output_path,
 };
 use mqttiumd_store_volatile::LogStore;
 use serde::{Deserialize, Serialize};
@@ -277,11 +277,10 @@ fn execute(options: Options) -> Result<Value, Value> {
     let new = load_policy(&options.new, "invalid_new_policy")?;
     match options.action {
         Action::Plan { out } => {
-            let state = SqliteStore::inspect_policy(&options.db, old.storage())
-                .map_err(maintenance_error)?;
+            let state = inspect_policy(&options.db, old.storage()).map_err(maintenance_error)?;
             let plan = Plan::new(&old, &new, state.into());
-            let out = SqliteStore::policy_output_path(&options.db, &out)
-                .map_err(|_| refusal("plan_output_failed"))?;
+            let out =
+                policy_output_path(&options.db, &out).map_err(|_| refusal("plan_output_failed"))?;
             let bytes = plan.bytes();
             if bytes.len() > PLAN_BYTES {
                 return Err(refusal("capacity_exceeded"));
@@ -322,7 +321,7 @@ fn execute(options: Options) -> Result<Value, Value> {
                 .business
                 .decode()
                 .ok_or_else(|| refusal("invalid_plan"))?;
-            let result = SqliteStore::apply_policy(
+            let result = apply_policy(
                 &options.db,
                 old.storage(),
                 new.storage(),

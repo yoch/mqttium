@@ -20,17 +20,23 @@ use mqttiumd_contract::receipts::ReceiptClosure;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
-    DurableState, Held, InboundRecord, InventoryRows, ObligationPhase, ObligationRecord,
-    OperationRecord, OutboundRecord, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
-    ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES,
-    STORED_TOPIC_BYTES, SessionClockAnchor, SessionRecord,
+    DurableState, InboundRecord, InventoryRows, ObligationPhase, ObligationRecord, OperationRecord,
+    OutboundRecord, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget, ReadError,
+    ReplayStreamRecord, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES,
+    SessionClockAnchor, SessionRecord,
 };
 
+use crate::codec::{
+    blob_digest, blob_exchange, blob_u64, code_cause, code_inbound_phase, code_obligation_phase,
+    code_qos, code_session_state,
+};
 use crate::contents::Contents;
+use crate::counts::check_row_counts;
+use crate::error::Fault;
+use crate::meta::{Meta, read_meta};
+use crate::receipts::decision_of;
 use crate::{
-    Fault, Meta, OpenError, StateMeta, StateRows, Written, blob_digest, blob_exchange, blob_u64,
-    check_row_counts, code_cause, code_inbound_phase, code_obligation_phase, code_qos,
-    code_session_state, decision_of, message_expiry, pubsub, read_meta, reader, receipts, retained,
+    OpenError, StateMeta, StateRows, Written, message_expiry, reader, receipts, retained, routes,
     sessions, will,
 };
 
@@ -134,39 +140,6 @@ impl<'c> StoredRows<'c> {
         self.each(P::SELECT, |row| {
             let (id, record) = payload(row, self.budget)?;
             write(content_number(row.get(3)?)?, id, &record)
-        })
-    }
-
-    /// Reads every row, and keeps what the limits of a run are compared with.
-    /// Those of the payloads were decoded to be measured, and hold no such thing.
-    pub(crate) fn held(&self) -> Result<Held, OpenError> {
-        let mut subscriptions = BTreeMap::<SessionId, u64>::new();
-        let (mut sessions, mut route_targets) = (0, 0);
-        self.sessions(|_, _| {
-            sessions += 1;
-            Ok(())
-        })?;
-        self.routes(|_, at, target| {
-            *subscriptions.entry(target.session).or_default() += 1;
-            route_targets = route_targets.max(at as u64 + 1);
-            Ok(())
-        })?;
-        self.operations(|_, _| Ok(()))?;
-        self.fences(|_| Ok(()))?;
-        self.publications(|_, _, _| Ok(()))?;
-        self.obligations(|_, _| Ok(()))?;
-        self.outbound(|_, _| Ok(()))?;
-        self.inbound(|_, _, _| Ok(()))?;
-        self.replay_streams(|_, _, _| Ok(()))?;
-        self.receipt_frontiers(|_| Ok(()))?;
-        self.retained(|_, _| Ok(()))?;
-        self.wills(|_, _| Ok(()))?;
-        Ok(Held {
-            sessions,
-            subscriptions: subscriptions.values().sum(),
-            session_subscriptions: subscriptions.into_values().max().unwrap_or(0),
-            route_targets,
-            accounts: self.meta.accounts,
         })
     }
 
@@ -338,8 +311,8 @@ impl StateRows for StoredRows<'_> {
         })
     }
 
-    fn retained(&self, mut write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
-        retained::each(self.conn, |topic, entry| write(topic, &entry.record()))
+    fn retained(&self, write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
+        retained::each(self.conn, write)
     }
 
     fn payloads(&self, write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written) -> Written {
@@ -428,7 +401,7 @@ fn number(row: &Row<'_>, index: usize) -> Result<u64, Fault> {
     Ok(blob_u64(reader::borrow_blob(row, index, 8)?)?)
 }
 
-pub(crate) fn flag(row: &Row<'_>, index: usize) -> Result<bool, Fault> {
+fn flag(row: &Row<'_>, index: usize) -> Result<bool, Fault> {
     match row.get::<_, i64>(index)? {
         0 => Ok(false),
         1 => Ok(true),
@@ -465,11 +438,11 @@ fn session(
 
 fn route<'r>(row: &'r Row<'_>, budget: ReadBudget) -> Result<(&'r [u8], RouteTarget), Fault> {
     let filter = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
-    pubsub::route_filter(filter)?;
+    routes::route_filter(filter)?;
     let target = RouteTarget {
         session: session_id(row, 1)?,
         qos: code_qos(row.get(2)?)?,
-        options: pubsub::route_options(row.get(3)?)?,
+        options: routes::route_options(row.get(3)?)?,
     };
     Ok((filter, target))
 }
@@ -522,7 +495,7 @@ pub(crate) fn payload<P: ReadPayload>(
 
 /// Refuses a copy that its message cannot have made. `row` gives the `retain`
 /// of the message in the column `at`, and its `retained_version` in the next.
-pub(crate) fn copy_of_its_message(
+fn copy_of_its_message(
     row: &Row<'_>,
     at: usize,
     publication: PublicationId,
@@ -599,7 +572,7 @@ fn inbound(row: &Row<'_>) -> Result<(SessionId, InboundPacketId, InboundRecord),
 
 fn replay_stream<'r>(row: &'r Row<'_>) -> Result<(SessionId, &'r [u8], ReplayStreamRecord), Fault> {
     let filter = reader::borrow_blob(row, 1, STORED_TOPIC_BYTES)?;
-    pubsub::route_filter(filter)?;
+    routes::route_filter(filter)?;
     let record = ReplayStreamRecord {
         cutoff_rev: Revision::new(number(row, 2)?),
         after_topic: reader::optional_blob(row, 3, STORED_TOPIC_BYTES)?,

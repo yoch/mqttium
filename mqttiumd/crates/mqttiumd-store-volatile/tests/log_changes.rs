@@ -22,7 +22,7 @@ use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
 };
-use mqttiumd_store_sqlite::{OpenError, SqliteStore};
+use mqttiumd_store_sqlite::{OpenError, inspect};
 use mqttiumd_store_volatile::log::{ChangesGate, CheckpointStats, StoreHook, StorePoint};
 use mqttiumd_store_volatile::{Contents, LogStore};
 
@@ -122,9 +122,7 @@ impl Files {
     }
 
     fn revision(&self) -> u64 {
-        SqliteStore::inspect(&self.store())
-            .expect("the file")
-            .revision
+        inspect(&self.store()).expect("the file").revision
     }
 }
 

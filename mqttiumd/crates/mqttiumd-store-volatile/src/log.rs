@@ -73,8 +73,8 @@ use mqttiumd_store_api::{
     SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    ChangedRows, Journal, OpenError, PreparedImage, SqliteStore, StateFile, StateRows,
-    StoragePolicy, StoredContents, StoredState, WriterLease, acquire_writer_lock, copy_state,
+    ChangedRows, Journal, OpenError, PreparedImage, StateFile, StateRows, StoragePolicy,
+    StoredContents, StoredState, WriterLease, acquire_writer_lock, copy_state, inspect,
     prepare_state_image_in, remove_state_sidecars, sync_parent_dir, undo_left_changes,
 };
 
@@ -1527,7 +1527,7 @@ impl LogStore {
                 return Err(segment_replaced());
             }
         }
-        let limits = SqliteStore::inspect(copy).map_err(OpenError::Read)?.limits;
+        let limits = inspect(copy).map_err(OpenError::Read)?.limits;
         Self::open_or_create(copy, StoreIncarnation::new(1), limits, None, true)
     }
 
@@ -4822,7 +4822,7 @@ mod tests {
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_lab::store::wide_conformance;
     use mqttiumd_store_api::{Budget, DurableState, ReceiptLimit, Shares};
-    use mqttiumd_store_sqlite::{Journal, OpenError, SqliteStore, StateFile};
+    use mqttiumd_store_sqlite::{Journal, OpenError, StateFile, inspect};
 
     use super::{
         AdminCommand, AdminDone, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore,
@@ -4930,7 +4930,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         store.install_prepared(&image).unwrap();
         let expected = store.snapshot().unwrap();
-        assert_eq!(SqliteStore::inspect(&path).unwrap(), expected);
+        assert_eq!(inspect(&path).unwrap(), expected);
         drop(store);
         std::fs::remove_dir_all(&directory).unwrap();
     }

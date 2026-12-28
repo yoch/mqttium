@@ -33,8 +33,7 @@ use mqttiumd_store_api::{
     WorkPage, will_content,
 };
 use mqttiumd_store_sqlite::{
-    Journal, SqliteStore, StateFile, StoredState, WriterLease, acquire_writer_lock,
-    save_state_atomic,
+    Journal, StateFile, StoredState, WriterLease, acquire_writer_lock, inspect, save_state_atomic,
 };
 
 use super::*;
@@ -163,7 +162,7 @@ impl Imaged {
         let written = file.write(&Rows { state, lacking }).unwrap();
         written.commit().unwrap();
         drop(file);
-        let held = SqliteStore::inspect(&self.path);
+        let held = inspect(&self.path);
         assert_eq!(held, self.store.snapshot());
     }
 

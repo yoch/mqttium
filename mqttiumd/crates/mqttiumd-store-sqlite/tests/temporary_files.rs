@@ -4,15 +4,16 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
 use mqttiumd_contract::packet::Qos;
-use mqttiumd_contract::session::{SessionAction, SessionEndReason, SessionGuard, SessionLifecycle};
-use mqttiumd_lab::store::conformance::{World, fixture_limits, operation_id};
-use mqttiumd_store_api::{AdminCommand, Applied, DurableStore, Limits};
-use mqttiumd_store_sqlite::kill_points::KillPoint;
-use mqttiumd_store_sqlite::{SqliteStore, keep_temporary_files_beside};
+use mqttiumd_contract::pubsub::SubscriptionOptions;
+use mqttiumd_lab::store::conformance::World;
+use mqttiumd_lab::store::durable::MemoryStore;
+use mqttiumd_store_api::progress::Progress;
+use mqttiumd_store_api::{DurableStore, RouteTarget};
+use mqttiumd_store_sqlite::{acquire_writer_lock, keep_temporary_files_beside, save_state_atomic};
 
 /// The directories of the files that this process has open and that no name
 /// leads to any more.
@@ -24,11 +25,10 @@ fn without_a_name() -> BTreeSet<PathBuf> {
         .collect()
 }
 
-/// The second command of a group ends a session with routes on many pages.
-/// SQLite keeps those pages as they were, in a file once they are many: it is
-/// beside the store.
+/// The indexes of an image are built after its rows. SQLite sorts the topics of
+/// many routes in a file: it is beside the store.
 #[test]
-fn the_pages_kept_for_a_group_stay_in_the_directory_of_its_store() {
+fn the_rows_of_an_index_that_is_built_stay_in_the_directory_of_its_store() {
     let directory =
         std::env::temp_dir().join(format!("mqttiumd-temporary-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
@@ -36,56 +36,27 @@ fn the_pages_kept_for_a_group_stay_in_the_directory_of_its_store() {
     let directory = directory.canonicalize().expect("directory");
     let path = directory.join("store.sqlite");
     keep_temporary_files_beside(&path).expect("a directory that can be written");
-    let limits = Limits {
-        max_topic_bytes: 1_024,
-        ..fixture_limits()
-    };
-    let create = |incarnation, limits| SqliteStore::create(&path, incarnation, limits);
-    let mut world = World::with_limits(
-        &|incarnation, limits| create(incarnation, limits).expect("store"),
-        limits,
-    );
-    for route in 0..200 {
-        let added = world.store.admin(AdminCommand::AddRoute {
-            topic: format!("{route:01000}").into_bytes(),
+
+    let world = World::new(&MemoryStore::create);
+    let mut state = world.store.snapshot().expect("a sound state");
+    for route in 0..10_000 {
+        let target = RouteTarget {
             session: world.b,
             qos: Qos::AtLeastOnce,
-        });
-        assert!(added.is_ok(), "{added:?}");
+            options: SubscriptionOptions::DEFAULT,
+        };
+        let topic = format!("{route:01000}").into_bytes();
+        state.routes.insert(topic, vec![target]);
     }
-    world.route_revision = world.store.snapshot().expect("state").route_revision;
     let seen = Arc::new(Mutex::new(BTreeSet::new()));
     let sink = Arc::clone(&seen);
-    let look = move |point| {
-        if point == KillPoint::CommitPrepared {
-            sink.lock().expect("sink").extend(without_a_name());
-        }
-    };
-    world
-        .store
-        .set_kill_hook(Some(Box::new(look)))
-        .expect("hook");
-    let end = SessionAction::Close {
-        guard: SessionGuard {
-            session: world.b,
-            opened_by: None,
-        },
-        reason: SessionEndReason::Disconnect,
-    };
-    let end = Command {
-        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
-            operation: operation_id(world.epoch, 2),
-            action: end,
-        }))
-        .expect("well formed"),
-        payload: None,
-        digest: None,
-    };
-    let message = world.admission(1, 7, b"message", &[world.c]);
-    let applied = world.store.apply_group(&[&message, &end]).expect("group");
-    assert!(applied.iter().all(Applied::committed_now), "{applied:?}");
+    let work = Progress::telling(Arc::new(AtomicBool::new(false)), move || {
+        sink.lock().expect("sink").extend(without_a_name());
+    });
+    let lease = acquire_writer_lock(&path).expect("the lease");
+    work.watch(|| save_state_atomic(&path, &state, None, &lease))
+        .expect("written");
     let seen = seen.lock().expect("sink").clone();
     assert_eq!(seen, BTreeSet::from([directory.clone()]));
-    drop(world);
     let _ = std::fs::remove_dir_all(&directory);
 }

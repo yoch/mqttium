@@ -1,8 +1,11 @@
 //! Storage authority for a static, authenticated product data set.
 //! Insertion and cleanup run inside the existing session transactions.
 
-use super::{Connection, MAX_CLIENT_ID_BYTES, OpenError, SCHEMA_VERSION, params, reader};
-use mqttiumd_store_api::{InventoryRows, ReadError};
+use rusqlite::{Connection, params};
+
+use mqttiumd_store_api::{InventoryRows, MAX_CLIENT_ID_BYTES, ReadError};
+
+use crate::{OpenError, SCHEMA_VERSION, reader};
 use std::collections::BTreeMap;
 
 pub const SECURE_SCHEMA_VERSION: i64 = 23;
@@ -83,14 +86,14 @@ impl StoragePolicy {
         Ok(())
     }
 
-    pub(super) fn verify(&self, conn: &Connection) -> Result<(), OpenError> {
+    pub(crate) fn verify(&self, conn: &Connection) -> Result<(), OpenError> {
         let read = conn.unchecked_transaction()?;
         self.verify_in(&read)?;
         read.commit()?;
         Ok(())
     }
 
-    pub(super) fn recorded_fingerprint(conn: &Connection) -> Result<[u8; 32], OpenError> {
+    pub(crate) fn recorded_fingerprint(conn: &Connection) -> Result<[u8; 32], OpenError> {
         let mut stmt = conn.prepare("SELECT one, fingerprint FROM security_policy LIMIT 2")?;
         let mut rows = stmt.query([])?;
         let row = rows.next()?.ok_or(OpenError::Corrupt)?;
@@ -105,7 +108,7 @@ impl StoragePolicy {
     }
 
     /// Verify the complete authority inside the caller's frozen snapshot.
-    pub(super) fn verify_in(&self, conn: &Connection) -> Result<(), OpenError> {
+    pub(crate) fn verify_in(&self, conn: &Connection) -> Result<(), OpenError> {
         self.validate()?;
         if Self::recorded_fingerprint(conn)? != self.fingerprint {
             return Err(OpenError::SecurityPolicyMismatch);

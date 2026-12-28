@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use mqttiumd_contract::command::Command;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_store_api::{Applied, ReadError};
-use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_sqlite::inspect;
 use mqttiumd_store_volatile::{Contents, LOG_MAX_GROUP, LOG_WRITE_POINTS_ENABLED, LogStore};
 
 use crate::store::adapter::ApplyGroup;
@@ -159,7 +159,7 @@ fn file_settings(path: &Path) -> rusqlite::Result<FileSettings> {
 
 /// Opens the store that a run left at `path`, under the limits it had.
 pub fn open_log(path: &Path) -> Result<LogStore, ReadError> {
-    let limits = SqliteStore::inspect(path)?.limits;
+    let limits = inspect(path)?.limits;
     // Never used: the store exists.
     let incarnation = StoreIncarnation::new(1);
     LogStore::open_with_contents(path, incarnation, limits, None, true, Contents::OnFile)

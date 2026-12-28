@@ -55,7 +55,7 @@ use mqttiumd_store_api::{
     MessageExpirySweep, ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage,
     RecoveryRefused, Shares, WorkPage,
 };
-use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_sqlite::inspect;
 use mqttiumd_store_volatile::{AdmissionPaths, LogStore, VolatileHandle, VolatileStore};
 
 const PAGE_BYTES: u64 = ReadBudget::PAGE.max_bytes as u64;
@@ -1618,7 +1618,7 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_the_reference()
     let route_revision = vol.route_revision;
     let producer = vol.producer;
     drop(vol);
-    let mut mem = MemoryStore::reopen(SqliteStore::inspect(&path).expect("the image"));
+    let mut mem = MemoryStore::reopen(inspect(&path).expect("the image"));
     let mut reopened =
         VolatileHandle::open_or_create(&path, conformance::INCARNATION, limits, None, true)
             .expect("reopen");

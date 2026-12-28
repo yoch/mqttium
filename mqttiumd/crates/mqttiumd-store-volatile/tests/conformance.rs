@@ -21,7 +21,7 @@ use mqttiumd_store_api::{
     ReceiptLimit, RunLimits,
 };
 use mqttiumd_store_sqlite::{
-    OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
+    OpenError, StoragePolicy, acquire_writer_lock, inspect, save_state_atomic,
 };
 use mqttiumd_store_volatile::{
     Contents, GroupRefused, LogStore, MAX_GROUP, VolatileHandle, VolatileStore,
@@ -475,7 +475,7 @@ fn volatile_handle_snapshot_round_trips_through_its_file_and_enforces_writer_loc
     world.store.save_snapshot().expect("save atomic snapshot");
 
     // Inspector reads the live snapshot cleanly while VolatileHandle holds the writer lock.
-    let inspected = SqliteStore::inspect(&path).expect("inspect snapshot");
+    let inspected = inspect(&path).expect("inspect snapshot");
     assert_eq!(inspected, expected);
     // Second writer is still refused while VolatileHandle lives.
     assert!(matches!(
@@ -512,7 +512,7 @@ fn volatile_handle_snapshot_round_trips_through_its_file_and_enforces_writer_loc
     reopened.save_snapshot().expect("second snapshot");
     drop(reopened);
 
-    assert_eq!(SqliteStore::inspect(&path).expect("re-inspect"), updated);
+    assert_eq!(inspect(&path).expect("re-inspect"), updated);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -10,7 +10,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_sqlite::inspect;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -200,7 +200,7 @@ fn volatile_mode_reports_durability_saves_snapshot_and_reopens_in_durable_mode()
     assert!(events_text.contains("\"volatile_snapshot_saved\""));
 
     // Snapshot file is a genuine Schema-14 SQLite DB with our retained message and persistent session.
-    let inspected = SqliteStore::inspect(&db).expect("inspect snapshot after stop");
+    let inspected = inspect(&db).expect("inspect snapshot after stop");
     assert_eq!(inspected.retained.len(), 1);
     assert!(inspected.retained.contains_key(b"sensors/temp".as_slice()));
 
@@ -260,7 +260,7 @@ fn sigusr1_writes_the_image_now_and_sigusr2_is_answered_in_the_journal() {
         publish_qos1(&mut client, 1, "kept", b"v1", true);
         signal_answered(&child, SIGUSR1, &events, answer);
         if mode == "volatile" {
-            let image = SqliteStore::inspect(&db).expect("the image is whole");
+            let image = inspect(&db).expect("the image is whole");
             assert!(image.retained.contains_key(b"kept".as_slice()));
         }
         signal_answered(&child, SIGUSR2, &events, "signal_not_served");
@@ -352,7 +352,7 @@ fn failed_final_volatile_snapshot_exits_nonzero_and_preserves_prior_snapshot() {
         before_stop_bytes,
         "prior snapshot must remain byte-for-byte intact after failed replacement"
     );
-    let inspected = SqliteStore::inspect(&db).expect("inspect prior snapshot");
+    let inspected = inspect(&db).expect("inspect prior snapshot");
     let retained_pub = inspected
         .retained
         .get(b"keep/me".as_slice())

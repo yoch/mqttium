@@ -1,13 +1,13 @@
 //! Offline lease, complete state binding, and a transactional authority change.
 
-use super::{
-    Connection, OpenError, OpenFlags, ReadBudget, ReadError, SECURE_SCHEMA_VERSION, SqliteStore,
-    StoragePolicy, TransactionBehavior, params, quick_check, read_snapshot, reader, writer_lock,
-    writer_lock_path,
+use crate::stored_state::{quick_check, read_snapshot};
+use crate::{
+    OpenError, SECURE_SCHEMA_VERSION, StoragePolicy, acquire_writer_lock, reader, writer_lock_path,
 };
-use mqttiumd_store_api::{DurableState, PayloadSize, SessionState};
+use mqttiumd_store_api::{DurableState, PayloadSize, ReadBudget, ReadError, SessionState};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -340,26 +340,6 @@ fn inventory(conn: &Connection) -> Result<PolicyInventory, PolicyMaintenanceErro
     })
 }
 
-/// Sidecars are never valid outputs, even when checkpointing has removed them.
-pub(super) fn distinct_destination(db: &Path, output: &Path) -> std::io::Result<PathBuf> {
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = output.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-    let absolute = parent.canonicalize()?.join(name);
-    let db = db.canonicalize()?;
-    let collides = ["", "-wal", "-shm", "-journal"].into_iter().any(|suffix| {
-        let mut path = db.as_os_str().to_owned();
-        path.push(suffix);
-        absolute.as_os_str() == path
-    });
-    if collides || absolute == writer_lock_path(&db) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    Ok(absolute)
-}
-
 fn backup(
     db: &Path,
     from: &Connection,
@@ -368,7 +348,7 @@ fn backup(
     path: &Path,
 ) -> Result<[u8; 32], PolicyMaintenanceError> {
     let failed = PolicyMaintenanceError::Backup;
-    let path = distinct_destination(db, path).map_err(|_| failed)?;
+    let path = policy_output_path(db, path).map_err(|_| failed)?;
     let parent = path.parent().ok_or(failed)?;
     let meta = fs::metadata(parent).map_err(|_| failed)?;
     if !meta.is_dir() || meta.mode() & 0o077 != 0 || path.symlink_metadata().is_ok() {
@@ -438,120 +418,134 @@ fn backup(
     result
 }
 
-impl SqliteStore {
-    /// Inspects one committed WAL snapshot without settling the writer or
-    /// advancing an epoch. A live writer can make the plan stale.
-    pub fn inspect_policy(
-        path: &Path,
-        old: &StoragePolicy,
-    ) -> Result<PolicyInventory, PolicyMaintenanceError> {
-        let db = database_path(path)?;
+/// Validates the path of an output before its creation, that of a plan included.
+/// Sidecars are never valid outputs, even when checkpointing has removed them.
+pub fn policy_output_path(db: &Path, output: &Path) -> std::io::Result<PathBuf> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = output.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let absolute = parent.canonicalize()?.join(name);
+    let db = db.canonicalize()?;
+    let collides = ["", "-wal", "-shm", "-journal"].into_iter().any(|suffix| {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        absolute.as_os_str() == path
+    });
+    if collides || absolute == writer_lock_path(&db) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(absolute)
+}
+
+/// Inspects one committed WAL snapshot without settling the writer or
+/// advancing an epoch. A live writer can make the plan stale.
+pub fn inspect_policy(
+    path: &Path,
+    old: &StoragePolicy,
+) -> Result<PolicyInventory, PolicyMaintenanceError> {
+    let db = database_path(path)?;
+    let conn = connect(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let read = conn.unchecked_transaction()?;
+    check_schema(&read)?;
+    old.verify_in(&read)?;
+    let result = inventory(&read)?;
+    read.commit()?;
+    Ok(result)
+}
+
+/// The product checks the grants. The store independently enforces
+/// immutable existing owners and exact old and new authority rows.
+pub fn apply_policy(
+    path: &Path,
+    old: &StoragePolicy,
+    new: &StoragePolicy,
+    expected: &PolicyInventory,
+    destination: &Path,
+    mut observe: impl FnMut(PolicyTransitionPoint),
+) -> Result<PolicyTransition, PolicyMaintenanceError> {
+    old.validate()?;
+    new.validate()?;
+    if old
+        .owners
+        .iter()
+        .any(|(id, owner)| new.owners.get(id) != Some(owner))
+    {
+        return Err(PolicyMaintenanceError::OwnerChange);
+    }
+    let db = database_path(path)?;
+    let _lease = acquire_writer_lock(&db)?;
+    let backup_sha256 = {
         let conn = connect(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let read = conn.unchecked_transaction()?;
         check_schema(&read)?;
-        old.verify_in(&read)?;
-        let result = inventory(&read)?;
-        read.commit()?;
-        Ok(result)
-    }
-
-    /// Validates output paths before creation, including plan outputs.
-    pub fn policy_output_path(db: &Path, output: &Path) -> std::io::Result<PathBuf> {
-        distinct_destination(db, output)
-    }
-
-    /// The product checks the grants. The store independently enforces
-    /// immutable existing owners and exact old and new authority rows.
-    pub fn apply_policy(
-        path: &Path,
-        old: &StoragePolicy,
-        new: &StoragePolicy,
-        expected: &PolicyInventory,
-        destination: &Path,
-        mut observe: impl FnMut(PolicyTransitionPoint),
-    ) -> Result<PolicyTransition, PolicyMaintenanceError> {
-        old.validate()?;
-        new.validate()?;
-        if old
-            .owners
-            .iter()
-            .any(|(id, owner)| new.owners.get(id) != Some(owner))
-        {
-            return Err(PolicyMaintenanceError::OwnerChange);
-        }
-        let db = database_path(path)?;
-        let _lease = writer_lock(&db)?;
-        let backup_sha256 = {
-            let conn = connect(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let read = conn.unchecked_transaction()?;
-            check_schema(&read)?;
-            let fingerprint = StoragePolicy::recorded_fingerprint(&read)?;
-            let old_authority = fingerprint == old.fingerprint;
-            let policy = if old_authority {
-                old
-            } else if fingerprint == new.fingerprint {
-                new
-            } else {
-                return Err(PolicyMaintenanceError::UnknownAuthority);
-            };
-            policy.verify_in(&read)?;
-            if inventory(&read)? != *expected {
-                return Err(PolicyMaintenanceError::StalePlan);
-            }
-            if !old_authority {
-                return Ok(PolicyTransition::AlreadyApplied);
-            }
-            if old.fingerprint == new.fingerprint {
-                new.verify_in(&read)?;
-                return Ok(PolicyTransition::Unchanged);
-            }
-            let copied = backup(&db, &read, old, expected.sha256, destination)?;
-            read.commit()?;
-            copied
+        let fingerprint = StoragePolicy::recorded_fingerprint(&read)?;
+        let old_authority = fingerprint == old.fingerprint;
+        let policy = if old_authority {
+            old
+        } else if fingerprint == new.fingerprint {
+            new
+        } else {
+            return Err(PolicyMaintenanceError::UnknownAuthority);
         };
+        policy.verify_in(&read)?;
+        if inventory(&read)? != *expected {
+            return Err(PolicyMaintenanceError::StalePlan);
+        }
+        if !old_authority {
+            return Ok(PolicyTransition::AlreadyApplied);
+        }
+        if old.fingerprint == new.fingerprint {
+            new.verify_in(&read)?;
+            return Ok(PolicyTransition::Unchanged);
+        }
+        let copied = backup(&db, &read, old, expected.sha256, destination)?;
+        read.commit()?;
+        copied
+    };
 
-        let mut conn = connect(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        check_schema(&tx)?;
-        old.verify_in(&tx)?;
-        if business_sha256(&tx)? != expected.sha256 {
-            return Err(PolicyMaintenanceError::StalePlan);
-        }
-        if tx.execute(
-            "UPDATE security_policy SET fingerprint=?1 WHERE one=1 AND fingerprint=?2",
-            params![new.fingerprint.as_slice(), old.fingerprint.as_slice()],
-        )? != 1
-        {
-            return Err(PolicyMaintenanceError::StalePlan);
-        }
-        observe(PolicyTransitionPoint::FingerprintStaged);
-        {
-            let mut add = tx.prepare("INSERT INTO security_client_owners VALUES (?1, ?2)")?;
-            for (id, owner) in &new.owners {
-                if !old.owners.contains_key(id) {
-                    add.execute(params![id, owner])?;
-                }
+    let mut conn = connect(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    check_schema(&tx)?;
+    old.verify_in(&tx)?;
+    if business_sha256(&tx)? != expected.sha256 {
+        return Err(PolicyMaintenanceError::StalePlan);
+    }
+    if tx.execute(
+        "UPDATE security_policy SET fingerprint=?1 WHERE one=1 AND fingerprint=?2",
+        params![new.fingerprint.as_slice(), old.fingerprint.as_slice()],
+    )? != 1
+    {
+        return Err(PolicyMaintenanceError::StalePlan);
+    }
+    observe(PolicyTransitionPoint::FingerprintStaged);
+    {
+        let mut add = tx.prepare("INSERT INTO security_client_owners VALUES (?1, ?2)")?;
+        for (id, owner) in &new.owners {
+            if !old.owners.contains_key(id) {
+                add.execute(params![id, owner])?;
             }
         }
-        new.verify_in(&tx)?;
-        if business_sha256(&tx)? != expected.sha256 {
+    }
+    new.verify_in(&tx)?;
+    if business_sha256(&tx)? != expected.sha256 {
+        return Err(PolicyMaintenanceError::BusinessStateChanged);
+    }
+    tx.commit()
+        .map_err(|_| PolicyMaintenanceError::CommitUnknown)?;
+    observe(PolicyTransitionPoint::Committed);
+    let readback = || -> Result<(), PolicyMaintenanceError> {
+        let read = conn.unchecked_transaction()?;
+        check_schema(&read)?;
+        new.verify_in(&read)?;
+        if business_sha256(&read)? != expected.sha256 {
             return Err(PolicyMaintenanceError::BusinessStateChanged);
         }
-        tx.commit()
-            .map_err(|_| PolicyMaintenanceError::CommitUnknown)?;
-        observe(PolicyTransitionPoint::Committed);
-        let readback = || -> Result<(), PolicyMaintenanceError> {
-            let read = conn.unchecked_transaction()?;
-            check_schema(&read)?;
-            new.verify_in(&read)?;
-            if business_sha256(&read)? != expected.sha256 {
-                return Err(PolicyMaintenanceError::BusinessStateChanged);
-            }
-            read.commit()?;
-            Ok(())
-        };
-        readback().map_err(|_| PolicyMaintenanceError::ReadbackFailed)?;
-        Ok(PolicyTransition::Applied { backup_sha256 })
-    }
+        read.commit()?;
+        Ok(())
+    };
+    readback().map_err(|_| PolicyMaintenanceError::ReadbackFailed)?;
+    Ok(PolicyTransition::Applied { backup_sha256 })
 }
