@@ -149,6 +149,7 @@ impl ReadMeter {
 }
 
 /// The claim of the delivery `id`, if it agrees with its session.
+#[inline]
 pub(crate) fn delivery_claim(
     tables: &StateTables<'_>,
     id: DeliveryId,
@@ -488,6 +489,7 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
 
 /// The rules of the message `id`, of its own content and of its deliveries,
 /// which `held` then counts.
+#[inline]
 fn check_message(
     tables: &StateTables<'_>,
     id: PublicationId,
@@ -518,21 +520,19 @@ fn check_message(
     if !stored && message.count() != 0 {
         return Err(ReadError::InvalidData);
     }
-    message
-        .deliveries_after(None)
-        .try_for_each(|(index, delivery)| {
-            if index != 0 {
-                step()?;
-            }
-            let id = DeliveryId {
-                publication: id,
-                index,
-            };
-            held.obligations += 1;
-            held.claims += usize::from(delivery.packet_id.is_some());
-            check_delivery(id.publication, message, delivery)?;
-            delivery_claim(tables, id, message, delivery).map(drop)
-        })
+    message.try_each(|index, delivery| {
+        if index != 0 {
+            step()?;
+        }
+        let id = DeliveryId {
+            publication: id,
+            index,
+        };
+        held.obligations += 1;
+        held.claims += usize::from(delivery.packet_id.is_some());
+        check_delivery(id.publication, message, delivery)?;
+        delivery_claim(tables, id, message, delivery).map(drop)
+    })
 }
 
 /// Whether a sweep can read the message `id`, `visited` copies of which it

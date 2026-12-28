@@ -385,7 +385,9 @@ impl Run {
 
 /// The order is that of the messages, and each has its deliveries in order.
 fn check_order(store: &VolatileStore) {
-    let live: BTreeSet<_> = deliveries(&store.messages, Walk::All).map(|(id, ..)| id).collect();
+    let live: BTreeSet<_> = deliveries(&store.messages, Walk::All)
+        .map(|(id, ..)| id)
+        .collect();
     let publications: BTreeSet<_> = store.messages.iter().map(|(id, _)| id).collect();
     assert!(store.publication_order.from(None).eq(publications));
     let ordered = store.deliveries_after(None).map(|(id, ..)| id);

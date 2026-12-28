@@ -468,6 +468,23 @@ impl Message {
             .chain(more.map(|(index, delivery)| (*index, delivery)))
     }
 
+    /// `with` on each of its live deliveries, in order, until one fails.
+    #[inline]
+    pub(crate) fn try_each<E>(
+        &self,
+        mut with: impl FnMut(u32, &Delivery) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(first) = &self.first {
+            with(0, first)?;
+        }
+        if let Some(more) = &self.more {
+            for (index, delivery) in more.deliveries.iter() {
+                with(*index, delivery)?;
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn delivery(&self, index: u32) -> Option<&Delivery> {
         match index {
