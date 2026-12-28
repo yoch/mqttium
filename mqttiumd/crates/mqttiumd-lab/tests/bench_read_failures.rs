@@ -52,7 +52,25 @@ struct Case {
     valid_pages: usize,
 }
 
-const CASES: [Case; 5] = [
+const CASES: [Case; 7] = [
+    // The log store reads every row when it opens: a damaged one is refused
+    // there, before an epoch is opened or a page given.
+    Case {
+        name: "damaged-route",
+        mutation: Mutation::Route,
+        page: 64,
+        code: Some("InvalidData"),
+        phase: Some("Open"),
+        valid_pages: 0,
+    },
+    Case {
+        name: "client-id-over-limit",
+        mutation: Mutation::ClientLimit,
+        page: 64,
+        code: Some("LimitExceeded"),
+        phase: Some("Open"),
+        valid_pages: 0,
+    },
     Case {
         name: "meta-before-started",
         mutation: Mutation::Meta,
@@ -91,36 +109,6 @@ const CASES: [Case; 5] = [
         page: 64,
         code: None,
         phase: None,
-        valid_pages: 0,
-    },
-];
-
-/// Damages of a row, which a store that reads its rows page by page meets in
-/// its recovery. The log store reads every row when it opens: it refuses each
-/// with the same code, in the phase `Open`, before an epoch is opened.
-const IN_A_PAGE: [Case; 3] = [
-    Case {
-        name: "route-before-first-page",
-        mutation: Mutation::Route,
-        page: 64,
-        code: Some("InvalidData"),
-        phase: Some("Recovery"),
-        valid_pages: 0,
-    },
-    Case {
-        name: "route-after-valid-page",
-        mutation: Mutation::Route,
-        page: 3,
-        code: Some("InvalidData"),
-        phase: Some("Recovery"),
-        valid_pages: 1,
-    },
-    Case {
-        name: "client-id-over-limit",
-        mutation: Mutation::ClientLimit,
-        page: 64,
-        code: Some("LimitExceeded"),
-        phase: Some("Recovery"),
         valid_pages: 0,
     },
 ];
@@ -636,17 +624,6 @@ fn read_failure_reception() {
     if export.is_none() {
         fs::remove_dir_all(out).unwrap();
     }
-}
-
-#[test]
-#[ignore = "the log store refuses these rows in the phase Open, not Recovery"]
-fn a_damaged_row_is_received_in_the_recovery() {
-    let root = bench_support::root().canonicalize().unwrap();
-    let out = bench_support::fresh("typed-row-reception");
-    for case in IN_A_PAGE {
-        receive(&root, &out.join(case.name), case);
-    }
-    fs::remove_dir_all(out).unwrap();
 }
 
 #[test]
