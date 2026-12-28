@@ -128,6 +128,9 @@ pub struct Sizing {
     pub bytes: u64,
     /// Whether the configuration does not give the bytes themselves.
     calculated: bool,
+    /// The most that the Wills may take where they are in memory and `bytes`
+    /// is not of it.
+    wills: Option<u64>,
 }
 
 impl Sizing {
@@ -137,16 +140,19 @@ impl Sizing {
         mode: StorageMode,
         db: &Path,
     ) -> Result<Self, Failure> {
-        let medium = match mode {
-            StorageMode::Durable => file_system(db),
+        let memory = memory(Path::new("/"));
+        let (medium, wills) = match mode {
+            StorageMode::Durable => (file_system(db), memory.map(wills_in)),
             StorageMode::Log | StorageMode::Volatile { .. } => {
-                memory(Path::new("/")).ok_or(ReadError::Unavailable)
+                (memory.ok_or(ReadError::Unavailable), None)
             }
         };
-        Self::of(setting, Self::default_of(mode), medium).map_err(|cause| Failure {
+        let sizing = Self::of(setting, Self::default_of(mode), medium);
+        let sizing = sizing.map_err(|cause| Failure {
             read: Some((cause, ReadPhase::Open)),
             ..Failure::plain("stored_messages_limit_unmeasured")
-        })
+        })?;
+        Ok(Self { wills, ..sizing })
     }
 
     /// A quarter of what holds the store. In memory, `CleanSessions` has its part
@@ -173,21 +179,20 @@ impl Sizing {
             medium: medium.ok(),
             bytes: limit.bytes(medium)?,
             calculated: !matches!(setting, Some(SizeSetting::Bytes(_))),
+            wills: None,
         })
     }
 
-    /// What the messages and the Wills may take of it. The last ninth is for
-    /// the retained messages that were replaced and that a client still has
+    /// The limits of a run of these `capacities`. The last ninth of the bytes is
+    /// for the retained messages that were replaced and that a client still has
     /// to receive.
-    const fn stored(&self) -> u64 {
-        self.bytes - self.bytes / 9
-    }
-
-    /// The limits of a run of these `capacities`.
     #[must_use]
-    pub const fn limits(&self, capacities: &Capacities) -> RunLimits {
+    pub fn limits(&self, capacities: &Capacities) -> RunLimits {
+        let mut limits = crate::writer::run_limits(self.bytes - self.bytes / 9, capacities);
+        let wills = &mut limits.budget.wills;
+        *wills = self.wills.map_or(*wills, |most| most.min(*wills));
         RunLimits {
-            limits: crate::writer::run_limits(self.stored(), capacities),
+            limits,
             calculated: self.calculated,
             calculated_count: false,
         }
@@ -196,7 +201,7 @@ impl Sizing {
     /// The journal's record of the size. The bytes are texts: they pass the
     /// 32-bit integers of the journal.
     pub fn details(&self) -> serde_json::Value {
-        let budget = crate::writer::limits(self.stored()).budget;
+        let budget = self.limits(&Capacities::DEFAULT).limits.budget;
         let mut details = json!({
             "setting": self.limit.to_string(),
             "limit_bytes": self.bytes.to_string(),
@@ -239,10 +244,16 @@ impl Sizing {
         let limits = self.limits(capacities).limits;
         let (budget, wills) = (limits.budget, u64::from(capacities.wills));
         let room = |share: u64| share / budget.message;
+        // They are in memory where the messages are on file.
+        let of_memory = if self.wills == Some(budget.wills) {
+            format!(", which have {WILLS_PERCENT}% of the memory")
+        } else {
+            String::new()
+        };
         (room(budget.messages()) < limits.references.messages() || room(budget.wills) < wills)
             .then(|| {
                 format!(
-                    "the {} bytes of mqttiumd_stored_messages_limit {} hold at most {} messages of one receiver and {} Wills",
+                    "the {} bytes of mqttiumd_stored_messages_limit {} hold at most {} messages of one receiver and {} Wills{of_memory}",
                     self.bytes,
                     self.limit,
                     room(budget.messages()),
@@ -252,10 +263,20 @@ impl Sizing {
     }
 }
 
+/// The part of the memory for the stored messages where they are on file, and
+/// that of the Wills, which stay in memory. The rest of the quarter is that of
+/// `CleanSessions`.
+const ROWS_PERCENT: u64 = 14;
+const WILLS_PERCENT: u64 = 25 - CleanSessions::PERCENT as u64 - ROWS_PERCENT;
+
+/// The most that the Wills may take of this memory.
+const fn wills_in(memory: Medium) -> u64 {
+    memory.total / 100 * WILLS_PERCENT
+}
+
 /// The stored messages that the memory has room for in `mode`, where nothing
-/// else bounds what they take of it: in the `durable` mode their contents are in
-/// the file alone, and `Sizing` bounds what they take there. The rest of the
-/// quarter is that of `CleanSessions`.
+/// else bounds what they take of it: in the `durable` mode what is sent of them
+/// is in the file alone, and `Sizing` bounds what they take there.
 #[must_use]
 pub fn messages_in_memory(mode: StorageMode) -> Option<u32> {
     match mode {
@@ -265,10 +286,10 @@ pub fn messages_in_memory(mode: StorageMode) -> Option<u32> {
 }
 
 fn rows_in(memory: Medium) -> u32 {
-    /// What a stored message takes of the memory without its content: its rows
-    /// and those that lead to them.
-    const ROWS: u64 = 450;
-    let part = memory.total / 100 * u64::from(25 - CleanSessions::PERCENT);
+    /// What a stored message takes of the memory once it is on file: what ends
+    /// it, and what leads to that.
+    const ROWS: u64 = 300;
+    let part = memory.total / 100 * ROWS_PERCENT;
     u32::try_from(part / ROWS).unwrap_or(u32::MAX)
 }
 
@@ -588,6 +609,7 @@ fn limit_in(group: &Path, file: &OsStr) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mqttiumd_store_api::Budget;
 
     const QUARTER: SizeSetting = Sizing::default_of(StorageMode::Durable);
 
@@ -669,11 +691,11 @@ mod tests {
             in_memory: Some(rows_in(gib)),
             ..Written::default()
         };
-        assert_eq!(written.capacities().stored_messages, 453_357);
+        assert_eq!(written.capacities().stored_messages, 501_079);
         assert_eq!(
             fewer_messages(&written).as_deref(),
             Some(
-                "mqttiumd_max_stored_messages 2000000 is lowered to 453357, what the memory has room for in the durable mode"
+                "mqttiumd_max_stored_messages 2000000 is lowered to 501079, what the memory has room for in the durable mode"
             )
         );
         // Not written, nobody asked for more.
@@ -686,6 +708,38 @@ mod tests {
         assert_eq!(fewer_messages(&calculated), None);
         assert!(messages_in_memory(StorageMode::Durable).is_some());
         assert_eq!(messages_in_memory(StorageMode::Log), None);
+    }
+
+    /// Where the messages are on file the Wills are in memory all the same: they
+    /// have a part of it, whatever the size of the file system.
+    #[test]
+    fn the_memory_bounds_the_wills_where_the_messages_are_on_file() {
+        let gib = machine("wills", Some(1 << 20), &[]).unwrap();
+        let disk = Medium {
+            name: "file system",
+            total: 1 << 40,
+            available: None,
+        };
+        let sized = Sizing::of(None, QUARTER, Ok(disk)).unwrap();
+        let budget = |sizing: Sizing| sizing.limits(&Capacities::DEFAULT).limits.budget;
+        let of_disk = budget(sized);
+        let wills = Some(wills_in(gib));
+        let of_memory = budget(Sizing { wills, ..sized });
+        assert_eq!(of_memory.wills, 53_687_090);
+        assert_eq!(
+            of_memory,
+            Budget {
+                wills: of_memory.wills,
+                ..of_disk
+            }
+        );
+        // A smaller file system bounds them first.
+        let small = Sizing::of(Some(SizeSetting::Bytes(9 << 20)), QUARTER, Ok(disk)).unwrap();
+        assert_eq!(budget(Sizing { wills, ..small }), budget(small));
+
+        let start = |mode| Sizing::at_start(None, mode, Path::new("/")).unwrap().wills;
+        assert!(start(StorageMode::Durable).is_some());
+        assert_eq!(start(StorageMode::Log), None);
     }
 
     /// A machine of `meminfo` KiB, whose files are `files`.
@@ -841,6 +895,17 @@ mod tests {
             )
         );
         assert_eq!(of(256 << 20).short_of(&Capacities::DEFAULT), None);
+        // What the Wills may not take is for the messages.
+        let in_memory = Sizing {
+            wills: Some(12_800_000),
+            ..of(1_440_000_000)
+        };
+        assert_eq!(
+            in_memory.short_of(&many).as_deref(),
+            Some(
+                "the 1440000000 bytes of mqttiumd_stored_messages_limit 1440000000 hold at most 990000 messages of one receiver and 10000 Wills, which have 5% of the memory"
+            )
+        );
     }
 
     #[test]

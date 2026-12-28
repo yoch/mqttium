@@ -184,11 +184,12 @@ holds the store. It is read once, at the start. Where the system does not tell
 that size (the memory, on macOS; a file system that reports none), the stored
 messages may take 256 MiB if nothing is written, and a percentage that is
 written refuses the start (`stored_messages_limit_unmeasured`): a size must be
-given. In the `durable` mode the contents of the messages are in the file, and what
-says who has each of them to receive is in memory too, about 450 bytes a
-message. The number of the stored messages is therefore bounded by 19% of the
-memory in that mode, 450,000 on a machine of 1 GiB: a higher
-`mqttiumd_max_stored_messages` is lowered to it, with a warning at the start. A
+given. In the `durable` mode the messages are in the file, and what says who has
+each of them to receive is in memory too, at most 300 bytes a message. The
+number of the stored messages is therefore bounded by 14% of the memory in that
+mode, 500,000 on a machine of 1 GiB: a higher `mqttiumd_max_stored_messages` is
+lowered to it, with a warning at the start. The Wills stay in memory whole: in
+that mode they may take 5% of it at most, 53 MB on that machine. A
 store that holds more, since the memory was reduced, starts, says so, and
 refuses what adds to them until enough is released. A message counts its content (its payload, its topic and its
 properties) and 1,280 bytes, and 960 bytes for each receiver after the first.
@@ -450,7 +451,7 @@ bytes for 800 receivers counts 768,336: that machine keeps 206 of them, and
 in MQTT 5; in MQTT 3.1.1 its connection is closed without an acknowledgement.
 
 In the `log` mode, what a checkpoint takes while it is written is not in the
-limit (in the `durable` mode neither, for the 19% above): until then the messages that end keep their memory, and the rows that
+limit (in the `durable` mode neither, for the 14% above): until then the messages that end keep their memory, and the rows that
 change are copied. That is at most as much again as the state took when it
 began, and about 60 bytes a message for the thread that writes it. On a
 machine of 512 MiB, write `mqttiumd_stored_messages_limit 17%` in this mode, 12%
