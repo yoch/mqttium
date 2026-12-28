@@ -35,12 +35,7 @@ pub(super) fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) 
         let filter = vec![0, 1, 0, 0, 3, b'd', b'u', b'e', 1];
         runtime.packet(generation, 0x82, filter).unwrap();
         assert_eq!(served_frame(runtime, &mut client).0, 0x90);
-        runtime.close(generation, "test_lost").unwrap();
-        until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.closing_facts() == 0
-                && r.lifecycle_inflight.is_empty()
-        });
+        detach(runtime, generation);
     }
 }
 

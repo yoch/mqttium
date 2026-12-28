@@ -930,6 +930,20 @@ fn until(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> bool) {
     until_within(runtime, PATIENCE, condition);
 }
 
+/// `generation` loses its transport, and its session is detached. The transport
+/// may end after the lifecycle is at rest: the session detaches then.
+#[track_caller]
+fn detach(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
+    runtime.close(generation, "test_lost").unwrap();
+    until(runtime, |r| {
+        !r.peers.contains_key(&generation)
+            && !r.owner.session_status().lifecycle_pending
+            && r.lifecycle.is_empty()
+            && r.closing_facts() == 0
+            && r.lifecycle_inflight.is_empty()
+    });
+}
+
 /// `until` for a wait that spans several durable commits, one after the
 /// other: its budget is that of the commits on a slow disk.
 #[track_caller]

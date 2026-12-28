@@ -77,14 +77,11 @@ fn detached_expiring(runtime: &mut Runtime<'_>, count: usize) {
         runtime.connect(generation, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut client);
-        runtime.close(generation, "test_lost").unwrap();
-        settle(runtime);
+        detach(runtime, generation);
     }
 }
 
 pub(super) fn queue_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
-    // A transport may say its last word after `settle`: its session detaches then.
-    until(runtime, |r| r.expiry_timers.len() >= count);
     clock.set(sample(1_000_000_000));
     while expiries_waiting(runtime) < count {
         runtime.expire_sessions().unwrap();
@@ -98,8 +95,7 @@ fn detached_subject(runtime: &mut Runtime<'_>) {
         .unwrap();
     until(runtime, |r| r.session_requests.is_empty());
     assert_eq!(read_frame(&mut client).0, 0x20);
-    runtime.close(first, "test_lost").unwrap();
-    settle(runtime);
+    detach(runtime, first);
 }
 
 fn read_will_checks(runtime: &mut Runtime<'_>) {
@@ -522,8 +518,7 @@ fn detached_named(runtime: &mut Runtime<'_>, prefix: &str, count: usize, seconds
         runtime.connect(generation, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut client);
-        runtime.close(generation, "test_lost").unwrap();
-        settle(runtime);
+        detach(runtime, generation);
     }
 }
 

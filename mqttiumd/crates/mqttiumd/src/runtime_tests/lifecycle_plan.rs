@@ -50,12 +50,7 @@ fn detached_expiring(runtime: &mut Runtime<'_>, prefix: &str, count: usize) {
         runtime.connect(generation, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut client);
-        runtime.close(generation, "test_lost").unwrap();
-        until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.lifecycle.is_empty()
-                && r.lifecycle_inflight.is_empty()
-        });
+        detach(runtime, generation);
     }
 }
 

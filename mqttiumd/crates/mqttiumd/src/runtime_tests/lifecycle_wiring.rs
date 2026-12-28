@@ -81,8 +81,7 @@ fn detached(runtime: &mut Runtime<'_>, prefix: &str, count: usize, seconds: u32)
             format!("{prefix}-{n}").as_bytes(),
             SessionExpiry::After(seconds),
         );
-        runtime.close(generation, "test_lost").unwrap();
-        settle(runtime);
+        detach(runtime, generation);
     }
 }
 
