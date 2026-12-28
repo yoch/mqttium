@@ -69,6 +69,30 @@
       ]
     },
     {
+      "config": "MLogBoundary-mut-retry-trusts-commit.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverRefusesItsStore",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
+          "test": "a_commit_undone_by_a_power_cut_is_made_again"
+        }
+      ]
+    },
+    {
+      "config": "MLogBoundary-mut-start-trusts-commit.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverRefusesItsStore",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
+          "test": "a_commit_undone_by_a_power_cut_is_made_again"
+        }
+      ]
+    },
+    {
       "config": "MLogBoundary-comparison-commit-in-pieces.cfg",
       "kind": "comparison",
       "expect": "violation",

@@ -19,13 +19,16 @@ CONSTANTS
     COMMIT_IN_PIECES,       (* a start commits a log by parts               *)
     ANSWER_BEFORE_DIR_SYNC, (* a frame is answered in a log whose name may  *)
                             (* be lost                                      *)
-    SEAL_BEFORE_CUT         (* a log is sealed with a frame that its writer *)
+    SEAL_BEFORE_CUT,        (* a log is sealed with a frame that its writer *)
                             (* gave up at its end                           *)
+    TRUST_COMMIT_FOUND      (* who takes a commit found in the file for a   *)
+                            (* durable one: nobody, a retry or a start      *)
 
 ASSUME /\ MAX_OPS \in Nat \ {0}
        /\ MAX_CUTS \in Nat
        /\ MAX_KILLS \in Nat
        /\ {COMMIT_IN_PIECES, ANSWER_BEFORE_DIR_SYNC, SEAL_BEFORE_CUT} \subseteq BOOLEAN
+       /\ TRUST_COMMIT_FOUND \in {"nobody", "retry", "start"}
 
 OPS == 1..MAX_OPS
 (* Two logs at most have a name, visible or durable. *)
@@ -181,7 +184,8 @@ CommitChanges ==
     /\ file' = With(file, segs[vis.mlog])
     /\ \E synced \in BOOLEAN :
         /\ held' = IF synced THEN file' ELSE held
-        /\ rot' = IF synced THEN "written" ELSE "next"
+        /\ rot' = IF synced \/ (TRUST_COMMIT_FOUND = "retry" /\ file.rev = segs[active].base)
+                  THEN "written" ELSE "next"
     /\ UNCHANGED <<segs, vis, dur, answered, nextOp, faults, phase,
                    active, rev, live, tail, due>>
 
@@ -269,7 +273,7 @@ Read ==
                 ELSE IF file.rev = segs[vis.next].base THEN "promote"
                 ELSE "write"
     /\ dur' = vis
-    /\ held' = file
+    /\ held' = IF TRUST_COMMIT_FOUND = "start" THEN held ELSE file
     /\ segs' = Kept([id \in SEG |-> Synced(segs[id])], vis, vis)
     /\ UNCHANGED <<vis, file, answered, nextOp, faults, memory>>
 

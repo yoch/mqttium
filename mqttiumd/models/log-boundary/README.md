@@ -55,5 +55,10 @@ start syncs it before it relies on it.
 - `MLogBoundary-mut-seal-before-cut.cfg`: a log sealed with a frame that its
   writer gave up no longer ends where the next one begins, and the start refuses
   the pair.
+- `MLogBoundary-mut-retry-trusts-commit.cfg` and
+  `MLogBoundary-mut-start-trusts-commit.cfg`: a commit reported failed, or left
+  by a killed process, is in the file and not yet durable. A retry, or a start,
+  that takes it for done gives the new log the name of the old one; a power cut
+  then undoes the commit, and the file is before the only log left.
 - `MLogBoundary-comparison-commit-in-pieces.cfg`: a start that commits a long log
   by parts, killed between two of them, leaves a file at the base of neither log.
