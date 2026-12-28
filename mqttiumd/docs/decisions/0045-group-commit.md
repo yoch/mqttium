@@ -32,6 +32,9 @@ worker puts the session commands and the ordinary commands that wait in one
 group ("Left open", group formation; the rule is in section 4 of record 0069).
 The store and its method are unchanged.
 
+Amended by 0088 (accepted): this engine no longer serves the mode `durable`
+of the broker, which has that of the log.
+
 ## Context
 
 Every command of the SQLite store is one `BEGIN IMMEDIATE` … `COMMIT`

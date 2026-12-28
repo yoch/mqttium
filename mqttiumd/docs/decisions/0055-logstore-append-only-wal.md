@@ -15,6 +15,10 @@ An exchange at QoS 2 is stored with a digest of its message, 8 bytes that tell a
 Amended by 0087 (accepted): the publications, claims and finishes of the
 consequences below are those that leave something to store.
 
+Amended by 0088 (accepted): the mode `durable` has this engine too, with the
+contents of its messages in the database; what is said below of `durable` is the
+engine before it.
+
 ## Context
 
 In `--storage-mode durable`, every group commit executes SQLite B-tree insertions, secondary index updates, WAL page framing, and `synchronous=FULL` fsyncs on SQLite pages. On real single-disk ARM64 storage (`ext4`), SQLite's per-command write amplification caps durable QoS 1 throughput near 2,400–3,400 msg/s regardless of CPU headroom, whereas `--storage-mode volatile` trades away per-commit crash durability for RAM throughput.
