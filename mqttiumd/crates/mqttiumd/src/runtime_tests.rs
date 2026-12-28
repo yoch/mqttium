@@ -843,6 +843,8 @@ fn peer_with_budget(
     (generation, client)
 }
 
+/// The CONNECT of `client`, without Keep Alive: a slow machine would end the
+/// connection in the middle of a test about something else.
 fn connect_packet(client: &[u8]) -> codec::Connect {
     codec::Connect {
         version: codec::Version::V5,
@@ -850,7 +852,7 @@ fn connect_packet(client: &[u8]) -> codec::Connect {
         client_id: SharedBytes::copy_from(client, BOUNDS.max_client_id).unwrap(),
         clean_start: false,
         expiry: SessionExpiry::Never,
-        keep_alive: 10,
+        keep_alive: 0,
         max_packet_size: 65536,
         receive_maximum: 8,
         topic_alias_maximum: 0,
@@ -1373,8 +1375,10 @@ fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
     let messages = u16::try_from(QOS0_CONSUMED_WINDOW).unwrap() + 1;
     with_runtime(4096, |runtime, directory| {
         let (subscriber, mut reader) = peer(runtime);
-        let connect = || connect_packet(b"silent-consumed");
-        assert_eq!(connect().keep_alive, 10);
+        let connect = || codec::Connect {
+            keep_alive: 10,
+            ..connect_packet(b"silent-consumed")
+        };
         runtime.connect(subscriber, connect()).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut reader).0, 0x20);
