@@ -3,7 +3,7 @@
 //! client will not send PUBREL again on a live connection: the release is
 //! still owed. The owner keeps it and issues it again one resolution delay
 //! later, under a fresh operation, as often as it is fenced. On the real
-//! writer and SQLite store: five fences in a row, then a commit. The
+//! writer and durable store: five fences in a row, then a commit. The
 //! exchange is released once and answered by one PUBCOMP
 //! (MQTT-4.3.3-11), no release is issued again before its delay, and an
 //! unrelated session is served throughout.

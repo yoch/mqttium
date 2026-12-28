@@ -169,7 +169,7 @@ impl Store {
         broker
     }
 
-    /// Rewrites `session_clock.civil` in the stopped SQLite store and returns
+    /// Rewrites `session_clock.civil` in the stopped durable store and returns
     /// the saved `logical` timestamp (nanoseconds).
     fn rewrite_saved_civil(&self, update: impl FnOnce(u64) -> u64) -> u64 {
         let conn = rusqlite::Connection::open(self.dir.join("store.sqlite")).expect("open sqlite");

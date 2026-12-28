@@ -2,7 +2,7 @@
 //! deferred for its fan-out (record 0037): when a destination leaves, the
 //! Will is admitted at once and the reconnect is answered right after,
 //! well within the CONNECT deadline, not at the Will's retry deadline.
-//! On the real writer and SQLite store, one admission limited to two
+//! On the real writer and durable store, one admission limited to two
 //! destinations.
 use super::*;
 

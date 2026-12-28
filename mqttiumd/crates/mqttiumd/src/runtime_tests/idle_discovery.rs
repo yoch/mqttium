@@ -1,7 +1,7 @@
 //! What an idle broker reads from its store. With one connected client,
 //! no traffic and no Will owed, the Will inventory has nothing to give:
 //! reading it is CPU and store I/O for nothing. Measured over virtual
-//! time on the real writer and SQLite store.
+//! time on the real writer and durable store.
 use super::*;
 
 /// The Will inventory reads dispatched over `seconds` of virtual time,

@@ -1,7 +1,7 @@
 //! A Will publication whose store command a resolution fenced (ADR 0071)
 //! never executed, and the Will is still owed: it is published when the
 //! connection is lost (MQTT-3.1.2-8), not at the next restart (record
-//! 0034). On the real writer and SQLite store: a subscriber receives the
+//! 0034). On the real writer and durable store: a subscriber receives the
 //! Will exactly once before any restart, and the reopen of the store adds
 //! none.
 use super::*;

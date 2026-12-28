@@ -1,6 +1,6 @@
 //! Two clients die, each with a retained Will on the same topic. The store and
 //! the receivers, at any QoS, end on the same value. On the real writer and
-//! SQLite store.
+//! durable store.
 use super::fenced_will::pending_will;
 use super::open_resolution::withheld_will_answer;
 use super::qos0_order::{TOPIC, client, payloads, subscribe};

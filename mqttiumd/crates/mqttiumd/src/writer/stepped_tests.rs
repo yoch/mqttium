@@ -19,7 +19,7 @@ fn directory(name: &str) -> PathBuf {
 }
 
 /// A writer built as `spawn_configured` builds it, on a durable
-/// SQLite store in `dir` with no hooks directory, without its thread.
+/// durable store in `dir` with no hooks directory, without its thread.
 fn stepped(dir: &Path, require_existing: bool) -> (Writer, WriterStart) {
     let clock = Arc::new(SystemClock::new().unwrap());
     Writer::stepped(

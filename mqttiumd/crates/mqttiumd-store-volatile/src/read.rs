@@ -479,7 +479,7 @@ fn check_owner(owner: Option<&[u8]>) -> Result<(), ReadError> {
 /// by the caller (`StateTables::open_receipts`).
 ///
 /// What the file holds is counted as its reading does (`check_row_counts` of
-/// the SQLite store): the messages, the Wills and the retained messages.
+/// `mqttiumd-store-sqlite`): the messages, the Wills and the retained messages.
 pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
     check_inventory(tables)?;
     validate_retained(tables, ReadBudget::complete())?;

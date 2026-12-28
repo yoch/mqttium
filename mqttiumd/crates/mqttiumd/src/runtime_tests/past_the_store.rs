@@ -1,6 +1,6 @@
 //! The end of a session with subscriptions waits in the box for the answer to
 //! every publication that the store has. Everything behind it leaves meanwhile.
-//! On the real writer and SQLite store.
+//! On the real writer and durable store.
 use super::ended_session::close_in_box;
 use super::*;
 

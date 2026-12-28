@@ -9,7 +9,7 @@ for is durably committed.
 from an ordinary `mosquitto.conf`, on plain TCP, TLS and WebSocket, with QoS
 0, 1 and 2, retained messages, Message Expiry and Wills. The core is a pure
 state machine: the laboratory plays it against a deterministic store and
-against SQLite, with real process kills, and an oracle in Python reads the
+against the store of the product, with real process kills, and an oracle in Python reads the
 results. What it accepts and refuses is in the
 [product guide](docs/product-tcp.md), what is not done yet in
 [the open conditions](docs/reception/open-conditions.md). It makes no claim of
@@ -37,15 +37,14 @@ The product executable no longer sleeps a millisecond in every loop. Each connec
 non-blocking task on a small pool of `mio` reactor threads, the core and
 the store worker wait for a signal (three 100 ms rescans remain: pending
 work, Wills, message expiry), and the store commits the commands
-waiting in its lane as one transaction
+waiting in its lane as one write of its log
 ([0044](docs/decisions/0044-reactor-runtime-and-evidence-tiers.md),
 [0045](docs/decisions/0045-group-commit.md),
 [0046](docs/decisions/0046-input-backpressure.md)). The connection limit
 is an option (`--max-connections`), and input pressure slows a
 peer instead of disconnecting it. The first measurements on that runtime
-are in [report 0027](docs/reports/0027-reactor-runtime-load.md): they
-replace the figures of report 0024 for the current executable, which
-remains behind Mosquitto, by a factor of two or more on durable QoS 1.
+are in [report 0027](docs/reports/0027-reactor-runtime-load.md); the
+storage engine has changed since.
 [Report 0028](docs/reports/0028-input-pressure-reconciliation.md) accounts
 for every publication offered beyond what the store commits (submitted,
 refused, acknowledged, delivered) and for the return to a nominal load.
@@ -64,8 +63,9 @@ history ([report 0026](docs/reports/0026-frozen-receptions.md)).
 | `docs/decisions/` | Decisions and proposed amendments to the specification |
 | `crates/mqttiumd-contract/` | Identities, bounded quantities, the four store outcomes, the step interface, effect ownership, frozen recipes |
 | `crates/mqttiumd-core/` | Pure prepared/applied transitions, bounded effects, recovery and incoming exchange state |
-| `crates/mqttiumd-store-api/`, `crates/mqttiumd-store-sqlite/` | Durable-store contract, typed bounded readers and SQLite implementation |
-| `crates/mqttiumd/` | Product TCP executable, bounded socket adapters and exclusive SQLite worker |
+| `crates/mqttiumd-store-api/`, `crates/mqttiumd-store-sqlite/` | Contract of the store; the SQLite file, its format and its typed bounded readers |
+| `crates/mqttiumd-store-volatile/` | The one storage engine: the state in memory, alone or behind its log |
+| `crates/mqttiumd/` | Product TCP executable, bounded socket adapters and exclusive store worker |
 | `crates/mqttiumd-lab/` | Deterministic store, adapters, child supervisor, campaign runner and format reader |
 | `tests/oracle/` | Independent Python semantic reader, assertions and campaign qualification |
 | `tools/build_corpus.py` | Rebuilds the derived contract files: the requirement register and the examples |
