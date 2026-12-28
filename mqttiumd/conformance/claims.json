@@ -2810,10 +2810,10 @@
         "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the planted defects written for the lighter rows",
+        "at": "e7eef5a533bed09b83b1d6557a9bd6ea4843a35f",
         "witness": "6f77b8343a8c868ab0405d637a442eba526beda188c32eb05a8c813373eea76d",
-        "mutant": "3c830b8d901d490ac21a40a5e009eb9c45cf0642443e7147a082b610de43a9dd"
+        "mutant": "5d88af159abf915c26349e9bd6b93842157658a1aa4b67a3a38ce34564b4befe"
       },
       "excludes": "Excludes suppressing live delivery of the empty publication, keeping the old retained row, or replaying it to a fresh subscriber before or after restart."
     },
@@ -2839,10 +2839,10 @@
         "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the planted defects written for the lighter rows",
+        "at": "e7eef5a533bed09b83b1d6557a9bd6ea4843a35f",
         "witness": "ac6ba177dc119a61528b620bc76e54630509f9c693a35cc57c45cc33d8d56d38",
-        "mutant": "a632f7b16051a3e21a6a21aa0c98d2e7df7909a317b63e3e02e9584549b6dbf1"
+        "mutant": "aa9abd5280599d73c8bb5c0b217d7bbecfae7e5310a717277018b5d9e1d122f6"
       },
       "excludes": "Excludes omitting the empty retained publication for the existing subscriber or replaying the old or empty value to the later subscriber before its marker."
     },
@@ -2868,10 +2868,10 @@
         "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the planted defects written for the lighter rows",
+        "at": "e7eef5a533bed09b83b1d6557a9bd6ea4843a35f",
         "witness": "7911f77ebc8c36ba0086dac3e7f0e0563a8a87b26e93eb10c5f291215b4d0e04",
-        "mutant": "15320728d2a629bb3224881616ca368ea85aa13cada58df7e2fd8dc7b3d88172"
+        "mutant": "54d46a17adf86c4b6e292a318b2bf39b341d4b9a111419fb1025b31c44339205"
       },
       "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases."
     },
@@ -6991,10 +6991,10 @@
         "note": "Re-read at the stated commit: the test and its helpers are unchanged. The planted defect follows the store, where a content has a number and a retained value is read with the length of that content: the three places it changes are the same, the check of a kept value now on one line. An empty retained message still gets a content, a publication and a retained row, and the reader of the store refuses none of them, so the row is found where the test asks for none."
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the planted defects written for the lighter rows",
+        "at": "e7eef5a533bed09b83b1d6557a9bd6ea4843a35f",
         "witness": "b6654875fbf32d9eca8e232bb77d3ff6d83d4818ae30f9a6bccaf0c5d5635b7f",
-        "mutant": "09e7abb727cfce514edb24b9c77460a063ed2be76d73d900d6702b2a359ee5f6"
+        "mutant": "b13e30017ec6fe128c8907d5f515d3cb32acfe011d00b20848bcf79bc722247e"
       },
       "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
@@ -7020,10 +7020,10 @@
         "note": "Re-read at the stated commit: the test and its helpers are unchanged. The planted defect follows the store, where a content has a number and a retained value is read with the length of that content: the three places it changes are the same, the check of a kept value now on one line. An empty retained message still gets a content, a publication and a retained row, and the reader of the store refuses none of them, so the row is found where the test asks for none."
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the planted defects written for the lighter rows",
+        "at": "e7eef5a533bed09b83b1d6557a9bd6ea4843a35f",
         "witness": "464029534a6af54a2d81b76d63663aec77a249382cf083a7c284f982cc279d06",
-        "mutant": "93a12b920a0295eb2c63f3f979f12477d3e84047a52ca3b2b904a6902a8f4b3f"
+        "mutant": "05a31c73d2af91d76e0851f58911343713750c1ba009cf55ef122fa268fdb108"
       },
       "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
