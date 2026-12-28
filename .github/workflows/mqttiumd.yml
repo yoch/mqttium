@@ -70,12 +70,12 @@ jobs:
           cargo test -p mqttiumd-store-sqlite -p mqttiumd-lab --features mqttiumd-lab/kill-points --locked
       # The fault points of the log store exist with its feature
       # `log-write-points` only, which neither run above turns on for the
-      # store's own tests: its unit tests, and the two programs that exist
-      # only with the feature, its fault tests and its rotation tests.
+      # store's own tests: its unit tests, and the programs that exist only
+      # with the feature, its fault, rotation and checkpoint tests.
       - name: Fault points of the log store
         run: >-
           cargo test -p mqttiumd-store-volatile --features log-write-points --locked
-          --lib --test log_faults --test log_rotation
+          --lib --test log_faults --test log_rotation --test log_changes
       # Two tests need features of the SQLite store that no run above turns
       # on alone: the statement profile (`stmt-trace`), and the refusal of a
       # bench whose store carries kill points through Cargo's feature
