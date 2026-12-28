@@ -382,7 +382,7 @@
     {
       "decision": "0075",
       "path": "docs/decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md",
-      "sha256": "784df3e56f88a8670dc506f3dc5fbe782bc9bc22234a2b61b8be693e8beb3f83"
+      "sha256": "a03660758fe0efaad7120ccf2a6e191cef7c313948ce4c28e4e936e3cd4a1b01"
     },
     {
       "decision": "0076",
