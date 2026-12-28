@@ -218,7 +218,8 @@ impl Owner {
                     if *session == target && *rev == revision)
             });
         let conflict = |id: DeliveryId, to: SessionId, other: Option<DeliveryClaim>| {
-            id == delivery
+            // They come in the order of their identities.
+            id >= delivery
                 || (to == target
                     && claim.is_some()
                     && other.is_some_and(|c| Some(c.packet_id) == claim.map(|c| c.packet_id)))
@@ -230,11 +231,11 @@ impl Owner {
         };
         claim.is_none_or(|claim| claim.valid_for(qos))
             && session_ok
-            && self.recovered.deliveries.len() + same.len() < self.pubsub.deliveries.capacity()
+            && self.recovered.deliveries + same.len() < self.pubsub.deliveries.capacity()
             && claim.is_none_or(|c| {
                 c.operation.incarnation() == self.incarnation && c.operation.epoch() < self.epoch
             })
-            && !self.recovered.deliveries.contains(&delivery)
+            && (self.recovered.last_delivery).is_none_or(|last| last < delivery)
             && !self
                 .pubsub
                 .deliveries
@@ -456,8 +457,8 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
     }
 }
 
-/// An inventory in the order of record 0014, then disturbed: a fact
-/// repeated, two facts swapped, the routes unsorted.
+/// An inventory in the order of record 0014, its deliveries in that of their
+/// identities, then disturbed: a fact repeated, two facts swapped.
 fn inventory(choice: &mut Choice) -> Vec<RecoveredFact> {
     let mut facts = Vec::new();
     for rank in [FactRank::Epoch, FactRank::Limits, FactRank::RouteTable] {
@@ -483,9 +484,14 @@ fn inventory(choice: &mut Choice) -> Vec<RecoveredFact> {
         (FactRank::ReceiptFrontier, 2),
         (FactRank::Operation, 2),
     ] {
+        let of_rank = facts.len();
         for _ in 0..choice.next(most) {
             facts.push(fact(rank, choice));
         }
+        facts[of_rank..].sort_by_key(|fact| match fact {
+            RecoveredFact::OutboundDelivery { delivery, .. } => Some(*delivery),
+            _ => None,
+        });
     }
     if !facts.is_empty() && choice.one_in(4) {
         let at = choice.next(facts.len() as u64) as usize;
@@ -505,12 +511,12 @@ fn inventory(choice: &mut Choice) -> Vec<RecoveredFact> {
 /// the exchanges of the slots and the claims of the deliveries held.
 fn held_index(owner: &Owner, read: &[RecoveredFact]) -> recovery_index::RecoveryIndex {
     let mut index = recovery_index::RecoveryIndex::default();
-    index
-        .deliveries
-        .extend(read.iter().filter_map(|fact| match fact {
-            RecoveredFact::OutboundDelivery { delivery, .. } => Some(*delivery),
-            _ => None,
-        }));
+    let deliveries = read.iter().filter_map(|fact| match fact {
+        RecoveredFact::OutboundDelivery { delivery, .. } => Some(*delivery),
+        _ => None,
+    });
+    index.deliveries = deliveries.clone().count();
+    index.last_delivery = deliveries.max();
     for (_, slot) in owner.slots.iter() {
         index.exchanges.insert(slot.exchange);
     }

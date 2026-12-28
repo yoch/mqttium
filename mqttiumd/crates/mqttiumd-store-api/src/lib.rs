@@ -1911,7 +1911,8 @@ pub trait DurableStore {
 
     /// Reads one bounded page of the recovery inventory, from durable
     /// state only: the first page of a new read without a cursor, the next
-    /// one of the current read with its cursor (`RecoveryCursor`).
+    /// one of the current read with its cursor (`RecoveryCursor`). The
+    /// deliveries come in the order of their identities, each once.
     fn recover(
         &self,
         cursor: Option<RecoveryCursor>,

@@ -432,7 +432,10 @@ fn rows_are_resent_in_commit_order() {
             ..item(place)
         })
         .collect();
-    let facts: Vec<RecoveredFact> = claimed
+    // A recovery lists them in the order of their identities.
+    let mut listed = claimed.clone();
+    listed.sort_by_key(|item| item.delivery);
+    let facts: Vec<RecoveredFact> = listed
         .iter()
         .map(|item| RecoveredFact::OutboundDelivery {
             delivery: item.delivery,

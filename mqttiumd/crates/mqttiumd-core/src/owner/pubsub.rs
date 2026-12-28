@@ -5155,12 +5155,12 @@ impl Owner {
             .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision)
             || page.session_revisions.contains(&(target, revision));
         let deliveries = &self.pubsub.deliveries;
-        let read = &self.recovered.deliveries;
-        // The same delivery; a claim of the target under the same Packet
-        // Identifier; or a claim of the same operation for the same target
-        // or for another publication.
-        let conflict = read.contains(&delivery)
-            || page.delivery_ids.contains(&delivery)
+        let last = page.last_delivery.or(self.recovered.last_delivery);
+        // A delivery that does not come after the last one, which may be the
+        // same again; a claim of the target under the same Packet Identifier;
+        // or a claim of the same operation for the same target or for another
+        // publication.
+        let conflict = last.is_some_and(|last| delivery <= last)
             || claim.is_some_and(|claim| {
                 deliveries
                     .slot_by_target_pi(target, claim.packet_id)
@@ -5176,7 +5176,7 @@ impl Owner {
             });
         claim.is_none_or(|claim| claim.valid_for(qos))
             && session_ok
-            && read.len() + page.deliveries < deliveries.capacity()
+            && self.recovered.deliveries + page.deliveries < deliveries.capacity()
             && claim.is_none_or(|c| {
                 c.operation.incarnation() == self.incarnation && c.operation.epoch() < self.epoch
             })

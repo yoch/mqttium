@@ -360,18 +360,26 @@ pub fn admission_in(
 /// Rebuilds a command after changing its admission.
 #[must_use]
 pub fn altered(command: &Command, change: impl FnOnce(&mut AdmitPublication)) -> Command {
+    altered_recipe(command, |recipe| {
+        let Recipe::AdmitPublication(mut admit) = recipe else {
+            panic!("not an admission");
+        };
+        change(&mut admit);
+        Recipe::AdmitPublication(admit)
+    })
+}
+
+/// This command, with the recipe that `change` makes of its own.
+pub fn altered_recipe(command: &Command, change: impl FnOnce(Recipe) -> Recipe) -> Command {
     let mut bytes = Vec::new();
     command
         .recipe
         .get()
         .encode_canonical(&mut bytes)
         .expect("well formed");
-    let Ok(Recipe::AdmitPublication(mut admit)) = Recipe::decode_canonical(&bytes, 64, 1024) else {
-        panic!("not an admission");
-    };
-    change(&mut admit);
+    let recipe = Recipe::decode_canonical(&bytes, 64, 1024).expect("its own bytes");
     Command {
-        recipe: FrozenRecipe::freeze(Recipe::AdmitPublication(admit)).expect("well formed"),
+        recipe: FrozenRecipe::freeze(change(recipe)).expect("well formed"),
         payload: command.payload.clone(),
         digest: None,
     }
@@ -2140,7 +2148,8 @@ pub fn every_receipt_and_fence_holds_a_receipt_slot<S: DurableStore>(
 /// the targets of one topic in the order they were added, the sessions,
 /// the inbound exchanges, the outgoing deliveries, the operations. `RecoveryOrder::admit` takes
 /// every fact, page by page from a fresh rule, and over the whole
-/// inventory with the rule carried from page to page.
+/// inventory with the rule carried from page to page. The deliveries are in
+/// the order of their identities.
 pub fn recovered_facts_follow_the_order_of_an_inventory<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
@@ -2160,11 +2169,19 @@ pub fn recovered_facts_follow_the_order_of_an_inventory<S: DurableStore>(
     }
     let committed = world.admission(1, 7, b"payload", &[world.b]);
     assert!(world.store.apply(&committed).committed_now());
+    let committed = world.admission(2, 8, b"payload", &[world.c, world.b]);
+    assert!(world.store.apply(&committed).committed_now());
     open(&mut world.store);
 
     let whole = world.store.recover(None, 64).expect("one page");
     assert_eq!(whole.next, None);
     let facts = whole.facts.as_slice();
+    let deliveries = facts.iter().filter_map(|fact| match fact {
+        RecoveredFact::OutboundDelivery { delivery, .. } => Some(*delivery),
+        _ => None,
+    });
+    assert_eq!(deliveries.clone().count(), 3);
+    assert!(deliveries.is_sorted_by(|one, next| one < next));
     let limits = fixture_limits();
     let route = |topic: &[u8], target, max_qos| RecoveredFact::Route {
         options: mqttiumd_contract::pubsub::SubscriptionOptions::DEFAULT,

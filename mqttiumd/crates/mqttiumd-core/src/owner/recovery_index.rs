@@ -6,8 +6,9 @@
 //! Client Identifier, its exchanges by session and Packet Identifier, its
 //! claimed deliveries by target and Packet Identifier. What they do not
 //! index is kept here while the owner recovers: the identities of the
-//! exchanges held, those of the deliveries read, which the store keeps
-//! until a connection takes them, and the operations of the claims held.
+//! exchanges held, how many deliveries were read and the last one, since they
+//! come in the order of their identities, and the operations of the claims
+//! held.
 //! The application of a page fills it; the page that closes the inventory
 //! drops it.
 //!
@@ -64,7 +65,8 @@ impl ClaimIndex {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct RecoveryIndex {
     pub(super) exchanges: BTreeSet<ExchangeId>,
-    pub(super) deliveries: BTreeSet<DeliveryId>,
+    pub(super) deliveries: usize,
+    pub(super) last_delivery: Option<DeliveryId>,
     pub(super) claims: ClaimIndex,
 }
 
@@ -81,7 +83,8 @@ impl RecoveryIndex {
                 claim,
                 ..
             } => {
-                self.deliveries.insert(*delivery);
+                self.deliveries += 1;
+                self.last_delivery = Some(*delivery);
                 if let Some(claim) = claim {
                     self.claims.note(*delivery, *target, *claim);
                 }
@@ -106,7 +109,7 @@ pub(super) struct PageIndex<'a> {
     pub(super) exchange_ids: BTreeSet<ExchangeId>,
     pub(super) exchange_keys: BTreeSet<(SessionId, InboundPacketId)>,
     pub(super) deliveries: usize,
-    pub(super) delivery_ids: BTreeSet<DeliveryId>,
+    pub(super) last_delivery: Option<DeliveryId>,
     pub(super) claimed_packets: BTreeSet<(SessionId, OutboundPacketId)>,
     pub(super) claims: ClaimIndex,
 }
@@ -151,7 +154,7 @@ impl<'a> PageIndex<'a> {
                 ..
             } => {
                 self.deliveries += 1;
-                self.delivery_ids.insert(*delivery);
+                self.last_delivery = Some(*delivery);
                 if let Some(claim) = claim {
                     self.claimed_packets.insert((*target, claim.packet_id));
                     self.claims.note(*delivery, *target, *claim);
