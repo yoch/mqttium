@@ -2,29 +2,11 @@
 (***************************************************************************)
 (* Trace specification of MGroupCommit (Lot 14, slice 5; ADR 0072 §4).     *)
 (*                                                                         *)
-(* A recorded run (schema mqttiumd-trace/v1, family group-commit) is one   *)
-(* sequence of records per actor (the coordinator and the two shards as    *)
-(* owners, the writer, the store read back), each with its emission       *)
-(* ordinal `ord`; the run is a deterministic replay on one thread and is   *)
-(* followed in `ord` order only. Each record is one step: the model action *)
-(* its label maps to, or a stutter, conjoined with what the actor observed *)
-(* in the product, compared with the model's state.                        *)
-(*                                                                         *)
-(* One group. Its members are numbered in the order the writer formed it   *)
-(* (GroupFormed), and the constants are read from that record by the       *)
-(* checker: NumMembers, Repeats (the members presenting member 1's         *)
-(* operation again) and Owner (each member's owner lane, overriding the    *)
-(* model's single owner). The record itself is then checked against them.  *)
-(*                                                                         *)
-(* The steps inside `apply_group` (MemberStage, MemberUndo, MemberReject,  *)
-(* MemberUndoFault, EngineDrops, Decide, Commit) are in the store crate,   *)
-(* which records nothing: TLC takes them, hidden, only between the         *)
-(* writer's StoreCall (Begin) and StoreReturned, which reads what the      *)
-(* store returned (each answer and whether the member wrote) and each      *)
-(* member's receipt read back from the store, and requires them equal to   *)
-(* the model's. No other action is hidden: a Release before StoreCall finds *)
-(* the model idle.                                                         *)
-(*                                                                         *)
+(* R3 observes one group on the coordinator lane, in emission order.      *)
+(* StoreCall opens a window for encoding, append, sync and live decisions.*)
+(* StoreReturned closes it and checks replies, write bits and receipts.   *)
+(* These internal steps are inferred, never observations of a sync.       *)
+(* Reopened checks the file against the replay of the frame.              *)
 (* Stutters (no model state changes; each checks its observation):         *)
 (* - Submit: an owner's request taken by its lane;            *)
 (* - GroupFormed: the members are exactly the submissions, each once, each *)
@@ -206,19 +188,15 @@ RecordStep ==
 \* window the writer's StoreCall and StoreReturned bracket.
 HiddenStore ==
     /\ window
-    /\ \/ MemberStage \/ MemberUndo \/ MemberReject \/ MemberUndoFault
-       \/ EngineDrops \/ Decide \/ Commit
+    /\ (Encode \/ WriteFrame \/ SyncFrame \/ Member \/ Decide)
     /\ witnessed' = witnessed \cup
-         (CASE pc = "member" /\ hVerdict' # hVerdict ->
-                 {CASE hVerdict'[cur] = "accept" -> "Accept"
-                    [] hVerdict'[cur] = "refuse" -> "Refuse"
-                    [] hVerdict'[cur] = "recognised" -> "Recognised"
-                    [] OTHER -> "Fault"}
-            [] pc = "undo" -> {"MemberUndo"}
-            [] pc = "reject" -> {"MemberReject"}
-            [] pc = "decide" -> {"Decide"}
-            [] pc = "prepared" -> {"Commit"}
-            [] OTHER -> {})
+         (CASE pc = "encode" -> {"Encode"}
+            [] pc = "append" -> {"WriteFrame"}
+            [] pc = "sync" -> {"SyncFrame"}
+            [] pc = "member" ->
+                 {IF ~wrote'[cur] THEN "Recognised"
+                  ELSE IF reply'[cur] = "Committed" THEN "Accept" ELSE "Refuse"}
+            [] OTHER -> {"Decide"})
     /\ UNCHANGED << cursor, consumed, submitted, subLane, subOp, subClient, memberOf, opMap,
                     formed, window, inLane, lanesUsed >>
 

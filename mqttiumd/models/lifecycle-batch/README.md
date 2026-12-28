@@ -77,9 +77,9 @@ revision against the revision it held when the operation was submitted.
 
 The writer takes the submitted operations in lane order, a prefix at a
 time (`GroupCommit`); the store decides each member in order inside one
-transaction, each member seeing the earlier ones. With `Faults`, any set of
-members fails alone (rolled back to its savepoint, answered undecided), all
-of them fail (the group's transaction rolls back), and any set of the
+synced frame, each member seeing the earlier ones. With `Faults`, any set of
+members can remain undecided without a receipt, a failed frame can be
+cut with no decisions, and any set of the
 committed members' answers is lost. A flight whose answer did not come is
 resolved after its operation in the lane: from its receipt, or fenced and
 refused. A fenced end is kept and issued again under a fresh operation when
@@ -261,7 +261,7 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `Submit` | `Owner::plan_session_open`, `Owner::plan_session_detach`, `Owner::plan_session_end`, `Owner::plan_session_will_end`, `Owner::plan_session_expire` | see the sidecar's `replays` |
 | `BecomeDue` | a detached session's expiry deadline passes (`Runtime::expire_sessions`) | see the sidecar's `replays` |
 | `TransportClose` | `Owner::plan_session_transport_closed` on an open in flight | see the sidecar's `replays` |
-| `GroupCommit` | the writer's group of consecutive lifecycle `Persist`s, `SqliteStore::apply_group` with a savepoint per member | see the sidecar's `replays` |
+| `GroupCommit` | the writer's group of consecutive lifecycle `Persist`s, `LogStore::apply_group` deciding members in order after sync | see the sidecar's `replays` |
 | `TimeoutAndResolve` | `Owner::plan_session_deadline` emitting `ResolveAndFence` | see the sidecar's `replays` |
 | `Resolve` | the store's `resolve_and_fence`, applied by `Owner::plan_session_result` | see the sidecar's `replays` |
 | `ApplyResult` | `Owner::plan_session_result`, `Owner::apply_session` (route revision, close follow-up, fenced end) | see the sidecar's `replays` |

@@ -217,7 +217,7 @@ class GroupCommit(unittest.TestCase):
 
     def test_a_legal_group_without_repeat_or_refusal_lacks_coverage(self):
         # Members 3 (the repeat) and 5 (the refusal) taken out of the run:
-        # legal, but neither recognition nor a savepoint rollback is shown.
+        # legal, but neither recognition nor a recorded refusal is shown.
         def plain(_, records):
             group = find(records, "GroupFormed")["obs"]
             gone = {group["members"][2][1], group["members"][4][1]}
