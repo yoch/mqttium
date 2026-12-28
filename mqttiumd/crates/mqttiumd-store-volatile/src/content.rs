@@ -64,8 +64,7 @@ impl VolatileStore {
     }
 
     /// The file holds the message `id` for good, unless it has gone: its
-    /// content leaves the memory, and all that never changes of it but in the
-    /// retained value of a topic, which a replay copies.
+    /// content leaves the memory, with all that never changes of it.
     pub(crate) fn leave_memory(&mut self, id: PublicationId) {
         let is_retained = self.is_retained(id);
         let Some(message) = self.messages.unwritten().get_mut(&id) else {
@@ -76,9 +75,7 @@ impl VolatileStore {
         {
             shared.bytes = None;
         }
-        if !is_retained {
-            message.leave_memory(id, self.claims.unwritten());
-        }
+        message.leave_memory(id, is_retained, self.claims.unwritten());
     }
 
     /// The contents in memory, those in the file alone, and the messages whose

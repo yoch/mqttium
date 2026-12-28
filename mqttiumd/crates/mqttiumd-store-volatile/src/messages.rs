@@ -79,6 +79,9 @@ struct More {
 struct Names {
     /// The content it shares, if its rest has left.
     shared: Option<PayloadId>,
+    /// Its topic, whose retained value it is, if its rest has left. The tree
+    /// of the retained values has the same bytes.
+    topic: Option<SharedBytes>,
     /// The retained message it is a copy of.
     retained_version: Option<PublicationId>,
     /// The number of its own content in the file.
@@ -232,33 +235,33 @@ impl Message {
     }
 
     /// The copy `id` that `operation` makes of this message, the retained
-    /// `version`, without its delivery.
+    /// `version`, which has this `rest`. It has no delivery yet.
     pub(crate) fn copy(
         &self,
         id: PublicationId,
         operation: OperationId,
-        version: PublicationId,
+        (version, rest): (PublicationId, Rest),
         order_rev: Revision,
-    ) -> Option<Self> {
-        let rest = self.rest()?;
+    ) -> Self {
         let rest = Rest::new(
             id,
             (operation, rest.payload(version)),
             rest.source,
-            rest.topic.clone(),
-            rest.properties.clone(),
+            rest.topic,
+            rest.properties,
             (rest.qos, true),
         );
         let mut copy = Self::new(order_rev, rest, self.length);
         copy.set_retained_version(version);
         copy.set_expiry(self.expiry());
-        Some(copy)
+        copy
     }
 
     #[cold]
     fn names(&mut self) -> &mut Names {
         let names = Names {
             shared: None,
+            topic: None,
             retained_version: None,
             number: self.number(),
         };
@@ -277,9 +280,18 @@ impl Message {
     }
 
     /// What never changes of the message `id` leaves the memory: the file
-    /// holds it for good, with the claims of its operation.
-    pub(crate) fn leave_memory(&mut self, id: PublicationId, claims: &mut Claims) {
+    /// holds it for good, with the claims of its operation. The retained value
+    /// of a topic keeps that topic, as long as it is one.
+    pub(crate) fn leave_memory(
+        &mut self,
+        id: PublicationId,
+        is_retained: bool,
+        claims: &mut Claims,
+    ) {
         let Some(rest) = self.rest.take() else {
+            if !is_retained && self.topic().is_some() {
+                self.names().topic = None;
+            }
             return;
         };
         for (index, delivery) in self.deliveries_after(None) {
@@ -292,7 +304,18 @@ impl Message {
             }
         }
         if rest.retain {
-            self.names().shared = Some(rest.payload(id));
+            let names = self.names();
+            names.shared = Some(rest.payload(id));
+            names.topic = is_retained.then(|| rest.topic.clone());
+        }
+    }
+
+    /// Its topic, if it is in memory: that of a retained value always is.
+    #[inline]
+    pub(crate) fn topic(&self) -> Option<&SharedBytes> {
+        match self.rest() {
+            Some(rest) => Some(&rest.topic),
+            None => self.named()?.topic.as_ref(),
         }
     }
 

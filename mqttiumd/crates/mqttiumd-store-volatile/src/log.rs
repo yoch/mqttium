@@ -3372,11 +3372,15 @@ impl LogStore {
         if let Some(at) = self.first_replay_after_a_change(commands) {
             return self.apply_in_two(commands, at);
         }
-        let ruled: Vec<(&Command, Ruling)> = to_log
+        let ruled: Result<Vec<(&Command, Ruling)>, UnknownCause> = to_log
             .iter()
             .filter(|command| replaying_session(command.recipe.get()).is_some())
-            .map(|command| (*command, self.store.ruling(command.recipe.get())))
+            .map(|command| Ok((*command, self.store.ruling(command.recipe.get())?)))
             .collect();
+        let Ok(ruled) = ruled else {
+            // One of them cannot be read: the others do not depend on it.
+            return Ok(commands.iter().map(|command| self.apply(command)).collect());
+        };
         if let Some(at) = first_conflicting_member(commands, &to_log) {
             // Both members are valid against the state before the group,
             // but the first one written settles the operation and the
@@ -3687,9 +3691,8 @@ impl DurableStore for LogStore {
             return self.on_failing_medium(std::slice::from_ref(&command))[0];
         }
         let recipe = command.recipe.get();
-        let ruling = match self.store.fenced_by_purge(recipe) {
-            Ok(true) => Ruling::Fenced,
-            Ok(false) => self.store.ruling(recipe),
+        let ruling = match self.store.ruling(recipe) {
+            Ok(ruling) => ruling,
             Err(cause) => return Applied::unknown(cause),
         };
         self.prepare_frame(1, |buf| {
@@ -3917,7 +3920,7 @@ fn encode_ruled_record(buf: &mut Vec<u8>, cmd: &Command, ruling: &Ruling) {
             encode_recipe(buf, cmd);
             let count = u32::try_from(served.len()).expect("a replay fits in u32");
             buf.extend_from_slice(&count.to_be_bytes());
-            for (publication, _) in served {
+            for (publication, ..) in served {
                 buf.extend_from_slice(&publication.to_be_bytes());
             }
         }
@@ -4815,13 +4818,14 @@ mod tests {
 
     use crate::Contents;
     use mqttiumd_contract::access::AllowAll;
-    use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes};
+    use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes, References};
     use mqttiumd_contract::command::UpdateSubscriptions;
     use mqttiumd_contract::ids::{Revision, StoreIncarnation};
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
-    use mqttiumd_contract::retained::ReplaySubscriptions;
+    use mqttiumd_contract::retained::{ReplaySubscriptions, RetainMask, RetainedPublication};
     use mqttiumd_lab::store::conformance::{
-        World, fixture_limits, operation_id, power_cuts, publication_id, wide,
+        TOPIC, World, altered_recipe, fixture_limits, operation_id, power_cuts, publication_id,
+        wide,
     };
     use mqttiumd_lab::store::replay_conformance;
     use mqttiumd_lab::store::retained_conformance::expiry::at;
@@ -4831,13 +4835,13 @@ mod tests {
     use mqttiumd_store_sqlite::{Journal, OpenError, StateFile, inspect};
 
     use super::{
-        AdminCommand, AdminDone, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore,
-        Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_FOOTER_MAGIC, FRAME_HEADER_LEN, FooterKey,
-        FrozenRecipe, Limits, LogPaths, LogRead, LogStore, MessageTime, Ordering, Points, Qos,
-        ReadError, Recipe, SharedBytes, StateAt, StoredState, TAG_COMMAND, TAG_SERVED_REPLAY,
-        VolatileStore, complete_rotation, crc32c, decode_wal_header, encode_command_record,
-        encode_expire_messages_record, encode_wal_header, file_id, is_cut_write, own_temp_dir,
-        read_log, replay_frame_body, seal_segment, tags_equal,
+        AdminCommand, AdminDone, Applied, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command,
+        DurableStore, Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_FOOTER_MAGIC,
+        FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogPaths, LogRead, LogStore,
+        MessageTime, Ordering, Points, Qos, ReadError, Recipe, SharedBytes, StateAt, StoredState,
+        TAG_COMMAND, TAG_SERVED_REPLAY, UnknownCause, VolatileStore, complete_rotation, crc32c,
+        decode_wal_header, encode_command_record, encode_expire_messages_record, encode_wal_header,
+        file_id, is_cut_write, own_temp_dir, read_log, replay_frame_body, seal_segment, tags_equal,
     };
     use super::{InlineBounds, Path, TAG_REPLAY_IN_PAGES};
     use super::{next_path_for, wal_path_for};
@@ -4898,6 +4902,83 @@ mod tests {
         let expected = store.snapshot().unwrap();
         drop(store);
         assert_eq!(open().unwrap().snapshot().unwrap(), expected);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A replay needs the topic and the properties of what it serves. Where the
+    /// file does not give them nothing is written of it, alone or in a group:
+    /// a recovery, which reads them, would run it.
+    #[test]
+    fn a_replay_that_cannot_be_read_is_not_in_the_log() {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-unread-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let open = |incarnation, limits| {
+            LogStore::open_with_contents(&path, incarnation, limits, None, false, Contents::OnFile)
+                .unwrap()
+        };
+        let mut world = World::with_limits(&open, limits());
+        let value = altered_recipe(&world.admission(1, 1, b"value", &[]), |recipe| {
+            let Recipe::AdmitPublication(mut admission) = recipe else {
+                panic!("not an admission");
+            };
+            admission.retain = true;
+            admission.costs.references = References::new(1);
+            Recipe::RetainedPublication(RetainedPublication {
+                admission,
+                retain_targets: RetainMask::EMPTY,
+            })
+        });
+        assert!(world.store.apply(&value).committed_now());
+        world.store.compact().unwrap();
+        let mut kept = world.store.store.messages.iter();
+        assert!(kept.all(|(_, message)| message.rest().is_none()));
+        drop(kept);
+        let change = GrantedSubscriptionChange {
+            topic: SharedBytes::copy_from(TOPIC, TOPIC.len()).unwrap(),
+            granted: Some(Qos::AtLeastOnce),
+            options: SubscriptionOptions::DEFAULT,
+        };
+        let replay = Command {
+            recipe: FrozenRecipe::freeze(Recipe::ReplaySubscriptions(ReplaySubscriptions {
+                update: UpdateSubscriptions {
+                    operation: operation_id(world.epoch, 2),
+                    session: world.b,
+                    session_revision: Revision::new(1),
+                    route_revision: world.route_revision,
+                    changes: BoundedVec::from_slice(&[change], 1).unwrap(),
+                },
+                first_publication: publication_id(world.epoch, 100),
+            }))
+            .unwrap(),
+            payload: None,
+            digest: None,
+        };
+        let [before, after] = [(3, 3), (4, 4)]
+            .map(|(sequence, packet)| world.admission(sequence, packet, b"other", &[world.c]));
+        let file = world.store.store.filed.take();
+        let unread = Applied::unknown(UnknownCause::Read(ReadError::Unavailable));
+        assert_eq!(world.store.apply(&replay), unread);
+        let replies = world.store.apply_group(&[&before, &replay, &after]);
+        let replies = replies.unwrap();
+        assert_eq!(replies[1], unread);
+        assert!(replies[0].committed_now() && replies[2].committed_now());
+        world.store.store.filed = file;
+        let expected = world.store.snapshot().unwrap();
+        drop(world.store);
+        let mut again = open(StoreIncarnation::new(1), limits());
+        assert_eq!(again.snapshot().unwrap(), expected);
+        // Read, it is served.
+        assert!(again.apply(&replay).committed_now());
+        let page = again.read_work(world.b, None, 8).unwrap();
+        let [copy] = page.items.as_slice() else {
+            panic!("one copy: {page:?}");
+        };
+        assert_eq!(
+            (copy.topic.as_slice(), copy.payload.as_slice()),
+            (TOPIC, &b"value"[..])
+        );
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

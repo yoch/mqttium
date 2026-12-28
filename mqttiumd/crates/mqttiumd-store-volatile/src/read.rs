@@ -250,7 +250,6 @@ pub(crate) fn validate_retained(
         let message = message.ok_or(ReadError::InvalidData)?;
         let held = message.held(record.publication, tables.shared);
         let held = held.ok_or(ReadError::InvalidData)?;
-        let rest = message.rest().ok_or(ReadError::InvalidData)?;
         if topic.is_empty()
             || topic.contains(&0)
             || std::str::from_utf8(topic).is_err()
@@ -258,8 +257,8 @@ pub(crate) fn validate_retained(
             || record.producer_client_id.is_empty()
             || record.producer_client_id.contains(&0)
             || std::str::from_utf8(&record.producer_client_id).is_err()
-            || rest.topic.as_slice() != topic
-            || !rest.retain
+            || message.topic().map(SharedBytes::as_slice) != Some(topic)
+            || !message.retain()
             || message.retained_version().is_some()
             || held.length == 0
             || held.holders == 0
@@ -501,7 +500,7 @@ pub(crate) fn check_message_candidate(
 ) -> Result<(), ReadError> {
     let publication = store.messages.get(&id).ok_or(ReadError::InvalidData)?;
     // One that is not in memory was checked before it left.
-    let topic = publication.rest().map(|rest| rest.topic.as_slice());
+    let topic = publication.topic().map(SharedBytes::as_slice);
     if topic.is_some_and(|topic| {
         topic.is_empty()
             || topic.len() > STORED_TOPIC_BYTES

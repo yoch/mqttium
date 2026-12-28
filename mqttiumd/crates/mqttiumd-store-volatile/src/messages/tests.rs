@@ -120,7 +120,7 @@ fn a_claim_names_the_operation_that_made_it() {
         for (index, claimant) in (0..).zip(expected) {
             assert_eq!(message.claimant(place(index), &claims), Some(claimant));
         }
-        message.leave_memory(id, &mut claims);
+        message.leave_memory(id, false, &mut claims);
         assert!(message.rest().is_none());
     }
     assert_eq!(
@@ -142,8 +142,8 @@ fn a_message_out_of_memory_still_names_its_content() {
         message.add_delivery(0, delivery(0));
         assert_eq!(message.number(), 9);
         message.set_order_rev(Revision::new(30));
-        let copy = message.copy(publication(1, 2), operation(1, 6), id, Revision::new(31));
-        let mut copy = copy.unwrap();
+        let of = (id, message.rest().unwrap().clone());
+        let mut copy = message.copy(publication(1, 2), operation(1, 6), of, Revision::new(31));
         for _ in 0..2 {
             assert_eq!(copy.shared_payload(publication(1, 2)), Some(payload));
             assert_eq!(copy.cause(), DeliveryCause::RetainedReplay);
@@ -152,13 +152,23 @@ fn a_message_out_of_memory_still_names_its_content() {
             assert_eq!((message.own_bytes(), copy.own_bytes()), (1, 1));
             let own = message.own_content().map(|own| (own.number, own.length));
             assert_eq!(own, (!retain).then_some((9, 1)));
-            message.leave_memory(id, &mut Claims::new());
-            copy.leave_memory(publication(1, 2), &mut Claims::new());
+            message.leave_memory(id, false, &mut Claims::new());
+            copy.leave_memory(publication(1, 2), false, &mut Claims::new());
+            assert_eq!((message.topic(), copy.topic()), (None, None));
         }
-        assert!(
-            message
-                .copy(id, operation(1, 7), id, Revision::new(32))
-                .is_none()
-        );
+    }
+}
+
+/// The retained value of a topic keeps the topic as long as it is that.
+#[test]
+fn a_retained_value_out_of_memory_keeps_its_topic() {
+    let id = publication(1, 1);
+    let mut message = message(id, 1, true);
+    let topic = message.topic().cloned();
+    assert!(topic.is_some());
+    for is_retained in [true, true, false] {
+        message.leave_memory(id, is_retained, &mut Claims::new());
+        assert!(message.rest().is_none());
+        assert_eq!(message.topic(), topic.as_ref().filter(|_| is_retained));
     }
 }

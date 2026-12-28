@@ -20,9 +20,9 @@ kill; and that what a finished checkpoint brought to the file leaves the memory.
 - The identity of a content: a read gives its number, its identifier and its
   length, and one that differs is refused as damage. A topic is read by the
   identifier of its message.
-- The topic and the properties of a retained value: they stay in memory as long
-  as it has its place, and leave when it is replaced
-  (`a_retained_value_that_is_replaced_leaves_the_memory`).
+- The topic of a retained value: the tree of those values has it in memory as
+  long as it has its place. A replay reads the rest of it before its command is
+  written (`a_replay_that_cannot_be_read_is_not_in_the_log`).
 
 ## Correspondence
 

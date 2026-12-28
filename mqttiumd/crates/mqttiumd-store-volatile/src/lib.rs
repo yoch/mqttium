@@ -780,9 +780,9 @@ impl VolatileStore {
             if let Some(version) = row.retained_version {
                 message.set_retained_version(version);
             }
-            // The one that may be the retained value of its topic stays.
-            if kept == Contents::OnFile && !(row.retain && row.retained_version.is_none()) {
-                message.leave_memory(id, &mut claims);
+            // It may be the retained value of its topic.
+            if kept == Contents::OnFile {
+                message.leave_memory(id, row.retained_version.is_none(), &mut claims);
             }
             expiring_publications += usize::from(row.expiry.is_some());
             publication_order.insert(id);
@@ -874,7 +874,7 @@ impl VolatileStore {
         let mut retained = RetainedTrie::default();
         state.retained(|topic, row| {
             let of = messages.get(&row.publication);
-            match of.and_then(Message::rest).map(|rest| &rest.topic) {
+            match of.and_then(Message::topic) {
                 Some(shared) if shared.as_slice() == topic => {
                     retained.insert_shared(shared.clone(), row.clone());
                 }
@@ -943,12 +943,9 @@ impl VolatileStore {
         };
         if kept == Contents::OnFile {
             // The retained values are known only now.
-            let whole = store
-                .messages
-                .iter()
-                .filter(|(_, row)| row.rest().is_some());
-            let whole: Vec<_> = whole.map(|(id, _)| id).collect();
-            for id in whole {
+            let named = (store.messages.iter()).filter(|(_, row)| row.topic().is_some());
+            let named: Vec<_> = named.map(|(id, _)| id).collect();
+            for id in named {
                 store.leave_memory(id);
             }
         }
@@ -1328,12 +1325,12 @@ impl VolatileStore {
         self.messages.change(&id).remove(&id);
     }
 
-    /// Whether the stored message `id` is the retained one of its topic, whose
-    /// rest is always in memory.
+    /// Whether the stored message `id` is the retained one of its topic.
     pub(crate) fn is_retained(&self, id: PublicationId) -> bool {
-        let rest = self.messages.get(&id).and_then(Message::rest);
-        rest.filter(|rest| rest.retain)
-            .and_then(|rest| self.retained.get(rest.topic.as_slice()))
+        let message = self.messages.get(&id).filter(|message| message.retain());
+        message
+            .and_then(Message::topic)
+            .and_then(|topic| self.retained.get(topic.as_slice()))
             .is_some_and(|retained| retained.publication == id)
     }
 
@@ -3172,9 +3169,9 @@ impl DurableStore for VolatileStore {
             }
             // The retained value goes with the last copies.
             if self.is_retained(id)
-                && let Some(rest) = message.rest()
+                && let Some(topic) = message.topic()
             {
-                retained_topics_to_release.push(rest.topic.clone());
+                retained_topics_to_release.push(topic.clone());
                 result.retained_removed += 1;
             }
             if room == 0 {

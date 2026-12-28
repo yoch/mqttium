@@ -466,8 +466,7 @@ fn killed_twice(contents: Contents) {
 /// The contents in memory, and those in the file alone.
 fn held(run: &Run) -> (usize, usize) {
     let (held, filed, whole) = run.world.store.held_and_filed();
-    let alone = whole - held;
-    assert!(alone <= 1, "{alone}: the retained value keeps its topic");
+    assert_eq!(whole, held, "the rest leaves with the content");
     (held, filed)
 }
 

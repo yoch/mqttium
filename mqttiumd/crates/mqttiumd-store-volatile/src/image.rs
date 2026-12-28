@@ -281,7 +281,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
                 // The text of its message, which it shares.
                 let message = self.state.messages.get(&row.publication);
                 changes.is_none_or(|changes| {
-                    (message.and_then(Message::rest)).is_some_and(|rest| changes.wants(&rest.topic))
+                    (message.and_then(Message::topic)).is_some_and(|topic| changes.wants(topic))
                 })
             })
             .collect();

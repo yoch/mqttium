@@ -1,8 +1,9 @@
 //! What leaves the memory once the file holds it for good, where the messages
-//! are kept on file: the topic, the properties and the content of each but the
-//! topic and the properties of a retained value. The clients see no difference.
+//! are kept on file: the topic, the properties and the content of each. The
+//! clients see no difference.
 use mqttiumd_contract::command::{AnnotatedPublication, ClaimedPublication, InlineClaim};
 use mqttiumd_contract::properties::PublishProperties;
+use mqttiumd_lab::store::conformance::altered_recipe;
 
 use super::*;
 
@@ -18,19 +19,6 @@ fn large() -> Limits {
 
 fn bytes(text: &[u8]) -> SharedBytes {
     SharedBytes::copy_from(text, text.len()).expect("its own length")
-}
-
-fn altered_recipe(message: &Command, change: impl FnOnce(Recipe) -> Recipe) -> Command {
-    let mut canonical = Vec::new();
-    let recipe = message.recipe.get();
-    recipe
-        .encode_canonical(&mut canonical)
-        .expect("well formed");
-    let recipe = Recipe::decode_canonical(&canonical, 16, 1024).expect("its own bytes");
-    Command {
-        payload: message.payload.clone(),
-        ..command(change(recipe))
-    }
 }
 
 /// This message on a long topic with long properties, both of its own.
@@ -141,9 +129,8 @@ fn message_number(message: &Command) -> u8 {
     u8::try_from(sequence).expect("small")
 }
 
-/// The retained value of a topic keeps its topic and its properties, which a
-/// replay copies. They leave with its place, at once if the file holds them,
-/// and what waits is sent as it was.
+/// A replay copies the topic and the properties of a retained value, which the
+/// file holds, and another value takes its place: what waits is sent as it was.
 #[test]
 fn a_retained_value_that_is_replaced_leaves_the_memory() {
     for replaced in [&b"new"[..], b""] {
@@ -168,11 +155,11 @@ fn a_retained_value_that_is_replaced_leaves_the_memory() {
             );
             for command in [&old, &copied] {
                 assert!(twin.apply(command).committed_now());
-                assert_eq!(twin.in_memory(), (0, 1), "the value alone");
+                assert_eq!(twin.in_memory(), (0, 0));
             }
             if again {
                 twin = twin.reopen();
-                assert_eq!(twin.in_memory(), (0, 1));
+                assert_eq!(twin.in_memory(), (0, 0));
             }
             twin.model.route_revision = twin.state().route_revision;
             twin.files
@@ -190,7 +177,7 @@ fn a_retained_value_that_is_replaced_leaves_the_memory() {
             twin.delivers();
             twin.files.iter_mut().for_each(|files| files.case = ON_FILE);
             let mut twin = twin.reopen();
-            assert_eq!(twin.in_memory(), (0, held));
+            assert_eq!(twin.in_memory(), (0, 0));
             twin.delivers();
             let copy = delivery(epoch, 100_000, 0);
             for command in [
@@ -219,7 +206,7 @@ fn a_value_replaced_before_its_checkpoint_leaves_with_it() {
     assert_eq!(twin.in_memory(), (2, 2));
     twin.files.iter_mut().for_each(|files| files.case = ON_FILE);
     twin.checkpoint();
-    assert_eq!(twin.in_memory(), (0, 1));
+    assert_eq!(twin.in_memory(), (0, 0));
     twin.delivers();
 }
 

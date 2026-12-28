@@ -140,8 +140,7 @@ impl Files {
             #[cfg(feature = "log-write-points")]
             if self.case.contents == Contents::OnFile {
                 let (contents, _, whole) = store.held_and_filed();
-                let retained = store.store().usage().0.retained;
-                assert_eq!((contents, whole as u64), (0, retained), "in memory");
+                assert_eq!((contents, whole), (0, 0), "in memory");
             }
         }
     }
