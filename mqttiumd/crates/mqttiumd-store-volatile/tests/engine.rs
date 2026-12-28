@@ -14,23 +14,31 @@ mod group;
 #[cfg(feature = "log-write-points")]
 #[path = "engine/kills.rs"]
 mod kills;
+#[path = "engine/pubsub.rs"]
+mod pubsub;
+#[path = "engine/receipts.rs"]
+mod receipts;
 #[path = "engine/sessions.rs"]
 mod sessions;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::ExchangeSlots;
-use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots};
+use mqttiumd_contract::command::{
+    ChangeSubscriptions, ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe,
+};
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, OutboundPacketId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
+use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::{SubscriptionChange, WorkItem};
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptCollection, ReceiptCollectionReply};
 use mqttiumd_lab::store::child_spawns::settle;
 use mqttiumd_lab::store::conformance::{
-    INCARNATION, World, accounts_match_what_is_held, fixture_limits, open, operation_id,
-    publication_id,
+    INCARNATION, TOPIC, World, accounts_match_what_is_held, altered, fixture_limits, open,
+    operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
@@ -223,12 +231,13 @@ impl Twin {
     }
 
     /// The next run begins on the three stores.
-    fn open_epoch(&mut self) {
+    fn open_epoch(&mut self) -> RunEpoch {
         let epoch = open(&mut self.model.store);
         assert_eq!(open(&mut self.grouped.store), epoch);
         assert_eq!(open(&mut self.sequential.store), epoch);
         self.checkpoint();
         self.state();
+        epoch
     }
 
     /// The receipts that this closes leave the three stores.
@@ -296,7 +305,7 @@ fn claim(
     }))
 }
 
-/// The end of a delivery that the operation `claimed_as` claimed.
+/// The end of a delivery that the operation `claimed_as` of its run claimed.
 fn finish(
     epoch: RunEpoch,
     sequence: u64,
@@ -305,14 +314,55 @@ fn finish(
     packet: u16,
     claimed_as: u64,
 ) -> Command {
+    let claim = operation_id(epoch, claimed_as);
+    finished_by(epoch, sequence, delivery, target, packet, claim)
+}
+
+fn finished_by(
+    epoch: RunEpoch,
+    sequence: u64,
+    delivery: DeliveryId,
+    target: SessionId,
+    packet: u16,
+    claim: OperationId,
+) -> Command {
     command(Recipe::FinishDelivery(FinishDelivery {
         operation: operation_id(epoch, sequence),
         delivery,
         target,
         target_revision: Revision::new(1),
         packet_id: OutboundPacketId::new(packet).expect("non-zero"),
-        claim: operation_id(epoch, claimed_as),
+        claim,
     }))
+}
+
+/// The route of the fixture towards `session` is made, or taken.
+fn route(
+    epoch: RunEpoch,
+    sequence: u64,
+    session: SessionId,
+    routes: Revision,
+    subscribe: bool,
+) -> Command {
+    let change = SubscriptionChange {
+        topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
+        subscribe,
+    };
+    command(Recipe::ChangeSubscriptions(ChangeSubscriptions {
+        operation: operation_id(epoch, sequence),
+        session,
+        session_revision: Revision::new(1),
+        route_revision: routes,
+        changes: BoundedVec::from_slice(&[change], 1).expect("fits"),
+    }))
+}
+
+/// This message, sent at QoS 1.
+fn qos1(message: &Command) -> Command {
+    altered(message, |admit| {
+        admit.qos = Qos::AtLeastOnce;
+        admit.costs.exchange_slots = ExchangeSlots::ZERO;
+    })
 }
 
 fn operation(command: &Command) -> OperationId {

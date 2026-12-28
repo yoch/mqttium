@@ -1,13 +1,11 @@
 //! Several commands in one group are answered, and leave the state, as if
 //! they came one after the other.
 use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes, References, Resource};
-use mqttiumd_contract::command::{ChangeSubscriptions, UpdateSubscriptions};
+use mqttiumd_contract::command::UpdateSubscriptions;
 use mqttiumd_contract::ids::{Revision, RunEpoch, SessionId};
 use mqttiumd_contract::outcome::{CommitFacts, StoreViolation};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{
-    GrantedSubscriptionChange, SubscriptionChange, SubscriptionOptions,
-};
+use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
 use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication};
 use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
@@ -76,20 +74,7 @@ fn claims_finishes_and_subscription_changes_see_the_earlier_members() {
             let delivery = delivery(epoch, 1, index);
             finish(epoch, sequence, delivery, target, 7, claimed_as)
         };
-        let remove = command(Recipe::ChangeSubscriptions(ChangeSubscriptions {
-            operation: operation_id(epoch, 6),
-            session: world.b,
-            session_revision: Revision::new(1),
-            route_revision: world.route_revision,
-            changes: BoundedVec::from_slice(
-                &[SubscriptionChange {
-                    topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
-                    subscribe: false,
-                }],
-                8,
-            )
-            .expect("fits"),
-        }));
+        let remove = route(epoch, 6, world.b, world.route_revision, false);
         // Each member needs what the one before it wrote: the claim its
         // obligation, the finish its claim.
         let commands = [
