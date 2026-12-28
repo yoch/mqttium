@@ -6951,8 +6951,7 @@ mod tests {
             false,
         )
         .map_err(database_open_error)
-        .err()
-        .expect("the log holds more");
+        .expect_err("the log holds more");
         assert_eq!(refused.code, "store_log_not_in_image");
         let recovery = ("recovery", "start the broker again".to_owned());
         assert_eq!(refused.names, [recovery]);
