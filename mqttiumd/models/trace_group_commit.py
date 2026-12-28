@@ -1,6 +1,6 @@
 """The trace family ``group-commit`` of ``check_trace.py`` (MGroupCommit).
 
-One group on the coordinator lane on a fresh SQLite
+One group on the coordinator lane on a fresh durable
 store, recorded from replay R3's ``r3_records_*`` tests
 (``crates/mqttiumd/src/writer/stepped_tests.rs``); its design is in
 ``models/group-commit/README.md``, section "Trace check". ``register`` is
@@ -22,10 +22,10 @@ _MANDATORY = frozenset(
         "Accept",
         "Recognised",
         "Refuse",
-        "MemberUndo",
-        "MemberReject",
+        "Encode",
+        "WriteFrame",
         "Decide",
-        "Commit",
+        "SyncFrame",
         "Release",
         "Finish",
     }
@@ -279,6 +279,7 @@ def register(ct):
             f"    NumMembers = {len(group)}\n"
             f"    Repeats = {ct._tla(repeats)}\n"
             "    Settled = {}\n"
+            "    Split = 0\n"
             "    Faults = FALSE\n"
             '    Mutation = "none"\n'
             "    Owner <- TOwner\n"
@@ -320,14 +321,11 @@ def register(ct):
         invariants=(
             "TypeOK",
             "AckAfterCommit",
-            "NothingReleasedInTransaction",
             "GroupAtomic",
-            "CrashBeforeCommitLosesGroup",
-            "CommitFailureSaysNothingCertain",
-            "UncertainCommitSaysNothingCertain",
+            "ReplayAgrees",
+            "FailureUnknown",
             "ReconciledFromDisk",
             "NoSecondEffect",
-            "NoPartialMemberCommitted",
             "RefusalIsolated",
         ),
         check_obs=check_obs,
