@@ -73,9 +73,9 @@ use mqttiumd_store_api::{
     SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    ChangedRows, GroupRefused, Journal, OpenError, PreparedImage, SqliteStore, StateFile,
-    StateRows, StoragePolicy, StoredContents, StoredState, WriterLease, acquire_writer_lock,
-    copy_state, prepare_state_image_in, remove_state_sidecars, sync_parent_dir, undo_left_changes,
+    ChangedRows, Journal, OpenError, PreparedImage, SqliteStore, StateFile, StateRows,
+    StoragePolicy, StoredContents, StoredState, WriterLease, acquire_writer_lock, copy_state,
+    prepare_state_image_in, remove_state_sidecars, sync_parent_dir, undo_left_changes,
 };
 
 use sha2::{Digest, Sha256};
@@ -83,7 +83,7 @@ use sha2::{Digest, Sha256};
 use crate::content::{Brought, Contents};
 use crate::image::StateView;
 use crate::replay::{Framed, Page, Replay};
-use crate::{Owners, Ruling, VolatileStore};
+use crate::{GroupRefused, Owners, Ruling, VolatileStore};
 
 mod handover;
 

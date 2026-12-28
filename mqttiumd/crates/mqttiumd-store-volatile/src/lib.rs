@@ -79,9 +79,20 @@ use mqttiumd_store_api::{
 
 pub use content::Contents;
 pub use log::{LOG_MAX_GROUP, LogStore};
-pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolicy};
+pub use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
 use mqttiumd_store_sqlite::{StateRows, StoredContents, StoredRows, Written};
 pub use snapshot::VolatileHandle;
+
+/// The largest number of commands that one group of a [`VolatileStore`] holds.
+pub const MAX_GROUP: usize = 64;
+
+/// Why a group was not started. Nothing was read and nothing written; the
+/// commands stay with the caller, untouched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GroupRefused {
+    /// More commands than the store takes at once.
+    TooLarge { commands: usize, max: usize },
+}
 
 /// Whether this build has the points inside a commit of the log
 /// (`log-write-points`), which a build of the product never has.
