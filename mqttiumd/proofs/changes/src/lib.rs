@@ -1,6 +1,8 @@
 //! The file follows a table held in memory, whatever happens to one row.
 #[cfg(kani)]
 mod harnesses {
+    use std::ops::{Bound, RangeBounds};
+
     use mqttiumd_store_api::changes::{Changes, Keys, Taken};
 
     type Row = Option<u8>;
@@ -115,6 +117,14 @@ mod harnesses {
             written(&taken, key, in_file, in_table),
             in_table,
             "C2: the file follows"
+        );
+        assert!(
+            (taken.past(), Bound::Unbounded).contains(&key) == taken.is_past(&key),
+            "C6: the rows past the mark are those the file never had"
+        );
+        assert!(
+            !(taken.is_past(&key) && taken.noted().holds(&key)),
+            "C7: a row is noted or past the mark, not both"
         );
         kani::cover!(
             noted && in_table.is_none() && in_file.is_some(),

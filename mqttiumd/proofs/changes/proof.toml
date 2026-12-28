@@ -40,3 +40,10 @@ name = "a-new-row-is-not-written"
 find = "self.is_past(key) || self.noted.holds(key)"
 replace = "self.noted.holds(key)"
 fails = ["C2: the file follows"]
+
+# The row at the mark is walked with those that are new.
+[[mutants]]
+name = "the-walk-starts-at-the-mark"
+find = "map_or(Bound::Unbounded, Bound::Excluded)"
+replace = "map_or(Bound::Unbounded, Bound::Included)"
+fails = ["C6: the rows past the mark are those the file never had"]
