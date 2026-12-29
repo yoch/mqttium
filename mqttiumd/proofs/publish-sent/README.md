@@ -45,3 +45,13 @@ The separate roundtrip integration test uses the actual buffers and
 decoder for a QoS 2 example in both versions. It omits server-only
 subscription identifiers. Run with
 `cargo test --manifest-path proofs/Cargo.toml -p mqttiumd-proof-publish-sent --test roundtrip`.
+
+## 3. Segments and contiguous output
+
+same_bytes aligns the arbitrary observation with the separately encoded
+header and compares against the supplied payload beyond it. It checks
+length and expiry offset too. Both versions, all legal flags and IDs,
+topic a..p, 0..2 arbitrary payload bytes, expiry supplied, with or without
+the pair of subscription identifiers and PFI 0 together. The integration
+test also compares the QoS 0 convenience forms on a concrete binary payload
+with no application properties, varying retain and expiry.

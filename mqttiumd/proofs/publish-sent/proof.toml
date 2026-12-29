@@ -6,6 +6,7 @@ harnesses = [
     "limits",
     "client_limit",
     "read_back",
+    "same_bytes",
 ]
 
 [[mutants]]
@@ -43,3 +44,10 @@ find = "header.push(0x02);"
 replace = "header.push(0x03);"
 harnesses = ["read_back"]
 fails = ["S5: field bytes"]
+
+[[mutants]]
+name = "topic-for-payload"
+find = "bytes.extend_from_slice(payload.as_slice());"
+replace = "bytes.extend_from_slice(topic_name.as_slice());"
+harnesses = ["same_bytes"]
+fails = ["S6: joined bytes"]

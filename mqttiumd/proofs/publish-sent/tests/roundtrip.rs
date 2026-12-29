@@ -63,3 +63,39 @@ fn shared_segments_decode_in_both_versions() {
         assert!(properties.is_none());
     }
 }
+
+#[test]
+fn qos_zero_forms_follow_the_live_header() {
+    let t = SharedBytes::copy_from(b"t", 1).unwrap();
+    let p = SharedBytes::copy_from(b"\x00\xff", 2).unwrap();
+    for v in [Version::V311, Version::V5] {
+        for retain in [false, true] {
+            for expiry in [None, Some(90)] {
+                let s =
+                    codec::encode_live_segments(v, Qos::AtMostOnce, &t, &p, retain, expiry, None)
+                        .unwrap();
+                let mut bytes = s.header.to_vec();
+                bytes.extend_from_slice(p.as_slice());
+                let a = codec::encode_qos0_for(v, &t, &p, retain, expiry).unwrap();
+                assert_eq!(a.bytes, bytes);
+                assert_eq!(a.expiry_value_offset, s.expiry_value_offset);
+                assert_eq!(
+                    a,
+                    codec::encode_qos0_with_properties(v, &t, &p, retain, expiry, None).unwrap()
+                );
+                if v == Version::V5 {
+                    assert_eq!(
+                        a,
+                        codec::encode_qos0_expiring(&t, &p, retain, expiry).unwrap()
+                    );
+                    if expiry.is_none() {
+                        assert_eq!(bytes, codec::encode_qos0_retained(&t, &p, retain).unwrap());
+                        if !retain {
+                            assert_eq!(bytes, codec::encode_qos0(&t, &p).unwrap());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

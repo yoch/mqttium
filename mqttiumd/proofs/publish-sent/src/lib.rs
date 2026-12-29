@@ -331,4 +331,55 @@ mod harnesses {
         );
         kani::cover!(!v5 && has_id && f.at == 7, "legacy payload");
     }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn same_bytes() {
+        let (v, q, id) = (version(), qos(), identifier());
+        let dup = q != Qos::AtMostOnce && kani::any();
+        let retain: bool = kani::any();
+        let exp = Some(kani::any::<u32>());
+        let t = octet(letter());
+        let p = SharedBytes {
+            data: [kani::any(), kani::any(), 0, 0, 0, 0, 0],
+            n: usize::from(kani::any::<u8>()),
+        };
+        kani::assume(p.n <= 2);
+        let block = props(17, 0, 0);
+        let fields = kani::any::<bool>().then_some(&block);
+        let s = emit(v, q, id, &t, &p, dup, retain, exp, fields);
+        let joined = encode_publication(
+            v,
+            (q != Qos::AtMostOnce).then_some((id, q)),
+            &t,
+            &p,
+            dup,
+            retain,
+            exp,
+            fields,
+        )
+        .unwrap();
+        let f = &joined.bytes.out;
+        let h = &s.header;
+        kani::assume(f.at == h.at);
+        assert!(f.n == s.total_len && f.n == h.n + p.n, "S6: joined length");
+        assert!(
+            joined.expiry_value_offset == s.expiry_value_offset,
+            "S6: expiry location"
+        );
+        if f.at < f.n {
+            let expected = if f.at < h.n {
+                h.byte
+            } else {
+                p.data[f.at - h.n]
+            };
+            assert!(f.byte == expected, "S6: joined bytes");
+        }
+        kani::cover!(f.at == 0 && p.n == 0 && fields.is_none(), "empty");
+        kani::cover!(
+            f.at == h.n - 1 && fields.is_some() && q == Qos::AtMostOnce && v == Version::V5,
+            "last identifier byte"
+        );
+        kani::cover!(f.at == h.n + 1 && p.n == 2 && dup, "second payload byte");
+    }
 }
