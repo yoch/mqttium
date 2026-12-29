@@ -60,10 +60,6 @@ impl<T> BoundedSlab<T> {
         self.entries.get(index).and_then(Option::as_ref)
     }
 
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.entries.get_mut(index).and_then(Option::as_mut)
-    }
-
     /// Inserts the value `make` builds, once a place for it is known:
     /// nothing fails between its construction and its place, so it is
     /// written there without a copy of the whole row. `Err` when full.

@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index f181388af7c796f6b749396b0790ceb28250ac31..b5d2ce2855a926392828178c50326596bf2ad2bc 100644
+index 06e550580ee92f485393779cf85885fb076c5bfb..f2aa8e1423776cbdcfbcb27dc1b1de7cb93ac6e1 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -5127,7 +5127,19 @@ impl Owner {
+@@ -5062,7 +5062,19 @@ impl Owner {
                          }
                      }
                      Some(frame) => {
@@ -23,8 +23,8 @@ index f181388af7c796f6b749396b0790ceb28250ac31..b5d2ce2855a926392828178c50326596
                          Change::End {
                              slot: index,
                              finished,
-@@ -5859,13 +5871,13 @@ impl Owner {
-                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
+@@ -5786,13 +5798,13 @@ impl Owner {
+                 self.slots.replaces(session, opening.packet_id)?;
                  let op = in_flight.operation;
                  let Some(Input::Packet {
 -                    packet: InboundPacket::Publish { topic, .. },
@@ -39,20 +39,20 @@ index f181388af7c796f6b749396b0790ceb28250ac31..b5d2ce2855a926392828178c50326596
                  // Committed, it ends the older ones of its topic.
                  if opening.retain {
                      self.pubsub.retained.admitted_behind(&in_flight, &topic);
-@@ -5873,7 +5885,7 @@ impl Owner {
-                     self.pubsub.retained.awaits_later(session, &topic, op);
+@@ -5801,7 +5813,7 @@ impl Owner {
                  }
-                 self.slots
--                    .push(|| Slot::admitted(opening, (in_flight, topic), digest, lease))?;
-+                    .push(|| Slot::admitted(opening, (in_flight, topic, expiry), digest, lease))?;
+                 // The plan checked the account and the table.
+                 self.slots.open(cost, |lease| {
+-                    Slot::admitted(opening, (in_flight, topic), digest, lease)
++                    Slot::admitted(opening, (in_flight, topic, expiry), digest, lease)
+                 })?;
                  let Unclaimed { read, kept } =
                      unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
-                 if !inline_claims.is_empty() || !kept.is_empty() {
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/exchange.rs b/mqttiumd/crates/mqttiumd-core/src/owner/exchange.rs
-index 1e8e74205cb875d9fd46bd27c4a5db6516677cff..8f06c09520b1e412cc131e4c0514284c8e872c18 100644
+index 54ef6221aba97262d7a1e8774b1d66d372710492..e3f95c0c2cde4297690b0166b26960a12ece289b 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/exchange.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/exchange.rs
-@@ -133,6 +133,8 @@ pub(super) struct Slot {
+@@ -210,6 +210,8 @@ pub struct Slot {
      /// The store has nothing of it (`Owner::plan_given`): its end needs no
      /// command either.
      pub(super) in_memory: bool,
@@ -61,7 +61,7 @@ index 1e8e74205cb875d9fd46bd27c4a5db6516677cff..8f06c09520b1e412cc131e4c0514284c
  }
  
  /// The PUBLISH that opens an exchange, and the identities it was given.
-@@ -153,12 +155,15 @@ impl Slot {
+@@ -230,12 +232,15 @@ impl Slot {
      #[inline]
      pub(super) fn admitted(
          opening: Opening,
@@ -79,7 +79,7 @@ index 1e8e74205cb875d9fd46bd27c4a5db6516677cff..8f06c09520b1e412cc131e4c0514284c
      }
  
      /// An exchange the store is told nothing of: its answer has left, or is
-@@ -198,6 +203,7 @@ impl Slot {
+@@ -275,6 +280,7 @@ impl Slot {
              digest,
              replaced: false,
              in_memory,
@@ -87,7 +87,7 @@ index 1e8e74205cb875d9fd46bd27c4a5db6516677cff..8f06c09520b1e412cc131e4c0514284c
          }
      }
  
-@@ -227,6 +233,7 @@ impl Slot {
+@@ -304,6 +310,7 @@ impl Slot {
              digest: Some(digest),
              replaced: false,
              in_memory: false,

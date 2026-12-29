@@ -3,8 +3,9 @@
 //! slots, and nothing else moves. Fixtures from `release_requested.rs`.
 
 use super::deliveries::{Delivery, Phase};
+use super::release_overtaken::{ended, revoke};
 use super::release_requested::{
-    CONN, SESSION, WHOLE, applied, bytes, kinds, publish, pubrel, resumed_with,
+    CONN, SESSION, WHOLE, applied, bytes, commit, kinds, publish, pubrel, resumed_with,
 };
 use super::*;
 use crate::contract::ids::LogicalTime;
@@ -148,9 +149,43 @@ fn passes(owner: &mut Owner, effects: &Effects) -> Effects {
     applied(owner, input)
 }
 
+/// The store refuses the release of `raw`, asked for at `order`, and there is
+/// no receipt left to make it again.
+fn waits_for_its_retry(owner: &mut Owner, raw: u16, order: u64) {
+    use crate::contract::receipts::RECEIPT_WINDOW;
+    let release = applied(owner, pubrel(raw, order));
+    let kept = said(owner, &release, FENCED);
+    owner.receipts.test_fill_window(usize::MAX);
+    owner.counters.operation = Some(OperationSeq::new(RECEIPT_WINDOW as u64 + 1));
+    assert!(passes(owner, &kept).is_empty());
+}
+
+/// The store has collected the oldest receipts.
+fn collected(owner: &mut Owner) {
+    use crate::contract::receipts::{MAX_COLLECTION_ROWS, RECEIPT_WINDOW, ReceiptCollectionReply};
+    let asked = applied(owner, Input::MaintainReceipts);
+    let [(effect, Effect::CollectReceipts { collection }), ..] = asked[..] else {
+        panic!("a collection: {asked:?}")
+    };
+    let reply = ReceiptCollectionReply::Applied {
+        closure: collection.closure,
+        removed: MAX_COLLECTION_ROWS,
+        retained: RECEIPT_WINDOW as u64 - u64::from(MAX_COLLECTION_ROWS),
+        more: false,
+    };
+    let _ = applied(
+        owner,
+        Input::ReceiptsCollected {
+            effect,
+            collection,
+            reply,
+        },
+    );
+}
+
 /// A session with an exchange in each state. With `retry`, no command finds a
 /// receipt any more.
-fn each_state(retry: bool) -> Owner {
+pub(super) fn each_state(retry: bool) -> Owner {
     let mut held = connected(6);
     let owner = &mut held;
     owner.session_qos2_exchanges = 16;
@@ -182,12 +217,7 @@ fn each_state(retry: bool) -> Owner {
     assert!(applied(owner, pubrel(4, 12)).is_empty());
     owner.set_reply_room(ReplyRoom::UNBOUNDED);
     if retry {
-        use crate::contract::receipts::RECEIPT_WINDOW;
-        let release = applied(owner, pubrel(3, 13));
-        let kept = said(owner, &release, FENCED);
-        owner.receipts.test_fill_window(usize::MAX);
-        owner.counters.operation = Some(OperationSeq::new(RECEIPT_WINDOW as u64 + 1));
-        assert!(passes(owner, &kept).is_empty());
+        waits_for_its_retry(owner, 3, 13);
     }
     assert_eq!(
         states(owner),
@@ -434,4 +464,78 @@ fn a_late_commit_makes_no_answer_for_the_next_connection() {
     assert!(stored(&mut owner, &second).is_empty());
     assert!(said(&mut owner, &third, FENCED).is_empty());
     assert_eq!(states(&owner), [(8, "awaits PUBREL"), (10, "admission")]);
+}
+
+/// The PUBREL of a release that waits for its retry comes again on the next
+/// connection: nothing leaves, and the PUBCOMP goes there once the release is
+/// made again and committed. If it does not come, there is no PUBCOMP.
+#[test]
+fn a_release_made_again_answers_the_last_connection_that_asked() {
+    for asked in [true, false] {
+        let mut owner = connected(1);
+        waits_for_its_retry(&mut owner, 1, 1);
+        let _ = applied(&mut owner, connect(NEXT));
+        if asked {
+            assert!(applied(&mut owner, on(NEXT, pubrel(1, 1))).is_empty());
+        }
+        assert_eq!(states(&owner), [(1, "retry")]);
+
+        collected(&mut owner);
+        let wake = applied(&mut owner, Input::MaintainReceipts);
+        let [(_, Effect::Continue { continuation }), ..] = wake[..] else {
+            panic!("a wake: {wake:?}")
+        };
+        let budget = WorkUnits::new(64);
+        let again = applied(
+            &mut owner,
+            Input::Continue {
+                continuation,
+                budget,
+            },
+        );
+        assert_eq!(states(&owner), [(1, "release")]);
+        let answers: Vec<_> = commit(&mut owner, &again, 1)
+            .into_iter()
+            .map(|(_, effect)| match effect {
+                Effect::EmitFrame {
+                    connection,
+                    frame: OutboundFrame::Pubcomp { reason, .. },
+                    ..
+                } => (connection.generation.get(), reason),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected = [(NEXT, AckReason::Success)];
+        assert_eq!(answers, expected[..usize::from(asked)]);
+        assert_eq!(states(&owner), []);
+        assert_eq!(owner.leases.held(), 0);
+    }
+}
+
+/// The end of its session ends a release that waits for its retry: nothing of
+/// it is with the store. A late answer to the refused one is not heard.
+#[test]
+fn a_release_that_waits_for_its_retry_goes_with_its_session() {
+    let mut owner = connected(2);
+    waits_for_its_retry(&mut owner, 1, 1);
+    let refused = owner.slots.values().find_map(|slot| match &slot.state {
+        SlotState::ReleaseRetry(refused) => Some((refused.answers.persist, refused.operation)),
+        _ => None,
+    });
+    let (effect, operation) = refused.expect("a release refused");
+    collected(&mut owner);
+    let _ = applied(&mut owner, closed(CONN));
+    let end = applied(&mut owner, revoke());
+    assert_eq!(states(&owner), [(1, "retry"), (2, "awaits PUBREL")]);
+    let _ = said(&mut owner, &end, ended());
+    assert_eq!(owner.held_session(SESSION), None);
+    assert_eq!(states(&owner), []);
+    assert_eq!(owner.leases.held(), 0);
+    let reply = StoreReply::Outcome(FENCED);
+    let late = Input::StoreResult {
+        effect,
+        operation,
+        reply,
+    };
+    assert!(applied(&mut owner, late).is_empty());
 }

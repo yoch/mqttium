@@ -2455,17 +2455,7 @@ impl Owner {
         // finished ring (review D1).
         slot_indices.sort_unstable();
         for index in slot_indices {
-            if self.slots[index].in_flight().is_some() {
-                self.slots.retire(index);
-                continue;
-            }
-            let lease = self.slots[index].lease;
-            if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
-                return Err(CoreFault::StalePlan);
-            }
-            if let Some(done) = self.slots.remove(index)? {
-                self.remember_finished(done)?;
-            }
+            self.apply_exchange(index, Event::SessionEnded)?;
         }
         self.slots.forget_if_none(session);
         for (_, _, done) in self.pubsub.retire_session(session) {

@@ -92,7 +92,7 @@ mod will;
 pub use broker_topics::{Population, TopicOutcome};
 pub use changes::{ChangesInFlight, MAX_CHANGES_TOGETHER};
 pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
-use exchange::{Exchanges, Next, Opening, Released, Seen, Slot, SlotState};
+use exchange::{Event, Exchanges, Next, Opening, Released, Seen, Slot, SlotState};
 pub use pubsub::{
     Freed, LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
     publish_packet_size,
@@ -1579,7 +1579,6 @@ pub struct Owner {
     last_inline_ready_extra: alloc::vec::Vec<SessionId>,
     /// See `OwnerConfig::session_qos2_exchanges`.
     session_qos2_exchanges: usize,
-    leases: LeaseTable,
     /// The latest operations that ended; see `OwnerConfig`.
     finished: BoundedQueue<Finished>,
     /// Optional lookup index used only when `retained_operations > 256`; for
@@ -1891,7 +1890,7 @@ impl Owner {
             session_by_conn: SegmentedMap::with_limit(max_sessions),
             rebound: None,
             new_broker_readers: None,
-            slots: Exchanges::new(slots, operations, max_sessions, max_exchanges),
+            slots: Exchanges::new((slots, leases), operations, max_sessions, max_exchanges),
             work: alloc::boxed::Box::new(crate::work::Unobserved),
             messages_most: usize::MAX,
             message_held: None,
@@ -1902,7 +1901,6 @@ impl Owner {
             last_inline_ready_extra: alloc::vec::Vec::new(),
             session_qos2_exchanges: usize::try_from(config.session_qos2_exchanges.get())
                 .unwrap_or(usize::MAX),
-            leases,
             finished,
             finished_by_op: (config.retained_operations.get() > 256)
                 .then(|| ScopedSeqMap::with_scope(operations, entries(config.retained_operations))),
@@ -4112,7 +4110,7 @@ impl Owner {
             return never(draft);
         }
         let cost = if given {
-            lines::GIVEN_COST
+            exchange::KEPT
         } else {
             let carried = pubsub::carried_bytes(topic, payload, properties.as_deref());
             Credits::new(PayloadBytes::new(carried), ExchangeSlots::new(1))
@@ -4148,7 +4146,7 @@ impl Owner {
         // The lease table has one slot per entry of the exchange table and
         // every exchange holds a lease: an account that grants the lease
         // leaves room for the exchange.
-        match self.leases.check(cost) {
+        match self.slots.room_for(cost) {
             Ok(()) => {}
             Err(LeaseRefused::LargerThanAccount(_)) => return never(draft),
             Err(LeaseRefused::TableExhausted) => {
@@ -5538,7 +5536,7 @@ impl Owner {
             _ => false,
         };
         if !after && let Some(released) = draft.released {
-            self.apply_release(released)?;
+            self.apply_exchange(released.slot, Event::AnswerLeaves(released.next))?;
         }
         let lent = match &*change {
             Change::Pubsub(pubsub::Change::Qos0Direct {
@@ -5667,7 +5665,7 @@ impl Owner {
             }
         }
         if after && let Some(released) = draft.released {
-            self.apply_release(released)?;
+            self.apply_exchange(released.slot, Event::AnswerLeaves(released.next))?;
         }
         if let Some((operation, committed)) = draft.queue_resolved {
             self.settle_queue(operation, committed);
@@ -5785,9 +5783,7 @@ impl Owner {
                 unclaimed,
             } => {
                 let (session, publication) = (opening.exchange.session, opening.publication);
-                self.slots.replaces(session, opening.packet_id);
-                // The plan checked the account and the table.
-                let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
+                self.slots.replaces(session, opening.packet_id)?;
                 let op = in_flight.operation;
                 let Some(Input::Packet {
                     packet: InboundPacket::Publish { topic, .. },
@@ -5803,8 +5799,10 @@ impl Owner {
                 } else {
                     self.pubsub.retained.awaits_later(session, &topic, op);
                 }
-                self.slots
-                    .push(|| Slot::admitted(opening, (in_flight, topic), digest, lease))?;
+                // The plan checked the account and the table.
+                self.slots.open(cost, |lease| {
+                    Slot::admitted(opening, (in_flight, topic), digest, lease)
+                })?;
                 let Unclaimed { read, kept } =
                     unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
                 if !inline_claims.is_empty() || !kept.is_empty() {
@@ -5850,30 +5848,23 @@ impl Owner {
             }
             Change::Given(given) => self.apply_given(*given, digest)?,
             Change::EndGiven { slot } => {
-                if self.slots.get(slot).ok_or(STALE)?.state == SlotState::ReleaseRequested {
-                    self.slots.release_served(slot);
+                let held = self.slots.get(slot).ok_or(STALE)?;
+                if held.state == SlotState::ReleaseRequested {
                     self.release_continuation = None;
                 }
-                self.end_slot(slot)?;
+                self.apply_exchange(slot, Event::EndedInMemory)?;
             }
             Change::Lines => {}
             Change::Committed { slot, admission } => {
-                if !matches!(
-                    self.slots.get(slot).map(|h| &h.state),
-                    Some(SlotState::AdmissionPending(..))
-                ) {
-                    return Err(STALE);
-                }
                 self.store_returned(slot, &admission);
-                self.slots.admitted(slot, admission);
-                self.await_pubrel(slot)?;
+                self.apply_exchange(slot, Event::Committed(admission))?;
             }
             Change::Replay {
                 slot,
                 publish_origin,
             } => {
                 // A held answer follows the PUBLISH received last.
-                self.slots.received_again(slot, publish_origin)?;
+                self.apply_exchange(slot, Event::PublishAgain(publish_origin))?;
             }
             Change::AckReady {
                 slot,
@@ -5881,19 +5872,13 @@ impl Owner {
                 effect,
                 connection,
             } => {
-                let Some(current) = self.slots.get(slot) else {
-                    return Err(STALE);
-                };
-                if !matches!(current.state, SlotState::AdmissionPending(..))
-                    || current.qos != Qos::AtLeastOnce
-                {
-                    return Err(STALE);
-                }
                 self.store_returned(slot, &admission);
-                self.return_payload(slot)?;
-                self.slots.admitted(slot, admission);
-                let state = SlotState::AckPending { effect, connection };
-                self.slots.enter(slot, state);
+                let event = Event::AckReady {
+                    result: admission,
+                    effect,
+                    connection,
+                };
+                self.apply_exchange(slot, event)?;
             }
             Change::Hold {
                 slot,
@@ -5902,40 +5887,24 @@ impl Owner {
                 resent,
                 publish_origin,
             } => {
-                let Some(current) = self.slots.get(slot) else {
-                    return Err(STALE);
-                };
                 // A first answer is held with the result that produced it;
-                // a PUBREC sent again, for an exchange that awaits PUBREL.
-                let expected = match (resent, &current.state) {
-                    (false, SlotState::AdmissionPending(..)) => admission.is_some(),
-                    (true, SlotState::AwaitPubrel) => admission.is_none(),
-                    _ => false,
+                // a PUBREC sent again, with the PUBLISH that asks for it.
+                let event = match (resent, admission, publish_origin) {
+                    (false, Some(result), None) => {
+                        self.store_returned(slot, &result);
+                        Event::AnswerHeld { result, frame }
+                    }
+                    (true, None, Some(origin)) => Event::RepeatHeld { frame, origin },
+                    _ => return Err(STALE),
                 };
-                if !expected {
-                    return Err(STALE);
-                }
-                if let Some(admission) = admission {
-                    self.store_returned(slot, &admission);
-                    self.return_payload(slot)?;
-                    self.slots.admitted(slot, admission);
-                }
-                if let Some(origin) = publish_origin {
-                    self.slots.received(slot, origin);
-                }
-                let state = SlotState::AnswerHeld { frame, resent };
-                self.slots.enter(slot, state);
+                self.apply_exchange(slot, event)?;
             }
             Change::End { slot, finished } => {
                 if matches!(input.as_ref(), Some(Input::FrameResult { .. })) {
                     self.last_step_may_unblock_work = false;
                 }
-                let lease = self.slots.get(slot).ok_or(STALE)?.lease;
-                if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
-                    return Err(STALE);
-                }
                 self.store_returned(slot, &finished);
-                let admission = self.slots.remove(slot)?;
+                let admission = self.slots.apply(slot, Event::Ended)?;
                 // The operations of the exchange stay visible, the latest
                 // last.
                 if let Some(admission) = admission
@@ -5951,21 +5920,23 @@ impl Owner {
                 resolution,
                 armed,
             } => {
-                self.slots.still_unknown(slot, phase, resolution, armed)?;
+                let event = Event::StillUnknown {
+                    phase,
+                    resolution,
+                    armed,
+                };
+                self.apply_exchange(slot, event)?;
             }
             Change::ReleaseDeferred { slot, refused } => {
-                if self.slots.get(slot).is_none() {
-                    return Err(STALE);
-                }
-                let state = SlotState::ReleaseRetry(alloc::boxed::Box::new(refused));
-                self.slots.enter(slot, state);
+                let refused = alloc::boxed::Box::new(refused);
+                self.apply_exchange(slot, Event::ReleaseDeferred(refused))?;
             }
             Change::ReleaseKept {
                 slot,
                 finished,
                 deadline,
             } => {
-                self.slots.release_fenced(slot, deadline)?;
+                self.apply_exchange(slot, Event::ReleaseKept(deadline))?;
                 self.remember_finished(finished)?;
             }
             Change::ReleaseWake { continuation } => {
@@ -5974,16 +5945,7 @@ impl Owner {
             }
             Change::ReleaseYield => self.release_continuation = None,
             Change::ReleaseRequested { slot, pubrel } => {
-                if !matches!(
-                    self.slots.get(slot).map(|h| &h.state),
-                    Some(SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. })
-                ) {
-                    return Err(STALE);
-                }
-                self.slots.enter(slot, SlotState::ReleaseRequested);
-                if let Some(pubrel) = pubrel {
-                    self.slots.answers_to(slot, pubrel)?;
-                }
+                self.apply_exchange(slot, Event::ReleaseRequested { pubrel })?;
                 debug_assert!(self.slots.requested_consistent());
             }
             Change::Release {
@@ -5993,16 +5955,7 @@ impl Owner {
                 refused,
                 pubrel,
             } => {
-                if self.slots.get(slot).is_none() {
-                    return Err(STALE);
-                }
-                if self.slots[slot].state == SlotState::ReleaseRequested {
-                    self.slots.release_served(slot);
-                }
-                self.slots.enter(slot, SlotState::ReleasePending(in_flight));
-                if let Some(pubrel) = pubrel {
-                    self.slots.answers_to(slot, pubrel)?;
-                }
+                self.apply_exchange(slot, Event::ReleaseSubmitted { in_flight, pubrel })?;
                 if resumed {
                     self.release_continuation = None;
                 }
@@ -6012,7 +5965,7 @@ impl Owner {
                 }
             }
             Change::PubrelAgain { slot, pubrel } => {
-                self.slots.answers_to(slot, pubrel)?;
+                self.apply_exchange(slot, Event::PubrelAgain(pubrel))?;
             }
         }
         Ok(())
@@ -6027,7 +5980,9 @@ impl Owner {
         if self.will_waits_for_stored()
             && committed.phase == CommandPhase::Consumed
             && match committed.facts {
-                Some(CompactFacts::PublicationAdmitted { .. }) => self.slots[slot].retain,
+                Some(CompactFacts::PublicationAdmitted { .. }) => {
+                    self.slots.get(slot).is_some_and(|held| held.retain)
+                }
                 Some(CompactFacts::InboundReleased { .. }) => true,
                 _ => false,
             }
@@ -6036,59 +5991,10 @@ impl Owner {
         }
     }
 
-    /// A held answer left: its exchange goes where the answer takes it.
-    fn apply_release(&mut self, released: Released) -> Result<(), CoreFault> {
-        const STALE: CoreFault = CoreFault::StalePlan;
-        let Some(current) = self.slots.get(released.slot) else {
-            return Err(STALE);
-        };
-        if !matches!(current.state, SlotState::AnswerHeld { .. }) {
-            return Err(STALE);
-        }
-        match released.next {
-            Next::Ack { effect, connection } => {
-                let state = SlotState::AckPending { effect, connection };
-                self.slots.enter(released.slot, state);
-            }
-            Next::AwaitPubrel => self.await_pubrel(released.slot)?,
-            Next::End => self.end_slot(released.slot)?,
-        }
-        Ok(())
-    }
-
-    /// The exchange at `index` now awaits the PUBREL of its client.
-    fn await_pubrel(&mut self, index: usize) -> Result<(), CoreFault> {
-        self.return_payload(index)?;
-        self.slots.enter(index, SlotState::AwaitPubrel);
-        Ok(())
-    }
-
-    /// The store answered the publication of the exchange at `index`, which is
-    /// no longer in this process. The lease keeps the exchange and returns all
-    /// its bytes, as the lease of an exchange recovered from the store
-    /// holds none (record 0061): the answer may wait for a client that reads
-    /// nothing, and the publications of the others need the room meanwhile.
-    fn return_payload(&mut self, index: usize) -> Result<(), CoreFault> {
-        let kept = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
-        let lease = (self.leases)
-            .lighten(self.slots[index].lease, kept)
-            .ok_or(CoreFault::StalePlan)?;
-        self.slots.holds(index, lease);
-        Ok(())
-    }
-
-    /// Ends an exchange that is answered: its lease returns, and the operation
-    /// its result ended, if it had one, stays visible to a late result.
-    fn end_slot(&mut self, index: usize) -> Result<(), CoreFault> {
-        const STALE: CoreFault = CoreFault::StalePlan;
-        let held = self.slots.get(index).ok_or(STALE)?;
-        if held.admission.is_none() && !held.in_memory {
-            return Err(STALE);
-        }
-        if self.leases.release(held.lease) != Ok(ReleaseOutcome::Released) {
-            return Err(STALE);
-        }
-        match self.slots.remove(index)? {
+    /// `event` happens to the exchange at `slot`. If it ends, the operation of
+    /// its admission, if it had one, stays visible to a late result.
+    fn apply_exchange(&mut self, slot: usize, event: Event) -> Result<(), CoreFault> {
+        match self.slots.apply(slot, event)? {
             Some(finished) => self.remember_finished(finished),
             None => Ok(()),
         }
@@ -6113,21 +6019,8 @@ impl Owner {
         // ended operations are remembered.
         ending.sort_unstable();
         for index in ending {
-            let held = &self.slots[index];
-            debug_assert_eq!(held.closed_by(), Some(connection));
-            if let SlotState::AnswerHeld {
-                frame:
-                    OutboundFrame::Pubrec {
-                        reason: AckReason::Success,
-                        ..
-                    },
-                ..
-            } = held.state
-            {
-                self.await_pubrel(index)?;
-            } else {
-                self.end_slot(index)?;
-            }
+            debug_assert_eq!(self.slots[index].closed_by(), Some(connection));
+            self.apply_exchange(index, Event::ConnectionLost)?;
         }
         Ok(())
     }
@@ -6229,16 +6122,7 @@ impl Owner {
                 phase: _,
                 digest,
             } => {
-                // One lease per durable row, in the slot of its rank. The
-                // payload of the exchange never entered this process.
-                let lease = LeaseKey {
-                    account: self.leases.account().id(),
-                    slot: u32::try_from(self.slots.len()).map_err(|_| STALE)?,
-                    generation: LeaseGeneration::new(0),
-                };
-                let cost = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
-                self.leases.restore(lease, cost).map_err(|_| STALE)?;
-                self.slots.push(|| {
+                self.slots.recover(|lease| {
                     Slot::recovered(*exchange, *packet_id, *publication, *digest, lease)
                 })?;
             }

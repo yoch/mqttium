@@ -796,10 +796,10 @@ impl Owner {
     ) -> Result<(), CoreFault> {
         let opening = given.opening;
         self.slots
-            .replaces(opening.exchange.session, opening.packet_id);
-        let lease = (self.leases.reserve(GIVEN_COST)).map_err(|_| CoreFault::StalePlan)?;
-        self.slots
-            .push(|| Slot::given(opening, given.state, digest, lease))?;
+            .replaces(opening.exchange.session, opening.packet_id)?;
+        self.slots.open(exchange::KEPT, |lease| {
+            Slot::given(opening, given.state, digest, lease)
+        })?;
         self.lines.enters(given.bytes);
         self.apply_live(given.live)?;
         Ok(())
@@ -922,10 +922,6 @@ impl Owner {
         None
     }
 }
-
-/// What an exchange that stays in this process takes of the account of the
-/// owner: the content of its message counts with its receivers.
-pub(super) const GIVEN_COST: Credits = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
 
 /// The commit before `revision`.
 fn before(revision: Revision) -> Revision {

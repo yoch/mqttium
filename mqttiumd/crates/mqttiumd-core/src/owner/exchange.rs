@@ -2,9 +2,12 @@
 //! QoS 1 one until its PUBACK is written.
 
 use super::*;
+use crate::credits::Account;
 
 #[cfg(test)]
 mod indexes;
+#[cfg(test)]
+mod transitions;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum SlotState {
@@ -42,6 +45,11 @@ pub(super) enum SlotState {
     },
 }
 
+/// What an exchange takes of the account of the owner once the store has its
+/// message, or if the store is told nothing of it: its place, and no byte. The
+/// content of a message in memory counts with its receivers.
+pub(super) const KEPT: Credits = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
+
 /// The exchanges of a session.
 #[derive(Clone, Default, Debug)]
 struct OfSession {
@@ -72,6 +80,75 @@ pub(super) enum Next {
     End,
 }
 
+/// What happens to an exchange.
+#[derive(Debug)]
+pub(super) enum Event {
+    /// Another message takes its Packet Identifier, at QoS 1: its client has
+    /// forgotten it (`Owner::belongs_to`), and its command goes on, for its
+    /// receivers.
+    Replaced,
+    /// Its PUBLISH came again, as this origin.
+    PublishAgain((ConnectionGeneration, u64)),
+    /// Its PUBLISH came again, as `origin`, and its PUBREC waits for its turn
+    /// to leave again.
+    RepeatHeld {
+        frame: OutboundFrame,
+        origin: (ConnectionGeneration, u64),
+    },
+    /// The store answered the admission, and the PUBREC leaves.
+    Committed(Finished),
+    /// The store answered the admission, and the PUBACK leaves.
+    AckReady {
+        result: Finished,
+        effect: EffectId,
+        connection: ConnectionKey,
+    },
+    /// The store answered the admission, and `frame` waits for its turn.
+    AnswerHeld {
+        result: Finished,
+        frame: OutboundFrame,
+    },
+    /// The answer that waited for its turn leaves.
+    AnswerLeaves(Next),
+    /// Its command has no known result yet.
+    StillUnknown {
+        phase: CommandPhase,
+        resolution: Option<(DeadlineToken, EffectId)>,
+        armed: Option<DeadlineToken>,
+    },
+    /// Its release is owed and not submitted. `pubrel` asked for it.
+    ReleaseRequested {
+        pubrel: Option<(ConnectionGeneration, u64)>,
+    },
+    /// Its release is submitted. `pubrel` asked for it just now.
+    ReleaseSubmitted {
+        in_flight: InFlight,
+        pubrel: Option<(ConnectionGeneration, u64)>,
+    },
+    /// Its PUBREL came again, as this origin, on another connection.
+    PubrelAgain((ConnectionGeneration, u64)),
+    /// The store refused its release, which is kept until this deadline.
+    ReleaseKept(DeadlineToken),
+    /// The release that was kept waits for room to be made again.
+    ReleaseDeferred(alloc::boxed::Box<Finished>),
+    /// Its command has a last result, or its PUBACK is written: it is over.
+    Ended,
+    /// The same, for one that the store has nothing of.
+    EndedInMemory,
+    ConnectionLost,
+    SessionEnded,
+}
+
+/// What an event leaves of an exchange.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum After {
+    Stays,
+    /// It stays, and its message is no longer in this process.
+    Lighter,
+    /// It is over: the row, as it was, is to be removed.
+    Ends,
+}
+
 /// One slot seen as the transition being planned leaves it: unanswered at
 /// `order` in the order of its connection, or answered (`None`). `serial`
 /// is the PUBLISH occurrence its answer is correlated to when the
@@ -85,7 +162,7 @@ pub(super) struct Seen {
 
 /// One bounded inbound occurrence, using the shared admission path.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) struct Slot {
+pub struct Slot {
     pub(super) session: SessionId,
     pub(super) packet_id: InboundPacketId,
     pub(super) exchange: ExchangeId,
@@ -323,6 +400,147 @@ impl Slot {
         }
     }
 
+    /// `event` happens to this exchange: the one place that changes a row. In a
+    /// state where the event has no meaning, it is a fault and changes nothing.
+    pub(super) fn on(&mut self, event: Event) -> Result<After, CoreFault> {
+        let admitting = matches!(self.state, SlotState::AdmissionPending(..));
+        let held = matches!(self.state, SlotState::AnswerHeld { .. });
+        let written = matches!(self.state, SlotState::AckPending { .. });
+        let requested = matches!(self.state, SlotState::ReleaseRequested);
+        let refused = match &self.state {
+            SlotState::ReleasePending(release) => release.phase == CommandPhase::RejectedCertain,
+            _ => false,
+        };
+        let releasing = matches!(self.state, SlotState::ReleasePending(_)) && !refused;
+        let twice = self.qos == Qos::ExactlyOnce;
+        match event {
+            Event::Replaced if admitting && !twice => self.replaced = true,
+            Event::PublishAgain(origin) if self.unanswered() || self.awaits_release() => {
+                self.publish_origin = Some(origin);
+                // On its connection, it keeps the place of the first one.
+                if !self.carried_by(origin.0) {
+                    self.place_origin = Some(origin);
+                }
+            }
+            Event::RepeatHeld { frame, origin } if self.state == SlotState::AwaitPubrel => {
+                self.publish_origin = Some(origin);
+                self.place_origin = Some(origin);
+                let resent = true;
+                self.state = SlotState::AnswerHeld { frame, resent };
+            }
+            Event::Committed(result) if admitting && twice => {
+                self.admission = Some(result);
+                self.state = SlotState::AwaitPubrel;
+                return Ok(After::Lighter);
+            }
+            Event::AckReady {
+                result,
+                effect,
+                connection,
+            } if admitting && !twice => {
+                self.admission = Some(result);
+                self.state = SlotState::AckPending { effect, connection };
+                return Ok(After::Lighter);
+            }
+            Event::AnswerHeld { result, frame } if admitting => {
+                self.admission = Some(result);
+                let resent = false;
+                self.state = SlotState::AnswerHeld { frame, resent };
+                return Ok(After::Lighter);
+            }
+            Event::AnswerLeaves(Next::Ack { effect, connection }) if held && !twice => {
+                self.state = SlotState::AckPending { effect, connection };
+            }
+            Event::AnswerLeaves(Next::AwaitPubrel) if self.holds_acceptance() => {
+                self.state = SlotState::AwaitPubrel;
+            }
+            Event::AnswerLeaves(Next::End)
+                if held && twice && !self.holds_acceptance() && self.has_result() =>
+            {
+                return Ok(After::Ends);
+            }
+            Event::StillUnknown {
+                phase,
+                resolution,
+                armed,
+            } => match &mut self.state {
+                SlotState::AdmissionPending(command, _) | SlotState::ReleasePending(command)
+                    if !refused =>
+                {
+                    command.still_unknown(phase, resolution, armed);
+                }
+                _ => return Err(CoreFault::StalePlan),
+            },
+            Event::ReleaseRequested { pubrel } if self.awaits_release() => {
+                self.state = SlotState::ReleaseRequested;
+                self.place_origin = pubrel.or(self.place_origin);
+            }
+            Event::ReleaseSubmitted { in_flight, pubrel }
+                if !self.in_memory && (self.awaits_release() || (self.ends() && !releasing)) =>
+            {
+                self.state = SlotState::ReleasePending(in_flight);
+                self.place_origin = pubrel.or(self.place_origin);
+            }
+            Event::PubrelAgain(origin) if self.ends() => self.place_origin = Some(origin),
+            Event::ReleaseKept(deadline) => match &mut self.state {
+                SlotState::ReleasePending(release) if releasing => {
+                    release.phase = CommandPhase::RejectedCertain;
+                    release.deadline = deadline;
+                }
+                _ => return Err(CoreFault::StalePlan),
+            },
+            Event::ReleaseDeferred(result) if refused => {
+                self.state = SlotState::ReleaseRetry(result);
+            }
+            // A refused release is owed for as long as the session is there.
+            Event::Ended
+                if admitting
+                    || releasing
+                    || (written && !self.in_memory)
+                    || (refused && self.retired) =>
+            {
+                return Ok(After::Ends);
+            }
+            Event::EndedInMemory
+                if self.in_memory && (written || self.awaits_release() || requested) =>
+            {
+                return Ok(After::Ends);
+            }
+            // A PUBREC that was held counts as sent: the client asks for it
+            // again.
+            Event::ConnectionLost if self.holds_acceptance() => {
+                self.state = SlotState::AwaitPubrel;
+            }
+            Event::ConnectionLost if (held || written) && self.has_result() => {
+                return Ok(After::Ends);
+            }
+            // The command goes on, and its last result ends the exchange.
+            Event::SessionEnded if admitting || releasing || refused => self.retired = true,
+            Event::SessionEnded => return Ok(After::Ends),
+            _ => return Err(CoreFault::StalePlan),
+        }
+        Ok(After::Stays)
+    }
+
+    /// Whether the result of its admission is known, or it had none to wait for.
+    const fn has_result(&self) -> bool {
+        self.admission.is_some() || self.in_memory
+    }
+
+    /// Whether a PUBREC that accepts the message waits for its turn.
+    const fn holds_acceptance(&self) -> bool {
+        matches!(
+            self.state,
+            SlotState::AnswerHeld {
+                frame: OutboundFrame::Pubrec {
+                    reason: AckReason::Success,
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
     pub(super) fn in_flight(&self) -> Option<&InFlight> {
         match &self.state {
             SlotState::AdmissionPending(in_flight, _) | SlotState::ReleasePending(in_flight) => {
@@ -338,11 +556,15 @@ impl Slot {
 }
 
 /// The exchanges, one row each, and the indexes that find them. A row keeps
-/// its index until it ends. Each index says what the rows say: only the
-/// methods here write either.
+/// its index until it ends. Each index says what the rows say, and each row
+/// has one lease, given back when it ends: only the methods here write them.
 #[derive(Debug)]
-pub(super) struct Exchanges {
+pub struct Exchanges {
     rows: BoundedSlab<Slot>,
+    #[cfg(not(test))]
+    leases: LeaseTable,
+    #[cfg(test)]
+    pub(super) leases: LeaseTable,
     slot_by_key: SegmentedMap<(SessionId, InboundPacketId), usize>,
     slot_by_op: ScopedSeqMap<OperationId, usize>,
     slot_by_deadline: SeqMap<DeadlineToken, usize>,
@@ -374,10 +596,10 @@ impl core::ops::Index<usize> for Exchanges {
 }
 
 impl Exchanges {
-    /// No exchange, in the table `rows`. `operations` is what the operations
+    /// No exchange, in the tables `rows` and `leases`. `operations` is what the operations
     /// of the owner have in common.
     pub(super) fn new(
-        rows: BoundedSlab<Slot>,
+        (rows, leases): (BoundedSlab<Slot>, LeaseTable),
         operations: (StoreIncarnation, RunEpoch, LogicalOwnerId),
         max_sessions: usize,
         max_exchanges: usize,
@@ -385,6 +607,7 @@ impl Exchanges {
         let (_, epoch, owner) = operations;
         Self {
             rows,
+            leases,
             slot_by_key: SegmentedMap::with_limit(max_exchanges),
             slot_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
             slot_by_deadline: SeqMap::with_limit(max_exchanges),
@@ -421,6 +644,18 @@ impl Exchanges {
 
     pub(super) fn values(&self) -> impl Iterator<Item = &Slot> + '_ {
         self.rows.values()
+    }
+
+    /// What the exchanges take, of what they may.
+    #[inline]
+    pub(super) fn account(&self) -> &Account {
+        self.leases.account()
+    }
+
+    /// Whether an exchange of this cost has a place (`open`).
+    #[inline]
+    pub(super) fn room_for(&self, cost: Credits) -> Result<(), LeaseRefused> {
+        self.leases.check(cost)
     }
 
     /// The one that has this Packet Identifier.
@@ -593,12 +828,6 @@ impl Exchanges {
             .copied()
     }
 
-    /// The requested release at `index` is submitted, or needs no command.
-    #[inline]
-    pub(super) fn release_served(&mut self, index: usize) {
-        self.release_cursor = index.saturating_add(1);
-    }
-
     /// The invariants of requested releases, checked in test builds after
     /// each transition that records or submits one: the index holds exactly
     /// the exchanges in `ReleaseRequested`, each one a known QoS 2 exchange.
@@ -618,9 +847,33 @@ impl Exchanges {
         self.retired_slots.iter().copied()
     }
 
+    /// Adds the exchange `make` builds, under a lease of `cost`.
+    #[inline]
+    pub(super) fn open(
+        &mut self,
+        cost: Credits,
+        make: impl FnOnce(LeaseKey) -> Slot,
+    ) -> Result<(), CoreFault> {
+        let lease = (self.leases.reserve(cost)).map_err(|_| CoreFault::StalePlan)?;
+        self.push(|| make(lease))
+    }
+
+    /// Adds the exchange `make` builds from a row of the store, under the lease
+    /// of its rank. Its payload never entered this process.
+    pub(super) fn recover(&mut self, make: impl FnOnce(LeaseKey) -> Slot) -> Result<(), CoreFault> {
+        const STALE: CoreFault = CoreFault::StalePlan;
+        let lease = LeaseKey {
+            account: self.leases.account().id(),
+            slot: u32::try_from(self.rows.len()).map_err(|_| STALE)?,
+            generation: LeaseGeneration::new(0),
+        };
+        self.leases.restore(lease, KEPT).map_err(|_| STALE)?;
+        self.push(|| make(lease))
+    }
+
     /// Adds the exchange `make` builds, in its place of the table.
     #[inline]
-    pub(super) fn push(&mut self, make: impl FnOnce() -> Slot) -> Result<(), CoreFault> {
+    fn push(&mut self, make: impl FnOnce() -> Slot) -> Result<(), CoreFault> {
         let index = self
             .rows
             .insert_with(make)
@@ -633,141 +886,84 @@ impl Exchanges {
         Ok(())
     }
 
-    /// Removes the exchange at `index` and returns its admission, the one field
-    /// its callers keep; the rest of the row is dropped in place.
-    pub(super) fn remove(&mut self, index: usize) -> Result<Option<Finished>, CoreFault> {
+    /// `event` happens to the exchange at `index`. If it ends, its place and its
+    /// lease are given back, and the result of its admission is returned.
+    #[inline]
+    pub(super) fn apply(
+        &mut self,
+        index: usize,
+        event: Event,
+    ) -> Result<Option<Finished>, CoreFault> {
         let slot = self.rows.get(index).ok_or(CoreFault::StalePlan)?;
+        let served = matches!(slot.state, SlotState::ReleaseRequested)
+            && matches!(event, Event::ReleaseSubmitted { .. } | Event::EndedInMemory);
+        self.leaves_state(index);
+        let after = self.rows[index].on(event);
+        let after = after.and_then(|after| self.settle_lease(index, after));
+        if served && after.is_ok() {
+            self.release_cursor = index.saturating_add(1);
+        }
+        if after == Ok(After::Ends) {
+            return Ok(self.remove(index));
+        }
+        self.enters_state(index);
+        if self.rows[index].retired {
+            self.retired_slots.insert(index);
+        }
+        after.map(|_| None)
+    }
+
+    /// The lease of the exchange at `index` follows it. Once the store has
+    /// answered, the lease keeps the exchange and returns all its bytes, as
+    /// that of an exchange recovered from the store holds none (record 0061):
+    /// the answer may wait for a client that reads nothing, and the
+    /// publications of the others need the room meanwhile.
+    #[inline]
+    fn settle_lease(&mut self, index: usize, after: After) -> Result<After, CoreFault> {
+        const STALE: CoreFault = CoreFault::StalePlan;
+        let lease = self.rows[index].lease;
+        match after {
+            After::Stays => {}
+            After::Lighter => {
+                self.rows[index].lease = self.leases.lighten(lease, KEPT).ok_or(STALE)?;
+            }
+            After::Ends => {
+                if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
+                    return Err(STALE);
+                }
+            }
+        }
+        Ok(after)
+    }
+
+    /// Removes the exchange at `index`, which no index of its state holds any
+    /// more, and returns its admission, the one field its callers keep; the rest
+    /// of the row is dropped in place.
+    fn remove(&mut self, index: usize) -> Option<Finished> {
+        let slot = &mut self.rows[index];
         let (session, retired) = (slot.session, slot.retired);
+        let admission = slot.admission.take();
         if let Some(own) = self.slots_by_session.get_mut(&session) {
             own.rows.remove(&index);
-            own.answers -= usize::from(slot.closed_by().is_some());
         }
         if retired {
             self.retired_slots.remove(&index);
             self.forget_if_none(session);
         }
-        self.unindex_state(index);
-        let admission = self.rows[index].admission.take();
         self.rows.discard(index);
-        Ok(admission)
+        admission
     }
 
-    /// The exchange at `index` changes its state.
-    #[inline]
-    pub(super) fn enter(&mut self, index: usize, state: SlotState) {
-        self.leaves_state(index);
-        self.rows[index].state = state;
-        self.enters_state(index);
-    }
-
-    /// The store admitted the exchange at `index`, or refused it: the result
-    /// stays with the row.
-    #[inline]
-    pub(super) fn admitted(&mut self, index: usize, result: Finished) {
-        self.rows[index].admission = Some(result);
-    }
-
-    /// The command of the exchange at `index` has no known result yet.
-    pub(super) fn still_unknown(
+    /// Another message takes this Packet Identifier.
+    pub(super) fn replaces(
         &mut self,
-        index: usize,
-        phase: CommandPhase,
-        resolution: Option<(DeadlineToken, EffectId)>,
-        armed: Option<DeadlineToken>,
+        session: SessionId,
+        packet_id: InboundPacketId,
     ) -> Result<(), CoreFault> {
-        if self.rows.get(index).and_then(Slot::in_flight).is_none() {
-            return Err(CoreFault::StalePlan);
-        }
-        self.leaves_state(index);
-        if let SlotState::AdmissionPending(in_flight, _) | SlotState::ReleasePending(in_flight) =
-            &mut self.rows[index].state
-        {
-            in_flight.still_unknown(phase, resolution, armed);
-        }
-        self.enters_state(index);
-        Ok(())
-    }
-
-    /// The store refused the release of the exchange at `index` as fenced: the
-    /// row keeps it until `deadline`.
-    pub(super) fn release_fenced(
-        &mut self,
-        index: usize,
-        deadline: DeadlineToken,
-    ) -> Result<(), CoreFault> {
-        if !matches!(
-            self.rows.get(index).map(|slot| &slot.state),
-            Some(SlotState::ReleasePending(_))
-        ) {
-            return Err(CoreFault::StalePlan);
-        }
-        self.leaves_state(index);
-        if let SlotState::ReleasePending(in_flight) = &mut self.rows[index].state {
-            in_flight.phase = CommandPhase::RejectedCertain;
-            in_flight.deadline = deadline;
-        }
-        self.enters_state(index);
-        Ok(())
-    }
-
-    /// The PUBLISH of the exchange at `index` came again, as `origin`, and its
-    /// PUBREC, held, goes after the answers to those before it.
-    #[inline]
-    pub(super) fn received(&mut self, index: usize, origin: (ConnectionGeneration, u64)) {
-        let slot = &mut self.rows[index];
-        slot.publish_origin = Some(origin);
-        slot.place_origin = Some(origin);
-    }
-
-    /// The PUBLISH of the exchange at `index` came again, as `origin`. On its
-    /// connection, the exchange keeps the place of the first one.
-    pub(super) fn received_again(
-        &mut self,
-        index: usize,
-        origin: (ConnectionGeneration, u64),
-    ) -> Result<(), CoreFault> {
-        let slot = self.rows.get_mut(index).ok_or(CoreFault::StalePlan)?;
-        slot.publish_origin = Some(origin);
-        if slot.place_origin.map(|(on, _)| on) != Some(origin.0) {
-            slot.place_origin = Some(origin);
+        if let Some(old) = self.find(session, packet_id) {
+            self.apply(old, Event::Replaced)?;
         }
         Ok(())
-    }
-
-    /// The next answer of the exchange at `index` goes to the PUBREL `origin`.
-    #[inline]
-    pub(super) fn answers_to(
-        &mut self,
-        index: usize,
-        origin: (ConnectionGeneration, u64),
-    ) -> Result<(), CoreFault> {
-        let slot = self.rows.get_mut(index).ok_or(CoreFault::StalePlan)?;
-        slot.place_origin = Some(origin);
-        Ok(())
-    }
-
-    /// The exchange at `index` holds `lease` in place of its own.
-    #[inline]
-    pub(super) fn holds(&mut self, index: usize, lease: LeaseKey) {
-        self.rows[index].lease = lease;
-    }
-
-    /// Another message takes this Packet Identifier. An exchange at QoS 1 that
-    /// its client has forgotten had it (`Owner::belongs_to`): its command goes
-    /// on, for its receivers.
-    pub(super) fn replaces(&mut self, session: SessionId, packet_id: InboundPacketId) {
-        if let Some(old) = self.slot_by_key.remove(&(session, packet_id)) {
-            let old = &mut self.rows[old];
-            debug_assert_eq!(old.qos, Qos::AtLeastOnce);
-            old.replaced = true;
-        }
-    }
-
-    /// The session of the exchange at `index` ended: the exchange only waits
-    /// for the end of its command.
-    pub(super) fn retire(&mut self, index: usize) {
-        self.rows[index].retired = true;
-        self.retired_slots.insert(index);
     }
 
     /// `session` has ended, or ends: its set of exchanges goes with the last of

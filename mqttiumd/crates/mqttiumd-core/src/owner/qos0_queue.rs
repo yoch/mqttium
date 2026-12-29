@@ -535,7 +535,7 @@ pub(super) struct Step {
 impl Owner {
     /// The room of the messages being accepted that no exchange holds.
     fn accepting_room(&self) -> u64 {
-        let account = self.leases.account();
+        let account = self.slots.account();
         (account.limit().bytes.get()).saturating_sub(account.used().bytes.get())
     }
 
