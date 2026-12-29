@@ -1157,8 +1157,8 @@ enum Stored {
     Reconciled,
 }
 
-const CHECK_FIRST: &str =
-    "the password check runs before admission: no takeover can begin before it ends";
+const CHECK_FIRST: &str = "the password check runs before admission, and what the client sends \
+     meanwhile is kept: no takeover can begin before it ends";
 
 /// The table: row, takeover begun, what the cell owes, what the store
 /// holds after.
@@ -1815,10 +1815,6 @@ fn reach(
 /// decided, the later events, and what the client and the store end with.
 #[allow(clippy::too_many_lines)]
 fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
-    if let Owed::Unreachable(why) = owed {
-        assert!(!why.is_empty(), "row {row:?}: an unreachable cell says why");
-        return;
-    }
     with_runtime(128, |runtime, directory| {
         let label = format!("row {row:?}, takeover {takeover}");
         let mut reached = reach(runtime, directory, row, takeover, &label);
@@ -2108,11 +2104,343 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
 /// Every cell of the table of the CONNECT budget, in one run each: every
 /// state a taken CONNECT can hold at the start of the turn its budget ends
 /// in, a takeover begun for it or not. A cell no turn can start in says
-/// why in the table.
+/// why in the table, and is tried for in
+/// `every_cell_called_unreachable_refuses_the_attempt_to_reach_it`.
 #[test]
 fn every_state_of_a_taken_connect_ends_as_the_budget_table_says() {
     for (row, takeover, owed, stored) in BUDGET_TABLE {
-        budget_cell(row, takeover, owed, stored);
+        if !matches!(owed, Owed::Unreachable(_)) {
+            budget_cell(row, takeover, owed, stored);
+        }
+    }
+}
+
+// ---- The cells the table calls unreachable -----------------------------
+
+/// A connection of `client_id` served as `user`, without a password check.
+fn served_as(
+    runtime: &mut Runtime<'_>,
+    client_id: &[u8],
+    user: crate::security::PeerAuth,
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = peer(runtime);
+    let peer = runtime.peers.get_mut(&generation).unwrap();
+    peer.version = Some(codec::Version::V5);
+    peer.auth = user;
+    runtime
+        .connect_admitted(generation, connect_packet(client_id))
+        .unwrap();
+    turns_until(runtime, Instant::now, |r| {
+        r.session_requests.is_empty() && r.peers[&generation].connected
+    });
+    assert_eq!(read_frame(&mut client).1.get(1), Some(&0), "its CONNACK");
+    (generation, client)
+}
+
+/// A user's CONNECT waits for its password check, an earlier connection of
+/// its session served beside it. Nothing begins the takeover before the
+/// check ends:
+///
+/// - the pump of the CONNECTs admitted does not know it: its waiter and its
+///   session request are made after the check (`connect_admitted`);
+/// - a second CONNECT on the same connection, one that needs no check and
+///   would take the session of another connection over as soon as it was
+///   read, is kept behind the first (`Peer::input_held`).
+///
+/// The check then ends, and the takeover begins with nothing waiting for a
+/// check any more; one that cannot end in time is answered busy, both
+/// earlier connections untouched.
+fn a_takeover_is_tried_during_a_password_check(row: Row, why: &str) {
+    use super::check_pool_schedules::dave_costing;
+    use super::reconcile_schedules::{ALICE, alice, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = format!("{row:?}, a takeover tried ({why})");
+        let (own, other) = (b"tried-own".as_slice(), b"tried-other".as_slice());
+        let user = if row == Row::CheckRunning {
+            "dave"
+        } else {
+            "alice"
+        };
+        // Passwords are checked, and a client without one is served.
+        let install = |runtime: &mut Runtime<'_>, lines: &[&str]| {
+            let conf = write_config_of(directory, lines, None);
+            let text = std::fs::read_to_string(&conf).unwrap();
+            let text = text.replace("allow_anonymous false", "allow_anonymous true");
+            std::fs::write(&conf, text).unwrap();
+            configure(runtime, &conf);
+        };
+        install(runtime, &[ALICE]);
+        if row == Row::CheckRunning {
+            // dave's check outlasts the row.
+            let dave = dave_costing(runtime, Duration::from_secs(60));
+            install(runtime, &[ALICE, &dave]);
+        }
+        let principal = SharedBytes::copy_from(user.as_bytes(), 64).unwrap();
+        let (incumbent, _incumbent_client) =
+            served_as(runtime, own, crate::security::PeerAuth::User(principal));
+        let (bystander, _bystander_client) =
+            served_as(runtime, other, crate::security::PeerAuth::Anonymous);
+        // The workers read the real clock (`reach`).
+        let ahead = Duration::from_secs(if row == Row::CheckRunning { 60 } else { 0 });
+        let clock = crate::mono::Frozen::at(Instant::now() + ahead);
+        let (generation, mut client) = accepted_peer(runtime);
+        if row == Row::CheckQueued {
+            runtime.auth.allow_checks(Some(0));
+        }
+        let mut connect = alice(own, codec::Version::V5);
+        connect.credentials.user_name = Some(user.into());
+        runtime.wait_for_credentials(generation, connect).unwrap();
+        let patience = Instant::now() + PATIENCE;
+        loop {
+            let (begun, sent) = runtime.auth.check_progress();
+            if match row {
+                Row::CheckQueued => runtime.auth.queued_checks() == 1,
+                Row::CheckRunning => begun == 1 && sent == 0,
+                _ => sent == 1,
+            } {
+                break;
+            }
+            assert!(Instant::now() < patience, "{label}: not reached");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The second CONNECT: MQTT 5, no user name.
+        let mut second = vec![0x10, 13 + u8::try_from(other.len()).unwrap()];
+        second.extend_from_slice(&[0, 4, b'M', b'Q', b'T', b'T', 5, 0, 0, 0, 0, 0]);
+        second.push(u8::try_from(other.len()).unwrap());
+        second.extend_from_slice(other);
+        client.write_all(&second).unwrap();
+        // The pump of the CONNECTs admitted, then the visits, until the
+        // second CONNECT has been read; the verdicts are left on the lane.
+        let kept = |r: &Runtime<'_>| {
+            r.peers[&generation]
+                .cold
+                .as_deref()
+                .is_some_and(|cold| cold.held_packet.is_some())
+        };
+        let mut visits_after = 0;
+        while visits_after < 3 {
+            assert!(
+                Instant::now() < patience,
+                "{label}: the second CONNECT was not kept"
+            );
+            runtime.pump_will_connects().unwrap();
+            runtime.connections_at(clock.now()).unwrap();
+            assert!(
+                !runtime.takeover_begun(generation),
+                "{label}: a takeover began during the check"
+            );
+            assert!(
+                runtime.auth.is_waiting(generation)
+                    && !runtime.will_connects.contains_key(&generation)
+                    && runtime.session_requests.of(generation).is_none()
+                    && !ended(runtime, generation),
+                "{label}: the CONNECT went on without its check"
+            );
+            visits_after += usize::from(kept(runtime));
+            thread::sleep(Duration::from_millis(1));
+        }
+        for old in [incumbent, bystander] {
+            assert!(
+                runtime.peers[&old].connected && !ended(runtime, old),
+                "{label}: an earlier connection was touched"
+            );
+        }
+        if row == Row::CheckRunning {
+            let at = budget_end(runtime, generation);
+            clock.advance(at - clock.now());
+            runtime.turn_at(clock.now()).unwrap();
+            assert_eq!(
+                runtime
+                    .peers
+                    .get(&generation)
+                    .and_then(|p| p.closing().map(|c| c.0)),
+                Some("server_busy"),
+                "{label}: not answered busy"
+            );
+            served_until(runtime, &clock, &label, |r| {
+                !r.peers.contains_key(&generation)
+            });
+            assert_eq!(
+                read_to_end(&mut client, &label),
+                busy_connack(codec::Version::V5, 0x89),
+                "{label}: what the client read"
+            );
+            for old in [incumbent, bystander] {
+                assert!(
+                    runtime.peers[&old].connected && !ended(runtime, old),
+                    "{label}: an earlier connection was touched at the deadline"
+                );
+            }
+            return;
+        }
+        // The takeover was there to begin: it does once the check ended.
+        runtime.auth.allow_checks(None);
+        served_until(runtime, &clock, &label, |r| {
+            let begun = r.takeover_begun(generation);
+            assert!(
+                !(begun && r.auth.is_waiting(generation)),
+                "{label}: a takeover began during the check"
+            );
+            begun
+        });
+    });
+}
+
+/// The other way round: a CONNECT for which a takeover began, held by a
+/// reload that also replaces the password tables, goes on to its session
+/// when the reload ends. It never waits for a password check again: a check
+/// is queued only as a first CONNECT is read (`admit_connect`).
+#[test]
+fn a_connect_with_a_takeover_begun_never_waits_for_a_check_again() {
+    use super::reconcile_schedules::ALICE;
+    with_runtime(128, |runtime, directory| {
+        let label = "a takeover, then new password tables";
+        let mut reached = reach(runtime, directory, Row::ReloadHold, true, label);
+        let generation = reached.generation;
+        assert!(runtime.takeover_begun(generation) && runtime.reload_holds(generation));
+        super::check_pool_schedules::reinstall(runtime, directory, &[ALICE]);
+        runtime.reload.test_deferrals = 0;
+        served_through_reload(runtime, &reached.clock, label, |r| {
+            assert!(
+                !r.auth.is_waiting(generation),
+                "{label}: checked again with its takeover begun"
+            );
+            r.peers[&generation].connected
+        });
+        let (first, body) = served_frame(runtime, &mut reached.client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "{label}");
+    });
+}
+
+/// What tries to leave members of a planned set waiting at a turn's end.
+#[derive(Clone, Copy, Debug)]
+enum SetCut {
+    /// The drain that planned the set has one step to take.
+    StepBudget,
+    /// The core refuses the second member.
+    Refused,
+}
+
+/// A CONNECT's open is the last of a set of five planned together, and the
+/// drain that planned them is cut short after the first. No member is left
+/// planned: the drain steps a set whole beyond its budget (`step_inputs`),
+/// and a refused member goes back to the queue with those behind it
+/// (`Lifecycle::member_refused`). The next turn, past the CONNECT's budget,
+/// finds its open with the core, or unplanned.
+fn a_planned_set_is_cut_short(takeover: bool, cut: SetCut, why: &str) {
+    fn second_member(input: &Input) -> bool {
+        matches!(
+            input,
+            Input::OpenSessionAt { client_id, .. } | Input::OpenSessionWillAt { client_id, .. }
+                if client_id.as_slice() == b"set-1"
+        )
+    }
+    const BESIDE: usize = 4;
+    with_runtime(128, |runtime, _| {
+        let label = format!("OpenPlanned, takeover {takeover}, {cut:?} ({why})");
+        let client_id = b"set-last".as_slice();
+        let incumbent = takeover.then(|| incumbent_of(runtime, client_id, false));
+        let clock = crate::mono::Frozen::at(Instant::now());
+        runtime.hold_lifecycle_plan = true;
+        let mut beside = Vec::new();
+        for n in 0..BESIDE {
+            let (other, other_client) = peer(runtime);
+            runtime
+                .connect(other, connect_packet(format!("set-{n}").as_bytes()))
+                .unwrap();
+            served_until(runtime, &clock, &label, |r| open_queued(r, other));
+            beside.push((other, other_client));
+        }
+        let (generation, mut client) = accepted_peer(runtime);
+        runtime
+            .connect(generation, connect_packet(client_id))
+            .unwrap();
+        served_until(runtime, &clock, &label, |r| open_queued(r, generation));
+        assert_eq!(runtime.takeover_begun(generation), takeover, "{label}");
+        assert!(
+            incumbent.is_none_or(|(old, _)| !runtime.peers.contains_key(&old)),
+            "{label}: the incumbent is still there"
+        );
+        match cut {
+            // What the core takes stays there.
+            SetCut::StepBudget => {
+                runtime.limits.drain_steps = 1;
+                runtime.hold_effects = true;
+            }
+            SetCut::Refused => runtime.force_result_slots = Some(second_member),
+        }
+        runtime.lifecycle_plans.clear();
+        runtime.hold_lifecycle_plan = false;
+        runtime.drain_inputs().unwrap();
+        // The set was planned whole, and stepped member by member.
+        assert!(
+            matches!(
+                runtime.lifecycle_plans.first(),
+                Some(lifecycle_queue::waiting::Decision::Admit(set)) if set.len() == BESIDE + 1
+            ),
+            "{label}: {:?}",
+            runtime.lifecycle_plans
+        );
+        assert_eq!(
+            runtime.lifecycle.planned_len(),
+            0,
+            "{label}: a member is left planned at the end of the drain"
+        );
+        let with_core = runtime
+            .owner
+            .lifecycle_op_for_connection(generation)
+            .is_some();
+        let queued = open_queued(runtime, generation);
+        let busy = match cut {
+            SetCut::StepBudget => {
+                assert!(with_core && !queued, "{label}: not with the core");
+                false
+            }
+            SetCut::Refused => {
+                assert!(!with_core && queued, "{label}: not back in the queue");
+                !takeover
+            }
+        };
+        let at = budget_end(runtime, generation);
+        clock.advance(at - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(ended(runtime, generation), "{label}: not ended");
+        // Every hold let go: the connection ends as its cell says.
+        runtime.limits.drain_steps = Limits::BOUNDED.drain_steps;
+        runtime.hold_effects = false;
+        runtime.force_result_slots = None;
+        served_until(runtime, &clock, &label, |r| {
+            assert_eq!(r.lifecycle.planned_len(), 0, "{label}: at a turn's start");
+            !r.peers.contains_key(&generation)
+        });
+        let read = read_to_end(&mut client, &label);
+        let owed = if busy {
+            busy_connack(codec::Version::V5, 0x89)
+        } else {
+            Vec::new()
+        };
+        assert_eq!(read, owed, "{label}: what the client read");
+    });
+}
+
+/// Every cell the table calls unreachable: the state is tried for, and what
+/// refuses it is met.
+#[test]
+fn every_cell_called_unreachable_refuses_the_attempt_to_reach_it() {
+    for (row, takeover, owed, _) in BUDGET_TABLE {
+        let Owed::Unreachable(why) = owed else {
+            continue;
+        };
+        match (row, takeover) {
+            (Row::CheckQueued | Row::CheckRunning | Row::VerdictUnread, true) => {
+                a_takeover_is_tried_during_a_password_check(row, why);
+            }
+            (Row::OpenPlanned, _) => {
+                a_planned_set_is_cut_short(takeover, SetCut::StepBudget, why);
+                a_planned_set_is_cut_short(takeover, SetCut::Refused, why);
+            }
+            _ => panic!("row {row:?}, takeover {takeover}: no attempt to reach it"),
+        }
     }
 }
 
