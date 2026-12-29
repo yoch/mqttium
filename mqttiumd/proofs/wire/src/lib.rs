@@ -20,6 +20,7 @@ mod harnesses {
     use mqttiumd_wire::codec::{
         Bounds, ErrorKind, Version, decode_frame, header, topic, utf8, well_formed, wire_size,
     };
+    use mqttiumd_wire::topic_aliases::TopicAliases;
     use mqttiumd_wire::ws::frame::{Event, Fault, Reader};
 
     // -------------------------------------------------------------------------
@@ -571,9 +572,10 @@ mod harnesses {
         let mut vec1 = Vec::from(raw);
         vec1.truncate(len);
         let mut frame1 = FrameBytes::from(vec1);
-        let r1 = decode_frame(version, 0x36, &mut frame1, bounds, None);
+        let mut aliases = TopicAliases::new(kani::any());
+        let r1 = decode_frame(version, 0x36, &mut frame1, bounds, None, None);
         assert!(
-            r1.is_err() && !well_formed(version, 0x36, body, bounds),
+            r1.is_err() && !well_formed(version, 0x36, body, bounds, &mut aliases),
             "W2b: QoS 3 PUBLISH is always rejected"
         );
         assert!(
@@ -585,9 +587,9 @@ mod harnesses {
         let mut vec2 = Vec::from(raw);
         vec2.truncate(len);
         let mut frame2 = FrameBytes::from(vec2);
-        let r2 = decode_frame(version, 0x38, &mut frame2, bounds, None);
+        let r2 = decode_frame(version, 0x38, &mut frame2, bounds, None, None);
         assert!(
-            r2.is_err() && !well_formed(version, 0x38, body, bounds),
+            r2.is_err() && !well_formed(version, 0x38, body, bounds, &mut aliases),
             "W2b: DUP-at-QoS-0 PUBLISH is always rejected"
         );
         assert!(
