@@ -2,7 +2,7 @@
   "module": "MRetainedPages.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "Retained messages of a subscription served in pages with per-occurrence frozen grants, interval-kept old values owned by the greatest open cutoff, between-group hand-over reclamation and cap eviction without moving cutoffs, log frames naming both served messages and after_topic, same-session group splitting, and restart equivalence even when the restarted store holds a superset of old values.",
   "issues": [
     648
