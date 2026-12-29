@@ -30,6 +30,7 @@ on:
           - mqttiumd-contract
           - mqttiumd-core
           - mqttiumd-lab
+          - mqttiumd-checksum
           - mqttiumd-store-api
           - mqttiumd-store-sqlite
           - mqttiumd-store-volatile

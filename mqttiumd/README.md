@@ -64,6 +64,7 @@ history ([report 0026](docs/reports/0026-frozen-receptions.md)).
 | `crates/mqttiumd-contract/` | Identities, bounded quantities, the four store outcomes, the step interface, effect ownership, frozen recipes |
 | `crates/mqttiumd-core/` | Pure prepared/applied transitions, bounded effects, recovery and incoming exchange state |
 | `crates/mqttiumd-store-api/`, `crates/mqttiumd-store-sqlite/` | Contract of the store; the SQLite file, its format and its typed bounded readers |
+| `crates/mqttiumd-checksum/` | The CRC-32C of what the store writes, by the processor's instruction where it has one: the one line of `unsafe` of the broker |
 | `crates/mqttiumd-store-volatile/` | The one storage engine: the state in memory, alone or behind its log |
 | `crates/mqttiumd/` | Product TCP executable, bounded socket adapters and exclusive store worker |
 | `crates/mqttiumd-lab/` | Deterministic store, adapters, child supervisor, campaign runner and format reader |

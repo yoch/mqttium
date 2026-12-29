@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/mqttiumd",
+    "crates/mqttiumd-checksum",
     "crates/mqttiumd-contract",
     "crates/mqttiumd-core",
     "crates/mqttiumd-lab",

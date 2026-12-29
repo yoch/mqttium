@@ -482,6 +482,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-checksum"
+version = "0.0.0"
+
+[[package]]
 name = "mqttiumd-contract"
 version = "0.0.0"
 
@@ -514,6 +518,7 @@ dependencies = [
 name = "mqttiumd-store-api"
 version = "0.0.0"
 dependencies = [
+ "mqttiumd-checksum",
  "mqttiumd-contract",
 ]
 

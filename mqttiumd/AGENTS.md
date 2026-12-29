@@ -191,7 +191,7 @@ python tools/check_schemas.py
 
 | Tier | Paths | Regime |
 | - | - | - |
-| Core | `contracts/`, `crates/mqttiumd-contract/`, `crates/mqttiumd-core/`, `crates/mqttiumd-store-api/`, `crates/mqttiumd-store-sqlite/`, the deterministic store in `crates/mqttiumd-lab/`, `tests/oracle/`, `tests/scenarios/`, `proofs/` | Everything in this guide |
+| Core | `contracts/`, `crates/mqttiumd-contract/`, `crates/mqttiumd-core/`, `crates/mqttiumd-checksum/`, `crates/mqttiumd-store-api/`, `crates/mqttiumd-store-sqlite/`, the deterministic store in `crates/mqttiumd-lab/`, `tests/oracle/`, `tests/scenarios/`, `proofs/` | Everything in this guide |
 | Runtime | `crates/mqttiumd/`, `tests/compat/`, the runtime models under `models/`, load tools | Test first; differential scenarios against the pinned Mosquitto; TLA+ models of the thread and queue protocol with mutant configurations; property tests of the codec; load measurements with their commands. No sealed reception per increment |
 
 A runtime change that alters a public type, a durable encoding or an

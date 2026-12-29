@@ -11,13 +11,12 @@
 #![forbid(unsafe_code)]
 
 pub mod changes;
-mod crc32c;
 pub mod log_frame;
 pub mod progress;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use crc32c::crc32c;
+pub use mqttiumd_checksum::crc32c;
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
