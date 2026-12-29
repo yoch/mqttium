@@ -204,8 +204,8 @@ fn a_pid_file_naming_a_file_the_broker_manages_refuses_the_start() {
 /// Mosquitto database found where Mosquitto would read it, named as the
 /// journal, as the journal's previous segment, or as the store by `--db`,
 /// and an access file named as the journal. The start is refused before
-/// anything is written, the message naming both, and the file is left as
-/// it was.
+/// anything is written, the message naming both, with the status of a
+/// configuration that would be refused again, and the file is left as it was.
 #[test]
 fn a_journal_or_store_naming_a_file_the_broker_must_not_write_refuses_the_start() {
     let found = "persistence true\npersistence_location ./\n";
@@ -260,7 +260,7 @@ fn a_journal_or_store_naming_a_file_the_broker_must_not_write_refuses_the_start(
         let after = std::fs::read(dir.join(file)).ok();
         if after.as_deref() != Some(sentinel) {
             failures.push(format!("{name}: {file} became {after:?}: {stderr}"));
-        } else if exit != Some(2) || !stderr.contains(code) || !stderr.contains(file) {
+        } else if exit != Some(78) || !stderr.contains(code) || !stderr.contains(file) {
             failures.push(format!("{name}: exit {exit:?}: {stderr}"));
         }
         let _ = std::fs::remove_dir_all(&dir);
