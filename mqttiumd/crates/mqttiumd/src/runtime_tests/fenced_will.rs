@@ -229,7 +229,7 @@ pub(super) fn fenced_in_the_box(runtime: &mut Runtime<'_>, client_id: &[u8]) -> 
             crate::writer::ReplyPermit::none(),
         ))
         .unwrap();
-    let ControlResponse::Lifecycle { reply, .. } = next_control_reply(runtime) else {
+    let ControlResponse::Lifecycle { reply, .. } = next_lifecycle_reply(runtime) else {
         panic!("actual writer fence result")
     };
     assert_eq!(

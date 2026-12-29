@@ -53,7 +53,7 @@ pub(super) fn fence_pending_end(runtime: &mut Runtime<'_>) -> OperationId {
             crate::writer::ReplyPermit::none(),
         ))
         .unwrap();
-    let ControlResponse::Lifecycle { reply, .. } = next_control_reply(runtime) else {
+    let ControlResponse::Lifecycle { reply, .. } = next_lifecycle_reply(runtime) else {
         panic!("actual writer fence result")
     };
     assert_eq!(
