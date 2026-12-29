@@ -9,7 +9,7 @@ configurations. None is a proof of that code, and none replaces its tests.
 | - | - | - |
 | `MReadBehind` | `Peer::overtakes_deferred`, `Peer::keep_behind`, `Peer::lookahead_blocked` in `crates/mqttiumd/src/runtime.rs`; `Window::all_wait_for_remote_pubrel` in `receiving.rs`; record 0060 | What may be read behind an MQTT 3.1.1 PUBLISH that waits for a slot, how much, and when does the wait end? |
 | `MReadBehindEnd` | `Runtime::judge_prefix`, `ShadowWindow::admit`, `Runtime::close_decided`, `Runtime::window_releases`, `Runtime::blocking_decision`, `Runtime::take_up_decoded_prefix`, `Runtime::on_input_ended`, `Runtime::close_at_transport_end`, `Runtime::cold_peer_prelude`, `Runtime::retry_deferred_publish` in `crates/mqttiumd/src/runtime.rs`; records 0060 and 0076 (point 5 and its amendment) | Behind a waiting publication, which packet, end or failure decides the close and with which facts, and does anything pass or follow that decision? |
-| `MSessionQuota` | `Owner::plan_admission` and `slots_by_session` in `crates/mqttiumd-core/src/owner.rs`; record 0061 | Does a session hold more QoS 2 exchanges than its bound across its connections, and when is a publication at the bound refused? |
+| `MSessionQuota` | `Owner::plan_admission` in `crates/mqttiumd-core/src/owner.rs` and `slots_by_session` in `owner/exchange.rs`; record 0061 | Does a session hold more QoS 2 exchanges than its bound across its connections, and when is a publication at the bound refused? |
 | `MQos0Window` | `Owner::plan_qos0_continue` and `VolatileQueue` in `crates/mqttiumd-core/src/owner/pubsub.rs`; record 0063 | Is a volatile QoS 0 burst paced by the window of its connection, in order, without one stalled socket holding another? |
 
 ## Scope

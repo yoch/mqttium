@@ -6,11 +6,11 @@
              let control = self.receipts.control_available();
 +            // MUTANT requested-before-fenced: a requested release is
 +            // served before a known fenced release awaiting its retry.
-+            if let Some(slot) = self.requested_release() {
++            if let Some(slot) = self.slots.next_requested() {
 +                let change = self.plan_release(slot, None, draft)?;
 +                self.plan_held_release(self.slots[slot].session, None, draft)?;
 +                return Ok(change);
 +            }
-             if control
-                 && let Some((slot, refused)) =
-                     self.release_retry_slots.first().copied().and_then(|slot| {
+             if control && let Some((slot, refused)) = self.slots.retries().next() {
+                 return self.plan_release(slot, Some(refused.clone()), draft);
+             }

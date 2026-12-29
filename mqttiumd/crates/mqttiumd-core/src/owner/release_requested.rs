@@ -347,7 +347,7 @@ fn a_pubrel_without_room_is_recorded_and_submitted_by_a_wake() {
     assert_eq!(owner.receipt_status(), receipts, "no receipt charged");
     assert_eq!(owner.releases_requested(), 1);
     assert!(owner.releases_unresolved(SESSION));
-    assert!(owner.requested_releases_consistent());
+    assert!(owner.slots.requested_consistent());
     // Repeated: absorbed, one request.
     assert!(applied(&mut owner, pubrel(3, 2)).is_empty());
     assert_eq!(owner.releases_requested(), 1);
@@ -438,7 +438,7 @@ fn a_pubrel_short_of_effect_slots_is_recorded_and_an_unknown_one_waits() {
             assert_eq!(owner.exchange(SESSION, id(raw)), None, "{raw}");
         }
         assert_eq!(owner.releases_requested(), 1, "no slot for an unknown one");
-        assert!(owner.requested_releases_consistent());
+        assert!(owner.slots.requested_consistent());
         let pingresps = taken(&mut owner);
         assert!(kinds(&pingresps).iter().all(|kind| *kind == "PINGRESP"));
         for raw in 20..29 {
@@ -545,7 +545,7 @@ fn recorded_releases_are_served_in_turn() {
         0,
         "{served:?}"
     );
-    assert!(owner.requested_releases_consistent());
+    assert!(owner.slots.requested_consistent());
 }
 
 // The rule `inbound_qos2.await_pubrel.pubrel.request`, case by case. The
@@ -588,7 +588,7 @@ pub(super) fn recorded(owner: &mut Owner, input: Input, raw: u16) {
     assert_eq!(owner.outbox().len(), queued, "nothing emitted");
     assert_eq!(owner.outbox().free_slots(), free, "nothing reserved");
     assert!(owner.release_wake_owed());
-    assert!(owner.requested_releases_consistent());
+    assert!(owner.slots.requested_consistent());
 }
 
 /// The wake submits the recorded release of `raw` once, by the ordinary

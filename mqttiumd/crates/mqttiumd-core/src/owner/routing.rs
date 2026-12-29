@@ -970,11 +970,11 @@ impl Owner {
     /// held): an answer made now would overtake it. Unlike
     /// [`Owner::preceded`], the asker holds no exchange of its own.
     pub(super) fn answer_owed_before(&self, session: SessionId, order: u64) -> bool {
-        if self.unanswered_slots == 0 {
+        if self.slots.unanswered() == 0 {
             return false;
         }
         let (Some(indices), Some(generation)) =
-            (self.slots_of(session), self.connection_of(session))
+            (self.slots.of(session), self.connection_of(session))
         else {
             return false;
         };

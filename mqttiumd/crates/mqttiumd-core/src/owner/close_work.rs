@@ -429,11 +429,11 @@ fn a_session_that_ends_with_open_exchanges_leaves_nothing() {
     };
     let _ = applied(&mut owner, committed);
     assert!(owner.slots.is_empty());
-    assert!(owner.slots_by_session.is_empty(), "its set stays for ever");
+    assert_eq!(owner.slots.sets(), 0, "its set stays for ever");
 
     // Without that release they all go with the session.
     let mut owner = crowded();
     owner.retire_session(session).expect("held");
     assert!(owner.slots.is_empty());
-    assert!(owner.slots_by_session.is_empty(), "its set stays for ever");
+    assert_eq!(owner.slots.sets(), 0, "its set stays for ever");
 }

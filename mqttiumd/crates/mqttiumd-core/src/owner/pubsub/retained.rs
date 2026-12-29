@@ -143,7 +143,7 @@ impl Owner {
     /// Whether the store may be given one more message now. A message that
     /// waits for its second issue keeps its place.
     pub(in crate::owner) fn message_goes(&self) -> bool {
-        let messages = self.unanswered_slots - self.held_answers;
+        let messages = self.slots.unanswered() - self.slots.held_answers();
         messages + self.pubsub.retained.commands < self.messages_most
     }
 }

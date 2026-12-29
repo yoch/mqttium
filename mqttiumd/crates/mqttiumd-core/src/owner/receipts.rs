@@ -381,7 +381,7 @@ impl Owner {
             .pending
             .as_ref()
             .is_some_and(|flight| flight.deadline == token)
-            || self.slot_by_deadline.contains_key(&token)
+            || self.slots.by_deadline(token).is_some()
             || self.pubsub.deadline_is_live(token)
             || self.replays.waiting_for(token).is_some()
             || self.wills.deadline_is_live(token)

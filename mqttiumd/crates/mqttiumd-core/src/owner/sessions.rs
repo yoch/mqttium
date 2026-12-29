@@ -1080,16 +1080,16 @@ impl Owner {
                 .iter()
                 .filter(|(_, slot)| slot.retired)
                 .map(|(index, _)| index)
-                .eq(self.retired_slots.iter().copied()),
+                .eq(self.slots.retired()),
             "the index of retired exchanges drifted from its rows"
         );
         SessionStatus {
             sessions: self.sessions.len(),
             bindings: self.session_by_conn.len(),
             retired_flights: self
-                .retired_slots
-                .iter()
-                .filter(|&&index| self.slots[index].in_flight().is_some())
+                .slots
+                .retired()
+                .filter(|&index| self.slots[index].in_flight().is_some())
                 .count()
                 + self.pubsub.retired_flights()
                 + self.retired_replay_pages(),
@@ -2448,7 +2448,8 @@ impl Owner {
         }
         self.remove_routes_of(session);
         let mut slot_indices: alloc::vec::Vec<usize> = self
-            .slots_of(session)
+            .slots
+            .of(session)
             .map(|set| set.iter().collect())
             .unwrap_or_default();
         // The index is unordered; slots are freed in index order, which
@@ -2457,19 +2458,18 @@ impl Owner {
         slot_indices.sort_unstable();
         for index in slot_indices {
             if self.slots[index].in_flight().is_some() {
-                self.slots[index].retired = true;
-                self.retired_slots.insert(index);
+                self.slots.retire(index);
                 continue;
             }
             let lease = self.slots[index].lease;
             if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
                 return Err(CoreFault::StalePlan);
             }
-            if let Some(done) = self.remove_slot_at(index)? {
+            if let Some(done) = self.slots.remove(index)? {
                 self.remember_finished(done)?;
             }
         }
-        self.forget_empty_set(session);
+        self.slots.forget_if_none(session);
         for (_, _, done) in self.pubsub.retire_session(session) {
             self.remember_finished(done)?;
         }

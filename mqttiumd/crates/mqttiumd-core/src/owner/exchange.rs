@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[cfg(test)]
+mod indexes;
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum SlotState {
     /// With its topic: a message at QoS 0 waits for it (`Owner::commands_ahead`).
@@ -41,11 +44,11 @@ pub(super) enum SlotState {
 
 /// The exchanges of a session.
 #[derive(Clone, Default, Debug)]
-pub(super) struct OfSession {
-    pub(super) rows: UnorderedIndexSet,
+struct OfSession {
+    rows: UnorderedIndexSet,
     /// How many of them have an answer that ends with the connection
     /// (`Slot::closed_by`).
-    pub(super) answers: usize,
+    answers: usize,
 }
 
 /// A held answer the plan of a transition releases beside its change.
@@ -321,6 +324,466 @@ impl Slot {
             | SlotState::ReleaseRetry(_)
             | SlotState::AckPending { .. }
             | SlotState::AnswerHeld { .. } => None,
+        }
+    }
+}
+
+/// The exchanges, one row each, and the indexes that find them. A row keeps
+/// its index until it ends. Each index says what the rows say: only the
+/// methods here write either.
+#[derive(Debug)]
+pub(super) struct Exchanges {
+    rows: BoundedSlab<Slot>,
+    slot_by_key: SegmentedMap<(SessionId, InboundPacketId), usize>,
+    slot_by_op: ScopedSeqMap<OperationId, usize>,
+    slot_by_deadline: SeqMap<DeadlineToken, usize>,
+    slot_by_effect: ScopedSeqMap<EffectId, usize>,
+    slots_by_session: SegmentedMap<SessionId, OfSession>,
+    held_answers: usize,
+    /// Those in `AdmissionPending` or `AnswerHeld`.
+    unanswered: usize,
+    /// Those in `AdmissionPending` of whose command the store has said
+    /// nothing yet: it names the routes.
+    unanswered_admissions: usize,
+    release_retry_slots: BTreeSet<usize>,
+    /// Those in `ReleaseRequested`, and the slot after the last one a wake
+    /// submitted (`next_requested`).
+    release_requested_slots: BTreeSet<usize>,
+    release_cursor: usize,
+    /// Those of sessions that ended while their command was in flight
+    /// (`Slot::retired`).
+    retired_slots: BTreeSet<usize>,
+}
+
+impl core::ops::Index<usize> for Exchanges {
+    type Output = Slot;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Slot {
+        &self.rows[index]
+    }
+}
+
+impl Exchanges {
+    /// No exchange, in the table `rows`. `operations` is what the operations
+    /// of the owner have in common.
+    pub(super) fn new(
+        rows: BoundedSlab<Slot>,
+        operations: (StoreIncarnation, RunEpoch, LogicalOwnerId),
+        max_sessions: usize,
+        max_exchanges: usize,
+    ) -> Self {
+        let (_, epoch, owner) = operations;
+        Self {
+            rows,
+            slot_by_key: SegmentedMap::with_limit(max_exchanges),
+            slot_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            slot_by_deadline: SeqMap::with_limit(max_exchanges),
+            slot_by_effect: ScopedSeqMap::with_scope((epoch, owner), max_exchanges),
+            slots_by_session: SegmentedMap::with_limit(max_sessions),
+            held_answers: 0,
+            unanswered: 0,
+            unanswered_admissions: 0,
+            release_retry_slots: BTreeSet::new(),
+            release_requested_slots: BTreeSet::new(),
+            release_cursor: 0,
+            retired_slots: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> usize {
+        self.rows.capacity()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: usize) -> Option<&Slot> {
+        self.rows.get(index)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (usize, &Slot)> + '_ {
+        self.rows.iter()
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Slot> + '_ {
+        self.rows.values()
+    }
+
+    /// The one that has this Packet Identifier.
+    #[inline]
+    pub(super) fn find(&self, session: SessionId, packet_id: InboundPacketId) -> Option<usize> {
+        self.slot_by_key.get(&(session, packet_id)).copied()
+    }
+
+    /// The one that waits for the answer to `operation`.
+    #[inline]
+    pub(super) fn by_operation(&self, operation: OperationId) -> Option<usize> {
+        self.slot_by_op.get(&operation).copied()
+    }
+
+    /// The one whose command has the deadline `token`.
+    #[inline]
+    pub(super) fn by_deadline(&self, token: DeadlineToken) -> Option<usize> {
+        self.slot_by_deadline.get(&token).copied()
+    }
+
+    /// The one that waits for the write of the PUBACK `effect`.
+    #[inline]
+    pub(super) fn by_frame(&self, effect: EffectId) -> Option<usize> {
+        self.slot_by_effect.get(&effect).copied()
+    }
+
+    /// Those of `session`, in no order.
+    #[inline]
+    pub(super) fn of(&self, session: SessionId) -> Option<&UnorderedIndexSet> {
+        self.slots_by_session.get(&session).map(|own| &own.rows)
+    }
+
+    /// Those of `session`, if the loss of its connection ends the answer of one
+    /// at least (`Slot::closed_by`).
+    pub(super) fn with_answers(&self, session: SessionId) -> Option<&UnorderedIndexSet> {
+        let own = self.slots_by_session.get(&session)?;
+        (own.answers > 0).then_some(&own.rows)
+    }
+
+    /// How many answers wait for their turn.
+    #[inline]
+    pub(super) fn held_answers(&self) -> usize {
+        self.held_answers
+    }
+
+    /// How many have no answer yet, or one that waits for its turn.
+    #[inline]
+    pub(super) fn unanswered(&self) -> usize {
+        self.unanswered
+    }
+
+    /// Whether the store has said nothing yet of an admission.
+    #[inline]
+    pub(super) fn awaits_first_answer(&self) -> bool {
+        self.unanswered_admissions > 0
+    }
+
+    /// Those whose release was refused and waits for its next issue, with that
+    /// refusal.
+    pub(super) fn retries(&self) -> impl Iterator<Item = (usize, &Finished)> + '_ {
+        self.release_retry_slots
+            .iter()
+            .filter_map(|&index| match &self.rows[index].state {
+                SlotState::ReleaseRetry(refused) => Some((index, &**refused)),
+                _ => None,
+            })
+    }
+
+    /// How many releases are requested and not submitted.
+    #[inline]
+    pub(super) fn requested(&self) -> usize {
+        self.release_requested_slots.len()
+    }
+
+    /// The requested release a wake serves: the first from the slot after
+    /// the last one served, in turn, so that each is served within one round.
+    pub(super) fn next_requested(&self) -> Option<usize> {
+        self.release_requested_slots
+            .range(self.release_cursor..)
+            .next()
+            .or_else(|| self.release_requested_slots.first())
+            .copied()
+    }
+
+    /// The requested release at `index` is submitted, or needs no command.
+    #[inline]
+    pub(super) fn release_served(&mut self, index: usize) {
+        self.release_cursor = index.saturating_add(1);
+    }
+
+    /// The invariants of requested releases, checked in test builds after
+    /// each transition that records or submits one: the index holds exactly
+    /// the exchanges in `ReleaseRequested`, each one a known QoS 2 exchange.
+    pub(super) fn requested_consistent(&self) -> bool {
+        let requested = |slot: &Slot| slot.state == SlotState::ReleaseRequested;
+        self.release_requested_slots.iter().all(|&index| {
+            self.rows.get(index).is_some_and(|slot| {
+                requested(slot)
+                    && slot.qos == Qos::ExactlyOnce
+                    && self.find(slot.session, slot.packet_id) == Some(index)
+            })
+        }) && self.values().filter(|slot| requested(slot)).count() == self.requested()
+    }
+
+    /// Those of sessions that ended, in slot order.
+    pub(super) fn retired(&self) -> impl Iterator<Item = usize> + '_ {
+        self.retired_slots.iter().copied()
+    }
+
+    /// Adds the exchange `make` builds, in its place of the table.
+    #[inline]
+    pub(super) fn push(&mut self, make: impl FnOnce() -> Slot) -> Result<(), CoreFault> {
+        let index = self
+            .rows
+            .insert_with(make)
+            .map_err(|()| CoreFault::StalePlan)?;
+        let slot = &self.rows[index];
+        let own = self.slots_by_session.get_or_insert_default(slot.session);
+        own.rows.insert(index);
+        own.answers += usize::from(slot.closed_by().is_some());
+        self.index_state(index);
+        Ok(())
+    }
+
+    /// Removes the exchange at `index` and returns its admission, the one field
+    /// its callers keep; the rest of the row is dropped in place.
+    pub(super) fn remove(&mut self, index: usize) -> Result<Option<Finished>, CoreFault> {
+        let slot = self.rows.get(index).ok_or(CoreFault::StalePlan)?;
+        let (session, retired) = (slot.session, slot.retired);
+        if let Some(own) = self.slots_by_session.get_mut(&session) {
+            own.rows.remove(&index);
+            own.answers -= usize::from(slot.closed_by().is_some());
+        }
+        if retired {
+            self.retired_slots.remove(&index);
+            self.forget_if_none(session);
+        }
+        self.unindex_state(index);
+        let admission = self.rows[index].admission.take();
+        self.rows.discard(index);
+        Ok(admission)
+    }
+
+    /// The exchange at `index` changes its state.
+    #[inline]
+    pub(super) fn enter(&mut self, index: usize, state: SlotState) {
+        self.leaves_state(index);
+        self.rows[index].state = state;
+        self.enters_state(index);
+    }
+
+    /// The store admitted the exchange at `index`, or refused it: the result
+    /// stays with the row.
+    #[inline]
+    pub(super) fn admitted(&mut self, index: usize, result: Finished) {
+        self.rows[index].admission = Some(result);
+    }
+
+    /// The command of the exchange at `index` has no known result yet.
+    pub(super) fn still_unknown(
+        &mut self,
+        index: usize,
+        phase: CommandPhase,
+        resolution: Option<(DeadlineToken, EffectId)>,
+        armed: Option<DeadlineToken>,
+    ) -> Result<(), CoreFault> {
+        if self.rows.get(index).and_then(Slot::in_flight).is_none() {
+            return Err(CoreFault::StalePlan);
+        }
+        self.leaves_state(index);
+        if let SlotState::AdmissionPending(in_flight, _) | SlotState::ReleasePending(in_flight) =
+            &mut self.rows[index].state
+        {
+            in_flight.still_unknown(phase, resolution, armed);
+        }
+        self.enters_state(index);
+        Ok(())
+    }
+
+    /// The store refused the release of the exchange at `index` as fenced: the
+    /// row keeps it until `deadline`.
+    pub(super) fn release_fenced(
+        &mut self,
+        index: usize,
+        deadline: DeadlineToken,
+    ) -> Result<(), CoreFault> {
+        if !matches!(
+            self.rows.get(index).map(|slot| &slot.state),
+            Some(SlotState::ReleasePending(_))
+        ) {
+            return Err(CoreFault::StalePlan);
+        }
+        self.leaves_state(index);
+        if let SlotState::ReleasePending(in_flight) = &mut self.rows[index].state {
+            in_flight.phase = CommandPhase::RejectedCertain;
+            in_flight.deadline = deadline;
+        }
+        self.enters_state(index);
+        Ok(())
+    }
+
+    /// The PUBLISH of the exchange at `index` came again, as `origin`, and its
+    /// PUBREC, held, goes after the answers to those before it.
+    #[inline]
+    pub(super) fn received(&mut self, index: usize, origin: (ConnectionGeneration, u64)) {
+        let slot = &mut self.rows[index];
+        slot.publish_origin = Some(origin);
+        slot.place_origin = Some(origin);
+    }
+
+    /// The PUBLISH of the exchange at `index` came again, as `origin`. On its
+    /// connection, the exchange keeps the place of the first one.
+    pub(super) fn received_again(
+        &mut self,
+        index: usize,
+        origin: (ConnectionGeneration, u64),
+    ) -> Result<(), CoreFault> {
+        let slot = self.rows.get_mut(index).ok_or(CoreFault::StalePlan)?;
+        slot.publish_origin = Some(origin);
+        if slot.place_origin.map(|(on, _)| on) != Some(origin.0) {
+            slot.place_origin = Some(origin);
+        }
+        Ok(())
+    }
+
+    /// The next answer of the exchange at `index` goes to the PUBREL `origin`.
+    #[inline]
+    pub(super) fn answers_to(
+        &mut self,
+        index: usize,
+        origin: (ConnectionGeneration, u64),
+    ) -> Result<(), CoreFault> {
+        let slot = self.rows.get_mut(index).ok_or(CoreFault::StalePlan)?;
+        slot.place_origin = Some(origin);
+        Ok(())
+    }
+
+    /// The exchange at `index` holds `lease` in place of its own.
+    #[inline]
+    pub(super) fn holds(&mut self, index: usize, lease: LeaseKey) {
+        self.rows[index].lease = lease;
+    }
+
+    /// Another message takes this Packet Identifier. An exchange at QoS 1 that
+    /// its client has forgotten had it (`Owner::belongs_to`): its command goes
+    /// on, for its receivers.
+    pub(super) fn replaces(&mut self, session: SessionId, packet_id: InboundPacketId) {
+        if let Some(old) = self.slot_by_key.remove(&(session, packet_id)) {
+            let old = &mut self.rows[old];
+            debug_assert_eq!(old.qos, Qos::AtLeastOnce);
+            old.replaced = true;
+        }
+    }
+
+    /// The session of the exchange at `index` ended: the exchange only waits
+    /// for the end of its command.
+    pub(super) fn retire(&mut self, index: usize) {
+        self.rows[index].retired = true;
+        self.retired_slots.insert(index);
+    }
+
+    /// `session` has ended, or ends: its set of exchanges goes with the last of
+    /// them.
+    pub(super) fn forget_if_none(&mut self, session: SessionId) {
+        if self.of(session).is_some_and(UnorderedIndexSet::is_empty) {
+            self.slots_by_session.remove(&session);
+        }
+    }
+
+    /// The exchange at `index` has its new state.
+    fn enters_state(&mut self, index: usize) {
+        let slot = &self.rows[index];
+        if slot.closed_by().is_some()
+            && let Some(own) = self.slots_by_session.get_mut(&slot.session)
+        {
+            own.answers += 1;
+        }
+        self.index_state(index);
+    }
+
+    /// The exchange at `index` is about to leave its state.
+    fn leaves_state(&mut self, index: usize) {
+        let slot = &self.rows[index];
+        if slot.closed_by().is_some()
+            && let Some(own) = self.slots_by_session.get_mut(&slot.session)
+        {
+            own.answers -= 1;
+        }
+        self.unindex_state(index);
+    }
+
+    fn index_state(&mut self, index: usize) {
+        let slot = &self.rows[index];
+        if slot.holds_identifier() {
+            self.slot_by_key
+                .insert((slot.session, slot.packet_id), index);
+        }
+        match &slot.state {
+            SlotState::AckPending { effect, .. } => {
+                self.slot_by_effect.insert(*effect, index);
+            }
+            SlotState::AdmissionPending(f, _) => {
+                let op = f.operation;
+                let dl = f.deadline();
+                self.slot_by_op.insert(op, index);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.insert(dl, index);
+                }
+                self.unanswered += 1;
+                self.unanswered_admissions += usize::from(!f.store_answered);
+            }
+            SlotState::ReleasePending(f) => {
+                let op = f.operation;
+                let dl = f.deadline();
+                self.slot_by_op.insert(op, index);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.insert(dl, index);
+                }
+            }
+            SlotState::ReleaseRetry(_) => {
+                self.release_retry_slots.insert(index);
+            }
+            SlotState::ReleaseRequested => {
+                self.release_requested_slots.insert(index);
+            }
+            SlotState::AnswerHeld { .. } => {
+                self.held_answers += 1;
+                self.unanswered += 1;
+            }
+            SlotState::AwaitPubrel => {}
+        }
+    }
+
+    fn unindex_state(&mut self, index: usize) {
+        let slot = &self.rows[index];
+        if slot.holds_identifier() {
+            self.slot_by_key.remove(&(slot.session, slot.packet_id));
+        }
+        match &slot.state {
+            SlotState::AckPending { effect, .. } => {
+                let effect = *effect;
+                self.slot_by_effect.remove(&effect);
+            }
+            SlotState::AdmissionPending(f, _) => {
+                let op = f.operation;
+                let dl = f.deadline();
+                self.slot_by_op.remove(&op);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.remove(&dl);
+                }
+                self.unanswered = self.unanswered.saturating_sub(1);
+                self.unanswered_admissions -= usize::from(!f.store_answered);
+            }
+            SlotState::ReleasePending(f) => {
+                let op = f.operation;
+                let dl = f.deadline();
+                self.slot_by_op.remove(&op);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.remove(&dl);
+                }
+            }
+            SlotState::ReleaseRetry(_) => {
+                self.release_retry_slots.remove(&index);
+            }
+            SlotState::ReleaseRequested => {
+                self.release_requested_slots.remove(&index);
+            }
+            SlotState::AnswerHeld { .. } => {
+                self.held_answers = self.held_answers.saturating_sub(1);
+                self.unanswered = self.unanswered.saturating_sub(1);
+            }
+            SlotState::AwaitPubrel => {}
         }
     }
 }

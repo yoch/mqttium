@@ -9811,7 +9811,7 @@ fn a_persist_answered_on_accept_arms_a_deadline_only_on_an_unknown_answer() {
         panic!("an admission")
     };
     assert_eq!(world.in_flight(7).deadline(), None);
-    assert!(world.owner.slot_by_deadline.is_empty());
+    assert_eq!(world.owner.slots.deadlines(), 0);
     let flight = Flight {
         effect: *effect,
         operation: admit.operation,

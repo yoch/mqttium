@@ -6,9 +6,9 @@
              // have been. Refused, this wake waits for what it lacks.
 +            // MUTANT wake-submits-nothing: the wake is consumed and the
 +            // requested release is never submitted.
-+            if self.requested_release().is_some() {
++            if self.slots.next_requested().is_some() {
 +                return Ok(Change::ReleaseYield);
 +            }
-             if let Some(slot) = self.requested_release() {
+             if let Some(slot) = self.slots.next_requested() {
                  let change = self.plan_release(slot, None, draft)?;
                  self.plan_held_release(self.slots[slot].session, None, draft)?;

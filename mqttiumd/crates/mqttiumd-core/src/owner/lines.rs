@@ -795,9 +795,11 @@ impl Owner {
         digest: Option<MessageDigest>,
     ) -> Result<(), CoreFault> {
         let opening = given.opening;
-        self.replaces(opening.exchange.session, opening.packet_id);
+        self.slots
+            .replaces(opening.exchange.session, opening.packet_id);
         let lease = (self.leases.reserve(GIVEN_COST)).map_err(|_| CoreFault::StalePlan)?;
-        self.push_slot(|| Slot::given(opening, given.state, digest, lease))?;
+        self.slots
+            .push(|| Slot::given(opening, given.state, digest, lease))?;
         self.lines.enters(given.bytes);
         self.apply_live(given.live)?;
         Ok(())
