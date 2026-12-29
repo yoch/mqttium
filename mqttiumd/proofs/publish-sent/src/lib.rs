@@ -382,4 +382,57 @@ mod harnesses {
         );
         kani::cover!(f.at == h.n + 1 && p.n == 2 && dup, "second payload byte");
     }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn combinations() {
+        let mask = kani::any::<u8>() & 127;
+        let (v, q) = (version(), qos());
+        let v5 = v == Version::V5;
+        let id = q != Qos::AtMostOnce;
+        let exp = (mask & 64 != 0).then_some(1);
+        let fields = props(mask, 0, 42);
+        let t = octet(b't');
+        let p = octet(b'p');
+        let count = |bit: u8| usize::from(v5 && mask & bit != 0);
+        let section = 2 * count(1)
+            + 4 * count(2)
+            + 4 * count(4)
+            + 4 * count(8)
+            + 5 * count(16)
+            + 7 * count(32)
+            + 5 * count(64);
+        let body = 4 + 2 * usize::from(id) + usize::from(v5) + section;
+        let actual = publication_lengths(
+            v5,
+            t.len(),
+            p.len(),
+            id,
+            v5 && exp.is_some(),
+            if v5 { fields.wire_len() } else { 0 },
+        );
+        assert!(
+            actual == Some((section, body, body + 2)),
+            "S7: declared sizes"
+        );
+        let s = encode_live_segments(v, q, &t, &p, false, exp, Some(&fields)).unwrap();
+        let h = &s.header;
+        let start = 5 + 2 * usize::from(id);
+        assert!(
+            s.total_len == body + 2 && h.n + p.n == body + 2,
+            "S7: emitted size"
+        );
+        assert!(h.at != 1 || h.byte as usize == body);
+        if id && (5..7).contains(&h.at) {
+            assert!(h.byte == u8::from(h.at == 6));
+        }
+        if v5 && h.at == start {
+            assert!(h.byte as usize == section);
+        }
+        assert!(s.expiry_value_offset == (v5 && exp.is_some()).then_some(start + 2));
+        kani::cover!(v5 && mask == 0 && h.at == start, "empty property section");
+        kani::cover!(v5 && mask == 127 && h.at == start, "all properties");
+        kani::cover!(!v5 && mask == 127 && h.n == start, "legacy suppression");
+        kani::cover!(v5 && mask == 16 && h.at == 6 && id, "live identifier");
+    }
 }

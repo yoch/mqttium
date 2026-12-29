@@ -55,3 +55,15 @@ topic a..p, 0..2 arbitrary payload bytes, expiry supplied, with or without
 the pair of subscription identifiers and PFI 0 together. The integration
 test also compares the QoS 0 convenience forms on a concrete binary payload
 with no application properties, varying retain and expiry.
+
+## 4. Property combinations
+
+combinations enumerates the 128 presence masks for expiry, payload format,
+content type, response topic, correlation data, the ordered pair of IDs and
+one user property. Values and sizes are fixed (one-byte topic and payload,
+one-byte string and binary fields, IDs 1 and 128, user k=v). Both versions
+and all QoS levels use the live wrapper. Compare the three declared sizes
+with an independent sum, the emitted length fields and actual frame size.
+Check the live identifier placeholder and expiry offset as well. This covers
+all subsets at these widths. The separate shortest proof covers multibyte
+lengths without allocating large frames.

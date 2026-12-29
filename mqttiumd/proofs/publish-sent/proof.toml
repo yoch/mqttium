@@ -7,6 +7,7 @@ harnesses = [
     "client_limit",
     "read_back",
     "same_bytes",
+    "combinations",
 ]
 
 [[mutants]]
@@ -51,3 +52,10 @@ find = "bytes.extend_from_slice(payload.as_slice());"
 replace = "bytes.extend_from_slice(topic_name.as_slice());"
 harnesses = ["same_bytes"]
 fails = ["S6: joined bytes"]
+
+[[mutants]]
+name = "extra-expiry-byte"
+find = "let prop_bytes = (if expiry { 5usize } else { 0usize }).checked_add(properties)?;"
+replace = "let prop_bytes = (if expiry { 6usize } else { 0usize }).checked_add(properties)?;"
+harnesses = ["combinations"]
+fails = ["S7: declared sizes"]
