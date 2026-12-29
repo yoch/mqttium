@@ -615,7 +615,7 @@ FrameFlushed ==
                    tcDuring, sweepVars, coreVars>>
 
 \* The store answers the removed principal's open, its connection's close
-\* (detach), or its revocation (`Input::RevokeSession`); the answer wakes.
+\* (detach), or its revocation (`Input::EndAbsentSession`); the answer wakes.
 StoreAnswers ==
     /\ rs \in {"opening", "closing", "revoking"} /\ lcAnswer = "none"
     /\ lcAnswer' = "sent" /\ wake' = TRUE

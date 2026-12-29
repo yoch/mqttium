@@ -7,7 +7,13 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/waits.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_barrier_once.rs",
+    "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+    "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs"
+  ],
   "witnesses": {
     "DueWillEventuallyPublishes": [
       "MWillDelay-reach-online-and-will.cfg",
@@ -58,50 +64,60 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoEarlyWill",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "a_will_waits_and_comes_back_after_a_restart"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-open-ignores-time.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoAfterResumeOrTwice",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "a_will_waits_and_comes_back_after_a_restart"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-clean-start-removes.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoAfterResumeOrTwice",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "a_will_waits_and_comes_back_after_a_restart"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-open-no-wait-due.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoOlderWillReplacesRetained",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_barrier_once.rs",
+          "test": "a_connect_too_late_to_take_its_will_back_waits_for_it"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-recompute-restart.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "DueTimeFixed",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "a_will_waits_and_comes_back_after_a_restart"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-no-wake-restart.cfg",
@@ -109,10 +125,12 @@
       "expect": "liveness",
       "property": "DueWillEventuallyPublishes",
       "allow_deadlock": "liveness mutant leaves a due Will permanently stranded at MaxTime; CHECK_DEADLOCK FALSE lets TLC report the temporal property violation",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+          "test": "a_will_that_waits_goes_after_a_restart"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-wake-at-issue.cfg",
@@ -120,10 +138,12 @@
       "expect": "liveness",
       "property": "DueWillEventuallyPublishes",
       "allow_deadlock": "liveness mutant leaves a due Will permanently stranded at MaxTime; CHECK_DEADLOCK FALSE lets TLC report the temporal property violation",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/waits.rs",
+          "test": "a_page_brings_the_next_read_nearer_only"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-wake-cleared-at-end.cfg",
@@ -131,30 +151,36 @@
       "expect": "liveness",
       "property": "DueWillEventuallyPublishes",
       "allow_deadlock": "liveness mutant leaves a due Will permanently stranded at MaxTime; CHECK_DEADLOCK FALSE lets TLC report the temporal property violation",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/waits.rs",
+          "test": "a_page_brings_the_next_read_nearer_only"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-no-latest.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoEarlyWill",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/waits.rs",
+          "test": "an_open_is_no_earlier_than_a_read_before_it"
+        }
+      ]
     },
     {
       "config": "MWillDelay-mut-will-pub-no-clock.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoEarlyWill",
-      "pending": {
-        "date": "2026-12-29",
-        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "a_will_waits_and_comes_back_after_a_restart"
+        }
+      ]
     },
     {
       "config": "MWillDelay-reach-open-raised-latest.cfg",

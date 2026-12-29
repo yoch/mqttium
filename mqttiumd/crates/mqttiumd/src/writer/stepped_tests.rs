@@ -1603,7 +1603,8 @@ fn a_question_about_a_will_does_not_divide_the_commit_of_the_session_commands() 
 fn a_read_of_the_wills_stays_behind_the_opens_before_it() {
     let dir = directory("wills-behind-opens");
     let (writer, mut writer_loop, boot) = booted(&dir);
-    let share = u64::try_from(writer_loop.group / 2).unwrap();
+    writer_loop.group = 4;
+    let share = 2;
     let will = WillSpec {
         retain: false,
         qos: Qos::AtLeastOnce,

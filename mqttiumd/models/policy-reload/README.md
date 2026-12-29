@@ -567,7 +567,7 @@ malformed.
 | `LaneFills` | the writer's ordinary lane refusing `try_send` as full (`page_blocked`) | `a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room` |
 | `WriterFrees` | the writer's answer to other traffic, which signals the coordinator | `a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room` |
 | `FrameFlushed` | a client that did not read its frame reads it at last (it may never) | `reconcile_completes_while_a_client_does_not_read` |
-| `StoreAnswers` | the store's answer to the removed principal's open, to its connection's detach, or to `Input::RevokeSession` | `reconcile_waits_for_an_open_in_flight_of_a_removed_user`, `a_reload_ends_after_revoking_the_session_of_a_removed_user` |
+| `StoreAnswers` | the store's answer to the removed principal's open, to its connection's detach, or to `Input::EndAbsentSession` | `reconcile_waits_for_an_open_in_flight_of_a_removed_user`, `a_reload_ends_after_revoking_the_session_of_a_removed_user` |
 | `LcFills` | other session expiries taking the lifecycle's room (`LifecycleQueue::expiries_waiting` at `SESSIONS`) | `a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once` |
 | `LcFrees` | the store's answer to those expiries, which signals the coordinator | not replayed: an expiry leaves the room when the core accepts it, before the store's answer (`reach-late-room-answer`) |
 | `Claim` | a delivery shard's claim, refused as fenced (`RejectReason::Fenced`) by the log and volatile stores while `purging` and the copy is unreadable | `reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge`, `purge_claims_nothing_new_between_pages_in_log_storage` |

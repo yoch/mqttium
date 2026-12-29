@@ -268,7 +268,7 @@ The last column names the tests, and the mutant that each catches.
 | `ServeRead`, `ServeReceipt` | 1 | the store answers a read or a receipt | none |
 | `MessageComes` | 3 | a retained QoS 0 message is admitted; behind an open one of its topic, its copies wait (`Owner::plan_retained_qos0`, `Owner::plan_live_behind`) | `a_retained_message_does_not_pass_the_will_before_it` (`mut-message-passes-will`), `a_retained_message_waits_for_no_retained_will` |
 | `ClientAsks` | 7 | the CONNECT is judged: the store has no Will of its client, and the owner holds none | `a_connect_waits_for_the_answer_of_its_will` (`mut-asks-only-the-store`) |
-| `WillIsRemoved` | 7 | the end of a session whose user lost its access (`Input::RevokeSession`) removes the Wills of this user; a refusal is then the last answer of one of unknown outcome, and frees its client as any last answer does (`Owner::take_freed_client`) | `a_connect_goes_on_once_its_will_is_refused` (`mut-refusal-wakes-nobody`) |
+| `WillIsRemoved` | 7 | the end of a session whose user lost its access (`Input::EndAbsentSession`) removes the Wills of this user; a refusal is then the last answer of one of unknown outcome, and frees its client as any last answer does (`Owner::take_freed_client`) | `a_connect_goes_on_once_its_will_is_refused` (`mut-refusal-wakes-nobody`) |
 | `ClientIsRefused` | 7 | the CONNECT has waited too long | `a_client_refused_for_its_will_gets_in_later` |
 | `ClientPublishes` | 7 | the first PUBLISH of the new session | `a_connect_waits_for_the_answer_of_its_will` |
 | `Done` | nothing is left | none | none |

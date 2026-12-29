@@ -2,6 +2,7 @@
 //! again when that Will went: as many clients may wait as Wills are to be
 //! published, and the store answers their questions beside the Wills.
 use super::*;
+use crate::session_time::testing::FakeClock;
 
 const CLIENT: &[u8] = b"presence";
 
@@ -9,6 +10,15 @@ const CLIENT: &[u8] = b"presence";
 fn with_a_will(
     runtime: &mut Runtime<'_>,
     expiry: SessionExpiry,
+) -> (ConnectionGeneration, TcpStream) {
+    with_a_will_that_waits(runtime, expiry, 0)
+}
+
+/// The same with a Will that waits for `delay` seconds.
+fn with_a_will_that_waits(
+    runtime: &mut Runtime<'_>,
+    expiry: SessionExpiry,
+    delay: u32,
 ) -> (ConnectionGeneration, TcpStream) {
     let (connection, mut client) = peer(runtime);
     let connect = codec::Connect {
@@ -19,7 +29,10 @@ fn with_a_will(
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
             payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
-            properties: Default::default(),
+            properties: mqttiumd_contract::will::WillProperties {
+                delay,
+                ..Default::default()
+            },
         }),
         ..connect_packet(CLIENT)
     };
@@ -107,5 +120,59 @@ fn a_connect_whose_will_goes_during_the_answer_asks_again() {
             runtime.apply_control_response(answer).unwrap();
             assert_eq!(due(runtime), asks);
         }
+    });
+}
+
+/// The client is back in time to take its Will back, by the answer of the
+/// store, and the Will comes due before its open is taken: the open waits for
+/// the Will, which is published, then resumes the session.
+#[test]
+fn a_connect_too_late_to_take_its_will_back_waits_for_it() {
+    let second = |tick: u64| SessionClockReading {
+        domain: [73; 32],
+        tick: tick * 1_000_000_000,
+        civil: 0,
+    };
+    let clock = Arc::new(FakeClock::new(second(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (witness, mut seen) = peer(runtime);
+        runtime
+            .connect(witness, connect_packet(b"witness"))
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut seen).0, 0x20);
+        let subscribe = vec![0, 1, 0, 0, 4, b'w', b'i', b'l', b'l', 0];
+        runtime.packet(witness, 0x82, subscribe).unwrap();
+        assert_eq!(served_frame(runtime, &mut seen).0, 0x90);
+
+        let (lost, _client) = with_a_will_that_waits(runtime, SessionExpiry::Never, 10);
+        detach(runtime, lost);
+        let (again, mut client) = peer(runtime);
+        let connect = codec::Connect {
+            clean_start: false,
+            ..connect_packet(CLIENT)
+        };
+        runtime.connect(again, connect).unwrap();
+        // Its settings are known, and the store has answered: its open is next.
+        let deadline = Instant::now() + PATIENCE;
+        runtime.drain_inputs().unwrap();
+        while runtime.will_connects.contains_key(&again) {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            runtime.connections().unwrap();
+            runtime.dispatch().unwrap();
+            runtime.writer_results().unwrap();
+        }
+        let request = runtime.session_requests.of(again).unwrap();
+        assert_eq!(request.takes_back_before, Some(10_000_000_000));
+
+        clock.set(second(10));
+        pump(runtime);
+        assert!(
+            runtime.will_connects.contains_key(&again),
+            "it did not wait"
+        );
+        let (accepted, answer) = served_frame(runtime, &mut client);
+        assert_eq!((accepted, &answer[..2]), (0x20, &[1, 0][..]));
+        let (first, message) = served_frame(runtime, &mut seen);
+        assert_eq!((first, &message[2..6]), (0x30, &b"will"[..]));
     });
 }
