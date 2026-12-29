@@ -124,12 +124,14 @@ Why was a client refused, or its connection closed?
 Why did the broker not start? Its last line on standard error is
 `mqttiumd refused:` with a code, or `configuration refused:` with the file and the
 line. The [migration guide](migration-from-mosquitto.md#refusals-to-start) lists
-them. One is not what it seems: `events_unavailable` says that the journal could
-not be opened, because `persistence_location` or the folder of `log_dest` does not
-exist (the broker makes none), because its account may not write there, or because
-another broker already uses this store. The status of the program is 78 when the
-configuration must be corrected first, and 2 when a later start may succeed;
-the service tries again by itself in the second case only.
+them. Two are frequent. `file_not_writable` names a path: its folder does not exist
+(the broker makes none), or the account of the broker may not write there.
+`events_unavailable` says that another broker already uses this store. The status
+of the program is 78 when something must be corrected first, and 2 when a later
+start may succeed; the service tries again by itself in the second case only.
+
+Why did a reload change nothing? `policy_reload_failed` says how many mistakes
+there are and quotes the `first` one, with its file and its line.
 
 ## Many clients
 

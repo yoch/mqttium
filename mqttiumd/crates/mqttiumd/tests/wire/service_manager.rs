@@ -140,3 +140,37 @@ fn an_idle_broker_tells_the_watchdog_that_it_is_alive() {
     messages.retain(|message| message != ALIVE);
     says_all(&messages);
 }
+
+/// The first message comes from a step of the start: the signal follows it. A
+/// start that ended before the signal came is stopped as any broker, and
+/// another one is tried.
+#[test]
+fn a_stop_asked_while_the_broker_starts_is_no_failure() {
+    let name = format!("mqttiumd-stopped-exe-{}", std::process::id());
+    let manager = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+    let directory = std::env::temp_dir().join(&name);
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let stopped_in_time = (0..50).any(|_| {
+        let child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .env("NOTIFY_SOCKET", format!("@{name}"))
+            .arg("--db")
+            .arg(directory.join("store.sqlite"))
+            .args(["--listen", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        manager.set_nonblocking(false).unwrap();
+        manager.set_read_timeout(Some(WAIT)).unwrap();
+        manager.recv(&mut [0; 256]).unwrap();
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        nix::sys::signal::kill(pid, Signal::SIGTERM).unwrap();
+        let ended = child.wait_with_output().unwrap();
+        assert!(ended.status.success(), "{ended:?}");
+        received(&manager);
+        String::from_utf8_lossy(&ended.stderr).contains("stopped before it served")
+    });
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(stopped_in_time, "every start ended before its signal");
+}

@@ -114,11 +114,59 @@ fn command_line_listeners(
     Ok(listeners)
 }
 
-/// The exit status of a command line or a configuration file that starts no
+/// The exit status of a command line or a configuration that starts no
 /// broker (`EX_CONFIG` of `sysexits.h`): the same start would be refused
 /// again, so whoever supervises the broker has nothing to try. Every other
 /// refusal, and a run that fails, exits with 2.
 const WRONG_CONFIGURATION: i32 = 78;
+
+/// The codes of a start that only a correction lets through: of the
+/// configuration, of a file that is there and wrong, or of the program that is
+/// run. Any other may pass by itself, or has a cause that its code does not
+/// tell. A file or a folder that is missing or closed to the account is one of
+/// those (`security_file_unavailable`, `file_not_writable`): a certificate may
+/// be issued, or a disk mounted, after the broker is first started.
+const REFUSED_AGAIN: [&str; 28] = [
+    // The certificate, the key and the authorities of a TLS listener. Not
+    // `server_certificate_chain_or_time`: the clock may be set later.
+    "certificate_chain_budget",
+    "invalid_certificate_file",
+    "invalid_client_ca",
+    "invalid_private_key",
+    "invalid_server_certificate",
+    "invalid_trust_anchor",
+    "security_file_budget",
+    "server_certificate_key_mismatch",
+    "tls_configuration",
+    // `mqttiumd_identities`.
+    "certificate_allowlist_conflict_or_budget",
+    "client_id_conflict_or_budget",
+    "duplicate_policy_rule",
+    "invalid_certificate_fingerprint",
+    "invalid_identities_json",
+    "invalid_identity_count_or_version",
+    "invalid_principal",
+    "invalid_topic_prefix_or_rule_budget",
+    "policy_capacity_exceeded",
+    // The listeners and the paths.
+    "events_db_path_collision",
+    "listen_port_needs_cap_net_bind_service",
+    "listener_count",
+    "pinned_listener_not_alone",
+    "single_owner_unsupported",
+    "store_path_collision",
+    "topic_aliases_over_memory",
+    // A store that this configuration or this version does not open.
+    "security_policy_mismatch",
+    "store_format_unsupported",
+    "store_over_limit",
+];
+
+/// Whether the run ends because it was asked to while it started: the broker
+/// did as it was told, and whoever supervises it has no failure to report.
+fn stopped_while_it_started(failure: &writer::Failure) -> bool {
+    failure.code == "startup_cancelled"
+}
 
 /// The command line, as `-h` and a refusal of it print it.
 const USAGE: &str = "\
@@ -152,8 +200,8 @@ This broker's own, before the file's lines:
   --max-connections N
   --max-queued-messages N            default 1000, as Mosquitto; 0: no bound
   --stored-messages-limit PERCENT%|SIZE
-                                     default 25% of the memory, or of the file
-                                     system of a durable store
+                                     default 19% of the memory; 25% of the file system
+                                     for a durable store
   --io-threads N                     0: one thread for the network and the
                                      broker, plain TCP,
                                      where it is the default; otherwise 2 to 4
@@ -312,22 +360,8 @@ fn load_configuration(path: &Path) -> Result<Loaded, String> {
         mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
     }
     let Some(parsed) = parsed else {
-        let mut details = Vec::new();
-        for r in report
-            .reports
-            .iter()
-            .filter(|r| r.status == config::DirectiveStatus::Blocking)
-        {
-            details.push(format!(
-                "{}:{}: `{}`: {}",
-                r.file.display(),
-                r.line,
-                r.directive,
-                r.reason
-            ));
-        }
-        details.extend(report.errors);
-        return Err(format!("configuration refused: {}", details.join("; ")));
+        let refusals = report.refusals().join("; ");
+        return Err(format!("configuration refused: {refusals}"));
     };
     let access = mqttiumd::auth::acl::policy_of(&parsed.listeners)?;
     Ok((parsed, access.map(|rules| rules as _)))
@@ -843,11 +877,16 @@ fn main() {
     // broker runs as, and removes it when it returns.
     let result = run(config);
     if let Err(failure) = result {
+        if stopped_while_it_started(&failure) {
+            mqttiumd::console::err(format_args!("mqttiumd: stopped before it served"));
+            return;
+        }
         mqttiumd::console::err(format_args!("mqttiumd refused: {}", failure.fields()));
         if let Some(what_to_do) = failure.what_to_do(&db, mode) {
             mqttiumd::console::err(format_args!("{what_to_do}"));
         }
-        std::process::exit(2);
+        let again = REFUSED_AGAIN.contains(&failure.code);
+        std::process::exit(if again { WRONG_CONFIGURATION } else { 2 });
     }
 }
 

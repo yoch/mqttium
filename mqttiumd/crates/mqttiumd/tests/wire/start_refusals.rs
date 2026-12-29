@@ -1,8 +1,8 @@
 //! A refusal to start says why, alone: the command-line usage text follows
 //! only an error of the command line itself, never a refusal that comes
-//! from the configuration file, the store or a start-up check. The first two
-//! exit with status 78, since nothing but a correction can help; the store
-//! and the checks exit with status 2, and may pass at the next start.
+//! from the configuration file, the store or a start-up check. What nothing
+//! but a correction can help exits with status 78; the rest exits with
+//! status 2, and may pass at the next start.
 
 use crate::support::Broker;
 use std::io::{Read, Write};
@@ -231,7 +231,7 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
 
         let args = limited(&db, mode, "1M");
         let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert_eq!(code, 78, "{mode}: {stderr}");
         assert!(stderr.contains("store_over_limit"), "{mode}: {stderr}");
         assert!(!stderr.contains("usage:"), "{mode}: {stderr}");
         assert_eq!(
@@ -277,7 +277,7 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
 
         let args = under("mqttiumd_max_retained_messages 2");
         let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert_eq!(code, 78, "{mode}: {stderr}");
         assert!(
             stderr.contains("mqttiumd_max_retained_messages"),
             "{mode}: {stderr}"
@@ -422,7 +422,7 @@ fn a_store_of_another_format_is_refused_by_its_name() {
     for mode in ["durable", "log", "volatile"] {
         let args = limited(&db, mode, "4M");
         let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert_eq!(code, 78, "{mode}: {stderr}");
         assert_eq!(
             details(&db, "startup_or_runtime_refused"),
             serde_json::json!({
@@ -687,5 +687,89 @@ fn a_disk_that_returns_an_error_is_not_a_damaged_store() {
         assert!(said.contains(word), "{word}: {said}");
     }
     assert!(!said.contains("is damaged"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A certificate or a key that no other start could use exits with 78: a
+/// service manager has nothing to try. One that is not there yet, or an
+/// address in use, exits with 2.
+#[test]
+fn only_a_refusal_that_a_correction_lifts_exits_with_78() {
+    let dir = temp_dir("permanent");
+    let authority = crate::certificates::Authority::new(&dir);
+    authority.pair("one");
+    authority.pair("other");
+    std::fs::write(dir.join("empty"), "").unwrap();
+    let conf = dir.join("tls.conf");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let file = |name: &str| dir.join(name).display().to_string();
+    let pair = |cert: &str, key: &str| {
+        format!(
+            "listener 0 127.0.0.1\ncertfile {}\nkeyfile {}\n",
+            file(cert),
+            file(key)
+        )
+    };
+    for (listener, status, why) in [
+        (
+            pair("one.crt", "other.key"),
+            78,
+            "server_certificate_key_mismatch",
+        ),
+        (pair("one.crt", "empty"), 78, "invalid_private_key"),
+        (pair("one.key", "one.key"), 78, "invalid_certificate_file"),
+        (
+            pair("missing.crt", "one.key"),
+            2,
+            "security_file_unavailable",
+        ),
+        (
+            format!("listener {port} 127.0.0.1\n"),
+            2,
+            "listen_unavailable",
+        ),
+    ] {
+        std::fs::write(&conf, format!("{listener}allow_anonymous true\n")).unwrap();
+        let (code, stderr) = start(&["-c", conf.to_str().unwrap()]);
+        assert!(stderr.contains(why), "{why}: {stderr}");
+        assert_eq!(code, status, "{why}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder that is missing, or that the account may not write in, for the
+/// store or for the journal: the start names the file and the error of the
+/// system. It exits with 2: a disk may be mounted there later.
+#[test]
+fn a_folder_that_cannot_be_written_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("folder");
+    let (missing, closed) = (dir.join("missing"), dir.join("closed"));
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let conf = dir.join("folder.conf");
+    for (folder, error) in [(&missing, "No such file"), (&closed, "Permission denied")] {
+        if folder == &closed && nix::unistd::geteuid().is_root() {
+            continue;
+        }
+        let store = format!(
+            "persistence true\npersistence_location {}/\nlog_dest stderr\n",
+            folder.display()
+        );
+        let journal = folder.join("events.jsonl");
+        let log = format!("log_dest file {}\n", journal.display());
+        for (lines, file) in [(store, folder.join("mqttiumd.sqlite")), (log, journal)] {
+            std::fs::write(
+                &conf,
+                format!("listener 0 127.0.0.1\nallow_anonymous true\n{lines}"),
+            )
+            .unwrap();
+            let (code, stderr) = start(&["-c", conf.to_str().unwrap()]);
+            assert_eq!(code, 2, "{stderr}");
+            assert!(stderr.contains(file.to_str().unwrap()), "{stderr}");
+            assert!(stderr.contains(error), "{stderr}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

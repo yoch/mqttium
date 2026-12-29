@@ -1,5 +1,6 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
 use crate::capacities::{Capacities, MOST_READS};
+use crate::events::lifecycle::Named;
 use crate::session_time::{BrokerClock, CivilClock, same_civil};
 #[cfg(test)]
 use crate::settings::{CAPACITY_WAIT, CONNECT_DEADLINE};
@@ -48,7 +49,9 @@ use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_contract::will::WillState;
 use mqttiumd_core::connect_cutoff::{Cutoff, Waited, cutoff};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig};
+use mqttiumd_core::owner::{
+    ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig, PublishRefusal, RefusedPublish,
+};
 use mqttiumd_core::times::{self, ReadDeferral};
 use mqttiumd_store_api::{
     ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
@@ -1092,8 +1095,8 @@ struct Peer {
     /// The listener that accepted the connection.
     listener: ListenerId,
     /// The address the connection came from (the per-source bound of
-    /// pending password checks).
-    source: Option<std::net::IpAddr>,
+    /// pending password checks, and the records of its refusal).
+    source: Option<SocketAddr>,
     /// The principal its CONNECT established (`connect_authorize`).
     auth: security::PeerAuth,
     /// As the packets read so far leave them: those kept behind a publication
@@ -5647,7 +5650,7 @@ impl Runtime<'_> {
             .checked_next()
             .map_err(|_| Failure::plain("generation_exhausted"))?;
         let ready = (self.ready_peers.clone(), self.generation.get());
-        let source = stream.peer_addr().ok().map(|address| address.ip());
+        let source = stream.peer_addr().ok();
         let secure = self.secure_listener(listener);
         let tls = secure.is_some();
         let on = self.listeners.get(listener.index());
@@ -5729,7 +5732,8 @@ impl Runtime<'_> {
             self.peer_deadlines
                 .arm(self.generation, peer, self.started, self.progress_at);
         }
-        crate::events::lifecycle::connection_opened(&self.events, self.generation, sendbuf)
+        let (events, opened) = (&self.events, self.generation);
+        crate::events::lifecycle::connection_opened(events, opened, source, sendbuf)
             .map_err(event_failure)?;
         Ok(true)
     }
@@ -6485,12 +6489,27 @@ impl Runtime<'_> {
             .peers
             .get(&generation)
             .map_or(usize::MAX, |peer| peer.max_packet as usize);
+        let named = self.named_by_attempt(generation);
         self.connect_refusal(
             generation,
+            &named,
             "session_owner",
             crate::auth::gate::REFUSAL,
             max_packet,
         )
+    }
+
+    /// Who the CONNECT of `generation` named, once it was admitted: its session
+    /// request and the principal of the connection keep it.
+    fn named_by_attempt(&self, generation: ConnectionGeneration) -> Named {
+        let request = self.session_requests.of(generation);
+        let principal = (self.peers.get(&generation)).and_then(|peer| peer.auth.principal());
+        Named {
+            client: request.map(|request| request.client_id.clone()),
+            user: principal
+                .and_then(|user| std::str::from_utf8(user).ok())
+                .map(Arc::from),
+        }
     }
 
     /// The incumbent of `client_id`'s session whose peer is still in the
@@ -9273,6 +9292,8 @@ impl Runtime<'_> {
                             {
                                 inline_ready_extra = self.owner.last_inline_ready_extra().to_vec();
                             }
+                        } else if let Some(refused) = self.owner.take_refused_publish() {
+                            self.journal_publish_refused(&refused)?;
                         }
                         self.progress = self.progress.wrapping_add(1);
                         if facts.is_receipt_collected {
@@ -11905,7 +11926,7 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
-        let (listener, source) = (peer.listener.index(), peer.source);
+        let (listener, source) = (peer.listener.index(), peer.source.map(|from| from.ip()));
         let deadline = peer.connect_since(self.started) + self.limits.settings.bounds.connect;
         match self
             .auth
@@ -11965,6 +11986,7 @@ impl Runtime<'_> {
         }
         self.connect_refusal(
             generation,
+            &Named::of(&busy.connect),
             busy.stage,
             crate::auth::gate::BUSY,
             busy.connect.max_packet_size as usize,
@@ -12278,6 +12300,7 @@ impl Runtime<'_> {
                 };
                 self.connect_refusal(
                     generation,
+                    &Named::of(connect),
                     "credentials",
                     reason,
                     connect.max_packet_size as usize,
@@ -12288,6 +12311,7 @@ impl Runtime<'_> {
             crate::auth::gate::Decision::Refuse | crate::auth::gate::Decision::Check => {
                 self.connect_refusal(
                     generation,
+                    &Named::of(connect),
                     "credentials",
                     crate::auth::gate::REFUSAL,
                     connect.max_packet_size as usize,
@@ -12520,6 +12544,7 @@ impl Runtime<'_> {
         if self.foreign_session(generation, connect.client_id.as_slice()) {
             return self.connect_refusal(
                 generation,
+                &Named::of(&connect),
                 "session_owner",
                 crate::auth::gate::REFUSAL,
                 connect.max_packet_size as usize,
@@ -12796,34 +12821,39 @@ impl Runtime<'_> {
         }
         // A hold ends either way, and what waits is taken out of where it
         // waits, before the decision (`connect_cutoff::cutoff`).
-        let (waited, version, max_packet) = if let Some(connect) = self.reload_release(generation) {
-            (
-                Waited::ReloadHold,
-                connect.version,
-                connect.max_packet_size as usize,
-            )
-        } else if let Some(connect) = self.auth.expire(generation) {
-            // The check is cancelled and its source's slot released.
-            if !self.end_authenticating(generation) {
-                return Ok(None);
-            }
-            (
-                Waited::PasswordCheck,
-                connect.version,
-                connect.max_packet_size as usize,
-            )
-        } else {
-            let waited = self.withdraw_cancellable_attempt(generation);
-            let (version, max_packet) = self
-                .peers
-                .get(&generation)
-                .map_or((codec::Version::default(), usize::MAX), |peer| {
-                    (peer.version.unwrap_or_default(), peer.max_packet as usize)
-                });
-            (waited, version, max_packet)
-        };
+        let (waited, named, version, max_packet) =
+            if let Some(connect) = self.reload_release(generation) {
+                (
+                    Waited::ReloadHold,
+                    Named::of(&connect),
+                    connect.version,
+                    connect.max_packet_size as usize,
+                )
+            } else if let Some(connect) = self.auth.expire(generation) {
+                // The check is cancelled and its source's slot released.
+                if !self.end_authenticating(generation) {
+                    return Ok(None);
+                }
+                (
+                    Waited::PasswordCheck,
+                    Named::of(&connect),
+                    connect.version,
+                    connect.max_packet_size as usize,
+                )
+            } else {
+                // Read first: the attempt goes with what it named.
+                let named = self.named_by_attempt(generation);
+                let waited = self.withdraw_cancellable_attempt(generation);
+                let (version, max_packet) = self
+                    .peers
+                    .get(&generation)
+                    .map_or((codec::Version::default(), usize::MAX), |peer| {
+                        (peer.version.unwrap_or_default(), peer.max_packet as usize)
+                    });
+                (waited, named, version, max_packet)
+            };
         match cutoff(waited, self.takeover_begun(generation)) {
-            Cutoff::Busy(stage) => self.expire_busy(generation, stage, version, max_packet),
+            Cutoff::Busy(stage) => self.expire_busy(generation, &named, stage, version, max_packet),
             Cutoff::Silent => self.expire_silently(generation),
         }
     }
@@ -12838,6 +12868,7 @@ impl Runtime<'_> {
     fn expire_busy(
         &mut self,
         generation: ConnectionGeneration,
+        named: &Named,
         stage: &'static str,
         version: codec::Version,
         max_packet: usize,
@@ -12845,8 +12876,13 @@ impl Runtime<'_> {
         if let Some(peer) = self.peers.get_mut(&generation) {
             peer.version = Some(version);
         }
-        let Some(code) =
-            self.connect_refusal_queued(generation, stage, crate::auth::gate::BUSY, max_packet)?
+        let Some(code) = self.connect_refusal_queued(
+            generation,
+            named,
+            stage,
+            crate::auth::gate::BUSY,
+            max_packet,
+        )?
         else {
             return Ok(None);
         };
@@ -13539,18 +13575,43 @@ impl Runtime<'_> {
         self.close(generation, "not_authorized")
     }
 
+    /// The core refused a PUBLISH before any admission. A client of MQTT 3.1.1
+    /// is not told, nor is any at QoS 0: the journal is.
+    #[cold]
+    fn journal_publish_refused(&self, refused: &RefusedPublish) -> Result<(), Failure> {
+        self.counted()
+            .emit_with("publish_refused", || {
+                let mut details = json!({"qos": refused.qos.to_wire()});
+                let topic = String::from_utf8_lossy(refused.topic.as_slice());
+                crate::events::insert_text(&mut details, "topic", &topic);
+                details["cause"] = match refused.refusal {
+                    PublishRefusal::NotAuthorized => "not_authorized",
+                    PublishRefusal::OverSizeLimit => {
+                        let limit = self.limits.settings.message_size_limit.unwrap_or_default();
+                        details["payload_bytes"] = refused.payload_bytes.to_string().into();
+                        details["limit_bytes"] = limit.to_string().into();
+                        "message_size_limit"
+                    }
+                }
+                .into();
+                json!({"connection": refused.connection.get().to_string(), "details": details})
+            })
+            .map_err(event_failure)
+    }
+
     /// Refuses a CONNECT on its credentials with `reason` (`REFUSAL`, or
     /// `BUSY` for a check that cannot start in time, or 0x83 outside the
     /// profile): the refusal CONNACK, then the close. The journal names the
-    /// stage, never a credential.
+    /// stage and who asked (`named`), never a password.
     fn connect_refusal(
         &mut self,
         generation: ConnectionGeneration,
+        named: &Named,
         stage: &'static str,
         reason: u8,
         max_packet: usize,
     ) -> Result<(), Failure> {
-        match self.connect_refusal_queued(generation, stage, reason, max_packet)? {
+        match self.connect_refusal_queued(generation, named, stage, reason, max_packet)? {
             None => Ok(()),
             Some(code) => self.close(generation, code),
         }
@@ -13562,6 +13623,7 @@ impl Runtime<'_> {
     fn connect_refusal_queued(
         &mut self,
         generation: ConnectionGeneration,
+        named: &Named,
         stage: &'static str,
         reason: u8,
         max_packet: usize,
@@ -13571,13 +13633,17 @@ impl Runtime<'_> {
         } else {
             ("credentials_refused", "not_authorized")
         };
-        self.events
-            .emit(
-                kind,
-                json!({"connection":generation.get().to_string(),
-                    "details":{"stage":stage,"reason":reason}}),
-            )
-            .map_err(event_failure)?;
+        let address = self.peers.get(&generation).and_then(|peer| peer.source);
+        crate::events::lifecycle::connect_refused(
+            &self.events,
+            kind,
+            generation,
+            address,
+            named,
+            stage,
+            reason,
+        )
+        .map_err(event_failure)?;
         if let Some(peer) = self.peers.get_mut(&generation) {
             let version = peer.version.unwrap_or_default();
             let bytes = codec::session_refusal_for(version, reason)
@@ -14098,27 +14164,6 @@ impl Runtime<'_> {
                                 "details": {"charged": charged, "wrong_qos": 1},
                             }),
                         )
-                        .map_err(event_failure)?;
-                }
-                if let InboundPacket::Publish { qos, payload, .. } = &packet
-                    && let Some(limit) = self.limits.settings.message_size_limit
-                    && payload.len() as u64 > u64::from(limit)
-                {
-                    // The owner refuses it for its size (`publish_refusal`).
-                    // A client of MQTT 3.1.1 is not told: the journal is.
-                    self.events
-                        .counted(&self.local_tallies)
-                        .emit_with("publish_refused", || {
-                            json!({
-                                "connection": generation.get().to_string(),
-                                "details": {
-                                    "cause": "message_size_limit",
-                                    "qos": qos.to_wire(),
-                                    "payload_bytes": payload.len().to_string(),
-                                    "limit_bytes": limit.to_string(),
-                                },
-                            })
-                        })
                         .map_err(event_failure)?;
                 }
                 if let InboundPacket::Publish {

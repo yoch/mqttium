@@ -146,6 +146,9 @@ fn a_long_client_id_in_a_queue_record_does_not_end_the_run() {
     let mut broker = start_broker(&dir, "persistence false\nmax_queued_messages 1\n");
     let id = "\"".repeat(1_024);
     let mut subscriber = connect(broker.addr, id.as_bytes(), false);
+    let record = broker.record("connect_validated", 1);
+    assert_eq!(record["details"]["shortened"], "client", "{record}");
+    assert_eq!(record["details"]["client"], id[..256], "{record}");
     let mut body = vec![0, 1];
     field(b"t", &mut body);
     body.push(1);

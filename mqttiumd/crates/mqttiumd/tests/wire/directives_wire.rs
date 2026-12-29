@@ -274,7 +274,7 @@ fn a_message_over_the_size_limit_is_answered_and_dropped_and_its_client_stays() 
         .collect();
     let one = |qos: u8| {
         serde_json::json!({
-            "cause": "message_size_limit", "qos": qos,
+            "cause": "message_size_limit", "qos": qos, "topic": "s/t",
             "payload_bytes": "51", "limit_bytes": "50",
         })
     };
@@ -385,4 +385,53 @@ fn the_ready_record_states_the_configured_budgets() {
     assert_eq!(ready["details"]["write_ms"], 11_000, "{ready}");
     drop(broker);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A message on a topic that the access rules keep from its client reaches
+/// nobody and nothing tells an MQTT 3.1.1 client: the journal counts it, and at
+/// `audit` names its topic.
+#[test]
+fn a_message_the_access_rules_refuse_is_in_the_journal() {
+    for level in ["ops", "audit"] {
+        let dir = temp_dir(&format!("access-refused-{level}"));
+        std::fs::write(dir.join("acl"), "topic read s/t\n").unwrap();
+        let extra = format!("acl_file acl\nmqttiumd_event_level {level}\n");
+        let broker = start_broker(&dir, &extra);
+        for version in [4, 5] {
+            let (mut client, _) = connect(broker.addr, b"sensor", version);
+            let sent = [0, 1, 2].map(|qos| sized_publish(version, qos, qos + 1, 5));
+            client.write_all(&sent.concat()).unwrap();
+            assert_eq!(read_packet(&mut client).unwrap().0, 0x40);
+            assert_eq!(read_packet(&mut client).unwrap().0, 0x50);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let (rows, counted) = loop {
+            let journal = crate::journal::journal_file_text(dir.join("events.jsonl"));
+            let rows: Vec<serde_json::Value> = journal
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let counted: u32 = (rows.iter())
+                .filter_map(|row| row["details"]["counts"]["publish_refused"].as_str())
+                .map(|count| count.parse::<u32>().unwrap())
+                .sum();
+            let written = |row: &&serde_json::Value| row["kind"] == "publish_refused";
+            let written: Vec<_> = (rows.iter().filter(written))
+                .map(|row| row["details"].clone())
+                .collect();
+            if counted as usize + written.len() >= 6 {
+                break (written, counted);
+            }
+            assert!(std::time::Instant::now() < deadline, "{level}: {journal}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if level == "ops" {
+            assert_eq!((rows.len(), counted), (0, 6));
+        } else {
+            let one = |qos: u8| serde_json::json!({"cause": "not_authorized", "qos": qos, "topic": "s/t"});
+            assert_eq!(rows, [one(0), one(1), one(2), one(0), one(1), one(2)]);
+        }
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

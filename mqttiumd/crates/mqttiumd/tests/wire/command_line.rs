@@ -57,6 +57,10 @@ fn the_options_that_start_nothing() {
             ok && out.starts_with("usage: mqttiumd") && err.is_empty(),
             "{out}{err}"
         );
+        assert!(
+            out.contains("default 19% of the memory; 25% of the file system"),
+            "{out}"
+        );
     }
     let (ok, out, _) = said(&["--version"]);
     assert!(

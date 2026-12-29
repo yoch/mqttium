@@ -819,6 +819,16 @@ pub enum PublishRefusal {
     OverSizeLimit,
 }
 
+/// A PUBLISH refused before any admission, for whoever tells of it.
+#[derive(Clone, Debug)]
+pub struct RefusedPublish {
+    pub connection: ConnectionGeneration,
+    pub qos: Qos,
+    pub topic: SharedBytes,
+    pub payload_bytes: usize,
+    pub refusal: PublishRefusal,
+}
+
 impl PublishRefusal {
     const fn puback(self) -> PubackReason {
         match self {
@@ -931,13 +941,27 @@ impl Owner {
         reason: PublishRefusal,
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
-        let InboundPacket::Publish { qos, packet_id, .. } = packet else {
+        let InboundPacket::Publish {
+            qos,
+            packet_id,
+            topic,
+            payload,
+            ..
+        } = packet
+        else {
             return Err(IMPOSSIBLE);
         };
-        let Some(packet_id) = *packet_id else {
-            return Ok(Change::Nothing);
-        };
         let (generation, order) = publish_origin;
+        let refused = Change::Refused(RefusedPublish {
+            connection: generation,
+            qos: *qos,
+            topic: topic.clone(),
+            payload_bytes: payload.len(),
+            refusal: reason,
+        });
+        let Some(packet_id) = *packet_id else {
+            return Ok(refused);
+        };
         let id = self.sessions.as_slice()[session].id;
         if self.answer_owed_before(id, order) {
             return Err(Stop::Need(CapacityNeed {
@@ -962,7 +986,7 @@ impl Owner {
             generation,
         };
         draft.publish_frame(connection, frame, Some(order))?;
-        Ok(Change::Nothing)
+        Ok(refused)
     }
 
     /// Whether a publication `session` sent on its connection before

@@ -309,7 +309,8 @@ fn connect(version: Version, expiry: SessionExpiry, max: bool, flags: bool) -> C
 fn life(events: &Events, generation: ConnectionGeneration, connect: &Connect) {
     let by = op(1, 2, 3, generation.get());
     let session = SessionId::new(generation.get());
-    lifecycle::connection_opened(events, generation, 87_040).unwrap();
+    let peer = "127.0.0.1:50000".parse().ok();
+    lifecycle::connection_opened(events, generation, peer, 87_040).unwrap();
     lifecycle::connect_validated(events, generation, connect).unwrap();
     lifecycle::session_changed(
         events,

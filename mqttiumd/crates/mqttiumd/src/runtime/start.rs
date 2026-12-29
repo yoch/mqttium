@@ -225,6 +225,42 @@ fn check_written_paths(config: &Config, store_on_disk: bool) -> Result<(), Failu
     Ok(())
 }
 
+/// Refuses the start when the folder of the store or of the journal is
+/// missing, or when the account may not write there or in the file: the
+/// operator needs the path. A device in the
+/// place of the journal needs no folder.
+fn check_writable(config: &Config, store_on_disk: bool) -> Result<(), Failure> {
+    use nix::unistd::{AccessFlags, access};
+    let store = store_on_disk.then_some(("the store", &config.db));
+    let journal = config.events.as_ref().map(|path| ("the journal", path));
+    for (what, path) in store.into_iter().chain(journal) {
+        if path.exists() && !path.is_file() {
+            continue;
+        }
+        let folder = path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty());
+        let folder = folder.unwrap_or(std::path::Path::new("."));
+        let refused = access(folder, AccessFlags::W_OK | AccessFlags::X_OK).and_then(|()| {
+            access(path, AccessFlags::W_OK).or_else(|error| match error {
+                nix::errno::Errno::ENOENT => Ok(()),
+                error => Err(error),
+            })
+        });
+        if let Err(error) = refused {
+            let (path, error) = (path.display(), std::io::Error::from(error));
+            crate::console::err(format_args!(
+                "mqttiumd: {what} {path} cannot be written: {error}"
+            ));
+            return Err(Failure {
+                names: vec![("path", path.to_string()), ("error", error.to_string())],
+                ..Failure::plain("file_not_writable")
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Prepares the process right after the configuration is read and before
 /// anything is opened: started as root, the broker drops to `user` (by
 /// default `mosquitto`) in the fixed order of `privileges`; otherwise
@@ -643,6 +679,7 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
     let _routed = install_signals(&cancel, &asked, &reload.requests())?;
     let disk_db_active = config.stores_on_disk();
     check_written_paths(&config, disk_db_active)?;
+    check_writable(&config, disk_db_active)?;
     // The store's existing files are made 0600 again, as the user the run
     // runs as and before the store is opened; the start-up report and the
     // journal name each file changed, or warn of one it could not change.
@@ -681,7 +718,10 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
         timestamps: config.settings.log_timestamp,
     };
     let events = Events::start(&journal, config.event_level)
-        .map_err(event_failure)?
+        .map_err(|error| Failure {
+            names: vec![("error", error.to_string())],
+            ..event_failure(error)
+        })?
         .with_connection_messages(limits.settings.connection_messages);
     let _journal = events.until_the_end();
     // The start-up report's warnings, in the journal as well.

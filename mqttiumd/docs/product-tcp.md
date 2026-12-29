@@ -258,8 +258,10 @@ connected. MQTT 5 answers 0x97; MQTT 3.1.1 answers the plain acknowledgement,
 as for a message that the access rules refuse, since a client that is closed
 instead sends the message again each time it comes back. The journal counts
 them as `publish_refused` in its `counters` record; with `--event-level audit`
-each one has its own record, with the connection, `cause`, `qos`,
-`payload_bytes` and `limit_bytes`.
+each one has its own record, with the connection, `cause`, `qos`, `topic`,
+`payload_bytes` and `limit_bytes`. A message that the access rules refuse is
+counted and recorded there too, at every QoS, with `cause` `not_authorized` and
+without the two sizes.
 
 The journal says when the store begins to refuse messages for want of room, and
 when it has room again, not each refusal. The first message or Will that a limit
@@ -539,7 +541,8 @@ for 60 seconds, neither pages checked, a row read, a record of the log
 replayed nor a part of a new image synced, the start is refused with `startup_deadline`. The time a store
 takes to open grows with what it holds, up to its limits, and is not bounded.
 A stop asked for meanwhile is heard at the next step: the start ends with
-`startup_cancelled`, and no epoch is opened after it. Each later step of the start-up that
+`startup_cancelled` and the process with status 0, since it was told to, and no
+epoch is opened after it. Each later step of the start-up that
 waits for the store (a recovery page, the queued counts, the collection of closed
 receipts, the registration of the run's receipts, the access policy's
 reconciliation) has the same bound from its own
@@ -555,7 +558,9 @@ before the journal is open (an unreadable configuration, a journal file
 that cannot be opened) cannot be journalled and is printed only. The
 run's own result survives the writer's shutdown: the first refusal's code
 is the one the run returns and the process prints (`mqttiumd refused: ...`)
-before it exits with status 2.
+before it exits with status 2, or 78 when
+[the same start would be refused again](migration-from-mosquitto.md#refusals-to-start),
+unless it was asked to stop while it started.
 The writer is then waited for as in any stop (below, "Stopping the
 broker"). One given up is journalled after the refusal as
 `shutdown_incomplete` (`writer_deadline`, outcome unknown), and no `stopped`
@@ -2174,8 +2179,9 @@ the record is then written shortened, never refused. Each of its texts longer
 than 256 characters is cut to its first 256, and `details.shortened` names
 the members that were cut, separated by commas
 (`"details":{"dropped":3,"shortened":"client_id",...}`); `*` stands for all of
-them, where only the record's own members are left. A topic is cut to that
-length and named in the same way in every record. A record without
+them, where only the record's own members are left. A topic, and the client and
+the user that a CONNECT names, are cut to that length and named in the same way
+in every record. A record without
 `shortened` carries every text whole: a reader that matches a ClientID or a
 path looks for the member before it compares. A `counters` summary too long
 for one line is written as several records, each count in one of them.

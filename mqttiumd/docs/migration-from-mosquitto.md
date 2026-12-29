@@ -186,10 +186,14 @@ behind it. Each refusal is quoted under [refusals to start](#refusals-to-start).
 
 A refusal prints its message on standard error, without the command line's
 usage text (that follows only an error of the command line itself). It exits
-with status 78 when the configuration file or the command line is wrong: the
-same start would be refused again. It exits with status 2 for the rest, such as
-an address that is not there yet or a store that another process holds: a later
-start may succeed.
+with status 78 when the same start would be refused again: the command line, the
+configuration file or a file that it names is wrong (a certificate or a key that
+is not one, a key that is not that of the certificate), the account may not bind
+the port, or the store has another format, another security policy or more than a
+limit of the configuration. It exits with status 2 for the rest, since a later
+start may succeed: an address that is in use or not there yet, a certificate, a
+key or a folder that is missing or closed to the account (it may be issued or
+mounted later), a store that another process holds, or a full disk.
 
 A refused directive is printed as
 `mqttiumd: configuration refused: FILE:LINE: \`DIRECTIVE\`: REASON`, several
@@ -252,9 +256,10 @@ Refusals after the file is read print `mqttiumd: MESSAGE`, then
 | `pid_file` | `pid_file PATH cannot be written: ERROR` | `pid_file_refused` |
 | `pid_file` naming a file the broker manages | `pid_file PATH is WHAT PATH: name another path`, WHAT one of `the store`, `a file of the store`, `the journal`, `the journal's previous segment`, `the password file`, `the access file`, `the Mosquitto database` | `pid_file_refused` |
 | The journal naming a file it may not replace | `the journal PATH is WHAT PATH: name another path` (WHAT as above) | `events_db_path_collision` |
+| The folder of the store or of the journal is missing, or the account may not write there | `the store PATH cannot be written: ERROR`, `the journal PATH cannot be written: ERROR` | `file_not_writable`, with `path` and `error` |
 | The store naming a file it may not replace | `the store PATH is WHAT PATH: name another path` (or `a file of the store PATH …`) | `store_path_collision` |
 | A port under 1024 without the capability | `listener ADDRESS: port P needs CAP_NET_BIND_SERVICE: the broker opens its listeners after dropping root` | `listen_port_needs_cap_net_bind_service` |
-| The journal cannot be opened: the folder of `persistence_location` or of `log_dest file` does not exist (the broker makes none), its account may not write there, or another broker uses the same store | None | `events_unavailable` |
+| The journal cannot be opened for another reason, most often because another broker uses the same store | None | `events_unavailable`, with `error` |
 | A host name that does not resolve | ``listener P: the host name `HOST` does not resolve`` | `listen_host_unresolved` |
 | A `certfile`, `keyfile`, `cafile` or `mqttiumd_identities` that cannot be used | None: the code has the directive and its file beside it | `security_file_unavailable`, `invalid_certificate_file`, `invalid_private_key`, `server_certificate_key_mismatch` (the key is not that of the certificate), `server_certificate_chain_or_time` (client certificates required: the server's certificate does not come from `cafile`, or is out of its dates), and others |
 

@@ -435,3 +435,47 @@ fn configure(dir: &std::path::Path, conf: &str) {
     )
     .unwrap();
 }
+
+/// The records of a connection name its address, and those of its CONNECT its
+/// client and its user, served, refused or answered busy; no password is in the
+/// journal.
+#[test]
+fn the_records_of_a_connection_say_who_it_is() {
+    let broker = start_broker(CONF, &[alice_line(1_000), costly_line(LONG)]);
+    let mut clients = Vec::new();
+    for (user, answer) in [("alice", ACCEPTED), ("mallory", Some(0x87))] {
+        let long = format!("{user}-{}", "c".repeat(40));
+        let mut client = broker.connect(V5, address(3), &long, user);
+        assert_eq!(code(&mut client), answer, "{user}");
+        clients.push((client, long));
+    }
+    let from = |n: usize| clients[n].0.local_addr().unwrap().to_string();
+    let opened = broker.all("connection_opened", 2);
+    assert_eq!(opened[0]["details"]["address"], from(0), "{opened:?}");
+    assert_eq!(opened[1]["details"]["address"], from(1), "{opened:?}");
+    let served = &broker.recorded("connect_validated")["details"];
+    assert_eq!(served["client"], clients[0].1, "{served}");
+    assert_eq!(served["user"], "alice", "{served}");
+    let refused = &broker.recorded("credentials_refused")["details"];
+    assert_eq!(
+        *refused,
+        serde_json::json!({
+            "address": from(1), "client": clients[1].1, "reason": 0x87,
+            "stage": "credentials", "user": "mallory",
+        })
+    );
+
+    let _held = broker.hold(|_| address(0), 8);
+    let (flood, _) = broker.until_busy(|_| address(0));
+    let busy = &broker.recorded("connect_busy")["details"];
+    let from: Vec<_> = flood
+        .iter()
+        .map(|client| client.local_addr().unwrap().to_string())
+        .collect();
+    let n = from.iter().position(|from| busy["address"] == **from);
+    let n = n.unwrap_or_else(|| panic!("{busy} of none of {from:?}"));
+    assert_eq!(busy["client"], format!("fill-{n}"), "{busy}");
+    assert_eq!(busy["user"], "alice", "{busy}");
+    let journal = journal::journal_file_text(broker.dir().join("events.jsonl"));
+    assert!(!journal.contains("alice-pw"));
+}

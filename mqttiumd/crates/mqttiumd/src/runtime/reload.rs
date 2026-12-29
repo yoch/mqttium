@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 
+use crate::events::lifecycle::Named;
 use mqttiumd_contract::access::SharedAccess;
 use mqttiumd_contract::capacity::BoundedVec;
 use mqttiumd_contract::effects::Input;
@@ -357,16 +358,16 @@ impl Runtime<'_> {
     /// The reload of `generation` read no usable file: the configuration in
     /// force stays whole.
     fn reload_failed(&mut self, generation: u64, errors: &[String]) -> Result<(), Failure> {
+        let mut details = json!({
+            "generation": generation,
+            "errors": errors.len(),
+            "effect": "the configuration in force is kept whole: nothing of the new file applies, a removed user included, until it is corrected and read again, or the broker restarted",
+        });
+        if let Some(first) = errors.first() {
+            crate::events::insert_text(&mut details, "first", first);
+        }
         self.events
-            .emit(
-                "policy_reload_failed",
-                json!({"details": {
-                    "generation": generation,
-                    "errors": errors.len().max(1),
-                    "first": errors.first(),
-                    "effect": "the configuration in force is kept whole: nothing of the new file applies, a removed user included, until it is corrected and read again, or the broker restarted",
-                }}),
-            )
+            .emit("policy_reload_failed", json!({"details": details}))
             .map_err(event_failure)
     }
 
@@ -455,6 +456,7 @@ impl Runtime<'_> {
                 }
                 self.connect_refusal(
                     *generation,
+                    &Named::of(&connect),
                     "policy_reload",
                     crate::auth::gate::REFUSAL,
                     connect.max_packet_size as usize,
@@ -1160,7 +1162,7 @@ impl FileToRead {
     pub(super) fn read(&self) -> FileRead {
         let one = |error| vec![error];
         let (report, parsed) = crate::config::check_file(&self.path).map_err(one)?;
-        let mut parsed = parsed.ok_or(report.errors)?;
+        let mut parsed = parsed.ok_or_else(|| report.refusals())?;
         completed(&mut parsed, &self.ports);
         let parsed = for_running(&self.running, &self.runs, parsed).map_err(one)?;
         Ok(Box::new(Accepted {

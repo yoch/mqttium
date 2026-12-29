@@ -82,7 +82,7 @@ fn take(
     version: codec::Version,
     (generation, socket): (ConnectionGeneration, TcpStream),
 ) -> (ConnectionGeneration, TcpStream) {
-    runtime.peers.get_mut(&generation).unwrap().source = Some(source);
+    runtime.peers.get_mut(&generation).unwrap().source = Some((source, 0).into());
     runtime
         .wait_for_credentials(generation, alice(client.as_bytes(), version))
         .unwrap();
@@ -398,7 +398,7 @@ fn a_connect_without_the_time_for_its_check_is_answered_busy_before_its_deadline
             sample * samples / 4,
         );
         let (late, mut late_client) = accepted_peer(runtime);
-        runtime.peers.get_mut(&late).unwrap().source = Some(A);
+        runtime.peers.get_mut(&late).unwrap().source = Some((A, 0).into());
         let mut connect = alice(b"late", codec::Version::V5);
         connect.credentials.user_name = Some("dave".into());
         runtime.wait_for_credentials(late, connect).unwrap();
@@ -486,7 +486,7 @@ fn a_connect_that_waits_is_checked_once_under_the_table_a_reload_installed() {
         per_source(runtime, 1);
         let (old, mut old_client) = taken(runtime, A, "old-password", codec::Version::V5);
         let (new, mut new_client) = peer(runtime);
-        runtime.peers.get_mut(&new).unwrap().source = Some(A);
+        runtime.peers.get_mut(&new).unwrap().source = Some((A, 0).into());
         let mut connect = alice(b"new-password", codec::Version::V5);
         connect.credentials.password = Some(zeroize::Zeroizing::new(b"alice-new".to_vec()).into());
         runtime.wait_for_credentials(new, connect).unwrap();
