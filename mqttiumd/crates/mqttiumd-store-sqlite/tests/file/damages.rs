@@ -243,7 +243,8 @@ fn an_invalid_route_never_panics_or_claims_an_allocation_failure() {
         "x''",
         "x'62616400'",
         "x'ff'",
-        "'$share/group/a'",
+        "'$share/group'",
+        "'$share//a'",
     ] {
         let damage = format!("UPDATE routes SET topic=CAST({filter} AS BLOB)");
         refused(&state, &damage, ReadError::InvalidData);
@@ -363,7 +364,8 @@ fn a_damaged_will_is_refused() {
         &[
             "UPDATE wills SET retain=2",
             "UPDATE wills SET properties=x'ff'",
-            "UPDATE wills SET due=NULL",
+            // The Will of a connection, and its session has none.
+            "UPDATE sessions SET detached_by=opened_by WHERE opened_by IS NOT NULL",
             "UPDATE wills SET id=CAST(substr(id,1,24) || zeroblob(8) AS BLOB)",
             "UPDATE wills SET client_id=CAST('other-client' AS BLOB)",
             "UPDATE sessions SET opened_by=NULL WHERE opened_by IS NOT NULL",
