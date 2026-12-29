@@ -7,7 +7,7 @@ export RUSTUP_HOME ?= $(HOME)/.rustup
 	dh $@
 
 override_dh_auto_build:
-	cargo build --release --locked --target-dir target -p mqttiumd --bin mqttiumd
+	cargo build --profile dist --locked --target-dir target -p mqttiumd --bin mqttiumd
 	python3 debian/third-party-licences.py > target/third-party-licences.txt
 
 # The tests are played by the project's own workflow.
