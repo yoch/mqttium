@@ -272,7 +272,7 @@ fn a_lost_connection_ends_its_answers_and_leaves_the_rest() {
             ],
             "{way}"
         );
-        assert_eq!(owner.leases.held(), owner.slots.len(), "{way}");
+        assert_eq!(owner.slots.leases.held(), owner.slots.len(), "{way}");
     }
 }
 
@@ -381,7 +381,7 @@ fn a_session_replaced_under_another_connection_keeps_none_of_its_answers() {
     assert_eq!(states(&owner), [(7, "PUBACK")], "that of the other one");
     let _ = applied(&mut owner, closed(opened));
     assert_eq!(states(&owner), []);
-    assert_eq!(owner.leases.held(), 0);
+    assert_eq!(owner.slots.leases.held(), 0);
 }
 
 /// The connection a session is bound to again, and the move of a session to
@@ -438,7 +438,10 @@ fn a_fault_leaves_the_exchanges_not_reached_and_the_binding() {
             let _ = applied(&mut owner, at_least_once(raw, u64::from(raw), false));
         }
         let lease = owner.slots[1].lease;
-        assert_eq!(owner.leases.release(lease), Ok(ReleaseOutcome::Released));
+        assert_eq!(
+            owner.slots.leases.release(lease),
+            Ok(ReleaseOutcome::Released)
+        );
         let outcome = owner.step_checked(input, WHOLE);
         assert_eq!(outcome, StepOutcome::Fatal(CoreFault::StalePlan));
         assert_eq!(states(&owner), [(8, "PUBACK"), (9, "PUBACK")]);
@@ -508,7 +511,7 @@ fn a_release_made_again_answers_the_last_connection_that_asked() {
         let expected = [(NEXT, AckReason::Success)];
         assert_eq!(answers, expected[..usize::from(asked)]);
         assert_eq!(states(&owner), []);
-        assert_eq!(owner.leases.held(), 0);
+        assert_eq!(owner.slots.leases.held(), 0);
     }
 }
 
@@ -530,7 +533,7 @@ fn a_release_that_waits_for_its_retry_goes_with_its_session() {
     let _ = said(&mut owner, &end, ended());
     assert_eq!(owner.held_session(SESSION), None);
     assert_eq!(states(&owner), []);
-    assert_eq!(owner.leases.held(), 0);
+    assert_eq!(owner.slots.leases.held(), 0);
     let reply = StoreReply::Outcome(FENCED);
     let late = Input::StoreResult {
         effect,

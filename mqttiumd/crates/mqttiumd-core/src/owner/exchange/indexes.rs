@@ -111,21 +111,6 @@ impl Owner {
     }
 }
 
-/// `owner.leases`, in a test: the table is a field of the exchanges.
-impl core::ops::Deref for Owner {
-    type Target = Exchanges;
-
-    fn deref(&self) -> &Exchanges {
-        &self.slots
-    }
-}
-
-impl core::ops::DerefMut for Owner {
-    fn deref_mut(&mut self) -> &mut Exchanges {
-        &mut self.slots
-    }
-}
-
 /// What a test sees of the table, besides what the owner does.
 impl Exchanges {
     pub(in crate::owner) fn is_empty(&self) -> bool {

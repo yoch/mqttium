@@ -737,14 +737,7 @@ impl Owner {
             }
         } else {
             let effect = draft.publish_frame(publisher, frame, Some(ingress_order))?;
-            if *qos == Qos::AtLeastOnce {
-                SlotState::AckPending {
-                    effect,
-                    connection: publisher,
-                }
-            } else {
-                SlotState::AwaitPubrel
-            }
+            (Next::after(&frame, Some((effect, publisher))).state()).ok_or(IMPOSSIBLE)?
         };
         let message = LiveMessage {
             access_revision: self.access_revision(),

@@ -782,7 +782,14 @@ fn a_committed_message_that_waits_counts_once() {
         (world, two)
     };
     // Both leases, each of the heading of a message and its payload.
-    let leases = first_two(1 << 20).0.owner.leases.account().used().bytes;
+    let leases = first_two(1 << 20)
+        .0
+        .owner
+        .slots
+        .leases
+        .account()
+        .used()
+        .bytes;
     let heading = (leases.get() - 11) / 2;
     let second = 2 * (pubsub::RECEIVER_BYTES + heading) + 6;
     let room = heading + 5 + second + 2 * weight(1);

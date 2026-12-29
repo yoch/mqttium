@@ -1,18 +1,24 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 3cef313a0..ad95012e6 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -5764,9 +5764,11 @@ impl Owner {
-                             });
-                         }
-                         self.plan_answer(slot, frame, draft)?;
--                        Ok(Change::End {
-+                        // MUTANT MQTT-4.3.3-9: the refused exchange is kept, so the
-+                        // next PUBLISH with its identifier is taken for its copy.
-+                        Ok(Change::Committed {
-                             slot: index,
--                            finished,
-+                            admission: finished,
-                         })
-                     }
+@@ -4973,7 +4973,19 @@
+                     }),
+                     // Nothing was admitted, and the client is told, as the
+                     // protocol says.
+-                    Some(frame) => self.plan_first_answer(index, finished, frame, draft),
++                    // MUTANT MQTT-4.3.3-9: the refused exchange is kept, so the
++                    // next PUBLISH with its identifier is taken for its copy.
++                    Some(frame) => match self.plan_first_answer(index, finished, frame, draft)? {
++                        Change::End { slot, finished }
++                            if matches!(frame, OutboundFrame::Pubrec { .. }) =>
++                        {
++                            Ok(Change::Committed {
++                                slot,
++                                admission: finished,
++                            })
++                        }
++                        change => Ok(change),
++                    },
                  }
+             }
+             crate::durable_ack::ResultDecision::Await { phase } => Ok(Change::Await {

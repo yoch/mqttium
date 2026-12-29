@@ -66,7 +66,24 @@ pub(super) struct Released {
     pub(super) next: Next,
 }
 
-/// What an exchange becomes when its held answer leaves.
+impl Released {
+    /// Whether it is applied before the change it is planned beside, `ended`
+    /// being the exchange that this change ends as `Event::Ended`.
+    ///
+    /// A row keeps its index until it ends, and an answer is let go in view of
+    /// the change: it comes after it. The copy of a message, for one, may let go
+    /// the answer to that very message, which has no copy any more once it left.
+    ///
+    /// Only when both end an exchange, the larger index goes first. No row
+    /// needs it. It decides which place the next exchange takes, that of the
+    /// smaller index, and which of the two operations the ring of the finished
+    /// ones keeps longer.
+    pub(super) fn first(&self, ended: Option<usize>) -> bool {
+        self.next == Next::End && ended.is_some_and(|ended| self.slot > ended)
+    }
+}
+
+/// What an exchange becomes when its first answer, or its held one, leaves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Next {
     /// A PUBACK waits for its write receipt.
@@ -76,15 +93,100 @@ pub(super) enum Next {
     },
     /// A PUBREC that accepts: the exchange awaits its PUBREL.
     AwaitPubrel,
-    /// A PUBREC that refuses: the exchange is over.
+    /// A PUBREC that refuses, or an answer that nobody gets: the exchange is
+    /// over.
     End,
+}
+
+impl Next {
+    /// What `frame` makes of the exchange it answers. `sent` is its effect, and
+    /// where it goes; `None` if the client has left the connection it is for.
+    #[inline]
+    pub(super) const fn after(
+        frame: &OutboundFrame,
+        sent: Option<(EffectId, ConnectionKey)>,
+    ) -> Self {
+        match (frame, sent) {
+            // Sent or not: a client that did not get it asks for it again.
+            (
+                OutboundFrame::Pubrec {
+                    reason: AckReason::Success,
+                    ..
+                },
+                _,
+            ) => Self::AwaitPubrel,
+            (OutboundFrame::Puback { .. }, Some((effect, connection))) => {
+                Self::Ack { effect, connection }
+            }
+            _ => Self::End,
+        }
+    }
+
+    /// The state it names, unless the exchange is over.
+    #[inline]
+    pub(super) const fn state(self) -> Option<SlotState> {
+        match self {
+            Self::Ack { effect, connection } => Some(SlotState::AckPending { effect, connection }),
+            Self::AwaitPubrel => Some(SlotState::AwaitPubrel),
+            Self::End => None,
+        }
+    }
+}
+
+/// What a PUBLISH at QoS 1 or 2 is to the exchange that has its Packet
+/// Identifier.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum OnPublish {
+    /// Another message, for a new exchange beside this one, at QoS 1, which has
+    /// no row in the store and ends on its own.
+    Beside,
+    /// Another message. The store has one row for it and for this exchange, at
+    /// QoS 2, which ends first (`Owner::replaced_by`).
+    Blocked,
+    /// A copy, at another QoS or after the PUBREL.
+    ProtocolError,
+    /// A copy of a message that has no answer yet. The answer keeps its place in
+    /// the order of the connection, that of the first copy received there.
+    Copy { place: u64 },
+    /// A copy of a message that was answered: this PUBREC leaves again.
+    Again(OutboundFrame),
+    /// No Packet Identifier leads to such an exchange.
+    Impossible,
+}
+
+/// What a PUBREL is to the exchange that has its Packet Identifier.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum OnPubrel {
+    /// Its client has no PUBREC of this exchange, on this connection or before.
+    Unknown,
+    /// The exchange is at QoS 1, or its PUBREC never left.
+    ProtocolError,
+    /// The release is owed. `clear_held`: the PUBREC that waits to leave again
+    /// goes with it.
+    Release { clear_held: bool },
+    /// The release is owed already, and its PUBCOMP goes to this PUBREL.
+    Again,
+    /// A copy, on the same connection.
+    Absorbed,
+    /// No Packet Identifier leads to such an exchange.
+    Impossible,
+}
+
+/// A held answer whose turn has come.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Due {
+    pub(super) slot: usize,
+    pub(super) frame: OutboundFrame,
+    /// The reception of the latest copy, not that of the first, which gives the
+    /// place.
+    pub(super) serial: Option<u64>,
 }
 
 /// What happens to an exchange.
 #[derive(Debug)]
 pub(super) enum Event {
     /// Another message takes its Packet Identifier, at QoS 1: its client has
-    /// forgotten it (`Owner::belongs_to`), and its command goes on, for its
+    /// forgotten it (`Slot::owns`), and its command goes on, for its
     /// receivers.
     Replaced,
     /// Its PUBLISH came again, as this origin.
@@ -162,7 +264,7 @@ pub(super) struct Seen {
 
 /// One bounded inbound occurrence, using the shared admission path.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Slot {
+pub(super) struct Slot {
     pub(super) session: SessionId,
     pub(super) packet_id: InboundPacketId,
     pub(super) exchange: ExchangeId,
@@ -201,7 +303,7 @@ pub struct Slot {
     /// Unknown command knowledge remains here until its receipt is consumed.
     pub(super) retired: bool,
     /// What the message says, to tell a copy of it from another message under
-    /// the same Packet Identifier (`Owner::belongs_to`). At QoS 2 only.
+    /// the same Packet Identifier (`Slot::owns`). At QoS 2 only.
     pub(super) digest: Option<MessageDigest>,
     /// Another message has taken the Packet Identifier, at QoS 1: the exchange
     /// is in `slot_by_key` no more, and only waits for the answer of the store,
@@ -400,6 +502,93 @@ impl Slot {
         }
     }
 
+    /// Whether a PUBLISH, received on `connection`, belongs to this exchange,
+    /// which has its Packet Identifier, or is another message (record 0001).
+    ///
+    /// On the connection that carried the exchange it belongs to it, and the
+    /// state says what is done. On another one the client may have lost its
+    /// state, and counts its identifiers from the start again. The content tells
+    /// then, not DUP, which does not prove that an earlier copy was received
+    /// (MQTT 5.0, 3.3.1.1): taken for a copy, another message would be
+    /// acknowledged and lost.
+    ///
+    /// - At QoS 2 the same content is a copy: a message must not be delivered
+    ///   twice. The store keeps what tells it, for the runs that follow. An
+    ///   exchange that does not know what its message says takes any other for a
+    ///   copy. Once it ends, there is no copy any more (MQTT-4.3.3-6).
+    /// - At QoS 1 nothing is a copy: a message delivered twice is allowed.
+    fn owns(
+        &self,
+        connection: ConnectionGeneration,
+        qos: Qos,
+        says: impl FnOnce() -> MessageDigest,
+    ) -> bool {
+        self.carried_by(connection)
+            || (qos == Qos::ExactlyOnce
+                && self.qos == qos
+                && !self.ends()
+                && self.digest.is_none_or(|digest| digest == says()))
+    }
+
+    /// What a PUBLISH at `qos`, received at `order` on `connection` under the
+    /// Packet Identifier of this exchange, is to it. `says`: its content.
+    #[inline]
+    pub(super) fn on_publish(
+        &self,
+        (connection, order): (ConnectionGeneration, u64),
+        qos: Qos,
+        says: impl FnOnce() -> MessageDigest,
+    ) -> OnPublish {
+        use crate::durable_ack::{DuplicatePublishDecision, on_duplicate_publish};
+        if !self.owns(connection, qos, says) {
+            return if self.qos == Qos::ExactlyOnce {
+                OnPublish::Blocked
+            } else {
+                OnPublish::Beside
+            };
+        }
+        if self.qos != qos {
+            return OnPublish::ProtocolError;
+        }
+        match on_duplicate_publish(self.inbound_stage(), self.packet_id) {
+            DuplicatePublishDecision::Absorb => OnPublish::Copy {
+                place: order::place(connection, self.place_origin).unwrap_or(order),
+            },
+            DuplicatePublishDecision::Resend(frame) => OnPublish::Again(frame),
+            // After its PUBREL a client may only resend PUBREL.
+            DuplicatePublishDecision::ProtocolError => OnPublish::ProtocolError,
+            DuplicatePublishDecision::Impossible => OnPublish::Impossible,
+        }
+    }
+
+    /// What a PUBREL, received on `connection` under the Packet Identifier of
+    /// this exchange, is to it.
+    ///
+    /// On another connection, the exchange of a message that is being stored is
+    /// not that of the PUBREL: its client has no PUBREC of it. The PUBREL ends
+    /// one that was refused since.
+    #[inline]
+    pub(super) fn on_pubrel(&self, connection: ConnectionGeneration) -> OnPubrel {
+        use crate::durable_ack::{PubrelDecision, on_pubrel};
+        let twice = self.qos == Qos::ExactlyOnce;
+        let carried = self.carried_by(connection);
+        let admitting = matches!(self.state, SlotState::AdmissionPending(..));
+        if !carried && (!twice || admitting) {
+            return OnPubrel::Unknown;
+        }
+        if !twice {
+            return OnPubrel::ProtocolError;
+        }
+        match on_pubrel(self.inbound_stage()) {
+            PubrelDecision::ProtocolError => OnPubrel::ProtocolError,
+            PubrelDecision::Release { clear_held } => OnPubrel::Release { clear_held },
+            // No second release, and no PUBCOMP before the commit.
+            PubrelDecision::AlreadyReleasing if carried => OnPubrel::Absorbed,
+            PubrelDecision::AlreadyReleasing => OnPubrel::Again,
+            PubrelDecision::Impossible => OnPubrel::Impossible,
+        }
+    }
+
     /// `event` happens to this exchange: the one place that changes a row. In a
     /// state where the event has no meaning, it is a fault and changes nothing.
     pub(super) fn on(&mut self, event: Event) -> Result<After, CoreFault> {
@@ -448,17 +637,10 @@ impl Slot {
                 self.state = SlotState::AnswerHeld { frame, resent };
                 return Ok(After::Lighter);
             }
-            Event::AnswerLeaves(Next::Ack { effect, connection }) if held && !twice => {
-                self.state = SlotState::AckPending { effect, connection };
-            }
-            Event::AnswerLeaves(Next::AwaitPubrel) if self.holds_acceptance() => {
-                self.state = SlotState::AwaitPubrel;
-            }
-            Event::AnswerLeaves(Next::End)
-                if held && twice && !self.holds_acceptance() && self.has_result() =>
-            {
-                return Ok(After::Ends);
-            }
+            Event::AnswerLeaves(next) if self.holds_answer_to(next) => match next.state() {
+                Some(state) => self.state = state,
+                None => return Ok(After::Ends),
+            },
             Event::StillUnknown {
                 phase,
                 resolution,
@@ -529,16 +711,25 @@ impl Slot {
 
     /// Whether a PUBREC that accepts the message waits for its turn.
     const fn holds_acceptance(&self) -> bool {
-        matches!(
-            self.state,
-            SlotState::AnswerHeld {
-                frame: OutboundFrame::Pubrec {
-                    reason: AckReason::Success,
-                    ..
-                },
-                ..
+        match &self.state {
+            SlotState::AnswerHeld { frame, .. } => {
+                matches!(Next::after(frame, None), Next::AwaitPubrel)
             }
-        )
+            _ => false,
+        }
+    }
+
+    /// Whether the held answer, if there is one, makes this exchange `next` when
+    /// it leaves.
+    fn holds_answer_to(&self, next: Next) -> bool {
+        let refused = !self.holds_acceptance();
+        let twice = self.qos == Qos::ExactlyOnce;
+        matches!(self.state, SlotState::AnswerHeld { .. })
+            && match next {
+                Next::Ack { .. } => !twice,
+                Next::AwaitPubrel => !refused,
+                Next::End => twice && refused && self.has_result(),
+            }
     }
 
     pub(super) fn in_flight(&self) -> Option<&InFlight> {
@@ -581,7 +772,7 @@ impl Ending {
 /// its index until it ends. Each index says what the rows say, and each row
 /// has one lease, given back when it ends: only the methods here write them.
 #[derive(Debug)]
-pub struct Exchanges {
+pub(super) struct Exchanges {
     rows: BoundedSlab<Slot>,
     #[cfg(not(test))]
     leases: LeaseTable,
@@ -796,6 +987,82 @@ impl Exchanges {
             || self.answer_rows(slot.session),
             current,
         )
+    }
+
+    /// What a PUBLISH is to the exchange that has its Packet Identifier, if one
+    /// has (`Slot::on_publish`).
+    #[inline]
+    pub(super) fn on_publish(
+        &self,
+        (session, packet_id): (SessionId, InboundPacketId),
+        origin: (ConnectionGeneration, u64),
+        qos: Qos,
+        says: impl FnOnce() -> MessageDigest,
+    ) -> Option<(usize, OnPublish)> {
+        let slot = self.find(session, packet_id)?;
+        Some((slot, self.rows[slot].on_publish(origin, qos, says)))
+    }
+
+    /// What a PUBREL is to the exchange that has its Packet Identifier, if one
+    /// has (`Slot::on_pubrel`).
+    #[inline]
+    pub(super) fn on_pubrel(
+        &self,
+        (session, packet_id): (SessionId, InboundPacketId),
+        connection: ConnectionGeneration,
+    ) -> Option<(usize, OnPubrel)> {
+        let slot = self.find(session, packet_id)?;
+        Some((slot, self.rows[slot].on_pubrel(connection)))
+    }
+
+    /// The exchange at QoS 2 that a new message on `connection` can end: it was
+    /// carried by an earlier connection, and waits for a PUBREL that its client
+    /// has forgotten. One that is still being stored is waited for.
+    pub(super) fn replaceable(
+        &self,
+        (session, packet_id): (SessionId, InboundPacketId),
+        connection: ConnectionGeneration,
+    ) -> Option<usize> {
+        self.find(session, packet_id).filter(|&slot| {
+            let held = &self.rows[slot];
+            held.state == SlotState::AwaitPubrel && !held.carried_by(connection)
+        })
+    }
+
+    /// The oldest held answer of `session`, whose connection is `current`, if
+    /// nothing precedes it any more. `seen`: as in `preceded`.
+    pub(super) fn next_held(
+        &self,
+        session: SessionId,
+        seen: Option<Seen>,
+        current: ConnectionGeneration,
+    ) -> Option<Due> {
+        let planned = |index| seen.filter(|seen| seen.slot == index);
+        let (order, slot, frame) = (self.of_session(session))
+            .filter_map(|(index, slot)| {
+                let SlotState::AnswerHeld { frame, .. } = slot.state else {
+                    return None;
+                };
+                let order = match planned(index) {
+                    // The transition answers it: it holds nothing to let go.
+                    Some(Seen { order: None, .. }) => return None,
+                    Some(seen) => seen.order,
+                    None => order::place(current, slot.place_origin),
+                };
+                Some((order, index, frame))
+            })
+            .min_by_key(|(order, index, _)| (*order, *index))?;
+        if order.is_some_and(|order| self.preceded(session, order, seen, || Some(current))) {
+            return None;
+        }
+        let serial = planned(slot)
+            .and_then(|seen| seen.serial)
+            .or_else(|| order::place(current, self.rows[slot].publish_origin));
+        Some(Due {
+            slot,
+            frame,
+            serial,
+        })
     }
 
     /// The finished `operation`, if an exchange keeps it: its admission, or its

@@ -1,16 +1,14 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -4168,6 +4168,13 @@ impl Owner {
-     ) -> Result<Change, Stop> {
-         if self.release_continuation == Some(continuation) {
+@@ -4609,7 +4609,10 @@
              let control = self.receipts.control_available();
+             // A requested release is submitted as a PUBREL with room would
+             // have been. Refused, this wake waits for what it lacks.
+-            if let Some((slot, refused)) = self.slots.release_due(control) {
 +            // MUTANT requested-before-fenced: a requested release is
 +            // served before a known fenced release awaiting its retry.
-+            if let Some(slot) = self.slots.next_requested() {
-+                let change = self.plan_release(slot, None, draft)?;
-+                self.plan_held_release(self.slots[slot].session, None, draft)?;
-+                return Ok(change);
-+            }
-             if control && let Some((slot, refused)) = self.slots.retries().next() {
-                 return self.plan_release(slot, Some(refused.clone()), draft);
-             }
++            let requested = (self.slots.requested() > 0).then_some(false);
++            if let Some((slot, refused)) = self.slots.release_due(requested.unwrap_or(control)) {
+                 let change = self.plan_release(slot, refused.cloned(), draft)?;
+                 if refused.is_none() {
+                     self.plan_held_release(self.slots[slot].session, None, draft)?;

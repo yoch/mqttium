@@ -1,12 +1,11 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 06e550580ee92f485393779cf85885fb076c5bfb..f2aa8e1423776cbdcfbcb27dc1b1de7cb93ac6e1 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -5062,7 +5062,19 @@ impl Owner {
-                         }
+@@ -4926,7 +4926,17 @@
+                         self.plan_first_answer(index, finished, frame, draft)?
                      }
-                     Some(frame) => {
--                        self.plan_answer(slot, frame, draft)?;
+                     frame => {
+-                        if let Some(frame) = frame {
 +                        // MUTANT MQTT-4.3.3-13: suppress PUBCOMP only when this
 +                        // exchange's message expiry has actually passed.
 +                        let expired = slot.expiry.is_some_and(|e| {
@@ -17,13 +16,11 @@ index 06e550580ee92f485393779cf85885fb076c5bfb..f2aa8e1423776cbdcfbcb27dc1b1de7c
 +                                )
 +                            })
 +                        });
-+                        if !expired {
-+                            self.plan_answer(slot, frame, draft)?;
-+                        }
++                        if let Some(frame) = frame.filter(|_| !expired) {
+                             self.plan_answer(slot, frame, draft)?;
+                         }
                          Change::End {
-                             slot: index,
-                             finished,
-@@ -5786,13 +5798,13 @@ impl Owner {
+@@ -5621,13 +5631,13 @@
                  self.slots.replaces(session, opening.packet_id)?;
                  let op = in_flight.operation;
                  let Some(Input::Packet {
@@ -39,7 +36,7 @@ index 06e550580ee92f485393779cf85885fb076c5bfb..f2aa8e1423776cbdcfbcb27dc1b1de7c
                  // Committed, it ends the older ones of its topic.
                  if opening.retain {
                      self.pubsub.retained.admitted_behind(&in_flight, &topic);
-@@ -5801,7 +5813,7 @@ impl Owner {
+@@ -5636,7 +5646,7 @@
                  }
                  // The plan checked the account and the table.
                  self.slots.open(cost, |lease| {

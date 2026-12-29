@@ -5,6 +5,10 @@ pub type Origin = Option<(ConnectionGeneration, u64)>;
 /// Slot index, whether unanswered, and the first reception on its connection.
 pub type Row = (usize, bool, Origin);
 
+/// The place of an answer in the order of `current`, the connection of its
+/// session, if the packet it answers came there. The answer to a message read
+/// from durable data, or that came on a connection since replaced, has none: it
+/// neither waits nor makes another wait.
 #[inline]
 #[must_use]
 pub fn place(current: ConnectionGeneration, origin: Origin) -> Option<u64> {

@@ -1944,7 +1944,7 @@ mod tests {
                 "wildcard_fanout_truncated"
             );
             assert!(owner.slots.is_empty());
-            assert_eq!(owner.leases.held(), 0);
+            assert_eq!(owner.slots.leases.held(), 0);
         }
     }
     fn subscription(

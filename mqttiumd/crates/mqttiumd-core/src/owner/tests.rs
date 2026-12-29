@@ -777,7 +777,7 @@ impl World {
                     in_flight: c.in_flight.clone(),
                 })
                 .collect(),
-            leases: owner.leases.snapshot(),
+            leases: owner.slots.leases.snapshot(),
             finished: owner.finished.iter().cloned().collect(),
             closed: owner.closed.iter().copied().collect(),
             waiting: self.held().pending().map(OwnedEffect::id).collect(),
@@ -1436,13 +1436,17 @@ fn a_recovered_exchange_awaits_its_pubrel_and_holds_one_lease() {
     let mut world = World::cold(EPOCH, CAPACITY);
     world.applied(page(&facts, true));
     assert_eq!(world.phase(7), Some(ExchangePhase::AwaitPubrel));
-    assert_eq!(world.owner.leases.held(), 2);
+    assert_eq!(world.owner.slots.leases.held(), 2);
     assert_eq!(
-        world.owner.leases.account().used(),
+        world.owner.slots.leases.account().used(),
         Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(2))
     );
     let leases: Vec<LeaseKey> = world.owner.slots.values().map(|s| s.lease).collect();
-    assert!(leases.iter().all(|lease| world.owner.leases.holds(*lease)));
+    assert!(
+        leases
+            .iter()
+            .all(|lease| world.owner.slots.leases.holds(*lease))
+    );
     assert_ne!(leases[0], leases[1]);
     // The table is full: a new exchange waits for one to end.
     assert_eq!(world.sent(connect(CONN, b"p1-producer")), ["EmitConnack"]);
@@ -1461,8 +1465,8 @@ fn a_recovered_exchange_awaits_its_pubrel_and_holds_one_lease() {
     // The recovered exchange ends through the one release function.
     let release = world.submit(pubrel(7));
     assert_eq!(world.sent(committed(&release)), ["EmitPubcomp"]);
-    assert_eq!(world.owner.leases.held(), 1);
-    assert!(!world.owner.leases.holds(leases[0]));
+    assert_eq!(world.owner.slots.leases.held(), 1);
+    assert!(!world.owner.slots.leases.holds(leases[0]));
     let _ = world.submit(publish(8));
 }
 
@@ -1857,7 +1861,7 @@ fn product_transport_close_unbinds_but_keeps_an_inflight_operation() {
     assert!(world.sent(transport_closed(CONN)).is_empty());
     assert_eq!(world.owner.connection_of(SessionId::new(PRODUCER)), None);
     assert_eq!(world.phase(7), Some(ExchangePhase::AdmissionPending));
-    assert_eq!(world.owner.leases.held(), 1);
+    assert_eq!(world.owner.slots.leases.held(), 1);
     assert!(world.sent(committed(&admission)).is_empty());
     assert_eq!(world.phase(7), Some(ExchangePhase::AwaitPubrel));
     assert_eq!(world.sent(connect(11, b"p1-producer")), ["EmitConnack"]);
@@ -2635,7 +2639,7 @@ const AWAIT: Option<ExchangePhase> = Some(ExchangePhase::AwaitPubrel);
 const RELEASING: Option<ExchangePhase> = Some(ExchangePhase::ReleasePending);
 
 fn used(world: &World) -> (u64, u64) {
-    let used = world.owner.leases.account().used();
+    let used = world.owner.slots.leases.account().used();
     (used.bytes.get(), used.slots.get())
 }
 
@@ -2781,7 +2785,7 @@ fn rule_inbound_qos2_admission_pending_committed_authorize() {
     // payload is committed and left this process: its bytes return
     // (record 0061).
     assert_eq!(used(&world), (0, 1));
-    assert_eq!(world.owner.leases.held(), 1);
+    assert_eq!(world.owner.slots.leases.held(), 1);
 }
 
 #[test]
@@ -2871,7 +2875,7 @@ fn rule_inbound_qos2_release_pending_committed_complete() {
     assert_eq!(world.phase(7), None);
     // The exchange gave its lease back.
     assert_eq!(used(&world), (0, 0));
-    assert_eq!(world.owner.leases.held(), 0);
+    assert_eq!(world.owner.slots.leases.held(), 0);
 }
 
 #[test]
@@ -3683,6 +3687,72 @@ fn a_held_refusal_leaves_in_its_turn_and_ends_its_exchange() {
     assert_eq!((world.phase(7), world.phase(8)), (None, AWAIT));
 }
 
+/// A refusal that lets another one go ends two exchanges in one step. Whichever
+/// comes first, the larger index goes first: the next exchange takes the smaller
+/// one, and the operations are remembered in that order (`Released::first`).
+#[test]
+fn two_refusals_in_one_step_end_the_larger_index_first() {
+    let indexes = |world: &World| {
+        [7, 8].map(|raw| {
+            let session = SessionId::new(PRODUCER);
+            (world.owner.slot_of(session, packet_id(raw))).expect("an exchange")
+        })
+    };
+    let wide = OwnerConfig {
+        max_exchanges: bound(4),
+        max_deliveries: bound(4),
+        session_qos2_exchanges: bound(4),
+        outgoing_bytes: 1 << 26,
+        payload_bytes: PayloadBytes::new(4 * (64 + TOPIC_BYTES)),
+        ..config()
+    };
+    for swapped in [false, true] {
+        let mut world = World::with(wide, EPOCH, CAPACITY);
+        world.applied(page(&fixture(EPOCH), true));
+        world.applied(connect(CONN, b"p1-producer"));
+        let _ = world.drain();
+        let [first, second] = [5, 6].map(|raw| {
+            let order = u64::from(raw);
+            world.submit(ordered(CONN, raw, Qos::ExactlyOnce, order))
+        });
+        // It stays, so that the places given back are remembered.
+        let _stays = world.submit(ordered(CONN, 9, Qos::ExactlyOnce, 20));
+        // The place given back last is taken first.
+        let (one, two) = if swapped {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        for flight in [&one, &two] {
+            world.applied(rejected(flight));
+        }
+        let _ = world.drain();
+        let earlier = world.submit(ordered(CONN, 7, Qos::ExactlyOnce, 7));
+        let later = world.submit(ordered(CONN, 8, Qos::ExactlyOnce, 8));
+        let [of_earlier, of_later] = indexes(&world);
+        assert_eq!(of_earlier > of_later, swapped);
+        assert!(world.sent(rejected(&later)).is_empty());
+        world.applied(rejected(&earlier));
+        assert_eq!(
+            answered(&world.drain()),
+            [("PUBREC refusal", 7, CONN), ("PUBREC refusal", 8, CONN)]
+        );
+        let finished = world.snapshot().finished;
+        let last: Vec<_> = (finished.iter().rev().take(2))
+            .map(|done| done.operation)
+            .collect();
+        let [smaller, larger] = if swapped {
+            [&later, &earlier]
+        } else {
+            [&earlier, &later]
+        };
+        assert_eq!(last, [smaller, larger].map(|flight| flight.operation));
+        let _ = world.submit(ordered(CONN, 7, Qos::ExactlyOnce, 30));
+        let index = world.owner.slot_of(SessionId::new(PRODUCER), packet_id(7));
+        assert_eq!(index, Some(of_earlier.min(of_later)), "the smaller place");
+    }
+}
+
 /// A held answer does not outlive its connection: a held PUBREC that
 /// accepts leaves the exchange waiting for PUBREL, a held PUBACK ends
 /// its exchange, as a result applied without a connection does.
@@ -3766,9 +3836,13 @@ fn a_session_holds_a_bounded_number_of_exchanges_across_its_connections() {
     world.applied(committed(&at_least_once));
     let puback = world.drain();
     assert_eq!(kinds(&puback), ["EmitPuback"]);
-    assert_eq!(world.owner.leases.held(), 3);
+    assert_eq!(world.owner.slots.leases.held(), 3);
     world.applied(written(&puback[0]));
-    assert_eq!(world.owner.leases.held(), 2, "the QoS 1 exchange ended");
+    assert_eq!(
+        world.owner.slots.leases.held(),
+        2,
+        "the QoS 1 exchange ended"
+    );
 
     // Both await their PUBREL. A PUBLISH received again is answered;
     // another session is admitted: the table has room.
@@ -3796,7 +3870,7 @@ fn a_session_holds_a_bounded_number_of_exchanges_across_its_connections() {
         }
     );
     assert_eq!(world.owner.connection_of(SessionId::new(PRODUCER)), None);
-    assert_eq!(world.owner.leases.held(), 3);
+    assert_eq!(world.owner.slots.leases.held(), 3);
     assert_eq!(world.phase(3), None);
 
     // The client comes back and completes one exchange: it publishes
@@ -3839,7 +3913,11 @@ fn an_exchange_that_awaits_its_pubrel_holds_no_payload() {
     );
     let after: Vec<LeaseKey> = world.owner.slots.values().map(|s| s.lease).collect();
     assert_eq!(after, leases);
-    assert!(leases.iter().all(|lease| world.owner.leases.holds(*lease)));
+    assert!(
+        leases
+            .iter()
+            .all(|lease| world.owner.slots.leases.holds(*lease))
+    );
 
     // Its held answer ended with its connection.
     let mut world = World::connected();
@@ -7547,7 +7625,7 @@ fn product_qos0_serving_a_waiting_delivery_is_handed_back_at_each_boundary() {
 #[test]
 fn product_qos0_write_failure_is_observed_once_and_does_not_touch_mqtt_credits() {
     let mut world = volatile_world();
-    let before = world.owner.leases.snapshot();
+    let before = world.owner.slots.leases.snapshot();
     let effects = begin_volatile(&mut world, 1);
     let (effect, connection, origin) = effects
         .iter()
@@ -7569,7 +7647,7 @@ fn product_qos0_write_failure_is_observed_once_and_does_not_touch_mqtt_credits()
     });
     assert_eq!(kinds(&world.drain()), ["Qos0Dropped"]);
     assert!(world.owner.pubsub.volatile.is_empty());
-    assert_eq!(world.owner.leases.snapshot(), before);
+    assert_eq!(world.owner.slots.leases.snapshot(), before);
     world.applied(Input::Qos0EmitRefused {
         effect,
         connection,
@@ -9419,7 +9497,7 @@ fn receipt_full_window_consumes_a_fenced_release_before_preparing_its_retry() {
     );
     assert_eq!(kinds(&world.drain()), ["EmitPubcomp"]);
     assert_eq!(world.phase(7), None);
-    assert_eq!(world.owner.leases.held(), 0);
+    assert_eq!(world.owner.slots.leases.held(), 0);
 }
 
 #[test]
@@ -9460,7 +9538,7 @@ fn lifecycle_retired_unknown_inbound_result_closes_its_receipt_hole_without_ack(
     gc_register(&mut world);
     let admission = gc_admit(&mut world, 7, Qos::ExactlyOnce);
     gc_apply(&mut world, unknown(&admission));
-    assert_eq!(world.owner.leases.held(), 1);
+    assert_eq!(world.owner.slots.leases.held(), 1);
     gc_apply(
         &mut world,
         Input::EndSession {
@@ -9502,7 +9580,7 @@ fn lifecycle_retired_unknown_inbound_result_closes_its_receipt_hole_without_ack(
     assert_eq!(kinds(&world.drain()), ["SessionChanged"]);
     assert_eq!(world.owner.session_status().retired_flights, 1);
     assert_eq!(
-        world.owner.leases.held(),
+        world.owner.slots.leases.held(),
         1,
         "an unknown admission retains its reconciliation credit"
     );
@@ -9511,7 +9589,7 @@ fn lifecycle_retired_unknown_inbound_result_closes_its_receipt_hole_without_ack(
         world.drain().is_empty(),
         "retired_inbound_result_emitted_ack"
     );
-    assert_eq!(world.owner.leases.held(), 0);
+    assert_eq!(world.owner.slots.leases.held(), 0);
     assert_eq!(world.owner.session_status().retired_flights, 0);
     assert!(world.owner.slots.is_empty());
     world.owner.receipts.test_request_sweep();
@@ -9580,7 +9658,7 @@ fn a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier()
     let effects = world.drain();
     assert!(effects.iter().any(|(_,effect)| matches!(effect,Effect::Persist {command} if matches!(command.recipe.get(),Recipe::RetainedQos0(value) if value.costs.exchange_slots==ExchangeSlots::ZERO))), "retained_qos0_bypassed_durable_mutation_or_invented_exchange");
     assert!(world.owner.slots.is_empty());
-    assert_eq!(world.owner.leases.held(), 0);
+    assert_eq!(world.owner.slots.leases.held(), 0);
     assert!(!effects.iter().any(|(_, effect)| matches!(
         effect,
         Effect::EmitFrame { .. } | Effect::EmitQos0 { .. } | Effect::EmitPublish { .. }
