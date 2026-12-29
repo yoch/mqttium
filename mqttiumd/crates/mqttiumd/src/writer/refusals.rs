@@ -562,10 +562,7 @@ mod tests {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut overtaken = Overtaken::default();
-        assert_eq!(
-            (overtaken.due(0), overtaken.untold(0, start)),
-            (None, None)
-        );
+        assert_eq!((overtaken.due(0), overtaken.untold(0, start)), (None, None));
         assert!(overtaken.due(3).is_some_and(|due| due >= start), "at once");
         assert_eq!(overtaken.untold(3, start), Some(3));
         assert_eq!(overtaken.due(3), None, "nothing more to tell");
