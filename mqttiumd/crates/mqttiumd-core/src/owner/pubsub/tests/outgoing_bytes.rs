@@ -1340,6 +1340,7 @@ fn a_client_that_holds_enough_is_given_no_claimed_content() {
         let target = super::super::super::routing::Selected {
             session: TARGET,
             revision: Revision::new(1),
+            row: 0,
             qos: Qos::AtLeastOnce,
             rap: false,
             group: None,
@@ -1390,6 +1391,7 @@ fn no_message_is_claimed_while_a_read_waits() {
         let target = super::super::super::routing::Selected {
             session: TARGET,
             revision: Revision::new(1),
+            row: 0,
             qos: Qos::AtLeastOnce,
             rap: false,
             group: None,

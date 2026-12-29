@@ -43,6 +43,9 @@ pub(super) const fn max_selection_work(sessions: u32, routes: u32, receivers: u3
 pub(super) struct Selected {
     pub(super) session: SessionId,
     pub(super) revision: Revision,
+    /// Where its session was in the table when it was chosen: read it by
+    /// [`Owner::chosen`].
+    pub(super) row: usize,
     pub(super) qos: Qos,
     pub(super) rap: bool,
     /// None: the copy is for its own subscriptions, all together.
@@ -621,10 +624,10 @@ impl RouteIndex {
                     refusal = Some(Refusal::Revision);
                     return;
                 };
-                let Some(target_session) = session_by_id
+                let Some((row, target_session)) = session_by_id
                     .get(&route.target)
-                    .and_then(|&idx| sessions.get(idx))
-                    .filter(|s| s.id == route.target && s.revision == route.target_revision)
+                    .and_then(|&row| Some((row, sessions.get(row)?)))
+                    .filter(|(_, s)| s.id == route.target && s.revision == route.target_revision)
                 else {
                     refusal = Some(Refusal::Revision);
                     return;
@@ -680,6 +683,7 @@ impl RouteIndex {
                     selected.push(Selected {
                         session: route.target,
                         revision: route.target_revision,
+                        row,
                         qos: effective,
                         rap: route.options.retain_as_published(),
                         group: None,
@@ -739,12 +743,13 @@ mod reference {
             if !crate::contract::topic::matches(route.topic.as_slice(), topic) {
                 continue;
             }
-            let Some(target_session) = sessions
+            let Some(row) = sessions
                 .iter()
-                .find(|s| s.id == route.target && s.revision == route.target_revision)
+                .position(|s| s.id == route.target && s.revision == route.target_revision)
             else {
                 return Err(Refusal::Revision);
             };
+            let target_session = &sessions[row];
             if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
                 continue;
             }
@@ -786,6 +791,7 @@ mod reference {
                 selected.push(Selected {
                     session: route.target,
                     revision: route.target_revision,
+                    row,
                     qos: effective,
                     rap: route.options.retain_as_published(),
                     group: None,
@@ -842,6 +848,16 @@ pub fn reserved_for_broker(topic: &[u8]) -> bool {
 }
 
 impl Owner {
+    /// Where the session of `target` is in the table, and its row. It is where it
+    /// was when `target` was chosen, unless a session left the table since.
+    pub(super) fn chosen(&self, target: &Selected) -> Option<(usize, &Session)> {
+        let rows = self.sessions.as_slice();
+        let held = |row: usize| Some((row, rows.get(row)?));
+        held(target.row)
+            .filter(|(_, session)| session.id == target.session)
+            .or_else(|| held(*self.session_by_id.get(&target.session)?))
+    }
+
     /// Sets `message_size_limit`: a PUBLISH whose payload exceeds it is
     /// answered (0x97 in MQTT 5, plainly in 3.1.1), not admitted, and its
     /// connection stays.

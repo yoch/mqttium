@@ -268,7 +268,7 @@ impl Choosing<'_, '_> {
     /// The group at `index` chooses its member.
     fn group(&mut self, index: usize) -> Result<(), Refusal> {
         let owner = self.owner;
-        let mut best: Option<(Place, usize, &Route, bool)> = None;
+        let mut best: Option<(Place, usize, &Route, (usize, bool))> = None;
         let mut full = None;
         for (at, route) in owner.route_index.groups.groups[index].in_turn() {
             let route = &owner.routes.as_slice()[route];
@@ -289,7 +289,7 @@ impl Choosing<'_, '_> {
                 Standing::Full => full = full.or(Some((route.target, in_memory))),
                 Standing::Takes(place) => {
                     if best.is_none_or(|(held, ..)| place < held) {
-                        best = Some((place, at, route, in_memory));
+                        best = Some((place, at, route, (session, in_memory)));
                     }
                     if place == Place::Window {
                         break;
@@ -305,7 +305,7 @@ impl Choosing<'_, '_> {
             return Err(Refusal::Capacity);
         }
         let queue = &mut self.choice.queue;
-        let Some((_, at, route, in_memory)) = best else {
+        let Some((_, at, route, (row, in_memory))) = best else {
             match full {
                 Some((session, true)) => self.lost.push(session),
                 Some((session, false)) => queue.skipped.push(session),
@@ -319,6 +319,7 @@ impl Choosing<'_, '_> {
         }
         self.selected.push_for_group(Selected {
             session: route.target,
+            row,
             revision: route.target_revision,
             qos,
             rap: route.options.retain_as_published(),

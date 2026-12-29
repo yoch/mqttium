@@ -7352,6 +7352,7 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
     let selected = |session| routing::Selected {
         session,
         revision: Revision::new(1),
+        row: 0,
         qos: Qos::AtMostOnce,
         rap: false,
         group: None,

@@ -524,9 +524,10 @@ impl Owner {
         };
         selected.retain(|target| {
             let session = target.session;
-            let row = self.session_by_id.get(&session);
-            let row = row.map(|&index| &self.sessions.as_slice()[index]);
-            let Some(row) = row.filter(|row| row.in_memory && target.qos != Qos::AtMostOnce) else {
+            if target.qos == Qos::AtMostOnce {
+                return true;
+            }
+            let Some((_, row)) = self.chosen(target).filter(|(_, row)| row.in_memory) else {
                 return true;
             };
             let line = |generation| Some((generation, self.lines.of.get(&generation)?));

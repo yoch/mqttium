@@ -5011,6 +5011,7 @@ impl Owner {
                 stored.push(super::routing::Selected {
                     session,
                     revision: self.sessions.as_slice()[index].revision,
+                    row: index,
                     qos: Qos::AtMostOnce,
                     rap: retain,
                     group: None,

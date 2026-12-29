@@ -145,10 +145,9 @@ impl Owner {
             if target.qos == Qos::AtMostOnce {
                 return true;
             }
-            let Some(&index) = self.session_by_id.get(&target.session) else {
+            let Some((index, session)) = self.chosen(target) else {
                 return true;
             };
-            let session = &self.sessions.as_slice()[index];
             if session.in_memory {
                 return true;
             }
