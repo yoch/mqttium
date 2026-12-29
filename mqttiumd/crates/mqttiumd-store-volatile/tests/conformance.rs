@@ -587,9 +587,8 @@ fn a_change_cut_short_is_undone_at_the_next_opening() {
     }
 }
 
-/// An image cut off in its header or in a row is refused as damaged. Its last
-/// byte is one that no row uses: without it, the image still opens whole. In
-/// each case the file stays as it was.
+/// An image cut off in its header, in a row or by one byte is refused as
+/// damaged, and stays as it was.
 #[test]
 fn a_cut_off_image_is_refused_and_kept() {
     let limits = Limits {
@@ -624,20 +623,14 @@ fn a_cut_off_image_is_refused_and_kept() {
     type Open<'a> = &'a dyn Fn() -> Result<DurableState, OpenError>;
     let modes: [(&str, Open<'_>); 2] = [("volatile", &volatile), ("log", &log)];
     for (mode, open) in modes {
-        for (length, whole) in [
-            (0, false),
-            (50, false),
-            (in_a_row, false),
-            (image.len() - 1, true),
-        ] {
+        for length in [0, 50, in_a_row, image.len() - 1] {
             std::fs::write(&path, &image[..length]).unwrap();
             let opened = open().map_err(|error| error.read_error());
-            let expected = if whole {
-                Ok(&state)
-            } else {
-                Err(&ReadError::InvalidData)
-            };
-            assert_eq!(opened.as_ref(), expected, "{mode}, {length} bytes");
+            assert_eq!(
+                opened,
+                Err(ReadError::InvalidData),
+                "{mode}, {length} bytes"
+            );
             let kept = std::fs::read(&path).unwrap();
             assert!(kept == image[..length], "{mode}, {length} bytes");
         }
