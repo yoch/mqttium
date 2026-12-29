@@ -2505,7 +2505,7 @@ it: it gets only the newer value, as a client that was subscribed already. That
 takes a client that reads slowly, or is away, while many retained messages are
 replaced. The journal says so with a `replay_overtaken` record, at once, then
 every 30 seconds at most: how many `values` left since the last record, and in
-`total` since the start.
+`total` since the start. Those that every client had already read count too.
 
 Each reading is a commit of the store, which freezes the topic, the payload, the
 effective QoS and the flag of its copies and gives each a new identity. The log
