@@ -74,43 +74,60 @@ fn pages(store: &dyn DurableStore) -> String {
 }
 
 /// The same answers and the same state after each step of each sequence, and
-/// once the store opened again from its log, then from a checkpoint.
+/// once the store opened again from its log, then from a checkpoint. Each
+/// sequence has its own stores: one thread for each processor plays them.
 #[test]
 fn every_sequence_of_three_steps_is_answered_as_by_the_reference() {
-    for contents in [Contents::InMemory, Contents::OnFile] {
-        let count = STEPS.len();
-        for run in 0..count.pow(3) {
-            let mut files = Files::new(Case {
-                contents,
-                checkpointed: false,
+    let runs = STEPS.len().pow(3);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            scope.spawn(|| {
+                loop {
+                    let number = next.fetch_add(1, Ordering::Relaxed);
+                    match number / runs {
+                        0 => sequence(Contents::InMemory, number),
+                        1 => sequence(Contents::OnFile, number % runs),
+                        _ => break,
+                    }
+                }
             });
-            let mut log = files.world(fixture_limits()).store;
-            let mut model = None;
-            let world = World::new(&MemoryStore::create).wrap(|store| model = Some(store));
-            let mut model = model.expect("a store");
-            let same = |log: &LogStore, model: &MemoryStore, context: &str| {
-                let state = log.snapshot().expect("healthy");
-                assert_eq!(state, model.snapshot().expect("healthy"), "{context}");
-                assert_eq!(accounts_match_what_is_held(&state), Ok(()), "{context}");
-                assert_eq!(pages(log), pages(model), "{context}");
-            };
-            let steps = [run % count, run / count % count, run / count / count].map(|n| STEPS[n]);
-            for (depth, step) in steps.into_iter().enumerate() {
-                let context = format!("{:?}", &steps[..=depth]);
-                let answers = (
-                    answer(step, &world, &mut log),
-                    answer(step, &world, &mut model),
-                );
-                assert_eq!(answers.0, answers.1, "{context}");
-                same(&log, &model, &context);
-            }
-            for checkpointed in [false, true] {
-                files.case.checkpointed = checkpointed;
-                log = files.reopen(log);
-                model = MemoryStore::reopen(model.snapshot().expect("healthy"));
-                same(&log, &model, &format!("{steps:?}, reopened"));
-            }
         }
+    });
+}
+
+/// The sequence of number `run`.
+fn sequence(contents: Contents, run: usize) {
+    let count = STEPS.len();
+    let mut files = Files::new(Case {
+        contents,
+        checkpointed: false,
+    });
+    let mut log = files.world(fixture_limits()).store;
+    let mut model = None;
+    let world = World::new(&MemoryStore::create).wrap(|store| model = Some(store));
+    let mut model = model.expect("a store");
+    let same = |log: &LogStore, model: &MemoryStore, context: &str| {
+        let state = log.snapshot().expect("healthy");
+        assert_eq!(state, model.snapshot().expect("healthy"), "{context}");
+        assert_eq!(accounts_match_what_is_held(&state), Ok(()), "{context}");
+        assert_eq!(pages(log), pages(model), "{context}");
+    };
+    let steps = [run % count, run / count % count, run / count / count].map(|n| STEPS[n]);
+    for (depth, step) in steps.into_iter().enumerate() {
+        let context = format!("{:?}", &steps[..=depth]);
+        let answers = (
+            answer(step, &world, &mut log),
+            answer(step, &world, &mut model),
+        );
+        assert_eq!(answers.0, answers.1, "{context}");
+        same(&log, &model, &context);
+    }
+    for checkpointed in [false, true] {
+        files.case.checkpointed = checkpointed;
+        log = files.reopen(log);
+        model = MemoryStore::reopen(model.snapshot().expect("healthy"));
+        same(&log, &model, &format!("{steps:?}, reopened"));
     }
 }
 
