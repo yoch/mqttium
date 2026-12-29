@@ -654,12 +654,13 @@ impl Config {
 
 pub fn run(mut config: Config) -> Result<(), Failure> {
     let descriptors = crate::descriptors::raise();
+    let capacities = &mut config.settings.capacities;
+    capacities.in_memory = crate::stored_memory::messages_in_memory(config.storage_mode);
+    capacities.by_memory = crate::stored_memory::sessions_by_memory();
+    let (first, _) = config.limits.within_sessions(&capacities.capacities());
     crate::descriptors::size_table(
         descriptors,
-        config
-            .limits
-            .connections
-            .min(config.settings.capacities.capacities().sessions()),
+        first.connections,
         crate::net::polls(),
         config.listeners.len(),
     );
@@ -697,8 +698,11 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
     for warning in &store_modes.warnings {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
     }
-    config.settings.capacities.in_memory =
-        crate::stored_memory::messages_in_memory(config.storage_mode);
+    // As the user the run runs as, since SQLite may make files beside the store.
+    // One that cannot be read says why when it is opened.
+    if disk_db_active || config.require_existing_db {
+        config.settings.capacities.last = mqttiumd_store_sqlite::last_limits(&config.db).ok();
+    }
     let settings = config.settings.applied();
     let (mut limits, fewer) = config
         .limits
@@ -790,7 +794,8 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
             return Err(failure);
         }
     };
-    for warning in fewer.into_iter().chain(out_of_date) {
+    let kept = config.settings.capacities.kept_sessions();
+    for warning in kept.into_iter().chain(fewer).chain(out_of_date) {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
         events
             .emit("startup_warning", json!({"details": {"warning": warning}}))

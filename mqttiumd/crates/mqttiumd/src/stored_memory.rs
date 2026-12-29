@@ -348,6 +348,12 @@ pub fn messages_in_memory(mode: StorageMode) -> Option<u32> {
     }
 }
 
+/// The sessions that the memory gives, where the system tells it.
+#[must_use]
+pub fn sessions_by_memory() -> Option<u32> {
+    memory_bytes().map(crate::capacities::sessions_by_memory)
+}
+
 fn rows_in(memory: Medium) -> u32 {
     /// What a stored message takes of the memory once it is on file: what ends
     /// it, and what leads to that.

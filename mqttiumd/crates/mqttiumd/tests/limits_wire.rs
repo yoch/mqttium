@@ -32,7 +32,9 @@ use serde_json::Value;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// The production limits (record 0051, `docs/product-tcp.md`).
+/// The production limits (record 0051, `docs/product-tcp.md`), and the least
+/// number of sessions a broker has by default, which the tests that fill them
+/// write.
 const SESSIONS: usize = 4_096;
 const REFERENCES: usize = 65_536;
 const RECEIPT_SLOTS: usize = 65_536;
@@ -106,6 +108,14 @@ impl Broker {
         let mut all = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
         all.extend(extra.iter().map(|s| (*s).to_owned()));
         Self::run(dir, all, 0)
+    }
+
+    /// A broker of `SESSIONS` sessions, whatever the memory.
+    fn with_sessions() -> Self {
+        Self::configured(
+            &format!("global_max_clients {SESSIONS}\n"),
+            &["--max-connections", &CONNECTIONS.to_string()],
+        )
     }
 
     /// A broker whose messages have `receivers` receivers at most, and that
@@ -914,7 +924,7 @@ fn elapsed(start: Instant, what: &str) {
 /// and one without share them, except the connection limit, given here).
 #[test]
 fn the_announced_limits_are_the_production_constants() {
-    let broker = Broker::start(&[]);
+    let broker = Broker::with_sessions();
     let ready = broker.ready();
     let expect = |name: &str, value: usize| {
         assert_eq!(
@@ -2248,7 +2258,7 @@ const FINITE: u32 = 120;
 #[test]
 #[ignore = "on demand: about three minutes (4,095 sessions expire together); was a finding until the expiries of distinct sessions were batched and left places to opens"]
 fn session_expiry_with_the_session_store_full() {
-    let broker = Broker::start(&[]);
+    let broker = Broker::with_sessions();
     let addr = broker.addr;
     let setup = Setup::begin(&broker);
     setup.offline_subscriber("expiry-witness", &[("expiry/capacity", 1)]);

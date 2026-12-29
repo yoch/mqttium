@@ -531,7 +531,13 @@ fn each_limit(limits: Limits) -> [(&'static str, u64); 16] {
 
 #[test]
 fn no_limit_written_in_a_store_is_lower_now() {
-    let now = each_limit(mqttiumd::writer::limits(STORED.budget.stored));
+    // As a start does that finds no capacity in its configuration.
+    let run = mqttiumd::capacities::Written {
+        last: Some(STORED),
+        ..Default::default()
+    };
+    let now = mqttiumd::capacities::run_limits(STORED.budget.stored, &run.capacities());
+    let now = each_limit(now);
     for ((limit, now), (_, stored)) in now.into_iter().zip(each_limit(STORED)) {
         assert!(now >= stored, "{limit}: {now} now, {stored} in a store");
     }

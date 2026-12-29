@@ -56,11 +56,13 @@ impl Capacities {
     /// The most receivers of a message: those one command names.
     pub const MOST_RECEIVERS: u32 = mqttiumd_contract::wide::FORMAT_MAX_TARGETS as u32;
 
+    /// Those of a run whose configuration writes none, where the system does
+    /// not tell its memory.
     pub const DEFAULT: Self = Self {
         sessions: 4_096,
         exchanges: DEFAULT_INFLIGHT,
         subscriptions: SUBSCRIPTIONS_PER_SESSION * 4_096,
-        subscriptions_per_client: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32,
+        subscriptions_per_client: 10_000,
         // Room for as many retained messages, for the Wills, and for 57,500
         // messages still to deliver.
         stored_messages: 180_000,
@@ -155,6 +157,20 @@ pub const fn run_limits(stored_bytes: u64, capacities: &Capacities) -> Limits {
     }
 }
 
+/// The sessions of a run whose configuration does not write them: so many for
+/// each GiB of the memory, within the two bounds.
+pub(crate) const SESSIONS_PER_GIB: u32 = 25_000;
+pub(crate) const MOST_BY_MEMORY: u32 = 100_000;
+
+/// The sessions that a `memory` of so many bytes gives.
+#[must_use]
+pub fn sessions_by_memory(memory: u64) -> u32 {
+    let sessions = (u128::from(memory) * u128::from(SESSIONS_PER_GIB)) >> 30;
+    u32::try_from(sessions)
+        .unwrap_or(u32::MAX)
+        .clamp(Capacities::DEFAULT.sessions, MOST_BY_MEMORY)
+}
+
 /// What each session adds to a capacity the configuration leaves out: so many
 /// clients are served with `global_max_clients` alone, a Will each, which is
 /// less than an eighth of their messages.
@@ -168,8 +184,8 @@ const _: () = assert!(
 );
 
 /// The capacities a configuration writes. One it leaves out has its default,
-/// more where the sessions ask for more, or less where another leaves it less
-/// room.
+/// more where the sessions ask for more or the last run had more, or less where
+/// another leaves it less room.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Written {
     /// `global_max_clients`.
@@ -192,10 +208,15 @@ pub struct Written {
     /// nothing else bounds what they take of it. The run has no more, and a
     /// value written that asks for more is lowered.
     pub in_memory: Option<u32>,
+    /// No directive: the sessions that the memory gives, where it is told.
+    pub by_memory: Option<u32>,
+    /// No directive: the limits that the store records of its last run. What is
+    /// calculated is no lower, so that it refuses no store.
+    pub last: Option<Limits>,
 }
 
-/// Two configurations are equal when their runs are: a default written is no
-/// change.
+/// Two configurations are equal when their capacities are, a default written or
+/// left out. A reload names a directive that changed before it compares them.
 impl PartialEq for Written {
     fn eq(&self, other: &Self) -> bool {
         self.capacities() == other.capacities()
@@ -214,11 +235,17 @@ impl Written {
     #[must_use]
     pub fn capacities(&self) -> Capacities {
         let default = Capacities::DEFAULT;
-        let sessions = self.sessions.unwrap_or(default.sessions);
+        let sessions = self
+            .sessions
+            .unwrap_or_else(|| self.sessions_here().max(self.last_sessions()));
         let subscriptions = self.subscriptions.unwrap_or_else(|| {
             default
                 .subscriptions
                 .max(SUBSCRIPTIONS_PER_SESSION * sessions)
+                .max(self.last(
+                    |last| last.max_subscriptions,
+                    Capacities::MOST_SUBSCRIPTIONS,
+                ))
         });
         let asked = self.asked_messages(sessions);
         let stored = asked.min(self.in_memory.unwrap_or(asked));
@@ -238,7 +265,10 @@ impl Written {
             subscriptions,
             subscriptions_per_client: or(
                 self.subscriptions_per_client,
-                default.subscriptions_per_client,
+                default.subscriptions_per_client.max(self.last(
+                    |last| last.max_subscriptions_per_session,
+                    Capacities::MOST_SUBSCRIPTIONS,
+                )),
                 subscriptions,
             ),
             stored_messages: stored,
@@ -247,7 +277,14 @@ impl Written {
                 default.retained_messages,
                 stored - wills,
             ),
-            wills: or(self.wills, default.wills.max(sessions), wills),
+            wills: or(
+                self.wills,
+                default
+                    .wills
+                    .max(sessions)
+                    .max(self.last(|last| last.max_wills, Capacities::MOST_WILLS)),
+                wills,
+            ),
             // Left out, no message has too many for its command to name: each
             // copy is for a subscription that no other one is for.
             receivers: self
@@ -259,7 +296,38 @@ impl Written {
     fn asked_messages(&self, sessions: u32) -> u32 {
         self.stored_messages.unwrap_or_else(|| {
             let default = Capacities::DEFAULT.stored_messages;
-            default.max(MESSAGES_PER_SESSION * sessions)
+            default.max(MESSAGES_PER_SESSION * sessions).max(self.last(
+                |last| usize::try_from(last.references.whole).unwrap_or(usize::MAX),
+                Capacities::MOST_STORED_MESSAGES,
+            ))
+        })
+    }
+
+    /// The sessions of a run that neither the configuration nor a store sizes.
+    fn sessions_here(&self) -> u32 {
+        self.by_memory.unwrap_or(Capacities::DEFAULT.sessions)
+    }
+
+    fn last_sessions(&self) -> u32 {
+        self.last(|last| last.max_sessions, Capacities::MOST_SESSIONS)
+    }
+
+    /// A limit of the last run, 0 without one, within what may be written.
+    fn last(&self, limit: impl Fn(&Limits) -> usize, most: u32) -> u32 {
+        self.last.as_ref().map_or(0, |last| {
+            u32::try_from(limit(last)).unwrap_or(u32::MAX).min(most)
+        })
+    }
+
+    /// The warning of a run that has the sessions of the last one, more than it
+    /// would have had without it.
+    #[must_use]
+    pub fn kept_sessions(&self) -> Option<String> {
+        let (last, here) = (self.last_sessions(), self.sessions_here());
+        (self.sessions.is_none() && last > here).then(|| {
+            format!(
+                "global_max_clients {last} comes from the last run on this store, above the default of this machine, {here}: a lower global_max_clients in the configuration lowers it"
+            )
         })
     }
 
@@ -273,61 +341,72 @@ impl Written {
     }
 
     /// What the start says of them: each under its directive, whether it is
-    /// written, or what each client adds to it.
+    /// written, or what it comes from.
     #[must_use]
     pub fn line(&self) -> String {
         let run = self.capacities();
         let lowered = self.lowered();
-        let of = |directive: &str, written: Option<u32>, value: u32, each: u32| {
-            let why = match written {
-                _ if directive == "mqttiumd_max_stored_messages" && lowered.is_some() => {
-                    " (what the memory has room for)".to_owned()
-                }
-                Some(_) => " (written)".to_owned(),
-                None if each != 0 && value == each * run.sessions => {
-                    format!(" ({each} per client)")
-                }
-                None => String::new(),
+        let new = Self {
+            last: None,
+            ..*self
+        }
+        .capacities();
+        let of =
+            |directive: &str, written: Option<u32>, read: fn(&Capacities) -> u32, each: u32| {
+                let value = read(&run);
+                let why = match written {
+                    _ if directive == "mqttiumd_max_stored_messages" && lowered.is_some() => {
+                        " (what the memory has room for)".to_owned()
+                    }
+                    Some(_) => " (written)".to_owned(),
+                    None if each != 0 && value == each * run.sessions => {
+                        format!(" ({each} per client)")
+                    }
+                    None if value > read(&new) => " (of the last run)".to_owned(),
+                    None if directive == "global_max_clients" && self.by_memory.is_some() => {
+                        format!(" ({SESSIONS_PER_GIB} per GiB of memory)")
+                    }
+                    None => String::new(),
+                };
+                format!("{directive} {value}{why}")
             };
-            format!("{directive} {value}{why}")
-        };
         [
-            of("global_max_clients", self.sessions, run.sessions, 0),
+            of("global_max_clients", self.sessions, |c| c.sessions, 0),
             of(
                 "max_inflight_messages",
                 self.exchanges.map(u32::from),
-                run.exchanges.into(),
+                |c| c.exchanges.into(),
                 0,
             ),
             of(
                 "mqttiumd_max_subscriptions",
                 self.subscriptions,
-                run.subscriptions,
+                |c| c.subscriptions,
                 SUBSCRIPTIONS_PER_SESSION,
             ),
             of(
                 "mqttiumd_max_subscriptions_per_client",
                 self.subscriptions_per_client,
-                run.subscriptions_per_client,
+                |c| c.subscriptions_per_client,
                 0,
             ),
             of(
                 "mqttiumd_max_stored_messages",
                 self.stored_messages,
-                run.stored_messages,
+                |c| c.stored_messages,
                 MESSAGES_PER_SESSION,
             ),
             of(
                 "mqttiumd_max_retained_messages",
                 self.retained_messages,
-                run.retained_messages,
+                |c| c.retained_messages,
                 0,
             ),
-            of("mqttiumd_max_wills", self.wills, run.wills, 1),
+            of("mqttiumd_max_wills", self.wills, |c| c.wills, 1),
             of(
                 "mqttiumd_max_receivers",
                 self.receivers,
-                run.receivers,
+                |c| c.receivers,
                 SUBSCRIPTIONS_PER_SESSION,
             ),
         ]
@@ -448,6 +527,141 @@ mod tests {
         );
     }
 
+    /// The clients left out are so many for each GiB of the memory, and what
+    /// follows them follows; a number that is written is taken as it is.
+    #[test]
+    fn the_memory_gives_the_clients_that_are_not_written() {
+        const MIB: u64 = 1 << 20;
+        for (mib, sessions) in [
+            (64, 4_096),
+            (512, 12_500),
+            (1_024, 25_000),
+            (2_048, 50_000),
+            (4_096, 100_000),
+            (8_192, 100_000),
+            (65_536, 100_000),
+        ] {
+            assert_eq!(sessions_by_memory(mib * MIB), sessions, "{mib} MiB");
+        }
+        assert_eq!(sessions_by_memory(u64::MAX), 100_000);
+        let here = |by_memory| Written {
+            by_memory: Some(by_memory),
+            ..Written::default()
+        };
+        let run = here(100_000).capacities();
+        assert_eq!(
+            run,
+            Capacities {
+                sessions: 100_000,
+                subscriptions: 500_000,
+                stored_messages: 1_000_000,
+                wills: 100_000,
+                receivers: 500_000,
+                ..Capacities::DEFAULT
+            }
+        );
+        assert_eq!(
+            (run.subscriptions_per_client, run.retained_messages),
+            (10_000, 100_000)
+        );
+        let line = here(100_000).line();
+        assert!(
+            line.starts_with("global_max_clients 100000 (25000 per GiB of memory), "),
+            "{line}"
+        );
+        assert_eq!(Written::default().capacities().sessions, 4_096);
+        let written = Written {
+            sessions: Some(5),
+            ..here(100_000)
+        };
+        assert_eq!(written.capacities().sessions, 5);
+        assert_eq!(here(100_000).kept_sessions(), None);
+    }
+
+    /// What is not written is no lower than in the last run on the store, and
+    /// the start says which numbers come from it; what is written is.
+    #[test]
+    fn a_calculated_number_is_no_lower_than_that_of_the_last_run() {
+        let large = Written {
+            by_memory: Some(100_000),
+            ..Written::default()
+        };
+        let last = run_limits(1 << 30, &large.capacities());
+        let smaller = Written {
+            by_memory: Some(25_000),
+            last: Some(last),
+            ..Written::default()
+        };
+        assert_eq!(smaller.capacities(), large.capacities());
+        assert_eq!(
+            smaller.kept_sessions().as_deref(),
+            Some(
+                "global_max_clients 100000 comes from the last run on this store, above the default of this machine, 25000: a lower global_max_clients in the configuration lowers it"
+            )
+        );
+        let line = smaller.line();
+        assert!(
+            line.starts_with("global_max_clients 100000 (of the last run), "),
+            "{line}"
+        );
+        // The memory still bounds the messages.
+        let little = Written {
+            in_memory: Some(250_000),
+            ..smaller
+        };
+        assert_eq!(little.capacities().stored_messages, 250_000);
+        assert_eq!(little.lowered(), Some(1_000_000));
+
+        // The clients alone are written: what follows them and is not written
+        // still has room for what the store may hold.
+        let written = Written {
+            sessions: Some(25_000),
+            ..smaller
+        };
+        let run = written.capacities();
+        assert_eq!(
+            (
+                run.sessions,
+                run.subscriptions,
+                run.stored_messages,
+                run.wills
+            ),
+            (25_000, 500_000, 1_000_000, 100_000)
+        );
+        assert_eq!(written.kept_sessions(), None);
+        let line = written.line();
+        assert!(
+            line.contains("mqttiumd_max_subscriptions 500000 (of the last run), "),
+            "{line}"
+        );
+
+        // A store whose clients could hold 16,384 subscriptions each.
+        let before = Capacities {
+            subscriptions_per_client: 16_384,
+            ..Capacities::DEFAULT
+        };
+        let first = Written {
+            last: Some(run_limits(1 << 30, &before)),
+            ..large
+        };
+        let run = first.capacities();
+        assert_eq!(
+            (run.sessions, run.subscriptions_per_client),
+            (100_000, 16_384)
+        );
+        assert_eq!(first.kept_sessions(), None);
+        let line = first.line();
+        assert!(
+            line.contains("mqttiumd_max_subscriptions_per_client 16384 (of the last run), "),
+            "{line}"
+        );
+        let lowered = Written {
+            subscriptions_per_client: Some(10_000),
+            ..first
+        };
+        assert_eq!(lowered.capacities().subscriptions_per_client, 10_000);
+    }
+
     /// A value left out gives way to a written one that bounds it; two
     /// written ones that contradict each other are refused, both named.
     #[test]
@@ -523,7 +737,7 @@ mod tests {
             "global_max_clients 100000 (written), \
              max_inflight_messages 20, \
              mqttiumd_max_subscriptions 500000 (5 per client), \
-             mqttiumd_max_subscriptions_per_client 16384, \
+             mqttiumd_max_subscriptions_per_client 10000, \
              mqttiumd_max_stored_messages 1000000 (10 per client), \
              mqttiumd_max_retained_messages 100000, \
              mqttiumd_max_wills 100000 (1 per client), \

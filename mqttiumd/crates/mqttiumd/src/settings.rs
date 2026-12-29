@@ -503,7 +503,7 @@ pub const NATIVE: &[Native] = &[
         unit: "sessions",
         bounds: "sessions, connected or stored (the next CONNECT that needs one is refused)",
         set: |settings, value| settings.capacities.sessions = Some(count(value)),
-        get: |settings| written(settings.capacities.sessions, Capacities::DEFAULT.sessions),
+        get: |settings| calculated(settings.capacities.sessions),
     },
     Native {
         directive: "global_max_connections",
@@ -512,7 +512,7 @@ pub const NATIVE: &[Native] = &[
         unit: "connections",
         bounds: "connections of all the listeners, at most as many as sessions (the next one is closed)",
         set: |settings, value| settings.max_connections = Some(count(value)),
-        get: |settings| written(settings.max_connections, Capacities::DEFAULT.sessions),
+        get: |settings| calculated(settings.max_connections),
     },
     Native {
         directive: "mqttiumd_max_subscriptions",
@@ -521,12 +521,7 @@ pub const NATIVE: &[Native] = &[
         unit: "subscriptions",
         bounds: "subscriptions of all the clients (the next SUBSCRIBE is refused)",
         set: |settings, value| settings.capacities.subscriptions = Some(count(value)),
-        get: |settings| {
-            written(
-                settings.capacities.subscriptions,
-                Capacities::DEFAULT.subscriptions,
-            )
-        },
+        get: |settings| calculated(settings.capacities.subscriptions),
     },
     Native {
         directive: "mqttiumd_max_subscriptions_per_client",
@@ -535,12 +530,7 @@ pub const NATIVE: &[Native] = &[
         unit: "subscriptions",
         bounds: "subscriptions of one client (its next SUBSCRIBE is refused)",
         set: |settings, value| settings.capacities.subscriptions_per_client = Some(count(value)),
-        get: |settings| {
-            written(
-                settings.capacities.subscriptions_per_client,
-                Capacities::DEFAULT.subscriptions_per_client,
-            )
-        },
+        get: |settings| calculated(settings.capacities.subscriptions_per_client),
     },
     Native {
         directive: "mqttiumd_max_stored_messages",
@@ -549,12 +539,7 @@ pub const NATIVE: &[Native] = &[
         unit: "messages",
         bounds: "stored messages, one for each receiver of a message, for each retained message and for each Will; an eighth is for the Wills",
         set: |settings, value| settings.capacities.stored_messages = Some(count(value)),
-        get: |settings| {
-            written(
-                settings.capacities.stored_messages,
-                Capacities::DEFAULT.stored_messages,
-            )
-        },
+        get: |settings| calculated(settings.capacities.stored_messages),
     },
     Native {
         directive: "mqttiumd_max_retained_messages",
@@ -564,10 +549,10 @@ pub const NATIVE: &[Native] = &[
         bounds: "retained messages",
         set: |settings, value| settings.capacities.retained_messages = Some(count(value)),
         get: |settings| {
-            written(
-                settings.capacities.retained_messages,
-                Capacities::DEFAULT.retained_messages,
-            )
+            let written = settings.capacities.retained_messages;
+            written
+                .unwrap_or(Capacities::DEFAULT.retained_messages)
+                .into()
         },
     },
     Native {
@@ -577,7 +562,7 @@ pub const NATIVE: &[Native] = &[
         unit: "Wills",
         bounds: "Wills, those of connected clients included (the next CONNECT with a Will is refused)",
         set: |settings, value| settings.capacities.wills = Some(count(value)),
-        get: |settings| written(settings.capacities.wills, Capacities::DEFAULT.wills),
+        get: |settings| calculated(settings.capacities.wills),
     },
     Native {
         directive: "mqttiumd_max_receivers",
@@ -586,14 +571,15 @@ pub const NATIVE: &[Native] = &[
         unit: "receivers",
         bounds: "receivers of one message, and subscribers of one filter",
         set: |settings, value| settings.capacities.receivers = Some(count(value)),
-        get: |settings| written(settings.capacities.receivers, Capacities::DEFAULT.receivers),
+        get: |settings| calculated(settings.capacities.receivers),
     },
 ];
 
-/// What a configuration writes of a capacity, or its default: a reload names
-/// the directive that changed, not the defaults that follow it.
-fn written(value: Option<u32>, default: u32) -> u64 {
-    value.unwrap_or(default).into()
+/// What a configuration writes of a capacity that the start calculates when it
+/// is left out, 0 then: a reload names the directive that was written, changed
+/// or taken out, not the numbers that follow it.
+fn calculated(value: Option<u32>) -> u64 {
+    value.unwrap_or(0).into()
 }
 
 /// A capacity read within its bounds, all below 2^32.
@@ -905,7 +891,18 @@ mod tests {
     const ROOM: &str =
         "mqttiumd_max_subscriptions 10000000\nmqttiumd_max_stored_messages 100000000\n";
 
-    /// Every native setting defaults within its bounds, and a value outside
+    /// Those that the start calculates when they are left out.
+    const CALCULATED: [&str; 7] = [
+        "global_max_clients",
+        "global_max_connections",
+        "mqttiumd_max_subscriptions",
+        "mqttiumd_max_subscriptions_per_client",
+        "mqttiumd_max_stored_messages",
+        "mqttiumd_max_wills",
+        "mqttiumd_max_receivers",
+    ];
+
+    /// Every other native setting defaults within its bounds, and a value outside
     /// them refuses the configuration with a reason naming the setting and
     /// the bounds.
     #[test]
@@ -914,8 +911,10 @@ mod tests {
         let defaults = Settings::default();
         for native in NATIVE {
             let default = (native.get)(&defaults);
+            let left_to_the_start = CALCULATED.contains(&native.directive);
             assert!(
-                (native.min..=native.max).contains(&default),
+                (native.min..=native.max).contains(&default) != left_to_the_start
+                    && (default == 0) == left_to_the_start,
                 "{} defaults outside its bounds",
                 native.directive
             );
@@ -1085,6 +1084,32 @@ mod tests {
                 crate::runtime::reload::restart_required(&old, &new),
                 vec![native.directive]
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A number that the start calculates is named by the reload that writes it,
+    /// the default of another machine included; left out as before, none is.
+    #[test]
+    fn a_reload_names_a_calculated_number_that_is_written() {
+        let dir = directory("calculated-reload");
+        let parsed = |lines: &str| {
+            configured(&dir, lines);
+            let conf = dir.join("mosquitto.conf");
+            crate::config::check_file(&conf).unwrap().1.unwrap()
+        };
+        let old = parsed("");
+        let restart = |lines: &str| crate::runtime::reload::restart_required(&old, &parsed(lines));
+        assert_eq!(restart(""), Vec::<&str>::new());
+        for (directive, value) in [
+            ("global_max_clients", 4_096),
+            ("global_max_connections", 4_096),
+            ("mqttiumd_max_subscriptions", 20_480),
+            ("mqttiumd_max_subscriptions_per_client", 10_000),
+            ("mqttiumd_max_stored_messages", 180_000),
+            ("mqttiumd_max_wills", 4_096),
+        ] {
+            assert_eq!(restart(&format!("{directive} {value}\n")), [directive]);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

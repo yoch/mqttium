@@ -525,9 +525,13 @@ impl Limits {
     pub const DEFAULT: Self = Self::new(Capacities::DEFAULT.sessions());
 
     /// These limits with no more connections than sessions, and a warning
-    /// when there were more.
+    /// when there were more; with as many where the configuration gives no
+    /// number.
     #[must_use]
     pub fn within_sessions(self, capacities: &Capacities) -> (Self, Option<String>) {
+        if !self.written {
+            return (Self::unset(capacities).with_settings(self.settings), None);
+        }
         match capacities.connections(self.connections) {
             (_, None) => (self, None),
             (sessions, warning) => (Self::new(sessions).with_settings(self.settings), warning),

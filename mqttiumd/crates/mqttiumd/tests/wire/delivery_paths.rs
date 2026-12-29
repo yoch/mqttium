@@ -130,7 +130,10 @@ impl Broker {
 
 #[test]
 fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
-    let broker = start_broker("limits", "volatile");
+    let conf = std::env::temp_dir().join(format!("mqttiumd-limits-{}.conf", std::process::id()));
+    std::fs::write(&conf, "allow_anonymous true\nglobal_max_clients 4096\n").unwrap();
+    let broker = start_broker_with_args("limits", "volatile", &["-c", conf.to_str().unwrap()]);
+    std::fs::remove_file(&conf).unwrap();
     let text = recorded::recorded("the bounds", || {
         let text = journal::journal_file_text(broker.dir().join("events-0.jsonl"));
         ["ready", "message_expiry_clock", "receipt_policy"]

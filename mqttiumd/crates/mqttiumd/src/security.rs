@@ -384,7 +384,11 @@ pub fn try_listeners(
     listeners: &[ParsedListener],
     settings: &crate::settings::Settings,
 ) -> (Vec<String>, Vec<String>) {
-    let room = PolicyRoom::of(settings.capacities.capacities().sessions);
+    let capacities = crate::capacities::Written {
+        by_memory: crate::stored_memory::sessions_by_memory(),
+        ..settings.capacities
+    };
+    let room = PolicyRoom::of(capacities.capacities().sessions);
     let (mut refusals, mut warnings) = (Vec::new(), Vec::new());
     for listener in listeners {
         match ListenerTls::load(&listener.transport, settings.client_chain, room) {

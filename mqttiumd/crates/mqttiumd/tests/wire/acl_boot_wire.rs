@@ -20,8 +20,11 @@ fn start_broker(name: &str, acl: &str) -> Broker {
     let conf = dir.join("mosquitto.conf");
     std::fs::write(
         &conf,
-        "listener 0 127.0.0.1\nallow_anonymous true\nmqttiumd_storage_mode volatile\n\
-         log_dest file ./events.jsonl\nacl_file acl\n",
+        format!(
+            "listener 0 127.0.0.1\nallow_anonymous true\nmqttiumd_storage_mode volatile\n\
+             log_dest file ./events.jsonl\nacl_file acl\n\
+             mqttiumd_max_subscriptions_per_client {MAX_SUBSCRIPTIONS}\n"
+        ),
     )
     .unwrap();
     Broker::start(Command::new(env!("CARGO_BIN_EXE_mqttiumd")).args(["-c", conf.to_str().unwrap()]))

@@ -25,7 +25,8 @@ use nix::sys::signal::Signal;
 use serde_json::Value;
 
 const PATIENCE: Duration = Duration::from_secs(20);
-/// The connections of a build with `test-hooks`, the default otherwise.
+/// The connections of a build with `test-hooks`, as many as the clients
+/// otherwise.
 const CONFIGURED: usize = if cfg!(feature = "test-hooks") {
     16
 } else {
@@ -37,7 +38,10 @@ const CONFIGURED: usize = if cfg!(feature = "test-hooks") {
 fn start_broker(dir: &Path, limit: &str, body: &str) -> Broker {
     std::fs::write(
         dir.join("mosquitto.conf"),
-        format!("listener 0 127.0.0.1\nallow_anonymous true\nlog_dest file events.jsonl\n{body}"),
+        format!(
+            "listener 0 127.0.0.1\nallow_anonymous true\nglobal_max_clients 4096\n\
+             log_dest file events.jsonl\n{body}"
+        ),
     )
     .unwrap();
     let mut child = Command::new("sh")

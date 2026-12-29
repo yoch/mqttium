@@ -4,7 +4,7 @@
 //! but a correction can help exits with status 78; the rest exits with
 //! status 2, and may pass at the next start.
 
-use crate::support::Broker;
+use crate::support::{Broker, packet, read_packet, text};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -303,6 +303,132 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
     }
 }
 
+/// Opens the session `id`, which stays after its connection: the stream, and
+/// whether the broker had it.
+fn persistent(broker: &Broker, id: &str) -> (TcpStream, bool) {
+    let mut stream = TcpStream::connect(broker.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut body = Vec::new();
+    text("MQTT", &mut body);
+    body.extend([4, 0, 0, 0]);
+    text(id, &mut body);
+    stream.write_all(&packet(0x10, &body)).unwrap();
+    let (first, connack) = read_packet(&mut stream).unwrap();
+    assert_eq!((first, connack[1]), (0x20, 0), "the CONNACK of {id}");
+    (stream, connack[0] == 1)
+}
+
+/// The clients that no configuration writes are never fewer than in the last
+/// run on the store, whose number a start says when it is the larger; those
+/// that are written are what is written, and refuse a store of more.
+#[test]
+fn a_store_keeps_the_clients_of_its_last_run() {
+    // One more than any memory gives.
+    const LAST: u64 = 100_001;
+    for mode in ["durable", "log", "volatile"] {
+        let dir = temp_dir(&format!("last-{mode}"));
+        let db = dir.join("store.sqlite");
+        let conf = dir.join("mosquitto.conf");
+        let under = |line: &str| {
+            std::fs::write(&conf, format!("allow_anonymous true\n{line}\n")).unwrap();
+            let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
+            args.extend(limited(&db, mode, "4M"));
+            args
+        };
+        let run = |line: &str| {
+            Broker::start(Command::new(env!("CARGO_BIN_EXE_mqttiumd")).args(under(line)))
+        };
+        let warned = || {
+            let journal = std::fs::read_to_string(db.with_extension("jsonl")).unwrap();
+            journal.contains(&format!(
+                "global_max_clients {LAST} comes from the last run"
+            ))
+        };
+        let broker = run(&format!("global_max_clients {LAST}"));
+        for id in ["first", "second"] {
+            assert!(!persistent(&broker, id).1);
+        }
+        broker.stop();
+        assert!(!warned(), "{mode}");
+
+        // A run that is killed leaves its number too.
+        let broker = run("");
+        assert_eq!(details(&db, "ready")["max_sessions"], LAST, "{mode}");
+        assert!(warned(), "{mode}");
+        broker.kill();
+        let broker = run("");
+        assert_eq!(details(&db, "ready")["max_sessions"], LAST, "{mode}");
+        for id in ["first", "second"] {
+            assert!(persistent(&broker, id).1, "{mode}: {id}");
+        }
+        broker.stop();
+
+        let args = under("global_max_clients 1");
+        let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(code, 78, "{mode}: {stderr}");
+        let refused = details(&db, "startup_or_runtime_refused");
+        assert_eq!(refused["code"], "store_over_limit", "{mode}");
+        assert_eq!(refused["setting"], "global_max_clients", "{mode}");
+
+        let broker = run("global_max_clients 2");
+        assert_eq!(details(&db, "ready")["max_sessions"], 2, "{mode}");
+        assert!(!warned(), "{mode}");
+        assert!(persistent(&broker, "second").1, "{mode}");
+        broker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A store whose clients could have 16,384 subscriptions each, the default
+/// before 10,000: one that has 12,000 keeps them.
+#[test]
+fn a_client_keeps_more_subscriptions_than_the_default() {
+    const FILTERS: usize = 12_000;
+    let dir = temp_dir("subscriptions");
+    let db = dir.join("store.sqlite");
+    let conf = dir.join("mosquitto.conf");
+    let run = |lines: &str| {
+        std::fs::write(&conf, format!("allow_anonymous true\n{lines}")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.arg("-c").arg(&conf);
+        Broker::start(command.args(limited(&db, "durable", "64M")))
+    };
+    let broker = run("global_max_clients 4096\nmqttiumd_max_subscriptions_per_client 16384\n");
+    let (mut client, _) = persistent(&broker, "many");
+    let filters: Vec<String> = (0..FILTERS).map(|n| format!("filter/{n}")).collect();
+    for part in filters.chunks(500) {
+        let mut body = vec![0, 1];
+        for filter in part {
+            text(filter, &mut body);
+            body.push(1);
+        }
+        client.write_all(&packet(0x82, &body)).unwrap();
+        let (first, suback) = read_packet(&mut client).unwrap();
+        assert_eq!(first, 0x90);
+        assert!(suback[2..].iter().all(|code| *code == 1), "all granted");
+    }
+    drop(client);
+    broker.stop();
+
+    let broker = run("");
+    let (mut client, present) = persistent(&broker, "many");
+    assert!(present);
+    let last = &filters[FILTERS - 1];
+    let mut body = Vec::new();
+    text(last, &mut body);
+    body.extend([0, 7]);
+    body.extend(b"kept");
+    client.write_all(&packet(0x32, &body)).unwrap();
+    let received = std::iter::from_fn(|| read_packet(&mut client).ok())
+        .find(|(first, _)| first & 0xf0 == 0x30)
+        .expect("its message");
+    assert_eq!(received.1[2..2 + last.len()], *last.as_bytes());
+    broker.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the messages in memory may take is recorded at each start: a third of
 /// `mqttiumd_transit_messages_limit` for those that go out at QoS 0, a third for
 /// those loaded from the store, and `mqttiumd_clean_session_messages_limit`.
@@ -388,7 +514,7 @@ fn a_durable_store_larger_than_the_memory_starts() {
     let conf = dir.join("mosquitto.conf");
     std::fs::write(
         &conf,
-        "allow_anonymous true\nmqttiumd_max_stored_messages 65536\n",
+        "allow_anonymous true\nglobal_max_clients 4096\nmqttiumd_max_stored_messages 65536\n",
     )
     .unwrap();
     let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];

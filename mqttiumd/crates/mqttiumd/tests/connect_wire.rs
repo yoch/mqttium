@@ -64,7 +64,9 @@ impl Broker {
         ]);
         if patient {
             let budget = dir.join("budget.conf");
-            std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").expect("budget.conf");
+            // The clients are those that `refusal_at_session_open` fills.
+            let lines = "mqttiumd_connect_timeout 60\nglobal_max_clients 4096\n";
+            std::fs::write(&budget, lines).expect("budget.conf");
             command.args(["-c", budget.to_str().unwrap()]);
         }
         command.args(extra);

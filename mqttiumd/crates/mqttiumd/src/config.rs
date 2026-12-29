@@ -1698,8 +1698,10 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 directive,
                 DirectiveStatus::Translated,
                 format!(
-                    "`-1` (no limit in Mosquitto): the default of this broker, {} sessions",
-                    Capacities::DEFAULT.sessions
+                    "`-1` (no limit in Mosquitto): the default of this broker, {} sessions for each GiB of the memory, from {} to {}",
+                    crate::capacities::SESSIONS_PER_GIB,
+                    Capacities::DEFAULT.sessions,
+                    crate::capacities::MOST_BY_MEMORY
                 ),
             );
         }
@@ -3187,8 +3189,13 @@ fn resolve_connections(
     let listeners = per_listener.filter(|_| !listeners.is_empty());
     let global = acc.settings.max_connections.map(|max| max as usize);
     let bound = listeners.into_iter().chain(global).min()?;
-    let (connections, fewer) =
-        capacities.connections(bound.clamp(1, Capacities::MOST_SESSIONS as usize));
+    let bound = bound.clamp(1, Capacities::MOST_SESSIONS as usize);
+    // Not written, the sessions are known at the start alone, which compares
+    // them (`Limits::within_sessions`).
+    if acc.settings.capacities.sessions.is_none() {
+        return Some(bound);
+    }
+    let (connections, fewer) = capacities.connections(bound);
     acc.warnings.extend(fewer);
     Some(connections)
 }
@@ -4291,7 +4298,15 @@ log_dest file ./events.jsonl
         ] {
             assert_eq!(limits(lines), (default, connections, vec![]), "{lines}");
         }
-        assert_eq!(limits("global_max_connections 5000\n").1, 4_096);
+        // Not written, the sessions are those of the start, which lowers the
+        // connections to them.
+        assert_eq!(
+            limits("global_max_connections 5000\n"),
+            (default, 5_000, vec![])
+        );
+        let (started, warning) = Limits::new(5_000).within_sessions(&Capacities::DEFAULT);
+        assert_eq!(started.connections, 4_096);
+        assert!(warning.is_some_and(|warning| warning.contains("global_max_clients")));
         let (report, parsed) = check(
             &dir,
             "g.conf",
