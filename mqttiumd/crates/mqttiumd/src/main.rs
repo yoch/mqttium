@@ -120,6 +120,12 @@ fn command_line_listeners(
 /// refusal, and a run that fails, exits with 2.
 const WRONG_CONFIGURATION: i32 = 78;
 
+/// Whether the run ends because it was asked to while it started: the broker
+/// did as it was told, and whoever supervises it has no failure to report.
+fn stopped_while_it_started(failure: &writer::Failure) -> bool {
+    failure.code == "startup_cancelled"
+}
+
 /// The command line, as `-h` and a refusal of it print it.
 const USAGE: &str = "\
 usage: mqttiumd [-c CONFIG_PATH] [-d] [-p PORT] [-q] [-v] [OPTIONS]
@@ -829,6 +835,10 @@ fn main() {
     // broker runs as, and removes it when it returns.
     let result = run(config);
     if let Err(failure) = result {
+        if stopped_while_it_started(&failure) {
+            mqttiumd::console::err(format_args!("mqttiumd: stopped before it served"));
+            return;
+        }
         mqttiumd::console::err(format_args!("mqttiumd refused: {}", failure.fields()));
         if let Some(what_to_do) = failure.what_to_do(&db, mode) {
             mqttiumd::console::err(format_args!("{what_to_do}"));
