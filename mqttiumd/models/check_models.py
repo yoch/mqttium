@@ -181,7 +181,8 @@ _SAME_SECTION = {
 }
 
 _MODULE_HEADER = re.compile(r"^-{4,}\s*MODULE\s+(\w+)\s*-{4,}", re.MULTILINE)
-_OPERATOR = r"^{name}\s*(?:\([^)]*\))?\s*=="
+_OPERATOR = re.compile(r"^(\w+)\s*(?:\([^)]*\))?\s*==", re.MULTILINE)
+_FUNCTION = re.compile(r"^\s*(?:pub\s+)?fn\s+(\w+)\s*\(", re.MULTILINE)
 _DEFINITION = r"^{name}\s*==(.*?)(?=^\S|\Z)"
 _CORRESPONDENCE = re.compile(r"^## Correspondence\b.*?$(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL)
 _CODE_SPAN = re.compile(r"`([^`\n]+)`")
@@ -209,10 +210,19 @@ def read_config(text: str) -> dict[str, list[str]]:
     return sections
 
 
+# The same modules and sources are asked about many times: each text is read once.
+@functools.cache
+def _operators(module_text: str) -> frozenset[str]:
+    return frozenset(_OPERATOR.findall(module_text))
+
+
+@functools.cache
+def _functions(source_text: str) -> frozenset[str]:
+    return frozenset(_FUNCTION.findall(source_text))
+
+
 def _defines(module_text: str, operator: str) -> bool:
-    return (
-        re.search(_OPERATOR.format(name=re.escape(operator)), module_text, re.MULTILINE) is not None
-    )
+    return operator in _operators(module_text)
 
 
 def _definition(module_text: str, operator: str) -> str | None:
@@ -446,9 +456,7 @@ def check_replays(name: str, sidecar: dict[str, object], tests: list[str]) -> li
         if file not in tests:
             defects.append(f"{name}: replay file {file} is not in 'tests'")
             continue
-        path = REPOSITORY / file
-        text = path.read_text(encoding="utf-8") if path.is_file() else ""
-        if not re.search(rf"^\s*(?:pub\s+)?fn\s+{re.escape(test)}\s*\(", text, re.MULTILINE):
+        if not _test_function(file, test):
             defects.append(f"{name}: replay {test} is not a test of {file}")
     return defects
 
@@ -510,7 +518,7 @@ def _commit_state(root: str, sha: str) -> str:
 def _test_function(file: str, test: str) -> bool:
     path = REPOSITORY / file
     text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    return re.search(rf"^\s*(?:pub\s+)?fn\s+{re.escape(test)}\s*\(", text, re.MULTILINE) is not None
+    return test in _functions(text)
 
 
 def _evidence(where: str, key: str, items: object, tests: list[str]) -> list[str]:

@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import check_models  # noqa: E402
+import side_by_side  # noqa: E402
 
 
 def run_on(change: Callable[[Path], None]) -> tuple[int, str]:
@@ -905,4 +906,4 @@ class Coverage(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    side_by_side.main(__file__)

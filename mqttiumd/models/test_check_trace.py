@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import check_trace  # noqa: E402
+import side_by_side  # noqa: E402
 
 
 def _retrying(model_check):
@@ -814,4 +815,4 @@ class Kept(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    side_by_side.main(__file__)
