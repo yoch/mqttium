@@ -3,8 +3,7 @@
 For an in-memory (`!session_present && expiry == OnDisconnect`) session,
 live QoS 1/2 deliveries write no store rows and go straight to the
 connection's window, while `SUBSCRIBE` retained replays still write
-temporary rows in `obligations` (inline or via `replay_streams` /
-`ReplayPage`) and drain them through `ConsumeDelivery` into the connection.
+temporary rows in `obligations`, a `ReplayPage` at a time, and drain them through `ConsumeDelivery` into the connection.
 
 `MHeldLive` specifies the `held_live` merge rule that orders those two
 sources without a global drain barrier and without deadlocking global
@@ -16,12 +15,13 @@ tests turn it on (`Owner::set_memory_lines`).
 
 In `CommitFacts::SubscriptionsChanged`, `route_revision` is the store's
 route-change counter (incremented only on route changes), while `order_rev` on
-obligation rows, `cutoff_rev` on `replay_streams`, and the `frontier` and
+obligation rows, the `cutoff` of a replay, and the `frontier` and
 `read_rev` fields of `WorkPage` are all in the store's commit revision space
 (incremented on every store commit, including `RETAIN=1` publishes). Comparing
 `route_revision` against `order_rev` breaks order immediately
 (`mut-uses-route-rev`). So `replay_order` gives the commit revision of a
-`SUBSCRIBE` that made copies, inline or in pages.
+`SUBSCRIBE` that opened a replay. The model also lets it make its copies in its
+own commit, which the broker no longer does.
 
 ## The rule
 

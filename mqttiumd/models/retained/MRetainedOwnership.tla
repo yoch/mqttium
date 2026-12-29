@@ -1,16 +1,14 @@
 ----------------------- MODULE MRetainedOwnership -----------------------
 EXTENDS Naturals, Integers, FiniteSets, TLC
 
-CONSTANTS MaxCrashes, StartStaleStream, Mutation
+CONSTANTS MaxCrashes, Mutation
 VARIABLES retained, references, payloads, liveOther, replay, frozen, finished,
           replaced, cleared, producerAlive, lastWrite, phase, receipt, retired,
           repeated, executions, running, crashes,
-          staleStream, dupReplay,
           usedRetained, usedRetainedBytes, usedPubBytes
 vars == <<retained, references, payloads, liveOther, replay, frozen, finished,
           replaced, cleared, producerAlive, lastWrite, phase, receipt, retired,
           repeated, executions, running, crashes,
-          staleStream, dupReplay,
           usedRetained, usedRetainedBytes, usedPubBytes>>
 
 Versions == 1..2
@@ -42,7 +40,6 @@ Init == /\ retained = 1 /\ references = [v \in Versions |-> IF v = 1 THEN 2 ELSE
         /\ lastWrite = 1 /\ phase = "idle" /\ receipt = FALSE /\ retired = FALSE
         /\ repeated = FALSE /\ executions = 0
         /\ running = TRUE /\ crashes = 0
-        /\ staleStream = StartStaleStream /\ dupReplay = FALSE
         /\ usedRetained = 1
         /\ usedRetainedBytes = PayloadLen(1) + PubBytes(1)
         /\ usedPubBytes = PubBytes(1)
@@ -52,13 +49,10 @@ SubmitReplay == /\ running /\ phase = "idle" /\ phase' = "submitted"
                                replay, frozen, finished, replaced, cleared,
                                producerAlive, lastWrite, receipt, retired,
                                repeated, executions, running, crashes,
-                               staleStream, dupReplay,
                                usedRetained, usedRetainedBytes, usedPubBytes>>
 
 \* Selection freezes at this actual commit, not at submission. Two ordered
 \* RH0 filter occurrences each select the current topic for subscriber A.
-\* An inline RH=0 SUBSCRIBE atomically deletes any stale replay_streams row
-\* for (session, filter); mutant "stale-paged-on-inline-restart" forgets to.
 CommitReplay ==
     /\ running /\ phase = "submitted"
     /\ replay' = [i \in ReplayIds |-> IF i \in SelectedIds THEN retained ELSE 0]
@@ -66,23 +60,10 @@ CommitReplay ==
     /\ references' = [v \in Versions |-> references[v] + 2 * Bit(retained = v)]
     /\ payloads' = Alive(references')
     /\ usedPubBytes' = usedPubBytes + 2 * PubBytes(retained)
-    /\ staleStream' = IF Mutation = "stale-paged-on-inline-restart"
-                      THEN staleStream ELSE FALSE
     /\ phase' = "unknown" /\ receipt' = TRUE /\ executions' = executions + 1
     /\ UNCHANGED <<retained, liveOther, finished, replaced, cleared,
                    producerAlive, lastWrite, retired, repeated, running, crashes,
-                   dupReplay, usedRetained, usedRetainedBytes>>
-
-\* A pre-existing paged replay_streams row may finish cleanly before an inline
-\* RH=0 restart; if left behind after CommitReplay, serving it creates a duplicate.
-ServeStaleStreamPage ==
-    /\ running /\ staleStream /\ retained > 0 /\ ~dupReplay
-    /\ staleStream' = FALSE
-    /\ dupReplay' = (phase \notin {"idle", "submitted"})
-    /\ UNCHANGED <<retained, references, payloads, liveOther, replay, frozen,
-                   finished, replaced, cleared, producerAlive, lastWrite, phase,
-                   receipt, retired, repeated, executions, running, crashes,
-                   usedRetained, usedRetainedBytes, usedPubBytes>>
+                   usedRetained, usedRetainedBytes>>
 
 ResolveSameOperation == /\ running /\ phase = "unknown" /\ receipt
                         /\ phase' = "known"
@@ -90,14 +71,12 @@ ResolveSameOperation == /\ running /\ phase = "unknown" /\ receipt
                                        replay, frozen, finished, replaced, cleared,
                                        producerAlive, lastWrite, receipt, retired,
                                        repeated, executions, running, crashes,
-                                       staleStream, dupReplay,
                                        usedRetained, usedRetainedBytes, usedPubBytes>>
 ConsumeResult == /\ running /\ phase = "known" /\ phase' = "consumed"
                  /\ UNCHANGED <<retained, references, payloads, liveOther,
                                 replay, frozen, finished, replaced, cleared,
                                 producerAlive, lastWrite, receipt, retired,
                                 repeated, executions, running, crashes,
-                                staleStream, dupReplay,
                                 usedRetained, usedRetainedBytes, usedPubBytes>>
 CollectReceipt == /\ running /\ phase = "consumed" /\ receipt
                   /\ receipt' = FALSE /\ retired' = TRUE
@@ -105,7 +84,6 @@ CollectReceipt == /\ running /\ phase = "consumed" /\ receipt
                                  replay, frozen, finished, replaced, cleared,
                                  producerAlive, lastWrite, phase, repeated,
                                  executions, running, crashes,
-                                 staleStream, dupReplay,
                                  usedRetained, usedRetainedBytes, usedPubBytes>>
 
 \* The bounded reserved range includes unused positions 3/4. After collection,
@@ -123,8 +101,7 @@ RepeatRetiredReplay ==
           /\ usedPubBytes' = usedPubBytes + IF broken THEN 2 * PubBytes(retained) ELSE 0
           /\ executions' = executions + Bit(broken)
     /\ UNCHANGED <<retained, liveOther, frozen, finished, replaced, cleared,
-                   producerAlive, lastWrite, phase, receipt, retired, running, crashes,
-                   staleStream, dupReplay, usedRetained, usedRetainedBytes>>
+                   producerAlive, lastWrite, phase, receipt, retired, running, crashes, usedRetained, usedRetainedBytes>>
 
 Replace ==
     /\ running /\ producerAlive /\ ~replaced
@@ -146,8 +123,7 @@ Replace ==
                        + (ReplayCount(replay', 1) - ReplayCount(replay, 1)) * PubBytes(1)
                        + (ReplayCount(replay', 2) - ReplayCount(replay, 2)) * PubBytes(2)
     /\ UNCHANGED <<liveOther, frozen, finished, cleared, producerAlive,
-                   phase, receipt, retired, repeated, executions, running, crashes,
-                   staleStream, dupReplay>>
+                   phase, receipt, retired, repeated, executions, running, crashes>>
 
 Clear ==
     /\ running /\ producerAlive /\ ~cleared
@@ -160,8 +136,7 @@ Clear ==
                        - Bit(retained = 1 /\ ~liveOther) * PubBytes(1)
                        - Bit(retained = 2) * PubBytes(2)
     /\ UNCHANGED <<liveOther, replay, frozen, finished, replaced, producerAlive,
-                   phase, receipt, retired, repeated, executions, running, crashes,
-                   staleStream, dupReplay>>
+                   phase, receipt, retired, repeated, executions, running, crashes>>
 
 ProducerDeath ==
     /\ running /\ producerAlive /\ producerAlive' = FALSE
@@ -179,7 +154,7 @@ ProducerDeath ==
     /\ payloads' = Alive(references')
     /\ UNCHANGED <<liveOther, replay, frozen, finished, replaced, cleared,
                    lastWrite, phase, receipt, retired, repeated, executions,
-                   running, crashes, staleStream, dupReplay>>
+                   running, crashes>>
 
 FinishOther == /\ running /\ liveOther /\ liveOther' = FALSE
                /\ references' = [references EXCEPT ![1] = @ - 1]
@@ -187,8 +162,7 @@ FinishOther == /\ running /\ liveOther /\ liveOther' = FALSE
                /\ usedPubBytes' = usedPubBytes - Bit(retained # 1) * PubBytes(1)
                /\ UNCHANGED <<retained, replay, frozen, finished, replaced,
                               cleared, producerAlive, lastWrite, phase, receipt,
-                              retired, repeated, executions, running, crashes,
-                              staleStream, dupReplay, usedRetained, usedRetainedBytes>>
+                              retired, repeated, executions, running, crashes, usedRetained, usedRetainedBytes>>
 
 FinishReplay(i) ==
     /\ running /\ i \in ReplayIds /\ replay[i] > 0
@@ -199,7 +173,7 @@ FinishReplay(i) ==
     /\ usedPubBytes' = usedPubBytes - PubBytes(replay[i])
     /\ UNCHANGED <<retained, liveOther, frozen, replaced, cleared, producerAlive,
                    lastWrite, phase, receipt, retired, repeated, executions,
-                   running, crashes, staleStream, dupReplay,
+                   running, crashes,
                    usedRetained, usedRetainedBytes>>
 
 \* A process cut loses availability, not committed business/receipt state.
@@ -209,16 +183,14 @@ Crash == /\ running /\ crashes < MaxCrashes
          /\ UNCHANGED <<retained, references, payloads, liveOther, replay, frozen,
                         finished, replaced, cleared, producerAlive, lastWrite,
                         phase, receipt, retired, repeated, executions,
-                        staleStream, dupReplay,
                         usedRetained, usedRetainedBytes, usedPubBytes>>
 Recover == /\ ~running /\ running' = TRUE
            /\ UNCHANGED <<retained, references, payloads, liveOther, replay, frozen,
                           finished, replaced, cleared, producerAlive, lastWrite,
                           phase, receipt, retired, repeated, executions, crashes,
-                          staleStream, dupReplay,
                           usedRetained, usedRetainedBytes, usedPubBytes>>
 Idle == UNCHANGED vars
-Next == SubmitReplay \/ CommitReplay \/ ServeStaleStreamPage
+Next == SubmitReplay \/ CommitReplay
         \/ ResolveSameOperation \/ ConsumeResult
         \/ CollectReceipt \/ RepeatRetiredReplay \/ Replace \/ Clear
         \/ ProducerDeath \/ FinishOther \/ (\E i \in ReplayIds : FinishReplay(i))
@@ -234,7 +206,6 @@ TypeOK == /\ retained \in 0..2 /\ references \in [Versions -> 0..6]
           /\ phase \in {"idle", "submitted", "unknown", "known", "consumed"}
           /\ receipt \in BOOLEAN /\ retired \in BOOLEAN /\ repeated \in BOOLEAN
           /\ executions \in 0..2 /\ running \in BOOLEAN /\ crashes \in 0..MaxCrashes
-          /\ staleStream \in BOOLEAN /\ dupReplay \in BOOLEAN
           /\ usedRetained \in 0..1 /\ usedRetainedBytes \in 0..6 /\ usedPubBytes \in 0..12
 
 ReferencesExact == references = ExpectedReferences
@@ -247,9 +218,6 @@ FrozenReplay == \A i \in ReplayIds : replay[i] = IF finished[i] THEN 0 ELSE froz
 RetainedIndependentOfProducer == retained = lastWrite
 NoReexecution == executions <= 1
 RetirementRequiresConsumption == retired => phase = "consumed"
-NoStaleStreamDuplicate ==
-    /\ ~dupReplay
-    /\ (phase \notin {"idle", "submitted"} => ~staleStream)
 
 NoOwnershipWitness == ~(retired /\ replaced /\ ~producerAlive /\ retained = 2
                          /\ replay[1] = 1 /\ replay[2] = 1 /\ liveOther

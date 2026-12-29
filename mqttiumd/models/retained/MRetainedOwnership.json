@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "Finite durable retained ownership: independent retained/delivery references, exact used_retained / used_retained_bytes / used_publication_bytes counters, immutable replay versions across the reserved inline range, inline restart clearing stale replay_streams rows, replacement/clear, producer disappearance, and same-operation resolution/retirement.",
+  "summary": "Finite durable retained ownership: independent retained/delivery references, exact used_retained / used_retained_bytes / used_publication_bytes counters, immutable replay versions across the reserved range, replacement/clear, producer disappearance, and same-operation resolution/retirement.",
   "issues": [
     648
   ],
@@ -26,11 +26,9 @@
         "FrozenReplay",
         "RetainedIndependentOfProducer",
         "NoReexecution",
-        "RetirementRequiresConsumption",
-        "NoStaleStreamDuplicate"
+        "RetirementRequiresConsumption"
       ],
       "disabled_actions": {
-        "ServeStaleStreamPage": "tested in repaired-inline-clears-stream",
         "Crash": "tested in recovery and repaired-inline-clears-stream",
         "Recover": "tested in recovery and repaired-inline-clears-stream"
       }
@@ -47,27 +45,7 @@
         "FrozenReplay",
         "RetainedIndependentOfProducer",
         "NoReexecution",
-        "RetirementRequiresConsumption",
-        "NoStaleStreamDuplicate"
-      ],
-      "disabled_actions": {
-        "ServeStaleStreamPage": "tested in repaired-inline-clears-stream"
-      }
-    },
-    {
-      "config": "MRetainedOwnership-repaired-inline-clears-stream.cfg",
-      "kind": "repaired",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "ReferencesExact",
-        "PayloadLifetimeExact",
-        "CountersMatchTables",
-        "FrozenReplay",
-        "RetainedIndependentOfProducer",
-        "NoReexecution",
-        "RetirementRequiresConsumption",
-        "NoStaleStreamDuplicate"
+        "RetirementRequiresConsumption"
       ]
     },
     {
@@ -115,18 +93,6 @@
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
           "test": "log_with_contents_on_file_passes_the_retained_suite"
-        }
-      ]
-    },
-    {
-      "config": "MRetainedOwnership-mut-stale-paged-on-inline-restart.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "NoStaleStreamDuplicate",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_replays_in_pages"
         }
       ]
     },
