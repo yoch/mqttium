@@ -217,7 +217,7 @@ jobs:
   # board, and each check runs on one core.
   model-files:
     name: model files and kept traces
-    if: github.event.pull_request.draft != true
+    needs: model-directories
     runs-on: ubuntu-24.04
     # Measured: test_check_models.py 1,387 s, test_check_trace.py 2,356 s,
     # check_trace.py --kept 84 s, the gate a few seconds: 64 minutes.
@@ -244,7 +244,9 @@ jobs:
         env:
           MQTTIUM_MODELS_GATE: "1"
         run: python -B models/check_models.py
+      # It reads nothing but models/ and tools/formal/.
       - name: The trace checker refuses what it claims to check
+        if: needs.model-directories.outputs.files == 'changed'
         run: python -B models/test_check_trace.py
       # The list of kept traces and their verdicts is the trace families'
       # own (check_trace.py --kept --list prints it); a trace file no
@@ -252,6 +254,9 @@ jobs:
       - name: The kept traces get their verdicts
         run: python -B models/check_trace.py --kept
 
+  # What a pull request changes of the models. The others are those of a commit
+  # of main, which passed: the same files get the same answer. All of them, for
+  # any other base than main and a push, or when what checks them changes.
   model-directories:
     name: model directories
     if: github.event.pull_request.draft != true
@@ -259,13 +264,40 @@ jobs:
     timeout-minutes: 5
     outputs:
       directories: ${{ steps.list.outputs.directories }}
+      files: ${{ steps.list.outputs.files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - id: list
-        run: echo "directories=$(python3 -B models/check_models.py --directories)" >> "$GITHUB_OUTPUT"
+        env:
+          BASE: ${{ github.base_ref == 'main' && github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          directories="$(python3 -B models/check_models.py --directories)"
+          files=changed
+          differs() {
+            local status=0
+            git diff --quiet "$BASE" HEAD -- "$@" || status=$?
+            [ "$status" -le 1 ] || exit "$status"
+            [ "$status" = 1 ]
+          }
+          if [ -n "$BASE" ]; then
+            git fetch --quiet --depth=1 origin "$BASE"
+            differs models ../tools/formal ../.github/workflows/mqttiumd.yml || files=identical
+            if ! differs ':(glob)models/*.py' ../tools/formal ../.github/workflows/mqttiumd.yml; then
+              all="$directories"
+              directories='[]'
+              for directory in $(jq -r '.[]' <<< "$all"); do
+                if differs "models/$directory"; then
+                  directories="$(jq -c --arg name "$directory" '. + [$name]' <<< "$directories")"
+                fi
+              done
+            fi
+          fi
+          echo "directories=$directories" >> "$GITHUB_OUTPUT"
+          echo "files=$files" >> "$GITHUB_OUTPUT"
 
   # One job per model directory, listed from the tree. A configuration
   # stays within run_tlc.py's budget (--timeout, 900 s by default) and a
@@ -274,6 +306,7 @@ jobs:
   models:
     name: models (${{ matrix.directory }})
     needs: model-directories
+    if: needs.model-directories.outputs.directories != '[]'
     runs-on: ubuntu-24.04
     # Measured, each directory alone, the slowest (in brackets, its slowest
     # configuration): reactor-wake 1,297 s (328 s), m1 768 s (410 s),

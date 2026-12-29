@@ -146,5 +146,9 @@ harness, kind (`must pass` or `should panic`), outcome and seconds.
 CI (`.github/workflows/mqttiumd.yml`) runs on every change under
 `mqttiumd/` or `tools/formal/`, on a pull request once it is no longer a
 draft: the self-tests of both checkers, the gate,
-`check_trace.py --kept`, `run_tlc.py` on every model directory (one job
-each, `fail-fast: false`), and `run_loom.py` on every harness.
+`check_trace.py --kept`, `run_tlc.py` on the model directories (one job
+each, `fail-fast: false`), and `run_loom.py` on every harness. A pull request
+to `main` checks the directories that it changes, and the self-test of the trace
+checker if it changes any file here: the others are the files of a commit of
+`main`, which passed. All are checked when `models/*.py`, `tools/formal/` or the
+workflow changes, and on a push to `main`.
