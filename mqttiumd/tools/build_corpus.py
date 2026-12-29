@@ -3849,7 +3849,7 @@ for name, options in (("qos-bits", 1), ("rh3", 48), ("boolean", True)):
 capabilities = env("mqttiumd.product-event", seq="1", kind="ready", pid=1, details={
     "wildcard_subscriptions": True, "no_local": True, "shared_subscriptions": False,
     "subscription_identifiers": False, "sqlite_schema": product_profile["sqlite_schema_version"], "profile": product_profile["id"],
-    "retained_available": True, "retained_topics": 32, "retained_bytes": 1048576, "max_replay_candidates": 256,
+    "retained_available": True, "retained_topics": 32, "retained_bytes": 1048576,
 })
 ok("product-hierarchical-capabilities.json", capabilities)
 
@@ -3872,7 +3872,6 @@ ready_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="ready", detai
  'max_handshakes': 64,
  'max_packet_bytes': 1114112,
  'max_payload_bytes': 1048576,
- 'max_replay_candidates': 32768,
  'max_sessions': 4096,
  'max_subscriptions': 16384,
  'max_targets': 1024,

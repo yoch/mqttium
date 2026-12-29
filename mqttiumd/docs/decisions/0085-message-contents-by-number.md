@@ -1,7 +1,7 @@
 # 0085 — The content of a message is stored once, under a number
 
 Status: **Accepted** (26 December 2026, by the project owner). Applies to
-`mqttiumd-store-sqlite`: SQLite schema 22, and 23 with pinned certificates.
+`mqttiumd-store-sqlite`: SQLite schema 24, and 25 with pinned certificates.
 
 ## Decision
 
@@ -22,7 +22,7 @@ Status: **Accepted** (26 December 2026, by the project owner). Applies to
    publication that a copy or a retained message needs does not lead to
    its own content, and one whose contents are not those that it counts.
 
-5. **No conversion.** A file of schema 21 or before is refused, and not
+5. **No conversion.** A file of an earlier schema is refused, and not
    changed. No version was released with one.
 
 ## Why

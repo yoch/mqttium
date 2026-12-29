@@ -6,6 +6,9 @@ Amended 26 December 2026, by the project owner (a retained QoS0 message
 goes to the connected sessions from memory; what the store keeps when it lacks
 room; several retained QoS0 operations at once).
 
+Amended 29 December 2026, by the project owner (a SUBSCRIBE opens a replay, which
+its client reads in pages; the values kept for it).
+
 ## Decision
 
 A topic has at most one retained reference to an immutable publication version.
@@ -46,11 +49,10 @@ store is given at once are theirs. What they carry has one quarter of the room
 of the messages being accepted; the publications at QoS 1 and 2 have the three
 others, so that a fenced one, which is kept until its second issue, holds none
 of them back. None waits for the answer of another, whatever its outcome.
-Replay uses at most256metadata plans and existing eight-item work pages.
 
-Inventory: 32 exact topics, 1 MiB current retained bytes; existing 4 MiB payload,
-128 reference and 8192 receipt quotas remain in force. Old values still owed to
-recipients remain charged. Net replacement/clear is checked transactionally.
+The number of retained topics and the bytes of the stored messages are settings,
+100,000 topics by default. Old values still owed to a recipient or to a replay
+remain charged. Net replacement/clear is checked transactionally.
 
 | Ordered subscription step | Replay decision |
 | --- | --- |
@@ -64,21 +66,40 @@ recipients remain charged. Net replacement/clear is checked transactionally.
 | RAP on replay | Replay always has RETAIN=1 |
 | RAP on overlapping live matches | One delivery/session; OR RAP across eligible contributions |
 
-The maximum transaction examines eight filters times 32 retained values (256).
-It either materializes every selected replay and route change, or refuses the
-whole update; no positive SUBACK with a truncated replay. The historical 16
-limit counts destinations of one publication, not values replayed to one target.
-Each replay gets its own never-reused publication identity, a frozen source
-version, shared immutable payload and delivery. The owner reserves 256 causal
-publication identities before submission; unused identities are burned. Receipt
-frontiers close the entire reserved range with the operation. Work is then
-paged and drained by the existing claim/Finish or consume-before-QoS0-emission
-machines. Later retained mutations cannot rewrite admitted work.
+## Replay
 
-Recipe tags 10 (retained QoS1/2), 11 (retained QoS0) and 12 (subscription plus
-replay) extend format1. Tags1–9 retain their exact historical semantics and
-bytes. Live RETAIN decisions are frozen in the new admission's target bitmap;
-work pages and outgoing effects carry the frozen flag. SQLite schema8 explicitly
+A SUBSCRIBE copies no retained value. Its commit writes the route changes and
+opens one replay for each filter occurrence that the table selects and that
+matches a topic, or it refuses the whole update. A replay gives what was
+retained at that commit, its cutoff, at the QoS and with the options granted
+then: each value once, in the order of the topics. No number of retained topics
+refuses a SUBSCRIBE.
+
+The owner asks for a replay page by page, 64 topics at most, once its client has
+few copies left to read. A page is one operation: its copies, each with its own
+never-reused publication identity, a frozen source version and a shared
+immutable payload, and the place where the replay goes on commit together. The
+identities that a page reserved and did not use are burned; receipt frontiers
+close the entire reserved range with the operation. The copies are drained by
+the existing claim/Finish or consume-before-QoS0-emission machines. Later
+retained mutations cannot rewrite admitted work.
+
+A value that is replaced or cleared stays in the store until every replay open
+at that time has ended; one that has expired does not. The values kept have an
+eighth of the stored messages in number and a ninth in bytes. Past it the oldest
+leave: no publisher is refused, the replays pass over them, their clients get
+the newer value as a live message, and the journal counts them
+(`replay_overtaken`).
+
+A replay belongs to the session: it goes on when its client comes back and after
+a restart. UNSUBSCRIBE ends those of its filter, the end of the session all of
+them. A session has no more replays open than it may have subscriptions; past
+that its SUBSCRIBE is refused for a quota.
+
+Recipe tags 10 (retained QoS1/2), 11 (retained QoS0) and 29 (a page of a replay)
+extend format1; 12 is no longer used. Tags1–9 retain their exact historical
+semantics and bytes. Live RETAIN decisions are frozen in the new admission's target
+bitmap; work pages and outgoing effects carry the frozen flag. SQLite schema8 explicitly
 refuses historical schemas before mutation; no migration/reset is supplied.
 Retained rows, causes, flags, producer fields and cross references are read under
 the existing typed, pre-allocation budgets plus the inventory bounds.

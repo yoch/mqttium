@@ -26,8 +26,8 @@ are read from the configuration file, and the numbers of point 1 are no longer c
 code: sessions (`global_max_clients`, 4,096 by default, 1 to 1,000,000); subscriptions
 (`mqttiumd_max_subscriptions`, five for each client by default and 20,480 at least, 1 to
 10,000,000); Wills (`mqttiumd_max_wills`, one for each client by default and 4,096 at least, 1
-to 1,000,000); retained messages (`mqttiumd_max_retained_messages`, 4,096, and no more), the
-default of these two being lower where `mqttiumd_max_stored_messages` is written lower;
+to 1,000,000); retained messages (`mqttiumd_max_retained_messages`, 100,000 by default, 1 to 1,000,000;
+4,096 and no more until 29 December 2026), the default of these two being lower where `mqttiumd_max_stored_messages` is written lower;
 receivers of one message (`mqttiumd_max_receivers`, one for each client by default, 1 to
 1,000,000; how those of more than 1,024 are served is in the last section). The bytes of the
 stored
