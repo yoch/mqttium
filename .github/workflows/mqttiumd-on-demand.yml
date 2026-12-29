@@ -15,10 +15,10 @@ on:
         required: true
         type: string
       action:
-        description: What cargo does
+        description: "What cargo does; container: builds the image and plays container/test.sh"
         required: true
         type: choice
-        options: [test, clippy, check]
+        options: [test, clippy, check, container]
         default: test
       crate:
         description: Crate, or the whole workspace
@@ -90,8 +90,15 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: ${{ env.BENCH == 'true' && '0' || '1' }}
           persist-credentials: false
+      - name: Build the image and play it
+        if: inputs.action == 'container'
+        run: |
+          docker build --file container/Dockerfile --tag mqttiumd:test .
+          docker image ls mqttiumd:test
+          container/test.sh mqttiumd:test
       # The toolchain is pinned by mqttiumd/rust-toolchain.toml.
       - name: Install the pinned toolchain
+        if: inputs.action != 'container'
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
@@ -105,8 +112,10 @@ jobs:
         run: python -m pip install --disable-pip-version-check -r tests/oracle/requirements.txt
       # The tests of the time across a restart give their broker another clock.
       - name: Allow time namespaces
+        if: inputs.action != 'container'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run cargo
+        if: inputs.action != 'container'
         env:
           ACTION: ${{ inputs.action }}
           CRATE: ${{ inputs.crate }}
