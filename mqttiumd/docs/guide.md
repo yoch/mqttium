@@ -135,7 +135,8 @@ there are and quotes the `first` one, with its file and its line.
 
 ## Many clients
 
-`global_max_clients N` is enough for the broker to hold so many sessions: the
+Without a setting, the broker holds 25,000 sessions for each GiB of the memory, from
+4,096 to 100,000. `global_max_clients N` is enough for it to hold another number: the
 subscriptions, the stored messages and the Wills follow. The connections also need
 as many open files, and an eighth of the memory. The start says what it obtained,
 and what bounds it, on its line `mqttiumd: limits:`:

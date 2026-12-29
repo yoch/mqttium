@@ -144,20 +144,33 @@ in its `restart_required` record.
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
-| `mqttiumd_max_client_id_bytes` | Length of the ClientID of a CONNECT; a longer one is refused (0x85, or return code 2 in MQTT 3.1.1) | 1,024 bytes | 23 to 65,535 bytes | Raising serves clients with longer identifiers. No other limit counts the ClientIDs of the sessions: the broker keeps, in memory and in the store, up to this many bytes for each session `global_max_clients` allows, 4 MiB by default and 6.5 GB for 100,000 clients at 65,535 bytes. Lowering refuses the clients whose ClientID is longer: a store that holds one opens all the same, and its session waits for the setting to be raised, or expires |
-| `mqttiumd_max_topic_bytes` | Length of the topic of a message, of the topic of a Will, and of a filter of a SUBSCRIBE. A PUBLISH with a longer topic closes the connection (DISCONNECT 0x90 in MQTT 5), a CONNECT with a longer Will topic is refused (0x90, or return code 3 in MQTT 3.1.1), a longer filter is refused for itself (0x97, or 0x80 in MQTT 3.1.1) | 1,024 bytes | 1 to 65,535 bytes | Raising serves longer topics. The topics of the stored messages count in `mqttiumd_stored_messages_limit`, but no limit counts the filters: the broker keeps, in memory and in the store, up to this many bytes for each subscription `mqttiumd_max_subscriptions` allows, 21 MB by default and 33 GB for 500,000 subscriptions at 65,535 bytes. The messages on their way to a slow client, 1,248 at most at QoS 0, are counted by their payload, not by their topic. Lowering keeps what is stored with a longer topic or filter: the messages are delivered, the subscriptions served, and an UNSUBSCRIBE removes them |
-| `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 8.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
+| `mqttiumd_max_client_id_bytes` | Length of the ClientID of a CONNECT; a longer one is refused (0x85, or return code 2 in MQTT 3.1.1) | 1,024 bytes | 23 to 65,535 bytes | Raising serves clients with longer identifiers. No other limit counts the ClientIDs of the sessions: the broker keeps, in memory and in the store, up to this many bytes for each session `global_max_clients` allows, 102 MB for 100,000 clients and 6.5 GB for as many at 65,535 bytes. Lowering refuses the clients whose ClientID is longer: a store that holds one opens all the same, and its session waits for the setting to be raised, or expires |
+| `mqttiumd_max_topic_bytes` | Length of the topic of a message, of the topic of a Will, and of a filter of a SUBSCRIBE. A PUBLISH with a longer topic closes the connection (DISCONNECT 0x90 in MQTT 5), a CONNECT with a longer Will topic is refused (0x90, or return code 3 in MQTT 3.1.1), a longer filter is refused for itself (0x97, or 0x80 in MQTT 3.1.1) | 1,024 bytes | 1 to 65,535 bytes | Raising serves longer topics. The topics of the stored messages count in `mqttiumd_stored_messages_limit`, but no limit counts the filters: the broker keeps, in memory and in the store, up to this many bytes for each subscription `mqttiumd_max_subscriptions` allows, 512 MB for 500,000 subscriptions and 33 GB for as many at 65,535 bytes. The messages on their way to a slow client, 1,248 at most at QoS 0, are counted by their payload, not by their topic. Lowering keeps what is stored with a longer topic or filter: the messages are delivered, the subscriptions served, and an UNSUBSCRIBE removes them |
+| `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 25,000 for each GiB of the memory, from 4,096 to 100,000; no fewer than in the last run on the store (below the table) | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 8.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
 | `global_max_connections` | Connections of all the listeners; the next one is closed at once, as at `max_connections`, the limit of one listener. Mosquitto's directive; `-1`, no limit there, is the default here. `--max-connections` on the command line wins | As many as `global_max_clients`, if the open files and an eighth of the memory allow it | 1 to 1,000,000; no more than `global_max_clients` are served | Lowering keeps memory and open files for the rest. A value that is written is not lowered by the memory, only by the sessions and the open files, with a start-up warning |
 | `max_inflight_messages` | Messages at QoS 1 and 2 that a client may have sent before their end, announced to an MQTT 5 client as the Receive Maximum; also those an MQTT 3.1.1 client is sent before it acknowledges them. Mosquitto's directive | 20 | 1 to 256; 0 and a larger value are 256 | Raising serves clients that send more at once without waiting, and reserves about 420 bytes of address space for each more of each client of `global_max_clients`. Lowering bounds what one client may hold; a client that sends more than it is told is closed. [Some libraries](#the-window-of-a-client) have more under way by default |
 | `max_topic_alias` | Topic Aliases that an MQTT 5 client may give on a connection to the listener that it follows, announced as the Topic Alias Maximum; a larger one closes the connection (DISCONNECT 0x94). Mosquitto's directive | 10, or as many as the memory has room for | 0 to 65,535 | Raising lets clients leave out more topic names. The topics that all the clients could give, up to `mqttiumd_max_topic_bytes` each and twice for each connection, have an eighth of the memory: a written value that needs more refuses to start |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
-| `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
+| `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 10,000 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
 | `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2, if its session outlives its connection, or that is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a message at QoS 1 or 2 is refused (0x97, or the connection is closed in MQTT 3.1.1: see below the table) | 10 for each client of `global_max_clients`, 180,000 at least; in the `durable` mode, no more than the memory has room for (below the table) | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
 | `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused in the same way. At most seven eighths of `mqttiumd_max_stored_messages` | 100,000, or those seven eighths when they are fewer | 1 to 1,000,000 | Raising serves more topics; `mqttiumd_max_stored_messages` has to leave them room, and room for the messages on their way. Lowering keeps that room for the others |
 | `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x97, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, where a client counts once for its own subscriptions and once for each group that chose it, and subscribers of one filter. A message for more is delivered to none: at QoS 1 or 2 the connection of its publisher is closed (DISCONNECT 0x97 in MQTT 5), at QoS 0 there is one `qos0_dropped` record. A SUBSCRIBE of one more client to the same filter is refused (0x97, or 0x80 in MQTT 3.1.1) | `mqttiumd_max_subscriptions`, 1,000,000 at most: up to that number no message has too many | 1 to 1,000,000 | Lowering bounds what one publication may cost |
 
 These nine settings bound what the broker holds.
+Without `global_max_clients`, the memory of the machine, or of its container
+when that is lower, gives the number of the clients: 12,500 with 512 MiB,
+25,000 with 1 GiB, 100,000 from 4 GiB on, and 4,096 where the system does not
+tell it. What is calculated refuses no store: of the clients, their
+subscriptions, those of one client, the stored messages and the Wills, each that
+is not written is no lower than in the last run on the store. So a store that
+moves to a smaller machine opens with the clients it had, and a warning says so:
+write a lower `global_max_clients` to lower it. A number that is written is taken
+as it is, and refuses a store that holds more. One start does not see the numbers
+of the last run: that which follows a run killed while SQLite replaced pages of
+the file, in the `log` mode for example. If it is refused for that, the next one
+opens.
+
 `global_max_clients 100000` alone is enough to hold so many clients: the
 subscriptions, the stored messages and the Wills left out follow it. Their
 connections need as many open files too: look at `connections` in the line below,
@@ -173,14 +186,15 @@ the machine or of its container: 4 GiB hold 32,768 of them with TLS and 87,381
 without. It is one number for all the listeners, so with one TLS listener the
 connections of the others are counted for 16 KiB too: where most clients come
 without TLS, write `global_max_connections`. The start
-says the nine on standard error, which are written, which follow the clients,
+says the nine on standard error, which are written, which follow the memory, the
+clients or the last run,
 what bounds the connections (`written`, `global_max_clients`, `open files` or
 `memory`, also in `max_connections_bound` of the `ready` event), and when
 `mqttiumd_stored_messages_limit` has no room for so many messages or Wills,
 how many it has room for:
 
 ```text
-mqttiumd: limits: global_max_clients 100000 (written), max_inflight_messages 20, mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 100000, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 500000 (5 per client), connections 8192 (memory), mqttiumd_clean_session_messages_limit 6% (64424509 bytes); the 204010946 bytes of mqttiumd_stored_messages_limit 19% hold at most 123964 messages of one receiver and 17709 Wills
+mqttiumd: limits: global_max_clients 100000 (written), max_inflight_messages 20, mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 10000, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 100000, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 500000 (5 per client), connections 8192 (memory), mqttiumd_clean_session_messages_limit 6% (64424509 bytes); the 204010946 bytes of mqttiumd_stored_messages_limit 19% hold at most 123964 messages of one receiver and 17709 Wills
 ```
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
@@ -229,8 +243,8 @@ theirs, a CONNECT with a Will is refused (0x97, or return code 3 in MQTT 3.1.1),
 and a Will for several absent receivers may have to wait, each of them after the
 first counting 960 bytes more. The number of
 the stored messages is limited too (`mqttiumd_max_stored_messages`): of
-180,000, a message counting for one with each of its receivers and a Will for
-one, seven eighths (157,500) are for the messages, the last for the Wills. The
+1,000,000, a message counting for one with each of its receivers and a Will for
+one, seven eighths (875,000) are for the messages, the last for the Wills. The
 journal's `stored_messages_limit` record gives what the run obtained: `setting`, `of`
 (what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
 is free, or taken by the store already), `limit_bytes`, the whole,
@@ -922,7 +936,7 @@ topic name has the same two bounds: a PUBLISH past one closes the connection
 MQTT 3.1.1).
 
 One SUBSCRIBE is served for as many filters as a client may have subscriptions
-(`mqttiumd_max_subscriptions_per_client`, 16,384 by default): the first ones,
+(`mqttiumd_max_subscriptions_per_client`, 10,000 by default): the first ones,
 which are granted or refused as in any SUBSCRIBE. Those behind them are refused,
 each with its own code (0x97, 0x80 in MQTT 3.1.1). A filter given several times
 counts each time. If the last one is refused so, the subscription stays as the
@@ -939,8 +953,8 @@ with it, at sixteen connections.
 | Limit | Frozen reception profile | Executable today |
 | - | -: | -: |
 | Connections (`--max-connections`) | 16 | As many as sessions |
-| Sessions (`global_max_clients`) | 128 | 4,096 by default |
-| Subscriptions (`mqttiumd_max_subscriptions`) | 128 | 20,480 by default |
+| Sessions (`global_max_clients`) | 128 | 25,000 for each GiB of the memory by default, from 4,096 to 100,000 |
+| Subscriptions (`mqttiumd_max_subscriptions`) | 128 | 5 for each session by default, 20,480 at least |
 | Filters per core request | 8 | 8; a larger SUBSCRIBE is split |
 | Receivers of a publication (`mqttiumd_max_receivers`) | 16 | As many as subscriptions by default |
 | Packet read from the transport, bytes | 65,536 | 1,115,136 |
@@ -956,7 +970,7 @@ with it, at sixteen connections.
 | Writer queue | 32 | 1,024 |
 | Commands in flight | 16 | 16 per sixteen connections, at most 512 |
 | Timers | 512 | 512 per sixteen connections |
-| Stored messages, one for each receiver that gets it at QoS 1 or 2, if its session outlives its connection, or that is absent (`mqttiumd_max_stored_messages`, `references` in the journal) | - | 180,000 by default: seven eighths, 157,500, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 22,500: more than the 4,096 a store keeps by default (`mqttiumd_max_wills`) |
+| Stored messages, one for each receiver that gets it at QoS 1 or 2, if its session outlives its connection, or that is absent (`mqttiumd_max_stored_messages`, `references` in the journal) | - | 10 for each session by default, 180,000 at least: seven eighths for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number: more than the one for each session that a store keeps by default (`mqttiumd_max_wills`) |
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
 | TLS handshakes in progress at once | 8 | 64 per TLS listener (`mqttiumd_tls_max_handshakes`) |
@@ -981,7 +995,7 @@ Until its handshake timeout, a silent client loses its room only when a new
 client needs it: the broker is full, or its listener is at its own
 `max_connections`. In detail:
 
-- The connection limit (`max_connections`, 4,096 by default, of the listener or
+- The connection limit (`max_connections`, of the listener or
   of the broker) counts the TLS connections that wait too. A listener accepts
   no more as long as those whose handshake is not over hold as much room as
   they leave to the others: a flood on one listener leaves them half the room.
@@ -1012,8 +1026,8 @@ Each connection takes a file descriptor, and the broker keeps some for
 itself, so that the store, the journal, a reload and the stop still open
 their files with every connection taken: 32, 2 for each I/O thread (2 in all
 in the single-owner mode), and 7 for each listening socket (a listener
-without an address has two, IPv4 and IPv6). The default number of connections
-on one address needs 4,096 + 32 + 2 + 7 = 4,137 descriptors. A service commonly
+without an address has two, IPv4 and IPv6). So 100,000 connections
+on one address need 100,000 + 32 + 2 + 7 = 100,041 descriptors. A service commonly
 starts with a soft limit of 1,024 and a hard limit of 524,288: the start
 raises the soft limit to the hard limit, and nothing has to be set. A hard
 limit below the need does not refuse the start: the broker serves the
@@ -1104,8 +1118,8 @@ reads or leaves. Reserving each answer's place in the connection's own
 output when its packet is taken, deliveries seeing the room less those
 reservations, would close it without slowing anyone.
 
-With the default capacities there are 81,920 incoming exchange entries, twenty
-for each session the broker can hold (`global_max_clients`) whatever
+With 4,096 sessions, the least by default, there are 81,920 incoming exchange
+entries, twenty for each session the broker can hold (`global_max_clients`) whatever
 `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
 outgoing delivery table of 180,000 entries: one
@@ -1117,8 +1131,8 @@ window: PUBRELs a resumed session is sent again take none of the new
 connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
 a volatile queue of 32,768 entries. The memory of both is that of
-`mqttiumd_transit_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
-account has 180,000 references, 261,920 exchange slots and the memory
+`mqttiumd_transit_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. With as many
+sessions, the durable account has 180,000 references, 261,920 exchange slots and the memory
 `mqttiumd_stored_messages_limit` gives the stored messages. The slots are twenty
 for each session, for incoming QoS 2, and one for each message the store may
 hold, which a stored message sent at QoS 1 or 2 takes until its client has
@@ -2662,7 +2676,7 @@ the saved producer ClientID; normal output QoS0/1 and durable Finish apply to it
 targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
-There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 65,535 payload bytes and
+There is at most one intention for each session by default (`mqttiumd_max_wills`), of 65,535 payload bytes and
 `mqttiumd_max_topic_bytes` topic bytes each. They and the messages they become have a ninth of
 `mqttiumd_stored_messages_limit`, and an eighth of the number of stored messages, that no
 other message takes. The receipts of the CONNECTs with a Will are bounded in the
