@@ -66,7 +66,7 @@ use mqttiumd_lab::store::conformance::{
     INCARNATION, TOPIC, World, accounts_match_what_is_held, altered, fixture_limits, open,
     operation_id, publication_id,
 };
-use mqttiumd_lab::store::durable::MemoryStore;
+use mqttiumd_lab::store::durable::{MemoryStore, settled};
 use mqttiumd_lab::store::retained_conformance::expiry::at;
 use mqttiumd_store_api::{
     AdminCommand, Applied, Budget, Durability, DurableState, DurableStore, Limits, ReceiptLimit,
@@ -296,12 +296,15 @@ impl Twin {
         ));
     }
 
-    /// The state of the three stores, which is one.
+    /// The state of the three stores, which is one once each has let go the
+    /// values that no replay owes.
     fn state(&self) -> DurableState {
         let state = self.model.store.snapshot().expect("healthy");
         assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+        let expected = settled(&state);
         for log in [&self.grouped, &self.sequential] {
-            assert_eq!(log.store.snapshot().expect("healthy"), state);
+            let held = log.store.snapshot().expect("healthy");
+            assert_eq!(settled(&held), expected);
         }
         state
     }

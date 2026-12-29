@@ -243,7 +243,8 @@ fn an_invalid_route_never_panics_or_claims_an_allocation_failure() {
         "x''",
         "x'62616400'",
         "x'ff'",
-        "'$share/group/a'",
+        "'$share/group'",
+        "'$share//a'",
     ] {
         let damage = format!("UPDATE routes SET topic=CAST({filter} AS BLOB)");
         refused(&state, &damage, ReadError::InvalidData);

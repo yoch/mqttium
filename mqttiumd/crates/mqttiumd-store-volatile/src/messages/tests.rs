@@ -62,7 +62,7 @@ fn delivery(target: u32) -> Delivery {
 fn the_rows_are_small() {
     assert_eq!(size_of::<Message>(), 40);
     assert_eq!(size_of::<Rest>(), 88);
-    assert_eq!(size_of::<More>(), 64);
+    assert_eq!(size_of::<More>(), 96);
     assert_eq!(size_of::<(u32, Delivery)>(), 12);
 }
 

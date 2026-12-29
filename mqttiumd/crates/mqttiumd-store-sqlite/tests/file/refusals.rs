@@ -9,7 +9,7 @@ use super::{Files, start, states};
 
 #[test]
 fn another_schema_version_is_refused_and_its_file_is_unchanged() {
-    assert_eq!((SCHEMA_VERSION, SECURE_SCHEMA_VERSION), (24, 25));
+    assert_eq!((SCHEMA_VERSION, SECURE_SCHEMA_VERSION), (26, 27));
     let files = Files::of(&states::sessions());
     for version in (0..SCHEMA_VERSION).chain([SECURE_SCHEMA_VERSION, SECURE_SCHEMA_VERSION + 1]) {
         let conn = rusqlite::Connection::open(files.path()).expect("the file");
