@@ -1,17 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index c98574db390cd5a4b10d33f8836bc3ab12f585c1..6eaa67553dd39f00f4a6d1982d4ef9526be42885 100644
+index 1cbdf15f2d873110af44a5e0c786a40fb6fa153f..176db24193fcbfa7672493dfe7c5d1cb61722654 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -1018,6 +1018,8 @@ struct Slot {
-     /// The store has nothing of it (`Owner::plan_given`): its end needs no
-     /// command either.
-     in_memory: bool,
-+    /// MUTANT MQTT-4.3.3-13: original message expiry recorded for this exchange.
-+    expiry: Option<MessageExpiry>,
- }
- 
- impl Slot {
-@@ -5642,7 +5644,19 @@ impl Owner {
+@@ -5484,7 +5484,19 @@ impl Owner {
                          }
                      }
                      Some(frame) => {
@@ -32,7 +23,7 @@ index c98574db390cd5a4b10d33f8836bc3ab12f585c1..6eaa67553dd39f00f4a6d1982d4ef952
                          Change::End {
                              slot: index,
                              finished,
-@@ -6381,13 +6395,13 @@ impl Owner {
+@@ -6227,20 +6239,20 @@ impl Owner {
                  let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                  let op = in_flight.operation;
                  let Some(Input::Packet {
@@ -46,33 +37,60 @@ index c98574db390cd5a4b10d33f8836bc3ab12f585c1..6eaa67553dd39f00f4a6d1982d4ef952
 -                let topic = topic.clone();
 +                let (topic, expiry) = (topic.clone(), *expiry);
                  // Committed, it ends the older ones of its topic.
-                 if retain {
+                 if opening.retain {
                      self.pubsub.retained.admitted_behind(&in_flight, &topic);
-@@ -6411,6 +6425,7 @@ impl Owner {
-                     retired: false,
-                     digest,
-                     replaced: false,
-+                    expiry,
-                     in_memory: false,
-                 })?;
+                 } else {
+                     self.pubsub.retained.awaits_later(session, &topic, op);
+                 }
+-                self.push_slot(|| Slot::admitted(opening, (in_flight, topic), digest, lease))?;
++                self.push_slot(|| Slot::admitted(opening, (in_flight, topic, expiry), digest, lease))?;
                  let Unclaimed { read, kept } =
-@@ -6946,6 +6961,7 @@ impl Owner {
-                     state: SlotState::AwaitPubrel,
-                     retired: false,
-                     digest: Some(*digest),
-+                    expiry: None,
-                     replaced: false,
-                     in_memory: false,
-                 })?;
-diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
-index f1fe860bc2d4577b3dc21e558bc2c393158a8d7e..a01405f6b378dea2b5f84d4faaf79fac4b8ff62a 100644
---- a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
-+++ b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
-@@ -793,6 +793,7 @@ impl Owner {
+                     unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
+                 if !inline_claims.is_empty() || !kept.is_empty() {
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/exchange.rs b/mqttiumd/crates/mqttiumd-core/src/owner/exchange.rs
+index 7fc55659a49298a79fb915effd0aa0a00d77170d..16ef6463ca626318cf0eef29aaf71cde83306b38 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/exchange.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/exchange.rs
+@@ -121,6 +121,8 @@ pub(super) struct Slot {
+     /// The store has nothing of it (`Owner::plan_given`): its end needs no
+     /// command either.
+     pub(super) in_memory: bool,
++    /// MUTANT MQTT-4.3.3-13: original message expiry recorded for this exchange.
++    pub(super) expiry: Option<MessageExpiry>,
+ }
+ 
+ /// The PUBLISH that opens an exchange, and the identities it was given.
+@@ -141,12 +143,15 @@ impl Slot {
+     #[inline]
+     pub(super) fn admitted(
+         opening: Opening,
+-        (in_flight, topic): (InFlight, SharedBytes),
++        (in_flight, topic, expiry): (InFlight, SharedBytes, Option<MessageExpiry>),
+         digest: Option<MessageDigest>,
+         lease: LeaseKey,
+     ) -> Self {
+         let state = SlotState::AdmissionPending(in_flight, topic);
+-        Self::opened(opening, state, false, digest, lease)
++        Self {
++            expiry,
++            ..Self::opened(opening, state, false, digest, lease)
++        }
+     }
+ 
+     /// An exchange the store is told nothing of: its answer has left, or is
+@@ -186,6 +191,7 @@ impl Slot {
              digest,
              replaced: false,
-             in_memory: true,
+             in_memory,
 +            expiry: None,
-         })?;
-         self.lines.enters(given.bytes);
-         self.apply_live(given.live)?;
+         }
+     }
+ 
+@@ -215,6 +221,7 @@ impl Slot {
+             digest: Some(digest),
+             replaced: false,
+             in_memory: false,
++            expiry: None,
+         }
+     }
+ 
