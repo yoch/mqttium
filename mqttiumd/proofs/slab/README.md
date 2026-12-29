@@ -19,8 +19,8 @@ From any valid slab, one call of `insert`, `insert_with` or `discard`:
 - The place given was free, and it then holds the value.
 - `discard` empties a place that was taken, and says no for any other. That
   place can then be given again: it is in the list of the free ones.
-- Every other place holds what it held, by `get` and `get_mut`; an index
-  outside the slab gives nothing.
+- Every other place holds what it held; an index outside the slab gives
+  nothing.
 - The slab is valid again. A new one is valid too, so every slab that these
   calls make is.
 

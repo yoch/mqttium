@@ -148,6 +148,8 @@ def main(arguments: list[str]) -> int:
     print(f"{crate}: {seconds:.0f} s")
     if defects:
         print("\n".join(f"FAIL {defect}" for defect in defects), file=sys.stderr)
+        if not results:  # What the build or the tool said last.
+            print(*(logs / f"{crate}.log").read_text().splitlines()[-20:], sep="\n", file=sys.stderr)
         return 1
 
     with tempfile.TemporaryDirectory(prefix="mqttiumd-prove-") as directory:

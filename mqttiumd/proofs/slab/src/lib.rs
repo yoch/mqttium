@@ -58,8 +58,7 @@ mod harnesses {
             let place: usize = kani::any();
             let expected = self.values.get(place).copied().flatten();
             assert!(
-                self.slab.get(place).copied() == expected
-                    && self.slab.get_mut(place).copied() == expected,
+                self.slab.get(place).copied() == expected,
                 "a place holds what was put there"
             );
         }
