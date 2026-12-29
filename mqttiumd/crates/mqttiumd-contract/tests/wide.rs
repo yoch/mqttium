@@ -114,7 +114,7 @@ fn will() -> WideWill {
         route_revision: Revision::new(13),
         retain: false,
         message: message((Qos::AtLeastOnce, false), false, 0),
-        now: Default::default(),
+        now: MessageTime { logical: 16 },
     }
 }
 fn expiry() -> MessageExpiry {
@@ -181,7 +181,7 @@ const HEADER: usize = 7;
 /// Where the message begins in each kind.
 const ADMIT_MESSAGE: usize = HEADER + 96 + 8 + 8 + 2 + 8 + 8 + 1 + 1;
 const QOS0_MESSAGE: usize = HEADER + 96 + 40;
-const WILL_MESSAGE: usize = HEADER + 96 + 8 + 1;
+const WILL_MESSAGE: usize = HEADER + 96 + 8 + 8 + 1;
 /// Where its fields are in the message of the examples.
 const TOPIC: usize = 2;
 const LENGTH: usize = TOPIC + 3 + 32;
@@ -220,7 +220,7 @@ fn each_kind_has_the_bytes_of_its_layout() {
     assert_eq!(encode(&Recipe::WideRetainedQos0(qos0())), bytes);
 
     let mut bytes = b"MQDR\0\x01\x1c".to_vec();
-    numbers(&mut bytes, &[1, 2, 3, 4, 1, 2, 3, 3, 1, 2, 3, 6]);
+    numbers(&mut bytes, &[1, 2, 3, 4, 1, 2, 3, 3, 16, 1, 2, 3, 6]);
     numbers(&mut bytes, &[13]);
     bytes.push(0);
     message_bytes(&mut bytes, 1_025, 0, 0b001);

@@ -3874,7 +3874,7 @@ mod tests {
         let mut wide_will = Vec::new();
         wide_will.extend_from_slice(b"MQDR\0\x01");
         wide_will.push(22);
-        wide_will.extend_from_slice(&[0u8; 32 * 3 + 8]); // op, will, pub, route_rev
+        wide_will.extend_from_slice(&[0u8; 32 * 2 + 8 + 32 + 8]); // op, will, now, pub, route_rev
         wide_will.extend_from_slice(&1u16.to_be_bytes());
         wide_will.push(b'a');
         wide_will.extend_from_slice(&[0u8; 32 + 8 * 5]); // payload + costs

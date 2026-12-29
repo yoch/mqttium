@@ -5087,8 +5087,9 @@ impl Runtime<'_> {
     /// scan finds is the index's earliest entry; a deadline already passed
     /// when the wait is asked makes it zero; the wait ends no later than
     /// each finite deadline still to come (none missing), and may be at or
-    /// before `now` only when a session or a checkpoint threshold is due (a
-    /// genuinely idle broker does not wait zero). The boot-time timer's arm
+    /// before `now` only when a session, a Will or a checkpoint threshold is
+    /// due (a genuinely idle broker does not wait zero). The next Will is read
+    /// from the owner as a session is. The boot-time timer's arm
     /// is checked against the scan's earliest deadline
     /// (`SessionDeadlines::check_boot_arm`).
     #[cfg(test)]
@@ -5124,6 +5125,14 @@ impl Runtime<'_> {
                 due = true;
             } else if let Some(instant) = at.checked_add(Duration::from_nanos(deadline - logical)) {
                 owed.push((format!("session {}", session.get()), instant));
+            }
+        }
+        let next_will = self.owner.next_will();
+        if let Some(will) = next_will {
+            if logical >= will {
+                due = true;
+            } else if let Some(instant) = at.checked_add(Duration::from_nanos(will - logical)) {
+                owed.push(("the next Will".to_owned(), instant));
             }
         }
         if used {
@@ -5174,6 +5183,13 @@ impl Runtime<'_> {
                 until.is_some_and(|until| until <= now),
                 "session {} is overdue, yet the index waits until {:?}",
                 session.get(),
+                until.map(|until| until.saturating_duration_since(now)),
+            );
+        }
+        if next_will.is_some_and(|will| will <= asked) {
+            assert!(
+                until.is_some_and(|until| until <= now),
+                "a Will is overdue, yet the index waits until {:?}",
                 until.map(|until| until.saturating_duration_since(now)),
             );
         }

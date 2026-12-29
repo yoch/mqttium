@@ -1,7 +1,8 @@
 use mqttiumd_contract::{
-    capacity::*, command::*, ids::*, packet::SharedBytes, receipts::ReceiptClass, session::*,
-    will::*,
+    capacity::*, command::*, ids::*, packet::SharedBytes, properties::PublishProperties,
+    receipts::ReceiptClass, session::*, will::*,
 };
+use std::sync::Arc;
 fn op(n: u64) -> OperationId {
     OperationId::new(
         StoreIncarnation::new(1),
@@ -129,6 +130,125 @@ fn will_open_end_and_publication_have_distinct_strict_roundtrips() {
     assert!(!debug.contains("offline"));
     assert!(!debug.contains("atelier"));
 }
+/// The Open of a Will with these `properties`, without a user.
+fn open_with(properties: WillProperties) -> Recipe {
+    Recipe::SessionLifecycle(SessionLifecycle {
+        operation: op(8),
+        action: SessionAction::OpenWillAt {
+            owner: None,
+            client_id: bytes(b"c"),
+            expected: None,
+            clean_start: false,
+            expiry: SessionExpiry::Never,
+            now: 100,
+            will: Some(WillSpec {
+                retain: true,
+                qos: mqttiumd_contract::packet::Qos::AtMostOnce,
+                topic: bytes(b"t"),
+                payload: bytes(b"off"),
+                properties,
+            }),
+        },
+    })
+}
+
+/// The bytes that the independent reader of the formats is given too
+/// (`tests/oracle/tests/test_will_formats.py`): the delay, whether there is an
+/// expiry and which, whether the message has properties, their length and they.
+#[test]
+fn the_properties_of_a_will_follow_its_payload() {
+    let decode = |bytes: &[u8]| Recipe::decode_canonical(bytes, 16, 1024);
+    let before = [
+        b"MQDR\0\x01\x08".as_slice(),
+        &op(8).to_be_bytes(),
+        &[9, 0, 1, 0, 0, 1, b'c'],
+        &100u64.to_be_bytes(),
+        &[0, 1, 1, 0, 0, 1, b't', 0, 0, 0, 3, b'o', b'f', b'f'],
+    ]
+    .concat();
+    let format = Some(1);
+    let message = Some(Arc::new(PublishProperties {
+        payload_format_indicator: format,
+        content_type: Some(bytes(b"text")),
+        ..Default::default()
+    }));
+    let most = message.clone().map(|message| {
+        Arc::new(PublishProperties {
+            content_type: Some(SharedBytes::copy_from(&[b'x'; 65_530], 65_535).unwrap()),
+            ..Arc::unwrap_or_clone(message)
+        })
+    });
+    for (delay, expiry, message, after) in [
+        (
+            258,
+            None,
+            None,
+            vec![0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            0,
+            Some(0),
+            None,
+            vec![0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            9,
+            Some(7),
+            message,
+            [
+                &[0, 0, 0, 9, 1, 0, 0, 0, 7, 1, 0, 0, 0, 8, 3, 1, 0, 4][..],
+                b"text",
+            ]
+            .concat(),
+        ),
+    ] {
+        let properties = WillProperties {
+            delay,
+            expiry,
+            message,
+        };
+        let recipe = open_with(properties);
+        let mut encoded = Vec::new();
+        recipe.encode_canonical(&mut encoded).unwrap();
+        assert_eq!(encoded, [&before[..], &after].concat());
+        assert_eq!(decode(&encoded), Ok(recipe));
+        // No byte less, and none of them in another way.
+        for length in before.len()..encoded.len() {
+            assert!(decode(&encoded[..length]).is_err(), "{length}");
+        }
+        for (at, byte) in [(4, 2), (9, 2), (9, after[9] ^ 1)] {
+            let mut other = encoded.clone();
+            other[before.len() + at] = byte;
+            assert!(decode(&other).is_err(), "{at} {byte}");
+        }
+    }
+    // Without properties, it is written without them.
+    let mut plain = Vec::new();
+    open_with(WillProperties::default())
+        .encode_canonical(&mut plain)
+        .unwrap();
+    assert_eq!(plain[39], 8);
+    let none = [&before[..], &[0; 14]].concat();
+    assert!(decode(&none).is_err());
+    // As many bytes as a payload, in the packet: 2 and 3 + 65,530.
+    let within = |message| {
+        let properties = WillProperties {
+            message,
+            ..Default::default()
+        };
+        open_with(properties).encode_canonical(&mut Vec::new())
+    };
+    assert_eq!(within(most.clone()), Ok(()));
+    let over = most.map(|message| {
+        Arc::new(PublishProperties {
+            response_topic: Some(bytes(b"a")),
+            ..Arc::unwrap_or_clone(message)
+        })
+    });
+    let refused = Err(RecipeError::InvalidField("will_properties"));
+    assert_eq!(within(over), refused);
+}
+
 /// A session has a target for each of its copies, one after the other, and the
 /// sessions come in ascending order.
 #[test]

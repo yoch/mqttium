@@ -2,8 +2,11 @@
 //! message, from the program and in each storage mode: when it is published, who
 //! takes it back, and what its readers get.
 //!
-//! No absence is inferred from a silent read: a reader that must not get a Will
-//! gets the message published behind it first.
+//! Native witnesses of the conformance gate: a message `conformance-guard:
+//! <name>` names what must hold before a claim is graded, `conformance-assert:
+//! <name>` the claim's own observation. No absence is inferred from a silent
+//! read: a reader that must not get a Will gets the message published behind it
+//! first.
 #![cfg(target_os = "linux")]
 use crate::support::{Broker, Client, broker_command, packet, read_varint, text};
 
@@ -173,6 +176,18 @@ fn a_will_goes_when_it_is_due_with_its_properties() {
             let left = &mut properties[lifetime + 1..lifetime + 5];
             assert!((95..=100).contains(&left[3]), "{left:?}");
             left[3] = 100;
+            let user = |properties: &[u8]| {
+                let user = |(id, _): &(u8, Vec<u8>)| *id == 0x26;
+                sorted(properties)
+                    .into_iter()
+                    .filter(user)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                user(&properties),
+                user(&of_message()),
+                "conformance-assert: will-user-properties-in-order"
+            );
             // In any order between them: only User Properties have one.
             assert_eq!(sorted(&properties), sorted(&of_message()));
             says(&mut other, "");
@@ -210,13 +225,20 @@ fn a_client_back_in_time_takes_its_will_back() {
         let broker = broker(&dir, mode, 0);
         let mut reader = reader(&broker);
         let (source, _) = connect(&broker, "source", leaves(2, HOUR));
+        let lost = Instant::now();
         drop(source);
         std::thread::sleep(Duration::from_millis(300));
+        let in_time = lost.elapsed() < Duration::from_millis(1_500);
+        assert!(in_time, "conformance-guard: in time ({mode})");
         let (mut back, present) = connect(&broker, "source", RESUMES);
-        assert!(present, "{mode}");
+        assert!(present, "conformance-guard: resumed ({mode})");
         std::thread::sleep(Duration::from_millis(2_500));
         says(&mut back, "online");
-        assert_eq!(reads(&mut reader).0, "online", "{mode}");
+        assert_eq!(
+            reads(&mut reader).0,
+            "online",
+            "conformance-assert: will-withheld ({mode})"
+        );
         // It has no Will any more.
         drop(back);
         let (mut back, _) = connect(&broker, "source", RESUMES);

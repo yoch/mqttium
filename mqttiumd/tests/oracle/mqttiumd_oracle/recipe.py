@@ -44,6 +44,7 @@ MAX_SESSION_CLIENT_BYTES = 65_535
 MAX_SESSION_OWNER_BYTES = 1024
 MAX_WILL_TOPIC_BYTES = 65_535
 MAX_WILL_PAYLOAD_BYTES = 65_535
+MAX_WILL_PROPERTY_BYTES = MAX_WILL_PAYLOAD_BYTES
 MAX_WILL_TARGETS = 1_024
 MAX_PROPERTY_BYTES = 1_115_136
 _USER_PROPERTY = 0x26
@@ -169,6 +170,7 @@ class RetainedQos0:
 class WillPublication:
     operation: tuple
     will: tuple
+    now: MessageTime
     publication: tuple
     route_revision: int
     topic: bytes
@@ -392,6 +394,11 @@ class WillSpec:
     payload: bytes
     retain: bool
     qos: int = 1
+    # Its Will Delay Interval, its Message Expiry Interval and the properties of
+    # its message.
+    delay: int = 0
+    expiry: int | None = None
+    properties: "PublishProperties | None" = None
 
 
 @dataclass(frozen=True)
@@ -495,6 +502,20 @@ class _Reader:
     def message_expiry(self) -> MessageExpiry:
         return MessageExpiry(self.message_time(), self.number(4))
 
+    def will_properties(self) -> tuple:
+        """The delay, the expiry and the properties of the message of a Will."""
+        delay = self.number(4)
+        expires, expiry = self.boolean(), self.number(4)
+        present, length = self.boolean(), self.number(4)
+        if (expiry and not expires) or present != (length > 0):
+            raise RecipeError("invalid Will properties")
+        properties = None
+        if present:
+            properties = _decode_publish_properties(self.take(length), MAX_WILL_PROPERTY_BYTES)
+        if delay == 0 and not expires and not present:
+            raise RecipeError("non-canonical Will-aware Open")
+        return delay, expiry if expires else None, properties
+
     def will_spec(self, retain: bool) -> WillSpec:
         length = self.number(2)
         if not 1 <= length <= MAX_WILL_TOPIC_BYTES:
@@ -560,7 +581,7 @@ def _valid_response_topic(raw: bytes) -> bool:
     return bool(raw) and _valid_mqtt_utf8(raw) and not any(b in (35, 43) for b in raw)
 
 
-def _decode_publish_properties(raw: bytes) -> PublishProperties:
+def _decode_publish_properties(raw: bytes, most: int = MAX_PROPERTY_BYTES) -> PublishProperties:
     reader = _Reader(raw)
     flags = reader.number(1)
     if flags == 0 or (flags & ~_ALL_PROP_FLAGS):
@@ -610,7 +631,7 @@ def _decode_publish_properties(raw: bytes) -> PublishProperties:
         + (3 + len(correlation_data) if correlation_data is not None else 0)
         + sum(5 + len(k) + len(v) for k, v in user_properties)
     )
-    if packet_bytes > MAX_PROPERTY_BYTES:
+    if packet_bytes > most:
         raise RecipeError("publish properties too large")
     return PublishProperties(
         payload_format_indicator=pfi,
@@ -762,7 +783,8 @@ def decode(data: bytes, *, _target_limit: int | None = None):
         recipe = WithClaims(inner, _checked_claims(admission.targets, claims))
     elif kind in (WILL_PUBLICATION, RETAINED_WILL_PUBLICATION, WIDE_RETAINED_WILL_PUBLICATION):
         wide = kind == WIDE_RETAINED_WILL_PUBLICATION
-        operation, will, publication = reader.scoped(), reader.scoped(), reader.scoped()
+        operation, will, now = reader.scoped(), reader.scoped(), reader.message_time()
+        publication = reader.scoped()
         route_revision = reader.number(8)
         topic_length = reader.number(2)
         if not 1 <= topic_length <= MAX_WILL_TOPIC_BYTES:
@@ -791,7 +813,7 @@ def decode(data: bytes, *, _target_limit: int | None = None):
                 raise RecipeError("invalid Will live RETAIN mask")
         else:
             live_retain = None
-        recipe = WillPublication(operation, will, publication, route_revision, topic,
+        recipe = WillPublication(operation, will, now, publication, route_revision, topic,
                                  payload, length, costs, targets, live_retain)
     elif kind == EXPIRING_PUBLICATION:
         admission = _nested(
@@ -976,14 +998,14 @@ def decode(data: bytes, *, _target_limit: int | None = None):
             detached_operation = reader.scoped()
             deadline = reader.number(8) if reader.boolean() else None
             recipe = SessionExpire(operation, guard, detached_operation, deadline, reader.number(8))
-        elif action in (5, 7, 8):
+        elif action in (5, 7, 8, 9):
             clean_start = reader.boolean()
             expiry = reader.session_expiry()
             expected = reader.session_guard() if reader.boolean() else None
             client = reader.client_id()
             now = reader.number(8)
             owner = None
-            if action == 8 and reader.boolean():
+            if action >= 8 and reader.boolean():
                 length = reader.number(2)
                 if length > MAX_SESSION_OWNER_BYTES:
                     raise RecipeError("invalid session owner length")
@@ -996,7 +1018,7 @@ def decode(data: bytes, *, _target_limit: int | None = None):
                     raise RecipeError("invalid session owner")
             will = None
             if reader.boolean():
-                if action == 8:
+                if action >= 8:
                     retain = reader.boolean()
                     qos = reader.number(1)
                     if qos > 2:
@@ -1004,10 +1026,12 @@ def decode(data: bytes, *, _target_limit: int | None = None):
                 else:
                     retain, qos = action == 7, 1
                 will = reader.will_spec(retain)
-                will = WillSpec(will.topic, will.payload, will.retain, qos)
-            if action == 7 and will is None:
-                raise RecipeError("retained Will descriptor is required")
-            # Action 8 is the only form of an owner or of a Will QoS other than 1.
+                properties = reader.will_properties() if action == 9 else ()
+                will = WillSpec(will.topic, will.payload, will.retain, qos, *properties)
+            if action in (7, 9) and will is None:
+                raise RecipeError("a Will descriptor is required")
+            # Action 9 is the only form of the properties of a Will, action 8 that of
+            # an owner or of a Will QoS other than 1 without them.
             if action == 8 and owner is None and (will is None or will.qos == 1):
                 raise RecipeError("non-canonical Will-aware Open")
             recipe = SessionOpenWillAt(operation, clean_start, expiry, expected, client, now, will,

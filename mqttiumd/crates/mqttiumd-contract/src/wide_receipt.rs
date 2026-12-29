@@ -184,6 +184,7 @@ impl WideReceipt {
             }
             KIND_WIDE_WILL if wrappers & !IDENTIFIED == 0 => {
                 let source = WideSource::Will(r.operation()?);
+                let _now = r.u64()?;
                 let publication = id(&mut r)?;
                 let _route_revision = r.u64()?;
                 (publication, source, r.boolean("retain")?, 0)

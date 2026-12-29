@@ -29,7 +29,8 @@ def end_will(*, publish=True, observed_at=100):
 
 
 def publication(*, topic=TOPIC, qos=1, cause=1, target=2, count=1, payload_length=7, mask=None):
-    header = (PREFIX + bytes([17 if mask is None else 18]) + scoped(10) + scoped(8) + scoped(11) + be(1)
+    header = (PREFIX + bytes([17 if mask is None else 18]) + scoped(10) + scoped(8) + be(100) + scoped(11)
+              + be(1)
               + be(len(topic), 2) + topic + scoped(12) + be(payload_length)
               + be(7) + be(count) + be(0) + be(1) + bytes([count]))
     targets = b"".join(be(target + index) + be(1) + be(index, 4) + bytes([qos, cause])
@@ -78,6 +79,27 @@ class WillRecipes(unittest.TestCase):
         for data in [valid[:cut] for cut in range(len(valid))] + [valid + b"\x00"]:
             with self.subTest(data=data.hex()), self.assertRaises(recipe.RecipeError):
                 recipe.decode(data)
+
+    def test_action9_carries_the_properties_after_the_payload(self):
+        """The bytes of `crates/mqttiumd-contract/tests/will.rs`."""
+        before = (PREFIX + b"\x08" + scoped(8) + bytes([9, 0, 1, 0]) + be(1, 2) + b"c" + be(100)
+                  + bytes([0, 1, 1, 0]) + be(1, 2) + b"t" + be(3, 4) + b"off")
+        message = recipe.PublishProperties(1, b"text", None, None, ())
+        for after, expected in (
+            (be(258, 4) + bytes(10), (258, None, None)),
+            (be(0, 4) + b"\x01" + bytes(9), (0, 0, None)),
+            (be(9, 4) + b"\x01" + be(7, 4) + b"\x01" + be(8, 4) + bytes([3, 1, 0, 4]) + b"text",
+             (9, 7, message)),
+        ):
+            with self.subTest(expected=expected):
+                will = recipe.decode(before + after).will
+                self.assertEqual((will.topic, will.payload, will.retain, will.qos), (b"t", b"off", True, 0))
+                self.assertEqual((will.delay, will.expiry, will.properties), expected)
+                for data in [before + after[:cut] for cut in range(len(after))] + [before + after + b"\x00"]:
+                    with self.assertRaises(recipe.RecipeError):
+                        recipe.decode(data)
+        with self.assertRaises(recipe.RecipeError):
+            recipe.decode(before + bytes(14))
 
     def test_end_keeps_the_original_attachment_observation_and_publish_intent(self):
         for publish in (False, True):

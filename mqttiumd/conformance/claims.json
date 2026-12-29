@@ -3110,6 +3110,42 @@
     },
     {
       "version": "5.0",
+      "statement": "MQTT-3.1.3-9",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+        "test": "a_client_back_in_time_takes_its_will_back",
+        "package": "mqttiumd",
+        "target": "wire",
+        "path": "will_delay::a_client_back_in_time_takes_its_will_back"
+      },
+      "assertion": "will-withheld",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.3-9.mutant"
+      },
+      "mutant_does": "A CONNECT that resumes the session before the Will is due waits until it is published",
+      "excludes": "Excludes publishing the Will, before or after its delay of 2 s, once its client has resumed the session within 1.5 s of the loss, in each storage mode."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.3-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+        "test": "a_will_goes_when_it_is_due_with_its_properties",
+        "package": "mqttiumd",
+        "target": "wire",
+        "path": "will_delay::a_will_goes_when_it_is_due_with_its_properties"
+      },
+      "assertion": "will-user-properties-in-order",
+      "mutant": {
+        "runtime": "user-properties-reversed"
+      },
+      "mutant_does": "The forwarded User Properties are reversed",
+      "excludes": "Excludes a Will published with its User Properties missing, altered or in another order, two of them being the same, whether it was due at once or after a delay, in each storage mode."
+    },
+    {
+      "version": "5.0",
       "statement": "MQTT-3.1.2-8",
       "witness": {
         "kind": "native",
@@ -3136,7 +3172,7 @@
         "witness": "2e412e5870a055f852c570a24cac3261677ff0069594748eb324ad6c0c617644",
         "mutant": "5f70a1ead7945c461872aec42957cb11bdc56f60fc1fd861c77ea3b08985b9cb"
       },
-      "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here."
+      "reading": "Scoped to a Will without a Will Delay Interval, of a session that ends with its connection: it is due on the loss itself. The delay, an earlier end of the session and a timely return are those of 5.0 MQTT-3.1.3-9 and of `crates/mqttiumd/tests/wire/will_delay.rs`."
     },
     {
       "version": "3.1.1",
@@ -7663,9 +7699,9 @@
       },
       "assertion": "refusal-connack-closes",
       "mutant": {
-        "runtime": "will-qos-refusal-kept-open"
+        "runtime": "will-refusal-kept-open"
       },
-      "mutant_does": "An MQTT 5 CONNECT refused for its Will Delay Interval (CONNACK 0x83) is not closed by the refusal",
+      "mutant_does": "An MQTT 5 CONNECT refused for its Will, which is not the text it says (CONNACK 0x99), is not closed by the refusal",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -7676,7 +7712,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes leaving the connection open after a CONNACK 0x83 refusing a Will Delay Interval, written or suppressed by Maximum Packet Size 4.",
+      "excludes": "Excludes leaving the connection open after a CONNACK 0x99 refusing a Will that is not the text it says, written or suppressed by Maximum Packet Size 4.",
       "reviewed": {
         "by": "independent review, the witnesses read the store with its log",
         "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
@@ -8787,7 +8823,7 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83 (a User Name outside the profile, or a Will Delay Interval), 0x85 or 0x8C.",
+      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83 (a User Name outside the profile), 0x99 (a Will that is not the text it says), 0x85 or 0x8C.",
       "reviewed": {
         "by": "independent review, the joined version D",
         "at": "a3946b1a4",

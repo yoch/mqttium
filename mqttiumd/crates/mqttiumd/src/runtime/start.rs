@@ -2902,8 +2902,8 @@ pub(super) fn run_inner_with(
                         // The highest Will QoS accepted: 0, 1 and 2 are.
                         "will_qos": 2,
                         "will_retain": true,
-                        "will_delay_interval": 0,
-                        "will_message_expiry": false,
+                        "will_delay_interval": u32::MAX,
+                        "will_message_expiry": true,
                         "max_will_intents": capacities.wills,
                         "max_will_receipt_bytes": 8388608,
                     },

@@ -25,7 +25,8 @@ QoS 2 with the same durable admission and replay state as MQTT 5.
 [record 0041](decisions/0041-outgoing-qos2.md) describes the outbound exchanges.
 
 The product receives QoS 0/1/2 publications on both protocol levels, including
-durable retained values and zero-delay QoS 1 Wills with optional Retain.
+durable retained values and Wills, with their delay, their properties and
+optional Retain.
 MQTT 5 supports Message Expiry. The broker delivers
 at QoS 0, 1 or 2 to persistent exact and hierarchical subscriptions. Sessions and filters
 are durable. A connected session receives QoS 0 publications by a bounded volatile path;
@@ -848,9 +849,9 @@ unaltered to MQTT 5 subscribers, live and in retained replay, and left out
 of the PUBLISH an MQTT 3.1.1 subscriber receives. Only the length of the
 packet, 1,115,136 bytes, bounds them and the number of User Properties; a
 longer packet is refused with 0x95. A Payload Format
-Indicator of 1 over a payload that is not UTF-8 is refused with 0x99. A
-Will that carries any property other than a zero Will Delay Interval, a
-User Property included, is refused at CONNECT.
+Indicator of 1 over a payload that is not UTF-8 is refused with 0x99. The
+message of a Will has the properties that its CONNECT gave, under the same
+rules.
 Malformed options are distinguished from well-formed unsupported options.
 
 Necessary CONNECT properties are validated. Peer Maximum Packet Size constrains
@@ -2601,9 +2602,9 @@ Message Expiry does not implement
 dynamic authentication or schema migration.
 
 
-## Zero-delay durable Will (record 0034)
+## Durable Will (record 0034)
 
-A CONNECT Will is accepted at QoS 0, 1 or 2 and published at its QoS, with either RETAIN value and a Will Delay Interval absent or zero.
+A CONNECT Will is accepted at QoS 0, 1 or 2 and published at its QoS, with either RETAIN value.
 The broker binds
 localhost by default. The authenticated listener has a separate configuration and storage profile.
 
@@ -2613,8 +2614,21 @@ code a client may send request it.
 EOF/RST, transport error, Keep Alive expiry and a protocol close after accepted
 Open make it Pending, unless a normal DISCONNECT the transport decoded before
 the end or the failure decides the close first (see the end of a client's
-stream above). Takeover closes the old transport and admits its zero-delay
-Will before opening the replacement, including Clean Start0. Peer.session and
+stream above).
+
+A Will has one time at which it is due, fixed in the commit that records the loss
+of its connection: once its Will Delay Interval has passed, or when its session
+ends if that comes first. Without a delay, or for a session that ends with its
+connection, that is at once. Until then a CONNECT that resumes the session takes
+the Will back in its own commit, and it is never published. From then on, the Will
+is published before the session of a new CONNECT of that client opens. A CONNECT
+with Clean Start 1 ends the session, so its Will goes at once, before that CONNECT
+is answered. The time stands across a restart: a Will that waited is published
+when it is due, or at the start if that has passed. The Wills of the clients that
+were connected when the broker stopped begin their delay at the start.
+
+A takeover follows the same rules: it closes the old transport, and the new
+CONNECT takes a Will that waits back, or has it published first. Peer.session and
 the original opening OperationId guard delayed closure; ClientID is not an
 attachment identity. A rejected CONNECT installs nothing. A committed Open may
 survive even if the client did not receive CONNACK.
@@ -2661,8 +2675,10 @@ qualified K1/K2b/K3 fixture campaigns. Hex-encoded maximum-capacity Will snapsho
 may exceed the independent document reader's16MiB evidence budget: that reader
 refuses them; product bounded raw readers retain their32MiB limit.
 
-Will Message Expiry, nonzero Will Delay and other Will
-properties are explicitly refused (0x83). Cancellation survives a crash only after its
+The message of a Will is published with the Payload Format Indicator, Content
+Type, Response Topic, Correlation Data and User Properties of its CONNECT, whose
+bytes count with those of its payload. Its Message Expiry Interval begins when it
+is published. Cancellation survives a crash only after its
 transaction commits; a parsed normal DISCONNECT followed by an earlier crash
 cannot leave recoverable proof of an uncommitted cancellation. Server shutdown
 or failure may defer Wills until restart. This is not a guarantee of notification

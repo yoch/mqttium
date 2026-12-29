@@ -231,7 +231,7 @@ def wide_will_publication(*, count=17, live_retain=None):
         be(2 + idx) + be(1) + be(idx, 4) + bytes([1, 1]) for idx in range(count)
     )
     body = (
-        header(22) + scoped(10) + scoped(8) + scoped(11) + be(1)
+        header(22) + scoped(10) + scoped(8) + be(100) + scoped(11) + be(1)
         + be(len(topic), 2) + topic + scoped(12) + be(7)
         + be(7) + be(count) + be(0) + be(1)
         + be(count, 2) + targets

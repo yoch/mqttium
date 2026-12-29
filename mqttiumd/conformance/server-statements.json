@@ -65,7 +65,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
-            "test": "utf8_bom_is_preserved_and_unsupported_tails_are_validated"
+            "test": "utf8_bom_is_preserved_and_tails_are_validated"
           }
         ],
         "evidence_kind": "direct",
@@ -447,7 +447,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_flag_1_stores_the_will`): a CONNECT with Will Flag 1 whose connection is then lost: its Will is published within 40 marker rounds (`will-stored`). Runtime mutant `will-dropped-at-connect`. Previous note: The Will is durable in the store before the CONNECT result is relayed. Only a QoS 1, zero-delay, property-free Will is accepted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_flag_1_stores_the_will`): a CONNECT with Will Flag 1 whose connection is then lost: its Will is published within 40 marker rounds (`will-stored`). Runtime mutant `will-dropped-at-connect`. Previous note: The Will is durable in the store before the CONNECT result is relayed."
       },
       {
         "id": "MQTT-3.1.2-8",
@@ -483,7 +483,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a non-zero Will Delay is refused by the profile. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. A non-zero Will Delay Interval is refused, so that branch does not exist."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a Will that waits is that of 5.0 MQTT-3.1.3-9. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. With a Will Delay Interval, `crates/mqttiumd/tests/wire/will_delay.rs`: it is published once the delay has passed or the session has ended, also after a restart, and not if its client comes back to the session before."
       },
       {
         "id": "MQTT-3.1.2-9",
@@ -498,7 +498,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
-            "test": "utf8_bom_is_preserved_and_unsupported_tails_are_validated"
+            "test": "utf8_bom_is_preserved_and_tails_are_validated"
           }
         ],
         "evidence_kind": "direct",
@@ -570,14 +570,14 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
-            "test": "will_profile_refusals_do_not_accept_ignored_properties"
+            "test": "a_will_keeps_its_qos_and_its_properties"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
             "test": "reserved_will_qos_is_a_malformed_packet"
           }
         ],
-        "note": "Will QoS 0, 1 and 2 are accepted and kept (record 0080). On the wire (`wire/will_qos_wire.rs::a_will_is_published_at_its_qos`): a connection lost without DISCONNECT publishes its Will to a QoS 2 subscriber at QoS 0, 1 and 2 as asked; a QoS 2 Will queued for an offline subscriber survives a restart and is delivered at QoS 2 (`a_qos2_will_survives_a_restart_before_its_delivery`). The decoder keeps the QoS (`codec.rs::will_profile_refusals_do_not_accept_ignored_properties`); Will QoS 3 is a Malformed Packet closed without CONNACK (`reserved_will_qos_is_a_malformed_packet`). Previous note: Only Will QoS 1 is accepted: Will QoS 2 was answered with CONNACK 0x9B and Will QoS 0 with 0x83, then closed.",
+        "note": "Will QoS 0, 1 and 2 are accepted and kept (record 0080). On the wire (`wire/will_qos_wire.rs::a_will_is_published_at_its_qos`): a connection lost without DISCONNECT publishes its Will to a QoS 2 subscriber at QoS 0, 1 and 2 as asked; a QoS 2 Will queued for an offline subscriber survives a restart and is delivered at QoS 2 (`a_qos2_will_survives_a_restart_before_its_delivery`). The decoder keeps the QoS (`codec.rs::a_will_keeps_its_qos_and_its_properties`); Will QoS 3 is a Malformed Packet closed without CONNACK (`reserved_will_qos_is_a_malformed_packet`). Previous note: Only Will QoS 1 is accepted: Will QoS 2 was answered with CONNACK 0x9B and Will QoS 0 with 0x83, then closed.",
         "evidence_kind": "direct"
       },
       {
@@ -1077,23 +1077,37 @@
         "id": "MQTT-3.1.3-9",
         "feature": "will",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+            "test": "a_client_back_in_time_takes_its_will_back",
+            "assertion": "will-withheld"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/waits.rs",
+            "test": "the_end_of_an_absent_session_makes_its_will_due"
+          }
         ],
-        "note": "A non-zero Will Delay Interval is refused with CONNACK 0x83 (`will_profile_refusals_do_not_accept_ignored_properties`), so no delayed Will exists to withhold."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/wire/will_delay.rs::a_client_back_in_time_takes_its_will_back`), in each storage mode: a client whose Will waits 2 s comes back to its session within 1.5 s of the loss. Its Will is not published, then nor once the 2 s have passed (`will-withheld`). Diff mutant `MQTT-3.1.3-9.mutant`."
       },
       {
         "id": "MQTT-3.1.3-10",
         "feature": "will",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+            "test": "a_will_goes_when_it_is_due_with_its_properties",
+            "assertion": "will-user-properties-in-order"
+          }
         ],
-        "note": "A Will carrying a User Property, or any property other than a zero Will Delay Interval, is refused with CONNACK 0x83."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/wire/will_delay.rs::a_will_goes_when_it_is_due_with_its_properties`), in each storage mode: a Will with three User Properties, two of them the same, is published with them in their order (`will-user-properties-in-order`). Runtime mutant `user-properties-reversed`."
       },
       {
         "id": "MQTT-3.1.3-11",
@@ -1276,7 +1290,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::data_after_a_refused_connect_is_not_processed`): a CONNECT refused with an error CONNACK (a Will Delay Interval, 0x83), written together with a valid CONNECT (Clean Start 1) of a ClientID held by a connected client and a PINGREQ: after the refusal the connection is closed, the CONNECT and PINGREQ get no answer and the holder still answers three PINGREQ rounds (no take-over) (`refused-input-ignored`). Runtime mutant `refused-input-read` (the closing check of the read loops in `runtime.rs`). AUTH after a refusal is not exercised (enhanced authentication is refused by the profile). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connections) A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will that is not the text it says, CONNACK 0x99); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::data_after_a_refused_connect_is_not_processed`): a CONNECT refused with an error CONNACK (a Will that is not the text it says, 0x99), written together with a valid CONNECT (Clean Start 1) of a ClientID held by a connected client and a PINGREQ: after the refusal the connection is closed, the CONNECT and PINGREQ get no answer and the holder still answers three PINGREQ rounds (no take-over) (`refused-input-ignored`). Runtime mutant `refused-input-read` (the closing check of the read loops in `runtime.rs`). AUTH after a refusal is not exercised (enhanced authentication is refused by the profile). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connections) A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
       },
       {
         "id": "MQTT-3.2.0-1",
@@ -1441,7 +1455,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completion (`refusal-at-session-open-session-present-0`, same test): a refusal decided when the session is opened, CONNACK 0x97 for the quota of sessions, is built in another place and has Session Present 0; diff mutant `MQTT-3.2.2-6-session-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusal_connack_has_session_present_0`): a ClientID with a stored session (Session Present 1 on resume, guard) sends a CONNECT refused for its Will Delay Interval: the CONNACK 0x83 has Session Present 0 (`refusal-session-present-0`). Runtime mutant `refusal-session-present`. Previous note: Every refusing CONNACK has a zero flags byte."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will that is not the text it says, CONNACK 0x99, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completion (`refusal-at-session-open-session-present-0`, same test): a refusal decided when the session is opened, CONNACK 0x97 for the quota of sessions, is built in another place and has Session Present 0; diff mutant `MQTT-3.2.2-6-session-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusal_connack_has_session_present_0`): a ClientID with a stored session (Session Present 1 on resume, guard) sends a CONNECT refused for its Will, which is not the text it says: the CONNACK 0x99 has Session Present 0 (`refusal-session-present-0`). Runtime mutant `refusal-session-present`. Previous note: Every refusing CONNACK has a zero flags byte."
       },
       {
         "id": "MQTT-3.2.2-7",
@@ -1465,7 +1479,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completion (`refusing-connack-at-session-open-closed`, same test): the session-open refusal (Will table full) is a complete CONNACK 0x97, then the passive close within the same 1.5 s budget from before the TCP connect; diff mutant `MQTT-3.2.2-7-session-open-kept-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusing_connack_is_followed_by_the_close`): a level-5 CONNECT with a User Name (outside the profile) gets CONNACK 0x83 (guard) and the connection is then closed: a second CONNECT on it reads the close (`refusing-connack-closed`). Runtime mutant `connect-outside-profile-kept-open`. The other refusals (0x84, 0x85, 0x8C, and 0x83 for a Will Delay Interval) have their own close claims under MQTT-3.1.2-2, MQTT-3.1.3-8, MQTT-4.12.0-1 and MQTT-4.13.2-1. Previous note: After a refusing CONNACK the connection is gone.",
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will that is not the text it says, CONNACK 0x99, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completion (`refusing-connack-at-session-open-closed`, same test): the session-open refusal (Will table full) is a complete CONNACK 0x97, then the passive close within the same 1.5 s budget from before the TCP connect; diff mutant `MQTT-3.2.2-7-session-open-kept-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusing_connack_is_followed_by_the_close`): a level-5 CONNECT with a User Name (outside the profile) gets CONNACK 0x83 (guard) and the connection is then closed: a second CONNECT on it reads the close (`refusing-connack-closed`). Runtime mutant `connect-outside-profile-kept-open`. The other refusals (0x84, 0x85, 0x8C, and 0x99 for a Will that is not the text it says) have their own close claims under MQTT-3.1.2-2, MQTT-3.1.3-8, MQTT-4.12.0-1 and MQTT-4.13.2-1. Previous note: After a refusing CONNACK the connection is gone.",
         "certification": "certified"
       },
       {
@@ -3529,7 +3543,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_refusal_pipelined_behind_connect_comes_after_the_connack`): a CONNECT and a malformed SUBSCRIBE (options 0xC0) in one write are answered with a CONNACK below 0x80, then a DISCONNECT >= 0x80 or a close. Observed, allowed: a SUBSCRIBE with fixed-header flags 0000 pipelined the same way closes the connection with no packet (header-level refusal; no DISCONNECT is sent) (`connack-before-disconnect`). Runtime mutant `disconnect-before-connack`. Previous note: A refusal of a packet pipelined behind CONNECT waits: the client reads CONNACK 0x00, then DISCONNECT. Regrade wave of lot 13: a refused CONNECT (reserved flag; Will QoS 2) is answered by a refusing CONNACK or a close, never a DISCONNECT (`pending_wire.rs::a_refused_connect_is_answered_by_no_disconnect`, `no-disconnect-before-connack`, runtime mutant `refused-connect-disconnect`)."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will that is not the text it says, CONNACK 0x99, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_refusal_pipelined_behind_connect_comes_after_the_connack`): a CONNECT and a malformed SUBSCRIBE (options 0xC0) in one write are answered with a CONNACK below 0x80, then a DISCONNECT >= 0x80 or a close. Observed, allowed: a SUBSCRIBE with fixed-header flags 0000 pipelined the same way closes the connection with no packet (header-level refusal; no DISCONNECT is sent) (`connack-before-disconnect`). Runtime mutant `disconnect-before-connack`. Previous note: A refusal of a packet pipelined behind CONNECT waits: the client reads CONNACK 0x00, then DISCONNECT. Regrade wave of lot 13: a refused CONNECT (reserved flag; Will QoS 2) is answered by a refusing CONNACK or a close, never a DISCONNECT (`pending_wire.rs::a_refused_connect_is_answered_by_no_disconnect`, `no-disconnect-before-connack`, runtime mutant `refused-connect-disconnect`)."
       },
       {
         "id": "MQTT-3.14.1-1",
@@ -4937,7 +4951,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completions: `refusal-at-session-open-connack-closes` (same test): the session-open refusal 0x97 (Will table full), its CONNACK written and suppressed by Maximum Packet Size 4, each followed by the close within 1 s, diff mutant `MQTT-3.2.2-7-session-open-kept-open.mutant`; `unemitted-disconnect-closes` (`src/runtime_tests/unemitted_refusal.rs`): an established peer whose output queue is full gets a malformed SUBSCRIBE, its DISCONNECT 0x81 is not queued and the runtime closes the connection in that pass, diff mutant `MQTT-4.13.2-1-unemitted-kept-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. On the wire a peer whose output is stuck is closed by the write timeout, 60 s without a byte taken (`mqttiumd_write_timeout`), 2 s once its connection ends. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with a Will Delay Interval gets CONNACK 0x83, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will that is not the text it says, CONNACK 0x99, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completions: `refusal-at-session-open-connack-closes` (same test): the session-open refusal 0x97 (Will table full), its CONNACK written and suppressed by Maximum Packet Size 4, each followed by the close within 1 s, diff mutant `MQTT-3.2.2-7-session-open-kept-open.mutant`; `unemitted-disconnect-closes` (`src/runtime_tests/unemitted_refusal.rs`): an established peer whose output queue is full gets a malformed SUBSCRIBE, its DISCONNECT 0x81 is not queued and the runtime closes the connection in that pass, diff mutant `MQTT-4.13.2-1-unemitted-kept-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. On the wire a peer whose output is stuck is closed by the write timeout, 60 s without a byte taken (`mqttiumd_write_timeout`), 2 s once its connection ends. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT whose Will is not the text it says gets CONNACK 0x99, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
       },
       {
         "id": "MQTT-6.0.0-1",
@@ -5076,7 +5090,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
-            "test": "utf8_bom_is_preserved_and_unsupported_tails_are_validated"
+            "test": "utf8_bom_is_preserved_and_tails_are_validated"
           }
         ],
         "evidence_kind": "direct",
@@ -6157,7 +6171,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_connack_has_session_present_0`, level 4): as the 5.0 row at level 4, for a User Name on a listener without credentials (return code 4) and for a Will Topic longer than the broker takes (return code 3) (`legacy-refusal-session-present-0`). Runtime mutant `legacy-refusal-session-present`. Previous note: Every refusing 3.1.1 CONNACK is 20 02 00 followed by the return code."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will that is not the text it says, CONNACK 0x99, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_connack_has_session_present_0`, level 4): as the 5.0 row at level 4, for a User Name on a listener without credentials (return code 4) and for a Will Topic longer than the broker takes (return code 3) (`legacy-refusal-session-present-0`). Runtime mutant `legacy-refusal-session-present`. Previous note: Every refusing 3.1.1 CONNACK is 20 02 00 followed by the return code."
       },
       {
         "id": "MQTT-3.2.2-5",
@@ -6189,7 +6203,7 @@
           "mqttiumd/crates/mqttiumd-wire/src/codec.rs:legacy_connack_refusal",
           "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
         ],
-        "note": "A refusal without a specific return code is sent as 0x03 (Server unavailable); only a malformed CONNECT is closed without a CONNACK. Neither choice is asserted. Slice 5 reading: the clause leaves to the Server which return codes are \"deemed applicable\". The broker applies 1 (level), 2 (ClientId; also a Keep Alive above `max_keepalive`, or 0 while it is set, as Mosquitto answers it), 4 (credentials, on the command line and the pinned-certificate listener, which refuse them), 5 (credentials a listener of a configuration file refuses) and 3 (a password check that cannot be queued) where they fit; for a valid CONNECT this profile refuses for another reason (Will Delay, a field outside the profile; Will QoS 2 is accepted since Lot 17) it deems 3 (Server unavailable) applicable, and it closes without a CONNACK only a malformed CONNECT (certified under MQTT-3.1.4-1, `a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`). Whether 3 fits a profile refusal is a judgement the text gives the Server, not a rule a witness can falsify: no mutant can make the broker deviate from \"deemed\". The row stays implemented-untested as a judgement call, not as a missing test."
+        "note": "A refusal without a specific return code is sent as 0x03 (Server unavailable); only a malformed CONNECT is closed without a CONNACK. Neither choice is asserted. Slice 5 reading: the clause leaves to the Server which return codes are \"deemed applicable\". The broker applies 1 (level), 2 (ClientId; also a Keep Alive above `max_keepalive`, or 0 while it is set, as Mosquitto answers it), 4 (credentials, on the command line and the pinned-certificate listener, which refuse them), 5 (credentials a listener of a configuration file refuses) and 3 (a password check that cannot be queued) where they fit; for a valid CONNECT this profile refuses for another reason (a field outside the profile; Will QoS 2 is accepted since Lot 17) it deems 3 (Server unavailable) applicable, and it closes without a CONNACK only a malformed CONNECT (certified under MQTT-3.1.4-1, `a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`). Whether 3 fits a profile refusal is a judgement the text gives the Server, not a rule a witness can falsify: no mutant can make the broker deviate from \"deemed\". The row stays implemented-untested as a judgement call, not as a missing test."
       },
       {
         "id": "MQTT-3.3.1-1",
