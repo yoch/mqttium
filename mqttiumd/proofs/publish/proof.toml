@@ -1,0 +1,52 @@
+source = "crates/mqttiumd-wire/src/codec.rs"
+kani_flags = ["-Z", "stubbing"]
+harnesses = [
+    "short_publish",
+    "fields",
+    "empty_fast",
+    "empty_general",
+    "aliases",
+    "over_limit",
+]
+
+[[mutants]]
+name = "zero-identifier"
+find = "InboundPacketId::new(raw).ok_or_else(|| protocol(\"ZeroPacketIdentifier\"))"
+replace = "InboundPacketId::new(raw.max(1)).ok_or_else(|| protocol(\"ZeroPacketIdentifier\"))"
+harnesses = ["short_publish"]
+fails = ["P1: exact acceptance"]
+
+[[mutants]]
+name = "lost-dup"
+find = "dup: self.dup,"
+replace = "dup: false,"
+harnesses = ["fields"]
+fails = ["P2: flags"]
+
+[[mutants]]
+name = "keep-zero"
+find = "payload_start: input.at,"
+replace = "payload_start: input.at - 1,"
+harnesses = ["empty_fast"]
+fails = ["P3: consume exactly the zero byte"]
+
+[[mutants]]
+name = "general-keeps-zero"
+find = "payload_start: body.len() - payload.len(),"
+replace = "payload_start: body.len() - payload.len() - 1,"
+harnesses = ["empty_general"]
+fails = ["P3: consume exactly the zero byte"]
+
+[[mutants]]
+name = "forget-give"
+find = "aliases.give(alias, topic.clone());"
+replace = "let _ = (aliases, alias);"
+harnesses = ["aliases"]
+fails = ["P4: update on accepted definition only"]
+
+[[mutants]]
+name = "copy-too-early"
+find = "// Check every field before making any application-owned copy."
+replace = "let _ = SharedBytes::copy_from(topic_bytes, bounds.max_topic);"
+harnesses = ["over_limit"]
+fails = ["P5: premature copy"]
