@@ -152,6 +152,79 @@ fn reload_diff_narrowed() {
     assert_eq!(out.closed, vec![2]);
 }
 
+/// Every change of the rules of two listeners, for a user and for nobody: whoever
+/// loses the right to enter has no connection left, whoever keeps a connection is
+/// admitted by the same line as before, a name that nobody verified gives nothing
+/// to the user who proves it is theirs, and the same rules change nothing.
+#[test]
+fn a_reload_leaves_no_connection_that_it_does_not_admit() {
+    use crate::auth::gate::claimed_name_is_principal;
+    let files = [
+        None,
+        file(&[BOB]),
+        file(&[ALICE, BOB]),
+        file(&[ALICE_RESALTED, BOB]),
+    ];
+    let scopes: Vec<ListenerAuth> = (0..16)
+        .map(|drawn| ListenerAuth {
+            offered: drawn & 1 != 0,
+            allow_anonymous: drawn & 2 != 0,
+            passwords: files[drawn >> 2].clone(),
+        })
+        .collect();
+    let pair = |drawn: usize| [scopes[drawn % 16].clone(), scopes[drawn / 16].clone()];
+    // A line is known by its file: the first two have none for the user.
+    let line = |scope: &ListenerAuth| {
+        let held = |file: &Option<Arc<PasswordFile>>| match (file, &scope.passwords) {
+            (Some(one), Some(other)) => Arc::ptr_eq(one, other),
+            _ => false,
+        };
+        files.iter().skip(2).position(held)
+    };
+    for before in 0..256 {
+        let old = pair(before);
+        let was_claimed = claimed_name_is_principal(&old);
+        // The connections that these rules admitted.
+        let live: Vec<(u32, usize, Option<&'static [u8]>)> = [(0, None), (1, None), (0, A), (1, A)]
+            .into_iter()
+            .zip(0..)
+            .filter(|&((listener, who), _)| old[listener].admits(who, was_claimed))
+            .map(|((listener, who), key)| (key, listener, who))
+            .collect();
+        for after in 0..256 {
+            let new = pair(after);
+            let claimed = claimed_name_is_principal(&new);
+            let out = run(&old, &new, &live, &[]);
+            for &(connection, listener, who) in &live {
+                let says = || format!("{old:?} -> {new:?}, {listener} {who:?}");
+                let closed = out.closed.contains(&connection);
+                if out.removed.contains(&key(who)) {
+                    assert!(closed, "erased, and still connected: {}", says());
+                }
+                if !closed {
+                    let (was, is) = (&old[listener], &new[listener]);
+                    assert!(is.admits(who, claimed), "not admitted: {}", says());
+                    if who.is_some() && is.verifies_names() {
+                        assert_eq!(line(was), line(is), "by another line: {}", says());
+                    }
+                }
+            }
+            for who in [None, A] {
+                let nowhere = !new.iter().any(|scope| scope.admits(who, claimed));
+                let known = live.iter().any(|&(_, _, one)| one == who);
+                // Once names are verified, the one that was only claimed is nobody's.
+                let was_only_claimed = who.is_some() && was_claimed && !claimed;
+                if known && (nowhere || was_only_claimed) {
+                    assert!(out.removed.contains(&key(who)), "{old:?} -> {new:?}");
+                }
+            }
+            if before == after {
+                assert!(out.is_empty(), "{old:?}: {out:?}");
+            }
+        }
+    }
+}
+
 fn parsed(dir: &std::path::Path, text: &str) -> ParsedConfig {
     let conf = dir.join("mosquitto.conf");
     std::fs::write(&conf, text).unwrap();
