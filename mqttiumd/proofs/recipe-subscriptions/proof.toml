@@ -1,0 +1,143 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/command.rs"
+# No `unsafe` in the contract nor in the proofs: its checks have nothing to find.
+kani_flags = ["--no-memory-safety-checks", "--no-assertion-reach-checks"]
+harnesses = [
+    "a_filter_of_kind_32_is_canonical",
+    "a_filter_of_kind_32_round_trips",
+    "a_filter_of_kind_3_is_canonical",
+    "a_filter_of_kind_7_is_canonical",
+    "a_filter_of_kind_9_is_canonical",
+    "head_is_canonical",
+    "head_round_trips",
+    "identified_recipe_is_canonical",
+    "identifier_is_canonical",
+    "identifier_round_trips",
+    "one_kind_says_a_change",
+    "the_number_of_filters_is_bounded",
+]
+
+# The two revisions are read in the wrong order.
+[[mutants]]
+name = "head-revisions-swapped"
+harnesses = ["head_is_canonical", "head_round_trips"]
+find = '''
+        let session_revision = Revision::new(reader.u64()?);
+        let route_revision = Revision::new(reader.u64()?);
+        Ok(Self {
+'''
+replace = '''
+        let route_revision = Revision::new(reader.u64()?);
+        let session_revision = Revision::new(reader.u64()?);
+        Ok(Self {
+'''
+fails = ["what is accepted is written again to the same bytes", "what is written is read back"]
+
+# One filter more than the greatest number is read.
+[[mutants]]
+name = "nine-filters"
+harnesses = ["the_number_of_filters_is_bounded"]
+find = '''
+        if count == 0 || count > MAX_FILTERS {
+            return Err(RecipeError::InvalidField("subscription_count"));
+        }
+        self.require_items'''
+replace = '''
+        if count == 0 || count > MAX_FILTERS + 1 {
+            return Err(RecipeError::InvalidField("subscription_count"));
+        }
+        self.require_items'''
+fails = ["one filter to eight, and no more than the bytes allow"]
+
+# Any byte but 0 says a subscription.
+[[mutants]]
+name = "kind-3-any-flag"
+harnesses = ["a_filter_of_kind_3_is_canonical"]
+find = '''
+        let subscribe = reader.boolean("subscribe")?;
+'''
+replace = '''
+        let subscribe = reader.u8()? != 0;
+'''
+fails = ["a filter is written again to the same bytes"]
+
+# A grant that no QoS has is read as no grant.
+[[mutants]]
+name = "granted-any-qos"
+harnesses = ["a_filter_of_kind_7_is_canonical", "a_filter_of_kind_9_is_canonical"]
+find = '''
+            _ => return Err(RecipeError::InvalidField("granted_qos")),
+'''
+replace = '''
+            _ => None,
+'''
+fails = ["a filter is written again to the same bytes"]
+
+# An identifier is written the wrong way round.
+[[mutants]]
+name = "identifier-little-endian"
+harnesses = ["a_filter_of_kind_32_is_canonical", "a_filter_of_kind_32_round_trips"]
+find = '''
+            out.extend_from_slice(&number.to_be_bytes());
+        }
+        encode_text(&self.topic, out);
+'''
+replace = '''
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        encode_text(&self.topic, out);
+'''
+fails = ["a filter is written again to the same bytes"]
+
+# A kind 9 whose filters have no option is read.
+[[mutants]]
+name = "kind-9-without-options"
+harnesses = ["one_kind_says_a_change"]
+find = '''
+        if kind == KIND_SUBSCRIPTION_OPTIONS
+            && changes
+'''
+replace = '''
+        if kind == KIND_UPDATE_SUBSCRIPTIONS + 100
+            && changes
+'''
+fails = ["a change has one kind"]
+
+# A longer form of an identifier is read.
+[[mutants]]
+name = "identifier-of-two-forms"
+source = "crates/mqttiumd-contract/src/subscription_id.rs"
+harnesses = ["identifier_is_canonical"]
+find = '''
+        (id.len() == block.len() - rest.len()).then(|| {
+'''
+replace = '''
+        (id.len() <= block.len() - rest.len()).then(|| {
+'''
+fails = ["an identifier is written again to the same bytes"]
+
+# The bytes of an identifier but the last do not say that others follow.
+[[mutants]]
+name = "identifier-without-continuation"
+source = "crates/mqttiumd-contract/src/subscription_id.rs"
+harnesses = ["identifier_round_trips"]
+find = '''
+            out.push(left as u8 | 0x80);
+'''
+replace = '''
+            out.push(left as u8 & 0x7f);
+'''
+fails = ["an identifier is read back"]
+
+# A kind 31 holds another one.
+[[mutants]]
+name = "identified-in-identified"
+harnesses = ["identified_recipe_is_canonical"]
+find = '''
+        if nested.get(6) == Some(&KIND_WITH_IDENTIFIERS) {
+'''
+replace = '''
+        if nested.get(5) == Some(&KIND_WITH_IDENTIFIERS) {
+'''
+fails = ["it holds no recipe of its own kind"]

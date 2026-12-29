@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-recipe-subscriptions"
+description = "Kani proofs of the stored changes of subscriptions, kinds 3, 7, 9, 31 and 32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-contract.workspace = true
+
+[lints]
+workspace = true
