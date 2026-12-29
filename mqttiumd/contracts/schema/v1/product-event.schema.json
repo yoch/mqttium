@@ -1741,9 +1741,6 @@
         "max_payload_bytes": {
           "$ref": "#/$defs/count_integer"
         },
-        "max_replay_candidates": {
-          "$ref": "#/$defs/count_integer"
-        },
         "max_sessions": {
           "$ref": "#/$defs/count_integer"
         },

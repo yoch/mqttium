@@ -182,7 +182,7 @@
     {
       "decision": "0032",
       "path": "docs/decisions/0032-durable-retained.md",
-      "sha256": "34e60867fc9f574c2dd93e8cd5b049c831f0e9a589b2e3e5cfcba13d9ec65a32"
+      "sha256": "d762bb51c97f39aafbf53b278d3671c61beff6e2a0b213f15dc1a7d6d81f289f"
     },
     {
       "decision": "0033",
@@ -277,7 +277,7 @@
     {
       "decision": "0051",
       "path": "docs/decisions/0051-core-scaling-indexed-routing-and-credits.md",
-      "sha256": "3b7f11b487701622fefbcd1bf66dc360a494878fde4f0f15140ab9858df72ba5"
+      "sha256": "16dd577c9dfdedfd4726827e84bb7c895abc06bdd11998d72cc68ef7f8bc2383"
     },
     {
       "decision": "0052",
@@ -432,7 +432,7 @@
     {
       "decision": "0085",
       "path": "docs/decisions/0085-message-contents-by-number.md",
-      "sha256": "9b638df858810518a6a04f241c03cfa9e0dae17e35ba4e7b4712bfd792a7ffc1"
+      "sha256": "bcae39fe81af9f1537b58cc27bc463070c16287ca14378c6bdce9df6253aee33"
     },
     {
       "decision": "0086",

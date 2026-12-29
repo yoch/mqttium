@@ -61,6 +61,10 @@ or a reception stays bound to the digest it names.
 | 26 December 2026 | The decision records say what the broker does with connections and departures beside the messages, with certificates at SIGHUP, with its journal and with a client that it does not read; record 0086 added (`$SYS`); a release whose session is ending is kept in the P1 catalogue and the transition registry; the requirement register regenerated | `6d55a86c35f5943f4ae599c4d81addd0e6c5983183639d7a40d31becb08cc0aa` | `9acc7697c75b3b7ab80666853d19e812a9ca87d34da05bd3a50e0ac6b5b19f58` |
 | 26 December 2026 | Record 0044 amended (the receptions of the first preview leave the tree); the requirement register regenerated | `9acc7697c75b3b7ab80666853d19e812a9ca87d34da05bd3a50e0ac6b5b19f58` | `b3e7e5556c22b0bf6528adadf9cb3d19a7ba7769253bbf412c7fabe9d4f79d91` |
 | 27 December 2026 | Record 0087 added: the messages of a session that ends with its connection stay in memory, and a PUBLISH that leaves nothing to store has no commit to wait for; `no_positive_ack_before_confirmed_commit` says so; ten earlier records name it; the requirement register regenerated | `b3e7e5556c22b0bf6528adadf9cb3d19a7ba7769253bbf412c7fabe9d4f79d91` | `3b2e83d79e7febb10f1faeb8daa0757a4b708bd4aaafc5fc3db3fe9de2a793bf` |
+| 28 December 2026 | Record 0075 amended (one storage engine, for `log` first); the requirement register regenerated | `3b2e83d79e7febb10f1faeb8daa0757a4b708bd4aaafc5fc3db3fe9de2a793bf` | `589ee869e7005622b69043081be2f469cde8c7a4ade4b504433cef71e1804eca` |
+| 28 December 2026 | Record 0088 added: one storage engine for the modes `durable` and `log`; the requirement register regenerated | `589ee869e7005622b69043081be2f469cde8c7a4ade4b504433cef71e1804eca` | `0fb638c92514e930a8588cc1a24b3c42f0b5abb2c39931486b0e0a3735cee64b` |
+| 28 December 2026 | Records 0088 and 0014 say what stays in memory in `durable`, and its two limits; the requirement register regenerated | `0fb638c92514e930a8588cc1a24b3c42f0b5abb2c39931486b0e0a3735cee64b` | `b0bfc1cc044f13f1ae9cb9b42a7f66b09f63dee715c8e70f503ddea5ef4e8bb4` |
+| 29 December 2026 | Records 0032, 0051 and 0085, and the registry of the retained messages: a SUBSCRIBE opens a replay that its client reads in pages (`retained.replay.page`), 100,000 retained messages by default; `max_replay_candidates` leaves the product-event schema; the requirement register regenerated | `b0bfc1cc044f13f1ae9cb9b42a7f66b09f63dee715c8e70f503ddea5ef4e8bb4` | `4b9e65609a35d2c581175d90db5f0f27631e9980c2a7278a669b208f3d7fe950` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).
@@ -270,8 +274,8 @@ the two 32-bit bounds of an admission (`max_targets_per_admission`,
 `max_topic_bytes`) refer to the `u32` primitive, in a trace, a snapshot
 and a fixture alike, and the semantic pass refuses a value above
 4294967295 (`u32-out-of-range`). The `replayed` and `replayed_qos0` counts of
-a `SubscriptionsChanged` fact are also `u32`, bounded tighter by the replay
-itself: a value above `MAX_REPLAYS` (32,768) is refused the same way. The facts of a page follow the order
+a `SubscriptionsChanged` fact are also `u32`; no SUBSCRIBE writes a copy any
+more, and both are 0. The facts of a page follow the order
 of an inventory, which is the rule of `RecoveryOrder::admit`: `Epoch`,
 `Limits`, `RouteTable`, `Route`, `Session`, `ReplayStream`,
 `InboundExchange`, `OutboundDelivery`, `ReceiptFrontier`, `Operation`, ranks never decreasing; the first three at most once

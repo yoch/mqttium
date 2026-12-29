@@ -73,15 +73,37 @@
       "machine": "RetainedStore",
       "state_class": "Idle",
       "event_class": "Subscribe",
-      "guard": "Treat each filter occurrence in order: RH0 always, RH1 only when absent at this step, RH2 never; No Local compares retained producer and target ClientIDs. At most256 candidates.",
+      "guard": "Treat each filter occurrence in order: RH0 always, RH1 only when absent at this step, RH2 never; No Local compares retained producer and target ClientIDs. No number of retained topics refuses it.",
+      "next_state_class": "ChangePending",
+      "required_actions": [
+        "FreezeGrantedOptions",
+        "OpenReplay"
+      ],
+      "forbidden_actions": [
+        "CopyRetainedValue",
+        "TruncateReplay"
+      ],
+      "reception_groups": [
+        "A",
+        "C",
+        "F",
+        "G"
+      ]
+    },
+    {
+      "id": "retained.replay.page",
+      "machine": "RetainedStore",
+      "state_class": "Committed",
+      "event_class": "ReplayPageDue",
+      "guard": "The session is connected and its client has few copies left to read. At most64 topics, from the place where the page before stopped, as they were retained at the cutoff of the SUBSCRIBE.",
       "next_state_class": "ChangePending",
       "required_actions": [
         "ReserveReplayIdentityRange",
         "FreezeVersionAndRetain",
-        "MaterializeCompleteReplay"
+        "CommitCopiesAndPlaceTogether"
       ],
       "forbidden_actions": [
-        "TruncateReplay",
+        "ServeValueAfterCutoff",
         "RereadCurrentValueAtEmission"
       ],
       "reception_groups": [

@@ -22,7 +22,6 @@
     "max_handshakes": 64,
     "max_packet_bytes": 1114112,
     "max_payload_bytes": 1048576,
-    "max_replay_candidates": 32768,
     "max_sessions": 4096,
     "max_subscriptions": 16384,
     "max_targets": 1024,
