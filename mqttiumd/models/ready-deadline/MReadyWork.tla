@@ -20,11 +20,13 @@
 (*   StepWork   a WorkAvailable turn: popped (the once-only flag cleared), *)
 (*              one row sent if sendable, the session rearmed.             *)
 (* Rearm: a flagged session is left alone; one with nothing sendable too;  *)
-(* with room in the ordinary lane the flag is set and the turn pushed in   *)
-(* front (queue_work_front), without room the session is parked once in   *)
-(* pending_work, which drain_pending_work moves to the lane when room      *)
-(* returns. Room counts the turns in the lane and the unstepped ACKs       *)
-(* (Runtime::ordinary_room: ack_inputs are reservations).                  *)
+(* with room in the ordinary lane and nobody parked the flag is set and    *)
+(* the turn pushed in front (queue_work_front), else the session is parked *)
+(* once in pending_work, behind the others, which drain_pending_work moves *)
+(* to the lane when room returns. Room counts the turns in the lane and    *)
+(* the unstepped ACKs (Runtime::ordinary_room: ack_inputs are              *)
+(* reservations); the lane takes LANE_TURNS turns at most (turn_room),     *)
+(* a smaller Room.                                                         *)
 (*                                                                         *)
 (* Other threads publish an input and then signal the Wake: the swap of    *)
 (* `pending` notifies only on its clear-to-set edge (model MWake). The     *)
@@ -131,7 +133,7 @@ ArriveSweep ==
 RearmOne(s, st, q, inf, acks) ==
     IF s \in st.flag \/ ~SendableIn(q, inf, s)
     THEN st
-    ELSE IF RoomOf(st.lane, acks) > 0
+    ELSE IF RoomOf(st.lane, acks) > 0 /\ st.parked = <<>>
          THEN [st EXCEPT !.flag = @ \cup {s}, !.lane = <<s>> \o @]
          ELSE IF s \in Range(st.parked)
               THEN st

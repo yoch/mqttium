@@ -31,12 +31,14 @@ is `Owner::has_earlier_unsent`: rows are not told apart here).
 After every step the adapter rearms the sessions the step named
 (`Runtime::rearm_ready_work`): a flagged session (`queued_work_sessions`) is
 left alone, one with nothing sendable too; with room in the ordinary lane
-the flag is set and a turn pushed in front (`Runtime::queue_work_front`);
-without room the session is parked once in `pending_work`, and
-`Runtime::drain_pending_work` gives it a turn when room returns, without
-asking again whether it is ready. Room counts the turns in the lane and the
-PUBACKs not stepped yet (`Runtime::ordinary_room` counts `ack_inputs` as
-reservations). `Runtime::pop_ordinary_input` clears the flag of the turn it
+and no session parked the flag is set and a turn pushed in front
+(`Runtime::queue_work_front`); otherwise the session is parked once in
+`pending_work`, behind the others, and `Runtime::drain_pending_work` gives it
+a turn when room returns, without asking again whether it is ready. Room
+counts the turns in the lane and the PUBACKs not stepped yet
+(`Runtime::ordinary_room` counts `ack_inputs` as reservations); the lane
+takes at most `LANE_TURNS` turns (`turn_room`), which is a smaller Room.
+`Runtime::pop_ordinary_input` clears the flag of the turn it
 pops. A step that changed nothing (`Owner::last_step_may_unblock_work`
 false) rearms nothing; in the model such a step finds nothing sendable, so
 its rearm is empty too.

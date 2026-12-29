@@ -960,11 +960,13 @@ impl EffectSink for Sink<'_, '_> {
                             // never waits for the ordinary lane, whose
                             // packets may wait for the box it holds.
                             let session = connection.session;
-                            if ordinary_room(
+                            let room = ordinary_room(
                                 self.inputs,
                                 self.ordinary_reserved,
                                 self.limits.ordinary_inputs,
-                            ) == 0
+                            );
+                            if !self.pending_work.is_empty()
+                                || !turn_room(room, self.queued_work_sessions)
                             {
                                 if self.pending_work.len() < self.limits.capacities().sessions() {
                                     self.pending_work.push_back(session);

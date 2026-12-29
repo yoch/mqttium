@@ -229,3 +229,82 @@ fn a_receiver_that_is_away_has_no_turn() {
         assert_eq!(delivered(runtime, &mut near).0, 2);
     });
 }
+
+/// One message makes more sessions ready than the lane takes turns. The packet
+/// of another client waits behind `LANE_TURNS` of them at most, those that the
+/// core refuses keep their places, so that a release is offered to no more, and
+/// every session has its turn, in order; one named meanwhile goes last.
+#[test]
+fn the_turns_of_many_sessions_leave_its_own_to_another_client() {
+    const MANY: usize = LANE_TURNS + 10;
+    with_runtime(128, |runtime, _| {
+        runtime.set_limits(Limits::new(2 * MANY));
+        let clients: Vec<_> = (0..MANY + 1)
+            .map(|n| {
+                let (generation, mut client) = peer(runtime);
+                let connect = connect_packet(format!("many-{n}").as_bytes());
+                runtime.connect(generation, connect).unwrap();
+                let answer = served_frame(runtime, &mut client);
+                assert_eq!(answer.0, 0x20, "client {n}: {answer:?}");
+                (generation, client)
+            })
+            .collect();
+        until(runtime, |r| {
+            r.inputs.is_empty() && r.pending_work.is_empty()
+        });
+        let sessions: Vec<_> = clients
+            .iter()
+            .map(|(generation, _)| runtime.peers[generation].session.unwrap())
+            .collect();
+        let (last, many) = sessions.split_last().unwrap();
+        for session in many {
+            runtime.queue_work(*session);
+        }
+        let turns = |r: &Runtime<'_>| {
+            r.inputs
+                .all()
+                .filter(|input| matches!(input, Input::WorkAvailable { .. }))
+                .count()
+        };
+        // The sessions that wait for a place in the lane, all of them.
+        let waits = |r: &Runtime<'_>, these: &[SessionId]| {
+            r.pending_work.len() == these.len() && these.iter().all(|s| r.pending_work.contains(s))
+        };
+        assert_eq!(turns(runtime), LANE_TURNS);
+        assert!(waits(runtime, &many[LANE_TURNS..]));
+        // The client of `last` sends a packet: nothing but those turns is
+        // ahead of it.
+        let ping = Input::Packet {
+            connection: clients[MANY].0,
+            ingress_order: 1000,
+            packet: InboundPacket::Pingreq,
+        };
+        runtime.queue(ping).unwrap();
+        assert_eq!(runtime.inputs.len(), LANE_TURNS + 1);
+        // All refused: they wait aside, and none of the others is tried.
+        runtime.force_result_slots = Some(|input| matches!(input, Input::WorkAvailable { .. }));
+        WORK_TURNS.with(|turns| turns.borrow_mut().clear());
+        pump(runtime);
+        assert_eq!(runtime.inputs.aside().len(), LANE_TURNS);
+        assert!(waits(runtime, &many[LANE_TURNS..]));
+        // A session named now goes behind those that wait.
+        runtime.queue_work_front(*last);
+        assert!(waits(runtime, &sessions[LANE_TURNS..]));
+        // Released, each has its turn, `LANE_TURNS` at most in the lane.
+        runtime.force_result_slots = None;
+        runtime.releases.results += 1;
+        WORK_TURNS.with(|turns| turns.borrow_mut().clear());
+        until(runtime, |r| {
+            assert!(turns(r) <= LANE_TURNS);
+            r.inputs.total() == 0 && r.pending_work.is_empty()
+        });
+        let mut first_turns = Vec::new();
+        for session in WORK_TURNS.with(|turns| turns.borrow().clone()) {
+            if !first_turns.contains(&session) {
+                first_turns.push(session);
+            }
+        }
+        assert_eq!(first_turns.len(), sessions.len());
+        assert_eq!(first_turns[LANE_TURNS..], sessions[LANE_TURNS..]);
+    });
+}

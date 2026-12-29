@@ -2611,6 +2611,17 @@ struct Runtime<'a> {
 fn ordinary_room(inputs: &Ordered, reservations: usize, limit: usize) -> usize {
     limit.saturating_sub(inputs.ordinary() + reservations)
 }
+/// The most work turns in the ordinary lane, those refused and set aside
+/// included; the other sessions wait in `pending_work`. The packet of another
+/// client waits behind so many at most, and a release is offered to so many,
+/// however many sessions one message made ready.
+const LANE_TURNS: usize = 64;
+/// Whether the ordinary lane, with `room` places free, takes one more of the
+/// `turns`.
+#[inline]
+fn turn_room(room: usize, turns: &SegmentedSet<SessionId>) -> bool {
+    room != 0 && turns.len() < LANE_TURNS
+}
 impl Runtime<'_> {
     #[inline]
     fn origin(&self) -> (StoreIncarnation, RunEpoch, LogicalOwnerId) {
@@ -3115,7 +3126,6 @@ impl Runtime<'_> {
         #[cfg(feature = "test-hooks")]
         self.controls()?;
         self.drain_inputs()?;
-        self.drain_pending_work();
         self.dispatch()?;
         // The pass closed a connection whose check had a place in the pool:
         // nothing else would tell the coordinator, once it sleeps, that the
@@ -3123,7 +3133,6 @@ impl Runtime<'_> {
         while self.auth.promote_needed() {
             self.promote_checks()?;
             self.drain_inputs()?;
-            self.drain_pending_work();
             self.dispatch()?;
         }
         self.writer.on_timer(now);
@@ -9505,7 +9514,6 @@ impl Runtime<'_> {
             }
             self.dispatch()?;
             self.look_for_room();
-            self.drain_pending_work();
             if !direct_writer || self.progress == progress_before_pass {
                 break;
             }
@@ -9534,6 +9542,9 @@ impl Runtime<'_> {
             outbox_len_at_dispatch = self.owner.outbox().len();
             dispatch_blocked = false;
         }
+        // Once, not at each round: the connections are read between two
+        // loads of turns.
+        self.drain_pending_work();
         #[cfg(test)]
         DRAIN_BUDGET.with(|budget| budget.set((first_budget, step_budget)));
         #[cfg(test)]
@@ -11646,8 +11657,14 @@ impl Runtime<'_> {
         None
     }
 
+    /// Whether a session named now has its turn in the ordinary lane: no
+    /// session waits before it, and there is room for one more turn.
+    #[inline]
+    fn takes_turn_now(&self) -> bool {
+        self.pending_work.is_empty() && turn_room(self.ordinary_room(), &self.queued_work_sessions)
+    }
     fn queue_work_front(&mut self, session: SessionId) {
-        if self.ordinary_room() != 0 {
+        if self.takes_turn_now() {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_front(Input::WorkAvailable { session });
             }
@@ -11661,7 +11678,7 @@ impl Runtime<'_> {
         if self.owner.connection_of(session).is_none() {
             return;
         }
-        if self.ordinary_room() != 0 {
+        if self.takes_turn_now() {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });
             }
@@ -11744,7 +11761,7 @@ impl Runtime<'_> {
     }
 
     fn drain_pending_work_listed(&mut self) {
-        while self.ordinary_room() != 0 {
+        while turn_room(self.ordinary_room(), &self.queued_work_sessions) {
             let Some(session) = self.pending_work.pop_front() else {
                 break;
             };
