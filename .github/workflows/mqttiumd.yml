@@ -273,9 +273,10 @@ jobs:
     name: model files and kept traces
     needs: model-directories
     runs-on: ubuntu-24.04
-    # Measured: test_check_models.py 1,387 s, test_check_trace.py 2,356 s,
-    # check_trace.py --kept 84 s, the gate a few seconds: 64 minutes.
-    timeout-minutes: 130
+    # Measured on four busy processors, slower than these: test_check_models.py
+    # 50 s, test_check_trace.py 566 s, check_trace.py --kept 65 s, the gate a
+    # few seconds: 12 minutes.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

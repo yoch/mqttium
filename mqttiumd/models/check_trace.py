@@ -844,9 +844,13 @@ def run_tlc_process(java: str, jar: Path, directory: Path, module: str) -> TlcRu
     # them: a run of its own, not the shared /tmp, so that another TLC
     # process cannot rewrite them under it.
     (directory / "tmp").mkdir(exist_ok=True)
+    # A trace has a few hundred states: most of a run is the start of Java, which
+    # its second compiler and a collector on every processor make three times
+    # longer.
     command = [
         java,
-        "-XX:+UseParallelGC",
+        "-XX:+UseSerialGC",
+        "-XX:TieredStopAtLevel=1",
         f"-Djava.io.tmpdir={directory / 'tmp'}",
         "-cp",
         str(jar),
