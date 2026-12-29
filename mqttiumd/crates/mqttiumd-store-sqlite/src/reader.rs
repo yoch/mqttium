@@ -67,6 +67,10 @@ fn conversion_cause(
 fn sqlite_error(failure: &rusqlite::ffi::Error) -> ReadError {
     use rusqlite::ErrorCode;
     match failure.code {
+        // The file ends before a page that it counts: the disk has not failed.
+        _ if failure.extended_code == rusqlite::ffi::SQLITE_IOERR_SHORT_READ => {
+            ReadError::InvalidData
+        }
         ErrorCode::OutOfMemory => ReadError::AllocationFailed,
         ErrorCode::TooBig => ReadError::LimitExceeded,
         ErrorCode::SystemIoFailure | ErrorCode::DiskFull | ErrorCode::NoLargeFileSupport => {
@@ -416,6 +420,10 @@ mod tests {
             (rusqlite::ffi::SQLITE_TOOBIG, ReadError::LimitExceeded),
             (rusqlite::ffi::SQLITE_NOMEM, ReadError::AllocationFailed),
             (rusqlite::ffi::SQLITE_IOERR_READ, ReadError::Io),
+            (
+                rusqlite::ffi::SQLITE_IOERR_SHORT_READ,
+                ReadError::InvalidData,
+            ),
             (rusqlite::ffi::SQLITE_FULL, ReadError::Io),
             (rusqlite::ffi::SQLITE_CANTOPEN, ReadError::Unavailable),
             (rusqlite::ffi::SQLITE_BUSY, ReadError::Unavailable),
