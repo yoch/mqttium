@@ -1,7 +1,7 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
-@@ -2254,9 +2254,7 @@
+@@ -2106,9 +2106,7 @@ impl VolatileStore {
              );
              *self.inbound_by_pub.get_or_insert_default(admit.publication) += 1;
          }
@@ -9,6 +9,6 @@ diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crate
 -            self.remove_will(will);
 -        }
 +        // MUTANT MQTT-3.1.2-10 (published): the published Will stays in the stored state.
-         self.accounts = final_accounts;
-         if let Some((producer_client_id, producer_owner)) = retained_producer {
-             let stored_rev = self.commit_revision();
+         self.accounts = Accounts {
+             kept: self.accounts.kept,
+             kept_bytes: self.accounts.kept_bytes,

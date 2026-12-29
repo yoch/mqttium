@@ -1,26 +1,31 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/replay.rs
-@@ -378,9 +378,21 @@
-         };
-         let mut reader = Reader::new(self, session, observed, framed)?;
-         let mut served = Vec::with_capacity(found.len());
+@@ -355,6 +355,17 @@ impl VolatileStore {
+         // --- Infallible mutation phase ---
+         let cutoff = self.commit_revision();
+         self.accounts = accounts;
 +        // MUTANT MQTT-3.8.4-3 (first match): an identical filter already held
 +        // replays only its first matching retained message.
-+        let mut replayed_walk = None;
-         for message in found {
-             let (change, most) = asked[message.walk];
--            served.extend(reader.copy_of(message.topic, message.value, change.options, most)?);
-+            let targets = self.routes.get(change.topic.as_slice());
-+            let held = targets.is_some_and(|targets| targets.get(session).is_some());
-+            if held && replayed_walk == Some(message.walk) {
-+                continue;
-+            }
-+            let copy = reader.copy_of(message.topic, message.value, change.options, most)?;
-+            if copy.is_some() {
-+                replayed_walk = Some(message.walk);
-+            }
-+            served.extend(copy);
-         }
-         Ok(Replay::AtOnce {
-             served,
++        let mut firsts: Vec<_> = (changes.iter())
++            .map(|change| {
++                let targets = self.routes.get(change.topic.as_slice())?;
++                targets.get(session)?;
++                let mut nodes = self.retained.walk(change.topic.as_slice(), None);
++                let first = nodes.find(|node| node.value.is_some())?;
++                SharedBytes::copy_from(first.path, first.path.len()).ok()
++            })
++            .collect();
+         self.change_routes(session, plan);
+         // Each in its turn: one that a later change removes ends.
+         for (at, change) in (0u8..).zip(changes) {
+@@ -362,7 +373,8 @@ impl VolatileStore {
+                 None => self.end_replays(session, Some(&change.topic)),
+                 Some(qos) if opened & 1 << at != 0 => {
+                     let row = ReplayStreamRecord {
+-                        filter: text_of(&self.routes, change.topic.as_slice()),
++                        filter: (firsts[usize::from(at)].take())
++                            .unwrap_or_else(|| text_of(&self.routes, change.topic.as_slice())),
+                         qos,
+                         options: change.options,
+                         after_topic: None,
