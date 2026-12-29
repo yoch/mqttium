@@ -45,6 +45,21 @@ impl Sink<'_, '_> {
     }
 }
 impl Sink<'_, '_> {
+    /// Whether the last connection of `session` closes and has not left yet:
+    /// the next one opens the session behind it.
+    fn still_closing(&self, session: SessionId) -> bool {
+        let closes = (self.incumbents.get(&session))
+            .and_then(|last| self.peers.get(last))
+            .is_some_and(|peer| peer.closing().is_some());
+        #[cfg(test)]
+        assert_eq!(
+            closes,
+            (self.peers.values()).any(|p| p.session == Some(session) && p.closing().is_some()),
+            "the last connection of {session:?} is the only one that may close"
+        );
+        closes
+    }
+
     fn submit_lifecycle(&mut self, effect: OwnedEffect) -> SubmitResult {
         let (operation_id, is_resolve) = match effect.effect() {
             Effect::Persist { command } => (command.recipe.operation(), false),
@@ -1457,10 +1472,7 @@ impl Sink<'_, '_> {
                         expected: Some(guard),
                         ..
                     } = &lifecycle.action
-                    && self
-                        .peers
-                        .values()
-                        .any(|p| p.session == Some(guard.session) && p.closing().is_some())
+                    && self.still_closing(guard.session)
                 {
                     return refused(effect, SubmitBlock::QueueFull);
                 }

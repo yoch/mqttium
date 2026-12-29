@@ -9097,6 +9097,7 @@ impl Runtime<'_> {
                     // a step nested there finds them empty. Checked in every
                     // build: a nested step that met another dispatch's closes
                     // or notifications would apply them out of their order.
+                            incumbents: &self.incumbents,
                     if !(self.sink_close.is_empty()
                         && self.sink_mark_pending.is_empty()
                         && self.sink_work_targets.is_empty())
@@ -10898,6 +10899,7 @@ impl Runtime<'_> {
             self.refresh_bindings();
             self.bindings_dirty = false;
         }
+            incumbents: &self.incumbents,
         self.owner
             .copy_lifecycle_ops(&mut self.scratch_lifecycle_ops);
         for pending in self.owner.outbox().pending() {
@@ -16317,6 +16319,8 @@ struct StepFacts {
     /// A notification of stored work: its read
     /// takes its turn and a page permit first.
     reader: Option<SessionId>,
+    /// `Runtime::incumbents`.
+    incumbents: &'a SegmentedMap<SessionId, ConnectionGeneration>,
     answer_effect: Option<EffectId>,
     reply_input: bool,
     page: Option<(EffectId, SessionId, bool)>,
