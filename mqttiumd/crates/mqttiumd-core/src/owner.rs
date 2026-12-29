@@ -5586,10 +5586,12 @@ impl Owner {
                     self.wake_replays();
                 }
                 // A copy evicted in front of a sendable one leaves its
-                // session work: it is named, as every removal names it.
+                // session work: it is named, as every removal names it. Each
+                // comes once here, and one named above too gains nothing.
                 for target in self.evict_expired_cache(now) {
                     if !self.session_provably_idle_work(target) {
-                        self.push_ready_target_once(target);
+                        self.push_inline_ready_target(target);
+                        self.last_step_may_unblock_work = true;
                     }
                 }
             }

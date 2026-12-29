@@ -4059,6 +4059,36 @@ fn message_clock_eviction_reports_its_session_ready_for_the_next_row() {
     assert_eq!(claim_of(&effects), Some(delivery(1)));
 }
 
+/// The copies of two messages for many sessions expire at one instant: all go,
+/// and each session is named once.
+#[test]
+fn copies_that_expire_together_name_each_session_once() {
+    const SESSIONS: u32 = 20_000;
+    let mut table = Deliveries::new(nonzero(2 * SESSIONS), SESSIONS as usize).unwrap();
+    let sessions: Vec<SessionId> = (0..SESSIONS)
+        .map(|n| SessionId::new(1000 + u64::from(n)))
+        .collect();
+    for message in 0..2 {
+        // The later message names them in the other order.
+        for n in 0..SESSIONS {
+            let place = if message == 0 { n } else { SESSIONS - 1 - n };
+            let mut copy = Delivery::metadata(
+                WorkCursor::unordered(delivery(message * SESSIONS + place)),
+                sessions[place as usize],
+                Revision::new(1),
+                Qos::AtLeastOnce,
+                None,
+            );
+            copy.expiry = Some(Box::new(message_expiry()));
+            table.push(copy).unwrap();
+        }
+    }
+    let (mut evicted, mut ends) = (Vec::new(), Vec::new());
+    table.evict_expired(message_time(12), &mut evicted, &mut ends);
+    assert_eq!(evicted, sessions);
+    assert_eq!((table.len(), ends.len()), (0, 0));
+}
+
 #[test]
 fn message_expiry_clock_authority_is_zero_effect_during_recovery_and_regression_is_explicit() {
     let mut owner = world();

@@ -2004,14 +2004,18 @@ impl Deliveries {
             .collect();
         for index in expired {
             let target = self.rows[index].target;
-            if !evicted.contains(&target) {
-                evicted.push(target);
-            }
+            evicted.push(target);
             let end = self.end_of_gap(target).map(|end| end.id);
-            if end == Some(self.rows[index].id) && !ends.contains(&target) {
+            if end == Some(self.rows[index].id) {
                 ends.push(target);
             }
             self.remove(index);
+        }
+        // Each session once: a message for many expires for all of them at the
+        // same instant.
+        for named in [evicted, ends] {
+            named.sort_unstable();
+            named.dedup();
         }
     }
 
