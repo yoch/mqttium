@@ -1,0 +1,37 @@
+source = "crates/mqttiumd-wire/src/codec.rs"
+kani_flags = ["-Z", "stubbing"]
+harnesses = [
+    "shortest",
+    "framing",
+    "limits",
+    "client_limit",
+]
+
+[[mutants]]
+name = "missing-continuation"
+find = "part |= 0x80;"
+replace = "part |= 0x00;"
+harnesses = ["shortest"]
+fails = ["S1: base 128 digit"]
+
+[[mutants]]
+name = "clear-dup"
+find = "0x30 | (qos.to_wire() << 1) | if dup { 8 } else { 0 }"
+replace = "0x30 | (qos.to_wire() << 1)"
+harnesses = ["framing"]
+fails = ["S2: exact first byte"]
+
+[[mutants]]
+name = "allow-extra"
+find = "total <= crate::MAX_PACKET_BYTES"
+replace = "total <= crate::MAX_PACKET_BYTES + 1"
+harnesses = ["limits"]
+fails = ["S3: header reserved despite limit"]
+
+[[mutants]]
+name = "ignore-client"
+source = "crates/mqttiumd/src/runtime/sink.rs"
+find = "Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,"
+replace = "Ok(encoded) if true => encoded,"
+harnesses = ["client_limit"]
+fails = ["S4: exact client cap"]

@@ -144,6 +144,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-publish-sent"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+ "mqttiumd-core",
+ "mqttiumd-wire",
+]
+
+[[package]]
 name = "mqttiumd-proof-recipe"
 version = "0.0.0"
 dependencies = [

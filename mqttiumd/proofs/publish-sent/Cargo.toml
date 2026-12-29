@@ -1,0 +1,15 @@
+[package]
+name = "mqttiumd-proof-publish-sent"
+description = "Encoding an outbound PUBLISH."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-contract.workspace = true
+mqttiumd-core.workspace = true
+mqttiumd-wire.workspace = true
+
+[lints]
+workspace = true
