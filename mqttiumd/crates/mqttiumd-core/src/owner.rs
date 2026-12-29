@@ -96,6 +96,7 @@ pub use pubsub::{
     publish_packet_size,
 };
 pub use receivers::{WidePlace, WideSender};
+pub use routing::{PublishRefusal, RefusedPublish};
 pub use sessions::{
     LIFECYCLE_OPEN_RESERVE, LifecycleBarrier, LifecycleProfile, LifecycleRoom,
     MAX_CONCURRENT_SESSION_OPENS, PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom,
@@ -1355,6 +1356,8 @@ enum Change {
     Pubsub(pubsub::Change),
     /// The input is absorbed: late, repeated, or answered by effects only.
     Nothing,
+    /// As `Nothing`, for a PUBLISH refused before any admission.
+    Refused(RefusedPublish),
     MessageClock(MessageTime),
     /// The facts of the recovery page in the input join the state.
     Recover,
@@ -1839,6 +1842,8 @@ pub struct Owner {
     /// emitted no effect: its input (a stale, repeated or unretained
     /// result, for one) was absorbed.
     last_step_absorbed: bool,
+    /// The last PUBLISH refused, until the caller takes it.
+    refused_publish: Option<RefusedPublish>,
     /// If the last applied `PublicationAdmitted` / `RejectedCertain` resolved
     /// one or more inline claims (or unclaimed targets) that may still have
     /// ready work, holds the first target inline and any additional targets in
@@ -2184,6 +2189,7 @@ impl Owner {
             last_observed_puback_ignored: false,
             last_step_may_unblock_work: true,
             last_step_absorbed: false,
+            refused_publish: None,
             last_inline_ready_target: None,
             last_inline_ready_extra: alloc::vec::Vec::new(),
             session_qos2_exchanges: usize::try_from(config.session_qos2_exchanges.get())
@@ -3207,6 +3213,12 @@ impl Owner {
     #[must_use]
     pub fn outbox_is_empty(&self) -> bool {
         self.outbox.is_empty()
+    }
+
+    /// The PUBLISH that the last step refused, once: the step then reads
+    /// `last_step_may_unblock_work` false.
+    pub fn take_refused_publish(&mut self) -> Option<RefusedPublish> {
+        self.refused_publish.take()
     }
 
     /// Whether the last applied `Input::ObservedPuback` did not match any
@@ -6402,6 +6414,11 @@ impl Owner {
             Change::Nothing => {
                 self.last_step_may_unblock_work = false;
                 self.last_step_absorbed = true;
+            }
+            Change::Refused(refused) => {
+                self.last_step_may_unblock_work = false;
+                self.last_step_absorbed = true;
+                self.refused_publish = Some(refused);
             }
             Change::MessageClock(now) => {
                 self.wills.time_is(now.logical);

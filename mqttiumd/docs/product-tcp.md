@@ -251,8 +251,10 @@ connected. MQTT 5 answers 0x97; MQTT 3.1.1 answers the plain acknowledgement,
 as for a message that the access rules refuse, since a client that is closed
 instead sends the message again each time it comes back. The journal counts
 them as `publish_refused` in its `counters` record; with `--event-level audit`
-each one has its own record, with the connection, `cause`, `qos`,
-`payload_bytes` and `limit_bytes`.
+each one has its own record, with the connection, `cause`, `qos`, `topic`,
+`payload_bytes` and `limit_bytes`. A message that the access rules refuse is
+counted and recorded there too, at every QoS, with `cause` `not_authorized` and
+without the two sizes.
 
 The journal says when the store begins to refuse messages for want of room, and
 when it has room again, not each refusal. The first message or Will that a limit

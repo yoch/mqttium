@@ -49,7 +49,9 @@ use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_contract::will::WillState;
 use mqttiumd_core::connect_cutoff::{Cutoff, Waited, cutoff};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig};
+use mqttiumd_core::owner::{
+    ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig, PublishRefusal, RefusedPublish,
+};
 use mqttiumd_core::times::{self, ReadDeferral};
 use mqttiumd_store_api::{
     ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
@@ -9290,6 +9292,8 @@ impl Runtime<'_> {
                             {
                                 inline_ready_extra = self.owner.last_inline_ready_extra().to_vec();
                             }
+                        } else if let Some(refused) = self.owner.take_refused_publish() {
+                            self.journal_publish_refused(&refused)?;
                         }
                         self.progress = self.progress.wrapping_add(1);
                         if facts.is_receipt_collected {
@@ -13570,6 +13574,30 @@ impl Runtime<'_> {
         self.close(generation, "not_authorized")
     }
 
+    /// The core refused a PUBLISH before any admission. A client of MQTT 3.1.1
+    /// is not told, nor is any at QoS 0: the journal is.
+    #[cold]
+    fn journal_publish_refused(&self, refused: &RefusedPublish) -> Result<(), Failure> {
+        self.counted()
+            .emit_with("publish_refused", || {
+                let mut details = json!({"qos": refused.qos.to_wire()});
+                let topic = String::from_utf8_lossy(refused.topic.as_slice());
+                crate::events::insert_text(&mut details, "topic", &topic);
+                details["cause"] = match refused.refusal {
+                    PublishRefusal::NotAuthorized => "not_authorized",
+                    PublishRefusal::OverSizeLimit => {
+                        let limit = self.limits.settings.message_size_limit.unwrap_or_default();
+                        details["payload_bytes"] = refused.payload_bytes.to_string().into();
+                        details["limit_bytes"] = limit.to_string().into();
+                        "message_size_limit"
+                    }
+                }
+                .into();
+                json!({"connection": refused.connection.get().to_string(), "details": details})
+            })
+            .map_err(event_failure)
+    }
+
     /// Refuses a CONNECT on its credentials with `reason` (`REFUSAL`, or
     /// `BUSY` for a check that cannot start in time, or 0x83 outside the
     /// profile): the refusal CONNACK, then the close. The journal names the
@@ -14135,27 +14163,6 @@ impl Runtime<'_> {
                                 "details": {"charged": charged, "wrong_qos": 1},
                             }),
                         )
-                        .map_err(event_failure)?;
-                }
-                if let InboundPacket::Publish { qos, payload, .. } = &packet
-                    && let Some(limit) = self.limits.settings.message_size_limit
-                    && payload.len() as u64 > u64::from(limit)
-                {
-                    // The owner refuses it for its size (`publish_refusal`).
-                    // A client of MQTT 3.1.1 is not told: the journal is.
-                    self.events
-                        .counted(&self.local_tallies)
-                        .emit_with("publish_refused", || {
-                            json!({
-                                "connection": generation.get().to_string(),
-                                "details": {
-                                    "cause": "message_size_limit",
-                                    "qos": qos.to_wire(),
-                                    "payload_bytes": payload.len().to_string(),
-                                    "limit_bytes": limit.to_string(),
-                                },
-                            })
-                        })
                         .map_err(event_failure)?;
                 }
                 if let InboundPacket::Publish {
