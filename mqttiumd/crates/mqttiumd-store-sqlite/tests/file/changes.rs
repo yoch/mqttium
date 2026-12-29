@@ -2,13 +2,16 @@
 //! write-ahead log that takes them first.
 
 use mqttiumd_contract::ids::DeliveryId;
-use mqttiumd_contract::ids::{InboundPacketId, OperationId, PayloadId, PublicationId, SessionId};
+use mqttiumd_contract::ids::{
+    InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
+};
 use mqttiumd_contract::receipts::ReceiptClosure;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_lab::store::conformance::accounts_match_what_is_held;
 use mqttiumd_store_api::{
-    DurableState, InboundRecord, ObligationRecord, OperationRecord, OutboundRecord, PayloadRecord,
-    PublicationRecord, ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget, SessionRecord,
+    DurableState, InboundRecord, KeptRecord, ObligationRecord, OperationRecord, OutboundRecord,
+    PayloadRecord, PublicationRecord, ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget,
+    SessionRecord,
 };
 use mqttiumd_store_sqlite::{
     ChangedRows, Journal, StaleRow, StateFile, StateMeta, StateRows, StoredState, Written,
@@ -42,7 +45,8 @@ impl ChangedRows for Replaced<'_> {
         (state.obligations.keys()).try_for_each(|id| delete(StaleRow::Obligation(*id)))?;
         (state.outbound.keys()).try_for_each(|id| delete(StaleRow::Claim(*id)))?;
         (state.replay_streams.keys())
-            .try_for_each(|(id, filter)| delete(StaleRow::ReplayStream(*id, filter)))?;
+            .try_for_each(|(id, cutoff, at)| delete(StaleRow::ReplayStream(*id, *cutoff, *at)))?;
+        (state.kept.keys()).try_for_each(|end| delete(StaleRow::Kept(*end)))?;
         (state.inbound.keys()).try_for_each(|(id, packet)| delete(StaleRow::Inbound(*id, *packet)))
     }
 
@@ -82,6 +86,9 @@ impl StateRows for Replaced<'_> {
     fn retained(&self, write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
         StateRows::retained(self.after, write)
     }
+    fn kept(&self, write: impl FnMut(Revision, &KeptRecord) -> Written) -> Written {
+        StateRows::kept(self.after, write)
+    }
     fn payloads(&self, write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written) -> Written {
         StateRows::payloads(self.after, write)
     }
@@ -90,7 +97,7 @@ impl StateRows for Replaced<'_> {
     }
     fn replay_streams(
         &self,
-        write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+        write: impl FnMut(SessionId, Revision, u8, &ReplayStreamRecord) -> Written,
     ) -> Written {
         StateRows::replay_streams(self.after, write)
     }

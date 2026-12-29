@@ -661,13 +661,10 @@ fn subscribed(owner: &mut Owner, takes: bool) {
     commit(owner, &effects, |_| CommitFacts::SubscriptionsChanged {
         session: TARGET,
         route_revision: Revision::new(if takes { 2 } else { 3 }),
-        replayed: 0,
-        replayed_qos0: 0,
-        replay_order: if takes {
-            mqttiumd_contract::outcome::ReplayOrder::Pages(Revision::new(5))
-        } else {
-            mqttiumd_contract::outcome::ReplayOrder::None
-        },
+        replays: takes.then_some(mqttiumd_contract::outcome::OpenedReplays {
+            cutoff: Revision::new(5),
+            changes: 1,
+        }),
     });
 }
 

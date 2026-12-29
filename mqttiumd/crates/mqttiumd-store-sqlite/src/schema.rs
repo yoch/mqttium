@@ -1,4 +1,4 @@
-//! The schema of version 22. Every table is `STRICT`; identities and 64-bit
+//! The schema of version 24. Every table is `STRICT`; identities and 64-bit
 //! values are 8-byte big-endian BLOBs (32 bytes for an operation-scoped
 //! identity, 16 for an exchange, 24 for an opening attempt); large BLOBs
 //! come last in their row. A content is the one row a number leads to
@@ -6,7 +6,7 @@
 
 /// `PRAGMA user_version` of the schema below. Any other version is
 /// refused before anything is written.
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
@@ -52,7 +52,9 @@ CREATE TABLE meta (
     used_wills BLOB NOT NULL CHECK (length(used_wills) = 8),
     used_will_bytes BLOB NOT NULL CHECK (length(used_will_bytes) = 8),
     used_retained BLOB NOT NULL CHECK (length(used_retained) = 8),
-    used_retained_bytes BLOB NOT NULL CHECK (length(used_retained_bytes) = 8)
+    used_retained_bytes BLOB NOT NULL CHECK (length(used_retained_bytes) = 8),
+    used_kept BLOB NOT NULL CHECK (length(used_kept) = 8),
+    used_kept_bytes BLOB NOT NULL CHECK (length(used_kept_bytes) = 8)
 ) STRICT;
 
 CREATE TABLE sessions (
@@ -146,6 +148,15 @@ CREATE TABLE retained (
     producer_owner BLOB CHECK (producer_owner IS NULL OR length(producer_owner) <= 1024)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE kept (
+    ended_rev BLOB PRIMARY KEY CHECK (length(ended_rev) = 8),
+    topic BLOB NOT NULL,
+    publication BLOB NOT NULL CHECK(length(publication)=32),
+    stored_rev BLOB NOT NULL CHECK (length(stored_rev) = 8),
+    producer_client_id BLOB NOT NULL,
+    producer_owner BLOB CHECK (producer_owner IS NULL OR length(producer_owner) <= 1024)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE payloads (
     number INTEGER PRIMARY KEY,
     id BLOB NOT NULL CHECK (length(id) = 32),
@@ -189,10 +200,13 @@ CREATE TABLE inbound (
 
 CREATE TABLE replay_streams (
     session BLOB NOT NULL CHECK (length(session) = 8),
-    filter BLOB NOT NULL CHECK (length(filter) BETWEEN 1 AND 65535),
     cutoff_rev BLOB NOT NULL CHECK (length(cutoff_rev) = 8),
+    change INTEGER NOT NULL CHECK (change BETWEEN 0 AND 7),
+    qos INTEGER NOT NULL,
+    options INTEGER NOT NULL,
+    filter BLOB NOT NULL CHECK (length(filter) BETWEEN 1 AND 65535),
     after_topic BLOB CHECK (after_topic IS NULL OR length(after_topic) BETWEEN 1 AND 65535),
-    PRIMARY KEY (session, filter)
+    PRIMARY KEY (session, cutoff_rev, change)
 ) STRICT, WITHOUT ROWID;
 ";
 
@@ -204,5 +218,4 @@ CREATE INDEX wills_by_session ON wills (session);
 CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
 CREATE INDEX routes_by_session ON routes (session);
 CREATE INDEX obligations_by_target_order ON obligations (target, order_rev, publication, idx);
-CREATE INDEX replay_streams_by_cutoff ON replay_streams (session, cutoff_rev);
 ";

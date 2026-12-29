@@ -244,6 +244,7 @@ fn a_fenced_consumption_without_receipt_room_is_not_known() {
 /// and its subscription with it.
 #[test]
 fn the_log_replays_the_retained_replays_a_policy_narrowed() {
+    use mqttiumd_lab::store::durable::settled;
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     let mut world = World::with_limits(&VolatileStore::create, limits());
     let commands = narrowed_replays(&mut world);
@@ -261,7 +262,7 @@ fn the_log_replays_the_retained_replays_a_policy_narrowed() {
     bounded.references = Shares::of(budget_for(most));
     let mut world = World::with_limits(&VolatileStore::create, bounded);
     narrowed_replays(&mut world);
-    let expected = world.store.snapshot().unwrap();
+    let expected = settled(&world.store.snapshot().unwrap());
     let directory = Directory::new();
     for together in [false, true] {
         let path = directory.database();
@@ -284,16 +285,14 @@ fn the_log_replays_the_retained_replays_a_policy_narrowed() {
                 .collect()
         };
         assert!(replies.iter().all(|reply| reply.committed_now()));
-        assert_eq!(store.snapshot().unwrap(), expected, "together: {together}");
+        let state = store.snapshot().unwrap();
+        assert_eq!(settled(&state), expected, "together: {together}");
         drop(store);
         let reopened =
             LogStore::open_or_create(&path, StoreIncarnation::new(999), bounded, None, true)
                 .unwrap();
-        assert_eq!(
-            reopened.snapshot().unwrap(),
-            expected,
-            "together: {together}"
-        );
+        let state = reopened.snapshot().unwrap();
+        assert_eq!(settled(&state), expected, "together: {together}");
     }
 }
 

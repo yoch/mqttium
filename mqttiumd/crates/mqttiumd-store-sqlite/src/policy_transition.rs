@@ -137,7 +137,7 @@ fn check_schema(conn: &Connection) -> Result<(), PolicyMaintenanceError> {
 // must stay fixed. Exclude only the two authority tables that can change. Do
 // not depend on page layout, checkpoints or query planner. The numbers of the
 // contents are counted: the two states are one file and its copy, page by page.
-const BUSINESS_ROWS: [(&str, &str); 17] = [
+const BUSINESS_ROWS: [(&str, &str); 18] = [
     (
         "sqlite_schema",
         "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name",
@@ -155,6 +155,7 @@ const BUSINESS_ROWS: [(&str, &str); 17] = [
     ),
     ("publications", "SELECT * FROM publications ORDER BY id"),
     ("retained", "SELECT * FROM retained ORDER BY topic"),
+    ("kept", "SELECT * FROM kept ORDER BY ended_rev"),
     ("payloads", "SELECT * FROM payloads ORDER BY number"),
     (
         "obligations",
@@ -170,7 +171,7 @@ const BUSINESS_ROWS: [(&str, &str); 17] = [
     ),
     (
         "replay_streams",
-        "SELECT * FROM replay_streams ORDER BY session,filter",
+        "SELECT * FROM replay_streams ORDER BY session,cutoff_rev,change",
     ),
     (
         "security_session_owners",
@@ -233,7 +234,7 @@ fn check_references(state: &DurableState<PayloadSize>) -> Result<(), PolicyMaint
                 .get(&target.session)
                 .is_some_and(|session| session.state == SessionState::Active)
         })
-        || state.replay_streams.keys().any(|(session, _)| {
+        || state.replay_streams.keys().any(|(session, ..)| {
             !state
                 .sessions
                 .get(session)
@@ -266,16 +267,24 @@ fn check_references(state: &DurableState<PayloadSize>) -> Result<(), PolicyMaint
         !state.sessions.get(&target.target).is_some_and(|session| {
             session.state == SessionState::Active && session.revision == target.target_revision
         })
-    }) || refs.len() != state.payloads.len()
-        || state
-            .payloads
-            .iter()
-            .any(|(id, row)| refs.get(id) != Some(&row.references))
+    }) {
+        return Err(invalid);
+    }
+    // The accounts count the kept values apart.
+    let lengths = refs.keys().map(|id| state.payloads.get(id).ok_or(invalid));
+    let payload_bytes = lengths
+        .map(|row| row.map(|row| row.length))
+        .sum::<Result<u64, _>>()?;
+    let references: u64 = refs.values().sum();
+    for row in state.kept.values() {
+        let publication = state.publications.get(&row.value.publication);
+        *(refs.entry(publication.ok_or(invalid)?.payload)).or_default() += 1;
+    }
+    if refs.len() != state.payloads.len()
+        || (state.payloads.iter()).any(|(id, row)| refs.get(id) != Some(&row.references))
     {
         return Err(invalid);
     }
-    let payload_bytes: u64 = state.payloads.values().map(|row| row.length).sum();
-    let references: u64 = refs.values().sum();
     let exchanges = (state.inbound.len() + state.outbound.len()) as u64;
     let receipts = (state.operations.len() + state.fences.len()) as u64;
     for (observed, accounted) in [

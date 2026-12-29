@@ -152,11 +152,10 @@ pub enum WorkKind {
     WithClaims,
     WillPublication,
     ExpiringPublication,
-    TimedReplaySubscriptions,
     ExpireDelivery,
     RetainedPublication,
     RetainedQos0,
-    ReplaySubscriptions,
+    ReplayPage,
     AdmitPublication,
     ClaimedPublication,
     MultiClaimedPublication,
@@ -181,11 +180,10 @@ impl WorkKind {
             Self::WithClaims => "WithClaims",
             Self::WillPublication => "WillPublication",
             Self::ExpiringPublication => "ExpiringPublication",
-            Self::TimedReplaySubscriptions => "TimedReplaySubscriptions",
             Self::ExpireDelivery => "ExpireDelivery",
             Self::RetainedPublication => "RetainedPublication",
             Self::RetainedQos0 => "RetainedQos0",
-            Self::ReplaySubscriptions => "ReplaySubscriptions",
+            Self::ReplayPage => "ReplayPage",
             Self::AdmitPublication => "AdmitPublication",
             Self::ClaimedPublication => "ClaimedPublication",
             Self::MultiClaimedPublication => "MultiClaimedPublication",
@@ -581,11 +579,6 @@ fn describe(work: &Work) -> (WorkKind, Option<OperationId>, Source) {
                     .admission()
                     .map(|a| (a.source.session, a.source.packet_id)),
             ),
-            Recipe::TimedReplaySubscriptions(value) => (
-                WorkKind::TimedReplaySubscriptions,
-                Some(value.replay.update.operation),
-                None,
-            ),
             Recipe::ExpireDelivery(value) => {
                 (WorkKind::ExpireDelivery, Some(value.finish.operation), None)
             }
@@ -598,11 +591,6 @@ fn describe(work: &Work) -> (WorkKind, Option<OperationId>, Source) {
                 )),
             ),
             Recipe::RetainedQos0(value) => (WorkKind::RetainedQos0, Some(value.operation), None),
-            Recipe::ReplaySubscriptions(value) => (
-                WorkKind::ReplaySubscriptions,
-                Some(value.update.operation),
-                None,
-            ),
             Recipe::AdmitPublication(admit) => (
                 WorkKind::AdmitPublication,
                 Some(admit.operation),
@@ -657,7 +645,7 @@ fn describe(work: &Work) -> (WorkKind, Option<OperationId>, Source) {
                 (WorkKind::RetainedQos0, Some(value.operation), None)
             }
             Recipe::WideWill(value) => (WorkKind::WillPublication, Some(value.operation), None),
-            Recipe::ReplayPage(page) => (WorkKind::ReplaySubscriptions, Some(page.operation), None),
+            Recipe::ReplayPage(page) => (WorkKind::ReplayPage, Some(page.operation), None),
         },
         Work::Resolve(operation) => (WorkKind::ResolveAndFence, Some(*operation), None),
         Work::Open(_) => (WorkKind::OpenEpoch, None, None),

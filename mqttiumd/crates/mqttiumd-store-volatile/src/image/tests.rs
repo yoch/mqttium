@@ -16,11 +16,10 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{OpeningOutcome, RejectReason, StoreOutcome};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::WorkCursor;
+use mqttiumd_contract::pubsub::{SubscriptionOptions, WorkCursor};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
-use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{MAX_SESSION_OWNER_BYTES, SessionDetachment, SessionExpiry};
 use mqttiumd_contract::will::WillState;
@@ -71,6 +70,7 @@ fn state(view: &StateView) -> DurableState {
         fences: std::collections::BTreeSet::new(),
         receipt_frontiers: BTreeMap::new(),
         retained: BTreeMap::new(),
+        kept: BTreeMap::new(),
         wills: BTreeMap::new(),
         publications: BTreeMap::new(),
         payloads: BTreeMap::new(),
@@ -99,12 +99,10 @@ fn state(view: &StateView) -> DurableState {
             Ok(())
         }),
         view.obligations(|id, row| note(&mut s.obligations, id, *row)),
-        view.replay_streams(|session, filter, row| {
-            note(
-                &mut s.replay_streams,
-                (session, filter.to_vec()),
-                row.clone(),
-            )
+        view.kept(|end, row| note(&mut s.kept, end, row.clone())),
+        view.replay_streams(|session, cutoff, change, row| {
+            let key = (session, cutoff, change);
+            note(&mut s.replay_streams, key, row.clone())
         }),
         view.outbound(|id, row| note(&mut s.outbound, id, *row)),
         view.inbound(|session, packet, row| note(&mut s.inbound, (session, packet), *row)),
@@ -388,13 +386,9 @@ fn a_claim_does_not_write_its_delivery_again() {
 /// The same of the replays under way, which come in pages.
 #[test]
 fn a_file_follows_the_replays_under_way() {
-    let paged = |incarnation, limits| {
-        let mut imaged = Imaged::create(incarnation, limits);
-        imaged.store.set_inline_replays(InlineBounds::FORMAT);
-        imaged
-    };
-    replay_conformance::a_replay_asked_for_again_without_a_topic_ends(&paged);
-    replay_conformance::the_end_of_a_session_ends_its_replays(&paged);
+    replay_conformance::the_values_kept_have_a_share(&Imaged::create);
+    replay_conformance::the_replays_have_a_limit(&Imaged::create);
+    replay_conformance::the_end_of_a_session_ends_its_replays(&Imaged::create);
 }
 
 /// A state with one row of each kind, whose image opens, and the identities
@@ -466,6 +460,7 @@ fn furnished() -> Furnished {
         bytes: message.own_content().unwrap().bytes.cloned(),
         length: message.length(),
         holders: 1,
+        kept: false,
     };
     message.change_rest(|rest| (rest.content, rest.retain) = (None, true));
     for index in 0..2 {
@@ -482,13 +477,13 @@ fn furnished() -> Furnished {
             producer_owner: None,
         },
     );
-    let replay = ReplayStreamRecord {
-        cutoff_rev: Revision::new(store.revision),
-        after_topic: Some(conformance::TOPIC.to_vec()),
-    };
-    (store.streams)
+    let cutoff = Revision::new(store.revision);
+    let replay = replay_of(conformance::TOPIC, Some(conformance::TOPIC));
+    store
+        .streams
         .unwritten()
-        .insert(target, bytes(conformance::TOPIC), replay);
+        .insert((target, cutoff, 0), replay);
+    store.kept.unwritten().open(cutoff);
     store.sessions.unwritten().set_opened_by(owner, Some(will));
     store.wills.unwritten().insert(WillIntent {
         id: will,
@@ -509,6 +504,16 @@ fn furnished() -> Furnished {
     };
     furnished.recount();
     furnished
+}
+
+/// A replay of `filter`, which has come to `after`.
+fn replay_of(filter: &[u8], after: Option<&[u8]>) -> ReplayStreamRecord {
+    ReplayStreamRecord {
+        filter: bytes(filter),
+        qos: Qos::AtLeastOnce,
+        options: SubscriptionOptions::DEFAULT,
+        after_topic: after.map(<[u8]>::to_vec),
+    }
 }
 
 fn bytes(bytes: &[u8]) -> SharedBytes {
@@ -556,14 +561,42 @@ impl Furnished {
         self.store.wills.unwritten().insert(will);
     }
 
+    /// The next commit clears the retained message, which is kept for a replay
+    /// as `change` leaves it.
+    fn clear(&mut self, topic: &[u8], change: impl FnOnce(&mut RetainedRecord)) {
+        let row = self.store.retained.unwritten().remove(conformance::TOPIC);
+        let mut row = row.unwrap();
+        change(&mut row);
+        (self.kept().holders, self.kept().kept) = (0, true);
+        self.store.revision += 1;
+        let end = Revision::new(self.store.revision);
+        self.store.kept.unwritten().keep(end, bytes(topic), row);
+    }
+
     /// The accounts of what is stored now: a damage is refused for itself.
     fn recount(&mut self) {
         let held = state(&self.store.share_state());
         let accounts = &mut self.store.accounts;
-        let bytes = held.payloads.values().map(|row| row.bytes.len() as u64);
-        accounts.payloads = held.payloads.len() as u64;
+        // What is kept for a replay counts apart, unless an exchange has the
+        // message still: its content does then.
+        let kept = |id: &PublicationId| {
+            let mut kept = held.kept.values();
+            kept.any(|row| row.value.publication == *id)
+        };
+        let exchanged = |id: &PublicationId| {
+            let mut exchanged = held.inbound.values();
+            exchanged.any(|row| row.publication == *id)
+        };
+        let messages = || held.publications.iter();
+        let contents: BTreeMap<_, _> = messages()
+            .filter(|(id, _)| !kept(id))
+            .filter_map(|(_, row)| Some((row.payload, held.payloads.get(&row.payload)?)))
+            .collect();
+        let bytes = contents.values().map(|row| row.bytes.len() as u64);
+        accounts.payloads = contents.len() as u64;
         accounts.payload_bytes = PayloadBytes::new(bytes.sum());
-        let messages = held.publications.values().map(PublicationRecord::own_bytes);
+        let messages = messages().filter(|(id, _)| !kept(id) || exchanged(id));
+        let messages = messages.map(|(_, row)| row.own_bytes());
         let replays = (held.replay_streams.values()).map(ReplayStreamRecord::own_bytes);
         accounts.publication_bytes = messages.chain(replays).sum();
         accounts.wills = held.wills.len() as u64;
@@ -571,12 +604,18 @@ impl Furnished {
             .map(|will| will_content(&will.spec, &will.client_id, will.owner.as_ref()))
             .sum();
         (accounts.retained, accounts.retained_bytes) = (0, 0);
-        for row in held.retained.values() {
+        (accounts.kept, accounts.kept_bytes) = (0, 0);
+        let message = |row: &RetainedRecord| {
             let message = held.publications.get(&row.publication);
             let payload = message.and_then(|message| held.payloads.get(&message.payload));
-            let message = message.map_or(0, PublicationRecord::own_bytes)
-                + payload.map_or(0, |payload| payload.bytes.len() as u64);
-            *accounts = accounts.with(row.accounts(message)).unwrap();
+            message.map_or(0, PublicationRecord::own_bytes)
+                + payload.map_or(0, |payload| payload.bytes.len() as u64)
+        };
+        for row in held.retained.values() {
+            *accounts = accounts.with(row.accounts(message(row))).unwrap();
+        }
+        for KeptRecord { value, .. } in held.kept.values() {
+            *accounts = accounts.with(value.kept_accounts(message(value))).unwrap();
         }
     }
 
@@ -729,10 +768,9 @@ const REFUSED: &[(&str, Damage)] = &[
         f.store.routes.unwritten().remove(conformance::TOPIC);
     }),
     ("a replay that started after this state", |f| {
-        let to_come = Revision::new(f.store.revision + 1);
-        (f.store.streams)
-            .unwritten()
-            .start(f.target, &bytes(conformance::TOPIC), to_come);
+        let key = (f.target, Revision::new(f.store.revision + 1), 0);
+        let replay = replay_of(conformance::TOPIC, None);
+        f.store.streams.unwritten().insert(key, replay);
     }),
     ("a replay that has gone on before an older one ended", |f| {
         let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
@@ -741,13 +779,29 @@ const REFUSED: &[(&str, Damage)] = &[
             .unwritten()
             .insert(bytes(b"later/#"), targets);
         f.store.revision += 1;
-        let replay = ReplayStreamRecord {
-            cutoff_rev: Revision::new(f.store.revision),
-            after_topic: Some(b"later/1".to_vec()),
-        };
-        (f.store.streams)
-            .unwritten()
-            .insert(f.target, bytes(b"later/#"), replay);
+        let key = (f.target, Revision::new(f.store.revision), 0);
+        let replay = replay_of(b"later/#", Some(b"later/1"));
+        f.store.streams.unwritten().insert(key, replay);
+    }),
+    ("a replay of a change that no SUBSCRIBE has", |f| {
+        let key = (f.target, Revision::new(f.store.revision), u8::MAX);
+        let replay = replay_of(conformance::TOPIC, None);
+        f.store.streams.unwritten().insert(key, replay);
+    }),
+    ("a value kept that ended after this state", |f| {
+        f.clear(conformance::TOPIC, |_| ());
+        f.store.revision -= 1;
+    }),
+    ("a value kept that ended before it was stored", |f| {
+        let end = Revision::new(f.store.revision + 1);
+        f.clear(conformance::TOPIC, |row| row.stored_rev = end);
+    }),
+    ("a value kept of another topic", |f| {
+        f.clear(b"elsewhere", |_| ());
+    }),
+    ("a value kept that is not stored", |f| {
+        f.clear(conformance::TOPIC, |_| ());
+        f.store.messages.unwritten().remove(&f.retained);
     }),
     ("a retained message that is not stored", |f| {
         f.store.messages.unwritten().remove(&f.retained);
@@ -862,6 +916,13 @@ const ACCEPTED: &[(&str, Damage)] = &[
     }),
     ("a message that nothing holds", |f| {
         f.store.retained.unwritten().remove(conformance::TOPIC);
+    }),
+    ("a value kept for a replay", |f| {
+        f.clear(conformance::TOPIC, |_| ());
+    }),
+    ("a value kept that no replay is owed", |f| {
+        f.store.streams = crate::replay::Streams::default().into();
+        f.clear(conformance::TOPIC, |_| ());
     }),
     ("a retained message with a copy that waits", |f| {
         let copy = *f.copy(f.waiting);

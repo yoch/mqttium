@@ -342,9 +342,7 @@ fn subscribed(revision: u64) -> StoreOutcome {
     StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
         session: SessionId::new(PRODUCER),
         route_revision: Revision::new(revision),
-        replayed: 0,
-        replayed_qos0: 0,
-        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+        replays: None,
     })
 }
 

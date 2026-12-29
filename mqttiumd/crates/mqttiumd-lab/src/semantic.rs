@@ -17,7 +17,6 @@ use mqttiumd_contract::message_digest::MessageDigest;
 use mqttiumd_contract::outcome::Knowledge;
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
-use mqttiumd_contract::retained::MAX_REPLAYS;
 use serde_json::Value;
 
 use crate::diagnostic::{Diagnostic, MAX_DIAGNOSTICS, Report, code};
@@ -1685,8 +1684,9 @@ pub fn representative_fact(kind: &str, topic_hex: &str) -> Option<RecoveredFact>
         },
         "ReplayStream" => RecoveredFact::ReplayStream {
             session: SessionId::new(0),
+            cutoff: Revision::new(0),
+            change: 0,
             filter: SharedBytes::copy_from(&[], 0).ok()?,
-            cutoff_rev: Revision::new(0),
         },
         "InboundExchange" => RecoveredFact::InboundExchange {
             exchange: ExchangeId {
@@ -1998,11 +1998,11 @@ const U32_COMPONENTS: [&str; 5] = [
 ];
 
 /// The bound of a 32-bit member: `u32::MAX`, or the member's own tighter
-/// bound. `replayed` and `replayed_qos0` count the copies one retained replay
-/// queued, and a replay holds at most `MAX_REPLAYS` copies.
+/// bound. `replayed` and `replayed_qos0` count the copies one command queued,
+/// and the v1 schema has them within 32,768.
 fn u32_bound(key: &str) -> u64 {
     if matches!(key, "replayed" | "replayed_qos0") {
-        MAX_REPLAYS as u64
+        32_768
     } else {
         u64::from(u32::MAX)
     }

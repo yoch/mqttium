@@ -483,9 +483,7 @@ impl World {
                 StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
                     session: change.session,
                     route_revision: change.route_revision.checked_next().unwrap(),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                    replays: None,
                 })
             }
             Recipe::FinishDelivery(c) => {

@@ -98,12 +98,14 @@ pub enum RecoveredFact {
     },
     /// The retained replay of one filter of a session, with pages left to
     /// serve. Those of a session follow each other in the order they are
-    /// served: by cut-off, then by the bytes of the filter.
+    /// served: by cut-off, then by the place of the filter in its SUBSCRIBE.
     ReplayStream {
         session: SessionId,
+        /// The revision of the SUBSCRIBE that opened it.
+        cutoff: Revision,
+        /// Which change of that SUBSCRIBE opened it.
+        change: u8,
         filter: SharedBytes,
-        /// The revision of the SUBSCRIBE that started it.
-        cutoff_rev: Revision,
     },
     /// An inbound QoS 2 slot linking a client replay to its publication.
     InboundExchange {
@@ -3958,8 +3960,9 @@ mod recovery_order_tests {
             },
             RecoveredFact::ReplayStream {
                 session: SessionId::new(7),
+                cutoff: Revision::new(2),
+                change: 0,
                 filter: SharedBytes::copy_from(b"a/#", 16).expect("short filter"),
-                cutoff_rev: Revision::new(2),
             },
             RecoveredFact::InboundExchange {
                 exchange: ExchangeId {

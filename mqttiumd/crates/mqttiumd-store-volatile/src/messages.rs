@@ -138,8 +138,11 @@ pub(crate) struct SharedContent {
     /// None once the file alone has them.
     pub bytes: Option<SharedBytes>,
     pub length: u32,
-    /// How many deliveries and retained values hold it.
+    /// How many deliveries and retained values hold it. The accounts count it
+    /// as long as one does.
     pub holders: u64,
+    /// A value that a replay still owes has it too (`KeptValues`).
+    pub kept: bool,
 }
 
 impl SharedContent {
@@ -150,6 +153,7 @@ impl SharedContent {
             bytes: self.bytes.as_ref(),
             length: self.length,
             holders: self.holders,
+            kept: self.kept,
         }
     }
 }
@@ -162,6 +166,15 @@ pub(crate) struct HeldContent<'a> {
     pub bytes: Option<&'a SharedBytes>,
     pub length: u32,
     pub holders: u64,
+    pub kept: bool,
+}
+
+impl HeldContent<'_> {
+    /// All those that refer to it in the file.
+    #[inline]
+    pub(crate) fn references(&self) -> u64 {
+        self.holders + u64::from(self.kept)
+    }
 }
 
 impl Rest {
@@ -282,15 +295,10 @@ impl Message {
 
     /// What never changes of the message `id` leaves the memory: the file
     /// holds it for good, with the claims of its operation. The retained value
-    /// of a topic keeps that topic, as long as it is one.
-    pub(crate) fn leave_memory(
-        &mut self,
-        id: PublicationId,
-        is_retained: bool,
-        claims: &mut Claims,
-    ) {
+    /// of a topic keeps that topic, as long as it is one or a replay owes it.
+    pub(crate) fn leave_memory(&mut self, id: PublicationId, has_topic: bool, claims: &mut Claims) {
         let Some(rest) = self.rest.take() else {
-            if !is_retained && self.topic().is_some() {
+            if !has_topic && self.topic().is_some() {
                 self.names().topic = None;
             }
             return;
@@ -307,7 +315,7 @@ impl Message {
         if rest.retain {
             let names = self.names();
             names.shared = Some(rest.payload(id));
-            names.topic = is_retained.then(|| rest.topic.clone());
+            names.topic = has_topic.then(|| rest.topic.clone());
         }
     }
 
@@ -430,6 +438,7 @@ impl Message {
             bytes,
             length: self.length,
             holders,
+            kept: false,
         })
     }
 

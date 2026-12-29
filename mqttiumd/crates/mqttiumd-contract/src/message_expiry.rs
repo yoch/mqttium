@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use crate::command::{FinishDelivery, Reader, Recipe, RecipeError};
 use crate::ids::{DeliveryId, SessionId};
-use crate::retained::{ReplaySubscriptions, RetainedPublication, RetainedQos0};
+use crate::retained::{RetainedPublication, RetainedQos0};
 use crate::wide::{KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, WideAdmit, WideRetainedQos0};
 
 pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -99,12 +99,6 @@ pub enum ExpiringAdmission {
 pub struct ExpiringPublication {
     pub admission: ExpiringAdmission,
     pub expiry: MessageExpiry,
-}
-
-#[derive(PartialEq, Eq, Debug)]
-pub struct TimedReplaySubscriptions {
-    pub replay: ReplaySubscriptions,
-    pub observed: MessageTime,
 }
 
 /// Cancels a claimed copy only with a correlated certain-never-started frame.
@@ -204,39 +198,6 @@ impl ExpiringPublication {
         };
         value.check()?;
         Ok(value)
-    }
-}
-
-impl TimedReplaySubscriptions {
-    pub(crate) fn check(&self) -> Result<(), RecipeError> {
-        self.replay.check_retained()
-    }
-
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        out.push(14);
-        encode_nested(out, |out| {
-            out.extend_from_slice(b"MQDR\0\x01");
-            self.replay.encode_retained(out)
-        })?;
-        self.observed.encode(out);
-        Ok(())
-    }
-
-    pub(crate) fn decode(
-        reader: &mut Reader<'_>,
-        max_targets: usize,
-        max_topic: usize,
-    ) -> Result<Self, RecipeError> {
-        let nested = read_nested(reader, &[12])?;
-        let Recipe::ReplaySubscriptions(replay) =
-            Recipe::decode_canonical(nested, max_targets, max_topic)?
-        else {
-            return Err(RecipeError::InvalidField("message_expiry_nested_kind"));
-        };
-        Ok(Self {
-            replay,
-            observed: MessageTime::decode(reader)?,
-        })
     }
 }
 

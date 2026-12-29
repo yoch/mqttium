@@ -61,6 +61,11 @@ impl<V: Clone> RetainedTrie<V> {
         self.topics.insert(Topic(topic), value)
     }
 
+    /// The value of `topic`, to change.
+    pub fn get_mut(&mut self, topic: &[u8]) -> Option<&mut V> {
+        self.topics.get_mut(&Place::at(topic) as &dyn Placed)
+    }
+
     pub fn remove(&mut self, topic: &[u8]) -> Option<V> {
         self.topics.remove(&Place::at(topic) as &dyn Placed)
     }
@@ -288,6 +293,34 @@ impl<'a, V> Iterator for Walk<'a, V> {
             });
         }
     }
+}
+
+/// A node that one of two walks comes to, or both: what each holds there.
+pub type InBoth<'a, V, W> = (&'a [u8], Option<&'a V>, Option<&'a W>);
+
+/// The nodes of two walks of one filter over two trees, from one place, each
+/// path once, in the order of the levels.
+pub fn both<'a, V, W>(
+    one: Walk<'a, V>,
+    other: Walk<'a, W>,
+) -> impl Iterator<Item = InBoth<'a, V, W>> {
+    let (mut one, mut other) = (one.peekable(), other.peekable());
+    core::iter::from_fn(move || {
+        let order = match (one.peek(), other.peek()) {
+            (Some(one), Some(other)) => Place::at(one.path).cmp(&Place::at(other.path)),
+            (Some(_), None) => Ordering::Less,
+            (None, _) => Ordering::Greater,
+        };
+        let first = order.is_le().then(|| one.next()).flatten();
+        let second = order.is_ge().then(|| other.next()).flatten();
+        let path = (first.as_ref().map(|node| node.path))
+            .or_else(|| second.as_ref().map(|node| node.path))?;
+        let values = (
+            first.and_then(|node| node.value),
+            second.and_then(|node| node.value),
+        );
+        Some((path, values.0, values.1))
+    })
 }
 
 /// The path of the first `count` levels of `path`, at least one.

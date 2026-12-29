@@ -1,12 +1,11 @@
-//! The retained replays served in pages. A store given to these checks lets a
-//! SUBSCRIBE serve itself what `InlineBounds::FORMAT` allows.
+//! The replays of retained messages, served in pages.
 use super::account_conformance::{Random, finish_of};
 use super::conformance::{
     World, accounts_match_what_is_held, budget_for, operation_id, publication_id,
 };
 use super::durable::*;
 use super::ownership_conformance::DenyTopic;
-use super::retained_conformance::expiry::{at, clock, expiring, lifetime, retained_value, timed};
+use super::retained_conformance::expiry::{at, clock, expiring, lifetime, retained_value};
 use super::retained_conformance::{admitted, bytes, commit, consume, frozen, limits, subscribe};
 use mqttiumd_contract::capacity::{BoundedVec, Resource};
 use mqttiumd_contract::command::{
@@ -15,15 +14,21 @@ use mqttiumd_contract::command::{
 use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{OutboundPacketId, PayloadSeq, Revision, SessionId, StoreIncarnation};
 use mqttiumd_contract::message_expiry::MessageTime;
-use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
+use mqttiumd_contract::outcome::{
+    CommitFacts, OpenedReplays, RejectReason, StoreOutcome, StoreReply,
+};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions, WORK_PAGE_LIMIT};
 use mqttiumd_contract::receipts::{
     ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE, ReplayPage};
+use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
 
 type Make<'a, S> = &'a dyn Fn(StoreIncarnation, Limits) -> S;
+
+/// A replay of a session: its cut-off, and the change of its SUBSCRIBE that
+/// opened it.
+type Key = (Revision, u8);
 
 /// The options of a subscription that changes and asks for no replay.
 const NO_REPLAY: u8 = 2 << 4;
@@ -134,18 +139,25 @@ impl<S: DurableStore> Replays<S> {
         topics
     }
 
-    /// Subscribes, and gives the cut-off of the replays it starts.
+    /// Subscribes, and gives the cut-off of the replays it opens.
     fn subscribe(&mut self, session: SessionId, filters: &[(&[u8], Qos, u8)]) -> Option<Revision> {
         let seq = self.next();
-        let command = subscribe(&self.w, seq, session, seq * 1_000_000, filters);
+        let command = subscribe(&self.w, seq, session, filters);
         let facts = commit(&mut self.w.store, &command);
-        let CommitFacts::SubscriptionsChanged { replay_order, .. } = facts else {
+        let CommitFacts::SubscriptionsChanged { replays, .. } = facts else {
             panic!("not a subscription change: {facts:?}");
         };
+        let cutoff = replays?.cutoff;
         let state = self.state();
-        let cutoff_rev = replay_order.cutoff_rev();
-        assert!(cutoff_rev.is_none_or(|cutoff| cutoff.get() == state.revision));
-        cutoff_rev
+        assert_eq!(cutoff.get(), state.revision);
+        let mut opened = 0u8;
+        for (of, at, change) in state.replay_streams.keys() {
+            if (*of, *at) == (session, cutoff) {
+                opened |= 1 << change;
+            }
+        }
+        assert_eq!(replays.map(|replays| replays.changes), Some(opened));
+        Some(cutoff)
     }
 
     fn unsubscribe(&mut self, session: SessionId, filter: &[u8]) {
@@ -165,16 +177,15 @@ impl<S: DurableStore> Replays<S> {
         commit(&mut self.w.store, &frozen(update, None));
     }
 
-    fn page(&mut self, session: SessionId, filter: &[u8], cutoff: Revision, limit: u16) -> Command {
+    fn page(&mut self, session: SessionId, key: Key, limit: u16) -> Command {
         let seq = self.next();
-        self.page_from(session, filter, cutoff, limit, seq * 1_000_000)
+        self.page_from(session, key, limit, seq * 1_000_000)
     }
 
     fn page_from(
         &mut self,
         session: SessionId,
-        filter: &[u8],
-        cutoff: Revision,
+        (cutoff, change): Key,
         limit: u16,
         first: u64,
     ) -> Command {
@@ -183,8 +194,8 @@ impl<S: DurableStore> Replays<S> {
             operation: operation_id(self.w.epoch, seq),
             session,
             session_revision: Revision::new(1),
-            filter: bytes(filter),
-            expected_cutoff_rev: cutoff,
+            cutoff,
+            change,
             first_publication: publication_id(self.w.epoch, first),
             limit,
             observed: self.now,
@@ -211,13 +222,10 @@ impl<S: DurableStore> Replays<S> {
 
     /// The replay of `session` that is served next: that of the lowest
     /// cut-off.
-    fn next_replay(&self, session: SessionId) -> Option<(Vec<u8>, Revision)> {
+    fn next_replay(&self, session: SessionId) -> Option<Key> {
         let streams = self.state().replay_streams;
-        streams
-            .into_iter()
-            .filter(|((of, _), _)| *of == session)
-            .map(|((_, filter), stream)| (filter, stream.cutoff_rev))
-            .min_by_key(|(filter, cutoff)| (*cutoff, filter.clone()))
+        let mut own = streams.keys().filter(|(of, ..)| *of == session);
+        own.next().map(|(_, cutoff, change)| (*cutoff, *change))
     }
 
     /// Everything that `session` has to send, in the pages that are read. A
@@ -237,7 +245,7 @@ impl<S: DurableStore> Replays<S> {
     /// The topics that `session` has to send, in order, each with whether it
     /// is a replay. Those replayed at QoS 0 are sent.
     fn send(&mut self, session: SessionId) -> Vec<(Vec<u8>, bool)> {
-        let frontier = self.next_replay(session).map(|(_, cutoff)| cutoff);
+        let frontier = self.next_replay(session).map(|(cutoff, _)| cutoff);
         let mut sent = Vec::new();
         for page in self.work(session) {
             assert_eq!(page.frontier, frontier);
@@ -261,12 +269,12 @@ impl<S: DurableStore> Replays<S> {
     fn serve_all(&mut self, session: SessionId) -> Vec<Vec<u8>> {
         let mut sent = Vec::new();
         let mut limit = PAGE_SIZE;
-        while let Some((filter, cutoff)) = self.next_replay(session) {
-            let page = self.page(session, &filter, cutoff, limit);
+        while let Some(replay) = self.next_replay(session) {
+            let page = self.page(session, replay, limit);
             limit = match self.serve(&page) {
                 Ok(_) => PAGE_SIZE,
                 Err(RejectReason::CapacityExceeded(_)) if limit > 1 => 1,
-                Err(reason) => panic!("the replay of {filter:?} does not end: {reason:?}"),
+                Err(reason) => panic!("the replay {replay:?} does not end: {reason:?}"),
             };
             let copies = self.send(session).into_iter().filter(|(_, replay)| *replay);
             sent.extend(copies.map(|(topic, _)| topic));
@@ -283,33 +291,33 @@ fn roomy() -> Limits {
     }
 }
 
-/// The subscription receipt and every row it gives rise to must agree,
-/// even when a later command materializes the rows.
+/// A SUBSCRIBE copies nothing. Its receipt says which replays it opened, and
+/// every copy that they make comes at the revision of its commit.
 pub fn replay_order<S: DurableStore>(make: Make<'_, S>, reopen: &dyn Fn(S) -> S) {
-    for (count, qos, paged) in [
-        (0, Qos::AtLeastOnce, false),
-        (1, Qos::AtMostOnce, false),
-        (1, Qos::AtLeastOnce, false),
-        (150, Qos::AtLeastOnce, true),
+    for (count, qos) in [
+        (0, Qos::AtLeastOnce),
+        (1, Qos::AtMostOnce),
+        (1, Qos::AtLeastOnce),
+        (150, Qos::AtLeastOnce),
     ] {
         let mut r = Replays::new(make, roomy());
         let b = r.w.b;
         r.retain_below("copies", count);
         let seq = r.next();
-        let command = subscribe(&r.w, seq, b, seq * 1_000_000, &[(b"copies/#", qos, 0)]);
+        let command = subscribe(&r.w, seq, b, &[(b"copies/#", qos, 0)]);
         let facts = commit(&mut r.w.store, &command);
         let CommitFacts::SubscriptionsChanged {
-            replay_order,
+            replays,
             route_revision,
             ..
         } = facts
         else {
             panic!("subscription")
         };
-        let revision = Revision::new(r.state().revision);
-        assert_ne!(revision, route_revision);
-        assert_eq!(replay_order.order_rev(), (count != 0).then_some(revision));
-        assert_eq!(replay_order.cutoff_rev(), paged.then_some(revision));
+        let cutoff = Revision::new(r.state().revision);
+        assert_ne!(cutoff, route_revision);
+        let opened = OpenedReplays { cutoff, changes: 1 };
+        assert_eq!(replays, (count != 0).then_some(opened));
         r = r.reopened(reopen);
         let retry = r.w.store.apply(&command);
         assert!(!retry.committed_now());
@@ -317,16 +325,12 @@ pub fn replay_order<S: DurableStore>(make: Make<'_, S>, reopen: &dyn Fn(S) -> S)
             retry.reply(),
             StoreReply::Outcome(StoreOutcome::Committed(facts))
         );
-        if paged {
-            assert!(r.state().obligations.is_empty());
-            loop {
-                let page = r.page(b, b"copies/#", revision, PAGE_SIZE);
-                if r.serve(&page).unwrap().exhausted {
-                    break;
-                }
-            }
-            r = r.reopened(reopen);
+        assert!(r.state().obligations.is_empty());
+        while let Some(replay) = r.next_replay(b) {
+            let page = r.page(b, replay, PAGE_SIZE);
+            assert!(r.serve(&page).is_ok());
         }
+        r = r.reopened(reopen);
         let pages = r.work(b);
         let rows: Vec<_> = pages
             .iter()
@@ -336,15 +340,15 @@ pub fn replay_order<S: DurableStore>(make: Make<'_, S>, reopen: &dyn Fn(S) -> S)
         for row in rows {
             assert_eq!(row.cause, DeliveryCause::RetainedReplay);
             assert_eq!(row.qos, qos);
-            assert_eq!(Some(row.order_rev), replay_order.order_rev());
+            assert_eq!(row.order_rev, cutoff);
         }
     }
 }
 
-/// A replay of more than 64 messages comes in pages, in the order of the
+/// A replay of more than 64 messages comes in several pages, in the order of the
 /// levels of the topics, before every message committed after its SUBSCRIBE,
-/// and goes on after a restart. A value retained since comes once, as the
-/// message it is.
+/// and goes on after a restart. A topic with a new value since comes twice: the
+/// value that the SUBSCRIBE found, then the message it is.
 pub fn a_large_replay_comes_in_pages<S: DurableStore>(make: Make<'_, S>, reopen: &dyn Fn(S) -> S) {
     let mut r = Replays::new(make, roomy());
     let b = r.w.b;
@@ -360,11 +364,10 @@ pub fn a_large_replay_comes_in_pages<S: DurableStore>(make: Make<'_, S>, reopen:
     assert!(r.state().obligations.is_empty());
     r.retain(b"a/b", &[b]);
     r.retain(b"a/new", &[]);
-    topics.retain(|topic| topic != b"a/b");
 
     let mut replayed = Vec::new();
-    for (served, exhausted) in [(64, false), (64, false), (25, true)] {
-        let page = r.page(b, b"#", cutoff, PAGE_SIZE);
+    for (served, exhausted) in [(64, false), (64, false), (26, true)] {
+        let page = r.page(b, (cutoff, 0), PAGE_SIZE);
         assert_eq!(
             r.serve(&page),
             Ok(Served {
@@ -391,18 +394,18 @@ pub fn a_large_replay_comes_in_pages<S: DurableStore>(make: Make<'_, S>, reopen:
     assert_eq!(replayed, topics);
 }
 
-/// A page serves the replay it was asked for: not one that has ended, nor one
-/// that a later SUBSCRIBE has started again from its first topic. A repeated
-/// page answers the same, and a refused one keeps its identities.
+/// A page serves the replay it was asked for: not one that has ended, nor the
+/// one that a later SUBSCRIBE has opened for the same filter, which waits for
+/// the end of the first. A repeated page answers the same, and a refused one
+/// keeps its identities.
 pub fn a_page_serves_the_replay_it_was_asked_for<S: DurableStore>(make: Make<'_, S>) {
     let failed = Err(RejectReason::PreconditionFailed);
     let mut r = Replays::new(make, roomy());
     let b = r.w.b;
     let topics = r.retain_below("a", 70);
-    let first = r
-        .subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)])
-        .expect("pages");
-    let page = r.page(b, b"a/#", first, 10);
+    let filter: (&[u8], _, _) = (b"a/#", Qos::AtMostOnce, 0);
+    let first = (r.subscribe(b, &[filter]).expect("pages"), 0);
+    let page = r.page(b, first, 10);
     let answer = r.serve(&page);
     assert!(answer.as_ref().is_ok_and(|page| page.served == 10));
     let once = r.state();
@@ -410,29 +413,26 @@ pub fn a_page_serves_the_replay_it_was_asked_for<S: DurableStore>(make: Make<'_,
     assert_eq!(r.state(), once);
     assert_eq!(r.send(b).len(), 10);
 
-    let second = r
-        .subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)])
-        .expect("pages");
+    let second = (r.subscribe(b, &[filter]).expect("pages"), 0);
     assert!(second > first);
-    let stream = |after_topic| ReplayStreamRecord {
-        cutoff_rev: second,
-        after_topic,
+    let come = |r: &Replays<S>, (cutoff, change): Key| {
+        let streams = r.state().replay_streams;
+        streams[&(b, cutoff, change)].after_topic.clone()
     };
-    let key = (b, b"a/#".to_vec());
-    assert_eq!(r.state().replay_streams[&key], stream(None));
-    let stale = r.page_from(b, b"a/#", first, 10, 500);
-    assert_eq!(r.serve(&stale), failed);
-    assert_eq!(r.state().replay_streams[&key], stream(None));
-    for (first, taken) in [(491, true), (509, true), (519, false)] {
-        let page = r.page_from(b, b"a/#", second, 10, first);
-        assert_eq!(r.serve(&page).is_err(), taken, "{first}");
+    assert_eq!(come(&r, first), Some(topics[9].clone()));
+    assert_eq!(come(&r, second), None);
+    let early = r.page_from(b, second, 10, 500);
+    assert_eq!(r.serve(&early), failed);
+    assert_eq!(come(&r, second), None);
+    for (number, taken) in [(491, true), (509, true), (519, false)] {
+        let page = r.page_from(b, first, 10, number);
+        assert_eq!(r.serve(&page).is_err(), taken, "{number}");
     }
-    let last = Some(topics[9].clone());
-    assert_eq!(r.state().replay_streams[&key], stream(last));
-    let other = r.page(b, b"a/+", second, 10);
+    assert_eq!(come(&r, first), Some(topics[19].clone()));
+    let other = r.page(b, (first.0, 1), 10);
     assert_eq!(r.serve(&other), failed);
 
-    let late = r.page(b, b"a/#", second, 10);
+    let late = r.page(b, first, 10);
     r.unsubscribe(b, b"a/#");
     assert!(r.state().replay_streams.is_empty());
     assert_eq!(r.serve(&late), failed);
@@ -449,7 +449,7 @@ pub fn the_identities_of_a_page_are_closed_with_its_receipt<S: DurableStore>(mak
         .subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)])
         .expect("pages");
     for (first, served) in [(500_000_000, 64), (500_000_100, 1)] {
-        let page = r.page_from(b, b"a/#", cutoff, PAGE_SIZE, first);
+        let page = r.page_from(b, (cutoff, 0), PAGE_SIZE, first);
         assert!(r.serve(&page).is_ok_and(|page| page.served == served));
     }
     let last = 500_000_100 + u64::from(PAGE_SIZE) - 1;
@@ -477,7 +477,7 @@ pub fn the_identities_of_a_page_are_closed_with_its_receipt<S: DurableStore>(mak
 }
 
 /// The replays of a session are served one after the other, the oldest first,
-/// then by their filters: a page of another one is refused, and none but the
+/// then as their SUBSCRIBE has them: a page of another one is refused, and none but the
 /// first has gone on from its beginning. A message committed between the start
 /// of two of them is shown when the first has ended.
 pub fn a_page_is_for_the_first_replay_of_its_session<S: DurableStore>(make: Make<'_, S>) {
@@ -492,16 +492,17 @@ pub fn a_page_is_for_the_first_replay_of_its_session<S: DurableStore>(make: Make
     r.retain(b"c/live", &[b]);
     let both = filters[1..].iter().map(|f| (*f, Qos::AtMostOnce, 0));
     let second = r.subscribe(b, &both.collect::<Vec<_>>());
-    let cutoffs = [first, second, second].map(|cutoff| cutoff.expect("pages"));
-    for (index, (filter, cutoff)) in filters.into_iter().zip(cutoffs).enumerate() {
-        for (later, cutoff) in filters.into_iter().zip(cutoffs).skip(index + 1) {
+    let cutoffs = [first, second].map(|cutoff| cutoff.expect("pages"));
+    let replays = [(cutoffs[0], 0), (cutoffs[1], 0), (cutoffs[1], 1)];
+    for (index, replay) in replays.into_iter().enumerate() {
+        for later in replays.into_iter().skip(index + 1) {
             let before = r.state().replay_streams;
-            let page = r.page(b, later, cutoff, 1);
+            let page = r.page(b, later, 1);
             assert_eq!(r.serve(&page), failed);
             assert_eq!(r.state().replay_streams, before);
         }
         for served in [64, 1] {
-            let page = r.page(b, filter, cutoff, PAGE_SIZE);
+            let page = r.page(b, replay, PAGE_SIZE);
             assert!(r.serve(&page).is_ok_and(|page| page.served == served));
             let live = r.send(b).iter().any(|(_, replay)| !replay);
             assert_eq!(live, index > 0 || served == 1);
@@ -511,8 +512,8 @@ pub fn a_page_is_for_the_first_replay_of_its_session<S: DurableStore>(make: Make
 }
 
 /// How far a replay has come takes its part of the memory of the stored
-/// messages, and gives it back when the replay starts again or ends: a client
-/// chooses the length of the topics.
+/// messages, and gives it back when the replay ends: a client chooses the
+/// length of the topics.
 pub fn the_place_of_a_replay_is_counted<S: DurableStore>(make: Make<'_, S>) {
     let mut r = Replays::new(make, roomy());
     let b = r.w.b;
@@ -521,8 +522,7 @@ pub fn the_place_of_a_replay_is_counted<S: DurableStore>(make: Make<'_, S>) {
     topics.extend(r.retain_below(&long, 60));
     let none = r.state().accounts.publication_bytes;
     let asked: [(&[u8], Qos, u8); 1] = [(b"#", Qos::AtMostOnce, 0)];
-    let ends: [fn(&mut Replays<S>); 4] = [
-        |r| _ = r.subscribe(r.w.b, &[(b"#", Qos::AtMostOnce, 0)]),
+    let ends: [fn(&mut Replays<S>); 3] = [
         |r| r.unsubscribe(r.w.b, b"#"),
         |r| {
             r.serve_all(r.w.b);
@@ -535,7 +535,7 @@ pub fn the_place_of_a_replay_is_counted<S: DurableStore>(make: Make<'_, S>) {
     for end in ends {
         let cutoff = r.subscribe(b, &asked).expect("pages");
         for visited in [5, 15, 25] {
-            let page = r.page(b, b"#", cutoff, if visited == 5 { 5 } else { 10 });
+            let page = r.page(b, (cutoff, 0), if visited == 5 { 5 } else { 10 });
             assert!(r.serve(&page).is_ok());
             r.send(b);
             let place = topics[visited - 1].len() as u64;
@@ -571,29 +571,158 @@ pub fn a_small_subscription_during_a_replay_comes_after_it<S: DurableStore>(make
         assert_eq!(r.state().replay_streams.len(), 2);
         assert!(r.state().obligations.is_empty());
         assert_eq!(r.serve_all(b), topics);
-        // Without a replay under way, it is served at once.
-        assert!(
-            full || r
-                .subscribe(b, &[(b"small/#", Qos::AtMostOnce, 0)])
-                .is_none()
-        );
     }
 }
 
-/// One asked for again when it has nothing left to serve has ended.
-pub fn a_replay_asked_for_again_without_a_topic_ends<S: DurableStore>(make: Make<'_, S>) {
+/// A replay gives what was retained at its SUBSCRIBE, whatever its topics have
+/// become since: cleared, or replaced once or twice, even by a page that is
+/// asked for late. A later SUBSCRIBE finds what is retained then, and none of
+/// the values is kept once both have ended.
+pub fn a_replay_gives_what_was_retained_at_its_subscribe<S: DurableStore>(
+    make: Make<'_, S>,
+    reopen: &dyn Fn(S) -> S,
+) {
     let mut r = Replays::new(make, roomy());
     let b = r.w.b;
-    let topics = r.retain_below("a", 65);
-    assert!(r.subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)]).is_some());
-    for topic in &topics {
+    let admit = |r: &mut Replays<S>, topic: &[u8], payload: &[u8]| {
         let seq = r.next();
-        let clear = admitted(&r.w, seq, topic, b"", Qos::AtLeastOnce, &[]);
-        commit(&mut r.w.store, &clear);
+        let command = admitted(&r.w, seq, topic, payload, Qos::AtLeastOnce, &[]);
+        commit(&mut r.w.store, &command);
+    };
+    let topics: Vec<_> = (0..65).map(|n| format!("a/{n:03}").into_bytes()).collect();
+    for topic in &topics {
+        admit(&mut r, topic, b"first");
     }
-    assert_eq!(r.state().replay_streams.len(), 1);
-    assert_eq!(r.subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)]), None);
-    assert!(r.state().replay_streams.is_empty());
+    let filter: (&[u8], _, _) = (b"a/#", Qos::AtMostOnce, 0);
+    let first = (r.subscribe(b, &[filter]).expect("pages"), 0);
+    let page = r.page(b, first, 1);
+    assert!(r.serve(&page).is_ok_and(|page| page.served == 1));
+    admit(&mut r, &topics[0], b"second");
+    admit(&mut r, &topics[1], b"second");
+    let second = (r.subscribe(b, &[filter]).expect("pages"), 0);
+    admit(&mut r, &topics[1], b"third");
+    for topic in &topics[2..] {
+        admit(&mut r, topic, b"");
+    }
+    assert_eq!(r.subscribe(b, &[(b"a/064", Qos::AtMostOnce, 0)]), None);
+    let state = settled(&r.state());
+    assert_eq!(state.retained.len(), 2);
+    // Both of the topic that changed twice, and one of each that changed once.
+    assert_eq!(state.kept.len(), topics.len() + 1);
+    r = r.reopened(reopen);
+
+    let mut found = Vec::new();
+    for replay in [first, second] {
+        while r.next_replay(b) == Some(replay) {
+            let page = r.page(b, replay, PAGE_SIZE);
+            assert!(r.serve(&page).is_ok());
+            r = r.reopened(reopen);
+        }
+        for page in r.work(b) {
+            for item in page.items.as_slice() {
+                let value = item.payload.as_slice().to_vec();
+                found.push((replay == first, item.topic.as_slice().to_vec(), value));
+                let seq = r.next();
+                consume(&mut r.w, seq, item.delivery, b);
+            }
+        }
+    }
+    let mut expected: Vec<_> = (topics.iter())
+        .map(|topic| (true, topic.clone(), b"first".to_vec()))
+        .collect();
+    expected.push((false, topics[0].clone(), b"second".to_vec()));
+    expected.push((false, topics[1].clone(), b"second".to_vec()));
+    expected.extend((topics[2..].iter()).map(|topic| (false, topic.clone(), b"first".to_vec())));
+    assert_eq!(found, expected);
+    let state = settled(&r.state());
+    assert!(state.kept.is_empty() && state.replay_streams.is_empty());
+    assert_eq!((state.publications.len(), state.payloads.len()), (2, 2));
+}
+
+/// A value that has expired is not kept, and one that expires while it is kept
+/// is not served.
+pub fn a_replay_gives_nothing_that_has_expired<S: DurableStore>(make: Make<'_, S>) {
+    let mut r = Replays::new(make, roomy());
+    let b = r.w.b;
+    for (topic, seconds) in [(b"a/1", 5), (b"a/2", 5), (b"a/3", 50)] {
+        let seq = r.next();
+        let brief = retained_value(&r.w, seq, topic, seconds);
+        commit(&mut r.w.store, &brief);
+    }
+    let cutoff = r.subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)]);
+    let replay = (cutoff.expect("pages"), 0);
+    r.retain(b"a/2", &[]);
+    r.retain(b"a/3", &[]);
+    r.now = at(5);
+    r.sweep();
+    let state = r.state();
+    assert_eq!(state.retained.len(), 2, "a/1 has expired");
+    assert_eq!(state.kept.len(), 2);
+    let page = r.page(b, replay, PAGE_SIZE);
+    let served = r.serve(&page);
+    assert!(served.is_ok_and(|page| page.served == 1 && page.exhausted));
+    assert_eq!(r.send(b), [(b"a/3".to_vec(), true)]);
+}
+
+/// The values kept for the replays take an eighth of the stored messages at
+/// most, in number and in memory: past it the oldest ones leave, no publisher
+/// is refused, and a replay passes over what it has lost.
+pub fn the_values_kept_have_a_share<S: DurableStore>(make: Make<'_, S>) {
+    for resource in [Resource::References, Resource::PayloadBytes] {
+        let mut limits = roomy();
+        // What a value takes: its topic, its payload and its producer.
+        let value = MESSAGE_BYTES + 5 + 5 + 11;
+        match resource {
+            Resource::References => limits.references = Shares::of(8 * 20),
+            _ => limits.budget = Budget::of(8 * 20 * value),
+        }
+        let mut r = Replays::new(make, limits);
+        let b = r.w.b;
+        let topics = r.retain_below("a", 50);
+        let cutoff = r.subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)]);
+        let replay = (cutoff.expect("pages"), 0);
+        for (number, topic) in topics.iter().enumerate() {
+            r.retain(topic, &[]);
+            let kept = settled(&r.state()).kept.len();
+            assert_eq!(kept, (number + 1).min(20), "{resource:?}");
+        }
+        let page = r.page(b, replay, PAGE_SIZE);
+        let served = r.serve(&page);
+        assert!(served.is_ok_and(|page| page.served == 20 && page.exhausted));
+        let sent = r.send(b).into_iter().map(|(topic, _)| topic);
+        assert!(sent.eq(topics[30..].iter().cloned()));
+    }
+}
+
+/// A session has no more replays than it may have subscriptions, and all of them
+/// together no more than all of the subscriptions: a client that asks again and
+/// again without reading is refused.
+pub fn the_replays_have_a_limit<S: DurableStore>(make: Make<'_, S>) {
+    let mut limits = roomy();
+    limits.max_subscriptions_per_session = 3;
+    limits.max_subscriptions = 5;
+    let mut r = Replays::new(make, limits);
+    let (b, c) = (r.w.b, r.w.c);
+    r.retain(b"a", &[]);
+    let filter: (&[u8], _, _) = (b"a", Qos::AtMostOnce, 0);
+    let refused = |r: &mut Replays<S>, session| {
+        let seq = r.next();
+        let command = subscribe(&r.w, seq, session, &[filter]);
+        let full = RejectReason::CapacityExceeded(Resource::References);
+        let answer = r.w.store.apply(&command).reply();
+        answer == StoreReply::Outcome(StoreOutcome::RejectedCertain(full))
+    };
+    for _ in 0..3 {
+        assert!(r.subscribe(b, &[filter]).is_some());
+    }
+    assert!(refused(&mut r, b));
+    for _ in 0..2 {
+        assert!(r.subscribe(c, &[filter]).is_some());
+    }
+    assert!(refused(&mut r, c));
+    assert_eq!(r.serve_all(b).len(), 3);
+    assert!(r.subscribe(c, &[filter]).is_some());
+    assert!(r.subscribe(b, &[filter]).is_some());
 }
 
 /// On a store that others have filled, in number or in memory, a page of
@@ -634,10 +763,10 @@ pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_,
             exhausted: false,
         });
         let before = r.state();
-        let page = r.page(b, b"a/#", cutoff, 64);
+        let page = r.page(b, (cutoff, 0), 64);
         assert_eq!(r.serve(&page), full);
         assert_eq!(r.state().replay_streams, before.replay_streams);
-        let page = r.page(b, b"a/#", cutoff, 1);
+        let page = r.page(b, (cutoff, 0), 1);
         assert_eq!(r.serve(&page), one);
         let above = |accounts: Accounts| {
             let held = before.accounts.references.get();
@@ -649,7 +778,7 @@ pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_,
         // That copy leaves first, expired or not.
         for seconds in [0, 5] {
             r.now = at(seconds);
-            let page = r.page(b, b"a/#", cutoff, 1);
+            let page = r.page(b, (cutoff, 0), 1);
             assert_eq!(r.serve(&page), full);
             assert_eq!(
                 r.state().accounts,
@@ -666,10 +795,10 @@ pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_,
         let other = admitted(&r.w, seq, b"b", b"four", Qos::AtLeastOnce, &[]);
         commit(&mut r.w.store, &other);
         for sent in [true, false] {
-            let page = r.page(b, b"a/#", cutoff, 1);
+            let page = r.page(b, (cutoff, 0), 1);
             assert_eq!(r.serve(&page), one);
             above(r.state().accounts);
-            let page = r.page(b, b"a/#", cutoff, 1);
+            let page = r.page(b, (cutoff, 0), 1);
             assert_eq!(r.serve(&page), full);
             if sent {
                 let answers = r.send_some(b, 1, true);
@@ -685,8 +814,8 @@ pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_,
     }
 }
 
-/// A page follows the subscription, the rights and the clock of its own
-/// moment.
+/// A page follows the rights and the clock of its own moment, and the
+/// subscription as it was granted.
 pub fn a_page_follows_what_holds_when_it_is_served<S: DurableStore>(make: Make<'_, S>) {
     let mut r = Replays::new(make, roomy());
     let b = r.w.b;
@@ -697,7 +826,7 @@ pub fn a_page_follows_what_holds_when_it_is_served<S: DurableStore>(make: Make<'
     let cutoff = r
         .subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)])
         .expect("pages");
-    let page = r.page(b, b"a/#", cutoff, 10);
+    let page = r.page(b, (cutoff, 0), 10);
     let served = |served, replayed, exhausted| {
         Ok(Served {
             served,
@@ -710,14 +839,14 @@ pub fn a_page_follows_what_holds_when_it_is_served<S: DurableStore>(make: Make<'
 
     let change = [(b"a/#".as_slice(), Qos::AtLeastOnce, NO_REPLAY)];
     assert_eq!(r.subscribe(b, &change), None);
-    let page = r.page(b, b"a/#", cutoff, 10);
-    assert_eq!(r.serve(&page), served(10, 10, false));
+    let page = r.page(b, (cutoff, 0), 10);
+    assert_eq!(r.serve(&page), served(10, 0, false));
 
     r.w.store
         .set_access_policy(std::sync::Arc::new(DenyTopic(b"a/020")));
     r.now = at(5);
-    let page = r.page(b, b"a/#", cutoff, PAGE_SIZE);
-    assert_eq!(r.serve(&page), served(49, 49, true));
+    let page = r.page(b, (cutoff, 0), PAGE_SIZE);
+    assert_eq!(r.serve(&page), served(49, 0, true));
     let sent = r.send(b);
     assert_eq!(sent.len(), 59);
     assert!(
@@ -739,8 +868,8 @@ pub fn the_end_of_a_session_ends_its_replays<S: DurableStore>(make: Make<'_, S>)
     }
     let done = r.w.store.admin(AdminCommand::DeleteSession { session: b });
     assert!(done.is_ok(), "{done:?}");
-    let left: Vec<_> = r.state().replay_streams.into_keys().collect();
-    assert_eq!(left, [(c, b"a/#".to_vec())]);
+    let left = r.state().replay_streams;
+    assert!(left.keys().map(|(of, ..)| *of).eq([c]));
 }
 
 /// A recovery lists the replays under way after the sessions, each session's
@@ -756,7 +885,8 @@ pub fn a_recovery_lists_the_replays_under_way<S: DurableStore>(make: Make<'_, S>
     for (session, filters) in steps {
         let asked: Vec<_> = filters.iter().map(|f| (*f, Qos::AtMostOnce, 0)).collect();
         let cutoff = r.subscribe(session, &asked).expect("pages");
-        expected.extend(filters.iter().map(|f| (session, cutoff, f.to_vec())));
+        let replays = (0u8..).zip(filters);
+        expected.extend(replays.map(|(at, f)| (session, cutoff, at, f.to_vec())));
     }
     expected.sort();
     for limit in [1, 2, 1_000] {
@@ -776,9 +906,10 @@ pub fn a_recovery_lists_the_replays_under_way<S: DurableStore>(make: Make<'_, S>
             .filter_map(|fact| match fact {
                 RecoveredFact::ReplayStream {
                     session,
+                    cutoff,
+                    change,
                     filter,
-                    cutoff_rev,
-                } => Some((session, cutoff_rev, filter.as_slice().to_vec())),
+                } => Some((session, cutoff, change, filter.as_slice().to_vec())),
                 _ => None,
             })
             .collect();
@@ -800,7 +931,7 @@ enum Step {
     },
     Subscribe(SessionId, Vec<(&'static [u8], Qos, u8)>),
     Unsubscribe(SessionId, &'static [u8]),
-    Page(SessionId, Vec<u8>, Revision, u16),
+    Page(SessionId, Key, u16),
     /// A message that is not retained.
     Live(SessionId, usize),
     /// Sends the first messages of a session, as many as said; it waits for
@@ -844,9 +975,7 @@ impl<S: DurableStore> Replays<S> {
                 self.unsubscribe(*session, filter);
                 return Vec::new();
             }
-            Step::Page(session, filter, cutoff, limit) => {
-                self.page(*session, filter, *cutoff, *limit)
-            }
+            Step::Page(session, replay, limit) => self.page(*session, *replay, *limit),
             Step::Retain {
                 topic,
                 qos,
@@ -863,8 +992,7 @@ impl<S: DurableStore> Replays<S> {
             }
             Step::Subscribe(session, filters) => {
                 let seq = self.next();
-                let command = subscribe(&self.w, seq, *session, seq * 1_000_000, filters);
-                timed(command, self.now)
+                subscribe(&self.w, seq, *session, filters)
             }
             Step::Live(session, length) => {
                 let seq = self.next();
@@ -930,9 +1058,10 @@ struct Met {
     one_after_a_refusal: u32,
     /// Pages that took above its limits a store that others had filled.
     above_the_limits: u32,
-    /// Subscriptions to at most three topics served in pages: a replay was
-    /// under way.
-    small_during_a_replay: u32,
+    /// Pages served while the store kept values that their topics had, and
+    /// steps after which these had more than their share.
+    values_kept: u32,
+    too_many_kept: u32,
     /// Times that both stores gave the same work for a session, in several
     /// pages.
     work_in_pages: u32,
@@ -960,7 +1089,8 @@ impl<S: DurableStore> Compared<'_, S> {
         let answers = self.reference.take(step);
         assert_eq!(self.store.take(step), answers, "{step:?}");
         let state = self.reference.state();
-        assert_eq!(self.store.state(), state, "{step:?}");
+        assert_eq!(settled(&self.store.state()), settled(&state), "{step:?}");
+        self.met.too_many_kept += u32::from(state.accounts.too_many_kept(&state.limits));
         assert_eq!(accounts_match_what_is_held(&state), Ok(()), "{step:?}");
         for session in self.sessions() {
             let work = self.store.work(session);
@@ -975,7 +1105,7 @@ impl<S: DurableStore> Compared<'_, S> {
     /// Returns whether it has a replay under way.
     fn page(&mut self, index: usize) -> bool {
         let session = self.sessions()[index];
-        let Some((filter, cutoff)) = self.reference.next_replay(session) else {
+        let Some(replay) = self.reference.next_replay(session) else {
             self.refused[index] = false;
             return false;
         };
@@ -984,7 +1114,8 @@ impl<S: DurableStore> Compared<'_, S> {
         } else {
             [2, 7, PAGE_SIZE][self.random.below(3)]
         };
-        let answers = self.take(&Step::Page(session, filter, cutoff, limit));
+        let kept = u32::from(!self.reference.state().kept.is_empty());
+        let answers = self.take(&Step::Page(session, replay, limit));
         let state = self.reference.state();
         match &answers[..] {
             [
@@ -993,6 +1124,7 @@ impl<S: DurableStore> Compared<'_, S> {
                 })),
             ] => {
                 self.met.one_after_a_refusal += u32::from(self.refused[index]);
+                self.met.values_kept += kept;
                 let Limits {
                     budget, references, ..
                 } = state.limits;
@@ -1022,20 +1154,15 @@ impl<S: DurableStore> Compared<'_, S> {
                 (filter, qos, options)
             })
             .collect();
-        let small = filters.iter().all(|(filter, ..)| {
-            let wildcard = |byte: &u8| matches!(byte, b'+' | b'#');
-            !filter.iter().any(wildcard)
-        });
         let answers = self.take(&Step::Subscribe(session, filters));
         if let [
             StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
-                replay_order: mqttiumd_contract::outcome::ReplayOrder::Pages(_),
+                replays: Some(_),
                 ..
             })),
         ] = &answers[..]
         {
             self.met.replays += 1;
-            self.met.small_during_a_replay += u32::from(small);
         }
     }
 
@@ -1086,7 +1213,12 @@ impl<S: DurableStore> Compared<'_, S> {
                 let length = 1 + self.random.below(400);
                 self.take(&Step::Live(session, length));
             }
-            19..=21 => self.retain(false),
+            19..=21 => {
+                let times = if self.random.below(4) == 0 { 30 } else { 1 };
+                for _ in 0..times {
+                    self.retain(false);
+                }
+            }
             22 => {
                 self.take(&Step::Sweep);
             }
@@ -1096,15 +1228,13 @@ impl<S: DurableStore> Compared<'_, S> {
         }
     }
 
-    /// Both stores are closed and opened again.
+    /// Both stores are closed and opened again. The reference goes on from the
+    /// state of the other one, which may have more of the values kept.
     fn restarted(self) -> Self {
-        let reference = self.reference.reopened(&|store| {
-            let mut again = MemoryStore::reopen(store.snapshot().expect("snapshot"));
-            again.set_inline_replays(InlineBounds::FORMAT);
-            again
-        });
         let store = self.store.reopened(self.reopen);
-        assert_eq!(store.state(), reference.state());
+        let state = store.state();
+        assert_same_after_a_restart(&self.reference.state(), &state);
+        let reference = (self.reference).reopened(&|_| MemoryStore::reopen(state.clone()));
         Self {
             reference,
             store,
@@ -1133,10 +1263,21 @@ impl<S: DurableStore> Compared<'_, S> {
     }
 }
 
-fn paged_reference(incarnation: StoreIncarnation, limits: Limits) -> MemoryStore {
-    let mut store = MemoryStore::create(incarnation, limits);
-    store.set_inline_replays(InlineBounds::FORMAT);
-    store
+/// A restart changes nothing of the state `before` it, but that the store may
+/// have more of the values kept for the replays: those that had left since what
+/// it starts from was written.
+pub(super) fn assert_same_after_a_restart(before: &DurableState, after: &DurableState) {
+    assert_eq!(without_kept(after), without_kept(before));
+    for (end, row) in &settled(before).kept {
+        assert_eq!(after.kept.get(end), Some(row), "{end:?}");
+        let id = row.value.publication;
+        let payload = before.publications[&id].payload;
+        assert_eq!(after.publications.get(&id), before.publications.get(&id));
+        assert_eq!(
+            after.payloads[&payload].bytes,
+            before.payloads[&payload].bytes
+        );
+    }
 }
 
 /// Random histories of two sessions, on a store that the messages of the other
@@ -1156,7 +1297,7 @@ pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
             limits.budget = Budget::of(budget_for(200 * MESSAGE_BYTES));
         }
         let mut c = Compared {
-            reference: Replays::new(&paged_reference, limits),
+            reference: Replays::new(&MemoryStore::create, limits),
             store: Replays::new(make, limits),
             random: Random(seed),
             refused: [false; 2],
@@ -1180,7 +1321,8 @@ pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
         met.replays > 20
             && met.one_after_a_refusal > 0
             && met.above_the_limits > 0
-            && met.small_during_a_replay > 0
+            && met.values_kept > 0
+            && met.too_many_kept > 0
             && met.work_in_pages > 0,
         "{met:?}"
     );
@@ -1192,13 +1334,13 @@ mod tests {
 
     #[test]
     fn replay_order_memory() {
-        replay_order(&paged_reference, &|store| {
+        replay_order(&MemoryStore::create, &|store| {
             MemoryStore::reopen(store.snapshot().unwrap())
         });
     }
     #[test]
     fn the_reference_serves_replays_in_pages() {
-        let make = &paged_reference;
+        let make = &MemoryStore::create;
         a_large_replay_comes_in_pages(make, &|store| {
             MemoryStore::reopen(store.snapshot().expect("snapshot"))
         });
@@ -1207,7 +1349,11 @@ mod tests {
         a_page_is_for_the_first_replay_of_its_session(make);
         the_place_of_a_replay_is_counted(make);
         a_small_subscription_during_a_replay_comes_after_it(make);
-        a_replay_asked_for_again_without_a_topic_ends(make);
+        let reopen = &|store: MemoryStore| MemoryStore::reopen(store.snapshot().expect("state"));
+        a_replay_gives_what_was_retained_at_its_subscribe(make, reopen);
+        a_replay_gives_nothing_that_has_expired(make);
+        the_values_kept_have_a_share(make);
+        the_replays_have_a_limit(make);
         a_full_store_serves_one_message_at_a_time(make);
         a_page_follows_what_holds_when_it_is_served(make);
         the_end_of_a_session_ends_its_replays(make);

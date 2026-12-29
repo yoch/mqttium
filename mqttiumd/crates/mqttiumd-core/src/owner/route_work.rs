@@ -203,9 +203,7 @@ fn commit(owner: &mut Owner, revision: u64) -> Vec<(EffectId, Effect)> {
                 CommitFacts::SubscriptionsChanged {
                     session,
                     route_revision: Revision::new(revision),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                    replays: None,
                 },
             )),
         },

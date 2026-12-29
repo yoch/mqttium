@@ -4,8 +4,9 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row};
 
 use mqttiumd_contract::ids::{PayloadId, PublicationId, Revision, SessionId};
+use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_store_api::{
-    MAX_CLIENT_ID_BYTES, RetainedRecord, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES,
+    KeptRecord, MAX_CLIENT_ID_BYTES, RetainedRecord, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES,
 };
 
 use crate::codec::{blob_u64, code_qos};
@@ -27,22 +28,53 @@ pub(crate) fn each(
     conn: &Connection,
     mut take: impl FnMut(&[u8], &RetainedRecord) -> Written,
 ) -> Written {
+    each_row(conn, "NULL FROM retained r", "r.topic", |row| {
+        let (topic, record) = record(row)?;
+        take(topic, &record)
+    })
+}
+
+/// As `each`, the values that a replay still owes, in the order they ended: each
+/// by a commit after the one that stored it, `last` at most.
+pub(crate) fn each_kept(
+    conn: &Connection,
+    last: u64,
+    mut take: impl FnMut(Revision, &KeptRecord) -> Written,
+) -> Written {
+    each_row(conn, "r.ended_rev FROM kept r", "r.ended_rev", |row| {
+        let (topic, value) = record(row)?;
+        let end = reader::borrow_blob(row, 16, 8).map_err(Fault::from)?;
+        let end = blob_u64(end).map_err(Fault::from)?;
+        if end <= value.stored_rev.get() || end > last {
+            return Err(Fault::Corrupt.into());
+        }
+        let topic = SharedBytes::copy_from(topic, STORED_TOPIC_BYTES);
+        let topic = topic.map_err(|_| Fault::Corrupt)?;
+        take(Revision::new(end), &KeptRecord { topic, value })
+    })
+}
+
+/// Each row of the table `from`, which gives the last column, by `order`.
+fn each_row(
+    conn: &Connection,
+    from: &str,
+    order: &str,
+    mut take: impl FnMut(&Row<'_>) -> Written,
+) -> Written {
     let mut statement = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT \
              r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
              y.number,y.refs,length(y.bytes),p.expiry_from,p.expiry_interval,\
-             p.source,p.payload,r.producer_owner,r.stored_rev \
-             FROM retained r LEFT JOIN publications p \
-             ON p.id=r.publication \
+             p.source,p.payload,r.producer_owner,r.stored_rev,{from} \
+             LEFT JOIN publications p ON p.id=r.publication \
              LEFT JOIN payloads y ON y.number=p.content AND y.id=p.payload \
-             ORDER BY r.topic",
-        )
+             ORDER BY {order}"
+        ))
         .map_err(Fault::from)?;
     let mut rows = statement.query([]).map_err(Fault::from)?;
     while let Some(row) = rows.next().map_err(Fault::from)? {
-        let (topic, record) = record(row)?;
-        take(topic, &record)?;
+        take(row)?;
     }
     Ok(())
 }

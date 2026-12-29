@@ -10,7 +10,7 @@ use std::ops::Deref;
 
 use mqttiumd_contract::flat_map::shared::{View, Walk};
 use mqttiumd_contract::ids::{
-    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
+    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
 use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::packet::SharedBytes;
@@ -19,15 +19,16 @@ use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::changes::Taken;
 use mqttiumd_store_api::{
-    InboundRecord, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord, PayloadRecord,
-    PublicationRecord, ReadBudget, ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget,
-    SessionRecord,
+    InboundRecord, KeptRecord, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord,
+    PayloadRecord, PublicationRecord, ReadBudget, ReadError, ReplayStreamRecord, RetainedRecord,
+    RouteTarget, SessionRecord,
 };
 use mqttiumd_store_sqlite::{ChangedRows, OpenError, StaleRow, StateMeta, StateRows, Written};
 
 use crate::changes::StateChanges;
 use crate::messages::{Claims, Delivery, Message, Messages, SharedContents, contents, deliveries};
 use crate::read::{self, StateTables};
+use crate::replay::StreamKey;
 use crate::tables::{OperationsView, RouteTargets, SessionsView, wanted_rows};
 use crate::{VOperation, VolatileStore};
 
@@ -37,7 +38,8 @@ pub(crate) struct StateView {
     sessions: SessionsView,
     wills: OrderedMap<OperationId, WillIntent>,
     routes: OrderedMap<SharedBytes, RouteTargets>,
-    streams: OrderedMap<(SessionId, SharedBytes), ReplayStreamRecord>,
+    streams: OrderedMap<StreamKey, ReplayStreamRecord>,
+    kept: OrderedMap<Revision, KeptRecord>,
     operations: OperationsView<VOperation>,
     fences: OrderedMap<OperationId, ()>,
     receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
@@ -89,6 +91,7 @@ impl VolatileStore {
             wills: self.wills.rows().clone(),
             routes: (*self.routes).clone(),
             streams: self.streams.rows().clone(),
+            kept: self.kept.rows().clone(),
             operations: self.operations.unwritten().share(),
             fences: (*self.fences).clone(),
             receipt_frontiers: self.receipt_frontiers.clone(),
@@ -135,6 +138,7 @@ impl StateView {
             wills: &self.wills,
             routes: &self.routes,
             streams: &self.streams,
+            kept: &self.kept,
             receipts: self.operations.len + self.fences.len(),
             open_receipts,
             receipt_frontiers: &self.receipt_frontiers,
@@ -142,7 +146,7 @@ impl StateView {
             messages: &self.messages,
             shared: &self.shared,
             claims: &self.claims,
-            inbound: self.inbound.len(),
+            inbound: &self.inbound,
         })
     }
 
@@ -206,6 +210,7 @@ impl StateView {
             + self.wills.len()
             + self.routes.len()
             + self.streams.len()
+            + self.kept.len()
             + self.operations.len
             + self.fences.len()
             + self.messages.len()
@@ -334,6 +339,12 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
         (rows.into_iter()).try_for_each(|(topic, record)| write(topic, record))
     }
 
+    fn kept(&self, mut write: impl FnMut(Revision, &KeptRecord) -> Written) -> Written {
+        let changes = self.changes().map(|changes| &changes.kept);
+        let mut rows = wanted_rows(changes, &self.state.kept);
+        rows.try_for_each(|(end, row)| write(*end, row))
+    }
+
     fn payloads(
         &self,
         mut write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written,
@@ -350,7 +361,7 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
             let (Some(id), Some(bytes)) = (id, held.bytes.cloned()) else {
                 return Err(OpenError::Corrupt);
             };
-            let references = held.holders;
+            let references = held.references();
             write(held.number, id, &PayloadRecord { bytes, references })
         })
     }
@@ -369,11 +380,13 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
 
     fn replay_streams(
         &self,
-        mut write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+        mut write: impl FnMut(SessionId, Revision, u8, &ReplayStreamRecord) -> Written,
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.streams);
         let mut rows = wanted_rows(changes, &self.state.streams);
-        rows.try_for_each(|((session, filter), stream)| write(*session, filter.as_slice(), stream))
+        rows.try_for_each(|((session, cutoff, change), stream)| {
+            write(*session, *cutoff, *change, stream)
+        })
     }
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
@@ -443,8 +456,10 @@ impl<S: Deref<Target = StateView>> ChangedRows for Rows<S> {
         let claims = changes.claims.noted().iter();
         (claims.map(|id| StaleRow::Claim(*id))).try_for_each(&mut each)?;
         let streams = changes.streams.noted().iter();
-        (streams.map(|(session, filter)| StaleRow::ReplayStream(*session, filter.as_slice())))
+        (streams.map(|&(session, cutoff, change)| StaleRow::ReplayStream(session, cutoff, change)))
             .try_for_each(&mut each)?;
+        let kept = changes.kept.noted().iter();
+        (kept.map(|end| StaleRow::Kept(*end))).try_for_each(&mut each)?;
         let inbound = changes.inbound.noted().iter();
         (inbound.map(|(session, packet)| StaleRow::Inbound(*session, *packet)))
             .try_for_each(&mut each)?;

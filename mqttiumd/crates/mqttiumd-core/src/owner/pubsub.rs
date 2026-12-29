@@ -13,7 +13,7 @@ use crate::contract::command::{
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
 pub use crate::contract::live::{Freed, LiveMessage, RECEIVER_BYTES};
 use crate::contract::live::{LiveContent, LiveFrame, OutputMark, Qos0Frame, heading_bytes};
-use crate::contract::outcome::ReplayOrder;
+use crate::contract::outcome::OpenedReplays;
 use crate::contract::packet::Qos2Ack;
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{
@@ -1094,10 +1094,8 @@ pub(super) enum Change {
         session: SessionId,
         /// The number of all the subscriptions from then on.
         revision: Option<Revision>,
-        /// The commit that orders the copies it made of retained messages.
-        replay: ReplayOrder,
-        /// Whether its SUBSCRIBE copied messages published at QoS 0.
-        copies: bool,
+        /// The replays of retained messages that it opened.
+        replays: Option<OpenedReplays>,
         finished: Finished,
     },
     ReplayPage(alloc::boxed::Box<super::replays::Page>),
@@ -3430,22 +3428,7 @@ impl Owner {
             route_revision: sent,
             changes,
         };
-        let recipe = if (self.lifecycle_enabled || self.message_now.is_some()) && subscribing {
-            let span = crate::contract::retained::MAX_REPLAYS as u64;
-            let replay = crate::contract::retained::ReplaySubscriptions {
-                update,
-                first_publication: self.reserve_publications(span, draft)?,
-            };
-            if let Some(observed) = self.message_now {
-                Recipe::TimedReplaySubscriptions(
-                    crate::contract::command::TimedReplaySubscriptions { replay, observed },
-                )
-            } else {
-                Recipe::ReplaySubscriptions(replay)
-            }
-        } else {
-            Recipe::UpdateSubscriptions(update)
-        };
+        let recipe = Recipe::UpdateSubscriptions(update);
         let in_flight = self.plan_submission(operation, recipe, None, draft)?;
         Ok(changed(Change::Control(alloc::boxed::Box::new(Control {
             session: session.id,
@@ -4412,20 +4395,19 @@ impl Owner {
                     // the change names, and the highest one is kept.
                     let held = self.route_revision.ok_or(IMPOSSIBLE)?;
                     let ahead = self.pubsub.changes.len() as u64;
-                    let (revision, replay, copies) = match facts {
+                    let (revision, replays) = match facts {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
-                            replayed_qos0,
-                            replay_order,
-                            ..
+                            replays,
                         } if session == c.session
                             && route_revision > c.sent
                             && route_revision.get().saturating_sub(held.get()) <= ahead
-                            && (replay_order.cutoff_rev().is_none()
-                                || self.owes_replay(session, c.changes.as_slice())) =>
+                            && replays.is_none_or(|replays| {
+                                self.may_open(session, c.changes.as_slice(), replays)
+                            }) =>
                         {
-                            (held.max(route_revision), replay_order, replayed_qos0 != 0)
+                            (held.max(route_revision), replays)
                         }
                         _ => {
                             return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
@@ -4435,8 +4417,7 @@ impl Owner {
                     return Ok(Some(changed(Change::ControlEnd {
                         session: c.session,
                         revision: Some(revision),
-                        replay,
-                        copies,
+                        replays,
                         finished: done,
                     })));
                 }
@@ -4633,8 +4614,7 @@ impl Owner {
                     return Ok(Some(changed(Change::ControlEnd {
                         session: c.session,
                         revision: None,
-                        replay: ReplayOrder::None,
-                        copies: false,
+                        replays: None,
                         finished: done,
                     })));
                 }
@@ -6396,8 +6376,7 @@ impl Owner {
             Change::ControlEnd {
                 session,
                 revision,
-                replay,
-                copies,
+                replays,
                 finished,
             } => {
                 let control = self.pubsub.changes.take(session).ok_or(stale)?;
@@ -6408,9 +6387,9 @@ impl Owner {
                     let changes = control.changes.as_slice();
                     self.note_broker_readers(control.session, changes);
                     let replaying = self.replaying(control.session);
-                    self.replays_changed(control.session, changes, replay.cutoff_rev());
-                    if let Some(order) = replay.order_rev() {
-                        self.lines.holds(control.connection.generation, Some(order));
+                    self.replays_changed(control.session, changes, replays);
+                    if let Some(replays) = replays {
+                        (self.lines).holds(control.connection.generation, Some(replays.cutoff));
                     }
                     let mut replaces = false;
                     for (i, change) in changes.iter().enumerate() {
@@ -6446,9 +6425,6 @@ impl Owner {
                     // deferred for its fan-out within the limit.
                     if replaces {
                         self.will_routes_removed();
-                    }
-                    if copies && self.survives(control.session, control.session_revision) {
-                        self.hold_qos0(control.session, true);
                     }
                     self.read_from_the_start(control.session);
                     // The messages that an ended replay hid are to be read.

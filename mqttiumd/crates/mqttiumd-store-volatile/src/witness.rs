@@ -9,7 +9,6 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::outcome::CommitFacts;
 use mqttiumd_contract::receipts::ReceiptOrigin;
-use mqttiumd_contract::retained::MAX_REPLAYS;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::wide_receipt::{WideReceipt, WideSource};
 use mqttiumd_store_api::{Decision, ReadError, STORED_TARGETS, STORED_TOPIC_BYTES};
@@ -318,14 +317,11 @@ pub(crate) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, ReadErro
     if let Some(a) = recipe.retained_qos0() {
         return Ok(one(a.publication, a.payload.id));
     }
-    // The identities a replay reserves for the copies it may make.
-    let (first, count) = if let Some(a) = recipe.replay_subscriptions() {
-        (a.first_publication, MAX_REPLAYS as u64)
-    } else if let Recipe::ReplayPage(a) = recipe {
-        (a.first_publication, u64::from(a.limit))
-    } else {
+    // The identities a page reserves for the copies it may make.
+    let Recipe::ReplayPage(page) = recipe else {
         return Ok(None);
     };
+    let (first, count) = (page.first_publication, u64::from(page.limit));
     let last = first.sequence().get().checked_add(count - 1);
     Ok(Some(IdentityBounds {
         first,
@@ -344,8 +340,8 @@ pub(crate) fn receipt_bounds(
     bytes: &[u8],
     decision: Decision,
 ) -> Result<Option<IdentityBounds>, ReadError> {
-    // A refused replay burns the identities it reserved, as a served one.
-    if matches!(decision, Decision::Rejected(_)) && !matches!(bytes.get(6), Some(12 | 14 | 29)) {
+    // A refused page burns the identities it reserved, as a served one.
+    if matches!(decision, Decision::Rejected(_)) && !matches!(bytes.get(6), Some(29)) {
         return Ok(None);
     }
     let unread = |error| match error {
@@ -406,9 +402,6 @@ pub(crate) fn receipt_bounds(
         ) => recipe
             .retained_qos0()
             .is_some_and(|a| a.publication == publication),
-        Decision::Committed(CommitFacts::SubscriptionsChanged { session, .. }) => recipe
-            .replay_subscriptions()
-            .is_some_and(|a| a.update.session == session),
         Decision::Committed(CommitFacts::ReplayPageServed { session, .. }) => {
             matches!(&recipe, Recipe::ReplayPage(a) if a.session == session)
         }

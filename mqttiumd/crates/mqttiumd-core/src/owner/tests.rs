@@ -12,7 +12,7 @@ use crate::contract::command::{StartupNonce, Target};
 use crate::contract::effects::{EffectSink, InboundPhase, OwnerAuthority, SubmitResult};
 use crate::contract::ids::LogicalTime;
 use crate::contract::outcome::{
-    EpochOpened, EpochOpening, Knowledge, OpeningOutcome, OpeningReply, RejectReason,
+    EpochOpened, EpochOpening, Knowledge, OpenedReplays, OpeningOutcome, OpeningReply, RejectReason,
 };
 use crate::contract::pubsub::LiveOrigin;
 use crate::contract::step::PlanStamp;
@@ -645,7 +645,6 @@ impl World {
         assert_eq!(*after, LogicalDuration::new(5));
         let facts = match command.recipe.get() {
             Recipe::ExpiringPublication(_)
-            | Recipe::TimedReplaySubscriptions(_)
             | Recipe::PreparePubrel(_)
             | Recipe::ExpireDelivery(_)
             | Recipe::ChangeSubscriptions(_)
@@ -659,7 +658,7 @@ impl World {
             Recipe::SessionLifecycle(_) | Recipe::WillPublication(_) => {
                 panic!("lifecycle command needs its own facts")
             }
-            Recipe::RetainedQos0(_) | Recipe::ReplaySubscriptions(_) | Recipe::ReplayPage(_) => {
+            Recipe::RetainedQos0(_) | Recipe::ReplayPage(_) => {
                 panic!("retained command needs its own facts")
             }
             Recipe::AdmitPublication(_)
@@ -5485,13 +5484,6 @@ fn flight_of(effects: &[(EffectId, Effect)]) -> Flight {
             delivery: c.delivery,
             target: c.target,
         },
-        Recipe::ReplaySubscriptions(c) => CommitFacts::SubscriptionsChanged {
-            session: c.update.session,
-            route_revision: c.update.route_revision.checked_next().unwrap(),
-            replayed: 0,
-            replayed_qos0: 0,
-            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
-        },
         Recipe::RetainedQos0(c) => CommitFacts::RetainedQos0Stored {
             publication: c.publication,
         },
@@ -5502,9 +5494,7 @@ fn flight_of(effects: &[(EffectId, Effect)]) -> Flight {
         Recipe::UpdateSubscriptions(c) => CommitFacts::SubscriptionsChanged {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
-            replayed: 0,
-            replayed_qos0: 0,
-            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+            replays: None,
         },
         Recipe::ClaimDelivery(c) => CommitFacts::DeliveryClaimed {
             delivery: c.delivery,
@@ -5521,9 +5511,7 @@ fn flight_of(effects: &[(EffectId, Effect)]) -> Flight {
         Recipe::ChangeSubscriptions(c) => CommitFacts::SubscriptionsChanged {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
-            replayed: 0,
-            replayed_qos0: 0,
-            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+            replays: None,
         },
         _ => panic!("pubsub command"),
     };
@@ -7233,18 +7221,17 @@ fn a_lane_waits_for_the_rows_up_to_the_first_page() {
 }
 
 /// A SUBSCRIBE whose answer is late is resolved from its receipt. Whichever
-/// comes first closes the lane of its session if the commit has stored copies
-/// at QoS 0, until the reads have passed them, and the other changes nothing.
+/// comes first starts the replay that the commit has opened, if there is one,
+/// which closes the lane of its session, and the other changes nothing.
 #[test]
 fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
     let session = SessionId::new(2);
-    for (receipt_first, copies) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+    for (receipt_first, opens) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut world = burst_world();
         world.applied(Input::MessageClock {
             now: MessageTime { logical: 1 },
         });
         let route_revision = world.owner.route_revision.unwrap().checked_next().unwrap();
-        // It reserves the places of the copies it may bring.
         let grant = TurnGrant {
             work_limit: WorkUnits::new(512),
         };
@@ -7271,9 +7258,10 @@ fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
                 CommitFacts::SubscriptionsChanged {
                     session,
                     route_revision,
-                    replayed: 0,
-                    replayed_qos0: copies,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                    replays: opens.then_some(OpenedReplays {
+                        cutoff: Revision::new(5),
+                        changes: 1,
+                    }),
                 },
             )),
         };
@@ -7287,12 +7275,10 @@ fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
         world.applied(late);
         assert!(world.drain().is_empty());
         world.applied(qos0_packet(CONN, 1, b"p1/example"));
-        let mut read = vec![volatile_frames(&run_volatile(&mut world), 11).len()];
-        for _ in 0..2 {
-            idle_turn(&mut world, session);
-        }
-        read.push(volatile_frames(&run_volatile(&mut world), 11).len());
-        assert_eq!(read, if copies == 0 { [1, 0] } else { [0, 1] });
+        let sent = volatile_frames(&run_volatile(&mut world), 11).len();
+        assert_eq!(sent, usize::from(!opens));
+        let replays = world.owner.replays_of(session);
+        assert_eq!(replays.len(), usize::from(opens));
     }
 }
 
@@ -8892,9 +8878,7 @@ fn product_pubsub_suback_requires_commit_then_routing_projection() {
         reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
             session: SessionId::new(PRODUCER),
             route_revision: Revision::new(4),
-            replayed: 0,
-            replayed_qos0: 0,
-            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+            replays: None,
         })),
     });
     assert!(world.owner.routes.as_slice().iter().any(

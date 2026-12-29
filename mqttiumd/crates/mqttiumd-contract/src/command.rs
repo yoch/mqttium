@@ -40,9 +40,7 @@
 //! kind 13, ExpiringPublication:
 //!   nested_len:u32 nested_legacy_recipe (kind 1, 10, 11, 20, 21, 26 or 27)
 //!   received:8 interval_seconds:u32
-//! kind 14, TimedReplaySubscriptions:
-//!   nested_len:u32 nested_legacy_recipe (kind 12) observed:8
-//! kind 15: not used
+//! kinds 12, 14 and 15: not used
 //! kind 16, ExpireDelivery:
 //!   the kind-5 fields, received:8 interval_seconds:u32 observed:8
 //! kinds 26 to 28, publications to more than 1,024 targets: see `wide`
@@ -62,9 +60,7 @@ use crate::ids::{
     PayloadId, PublicationId, RequestId, Revision, SessionId,
 };
 use crate::message_digest::MessageDigest;
-pub use crate::message_expiry::{
-    ExpireDelivery, ExpiringAdmission, ExpiringPublication, TimedReplaySubscriptions,
-};
+pub use crate::message_expiry::{ExpireDelivery, ExpiringAdmission, ExpiringPublication};
 use crate::packet::{Qos, SharedBytes};
 use crate::pubsub::{GrantedSubscriptionChange, MAX_FILTERS, SubscriptionChange};
 use crate::replay_page::{KIND_REPLAY_PAGE, ReplayPage};
@@ -713,11 +709,9 @@ pub enum Recipe {
     AnnotatedPublication(AnnotatedPublication),
     WillPublication(crate::will::WillPublication),
     ExpiringPublication(ExpiringPublication),
-    TimedReplaySubscriptions(TimedReplaySubscriptions),
     ExpireDelivery(ExpireDelivery),
     RetainedPublication(crate::retained::RetainedPublication),
     RetainedQos0(crate::retained::RetainedQos0),
-    ReplaySubscriptions(crate::retained::ReplaySubscriptions),
     SessionLifecycle(crate::session::SessionLifecycle),
     AdmitPublication(AdmitPublication),
     ClaimedPublication(ClaimedPublication),
@@ -881,15 +875,6 @@ impl Recipe {
             _ => None,
         }
     }
-    /// Subscription plus frozen replay, including its timed envelope.
-    #[must_use]
-    pub fn replay_subscriptions(&self) -> Option<&crate::retained::ReplaySubscriptions> {
-        match self {
-            Self::ReplaySubscriptions(value) => Some(value),
-            Self::TimedReplaySubscriptions(value) => Some(&value.replay),
-            _ => None,
-        }
-    }
     /// The operation this recipe belongs to.
     #[must_use]
     pub fn operation(&self) -> OperationId {
@@ -903,11 +888,9 @@ impl Recipe {
                 ExpiringAdmission::WideQos12(value) => value.operation,
                 ExpiringAdmission::WideQos0(value) => value.operation,
             },
-            Self::TimedReplaySubscriptions(value) => value.replay.update.operation,
             Self::ExpireDelivery(value) => value.finish.operation,
             Self::RetainedPublication(value) => value.admission.operation,
             Self::RetainedQos0(value) => value.operation,
-            Self::ReplaySubscriptions(value) => value.update.operation,
             Self::SessionLifecycle(change) => change.operation,
             Self::AdmitPublication(admit) => admit.operation,
             Self::ClaimedPublication(claimed) => claimed.admission.operation,
@@ -947,11 +930,9 @@ impl Recipe {
             Self::AnnotatedPublication(value) => value.check(),
             Self::WillPublication(value) => value.check(),
             Self::ExpiringPublication(value) => value.check(),
-            Self::TimedReplaySubscriptions(value) => value.check(),
             Self::ExpireDelivery(value) => value.check(),
-            Self::RetainedPublication(_) | Self::RetainedQos0(_) | Self::ReplaySubscriptions(_) => {
-                crate::retained::check(self)
-            }
+            Self::RetainedPublication(value) => value.check_retained(),
+            Self::RetainedQos0(value) => value.check_retained(),
             Self::SessionLifecycle(change) => change.check(),
             Self::UpdateSubscriptions(change) => change.check_retained(),
             Self::ChangeSubscriptions(change) => {
@@ -1000,7 +981,6 @@ impl Recipe {
             Self::AnnotatedPublication(value) => value.encode(out)?,
             Self::WillPublication(value) => value.encode(out),
             Self::ExpiringPublication(value) => value.encode(out)?,
-            Self::TimedReplaySubscriptions(value) => value.encode(out)?,
             Self::ExpireDelivery(value) => {
                 out.push(16);
                 let finish = value.finish;
@@ -1016,9 +996,8 @@ impl Recipe {
                 value.expiry.encode(out);
                 value.observed.encode(out);
             }
-            Self::RetainedPublication(_) | Self::RetainedQos0(_) | Self::ReplaySubscriptions(_) => {
-                crate::retained::encode(self, out)?
-            }
+            Self::RetainedPublication(value) => value.encode_retained(out)?,
+            Self::RetainedQos0(value) => value.encode_retained(out)?,
             Self::SessionLifecycle(change) => {
                 out.push(8);
                 change.encode(out);
@@ -1142,6 +1121,7 @@ impl Recipe {
             | Self::PreparePubrel(_)
             | Self::ConsumeDelivery(_)
             | Self::ReleaseInbound(_)
+            | Self::ReplayPage(_)
             | Self::ExpireDelivery(_) => 0,
             Self::AdmitPublication(v) => to(&v.topic, v.targets.len()),
             Self::ClaimedPublication(v) => to(&v.admission.topic, v.admission.targets.len()),
@@ -1165,9 +1145,6 @@ impl Recipe {
                 changes.map(|c| c.topic.len() + Self::FILTER).sum()
             }
             Self::UpdateSubscriptions(v) => filters(v),
-            Self::ReplaySubscriptions(v) => filters(&v.update),
-            Self::TimedReplaySubscriptions(v) => filters(&v.replay.update),
-            Self::ReplayPage(v) => v.filter.len(),
             Self::SessionLifecycle(v) => v.action.varying(),
         }
     }
@@ -1253,11 +1230,6 @@ impl Recipe {
             )?),
             13 => Self::ExpiringPublication(ExpiringPublication::decode(
                 last_kind,
-                &mut reader,
-                max_targets,
-                max_topic_len,
-            )?),
-            14 => Self::TimedReplaySubscriptions(TimedReplaySubscriptions::decode(
                 &mut reader,
                 max_targets,
                 max_topic_len,
@@ -1435,7 +1407,7 @@ impl Recipe {
             KIND_WIDE_WILL => {
                 Self::WideWill(WideWill::decode(&mut reader, max_targets, max_topic_len)?)
             }
-            KIND_REPLAY_PAGE => Self::ReplayPage(ReplayPage::decode(&mut reader, max_topic_len)?),
+            KIND_REPLAY_PAGE => Self::ReplayPage(ReplayPage::decode(&mut reader)?),
             kind => return Err(RecipeError::UnknownKind(kind)),
         };
         if !reader.bytes.is_empty() {
@@ -2755,20 +2727,13 @@ mod tests {
                 })
                 .unwrap();
         }
-        let subscriptions =
-            Recipe::TimedReplaySubscriptions(crate::message_expiry::TimedReplaySubscriptions {
-                replay: crate::retained::ReplaySubscriptions {
-                    update: UpdateSubscriptions {
-                        operation,
-                        session: SessionId::new(1),
-                        session_revision: Revision::new(1),
-                        route_revision: Revision::new(1),
-                        changes,
-                    },
-                    first_publication: publication(),
-                },
-                observed,
-            });
+        let subscriptions = Recipe::UpdateSubscriptions(UpdateSubscriptions {
+            operation,
+            session: SessionId::new(1),
+            session_revision: Revision::new(1),
+            route_revision: Revision::new(1),
+            changes,
+        });
 
         let session = Recipe::SessionLifecycle(crate::session::SessionLifecycle {
             operation,

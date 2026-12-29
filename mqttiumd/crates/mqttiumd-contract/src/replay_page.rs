@@ -1,8 +1,10 @@
-//! One page of a retained replay: recipe kind 29.
+//! The replays of retained messages, and one page of them: recipe kind 29.
 //!
-//! A subscription that matches many retained topics is served page by page.
-//! The store keeps how far the replay of each filter of a session has come;
-//! this recipe asks for the next page of one of them.
+//! A SUBSCRIBE copies no retained message. For each of its filters that is
+//! owed some it opens a replay: what was retained at its commit, the cut-off,
+//! which the session is served page by page, as it takes them. The store keeps
+//! how far each replay has come, and the values replaced since that one of
+//! them still owes; this recipe asks for the next page.
 //!
 //! Canonical layout, after the header that all kinds share. All integers are
 //! big-endian.
@@ -10,8 +12,7 @@
 //! ```text
 //! kind 29, ReplayPage:
 //!   operation:32 session:8 session_revision:8
-//!   filter_len:u16 filter
-//!   expected_cutoff_rev:8 first_publication:32 limit:u16
+//!   cutoff:8 change:u8 first_publication:32 limit:u16
 //!   observed:8
 //! ```
 
@@ -21,18 +22,15 @@ use crate::command::{Reader, RecipeError};
 use crate::ids::{OperationId, PublicationId, Revision, SessionId};
 use crate::message_expiry::MessageTime;
 use crate::packet::{Qos, SharedBytes};
-use crate::pubsub::GrantedSubscriptionChange;
-use crate::retained::MAX_REPLAYS;
+use crate::pubsub::{GrantedSubscriptionChange, MAX_FILTERS};
 use crate::retained_trie::Node;
 
 /// The most messages of one page.
 pub const PAGE_SIZE: u16 = 64;
 
-/// The most nodes of the topic tree a SUBSCRIBE visits for its retained
-/// messages. If its filters need more, or match more than
-/// [`MAX_REPLAYS`](crate::retained::MAX_REPLAYS) messages, all of them come in
-/// pages.
-pub const INLINE_NODE_BUDGET: u32 = 64;
+/// The most nodes of the topic tree a SUBSCRIBE visits for each filter, to
+/// know whether a retained message matches it.
+pub const OPENING_NODE_BUDGET: usize = 64;
 
 /// The most nodes a page visits once it has a message.
 pub const PAGE_NODE_BUDGET: u32 = 256;
@@ -43,47 +41,15 @@ pub const EMPTY_PAGE_NODE_BUDGET: u32 = 4_096;
 
 pub(crate) const KIND_REPLAY_PAGE: u8 = 29;
 
-/// What a SUBSCRIBE serves itself of the retained messages its filters match:
-/// all of them within these bounds, else none ([`inline`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct InlineBounds {
-    pub nodes: u32,
-    pub messages: usize,
-}
-
-impl InlineBounds {
-    pub const FORMAT: Self = Self {
-        nodes: INLINE_NODE_BUDGET,
-        messages: PAGE_SIZE as usize,
-    };
-
-    /// Every message, however far the walk goes.
-    pub const WHOLE: Self = Self {
-        nodes: u32::MAX,
-        messages: MAX_REPLAYS,
-    };
-
-    /// The core does not ask for pages yet, and refuses the answer that
-    /// promises them.
-    pub const UNTIL_THE_CORE_ASKS_FOR_PAGES: Self = Self::WHOLE;
-}
-
-/// The bounds of a store that is told of no others.
-impl Default for InlineBounds {
-    fn default() -> Self {
-        Self::UNTIL_THE_CORE_ASKS_FOR_PAGES
-    }
-}
-
 /// Whether each change of a SUBSCRIBE is owed the retained messages of its
 /// filter, and then the most QoS they are sent at: with Retain Handling 0
 /// always, with 1 if the session does not hold the filter yet. `held` tells
 /// whether it did before the command; a change also finds what the ones before
 /// it have done.
 ///
-/// A replay of the filter that is under way ends with such a change, and starts
-/// again if the messages come in pages. It ends as well with a change that
-/// removes the filter, and goes on after any other.
+/// A change that removes a filter ends its replays. No other touches them: each
+/// serves what its own SUBSCRIBE was owed, at the QoS and with the options that
+/// it was granted.
 pub fn replays<E>(
     changes: &[GrantedSubscriptionChange],
     mut held: impl FnMut(&SharedBytes) -> Result<bool, E>,
@@ -103,48 +69,17 @@ pub fn replays<E>(
     Ok(replays)
 }
 
-/// A retained message that the walk `walk` of a SUBSCRIBE has come to.
-#[derive(Debug)]
-pub struct Match<'a, V> {
-    pub walk: usize,
-    pub topic: &'a [u8],
-    pub value: &'a V,
-}
-
-/// The messages that `walks` come to, one walk for each filter to replay, or
-/// None if they are to come in pages: they are more than `bounds` allow, or
-/// the session has a replay under way (`replaying`), whose end they would wait
-/// for in the store.
+/// Whether a retained message may match the filter that `walk` follows, and a
+/// replay is opened for it. After [`OPENING_NODE_BUDGET`] nodes without one the
+/// pages look for it.
 ///
 /// The answer does not depend on who may read a message nor on whether it has
-/// expired: a store that replays its commands without a policy comes to the
+/// expired: a store that runs its commands again without a policy comes to the
 /// same one.
-pub fn inline<'a, V, W: Iterator<Item = Node<'a, V>>>(
-    walks: impl IntoIterator<Item = W>,
-    bounds: InlineBounds,
-    replaying: bool,
-) -> Option<Vec<Match<'a, V>>> {
-    let mut found = Vec::new();
-    let mut nodes = 0;
-    for (walk, reached) in walks.into_iter().enumerate() {
-        for node in reached {
-            if nodes == bounds.nodes {
-                return None;
-            }
-            nodes += 1;
-            if let Some(value) = node.value {
-                if replaying || found.len() == bounds.messages {
-                    return None;
-                }
-                found.push(Match {
-                    walk,
-                    topic: node.path,
-                    value,
-                });
-            }
-        }
-    }
-    Some(found)
+pub fn opens<'a, V: 'a>(walk: impl Iterator<Item = Node<'a, V>>) -> bool {
+    (0..=OPENING_NODE_BUDGET)
+        .zip(walk)
+        .any(|(visited, node)| node.value.is_some() || visited == OPENING_NODE_BUDGET)
 }
 
 /// The messages of a page and the place it ends at.
@@ -191,18 +126,17 @@ pub fn page<'a, V, E>(
     })
 }
 
-/// Serves the next messages of the replay of `filter` to `session`. The
-/// replays of a session are served one after the other, by their cut-offs, then
-/// by the bytes of their filters: a page of another than the first is refused.
-#[derive(PartialEq, Eq, Debug)]
+/// Serves the next messages of the replay that the change `change` of the
+/// SUBSCRIBE committed at `cutoff` opened for `session`. The replays of a
+/// session are served one after the other, in the order of their cut-offs, then
+/// of the changes: a page of another than the first is refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReplayPage {
     pub operation: OperationId,
     pub session: SessionId,
     pub session_revision: Revision,
-    pub filter: SharedBytes,
-    /// The revision of the SUBSCRIBE that started this replay. It refuses a
-    /// page asked for before the same filter was subscribed to again.
-    pub expected_cutoff_rev: Revision,
+    pub cutoff: Revision,
+    pub change: u8,
     /// The first of the `limit` consecutive identities reserved for the
     /// messages of the page. Those it does not use are never used.
     pub first_publication: PublicationId,
@@ -213,11 +147,11 @@ pub struct ReplayPage {
 
 impl ReplayPage {
     pub(crate) fn check(&self) -> Result<(), RecipeError> {
-        if !crate::topic::valid_filter(self.filter.as_slice()) {
-            return Err(RecipeError::InvalidField("topic_filter"));
-        }
-        if self.expected_cutoff_rev.get() == 0 {
+        if self.cutoff.get() == 0 {
             return Err(RecipeError::InvalidField("replay_cutoff"));
+        }
+        if usize::from(self.change) >= MAX_FILTERS {
+            return Err(RecipeError::InvalidField("replay_change"));
         }
         if self.limit == 0 || self.limit > PAGE_SIZE {
             return Err(RecipeError::InvalidField("replay_limit"));
@@ -234,27 +168,20 @@ impl ReplayPage {
         out.extend_from_slice(&self.operation.to_be_bytes());
         out.extend_from_slice(&self.session.to_be_bytes());
         out.extend_from_slice(&self.session_revision.to_be_bytes());
-        out.extend_from_slice(&(self.filter.len() as u16).to_be_bytes());
-        out.extend_from_slice(self.filter.as_slice());
-        out.extend_from_slice(&self.expected_cutoff_rev.to_be_bytes());
+        out.extend_from_slice(&self.cutoff.to_be_bytes());
+        out.push(self.change);
         out.extend_from_slice(&self.first_publication.to_be_bytes());
         out.extend_from_slice(&self.limit.to_be_bytes());
         self.observed.encode(out);
     }
 
-    pub(crate) fn decode(r: &mut Reader<'_>, max_topic: usize) -> Result<Self, RecipeError> {
-        let operation = r.operation()?;
-        let session = SessionId::new(r.u64()?);
-        let session_revision = Revision::new(r.u64()?);
-        let filter_len = usize::from(r.u16()?);
-        let filter = SharedBytes::copy_from(r.take(filter_len)?, max_topic)
-            .map_err(|error| RecipeError::TopicTooLong(error.len))?;
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, RecipeError> {
         Ok(Self {
-            operation,
-            session,
-            session_revision,
-            filter,
-            expected_cutoff_rev: Revision::new(r.u64()?),
+            operation: r.operation()?,
+            session: SessionId::new(r.u64()?),
+            session_revision: Revision::new(r.u64()?),
+            cutoff: Revision::new(r.u64()?),
+            change: r.u8()?,
             first_publication: PublicationId::from_be_slice(r.take(32)?)
                 .map_err(|_| RecipeError::Truncated)?,
             limit: r.u16()?,

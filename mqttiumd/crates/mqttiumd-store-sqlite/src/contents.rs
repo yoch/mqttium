@@ -15,7 +15,7 @@
 use rusqlite::Connection;
 
 use mqttiumd_contract::ids::PayloadId;
-use mqttiumd_store_api::{Accounts, InventoryRows, PayloadSize, ReadBudget, ReadError};
+use mqttiumd_store_api::{InventoryRows, PayloadSize, ReadBudget, ReadError};
 
 use crate::codec::{Corrupt, u64_blob};
 use crate::error::Fault;
@@ -52,11 +52,11 @@ pub(crate) struct Contents {
 }
 
 impl Contents {
-    /// Every row, decoded without its bytes. `accounts` says how many there are,
-    /// and how long together: another file is refused.
-    pub(crate) fn read(conn: &Connection, accounts: &Accounts) -> Result<Self, Fault> {
+    /// Every row, decoded without its bytes: `count` of them, of `length` bytes
+    /// together. Another file is refused.
+    pub(crate) fn read(conn: &Connection, count: u64, length: u64) -> Result<Self, Fault> {
         let most = InventoryRows::FORMAT.obligations;
-        let counted = usize::try_from(accounts.payloads)
+        let counted = usize::try_from(count)
             .ok()
             .filter(|counted| *counted <= most)
             .ok_or(Fault::Read(ReadError::LimitExceeded))?;
@@ -76,7 +76,7 @@ impl Contents {
             longest = longest.max(size.length);
             bytes = bytes.checked_add(size.length).ok_or(Corrupt)?;
         }
-        if contents.len() != counted || bytes != accounts.payload_bytes.get() {
+        if contents.len() != counted || bytes != length {
             return Err(Fault::Corrupt);
         }
         Ok(Self {

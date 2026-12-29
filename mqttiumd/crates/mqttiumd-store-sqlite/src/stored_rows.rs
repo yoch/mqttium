@@ -20,10 +20,10 @@ use mqttiumd_contract::receipts::ReceiptClosure;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
-    DurableState, InboundRecord, InventoryRows, ObligationPhase, ObligationRecord, OperationRecord,
-    OutboundRecord, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget, ReadError,
-    ReplayStreamRecord, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES,
-    SessionClockAnchor, SessionRecord,
+    DurableState, InboundRecord, InventoryRows, KeptRecord, ObligationPhase, ObligationRecord,
+    OperationRecord, OutboundRecord, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
+    ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES,
+    STORED_TOPIC_BYTES, SessionClockAnchor, SessionRecord,
 };
 
 use crate::codec::{
@@ -181,6 +181,7 @@ impl<'c> StoredRows<'c> {
             fences: std::collections::BTreeSet::new(),
             receipt_frontiers: BTreeMap::new(),
             retained: BTreeMap::new(),
+            kept: BTreeMap::new(),
             wills: BTreeMap::new(),
             publications: BTreeMap::new(),
             payloads: BTreeMap::new(),
@@ -229,8 +230,8 @@ impl<'c> StoredRows<'c> {
             state.inbound.insert((session, packet), *row);
             Ok(())
         })?;
-        self.replay_streams(|session, filter, row| {
-            (state.replay_streams).insert((session, filter.to_vec()), row.clone());
+        self.replay_streams(|session, cutoff, change, row| {
+            (state.replay_streams).insert((session, cutoff, change), row.clone());
             Ok(())
         })?;
         self.receipt_frontiers(|row| {
@@ -239,6 +240,10 @@ impl<'c> StoredRows<'c> {
         })?;
         self.retained(|topic, row| {
             state.retained.insert(topic.to_vec(), row.clone());
+            Ok(())
+        })?;
+        self.kept(|end, row| {
+            state.kept.insert(end, row.clone());
             Ok(())
         })?;
         self.wills(|id, row| {
@@ -335,6 +340,10 @@ impl StateRows for StoredRows<'_> {
         retained::each(self.conn, write)
     }
 
+    fn kept(&self, write: impl FnMut(Revision, &KeptRecord) -> Written) -> Written {
+        retained::each_kept(self.conn, self.meta.revision, write)
+    }
+
     fn payloads(&self, write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written) -> Written {
         self.payloads_as(write)
     }
@@ -356,13 +365,14 @@ impl StateRows for StoredRows<'_> {
 
     fn replay_streams(
         &self,
-        mut write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+        mut write: impl FnMut(SessionId, Revision, u8, &ReplayStreamRecord) -> Written,
     ) -> Written {
-        let sql = "SELECT session, filter, cutoff_rev, after_topic FROM replay_streams \
-                   ORDER BY session, filter";
+        let sql = "SELECT session, cutoff_rev, change, qos, options, filter, after_topic \
+                   FROM replay_streams ORDER BY session, cutoff_rev, change";
         self.each(sql, |row| {
-            let (session, filter, record) = replay_stream(row)?;
-            write(session, filter, &record)
+            let change = u8::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)?;
+            let cutoff = Revision::new(number(row, 1)?);
+            write(session_id(row, 0)?, cutoff, change, &replay_stream(row)?)
         })
     }
 
@@ -590,12 +600,13 @@ fn inbound(row: &Row<'_>) -> Result<(SessionId, InboundPacketId, InboundRecord),
     Ok((session_id(row, 0)?, packet, record))
 }
 
-fn replay_stream<'r>(row: &'r Row<'_>) -> Result<(SessionId, &'r [u8], ReplayStreamRecord), Fault> {
-    let filter = reader::borrow_blob(row, 1, STORED_TOPIC_BYTES)?;
+fn replay_stream(row: &Row<'_>) -> Result<ReplayStreamRecord, Fault> {
+    let filter = reader::borrow_blob(row, 5, STORED_TOPIC_BYTES)?;
     routes::route_filter(filter)?;
-    let record = ReplayStreamRecord {
-        cutoff_rev: Revision::new(number(row, 2)?),
-        after_topic: reader::optional_blob(row, 3, STORED_TOPIC_BYTES)?,
-    };
-    Ok((session_id(row, 0)?, filter, record))
+    Ok(ReplayStreamRecord {
+        filter: SharedBytes::copy_from(filter, STORED_TOPIC_BYTES).map_err(|_| Fault::Corrupt)?,
+        qos: code_qos(row.get(3)?)?,
+        options: routes::route_options(row.get(4)?)?,
+        after_topic: reader::optional_blob(row, 6, STORED_TOPIC_BYTES)?,
+    })
 }

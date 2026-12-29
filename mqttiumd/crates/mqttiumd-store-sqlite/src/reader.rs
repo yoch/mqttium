@@ -241,7 +241,7 @@ pub(crate) fn snapshot<P: ReadPayload>(
         let all = rows.and_then(|rows| rows.checked_add(size(bytes).ok()?));
         meter.charge_rows(contents.count(), all.ok_or(ReadError::LimitExceeded)?)?;
     }
-    let tables: [(&str, &[(usize, usize)]); 13] = [
+    let tables: [(&str, &[(usize, usize)]); 14] = [
         (
             "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline, \
              owner FROM sessions",
@@ -320,6 +320,18 @@ pub(crate) fn snapshot<P: ReadPayload>(
             ],
         ),
         (
+            "SELECT ended_rev,topic,publication,producer_client_id,producer_owner,stored_rev \
+             FROM kept",
+            &[
+                (0, 8),
+                (1, STORED_TOPIC_BYTES),
+                (2, 32),
+                (3, MAX_CLIENT_ID_BYTES),
+                (4, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
+                (5, 8),
+            ],
+        ),
+        (
             "SELECT publication, idx, target, target_revision, qos, cause, phase, retain, \
              order_rev FROM obligations",
             &[(0, 32), (2, 8), (3, 8), (8, 8)],
@@ -333,12 +345,13 @@ pub(crate) fn snapshot<P: ReadPayload>(
             &[(0, 8), (2, 16), (3, 32), (5, 8)],
         ),
         (
-            "SELECT session, filter, cutoff_rev, after_topic FROM replay_streams",
+            "SELECT session, cutoff_rev, change, qos, options, filter, after_topic \
+             FROM replay_streams",
             &[
                 (0, 8),
-                (1, STORED_TOPIC_BYTES),
-                (2, 8),
-                (3, STORED_TOPIC_BYTES),
+                (1, 8),
+                (5, STORED_TOPIC_BYTES),
+                (6, STORED_TOPIC_BYTES),
             ],
         ),
     ];

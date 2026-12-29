@@ -32,53 +32,17 @@ fn bounded(limit: u32, held: u64) -> Owner {
             maximum_packet_size: 4096,
         },
     );
-    subscribe(&mut owner, 0);
+    replays::change(&mut owner, replays::subscribe(&[(b"t/q", 0)]), None);
     owner.seed_queued_counts([(TARGET, held)]).unwrap();
     owner
 }
 
-/// The target subscribes to `t/q` at QoS 1; its replay queued `replayed`.
-fn subscribe(owner: &mut Owner, replayed: u32) {
-    let filters = crate::contract::pubsub::FilterList::copy_from(&[
-        crate::contract::pubsub::SubscriptionFilter {
-            filter: bytes(b"t/q"),
-            qos: Qos::AtLeastOnce,
-            options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
-        },
-    ])
-    .unwrap();
-    let effects = apply(
-        owner,
-        Input::Packet {
-            connection: CONNECTION,
-            ingress_order: 1,
-            packet: InboundPacket::Subscribe {
-                packet_id: InboundPacketId::new(1).unwrap(),
-                filters,
-                denied: 0,
-            },
-        },
-    );
-    let (effect, Effect::Persist { command }) = &effects[0] else {
-        panic!("a subscription is stored: {effects:?}");
-    };
-    let revision = owner.route_revision.unwrap().checked_next().unwrap();
-    let _ = apply(
-        owner,
-        Input::StoreResult {
-            effect: *effect,
-            operation: command.recipe.operation(),
-            reply: StoreReply::Outcome(StoreOutcome::Committed(
-                CommitFacts::SubscriptionsChanged {
-                    session: TARGET,
-                    route_revision: revision,
-                    replayed,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
-                },
-            )),
-        },
-    );
+/// The target subscribes to `t/q` again; its replay queues `copies` at QoS 1.
+fn replay(owner: &mut Owner, copies: u32) {
+    message_clock(owner, 10);
+    replays::change(owner, replays::subscribe(&[(b"t/q", 0)]), Some(5));
+    let asked = replays::asks(owner, Some(5)).expect("a page");
+    asked.answered(owner, replays::served(copies, true));
 }
 
 fn publish(seq: u16) -> Input {
@@ -232,13 +196,13 @@ fn the_expiry_sweep_releases_only_the_qos12_copies() {
     assert_eq!(owner.queued_count(TARGET), Some(3));
 }
 
-/// The copies a subscription's retained replay queued are counted at its
-/// commit; the replay itself is never truncated, so the session may stand
+/// The copies that a retained replay has queued are counted at the commit of
+/// their page; the replay itself is never truncated, so the session may stand
 /// above its bound, and publications skip it until it is below.
 #[test]
 fn a_replay_counts_its_copies_and_the_next_publication_skips_a_full_session() {
     let mut owner = bounded(2, 0);
-    subscribe(&mut owner, 2 + 2 * WINDOW + 3);
+    replay(&mut owner, 2 + 2 * WINDOW + 3);
     assert_eq!(owner.queued_count(TARGET), Some(2 + 2 * WINDOW + 3));
     assert!(!admitted(&apply(&mut owner, publish(1))).names_target);
 }
@@ -278,7 +242,7 @@ fn a_session_a_replay_took_above_its_bound_admits_again_once_below() {
     let limit = 2;
     let cap = limit + 2 * WINDOW;
     let mut owner = bounded(limit, 0);
-    subscribe(&mut owner, cap + 3);
+    replay(&mut owner, cap + 3);
     assert_eq!(owner.queued_count(TARGET), Some(cap + 3));
     let expire = |owner: &mut Owner, count: u32| {
         let removed: Vec<_> = (0..count)

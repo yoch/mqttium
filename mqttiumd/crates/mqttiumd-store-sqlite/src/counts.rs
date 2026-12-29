@@ -5,9 +5,11 @@ use rusqlite::Connection;
 
 use mqttiumd_store_api::{Accounts, InventoryRows, ReadError};
 
+use crate::codec::blob_u64;
 use crate::contents::Contents;
 use crate::error::Fault;
 use crate::meta::Meta;
+use crate::reader;
 
 /// The `LIMIT` of a query that reads or counts at most `bound` rows and must
 /// see one more.
@@ -41,7 +43,8 @@ pub(crate) fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<Content
     count_within(conn, "inbound", bounds.inbound)?;
     count_within(conn, "outbound", bounds.claims)?;
     count_within(conn, "obligations", bounds.obligations)?;
-    count_within(conn, "retained", bounds.retained)?;
+    let rows = count_within(conn, "retained", bounds.retained)?;
+    count_within(conn, "kept", bounds.retained - rows)?;
     count_within(conn, "wills", bounds.wills)?;
     count_within(conn, "replay_streams", bounds.replay_streams)?;
     let receipts = count_within(conn, "operations", bounds.receipts)?;
@@ -54,15 +57,23 @@ pub(crate) fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<Content
     if publications > bounds.publications() {
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
-    let contents = Contents::read(conn, &meta.accounts)?;
+    let kept = kept(conn)?;
+    let accounts = &meta.accounts;
+    let contents = Contents::read(
+        conn,
+        sum(accounts.payloads, kept.alone)?,
+        sum(accounts.payload_bytes.get(), kept.alone_bytes)?,
+    )?;
     let (wills, will_bytes) = wills(conn)?;
     let (retained, retained_bytes) = retained(conn, &contents)?;
     let counted = Accounts {
-        publication_bytes: publication_bytes + replay_places(conn)?,
+        publication_bytes: publication_bytes + replay_places(conn)? - kept.own_bytes,
         wills,
         will_bytes,
         retained,
         retained_bytes,
+        kept: kept.values,
+        kept_bytes: kept.bytes,
         ..meta.accounts
     };
     if counted != meta.accounts {
@@ -133,6 +144,51 @@ fn retained(conn: &Connection, contents: &Contents) -> Result<(u64, u64), Fault>
         retained += 1;
     }
     Ok((retained, bytes))
+}
+
+/// What the values that a replay still owes hold.
+#[derive(Default)]
+struct KeptCounts {
+    /// As their own accounts have them (`RetainedRecord::kept_accounts`).
+    values: u64,
+    bytes: u64,
+    /// The contents that nothing else refers to: the accounts of the messages
+    /// have neither them, nor the topic and the properties of a message that
+    /// has no delivery nor exchange.
+    alone: u64,
+    alone_bytes: u64,
+    own_bytes: u64,
+}
+
+fn kept(conn: &Connection) -> Result<KeptCounts, Fault> {
+    let mut statement = conn.prepare(
+        "SELECT length(y.bytes),length(p.topic)+coalesce(length(p.properties),0),\
+         length(k.producer_client_id)+coalesce(length(k.producer_owner),0),y.refs,\
+         EXISTS(SELECT 1 FROM obligations o WHERE o.publication=p.id) \
+         OR p.id IN (SELECT publication FROM inbound) \
+         FROM kept k JOIN publications p ON p.id=k.publication AND p.topic=k.topic \
+         JOIN payloads y ON y.number=p.content AND y.id=p.payload",
+    )?;
+    let mut counts = KeptCounts::default();
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let length = |at| u64::try_from(row.get::<_, i64>(at)?).map_err(|_| Fault::Corrupt);
+        let (content, own, client) = (length(0)?, length(1)?, length(2)?);
+        counts.values += 1;
+        counts.bytes = sum(counts.bytes, content + own + client)?;
+        if blob_u64(reader::borrow_blob(row, 3, 8)?)? == 1 {
+            counts.alone += 1;
+            counts.alone_bytes += content;
+        }
+        if !row.get::<_, bool>(4)? {
+            counts.own_bytes += own;
+        }
+    }
+    Ok(counts)
+}
+
+fn sum(one: u64, other: u64) -> Result<u64, Fault> {
+    one.checked_add(other).ok_or(Fault::Corrupt)
 }
 
 /// The rows of a whole table and what they hold, by the statement `counts`.

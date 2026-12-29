@@ -1181,8 +1181,10 @@ fn legacy_snapshots_omit_default_retained_extension_fields() {
 
 #[test]
 fn retained_snapshot_preserves_current_ownership_frozen_versions_and_wire_flags() {
+    use mqttiumd_contract::message_expiry::MessageTime;
     use mqttiumd_contract::pubsub::SubscriptionOptions;
-    use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication};
+    use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
+    use mqttiumd_contract::retained::RetainedPublication;
     let mut world = World::with_limits(&memory, fixture_limits());
     let legacy = world.admission(1, 7, b"retained", &[world.b]);
     let mut bytes = Vec::new();
@@ -1204,29 +1206,34 @@ fn retained_snapshot_preserves_current_ownership_frozen_versions_and_wire_flags(
         digest: None,
     };
     assert!(world.store.apply(&retained).committed_now());
-    let replay = Command {
-        recipe: FrozenRecipe::freeze(Recipe::ReplaySubscriptions(ReplaySubscriptions {
-            update: UpdateSubscriptions {
-                operation: operation_id(world.epoch, 2),
-                session: world.c,
-                session_revision: Revision::new(1),
-                route_revision: world.route_revision,
-                changes: BoundedVec::from_slice(
-                    &[GrantedSubscriptionChange {
-                        topic: SharedBytes::copy_from(b"p1/#", 256).unwrap(),
-                        granted: Some(Qos::AtLeastOnce),
-                        options: SubscriptionOptions::DEFAULT,
-                    }],
-                    8,
-                )
-                .unwrap(),
-            },
-            first_publication: publication_id(world.epoch, 1000),
-        }))
-        .unwrap(),
+    let frozen = |recipe| Command {
+        recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: None,
         digest: None,
     };
+    let subscription = GrantedSubscriptionChange {
+        topic: SharedBytes::copy_from(b"p1/#", 256).unwrap(),
+        granted: Some(Qos::AtLeastOnce),
+        options: SubscriptionOptions::DEFAULT,
+    };
+    let subscribe = frozen(Recipe::UpdateSubscriptions(UpdateSubscriptions {
+        operation: operation_id(world.epoch, 2),
+        session: world.c,
+        session_revision: Revision::new(1),
+        route_revision: world.route_revision,
+        changes: BoundedVec::from_slice(&[subscription], 8).unwrap(),
+    }));
+    assert!(world.store.apply(&subscribe).committed_now());
+    let replay = frozen(Recipe::ReplayPage(ReplayPage {
+        operation: operation_id(world.epoch, 3),
+        session: world.c,
+        session_revision: Revision::new(1),
+        cutoff: Revision::new(world.store.snapshot().unwrap().revision),
+        change: 0,
+        first_publication: publication_id(world.epoch, 1000),
+        limit: PAGE_SIZE,
+        observed: MessageTime { logical: 0 },
+    }));
     assert!(world.store.apply(&replay).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
     let retained = written["retained"].as_array().unwrap();

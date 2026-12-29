@@ -35,7 +35,7 @@ use mqttiumd_contract::outcome::{
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::properties::PublishProperties;
-use mqttiumd_contract::pubsub::{WorkCursor, WorkItem};
+use mqttiumd_contract::pubsub::{SubscriptionOptions, WorkCursor, WorkItem};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, RECEIPT_CONTROL_RESERVE, ReceiptClosure,
     ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
@@ -56,7 +56,7 @@ pub struct InventoryRows {
     /// Route memberships: a filter counts once per target.
     pub routes: usize,
     pub sessions: usize,
-    /// Retained replays with pages left to serve, one per session and filter.
+    /// Retained replays with pages left to serve.
     pub replay_streams: usize,
     pub inbound: usize,
     pub obligations: usize,
@@ -66,7 +66,8 @@ pub struct InventoryRows {
     /// Claims of deliveries. They are no facts of their own: recovery hands
     /// each over with its delivery.
     pub claims: usize,
-    /// Retained values, no facts either.
+    /// Retained values, and those before them that a replay still owes, no
+    /// facts either.
     pub retained: usize,
     /// Wills, read on their own (`DurableStore::read_wills`).
     pub wills: usize,
@@ -82,7 +83,6 @@ impl InventoryRows {
     pub const FORMAT: Self = Self {
         routes: 10_000_000,
         sessions: 1_000_000,
-        // Each belongs to a subscription.
         replay_streams: 10_000_000,
         inbound: STORED_ROWS,
         obligations: STORED_ROWS,
@@ -901,6 +901,11 @@ pub struct Accounts {
     /// their contents: payload, topic, properties and `client_bytes`.
     pub retained: u64,
     pub retained_bytes: u64,
+    /// The values that retained messages no longer have and that a replay
+    /// still owes, and the bytes of their contents. Nothing above counts them,
+    /// and no message is refused for them (`too_many_kept`).
+    pub kept: u64,
+    pub kept_bytes: u64,
     pub exchange_slots: ExchangeSlots,
     pub receipt_slots: ReceiptSlots,
 }
@@ -915,6 +920,8 @@ impl Accounts {
         will_bytes: 0,
         retained: 0,
         retained_bytes: 0,
+        kept: 0,
+        kept_bytes: 0,
         exchange_slots: ExchangeSlots::ZERO,
         receipt_slots: ReceiptSlots::ZERO,
     };
@@ -962,6 +969,15 @@ impl Accounts {
             publication_bytes: client,
             ..Self::NONE
         }
+    }
+
+    /// Whether the values kept for the replays take more than an eighth of what
+    /// the stored messages may: the oldest ones then leave.
+    #[must_use]
+    pub const fn too_many_kept(&self, limits: &Limits) -> bool {
+        let budget = &limits.budget;
+        self.kept > limits.references.whole / 8
+            || budget.taken_by(self.kept, self.kept_bytes) > budget.stored / 8
     }
 
     /// The memory the stored messages take of `budget`, Wills included.
@@ -1046,6 +1062,8 @@ impl Accounts {
             will_bytes: sum(self.will_bytes, more.will_bytes, bytes)?,
             retained: sum(self.retained, more.retained, bytes)?,
             retained_bytes: sum(self.retained_bytes, more.retained_bytes, bytes)?,
+            kept: sum(self.kept, more.kept, bytes)?,
+            kept_bytes: sum(self.kept_bytes, more.kept_bytes, bytes)?,
             exchange_slots: self
                 .exchange_slots
                 .checked_add(more.exchange_slots)
@@ -1117,6 +1135,8 @@ impl Accounts {
             will_bytes: self.will_bytes.checked_sub(less.will_bytes)?,
             retained: self.retained.checked_sub(less.retained)?,
             retained_bytes: self.retained_bytes.checked_sub(less.retained_bytes)?,
+            kept: self.kept.checked_sub(less.kept)?,
+            kept_bytes: self.kept_bytes.checked_sub(less.kept_bytes)?,
             exchange_slots: self.exchange_slots.checked_sub(less.exchange_slots)?,
             receipt_slots: self.receipt_slots.checked_sub(less.receipt_slots)?,
         })
@@ -1169,7 +1189,7 @@ pub struct SessionRecord {
 pub struct RouteTarget {
     pub session: SessionId,
     pub qos: Qos,
-    pub options: mqttiumd_contract::pubsub::SubscriptionOptions,
+    pub options: SubscriptionOptions,
 }
 
 /// The durable decision about one operation.
@@ -1345,14 +1365,35 @@ impl RetainedRecord {
         let client = client_bytes(&self.producer_client_id, self.producer_owner.as_deref());
         Accounts::retained(message, client)
     }
+
+    /// What it takes once it is kept for a replay, whose payload, topic and
+    /// properties take `message` bytes.
+    #[must_use]
+    pub fn kept_accounts(&self, message: u64) -> Accounts {
+        let client = client_bytes(&self.producer_client_id, self.producer_owner.as_deref());
+        Accounts {
+            kept: 1,
+            kept_bytes: message + client,
+            ..Accounts::NONE
+        }
+    }
 }
 
-/// How far the retained replay of one filter of a session has come.
+/// A value that the retained message of `topic` had, kept for the replays whose
+/// cut-off is between the commit that stored it and the one that ended it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct KeptRecord {
+    pub topic: SharedBytes,
+    pub value: RetainedRecord,
+}
+
+/// A retained replay under way, and how far it has come.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ReplayStreamRecord {
-    /// The revision of the SUBSCRIBE that started it. What was retained later
-    /// went to the session as any message does.
-    pub cutoff_rev: Revision,
+    pub filter: SharedBytes,
+    /// What its SUBSCRIBE was granted: a later one changes nothing of it.
+    pub qos: Qos,
+    pub options: SubscriptionOptions,
     /// The last place of the topic tree a page has visited; None before the
     /// first page.
     pub after_topic: Option<Vec<u8>>,
@@ -1399,8 +1440,9 @@ pub struct DurableState<P = PayloadRecord> {
     pub route_revision: Revision,
     pub sessions: BTreeMap<SessionId, SessionRecord>,
     pub routes: BTreeMap<Vec<u8>, Vec<RouteTarget>>,
-    /// The retained replays with pages left to serve, by session and filter.
-    pub replay_streams: BTreeMap<(SessionId, Vec<u8>), ReplayStreamRecord>,
+    /// The retained replays with pages left to serve: by session, the revision
+    /// of the SUBSCRIBE that opened it and its change of the subscriptions.
+    pub replay_streams: BTreeMap<(SessionId, Revision, u8), ReplayStreamRecord>,
     /// Every receipt, admitted or rejected, holds one receipt slot.
     pub operations: BTreeMap<OperationId, OperationRecord>,
     /// Identities closed by `ResolveAndFence` before any command arrived.
@@ -1409,6 +1451,8 @@ pub struct DurableState<P = PayloadRecord> {
     /// Compact non-execution guards, distinct from physical retained rows.
     pub receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
     pub retained: BTreeMap<Vec<u8>, RetainedRecord>,
+    /// The values before them, by the revision that ended each.
+    pub kept: BTreeMap<Revision, KeptRecord>,
     pub publications: BTreeMap<PublicationId, PublicationRecord>,
     pub payloads: BTreeMap<PayloadId, P>,
     pub obligations: BTreeMap<DeliveryId, ObligationRecord>,

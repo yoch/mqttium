@@ -12,33 +12,14 @@ use crate::ids::{
     DeliveryId, ExchangeId, OperationId, OutboundPacketId, PublicationId, Revision, SessionId,
 };
 
-/// The commit that orders the retained copies of a subscription. Receipts
-/// written before inline order was recorded also report `None` for those rows.
+/// The replays of retained messages that a SUBSCRIBE has opened. Their pages
+/// follow it (`replay_page`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ReplayOrder {
-    None,
-    Inline(Revision),
-    Pages(Revision),
-}
-
-impl ReplayOrder {
-    /// The same revision as the delivery's place in a work page.
-    #[must_use]
-    pub const fn order_rev(self) -> Option<Revision> {
-        match self {
-            Self::None => None,
-            Self::Inline(rev) | Self::Pages(rev) => Some(rev),
-        }
-    }
-
-    /// Only replay streams require subsequent page commands.
-    #[must_use]
-    pub const fn cutoff_rev(self) -> Option<Revision> {
-        match self {
-            Self::Pages(rev) => Some(rev),
-            Self::Inline(_) | Self::None => None,
-        }
-    }
+pub struct OpenedReplays {
+    /// The commit of the SUBSCRIBE: they serve what was retained then.
+    pub cutoff: Revision,
+    /// Bit `i` for its change `i`. One that nothing matches opens none.
+    pub changes: u8,
 }
 
 /// The durable facts established by a committed command.
@@ -66,15 +47,7 @@ pub enum CommitFacts {
     SubscriptionsChanged {
         session: SessionId,
         route_revision: Revision,
-        /// The QoS 1/2 copies the retained replay of this change queued for
-        /// `session` (the per-session queue bound counts them); 0 without
-        /// a replay.
-        replayed: u32,
-        /// Its copies at QoS 0, whatever the QoS their message was published
-        /// at: the live messages of QoS 0 wait for them.
-        replayed_qos0: u32,
-        /// The replay's place in store commit order, independent of route changes.
-        replay_order: ReplayOrder,
+        replays: Option<OpenedReplays>,
     },
     /// A page of the retained replay of one filter.
     ReplayPageServed {

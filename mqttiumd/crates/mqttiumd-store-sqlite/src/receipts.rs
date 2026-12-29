@@ -9,7 +9,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OperationSeq, OutboundPacketId, PayloadSeq,
     PublicationId, PublicationSeq, Revision, RunEpoch, SessionId,
 };
-use mqttiumd_contract::outcome::{CommitFacts, ReplayOrder};
+use mqttiumd_contract::outcome::{CommitFacts, OpenedReplays};
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
 use mqttiumd_store_api::{Decision, ReadBudget, ReadError};
 
@@ -157,17 +157,14 @@ fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
         CommitFacts::SubscriptionsChanged {
             session,
             route_revision,
-            replayed,
-            replayed_qos0,
-            replay_order,
+            replays,
         } => {
             bytes.extend_from_slice(&session.to_be_bytes());
             bytes.extend_from_slice(&route_revision.to_be_bytes());
-            bytes.extend_from_slice(&replayed.to_be_bytes());
-            bytes.extend_from_slice(&replayed_qos0.to_be_bytes());
-            bytes.push(replay_order.cutoff_rev().is_some().into());
-            let order = replay_order.order_rev().unwrap_or(Revision::new(0));
-            bytes.extend_from_slice(&order.to_be_bytes());
+            if let Some(OpenedReplays { cutoff, changes }) = replays {
+                bytes.extend_from_slice(&cutoff.to_be_bytes());
+                bytes.push(changes);
+            }
             4
         }
         CommitFacts::ReplayPageServed {
@@ -259,23 +256,19 @@ fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corrupt> {
             target: SessionId::from_be_slice(&bytes[36..44]).map_err(|_| Corrupt)?,
         });
     }
-    if code == 4 && bytes.len() == 33 {
-        let replayed = u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| Corrupt)?);
-        let replayed_qos0 = u32::from_be_bytes(bytes[20..24].try_into().map_err(|_| Corrupt)?);
-        let inline = replayed != 0 || replayed_qos0 != 0;
-        let replay_order = match (bytes[24], blob_u64(&bytes[25..])?, inline) {
-            // Earlier receipts also used zero when they queued inline copies.
-            (0, 0, _) => ReplayOrder::None,
-            (0, rev, true) => ReplayOrder::Inline(Revision::new(rev)),
-            (1, rev, false) if rev > 0 => ReplayOrder::Pages(Revision::new(rev)),
-            _ => return Err(Corrupt),
+    if code == 4 && matches!(bytes.len(), 16 | 25) {
+        let replays = match bytes[16..].split_last() {
+            None => None,
+            Some((0, _)) => return Err(Corrupt),
+            Some((changes, cutoff)) => Some(OpenedReplays {
+                cutoff: Revision::new(blob_u64(cutoff)?),
+                changes: *changes,
+            }),
         };
         return Ok(CommitFacts::SubscriptionsChanged {
             session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
             route_revision: Revision::new(blob_u64(&bytes[8..16])?),
-            replayed,
-            replayed_qos0,
-            replay_order,
+            replays,
         });
     }
     if code == 14 && bytes.len() == 17 {
@@ -382,65 +375,33 @@ pub(crate) fn all_frontiers(
 mod facts_codec_tests {
     use super::*;
 
-    /// The last eight bytes carry the order of inline copies too. They are 0 in
-    /// the receipts written before.
+    /// The facts of a change of the subscriptions keep through the stored
+    /// receipt which of its changes opened a replay, and their cut-off.
     #[test]
-    fn inline_order_in_the_old_receipt_slot() {
-        for (q1, q0) in [(1, 0), (0, 1)] {
-            let facts = |replay_order| CommitFacts::SubscriptionsChanged {
-                session: SessionId::new(7),
-                route_revision: Revision::new(9),
-                replayed: q1,
-                replayed_qos0: q0,
-                replay_order,
-            };
-            let ordered = facts(ReplayOrder::Inline(Revision::new(57)));
-            let (code, mut bytes) = facts_blob(ordered).unwrap();
-            assert_eq!((code, bytes.len(), bytes[24]), (4, 33, 0));
-            assert_eq!(&bytes[25..], &57u64.to_be_bytes());
-            assert_eq!(decode_facts(code, &bytes), Ok(ordered));
-            bytes[24] = 1;
-            assert!(decode_facts(code, &bytes).is_err());
-            bytes[24..].fill(0);
-            assert_eq!(decode_facts(code, &bytes), Ok(facts(ReplayOrder::None)));
-        }
-    }
-
-    /// The facts of a subscription change keep through the stored receipt the
-    /// number of copies its retained replay queued at QoS 1 or 2 (the
-    /// per-session queue bound settles its reservation from it), that of
-    /// messages published at QoS 0, and whether the rest comes in pages.
-    #[test]
-    fn subscription_facts_round_trip_with_the_replayed_counts() {
-        for (replayed, replayed_qos0, cutoff_rev) in [
-            (0, 0, None),
-            (u32::MAX, 1, None),
-            (1, u32::MAX, None),
-            (0, 0, Some(1)),
-            (0, 0, Some(u64::MAX)),
-        ] {
+    fn subscription_facts_round_trip_with_the_replays_opened() {
+        for replays in [None, Some((1, 1)), Some((u64::MAX, 0b1000_0001))] {
             let facts = CommitFacts::SubscriptionsChanged {
                 session: SessionId::new(7),
                 route_revision: Revision::new(9),
-                replayed,
-                replayed_qos0,
-                replay_order: cutoff_rev
-                    .map_or(ReplayOrder::None, |n| ReplayOrder::Pages(Revision::new(n))),
+                replays: replays.map(|(cutoff, changes)| OpenedReplays {
+                    cutoff: Revision::new(cutoff),
+                    changes,
+                }),
             };
-            let (code, bytes) = facts_blob(facts).expect("stored");
+            let (code, mut bytes) = facts_blob(facts).expect("stored");
             let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9];
-            stored.extend_from_slice(&replayed.to_be_bytes());
-            stored.extend_from_slice(&replayed_qos0.to_be_bytes());
-            stored.push(u8::from(cutoff_rev.is_some()));
-            stored.extend_from_slice(&cutoff_rev.unwrap_or(0).to_be_bytes());
+            if let Some((cutoff, changes)) = replays {
+                stored.extend_from_slice(&u64::to_be_bytes(cutoff));
+                stored.push(changes);
+            }
             assert_eq!((code, &bytes), (4, &stored));
             assert_eq!(decode_facts(code, &bytes), Ok(facts));
-            for short in 0..bytes.len() {
+            for short in (0..bytes.len()).filter(|short| *short != 16) {
                 assert!(decode_facts(code, &bytes[..short]).is_err());
             }
-            for paged in [stored[24] ^ 1, 2] {
-                stored[24] = paged;
-                assert!(decode_facts(code, &stored).is_err());
+            if replays.is_some() {
+                *bytes.last_mut().expect("the changes") = 0;
+                assert!(decode_facts(code, &bytes).is_err());
             }
         }
     }

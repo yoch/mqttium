@@ -1,6 +1,6 @@
 //! The messages with a lifetime: what a sweep takes, and whether the store
 //! says that there is something to sweep.
-use mqttiumd_lab::store::retained_conformance::expiry::{at, reading, timed};
+use mqttiumd_lab::store::retained_conformance::expiry::reading;
 use mqttiumd_store_api::{AdminDone, ReadError};
 
 use super::*;
@@ -139,8 +139,9 @@ fn a_replayed_copy_has_the_lifetime_of_its_value() {
         let (epoch, b, routes) = (twin.model.epoch, twin.model.b, twin.model.route_revision);
         let message = expiring(&twin, 1, &[], 10);
         assert!(twin.apply(&message).committed_now());
-        let replay = replay(epoch, 2, b, routes, 1000, Qos::AtLeastOnce, &[b"#"]);
-        assert!(twin.apply(&timed(replay, at(1))).committed_now());
+        let replay = replay(epoch, 2, b, routes, Qos::AtLeastOnce, &[b"#"]);
+        assert!(twin.apply(&replay).committed_now());
+        twin.serve_at(b, (4, 1000), at(1));
         assert_eq!(twin.state().obligations.len(), 1);
         let mut twin = twin.reopen();
         assert_eq!(can_expire(&twin), 2);

@@ -10,10 +10,10 @@ const A: &[u8] = b"p1/a";
 const B: &[u8] = b"p1/b";
 const ALL: &[u8] = b"p1/#";
 
-/// A SUBSCRIBE copies what is retained into rows. Some commits have gone before.
+/// A replay gives what is retained at its own QoS. Some commits have gone before.
 fn copies(room: u64) -> Flow {
     let mut flow = readers(room);
-    flow.in_rows = true;
+    (flow.in_pages, flow.at_their_qos) = (true, true);
     flow.applied(Input::MessageClock {
         now: MessageTime { logical: 1 },
     });
@@ -34,6 +34,21 @@ fn subscribes(flow: &mut Flow, filter: &[u8]) {
     flow.packets += 1;
     assert!(flow.offer(subscribe(11, flow.packets, filter), None));
     flow.commit();
+}
+
+/// The replays under way end: their pages are asked for and served.
+fn pages_end(flow: &mut Flow) {
+    pages_end_until(flow, 0);
+}
+
+/// They end but the last `left`.
+fn pages_end_until(flow: &mut Flow, left: usize) {
+    while flow.replays.len() > left {
+        flow.read();
+        let (_, command) = flow.lane.front().expect("a page is asked for");
+        assert!(matches!(command.recipe.get(), Recipe::ReplayPage(_)));
+        flow.commit();
+    }
 }
 
 /// All that the reader was given, in its order, once nothing is left to do.
@@ -68,8 +83,9 @@ fn overlapping_subscribes_with_qos0_retain_between_them_keep_order() {
     retains(&mut flow, Qos::AtMostOnce, A, b"new");
     subscribes(&mut flow, ALL);
     live(&mut flow, A, b"after");
-    // The first "new" is the message itself, at QoS 0.
-    let all = ["new", "old", "between", "new", "after"];
+    // The last "new" is the message itself, at QoS 0: it waits for the end of
+    // the replays, and stands in no order with what is above QoS 0.
+    let all = ["old", "between", "new", "after", "new"];
     assert_eq!(sent(&mut flow), all);
 }
 
@@ -94,20 +110,23 @@ fn qos0_retained_replay_raises_live_mark_for_following_qos1_live_copies() {
     assert_eq!(sent(&mut flow), ["copy", "live"]);
 }
 
-/// One page shows the copies of both SUBSCRIBEs. Those of the second one stay in
-/// the store until what is held before them has gone.
+/// The copies of the second SUBSCRIBE are stored before the last one of the first
+/// has left. They stay in the store until what is held before them has gone.
 #[test]
 fn ready_held_live_copies_flush_before_consuming_later_subscribe_row() {
     let mut flow = copies(ROOM);
     retains(&mut flow, Qos::AtLeastOnce, A, b"a");
     retains(&mut flow, Qos::AtLeastOnce, B, b"b");
-    subscribes(&mut flow, A);
+    subscribes(&mut flow, ALL);
     live(&mut flow, A, b"between");
     subscribes(&mut flow, ALL);
-    flow.read();
-    assert_eq!(flow.rows.len(), 3);
-    assert_eq!(flow.lane.len(), 1);
-    assert_eq!(sent(&mut flow), ["a", "between", "a", "b"]);
+    while !flow.replays.is_empty() {
+        flow.read();
+        flow.commit();
+    }
+    let stored: Vec<_> = flow.rows.iter().map(|row| row.order_rev).collect();
+    assert!(stored.first() < stored.last(), "both at once: {stored:?}");
+    assert_eq!(sent(&mut flow), ["a", "b", "between", "a", "b"]);
 }
 
 /// What is held fills the memory of the lines, and the copy that it waits for
@@ -131,11 +150,11 @@ fn held_live_waits_behind_open_replay_stream_frontier_and_flushes_earlier_rev() 
     retains(&mut flow, Qos::AtLeastOnce, A, b"a");
     subscribes(&mut flow, A);
     live(&mut flow, A, b"between");
-    flow.in_pages = true;
     retains(&mut flow, Qos::AtLeastOnce, B, b"b");
     subscribes(&mut flow, ALL);
     live(&mut flow, A, b"after");
-    // The store consumes the first copy, and serves no page of the replay.
+    // The store ends the first replay, and serves no page of the second one.
+    pages_end_until(&mut flow, 1);
     let mut pages = VecDeque::new();
     while {
         flow.read();
@@ -172,8 +191,9 @@ fn partial_work_page_does_not_flush_live_before_second_row_at_same_order_rev() {
     flow.longest_page = 1;
     retains(&mut flow, Qos::AtLeastOnce, A, b"a");
     retains(&mut flow, Qos::AtLeastOnce, B, b"b");
-    flow.late_pages = Some(VecDeque::new());
     subscribes(&mut flow, ALL);
+    pages_end(&mut flow);
+    flow.late_pages = Some(VecDeque::new());
     live(&mut flow, A, b"live");
     flow.read();
     pages_come(&mut flow, 1);
@@ -193,6 +213,7 @@ fn work_page_started_before_subscribe_cannot_release_held_live() {
     retains(&mut flow, Qos::AtLeastOnce, A, b"a");
     retains(&mut flow, Qos::AtLeastOnce, B, b"b");
     subscribes(&mut flow, A);
+    pages_end(&mut flow);
     flow.late_pages = Some(VecDeque::new());
     flow.read();
     subscribes(&mut flow, ALL);
@@ -214,6 +235,7 @@ fn expired_retained_row_precondition_failed_releases_held_live() {
     let mut flow = copies(ROOM);
     retains(&mut flow, Qos::AtLeastOnce, A, b"copy");
     subscribes(&mut flow, A);
+    pages_end(&mut flow);
     live(&mut flow, A, b"live");
     flow.read();
     flow.rows.clear();
@@ -246,7 +268,7 @@ fn what_is_held_gives_its_memory_back() {
         flow.world.owner.set_memory_lines(ROOM);
         memory::settles(&mut flow, 11, 8, longest);
         in_memory(&mut flow, 2, 11);
-        flow.in_rows = true;
+        (flow.in_pages, flow.at_their_qos) = (true, true);
         flow.applied(Input::MessageClock {
             now: MessageTime { logical: 1 },
         });

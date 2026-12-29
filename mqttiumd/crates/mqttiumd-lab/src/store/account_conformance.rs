@@ -7,13 +7,17 @@
 //! message is refused for want of room exactly when what the state before it
 //! holds, without what the command itself releases, leaves none. A retained
 //! one at QoS 0 is not refused then: it loses its copies, or its value too.
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
 use super::conformance::{
     INCARNATION, TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for,
     fixture_limits, message_bytes, open, operation_id, publication_id,
 };
 use super::durable::*;
 use super::ownership_conformance::{DenyTopic, claim_of, open_command, opened, purge_all};
-use super::retained_conformance::{admitted, expiry};
+use super::replay_conformance::assert_same_after_a_restart;
+use super::retained_conformance::{admitted, expiry, subscribe};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -29,6 +33,7 @@ use mqttiumd_contract::message_expiry::MessageExpiry;
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::{PublishProperties, UserProperties};
+use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
@@ -64,8 +69,8 @@ pub enum Holder<'a> {
 /// `gone` names.
 #[must_use]
 pub fn taken(state: &DurableState, gone: &dyn Fn(Holder<'_>) -> bool) -> Taken {
-    let mut holders = std::collections::BTreeMap::<PayloadId, u64>::new();
-    let mut publications = std::collections::BTreeSet::new();
+    let mut holders = BTreeMap::<PayloadId, u64>::new();
+    let mut publications = BTreeSet::new();
     let length = |id: &PayloadId| state.payloads[id].bytes.len() as u64;
     let described = |id: &PublicationId| {
         let publication = &state.publications[id];
@@ -196,6 +201,8 @@ pub struct Met {
     /// which nothing was kept.
     pub without_its_copies: u32,
     pub discarded: u32,
+    /// Pages served while the store kept values that their topics had.
+    pub pages_with_values_kept: u32,
     pub restarts: u32,
 }
 
@@ -203,7 +210,7 @@ struct Run<'a, S> {
     w: World<S>,
     random: Random,
     sequence: u64,
-    /// The publications of a replay take a range of identities each.
+    /// The publications of a page take a range of identities each.
     replays: u64,
     seconds: u64,
     limits: Limits,
@@ -639,44 +646,77 @@ impl<S: DurableStore> Run<'_, S> {
         )
     }
 
-    /// A subscription that has every retained message sent again.
+    /// The page of a subscription that has every retained message sent again:
+    /// one refused before, or that is made now.
     fn replay(&mut self, before: &DurableState) {
         let session = [self.w.b, self.w.c][self.random.below(2)];
-        let first = self.replays;
-        self.replays += mqttiumd_contract::retained::MAX_REPLAYS as u64;
+        let replay = |state: &DurableState| {
+            let mut replays = state.replay_streams.keys();
+            replays.find(|(of, ..)| *of == session).copied()
+        };
+        let subscribed;
+        let before = if replay(before).is_some() {
+            before
+        } else {
+            let filter: (&[u8], _, _) = (b"r/#", Qos::AtLeastOnce, 0);
+            let command = subscribe(&self.w, self.sequence, session, &[filter]);
+            self.ends(before, &command);
+            subscribed = self.next();
+            &subscribed
+        };
+        let Some((_, cutoff, change)) = replay(before) else {
+            return;
+        };
+        // The store lets the oldest of them go first: another step tells.
+        if before.accounts.too_many_kept(&before.limits) {
+            return;
+        }
         let now = expiry::at(self.seconds);
-        let command = expiry::timed(
-            super::retained_conformance::subscribe(
-                &self.w,
-                self.sequence,
-                session,
-                first,
-                &[(b"r/#", Qos::AtLeastOnce, 0)],
-            ),
-            now,
-        );
+        let first = self.replays;
+        self.replays += u64::from(PAGE_SIZE);
+        let command = frozen(Recipe::ReplayPage(ReplayPage {
+            operation: operation_id(self.w.epoch, self.sequence),
+            session,
+            session_revision: before.sessions[&session].revision,
+            cutoff,
+            change,
+            first_publication: publication_id(self.w.epoch, first),
+            limit: PAGE_SIZE,
+            observed: now,
+        }));
         // Each on the payload it shares, with a topic and properties of its
-        // own.
-        let served = before
-            .retained
-            .values()
-            .map(|value| &before.publications[&value.publication])
-            .filter(|publication| {
-                publication
-                    .expiry
-                    .is_none_or(|expiry| expiry.deadline() > now.logical)
+        // own; on one more if nothing but this replay has it.
+        let present = before.retained.values();
+        let present = present.filter(|value| value.stored_rev <= cutoff);
+        let past = (before.kept.iter())
+            .filter(|(end, row)| row.value.stored_rev <= cutoff && cutoff < **end)
+            .map(|(_, row)| &row.value);
+        let copied: BTreeSet<_> = (before.obligations.keys())
+            .map(|copy| before.publications[&copy.publication].payload)
+            .collect();
+        let shared = present.map(|value| (value, true));
+        let served = shared.chain(past.map(|value| (value, false)));
+        let served = served
+            .map(|(value, held)| (&before.publications[&value.publication], held))
+            .filter(|(publication, _)| {
+                (publication.expiry).is_none_or(|expiry| expiry.deadline() > now.logical)
             })
-            .map(|publication| {
-                RECIPIENT_BYTES
-                    + publication.topic.len() as u64
-                    + encoded(publication.properties.as_deref())
+            .map(|(publication, held)| {
+                let own = if held || copied.contains(&publication.payload) {
+                    RECIPIENT_BYTES
+                } else {
+                    MESSAGE_BYTES + before.payloads[&publication.payload].bytes.len() as u64
+                };
+                own + publication.topic.len() as u64 + encoded(publication.properties.as_deref())
             });
         let adds = Taken {
             messages: served.clone().sum(),
             recipients: served.count() as u64,
             ..Taken::default()
         };
-        self.apply(before, &command, NOBODY, &adds, false);
+        let kept = u32::from(!before.kept.is_empty());
+        let served = self.apply(before, &command, NOBODY, &adds, false);
+        self.met.pages_with_values_kept += u32::from(served) * kept;
     }
 
     /// A delivery goes one step on: claimed, finished, or consumed.
@@ -930,11 +970,7 @@ impl<S: DurableStore> Run<'_, S> {
         let store = (self.reopen)(self.w.store);
         self.w.store = store;
         let after = self.state();
-        assert_eq!(
-            after.accounts, before.accounts,
-            "a restart moved the account"
-        );
-        assert_eq!(after.payloads, before.payloads);
+        assert_same_after_a_restart(before, &after);
         self.w.epoch = open(&mut self.w.store);
         self.clock();
         self.met.restarts += 1;
@@ -1178,12 +1214,24 @@ pub fn all<S: DurableStore>(
     steps: usize,
 ) {
     for seed in 1..=2 {
-        let (state, answers, met) = a_history(make, reopen, seed, steps);
-        let (expected, others, _) = a_history(&MemoryStore::create, &|store| store, seed, steps);
+        // After a restart a store may have more of the values kept for the
+        // replays: the other one goes on from the same state.
+        let restarts = RefCell::new(VecDeque::new());
+        let reopened = |store| {
+            let store = reopen(store);
+            restarts.borrow_mut().push_back(store.snapshot().unwrap());
+            store
+        };
+        let (state, answers, met) = a_history(make, &reopened, seed, steps);
+        let same = |_| {
+            let state = restarts.borrow_mut().pop_front();
+            MemoryStore::reopen(state.expect("the same restarts"))
+        };
+        let (expected, others, _) = a_history(&MemoryStore::create, &same, seed, steps);
         for (number, (answer, other)) in answers.iter().zip(&others).enumerate() {
             assert_eq!(answer, other, "seed {seed}, command {number}");
         }
-        assert_eq!(state, expected, "seed {seed}");
+        assert_eq!(settled(&state), settled(&expected), "seed {seed}");
         for (what, times) in [
             ("commits", met.committed),
             ("refusals for the messages", met.refused_for_the_messages),

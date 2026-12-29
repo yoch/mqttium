@@ -92,11 +92,12 @@ fn a_retained_value_is_not_taken_for_the_one_before_it() {
         for command in [
             value(&twin, 1, b"old"),
             value(&twin, 2, b"new"),
-            replay(epoch, 10, c, routes, 100_000, qos, &[TOPIC]),
+            replay(epoch, 10, c, routes, qos, &[TOPIC]),
             twin.model.release(11, 2, 1),
         ] {
             assert!(twin.apply(&command).committed_now());
         }
+        twin.serve(c, 14, 100_000);
         let mut twin = twin.reopen();
         assert_eq!(contents(&mut twin, c), [b"new"]);
         assert_eq!(twin.state().payloads.len(), 1);
@@ -266,30 +267,27 @@ fn the_copies_of_several_replays_share_one_content() {
         let first = kept(&qos1(&world.admission(1, 2, b"value", &[])), None);
         assert!(twin.apply(&first).committed_now());
         let copy = |n: usize| delivery(epoch, 100_000 * (n as u64 + 1), 0);
+        // The page of the replay `n`, which is open.
         let served = |twin: &Twin, n: usize| {
-            let (routes, first) = (twin.state().route_revision, copy(n).publication);
-            let first = first.sequence().get();
-            replay(
-                epoch,
-                10 + n as u64,
-                sessions[n],
-                routes,
-                first,
-                qos,
-                &[b"#"],
-            )
+            let numbers = (15 + n as u64, copy(n).publication.sequence().get());
+            let mut pages = pages(&twin.state(), epoch, sessions[n], numbers, at(0));
+            assert_eq!(pages.len(), 1);
+            pages.remove(0)
         };
+        for (n, session) in sessions.into_iter().enumerate() {
+            let routes = twin.state().route_revision;
+            let subscribed = replay(epoch, 10 + n as u64, session, routes, qos, &[b"#"]);
+            assert!(twin.apply(&subscribed).committed_now());
+        }
         let claimed = |n: usize| claim(epoch, 20 + n as u64, copy(n), sessions[n], 1);
         let ended = |n: usize| {
             let claimed_as = 20 + n as u64;
             finish(epoch, 30 + n as u64, copy(n), sessions[n], 1, claimed_as)
         };
         for n in 0..2 {
-            let replay = served(&twin, n);
-            assert_eq!(
-                committed_now(&twin.compare(&[replay, claimed(n)])),
-                [true; 2]
-            );
+            let page = served(&twin, n);
+            let group = [page, claimed(n)];
+            assert_eq!(committed_now(&twin.compare(&group)), [true; 2]);
         }
         // Between two ends, one more replay takes the content.
         let group = [ended(0), served(&twin, 2), ended(1)];

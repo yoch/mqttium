@@ -69,7 +69,6 @@ fn names(effects: &[Effect]) -> u64 {
     let updates = effects.iter().filter_map(|effect| match effect {
         Effect::Persist { command } => match command.recipe.get() {
             Recipe::UpdateSubscriptions(update) => Some(update),
-            Recipe::ReplaySubscriptions(replay) => Some(&replay.update),
             _ => None,
         },
         _ => None,
@@ -87,9 +86,7 @@ fn kept(client: u64, number: u64) -> StoreOutcome {
     StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
         session: SessionId::new(client),
         route_revision: Revision::new(number),
-        replayed: 0,
-        replayed_qos0: 0,
-        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+        replays: None,
     })
 }
 

@@ -9,13 +9,15 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{
     GrantedSubscriptionChange, SubscriptionChange, SubscriptionOptions,
 };
-use mqttiumd_contract::retained::{ReplaySubscriptions, RetainMask, RetainedPublication};
+use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
+use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
 use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
 use mqttiumd_contract::will::WillSpec;
 use mqttiumd_lab::store::conformance::{
     TOPIC, World, altered, fixture_limits, operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
+use mqttiumd_lab::store::retained_conformance::expiry::at;
 use mqttiumd_store_api::{Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares};
 
 pub fn limits() -> Limits {
@@ -103,6 +105,35 @@ pub fn two_messages() -> DurableState {
 
 /// A retained message, and its replay to a session that subscribed after it.
 pub fn replayed() -> DurableState {
+    let (mut world, cutoff) = subscribed_to_retained();
+    let page = command(Recipe::ReplayPage(ReplayPage {
+        operation: operation_id(world.epoch, 3),
+        session: world.b,
+        session_revision: Revision::new(1),
+        cutoff,
+        change: 0,
+        first_publication: publication_id(world.epoch, 1000),
+        limit: PAGE_SIZE,
+        observed: at(0),
+    }));
+    assert!(world.store.apply(&page).committed_now());
+    state(&world)
+}
+
+/// A replay that has not begun, and the message it owes, which another has
+/// replaced.
+pub fn owed() -> DurableState {
+    let (mut world, _) = subscribed_to_retained();
+    world.route_revision = state(&world).route_revision;
+    let newer = kept(&world.admission(3, 2, b"newer", &[]), 1);
+    assert!(world.store.apply(&newer).committed_now());
+    let state = state(&world);
+    assert_eq!((state.replay_streams.len(), state.kept.len()), (1, 1));
+    state
+}
+
+/// A message is retained, then a session subscribes, at the revision given.
+fn subscribed_to_retained() -> (World<MemoryStore>, Revision) {
     let mut world = world();
     let retained = kept(&world.admission(1, 1, b"frozen", &[]), 1);
     assert!(world.store.apply(&retained).committed_now());
@@ -111,18 +142,16 @@ pub fn replayed() -> DurableState {
         granted: Some(Qos::AtMostOnce),
         options: SubscriptionOptions::DEFAULT,
     };
-    let subscribe = command(Recipe::ReplaySubscriptions(ReplaySubscriptions {
-        update: UpdateSubscriptions {
-            operation: operation_id(world.epoch, 2),
-            session: world.b,
-            session_revision: Revision::new(1),
-            route_revision: world.route_revision,
-            changes: BoundedVec::from_slice(&[change], 8).expect("one change"),
-        },
-        first_publication: publication_id(world.epoch, 1000),
+    let subscribe = command(Recipe::UpdateSubscriptions(UpdateSubscriptions {
+        operation: operation_id(world.epoch, 2),
+        session: world.b,
+        session_revision: Revision::new(1),
+        route_revision: world.route_revision,
+        changes: BoundedVec::from_slice(&[change], 8).expect("one change"),
     }));
     assert!(world.store.apply(&subscribe).committed_now());
-    state(&world)
+    let cutoff = Revision::new(state(&world).revision);
+    (world, cutoff)
 }
 
 /// The receipt of a change of subscriptions, whose facts have a code of their

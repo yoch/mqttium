@@ -182,11 +182,8 @@ fn producer_frame(effect: &Effect) -> Option<(u16, &OutboundFrame)> {
 /// The commit facts of a control request of the producer: the session's
 /// subscriptions changed at the route revision after the one it read.
 fn control_facts(recipe: &Recipe) -> Option<CommitFacts> {
-    let update = match recipe {
-        Recipe::UpdateSubscriptions(update) => update,
-        Recipe::ReplaySubscriptions(replay) => &replay.update,
-        Recipe::TimedReplaySubscriptions(timed) => &timed.replay.update,
-        _ => return None,
+    let Recipe::UpdateSubscriptions(update) = recipe else {
+        return None;
     };
     (update.session == PRODUCER).then(|| CommitFacts::SubscriptionsChanged {
         session: update.session,
@@ -194,9 +191,7 @@ fn control_facts(recipe: &Recipe) -> Option<CommitFacts> {
             .route_revision
             .checked_next()
             .expect("a route revision far from exhaustion"),
-        replayed: 0,
-        replayed_qos0: 0,
-        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+        replays: None,
     })
 }
 

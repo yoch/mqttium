@@ -10,7 +10,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 
 use mqttiumd_contract::ids::{
-    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
+    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_store_api::{PublicationRecord, ReadBudget, ReadError};
@@ -41,7 +41,10 @@ pub enum StaleRow<'a> {
     Retained(&'a [u8]),
     Obligation(DeliveryId),
     Claim(DeliveryId),
-    ReplayStream(SessionId, &'a [u8]),
+    /// By its session, its cut-off and its change of the subscriptions.
+    ReplayStream(SessionId, Revision, u8),
+    /// By the revision that ended it.
+    Kept(Revision),
     Inbound(SessionId, InboundPacketId),
 }
 
@@ -363,8 +366,10 @@ fn delete_stale(tx: &Connection, state: &impl ChangedRows) -> Written {
     let mut obligations =
         tx.prepare("DELETE FROM obligations WHERE publication = ?1 AND idx = ?2")?;
     let mut outbound = tx.prepare("DELETE FROM outbound WHERE publication = ?1 AND idx = ?2")?;
-    let mut streams =
-        tx.prepare("DELETE FROM replay_streams WHERE session = ?1 AND filter = ?2")?;
+    let mut streams = tx.prepare(
+        "DELETE FROM replay_streams WHERE session = ?1 AND cutoff_rev = ?2 AND change = ?3",
+    )?;
+    let mut kept = tx.prepare("DELETE FROM kept WHERE ended_rev = ?1")?;
     let mut inbound = tx.prepare("DELETE FROM inbound WHERE session = ?1 AND packet_id = ?2")?;
     state.stale(|row| {
         match row {
@@ -384,9 +389,12 @@ fn delete_stale(tx: &Connection, state: &impl ChangedRows) -> Written {
                 let publication = id.publication.to_be_bytes();
                 outbound.execute(params![publication.as_slice(), i64::from(id.index)])
             }
-            StaleRow::ReplayStream(session, filter) => {
-                streams.execute(params![session.to_be_bytes().as_slice(), filter])
+            StaleRow::ReplayStream(session, cutoff, change) => {
+                let (session, cutoff) = (session.to_be_bytes(), cutoff.to_be_bytes());
+                let change = i64::from(change);
+                streams.execute(params![session.as_slice(), cutoff.as_slice(), change])
             }
+            StaleRow::Kept(end) => kept.execute([end.to_be_bytes().as_slice()]),
             StaleRow::Inbound(session, packet) => {
                 let packet = i64::from(packet.get());
                 inbound.execute(params![session.to_be_bytes().as_slice(), packet])

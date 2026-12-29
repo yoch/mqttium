@@ -2015,7 +2015,7 @@ fn product_subscribe() -> Input {
     }
 }
 #[test]
-fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmation() {
+fn a_subscribe_reserves_no_publication() {
     use crate::contract::receipts::{RECEIPT_COLLECTION_TRIGGER, ReceiptCollectionReply};
     let collected = RECEIPT_COLLECTION_TRIGGER as u64;
     let mut owner = world();
@@ -2041,6 +2041,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
             },
         },
     );
+    let first = owner.counters.publication.unwrap();
     let effects = apply(&mut owner, product_subscribe());
     let (effect, command) = effects
         .iter()
@@ -2049,15 +2050,11 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
             _ => None,
         })
         .unwrap();
-    let Recipe::ReplaySubscriptions(value) = command.recipe.get() else {
-        panic!("product_subscription_did_not_reserve_replay");
-    };
-    let first = value.first_publication.sequence().get();
-    assert_eq!(
-        owner.counters.publication.unwrap().get(),
-        first + crate::contract::retained::MAX_REPLAYS as u64,
-        "replay_range_not_burned_before_submission"
-    );
+    assert!(matches!(
+        command.recipe.get(),
+        Recipe::UpdateSubscriptions(_)
+    ));
+    assert_eq!(owner.counters.publication, Some(first));
     let operation = command.recipe.operation();
     apply(
         &mut owner,
@@ -2077,15 +2074,12 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                    replays: None,
                 },
             )),
         },
     );
     assert_eq!(owner.routes.len(), 1);
-    // Result consumption is separate from the replay obligations' lifetime.
     let status = owner.receipt_status().unwrap();
     assert_eq!((status.1, status.2), (1, 0));
     for revision in 2..=collected {
@@ -2106,9 +2100,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
                     CommitFacts::SubscriptionsChanged {
                         session: TARGET,
                         route_revision: Revision::new(revision),
-                        replayed: 0,
-                        replayed_qos0: 0,
-                        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                        replays: None,
                     },
                 )),
             },
@@ -2122,13 +2114,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
             _ => None,
         })
         .unwrap();
-    assert_eq!(
-        closure.publication_through.get(),
-        first + collected * crate::contract::retained::MAX_REPLAYS as u64 - 1,
-        "receipt_closure_lost_burned_replay_suffix"
-    );
-    // The issue record itself proves the entire range belongs to this op;
-    // a later mutation starts after it, never in an unused replay suffix.
+    assert_eq!(closure.publication_through.get(), first.get() - 1);
     let later = apply(&mut owner, retained_zero(2));
     let Recipe::RetainedQos0(next) = later
         .iter()
@@ -2140,25 +2126,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
     else {
         panic!("retained QoS0")
     };
-    assert_eq!(
-        next.publication.sequence().get(),
-        first + collected * crate::contract::retained::MAX_REPLAYS as u64
-    );
-}
-#[test]
-fn replay_range_exhaustion_refuses_before_any_counter_projection_or_effect_mutation() {
-    let mut owner = world();
-    owner.lifecycle_enabled = true;
-    owner.counters.publication = Some(PublicationSeq::new(u64::MAX - 254));
-    let before = owner.counters;
-    let result = owner.step_checked(product_subscribe(), TURN);
-    assert!(
-        matches!(result, StepOutcome::Exhausted { .. }),
-        "replay_reservation_wrapped_or_submitted_a_partial_range"
-    );
-    assert_eq!(owner.counters, before);
-    assert!(owner.pubsub.changes.is_empty() && owner.routes.is_empty());
-    assert!(drain(&mut owner).is_empty());
+    assert_eq!(next.publication.sequence(), first);
 }
 #[test]
 fn loaded_retained_delivery_flags_survive_claim_and_consume_knowledge() {
@@ -3169,61 +3137,6 @@ fn message_expiry_queued_work_never_claims_consumes_or_emits() {
         );
         assert!(owner.pubsub.deliveries.is_empty(), "expired_cache_pinned");
     }
-}
-
-#[test]
-fn message_expiry_every_clocked_product_subscription_freezes_the_observation_and_range() {
-    let mut owner = world();
-    // The product clock, rather than a particular session entry point,
-    // selects the time-aware recipe for every product SUBSCRIBE.
-    message_clock(&mut owner, 10);
-    let first = owner.counters.publication.unwrap();
-    let (effect, command) = message_command(apply(&mut owner, product_subscribe()));
-    let Recipe::TimedReplaySubscriptions(timed) = command.recipe.get() else {
-        panic!("product_subscribe_omitted_message_time");
-    };
-    assert_eq!(timed.observed, message_time(10));
-    assert_eq!(timed.replay.first_publication.sequence(), first);
-    assert_eq!(
-        owner.counters.publication.unwrap().get(),
-        first.get() + crate::contract::retained::MAX_REPLAYS as u64
-    );
-    let operation = command.recipe.operation();
-    message_clock(&mut owner, 11);
-    apply(
-        &mut owner,
-        Input::StoreResult {
-            effect,
-            operation,
-            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
-        },
-    );
-    let deadline = owner
-        .pubsub
-        .changes
-        .iter()
-        .next()
-        .unwrap()
-        .in_flight
-        .deadline()
-        .expect("armed");
-    let resolutions = apply(
-        &mut owner,
-        Input::Deadline {
-            token: deadline,
-            now: crate::contract::ids::LogicalTime::new(50),
-        },
-    );
-    assert!(
-        resolutions.iter().any(
-            |(_, e)| matches!(e, Effect::ResolveAndFence { operation: op } if *op == operation)
-        )
-    );
-    assert_eq!(
-        timed.observed,
-        message_time(10),
-        "replay_refreshed_expiry_origin"
-    );
 }
 
 /// A client may answer before the broker has noted its own write. Its answer
@@ -4732,7 +4645,7 @@ fn message_expiry_recovered_claim_is_sent_again_past_its_lifetime() {
 }
 
 #[test]
-fn message_expiry_receipt_frontier_tracks_tag13_payload_and_tag14_complete_replay_range() {
+fn the_receipt_of_a_page_closes_all_the_identities_it_reserved() {
     let mut owner = world();
     owner.lifecycle_enabled = true;
     message_register_receipts(&mut owner);
@@ -4760,29 +4673,14 @@ fn message_expiry_receipt_frontier_tracks_tag13_payload_and_tag14_complete_repla
             })),
         },
     );
-    let (effect, replay) = message_command(apply(&mut owner, product_subscribe()));
-    let Recipe::TimedReplaySubscriptions(timed) = replay.recipe.get() else {
-        panic!("timed replay");
-    };
-    let last = timed.replay.first_publication.sequence().get()
-        + crate::contract::retained::MAX_REPLAYS as u64
-        - 1;
-    apply(
+    replays::change(
         &mut owner,
-        Input::StoreResult {
-            effect,
-            operation: replay.recipe.operation(),
-            reply: StoreReply::Outcome(StoreOutcome::Committed(
-                CommitFacts::SubscriptionsChanged {
-                    session: TARGET,
-                    route_revision: Revision::new(1),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
-                },
-            )),
-        },
+        replays::subscribe(&[(b"retained/#", 0)]),
+        Some(5),
     );
+    let page = replays::asks(&mut owner, Some(5)).expect("a page");
+    let last = page.page().first_publication.sequence().get() + u64::from(page.page().limit) - 1;
+    page.answered(&mut owner, replays::served(1, true));
     owner.receipts.test_request_sweep();
     let effects = apply(&mut owner, Input::MaintainReceipts);
     let closure = effects
@@ -4792,16 +4690,9 @@ fn message_expiry_receipt_frontier_tracks_tag13_payload_and_tag14_complete_repla
             _ => None,
         })
         .unwrap();
-    assert_eq!(closure.through, replay.recipe.operation().sequence());
-    assert_eq!(
-        closure.publication_through.get(),
-        last,
-        "tag14_receipt_lost_unused_replay_suffix"
-    );
-    assert_eq!(
-        closure.payload_through, payload,
-        "tag13_receipt_lost_payload_identity"
-    );
+    assert_eq!(closure.through, page.page().operation.sequence());
+    assert_eq!(closure.publication_through.get(), last);
+    assert_eq!(closure.payload_through, payload);
 }
 
 #[test]
@@ -5525,9 +5416,7 @@ fn inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire() {
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                    replays: None,
                 },
             )),
         },
@@ -5865,9 +5754,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
                         CommitFacts::SubscriptionsChanged {
                             session: sess,
                             route_revision: Revision::new(rev),
-                            replayed: 0,
-                            replayed_qos0: 0,
-                            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                            replays: None,
                         },
                     )),
                 },
@@ -6100,9 +5987,7 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                    replays: None,
                 },
             )),
         },
@@ -6367,9 +6252,7 @@ fn a_reader_at_qos0(mut owner: Owner) -> (Owner, ConnectionGeneration) {
                 CommitFacts::SubscriptionsChanged {
                     session: sub_session,
                     route_revision: Revision::new(1),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                    replays: None,
                 },
             )),
         },
@@ -7280,9 +7163,7 @@ fn a_late_commit_marks_no_retired_session() {
                 CommitFacts::SubscriptionsChanged {
                     session: other,
                     route_revision: Revision::new(1),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+                    replays: None,
                 },
             )),
         },

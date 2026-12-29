@@ -10,7 +10,6 @@ use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenR
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::durable::MemoryStore;
@@ -46,8 +45,7 @@ fn log_reopened(
     let last = RefCell::new(None);
     let make = |i, l| {
         let path = dir.join(format!("{}.sqlite", NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut store = LogStore::open_or_create(&path, i, l, None, false).unwrap();
-        store.set_inline_replays(InlineBounds::FORMAT);
+        let store = LogStore::open_or_create(&path, i, l, None, false).unwrap();
         *last.borrow_mut() = Some((path, i, l));
         store
     };
@@ -60,21 +58,20 @@ fn log_reopened(
             drop(store);
             let last = last.borrow();
             let (path, i, l) = last.as_ref().unwrap();
-            let mut store = LogStore::open_or_create(path, *i, *l, None, true).unwrap();
-            store.set_inline_replays(InlineBounds::FORMAT);
-            store
+            LogStore::open_or_create(path, *i, *l, None, true).unwrap()
         });
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The store of what `store` holds.
+fn again(store: VolatileStore) -> VolatileStore {
+    VolatileStore::reopen(store.snapshot().expect("the state is read"))
+}
+
 #[test]
 fn replay_order_volatile() {
-    replay_conformance::replay_order(&paged, &|store| {
-        let mut store = VolatileStore::reopen(store.snapshot().unwrap());
-        store.set_inline_replays(InlineBounds::FORMAT);
-        store
-    });
+    replay_conformance::replay_order(&VolatileStore::create, &again);
 }
 #[test]
 fn replay_order_log() {
@@ -82,9 +79,7 @@ fn replay_order_log() {
 }
 #[test]
 fn consume_above_qos0_volatile() {
-    retained_conformance::consume_above_qos0(&paged, &|store| {
-        VolatileStore::reopen(store.snapshot().unwrap())
-    });
+    retained_conformance::consume_above_qos0(&VolatileStore::create, &again);
 }
 #[test]
 fn consume_above_qos0_log() {
@@ -109,7 +104,7 @@ fn volatile_passes_full_retained_conformance_suite() {
 fn a_qos0_message_loses_its_copies_then_its_value() {
     retained_conformance::a_qos0_message_loses_its_copies_then_its_value(
         &VolatileStore::create,
-        &|store| VolatileStore::reopen(store.snapshot().expect("the state is read")),
+        &again,
         &|store, commands| store.apply_group(commands).expect("a group"),
     );
 }
@@ -155,40 +150,28 @@ fn wide_publications_are_those_of_the_reference() {
     wide_conformance::a_wide_message_expires_in_slices(&open);
 }
 
-/// A store that serves large replays in pages.
-fn paged(incarnation: StoreIncarnation, limits: Limits) -> VolatileStore {
-    let mut store = VolatileStore::create(incarnation, limits);
-    store.set_inline_replays(InlineBounds::FORMAT);
-    store
-}
-
 #[test]
-fn volatile_serves_large_replays_in_pages() {
-    let reopen = |store: VolatileStore| {
-        let mut store = VolatileStore::reopen(store.snapshot().expect("the state is read"));
-        store.set_inline_replays(InlineBounds::FORMAT);
-        store
-    };
-    replay_conformance::a_large_replay_comes_in_pages(&paged, &reopen);
-    replay_conformance::a_store_replays_as_the_reference_does(&paged, &reopen);
-    replay_conformance::a_page_serves_the_replay_it_was_asked_for(&paged);
-    replay_conformance::a_page_is_for_the_first_replay_of_its_session(&paged);
-    replay_conformance::the_place_of_a_replay_is_counted(&paged);
-    replay_conformance::a_small_subscription_during_a_replay_comes_after_it(&paged);
-    replay_conformance::a_replay_asked_for_again_without_a_topic_ends(&paged);
-    replay_conformance::a_full_store_serves_one_message_at_a_time(&paged);
-    replay_conformance::a_page_follows_what_holds_when_it_is_served(&paged);
-    replay_conformance::the_end_of_a_session_ends_its_replays(&paged);
-    replay_conformance::a_recovery_lists_the_replays_under_way(&paged);
+fn volatile_replays_in_pages() {
+    let make = &VolatileStore::create;
+    replay_conformance::a_large_replay_comes_in_pages(make, &again);
+    replay_conformance::a_store_replays_as_the_reference_does(make, &again);
+    replay_conformance::a_replay_gives_what_was_retained_at_its_subscribe(make, &again);
+    replay_conformance::a_replay_gives_nothing_that_has_expired(make);
+    replay_conformance::the_values_kept_have_a_share(make);
+    replay_conformance::the_replays_have_a_limit(make);
+    replay_conformance::a_page_serves_the_replay_it_was_asked_for(make);
+    replay_conformance::a_page_is_for_the_first_replay_of_its_session(make);
+    replay_conformance::the_place_of_a_replay_is_counted(make);
+    replay_conformance::a_small_subscription_during_a_replay_comes_after_it(make);
+    replay_conformance::a_full_store_serves_one_message_at_a_time(make);
+    replay_conformance::a_page_follows_what_holds_when_it_is_served(make);
+    replay_conformance::the_end_of_a_session_ends_its_replays(make);
+    replay_conformance::a_recovery_lists_the_replays_under_way(make);
 }
 
 #[test]
 fn the_account_is_the_sum_of_the_messages() {
-    account_conformance::all(
-        &VolatileStore::create,
-        &|store| VolatileStore::reopen(store.snapshot().expect("the state is read")),
-        1_500,
-    );
+    account_conformance::all(&VolatileStore::create, &again, 1_500);
 }
 
 #[test]

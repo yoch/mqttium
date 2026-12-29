@@ -213,10 +213,8 @@ impl ReceiptClass {
             },
             Recipe::AnnotatedPublication(_)
             | Recipe::ExpiringPublication(_)
-            | Recipe::TimedReplaySubscriptions(_)
             | Recipe::RetainedPublication(_)
             | Recipe::RetainedQos0(_)
-            | Recipe::ReplaySubscriptions(_)
             | Recipe::AdmitPublication(_)
             | Recipe::ClaimedPublication(_)
             | Recipe::MultiClaimedPublication(_)

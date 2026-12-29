@@ -224,9 +224,7 @@ fn the_rest_of_a_page_that_waits_goes_on_where_it_was() {
     super::capacity_wake::commit(&mut owner, &change, |_| CommitFacts::SubscriptionsChanged {
         session: SessionId::new(1),
         route_revision: Revision::new(2),
-        replayed: 0,
-        replayed_qos0: 0,
-        replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+        replays: None,
     });
     assert_eq!(sent(&mut owner, &mut page).will(), stored[1].id);
     assert_eq!(sent(&mut owner, &mut page).will(), stored[2].id);

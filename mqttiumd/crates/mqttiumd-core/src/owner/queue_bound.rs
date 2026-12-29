@@ -209,8 +209,8 @@ impl Owner {
 
     /// What an applied store answer or sweep changes in the counts: a
     /// finished or expired delivery ends one obligation; the sweep ends
-    /// each QoS 1/2 copy it removed; a subscription's retained replay, or a
-    /// page of one, adds the QoS 1/2 copies it queued.
+    /// each QoS 1/2 copy it removed; a page of a replay adds the QoS 1/2
+    /// copies it queued.
     pub(super) fn queue_input_applied(&mut self, input: &Input) {
         // Without a bound the counts are never read (`queue_cap`), and the
         if self.queue.limit == 0 {
@@ -223,10 +223,7 @@ impl Owner {
             } => match *facts {
                 CommitFacts::DeliveryFinished { target, .. }
                 | CommitFacts::DeliveryExpired { target, .. } => self.release_queued(target, 1),
-                CommitFacts::SubscriptionsChanged {
-                    session, replayed, ..
-                }
-                | CommitFacts::ReplayPageServed {
+                CommitFacts::ReplayPageServed {
                     session, replayed, ..
                 } if replayed > 0 => {
                     if let Some(&index) = self.session_by_id.get(&session) {

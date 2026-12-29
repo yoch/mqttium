@@ -14,6 +14,7 @@ mod content;
 #[cfg(test)]
 mod filter_text;
 mod image;
+mod kept;
 pub mod log;
 mod messages;
 mod order;
@@ -58,7 +59,6 @@ use mqttiumd_contract::receipts::{
     RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection, ReceiptCollectionRefusal,
     ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{
@@ -71,9 +71,9 @@ use mqttiumd_store_api::{
     DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
     MAX_CLIENT_ID_BYTES, MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
     MessageExpirySweep, ObligationPhase, OpenReceipts, PublicationRecord, ReadBudget, ReadError,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
-    RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause,
-    WillPage, WorkPage, client_bytes, exceeds, publication_bytes, will_content,
+    RecoveryCursor, RecoveryPage, RecoveryRefused, ReplayStreamRecord, Resolved, RetainedRecord,
+    RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
+    UnknownCause, WillPage, WorkPage, client_bytes, exceeds, publication_bytes, will_content,
 };
 
 pub use content::Contents;
@@ -98,11 +98,12 @@ pub enum GroupRefused {
 pub const LOG_WRITE_POINTS_ENABLED: bool = cfg!(feature = "log-write-points");
 
 use changes::Noted;
+use kept::KeptValues;
 use messages::{
     Claims, Delivery, Message, Messages, Rest, SharedContent, SharedContents, Stage, contents,
 };
 use order::PublicationOrder;
-use replay::{Page, Replay, Served, Streams};
+use replay::{Page, StreamKey, Streams};
 use session_work::SessionObligations;
 use tables::{OriginOpTable, RouteTargets, SessionTable, VRecipe, VSession};
 use wills::Wills;
@@ -239,7 +240,9 @@ pub struct VolatileStore {
     pub(crate) hot_frontier: Option<(ReceiptOrigin, ReceiptClosure)>,
     /// By topic; each shares its text with the message it names.
     pub(crate) retained: Noted<RetainedTrie<RetainedRecord>, SharedBytes>,
-    pub(crate) streams: Noted<Streams, (SessionId, SharedBytes)>,
+    pub(crate) streams: Noted<Streams, StreamKey>,
+    /// The values before them that a replay still owes.
+    pub(crate) kept: Noted<KeptValues, Revision>,
     pub(crate) wills: Noted<Wills, OperationId>,
     pub(crate) messages: Noted<Messages, PublicationId>,
     pub(crate) shared: SharedContents,
@@ -284,9 +287,8 @@ pub struct VolatileStore {
     pub(crate) hot_max_payload_seq: u64,
     pub(crate) validated: bool,
     pub(crate) durability: Durability,
-    /// What a SUBSCRIBE serves itself of the retained messages it asks for;
-    /// never part of durable state.
-    inline_replays: InlineBounds,
+    /// How many kept values left for want of room; never part of durable state.
+    given_up: u64,
     /// The access policy the retained replay serves under, installed by
     /// `DurableStore::set_access_policy`; never part of durable state.
     pub(crate) access: ReplayAccess,
@@ -308,27 +310,23 @@ pub struct VolatileStore {
 type TakePublication<'a> =
     dyn FnMut(PublicationId, &PublicationRecord, Option<SharedContent>) -> Written + 'a;
 
-/// What was decided of a command before it runs: by the policy and the
-/// settings of this run (`ruling`), or by the frame that says how it ran
-/// (`apply_framed`).
+/// What was decided of a command before it runs: by the policy of this run
+/// (`ruling`), or by the frame that says how it ran (`apply_framed`).
 pub(crate) enum Ruling {
     /// Nothing the command does not say.
     AsIs,
     /// The fence of a purge refuses it.
     Fenced,
-    /// How the retained messages it asks for are served.
-    Subscribe(Step<Replay>),
     /// What the page serves.
     Page(Step<Page>),
 }
 
 impl Ruling {
     /// The retained messages it serves, if it serves any.
-    pub(crate) fn served(&self) -> Option<&Served> {
+    pub(crate) fn served(&self) -> &[PublicationId] {
         match self {
-            Self::Subscribe(Ok(Replay::AtOnce { served, .. })) => Some(served),
-            Self::Page(Ok(page)) => Some(&page.served),
-            _ => None,
+            Self::Page(Ok(page)) => &page.served,
+            _ => &[],
         }
     }
 }
@@ -512,6 +510,7 @@ impl VolatileStore {
             hot_frontier: None,
             retained: RetainedTrie::default().into(),
             streams: Streams::default().into(),
+            kept: KeptValues::default().into(),
             wills: Wills::default().into(),
             messages: Messages::new().into(),
             shared: SharedContents::new(),
@@ -538,7 +537,7 @@ impl VolatileStore {
             hot_max_payload_seq: 0,
             validated: true,
             durability: Durability::Available,
-            inline_replays: InlineBounds::default(),
+            given_up: 0,
             access: ReplayAccess::default(),
             owners: Owners::default(),
             purging: false,
@@ -667,6 +666,7 @@ impl VolatileStore {
                     bytes: Some(row.bytes.clone()),
                     length,
                     holders: row.references,
+                    kept: false,
                 };
                 contents.insert(id, content);
                 Ok(())
@@ -686,6 +686,7 @@ impl VolatileStore {
                         bytes: None,
                         length: u32::try_from(size.length).map_err(|_| OpenError::Corrupt)?,
                         holders: size.references,
+                        kept: false,
                     }),
                 };
                 take(id, row, content)
@@ -840,11 +841,40 @@ impl VolatileStore {
         }) {
             return Err(OpenError::Corrupt);
         }
+        let mut streams = Streams::default();
+        let mut old_values = KeptValues::default();
+        state.replay_streams(|session, cutoff, change, row| {
+            old_values.open(cutoff);
+            let filter = text_of(&routes, row.filter.as_slice());
+            let row = ReplayStreamRecord {
+                filter,
+                ..row.clone()
+            };
+            streams.insert((session, cutoff, change), row);
+            Ok(())
+        })?;
+        state.kept(|end, row| {
+            let message = messages.get(&row.value.publication);
+            let payload = message.and_then(|message| message.shared_payload(row.value.publication));
+            let content = payload.and_then(|payload| shared.get_mut(&payload));
+            let content = content.filter(|content| content.holders != 0 && !content.kept);
+            let content = content.ok_or(OpenError::Corrupt)?;
+            content.holders -= 1;
+            content.kept = true;
+            let topic = message.and_then(Message::topic);
+            let topic = topic
+                .filter(|topic| **topic == row.topic)
+                .unwrap_or(&row.topic);
+            old_values.keep(end, topic.clone(), row.value.clone());
+            Ok(())
+        })?;
         // No content is without a message, nor in two that do not share it.
         let (mut payloads, mut payload_bytes) = (0, 0);
         for (_, content) in contents(&messages, &shared, Walk::All) {
-            payloads += 1;
-            payload_bytes += u64::from(content.length);
+            if content.holders != 0 || !content.kept {
+                payloads += 1;
+                payload_bytes += u64::from(content.length);
+            }
         }
         if (payloads, payload_bytes) != (meta.accounts.payloads, meta.accounts.payload_bytes.get())
         {
@@ -874,11 +904,6 @@ impl VolatileStore {
         state.inbound(|session, packet, row| {
             *inbound_by_pub.get_or_insert_default(row.publication) += 1;
             inbound.insert((session, packet), *row);
-            Ok(())
-        })?;
-        let mut streams = Streams::default();
-        state.replay_streams(|session, filter, row| {
-            streams.insert(session, text_of(&routes, filter), row.clone());
             Ok(())
         })?;
         let mut receipt_frontiers = BTreeMap::new();
@@ -924,6 +949,7 @@ impl VolatileStore {
             hot_frontier,
             retained: retained.into(),
             streams: streams.into(),
+            kept: old_values.into(),
             wills: wills.into(),
             messages: messages.into(),
             shared,
@@ -950,7 +976,7 @@ impl VolatileStore {
             hot_max_payload_seq: 0,
             validated: false,
             durability: Durability::Available,
-            inline_replays: InlineBounds::default(),
+            given_up: 0,
             access: ReplayAccess::default(),
             owners: Owners::default(),
             purging: false,
@@ -958,7 +984,7 @@ impl VolatileStore {
             recovery_read: core::cell::Cell::new(0),
         };
         if kept == Contents::OnFile {
-            // The retained values are known only now.
+            // The retained values and the kept ones are known only now.
             let named = (store.messages.iter()).filter(|(_, row)| row.topic().is_some());
             let named: Vec<_> = named.map(|(id, _)| id).collect();
             for id in named {
@@ -1330,12 +1356,24 @@ impl VolatileStore {
         if message.count() != 0 || self.is_retained(id) {
             return;
         }
+        let kept = self.is_kept(id);
         if !self.inbound_by_pub.is_empty() && self.inbound_by_pub.contains_key(&id) {
-            let message = self.messages.unwritten().get_mut(&id);
-            message.expect("just read").drop_content();
+            if !kept {
+                let message = self.messages.unwritten().get_mut(&id);
+                message.expect("just read").drop_content();
+            }
             return;
         }
         self.accounts.publication_bytes -= message.own_bytes();
+        if !kept {
+            self.forget_message(id);
+        }
+    }
+
+    /// The message `id`, which nothing refers to any more, leaves.
+    #[inline]
+    fn forget_message(&mut self, id: PublicationId) {
+        let message = self.messages.get(&id).expect("just read");
         self.expiring_publications -= usize::from(message.expiry().is_some());
         self.publication_order.remove(id);
         self.messages.change(&id).remove(&id);
@@ -1350,6 +1388,25 @@ impl VolatileStore {
             .is_some_and(|retained| retained.publication == id)
     }
 
+    /// Whether it is a value that a replay still owes.
+    #[inline]
+    pub(crate) fn is_kept(&self, id: PublicationId) -> bool {
+        !self.kept.is_empty() && self.kept_end(id).is_some()
+    }
+
+    fn kept_end(&self, id: PublicationId) -> Option<Revision> {
+        let message = self.messages.get(&id).filter(|message| message.retain())?;
+        self.kept.end_of(message.topic()?.as_slice(), id)
+    }
+
+    /// Whether nothing else than a replay that still owes it refers to the
+    /// message `id`: what the commands do does not depend on it.
+    fn is_only_kept(&self, id: PublicationId) -> bool {
+        self.is_kept(id)
+            && !self.inbound_by_pub.contains_key(&id)
+            && (self.messages.get(&id)).is_some_and(|message| message.count() == 0)
+    }
+
     fn dec_inbound_pub(&mut self, publication: PublicationId) {
         if let Some(count) = self.inbound_by_pub.get_mut(&publication) {
             *count -= 1;
@@ -1359,23 +1416,92 @@ impl VolatileStore {
         }
     }
 
-    fn release_retained_in_place(&mut self, topic: &SharedBytes) {
-        if let Some(old) = self.retained.change(topic).remove(topic.as_slice()) {
-            let id = old.publication;
-            let message = self.messages.get(&id).expect("validated retained message");
-            let held = message.held(id, &self.shared).expect("its content");
-            // Its content has left the memory: the file holds it for good.
-            let filed = held.bytes.is_none();
-            let bytes = u64::from(held.length) + message.own_bytes();
+    /// The retained value of `topic` leaves, if it has one. One that a replay
+    /// `may_owe` is kept for it, out of the accounts of the messages.
+    fn release_retained_in_place(&mut self, topic: &SharedBytes, may_owe: bool) {
+        let Some(old) = self.retained.change(topic).remove(topic.as_slice()) else {
+            return;
+        };
+        let id = old.publication;
+        let message = self.messages.get(&id).expect("validated retained message");
+        let held = message.held(id, &self.shared).expect("its content");
+        // Its content has left the memory: the file holds it for good.
+        let filed = held.bytes.is_none();
+        let bytes = u64::from(held.length) + message.own_bytes();
+        self.accounts = (self.accounts)
+            .released(old.accounts(bytes))
+            .expect("counted retained message");
+        let kept = may_owe && self.kept.owes(old.stored_rev);
+        if kept {
+            let payload = message.shared_payload(id).expect("a retained content");
+            let topic = message.topic().unwrap_or(topic).clone();
+            let content = self.shared.get_mut(&payload);
+            content.expect("its content").kept = true;
             self.accounts = (self.accounts)
-                .released(old.accounts(bytes))
-                .expect("counted retained message");
-            self.leave_content(id);
-            self.discard_completed_publication(id);
-            if filed {
-                self.leave_memory(id);
-            }
+                .with(old.kept_accounts(bytes))
+                .expect("less than the messages counted");
+            let end = self.commit_revision();
+            self.kept.change(&end).keep(end, topic, old);
         }
+        self.leave_content(id);
+        self.discard_completed_publication(id);
+        if filed && !kept {
+            self.leave_memory(id);
+        }
+    }
+
+    /// The kept value that `end` ended leaves.
+    fn release_kept(&mut self, end: Revision) {
+        let Some(row) = self.kept.change(&end).remove(end) else {
+            return;
+        };
+        let id = row.value.publication;
+        let message = self.messages.get(&id).expect("a kept message");
+        let payload = message.shared_payload(id).expect("a retained content");
+        let (alone, own_bytes) = (message.count() == 0, message.own_bytes());
+        let content = self.shared.get_mut(&payload).expect("its content");
+        content.kept = false;
+        let filed = content.bytes.is_none();
+        let (number, length, holders) = (content.number, content.length, content.holders);
+        if holders == 0 {
+            self.shared.remove(&payload);
+        }
+        self.note_count(number, holders);
+        let accounts = row.value.kept_accounts(u64::from(length) + own_bytes);
+        self.accounts = (self.accounts.released(accounts)).expect("counted kept message");
+        if alone && self.inbound_by_pub.contains_key(&id) {
+            let message = self.messages.unwritten().get_mut(&id);
+            message.expect("just read").drop_content();
+        } else if alone {
+            self.forget_message(id);
+        }
+        if filed {
+            self.leave_memory(id);
+        }
+    }
+
+    /// The kept values that no replay owes any more leave, and the oldest ones
+    /// as long as they take more than their share: no message is refused for
+    /// them, and a replay passes over a topic whose value has left. To call
+    /// between two groups of commands. Each call looks at a few of them.
+    pub(crate) fn trim_kept(&mut self) {
+        if self.kept.is_empty() {
+            return;
+        }
+        for end in self.kept.unwritten().unowed() {
+            self.release_kept(end);
+        }
+        while self.accounts.too_many_kept(&self.limits)
+            && let Some(end) = self.kept.oldest()
+        {
+            self.release_kept(end);
+            self.given_up += 1;
+        }
+    }
+
+    /// How many kept values left while a replay may still have owed them.
+    pub fn values_given_up(&self) -> u64 {
+        self.given_up
     }
 
     /// One of those who hold the content of the message `id` leaves it, a
@@ -1384,20 +1510,24 @@ impl VolatileStore {
     #[inline]
     fn leave_content(&mut self, id: PublicationId) {
         let message = self.messages.get(&id).expect("preflighted message");
-        let (number, length, holders) = match message.shared_payload(id) {
-            None => (message.number(), message.length(), message.count() as u64),
+        let (number, length, holders, references) = match message.shared_payload(id) {
+            None => {
+                let holders = message.count() as u64;
+                (message.number(), message.length(), holders, holders)
+            }
             Some(payload) => {
                 let row = self.shared.get_mut(&payload);
                 let row = row.expect("preflighted content");
                 row.holders -= 1;
-                let left = (row.number, row.length, row.holders);
-                if row.holders == 0 {
+                let references = row.held().references();
+                let left = (row.number, row.length, row.holders, references);
+                if references == 0 {
                     self.shared.remove(&payload);
                 }
                 left
             }
         };
-        self.note_count(number, holders);
+        self.note_count(number, references);
         self.accounts.references = References::new(self.accounts.references.get() - 1);
         if holders == 0 {
             self.accounts.payloads -= 1;
@@ -1598,10 +1728,7 @@ impl VolatileStore {
             self.end_delivery(delivery);
         }
         self.obligations_by_target.unwritten().remove(&session);
-        for filter in self.streams.filters_of(session) {
-            self.streams.touch(&(session, filter));
-        }
-        self.accounts.publication_bytes -= self.streams.unwritten().stop_all(session);
+        self.end_replays(session, None);
         if let Some(topics) = self.routes_by_session.remove(&session) {
             for topic in topics {
                 if self.leave_route(&topic, session) {
@@ -1900,7 +2027,7 @@ impl VolatileStore {
 
         // --- Infallible mutation phase ---
         if release_old_retained {
-            self.release_retained_in_place(admit.topic);
+            self.release_retained_in_place(admit.topic, true);
         }
         if kept {
             let order_rev = self.commit_revision();
@@ -1920,6 +2047,7 @@ impl VolatileStore {
                         bytes: Some(bytes),
                         length: stored_length,
                         holders: reference_count,
+                        kept: false,
                     };
                     self.shared.insert(admit.payload.id, row);
                 } else {
@@ -1975,7 +2103,11 @@ impl VolatileStore {
         if let Some(will) = remove_will {
             self.remove_will(will);
         }
-        self.accounts = final_accounts;
+        self.accounts = Accounts {
+            kept: self.accounts.kept,
+            kept_bytes: self.accounts.kept_bytes,
+            ..final_accounts
+        };
         if let Some((producer_client_id, producer_owner)) = retained_producer {
             let stored_rev = self.commit_revision();
             self.retained.change(admit.topic).insert_shared(
@@ -2012,17 +2144,11 @@ impl VolatileStore {
         self.exec_publication(admit, payload, Some(message.will))
     }
 
-    /// Whether `earlier`, executed first, may change what a retained replay
-    /// of `session` serves: a retained value, the session or its
-    /// subscriptions.
+    /// Whether `earlier`, executed first, may change what a page of `session`
+    /// serves: its session or its subscriptions. A retained value that it
+    /// replaces is still there for the page (`KeptValues`).
     pub(crate) fn may_change_replay(&self, earlier: &Recipe, session: SessionId) -> bool {
         match earlier {
-            Recipe::ClaimDelivery(_)
-            | Recipe::FinishDelivery(_)
-            | Recipe::PreparePubrel(_)
-            | Recipe::ConsumeDelivery(_)
-            | Recipe::ExpireDelivery(_)
-            | Recipe::ReleaseInbound(_) => false,
             Recipe::ChangeSubscriptions(update) => update.session == session,
             Recipe::UpdateSubscriptions(update) => update.session == session,
             Recipe::ReplayPage(page) => page.session == session,
@@ -2033,13 +2159,13 @@ impl VolatileStore {
                     || self.sessions.get(&session).is_none()
                     || self.session_of(command) == Some(session)
             }
-            _ => match (earlier.replay_subscriptions(), Admission::of(earlier)) {
-                (Some(replay), _) => replay.update.session == session,
-                (None, Some(admission)) => admission.retained,
-                // A Will.
-                (None, None) => true,
-            },
+            _ => false,
         }
+    }
+
+    /// Executes `command`, one of a group or alone.
+    pub(crate) fn run(&mut self, command: &Command) -> Applied {
+        self.apply_owned_inner(command.clone(), None)
     }
 
     /// Executes `command` as it was ruled on, on the state the ruling read.
@@ -2048,31 +2174,6 @@ impl VolatileStore {
             return self.apply_fenced(command.recipe.operation());
         }
         self.apply_owned_inner(command.clone(), Some(ruling))
-    }
-
-    fn exec_route_updates(
-        &mut self,
-        session: SessionId,
-        revision: Revision,
-        route_revision: Revision,
-        changes: &[GrantedSubscriptionChange],
-    ) -> Step<CommitFacts> {
-        self.active_session(session, revision)
-            .map_err(CommitErr::Refused)?;
-        let plan = self.plan_routes(session, route_revision, changes)?;
-        let accounts = self
-            .charged(self.accounts, Accounts::RECEIPT)
-            .map_err(CommitErr::Refused)?;
-        self.next_revision()?;
-        self.accounts = accounts;
-        self.change_routes(session, plan);
-        Ok(CommitFacts::SubscriptionsChanged {
-            session,
-            route_revision: self.route_revision,
-            replayed: 0,
-            replayed_qos0: 0,
-            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
-        })
     }
 
     /// What `changes` leave of the subscriptions of `session`, if they are
@@ -2159,8 +2260,7 @@ impl VolatileStore {
         })
     }
 
-    /// Changes the subscriptions of `session` as planned. A replay ends with
-    /// its subscription.
+    /// Changes the subscriptions of `session` as planned.
     fn change_routes(&mut self, session: SessionId, plan: RoutePlan<'_>) {
         for (topic, change) in plan.changed {
             let Changed {
@@ -2171,7 +2271,6 @@ impl VolatileStore {
             } = change;
             if leaves {
                 self.leave_route(topic, session);
-                self.accounts.publication_bytes -= self.stop_replay(session, topic);
             }
             if let Some(target) = held {
                 self.routes
@@ -3041,13 +3140,6 @@ impl VolatileStore {
                     (None, Some(will)) => self.exec_will_publish(&will, &mut payload),
                     (None, None) => Err(CommitErr::Refused(RejectReason::PreconditionFailed)),
                 },
-                Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => {
-                    let ruled = match ruling {
-                        Some(Ruling::Subscribe(ruled)) => Some(ruled),
-                        _ => None,
-                    };
-                    self.exec_subscribe(recipe, ruled)
-                }
                 Recipe::ReplayPage(command) => {
                     let ruled = match ruling {
                         Some(Ruling::Page(ruled)) => Some(ruled),
@@ -3145,8 +3237,10 @@ impl DurableStore for VolatileStore {
             ExpiryCursor::AfterPublication(id) => id,
             ExpiryCursor::WithinPublication(delivery) => delivery.publication,
         });
-        let mut following = (self.publication_order.from(from))
-            .filter(|id| after != Some(ExpiryCursor::AfterPublication(*id)));
+        // One that a replay alone still owes is as if it had left.
+        let mut following = (self.publication_order.from(from)).filter(|id| {
+            after != Some(ExpiryCursor::AfterPublication(*id)) && !self.is_only_kept(*id)
+        });
 
         // Preflight all mutations before touching `self`.
         let mut retained_topics_to_release: Vec<SharedBytes> = Vec::new();
@@ -3218,7 +3312,7 @@ impl DurableStore for VolatileStore {
         }
         let next_rev = self.next_revision().map_err(|_| ReadError::Unavailable)?;
         for topic in retained_topics_to_release {
-            self.release_retained_in_place(&topic);
+            self.release_retained_in_place(&topic, false);
         }
         for ended in result.removed.as_slice() {
             self.end_delivery(ended.delivery);
@@ -3658,7 +3752,8 @@ impl DurableStore for VolatileStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
-        self.apply_owned_inner(command.clone(), None)
+        self.trim_kept();
+        self.run(command)
     }
 
     fn established(&self, operation: OperationId) -> Result<Option<StoreOutcome>, ReadError> {

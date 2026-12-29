@@ -261,8 +261,8 @@ fn a_replay_without_its_subscription_or_its_commit_is_damage() {
     let state = states::sessions();
     let replay = |filter: &str, cutoff: &str| {
         format!(
-            "INSERT INTO replay_streams(session,filter,cutoff_rev) \
-             SELECT session, {filter}, {cutoff} FROM routes LIMIT 1;"
+            "INSERT INTO replay_streams(session,cutoff_rev,change,qos,options,filter) \
+             SELECT session, {cutoff}, 0, 1, 0, {filter} FROM routes LIMIT 1;"
         )
     };
     let now = "(SELECT revision FROM meta)";
@@ -275,6 +275,39 @@ fn a_replay_without_its_subscription_or_its_commit_is_damage() {
     ] {
         refused_by(by, &state, sound, &damage, ReadError::InvalidData);
     }
+}
+
+/// A replay has the QoS and the options of its SUBSCRIBE.
+#[test]
+fn a_damaged_replay_is_refused() {
+    invalid(
+        &states::owed(),
+        &[
+            "UPDATE replay_streams SET qos=3",
+            "UPDATE replay_streams SET options=-1",
+            "UPDATE replay_streams SET options=48",
+        ],
+    );
+}
+
+/// What a topic had is kept as what it has, from a commit to a later one.
+#[test]
+fn a_damaged_message_kept_for_a_replay_is_refused() {
+    invalid(
+        &states::owed(),
+        &[
+            "DELETE FROM kept",
+            "UPDATE kept SET publication=zeroblob(32)",
+            "UPDATE kept SET publication=(SELECT publication FROM retained)",
+            "UPDATE kept SET topic=CAST('other' AS BLOB)",
+            "UPDATE kept SET producer_client_id=x'ff'",
+            "UPDATE kept SET stored_rev=ended_rev",
+            "UPDATE kept SET ended_rev=stored_rev",
+            "UPDATE kept SET ended_rev=x'ffffffffffffffff'",
+            "UPDATE meta SET used_kept=zeroblob(8)",
+            "UPDATE meta SET used_kept_bytes=zeroblob(8)",
+        ],
+    );
 }
 
 #[test]

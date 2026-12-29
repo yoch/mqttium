@@ -50,20 +50,24 @@ use mqttiumd_contract::command::{
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, OutboundPacketId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
-use mqttiumd_contract::message_expiry::{ExpiringAdmission, ExpiringPublication, MessageExpiry};
+use mqttiumd_contract::message_expiry::{
+    ExpiringAdmission, ExpiringPublication, MessageExpiry, MessageTime,
+};
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{
     GrantedSubscriptionChange, SubscriptionChange, SubscriptionOptions, WorkItem,
 };
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptCollection, ReceiptCollectionReply};
-use mqttiumd_contract::retained::{ReplaySubscriptions, RetainMask, RetainedPublication};
+use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
+use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
 use mqttiumd_lab::store::child_spawns::settle;
 use mqttiumd_lab::store::conformance::{
     INCARNATION, TOPIC, World, accounts_match_what_is_held, altered, fixture_limits, open,
     operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
+use mqttiumd_lab::store::retained_conformance::expiry::at;
 use mqttiumd_store_api::{
     AdminCommand, Applied, Budget, Durability, DurableState, DurableStore, Limits, ReceiptLimit,
     Resolved, Shares,
@@ -231,6 +235,19 @@ impl Twin {
         self.compare(std::slice::from_ref(command))
             .pop()
             .expect("one answer")
+    }
+
+    /// Serves in one group a page of each replay open for `session`: the
+    /// commands from `sequence`, whose copies are numbered from `first`.
+    fn serve(&mut self, session: SessionId, sequence: u64, first: u64) {
+        self.serve_at(session, (sequence, first), at(0));
+    }
+
+    fn serve_at(&mut self, session: SessionId, numbers: (u64, u64), now: MessageTime) {
+        let pages = pages(&self.state(), self.model.epoch, session, numbers, now);
+        assert!(!pages.is_empty(), "no replay is open");
+        let served = committed_now(&self.compare(&pages));
+        assert_eq!(served, vec![true; pages.len()]);
     }
 
     /// The same change on the three stores: the same answer.
@@ -427,14 +444,12 @@ fn kept_as(
     }
 }
 
-/// `session` subscribes to `filters`, and what is retained there is replayed
-/// to it in publications numbered from `first`.
+/// `session` subscribes to `filters`, which opens a replay for each.
 fn replay(
     epoch: RunEpoch,
     sequence: u64,
     session: SessionId,
     routes: Revision,
-    first: u64,
     qos: Qos,
     filters: &[&[u8]],
 ) -> Command {
@@ -445,16 +460,40 @@ fn replay(
             options: SubscriptionOptions::DEFAULT,
         })
         .collect();
-    command(Recipe::ReplaySubscriptions(ReplaySubscriptions {
-        update: UpdateSubscriptions {
-            operation: operation_id(epoch, sequence),
-            session,
-            session_revision: Revision::new(1),
-            route_revision: routes,
-            changes: BoundedVec::from_slice(&changes, 8).expect("fits"),
-        },
-        first_publication: publication_id(epoch, first),
+    command(Recipe::UpdateSubscriptions(UpdateSubscriptions {
+        operation: operation_id(epoch, sequence),
+        session,
+        session_revision: Revision::new(1),
+        route_revision: routes,
+        changes: BoundedVec::from_slice(&changes, 8).expect("fits"),
     }))
+}
+
+/// At `now` a page of each replay open for `session` in `state`: the commands
+/// from `sequence`, whose copies are numbered from `first`.
+fn pages(
+    state: &DurableState,
+    epoch: RunEpoch,
+    session: SessionId,
+    (sequence, first): (u64, u64),
+    now: MessageTime,
+) -> Vec<Command> {
+    let open = state.replay_streams.keys().filter(|key| key.0 == session);
+    (0..)
+        .zip(open)
+        .map(|(place, &(session, cutoff, change))| {
+            command(Recipe::ReplayPage(ReplayPage {
+                operation: operation_id(epoch, sequence + place),
+                session,
+                session_revision: Revision::new(1),
+                cutoff,
+                change,
+                first_publication: publication_id(epoch, first + place * u64::from(PAGE_SIZE)),
+                limit: PAGE_SIZE,
+                observed: now,
+            }))
+        })
+        .collect()
 }
 
 /// This message, sent at QoS 1.

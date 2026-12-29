@@ -1,263 +1,79 @@
-//! The retained messages served to new subscriptions: with the SUBSCRIBE that
-//! asks for them, or in pages.
+//! The retained messages served to new subscriptions, in pages.
 
-use mqttiumd_contract::outcome::ReplayOrder;
-use std::collections::BTreeMap;
-use std::slice;
+use std::ops::Bound;
 
 use mqttiumd_contract::capacity::{References, Resource};
 use mqttiumd_contract::command::{Command, Recipe};
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, PublicationId, PublicationSeq, Revision, SessionId,
 };
-use mqttiumd_contract::message_expiry::{ExpiryState, MessageTime};
+use mqttiumd_contract::message_expiry::ExpiryState;
 use mqttiumd_contract::ordered_map::OrderedMap;
-use mqttiumd_contract::outcome::{CommitFacts, RejectReason};
+use mqttiumd_contract::outcome::{CommitFacts, OpenedReplays, RejectReason};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions, WorkCursor};
-use mqttiumd_contract::replay_page::{self, InlineBounds, ReplayPage};
-use mqttiumd_contract::retained::ReplaySubscriptions;
+use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, WorkCursor};
+use mqttiumd_contract::replay_page::{self, ReplayPage};
+use mqttiumd_contract::retained_trie::{Node, both};
 use mqttiumd_store_api::{
-    Accounts, Applied, ReadBudget, ReadError, ReplayStreamRecord, RetainedRecord, UnknownCause,
+    Accounts, Applied, ReadBudget, ReadError, ReplayStreamRecord, UnknownCause,
 };
 
-use crate::messages::Delivery;
-use crate::tables::VSession;
-use crate::{CommitErr, Ruling, Step, VolatileStore, read, text_of};
+use crate::messages::{Delivery, Message};
+use crate::{CommitErr, Ruling, Step, VolatileStore, delivery_holds, read, text_of};
 
 const FAILED: CommitErr = CommitErr::Refused(RejectReason::PreconditionFailed);
 
+/// A replay under way: its session, its cut-off and the change of its SUBSCRIBE
+/// that opened it. They are served in this order.
+pub(crate) type StreamKey = (SessionId, Revision, u8);
+
 /// The replays under way.
 #[derive(Debug, Default)]
-pub(crate) struct Streams {
-    rows: OrderedMap<(SessionId, SharedBytes), ReplayStreamRecord>,
-    /// Their filters in the order they are served: by cut-off, then by the
-    /// bytes of the filter. A cut-off is one SUBSCRIBE, of few filters.
-    served: BTreeMap<(SessionId, Revision), Vec<SharedBytes>>,
-}
+pub(crate) struct Streams(OrderedMap<StreamKey, ReplayStreamRecord>);
 
 impl Streams {
     pub(crate) fn len(&self) -> usize {
-        self.rows.len()
+        self.0.len()
     }
 
-    pub(crate) fn rows(&self) -> &OrderedMap<(SessionId, SharedBytes), ReplayStreamRecord> {
-        &self.rows
+    pub(crate) fn rows(&self) -> &OrderedMap<StreamKey, ReplayStreamRecord> {
+        &self.0
     }
 
-    /// Each in the order a recovery lists them, with its place among those of
-    /// its cut-off.
-    pub(crate) fn in_order(&self) -> impl Iterator<Item = (SessionId, Revision, usize)> + '_ {
-        self.served.iter().flat_map(|((session, cutoff), filters)| {
-            (0..filters.len()).map(move |place| (*session, *cutoff, place))
-        })
-    }
-
-    pub(crate) fn at(
-        &self,
-        session: SessionId,
-        cutoff: Revision,
-        place: usize,
-    ) -> Option<&SharedBytes> {
-        self.served.get(&(session, cutoff))?.get(place)
-    }
-
-    /// The replay of `session` that is served next: the only one that may have
-    /// gone on from its beginning.
-    #[inline]
-    pub(crate) fn first(&self, session: SessionId) -> Option<(Revision, &SharedBytes)> {
-        if self.served.is_empty() {
-            return None;
-        }
-        let of_session = (session, Revision::new(0))..=(session, Revision::new(u64::MAX));
-        let ((_, cutoff), filters) = self.served.range(of_session).next()?;
-        Some((*cutoff, filters.first()?))
+    /// Those of `session`, in the order they are served. Only the first may
+    /// have gone on from its beginning.
+    fn of(&self, session: SessionId) -> impl Iterator<Item = (StreamKey, &ReplayStreamRecord)> {
+        let from = (session, Revision::new(0), 0);
+        let rows = (!self.0.is_empty()).then(|| self.0.from(Bound::Included(&from)));
+        (rows.into_iter().flatten())
+            .take_while(move |((of, ..), _)| *of == session)
+            .map(|(key, row)| (*key, row))
     }
 
     /// The cut-off of the oldest replay of `session`. The messages committed
     /// after it wait for its end.
     #[inline]
     pub(crate) fn frontier(&self, session: SessionId) -> Option<Revision> {
-        self.first(session).map(|(cutoff, _)| cutoff)
+        self.of(session).next().map(|((_, cutoff, _), _)| cutoff)
     }
 
     /// What the replays of `session` take of the memory of the messages.
     pub(crate) fn own_bytes(&self, session: SessionId) -> u64 {
-        let first = self.first(session);
-        let row = first.and_then(|(_, filter)| self.rows.get(&(session, filter.clone())));
-        row.map_or(0, ReplayStreamRecord::own_bytes)
+        let first = self.of(session).next();
+        first.map_or(0, |(_, row)| row.own_bytes())
     }
 
-    pub(crate) fn insert(
-        &mut self,
-        session: SessionId,
-        filter: SharedBytes,
-        row: ReplayStreamRecord,
-    ) {
-        let filters = self.served.entry((session, row.cutoff_rev)).or_default();
-        let place = filters.partition_point(|other| *other < filter);
-        filters.insert(place, filter.clone());
-        self.rows.insert((session, filter), row);
+    pub(crate) fn insert(&mut self, key: StreamKey, row: ReplayStreamRecord) {
+        self.0.insert(key, row);
     }
-
-    /// The replay of `filter` starts, or starts again, from its first topic.
-    pub(crate) fn start(&mut self, session: SessionId, filter: &SharedBytes, cutoff_rev: Revision) {
-        self.stop(session, filter);
-        let row = ReplayStreamRecord {
-            cutoff_rev,
-            after_topic: None,
-        };
-        self.insert(session, filter.clone(), row);
-    }
-
-    /// The replay of `filter` goes on after the topic `after`, or ends.
-    fn go_on(&mut self, session: SessionId, filter: &SharedBytes, after: Option<Vec<u8>>) {
-        if after.is_none() {
-            self.stop(session, filter);
-        } else if let Some(row) = self.rows.get_mut(&(session, filter.clone())) {
-            row.after_topic = after;
-        }
-    }
-
-    /// The replay of `filter` ends, if one is under way: what it took of the
-    /// memory of the messages.
-    pub(crate) fn stop(&mut self, session: SessionId, filter: &SharedBytes) -> u64 {
-        if self.rows.is_empty() {
-            return 0;
-        }
-        let Some(row) = self.rows.remove(&(session, filter.clone())) else {
-            return 0;
-        };
-        let cutoff = (session, row.cutoff_rev);
-        if let Some(filters) = self.served.get_mut(&cutoff) {
-            filters.retain(|other| other != filter);
-            if filters.is_empty() {
-                self.served.remove(&cutoff);
-            }
-        }
-        row.own_bytes()
-    }
-
-    /// The filters whose replay to `session` is under way.
-    pub(crate) fn filters_of(&self, session: SessionId) -> Vec<SharedBytes> {
-        let all = (session, Revision::new(0))..=(session, Revision::new(u64::MAX));
-        let filters = self.served.range(all).flat_map(|(_, filters)| filters);
-        filters.cloned().collect()
-    }
-
-    /// Every replay of `session` ends: what they took of the memory of the
-    /// messages.
-    pub(crate) fn stop_all(&mut self, session: SessionId) -> u64 {
-        let taken = self.own_bytes(session);
-        while let Some(cutoff) = self.frontier(session) {
-            for filter in self.served.remove(&(session, cutoff)).unwrap_or_default() {
-                self.rows.remove(&(session, filter));
-            }
-        }
-        taken
-    }
-}
-
-/// The retained messages a replay serves, in the order it numbers its copies,
-/// each with the most QoS of its copy.
-pub(crate) type Served = Vec<(PublicationId, Qos)>;
-
-/// How a SUBSCRIBE is served the retained messages it asks for.
-pub(crate) enum Replay {
-    /// With it. `withheld`: its filters match another message, which the
-    /// policy kept from it.
-    AtOnce { served: Served, withheld: bool },
-    /// In pages, which follow it.
-    InPages,
 }
 
 /// What a page serves.
 pub(crate) struct Page {
-    pub served: Served,
+    /// The retained messages, in the order it numbers its copies.
+    pub served: Vec<PublicationId>,
     /// The last node of the topic tree it visited; None when none is left.
-    after: Option<Vec<u8>>,
-    pub withheld: bool,
-}
-
-/// What a frame of the log says of a command, beside the command.
-#[derive(Clone, Copy)]
-pub(crate) enum Framed<'a> {
-    /// No policy changed what it did. A SUBSCRIBE was served at once.
-    AsIs,
-    /// It served these messages, in order.
-    Served(&'a [PublicationId]),
-    /// The retained messages it asks for come in pages.
-    InPages,
-}
-
-/// Who a replay is for, and when.
-struct Reader<'a> {
-    store: &'a VolatileStore,
-    session: &'a VSession,
-    observed: Option<MessageTime>,
-    /// The messages that the log says it served, those that are left. Without
-    /// them the policy of the store rules.
-    framed: Option<slice::Iter<'a, PublicationId>>,
-    withheld: bool,
-}
-
-impl<'a> Reader<'a> {
-    fn new(
-        store: &'a VolatileStore,
-        session: SessionId,
-        observed: Option<MessageTime>,
-        framed: Option<&'a [PublicationId]>,
-    ) -> Step<Self> {
-        Ok(Self {
-            store,
-            session: store.sessions.get(&session).ok_or(FAILED)?,
-            observed,
-            framed: framed.map(<[_]>::iter),
-            withheld: false,
-        })
-    }
-
-    /// The copy of the retained message `value` of `topic` that a subscription
-    /// with `options`, granted `most`, is served; None if it is not.
-    ///
-    /// The subscriber may read it and its producer may still write it
-    /// (`check_retain_source`, which the policy answers through `can_write`),
-    /// under the rights in force now.
-    fn copy_of(
-        &mut self,
-        topic: &[u8],
-        value: &RetainedRecord,
-        options: SubscriptionOptions,
-        most: Qos,
-    ) -> Step<Option<(PublicationId, Qos)>> {
-        let client = self.session.client_id.as_slice();
-        if options.no_local() && value.producer_client_id.as_slice() == client {
-            return Ok(None);
-        }
-        if let Some(left) = &mut self.framed {
-            if left.as_slice().first() != Some(&value.publication) {
-                return Ok(None);
-            }
-            left.next();
-        } else if let Some(policy) = self.store.access.0.as_deref() {
-            let owner = self.session.owner.as_ref().map(SharedBytes::as_slice);
-            let producer = value.producer_owner.as_deref();
-            if !(policy.can_read(owner, client, topic)
-                && policy.can_write(producer, &value.producer_client_id, topic))
-            {
-                self.withheld = true;
-                return Ok(None);
-            }
-        }
-        let message = self.store.messages.get(&value.publication);
-        let message = message.ok_or(FAILED)?;
-        let fresh = match (message.expiry(), self.observed) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(expiry), Some(now)) => expiry.state(now) != ExpiryState::Expired,
-        };
-        Ok(fresh.then_some((value.publication, most)))
-    }
+    pub after: Option<Vec<u8>>,
 }
 
 /// The copies a replay makes, before it makes them.
@@ -269,74 +85,7 @@ struct Copies {
     above_qos0: u32,
 }
 
-/// The clock of a SUBSCRIBE that carries one.
-fn observed(recipe: &Recipe) -> Option<MessageTime> {
-    match recipe {
-        Recipe::TimedReplaySubscriptions(value) => Some(value.observed),
-        _ => None,
-    }
-}
-
 impl VolatileStore {
-    /// What a SUBSCRIBE serves itself of the retained messages it asks for, in
-    /// place of `InlineBounds::default`.
-    pub fn set_inline_replays(&mut self, bounds: InlineBounds) {
-        self.inline_replays = bounds;
-    }
-
-    /// What the access policy and the settings of this run decide of
-    /// `recipe`, a command not settled yet, or why nothing says it. The log
-    /// asks before it writes, and its frame says it: a recovery has neither
-    /// the policy, nor a purge under way, nor those settings. The command then
-    /// reads nothing of the file: one that could not would be in the log and
-    /// not in the state.
-    pub(crate) fn ruling(&mut self, recipe: &Recipe) -> Result<Ruling, UnknownCause> {
-        let ruling = if self.fenced_by_purge(recipe)? {
-            Ruling::Fenced
-        } else if let Some(replay) = recipe.replay_subscriptions() {
-            Ruling::Subscribe(self.replay_of(replay, observed(recipe), self.inline_replays, None))
-        } else if let Recipe::ReplayPage(page) = recipe {
-            Ruling::Page(self.page_of(page, None))
-        } else {
-            Ruling::AsIs
-        };
-        self.bring_back(ruling.served())
-            .map_err(UnknownCause::Read)?;
-        Ok(ruling)
-    }
-
-    /// Runs again a command as a frame of the log says that it ran; None if it
-    /// did not run so on this state.
-    pub(crate) fn apply_framed(
-        &mut self,
-        command: &Command,
-        framed: Framed<'_>,
-    ) -> Result<Option<Applied>, ReadError> {
-        let recipe = command.recipe.get();
-        let named = match framed {
-            Framed::Served(named) => Some(named),
-            _ => None,
-        };
-        let ruling = match (recipe.replay_subscriptions(), recipe, framed) {
-            (Some(_), _, Framed::InPages) => Ruling::Subscribe(Ok(Replay::InPages)),
-            (Some(replay), ..) => {
-                let bounds = InlineBounds::WHOLE;
-                Ruling::Subscribe(self.replay_of(replay, observed(recipe), bounds, named))
-            }
-            (None, _, Framed::InPages) => return Ok(None),
-            (None, Recipe::ReplayPage(page), _) => Ruling::Page(self.page_of(page, named)),
-            (None, _, Framed::AsIs) => Ruling::AsIs,
-            (None, _, Framed::Served(_)) => return Ok(None),
-        };
-        // Each message it names is retained, in this order, and served.
-        let served = ruling.served();
-        if named.is_some_and(|named| served.is_none_or(|served| served.len() != named.len())) {
-            return Ok(None);
-        }
-        self.bring_back(served)?;
-        Ok(Some(self.apply_ruled(command, ruling)))
-    }
-
     /// For each change of a SUBSCRIBE, whether it is owed the retained
     /// messages of its filter, and at which QoS at most.
     fn owed(
@@ -350,86 +99,121 @@ impl VolatileStore {
         })
     }
 
-    /// How the retained messages that `command` asks for are served, within
-    /// `bounds`.
-    fn replay_of(
-        &self,
-        command: &ReplaySubscriptions,
-        observed: Option<MessageTime>,
-        bounds: InlineBounds,
-        framed: Option<&[PublicationId]>,
-    ) -> Step<Replay> {
-        let session = command.update.session;
-        let changes = command.update.changes.as_slice();
-        let asked: Vec<_> = changes
-            .iter()
-            .zip(self.owed(session, changes)?)
-            .filter_map(|(change, owed)| owed.map(|most| (change, most)))
-            .collect();
-        let walks = asked
-            .iter()
-            .map(|(change, _)| self.retained.walk(change.topic.as_slice(), None));
-        let replaying = self.streams.frontier(session).is_some();
-        let Some(found) = replay_page::inline(walks, bounds, replaying) else {
-            return if bounds == InlineBounds::WHOLE {
-                let short = RejectReason::CapacityExceeded(Resource::References);
-                Err(CommitErr::Refused(short))
-            } else {
-                Ok(Replay::InPages)
-            };
+    /// What the access policy of this run decides of `recipe`, a command not
+    /// settled yet, or why nothing says it. The log asks before it writes, and
+    /// its frame says it: a recovery has neither the policy, nor a purge under
+    /// way, nor the values that have left since. The command then reads nothing
+    /// of the file: one that could not would be in the log and not in the state.
+    pub(crate) fn ruling(&mut self, recipe: &Recipe) -> Result<Ruling, UnknownCause> {
+        let ruling = if self.fenced_by_purge(recipe)? {
+            Ruling::Fenced
+        } else if let Recipe::ReplayPage(page) = recipe {
+            Ruling::Page(self.page_of(page))
+        } else {
+            Ruling::AsIs
         };
-        let mut reader = Reader::new(self, session, observed, framed)?;
-        let mut served = Vec::with_capacity(found.len());
-        for message in found {
-            let (change, most) = asked[message.walk];
-            served.extend(reader.copy_of(message.topic, message.value, change.options, most)?);
-        }
-        Ok(Replay::AtOnce {
-            served,
-            withheld: reader.withheld,
-        })
+        self.bring_back(ruling.served())
+            .map_err(UnknownCause::Read)?;
+        Ok(ruling)
     }
 
-    /// What `command` serves of the replay it goes on with, the first of its
-    /// session, for the subscription as it is now.
-    fn page_of(&self, command: &ReplayPage, framed: Option<&[PublicationId]>) -> Step<Page> {
-        let session = command.session;
-        if self.streams.first(session) != Some((command.expected_cutoff_rev, &command.filter)) {
-            return Err(FAILED);
+    /// Runs again a command as a frame of the log says that it ran: a page
+    /// served `page`, or was refused. None if it did not run so on this state.
+    pub(crate) fn apply_framed(
+        &mut self,
+        command: &Command,
+        page: Option<Page>,
+    ) -> Result<Option<Applied>, ReadError> {
+        let ruling = match (command.recipe.get(), page) {
+            (Recipe::ReplayPage(_), page) => Ruling::Page(page.ok_or(FAILED)),
+            (_, None) => Ruling::AsIs,
+            (_, Some(_)) => return Ok(None),
+        };
+        let served = ruling.served();
+        let is_retained = |id| self.messages.get(id).is_some_and(Message::retain);
+        if !served.iter().all(is_retained) {
+            return Ok(None);
         }
-        let stream = self.streams.rows.get(&(session, command.filter.clone()));
-        let stream = stream.ok_or(FAILED)?;
-        let targets = self.routes.get(command.filter.as_slice());
-        let route = targets.and_then(|targets| targets.get(session));
-        let route = route.ok_or(FAILED)?;
-        let mut reader = Reader::new(self, session, Some(command.observed), framed)?;
-        let mut served = Vec::new();
-        let walk = self
-            .retained
-            .walk(command.filter.as_slice(), stream.after_topic.as_deref());
+        self.bring_back(served)?;
+        Ok(Some(self.apply_ruled(command, ruling)))
+    }
+
+    /// The changes that open a replay, as `OpenedReplays` has them. A session
+    /// is owed nothing of a filter that no retained message matches.
+    fn opened(&self, session: SessionId, changes: &[GrantedSubscriptionChange]) -> Step<u8> {
+        let owed = self.owed(session, changes)?;
+        let opened = (0..)
+            .zip(changes.iter().zip(owed))
+            .map(|(at, (change, owed))| {
+                let walk = || self.retained.walk(change.topic.as_slice(), None);
+                u8::from(owed.is_some() && replay_page::opens(walk())) << at
+            });
+        Ok(opened.fold(0, |all, one| all | one))
+    }
+
+    /// The replay that `command` goes on with: the first of its session.
+    fn stream_of(&self, command: &ReplayPage) -> Step<&ReplayStreamRecord> {
+        let key = (command.session, command.cutoff, command.change);
+        let first = self.streams.of(command.session).next();
+        let first = first.filter(|(first, _)| *first == key);
+        first.map(|(_, row)| row).ok_or(FAILED)
+    }
+
+    /// What `command` serves of the replay it goes on with, under the rights in
+    /// force now and at the hour it gives: what was retained at its cut-off,
+    /// the value that a topic has still or the one that it had.
+    ///
+    /// The log names it, and where the page stops: a recovery has neither the
+    /// policy nor the values that have left since (`KeptValues`).
+    pub(crate) fn page_of(&self, command: &ReplayPage) -> Step<Page> {
+        let stream = self.stream_of(command)?;
+        let session = self.sessions.get(&command.session).ok_or(FAILED)?;
+        let client = session.client_id.as_slice();
+        let owner = session.owner.as_ref().map(SharedBytes::as_slice);
+        let policy = self.access.0.as_deref();
+        let (filter, after) = (stream.filter.as_slice(), stream.after_topic.as_deref());
+        let retained = self.retained.walk(filter, after);
+        let kept = self.kept.by_topic().walk(filter, after);
+        let walk = both(retained, kept).map(|(path, present, ends)| {
+            let present = present.filter(|value| value.stored_rev <= command.cutoff);
+            let past = || self.kept.at(ends?, command.cutoff);
+            Node {
+                path,
+                value: present.or_else(past),
+            }
+        });
         let page = replay_page::page(walk, command.limit, |topic, value| {
-            // One stored since went to the session as any message does.
-            if value.stored_rev > stream.cutoff_rev {
+            // The subscriber may read it, and its producer still write it.
+            if stream.options.no_local() && value.producer_client_id.as_slice() == client
+                || policy.is_some_and(|policy| {
+                    let producer = value.producer_owner.as_deref();
+                    !policy.can_read(owner, client, topic)
+                        || !policy.can_write(producer, &value.producer_client_id, topic)
+                })
+            {
                 return Ok(false);
             }
-            let copy = reader.copy_of(topic, value, route.options, route.qos)?;
-            served.extend(copy);
-            Step::Ok(copy.is_some())
+            let message = self.messages.get(&value.publication).ok_or(FAILED)?;
+            let expiry = message.expiry();
+            Step::Ok(
+                expiry.is_none_or(|expiry| expiry.state(command.observed) != ExpiryState::Expired),
+            )
         })?;
         Ok(Page {
+            served: (page.served.iter())
+                .map(|(_, value)| value.publication)
+                .collect(),
             after: page.after.map(<[u8]>::to_vec),
-            served,
-            withheld: reader.withheld,
         })
     }
 
     /// The copies of `served`, whose identities follow `first`: each has a
     /// publication of its own, on the payload it shares.
-    fn copies(&self, served: &[(PublicationId, Qos)], first: PublicationId) -> Step<Copies> {
+    fn copies(&self, served: &[PublicationId], first: PublicationId, most: Qos) -> Step<Copies> {
         let mut copies = Copies::default();
         copies.rows.reserve_exact(served.len());
         copies.costs.references = References::new(served.len() as u64);
-        for (index, &(version, most)) in (0u64..).zip(served) {
+        for (index, &version) in (0u64..).zip(served) {
             let sequence = first.sequence().get().checked_add(index).ok_or(FAILED)?;
             let id = PublicationId::new(
                 first.incarnation(),
@@ -438,8 +222,17 @@ impl VolatileStore {
                 PublicationSeq::new(sequence),
             );
             let source = self.messages.get(&version).ok_or(FAILED)?;
-            if self.messages.contains_key(&id) || source.held(version, &self.shared).is_none() {
+            let held = source.held(version, &self.shared).ok_or(FAILED)?;
+            if self.messages.contains_key(&id) {
                 return Err(FAILED);
+            }
+            if held.holders == 0 {
+                // A kept value alone has it, which counts apart.
+                let more = delivery_holds(u64::from(held.length), true);
+                copies.costs.payloads += more.payloads;
+                copies.costs.payload_bytes = (copies.costs.payload_bytes)
+                    .checked_add(more.payload_bytes)
+                    .ok_or(FAILED)?;
             }
             let unread = UnknownCause::Read(ReadError::Unavailable);
             let qos = source.rest().ok_or(unread)?.qos.min(most);
@@ -477,8 +270,8 @@ impl VolatileStore {
             let content = self.shared.get_mut(&payload);
             let content = content.expect("preflighted content");
             content.holders += 1;
-            let (number, holders) = (content.number, content.holders);
-            self.note_count(number, holders);
+            let (number, references) = (content.number, content.held().references());
+            self.note_count(number, references);
             self.insert_message(id, copy);
             let delivery = DeliveryId {
                 publication: id,
@@ -494,14 +287,32 @@ impl VolatileStore {
         }
     }
 
-    /// The replay of `filter` to `session` ends, if one is under way: what it
-    /// took of the memory of the messages.
-    pub(crate) fn stop_replay(&mut self, session: SessionId, filter: &SharedBytes) -> u64 {
-        if self.streams.len() == 0 {
-            return 0;
+    /// The replay `key` ends, if it is under way, and gives back its place.
+    fn end_replay(&mut self, key: StreamKey) {
+        if let Some(row) = self.streams.change(&key).0.remove(&key) {
+            self.accounts.publication_bytes -= row.own_bytes();
+            let (session, cutoff, _) = key;
+            if self
+                .streams
+                .of(session)
+                .all(|((_, other, _), _)| other != cutoff)
+            {
+                self.kept.unwritten().close(cutoff);
+            }
         }
-        let row = (session, filter.clone());
-        self.streams.change(&row).stop(session, filter)
+    }
+
+    /// The replays of `session` end, those of `filter` alone if there is one.
+    pub(crate) fn end_replays(&mut self, session: SessionId, filter: Option<&SharedBytes>) {
+        if self.streams.len() == 0 {
+            return;
+        }
+        let ended = |row: &ReplayStreamRecord| filter.is_none_or(|filter| row.filter == *filter);
+        let all = self.streams.of(session).filter(|(_, row)| ended(row));
+        let ended: Vec<StreamKey> = all.map(|(key, _)| key).collect();
+        for key in ended {
+            self.end_replay(key);
+        }
     }
 
     /// Whether a replay may be served to `session`.
@@ -514,82 +325,67 @@ impl VolatileStore {
         Ok(())
     }
 
-    /// A SUBSCRIBE and the retained messages it asks for, served as `ruled`,
-    /// or as the policy and the settings of this run say.
-    pub(crate) fn exec_subscribe(
+    /// A change of the subscriptions of `session`. It opens the replays of the
+    /// retained messages that it is owed, from its own commit. One under way
+    /// ends with its subscription alone.
+    pub(crate) fn exec_route_updates(
         &mut self,
-        recipe: &Recipe,
-        ruled: Option<Step<Replay>>,
+        session: SessionId,
+        revision: Revision,
+        route_revision: Revision,
+        changes: &[GrantedSubscriptionChange],
     ) -> Step<CommitFacts> {
-        let command = recipe.replay_subscriptions().ok_or(FAILED)?;
-        let observed = observed(recipe);
-        let update = &command.update;
-        let session = (update.session, update.session_revision);
-        let changes = update.changes.as_slice();
-        self.check_replay(session)?;
-        let replay = ruled
-            .unwrap_or_else(|| self.replay_of(command, observed, self.inline_replays, None))?;
-        let owed = self.owed(update.session, changes)?;
-        let routes = self.plan_routes(update.session, update.route_revision, changes)?;
-        // A replay that ends, or starts again, first gives back its place.
-        let ends = |filter: &SharedBytes| {
-            let mut changes = changes.iter().zip(&owed);
-            changes.any(|(change, owed)| {
-                change.topic == *filter && (owed.is_some() || change.granted.is_none())
-            })
-        };
-        let first = self.streams.first(update.session);
-        let mut left = self.accounts;
-        if first.is_some_and(|(_, filter)| ends(filter)) {
-            left.publication_bytes -= self.streams.own_bytes(update.session);
+        self.check_replay((session, revision))?;
+        let opened = self.opened(session, changes)?;
+        let (all, own) = (self.streams.len(), self.streams.of(session).count());
+        let more = opened.count_ones() as usize;
+        if more > 0
+            && (all + more > self.limits.max_subscriptions
+                || own + more > self.limits.max_subscriptions_per_session)
+        {
+            let full = RejectReason::CapacityExceeded(Resource::References);
+            return Err(CommitErr::Refused(full));
         }
-        let mut accounts = self
-            .charged(left, Accounts::RECEIPT)
+        let plan = self.plan_routes(session, route_revision, changes)?;
+        let accounts = self
+            .charged(self.accounts, Accounts::RECEIPT)
             .map_err(CommitErr::Refused)?;
-        let mut copies = Copies::default();
-        let in_pages = matches!(replay, Replay::InPages);
-        if let Replay::AtOnce { served, .. } = &replay {
-            copies = self.copies(served, command.first_publication)?;
-            accounts = self
-                .charged(accounts, copies.costs)
-                .map_err(CommitErr::Refused)?;
-        }
         self.next_revision()?;
 
         // --- Infallible mutation phase ---
-        let revision = self.commit_revision();
-        self.change_routes(update.session, routes);
-        // Each filter in its turn: one that a later change removes, or asks
-        // for again without a replay, keeps the last word. One asked for
-        // again when no topic of it is left has nothing to serve.
-        for (change, owed) in changes.iter().zip(owed) {
-            if owed.is_some() && in_pages {
-                let filter = text_of(&self.routes, change.topic.as_slice());
-                let row = (update.session, filter);
-                self.streams.change(&row).start(row.0, &row.1, revision);
-            } else if owed.is_some() || change.granted.is_none() {
-                self.stop_replay(update.session, &change.topic);
+        let cutoff = self.commit_revision();
+        self.accounts = accounts;
+        self.change_routes(session, plan);
+        // Each in its turn: one that a later change removes ends.
+        for (at, change) in (0u8..).zip(changes) {
+            match change.granted {
+                None => self.end_replays(session, Some(&change.topic)),
+                Some(qos) if opened & 1 << at != 0 => {
+                    let row = ReplayStreamRecord {
+                        filter: text_of(&self.routes, change.topic.as_slice()),
+                        qos,
+                        options: change.options,
+                        after_topic: None,
+                    };
+                    let key = (session, cutoff, at);
+                    self.streams.change(&key).insert(key, row);
+                    self.kept.unwritten().open(cutoff);
+                }
+                Some(_) => {}
             }
         }
-        self.accounts = accounts;
-        let facts = CommitFacts::SubscriptionsChanged {
-            session: update.session,
-            route_revision: self.route_revision,
-            replayed: copies.above_qos0,
-            replayed_qos0: copies.rows.len() as u32 - copies.above_qos0,
-            replay_order: if in_pages {
-                ReplayOrder::Pages(revision)
-            } else if copies.rows.is_empty() {
-                ReplayOrder::None
-            } else {
-                ReplayOrder::Inline(revision)
-            },
+        let opened = OpenedReplays {
+            cutoff,
+            changes: opened,
         };
-        self.queue(copies, update.operation, session.0, revision);
-        Ok(facts)
+        Ok(CommitFacts::SubscriptionsChanged {
+            session,
+            route_revision: self.route_revision,
+            replays: Some(opened).filter(|opened| opened.changes != 0),
+        })
     }
 
-    /// Serves the next page of the replay of one filter.
+    /// Serves the next page of a replay, as `ruled`.
     pub(crate) fn exec_page(
         &mut self,
         command: &ReplayPage,
@@ -597,8 +393,9 @@ impl VolatileStore {
     ) -> Step<CommitFacts> {
         let session = (command.session, command.session_revision);
         self.check_replay(session)?;
-        let Page { served, after, .. } = ruled.unwrap_or_else(|| self.page_of(command, None))?;
-        let copies = self.copies(&served, command.first_publication)?;
+        let most = self.stream_of(command)?.qos;
+        let Page { served, after } = ruled.unwrap_or_else(|| self.page_of(command))?;
+        let copies = self.copies(&served, command.first_publication, most)?;
         let mut left = self.accounts;
         left.publication_bytes -= self.streams.own_bytes(command.session);
         let mut costs = copies.costs;
@@ -610,21 +407,20 @@ impl VolatileStore {
         self.next_revision()?;
 
         // --- Infallible mutation phase ---
-        self.accounts = accounts;
         let facts = CommitFacts::ReplayPageServed {
             session: command.session,
             served: copies.rows.len() as u32,
             replayed: copies.above_qos0,
             exhausted: after.is_none(),
         };
-        let row = (command.session, command.filter.clone());
-        self.streams.change(&row).go_on(row.0, &row.1, after);
-        self.queue(
-            copies,
-            command.operation,
-            command.session,
-            command.expected_cutoff_rev,
-        );
+        let key = (command.session, command.cutoff, command.change);
+        if after.is_none() {
+            self.end_replay(key);
+        } else if let Some(row) = self.streams.change(&key).0.get_mut(&key) {
+            row.after_topic = after;
+        }
+        self.accounts = accounts;
+        self.queue(copies, command.operation, command.session, command.cutoff);
         Ok(facts)
     }
 

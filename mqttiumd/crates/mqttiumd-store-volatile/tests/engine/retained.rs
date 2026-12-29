@@ -1,8 +1,6 @@
 //! The retained values: what a replay gives, and what a refusal, an overwrite
 //! or the end of a copy leaves of them.
-use mqttiumd_contract::capacity::Resource;
 use mqttiumd_contract::ids::{PayloadId, PayloadSeq};
-use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_lab::store::conformance::admission_in;
 use mqttiumd_lab::store::replay_conformance;
 use std::cell::RefCell;
@@ -59,45 +57,37 @@ pub(super) fn waiting(twin: &mut Twin, session: SessionId) -> Vec<(Vec<u8>, Vec<
         .collect()
 }
 
-/// Eight filters select each topic up to eight times: the replay needs more
-/// references than there are, or gives one copy for each filter that matches.
+/// Eight filters select each topic up to eight times: each gives one copy of
+/// it.
 #[test]
-fn a_replay_without_room_for_its_references_is_refused_whole() {
+fn each_filter_that_matches_gives_a_copy() {
     each_case(|case| {
-        for (references, fits) in [(16, false), (1024, true)] {
-            let limits = Limits {
-                references: Shares::of(references),
-                ..many()
-            };
-            let mut twin = Twin::new(case, limits);
-            let (epoch, c) = (twin.model.epoch, twin.model.c);
-            let routes = twin.model.route_revision;
-            let long = "x".repeat(200);
-            let topics: Vec<_> = (0..4).map(|n| format!("a/{long}{n}")).collect();
-            for (sequence, topic) in (1..).zip(&topics) {
-                let value = value(&twin, routes, sequence, topic.as_bytes(), b"v", QOS1, &[]);
-                assert!(twin.apply(&value).committed_now());
-            }
-            let first = topics[0].as_bytes();
-            let filters: [&[u8]; 8] = [
-                b"#", b"a/#", b"a/+", b"+/+", b"+/#", b"a/+/#", b"+/+/#", first,
-            ];
-            let reply = twin.apply(&replay(epoch, 10, c, routes, 100_000, QOS1, &filters));
-            let copies = twin.state().obligations.len();
-            if fits {
-                assert!(reply.committed_now());
-                assert_eq!(copies, 7 * 4 + 1);
-            } else {
-                let refused = RejectReason::CapacityExceeded(Resource::References);
-                assert_eq!((reply.reply(), copies), (rejected(refused), 0));
-            }
-            twin.reopen();
+        let mut twin = Twin::new(case, many());
+        let (epoch, c) = (twin.model.epoch, twin.model.c);
+        let routes = twin.model.route_revision;
+        let long = "x".repeat(200);
+        let topics: Vec<_> = (0..4).map(|n| format!("a/{long}{n}")).collect();
+        for (sequence, topic) in (1..).zip(&topics) {
+            let value = value(&twin, routes, sequence, topic.as_bytes(), b"v", QOS1, &[]);
+            assert!(twin.apply(&value).committed_now());
         }
+        let first = topics[0].as_bytes();
+        let filters: [&[u8]; 8] = [
+            b"#", b"a/#", b"a/+", b"+/+", b"+/#", b"a/+/#", b"+/+/#", first,
+        ];
+        let reply = twin.apply(&replay(epoch, 10, c, routes, QOS1, &filters));
+        assert!(reply.committed_now());
+        assert_eq!(twin.state().replay_streams.len(), 8);
+        twin.serve(c, 11, 100_000);
+        assert_eq!(twin.state().obligations.len(), 7 * 4 + 1);
+        assert!(twin.state().replay_streams.is_empty());
+        twin.reopen();
     });
 }
 
-/// A replay serves what the members of its group before it retained, replaced
-/// and cleared, but nothing of those that were refused.
+/// A replay gives what the members of its group before its SUBSCRIBE retained,
+/// replaced and cleared, but nothing of those that were refused, nor of those
+/// after it: a value that one of them clears is still given.
 #[test]
 fn a_replay_serves_what_its_group_has_retained_so_far() {
     each_case(|case| {
@@ -125,16 +115,20 @@ fn a_replay_serves_what_its_group_has_retained_so_far() {
             of(routes, 5, b"g/cleared", b"", &[]),
             of(routes, 6, b"g/new/below", b"new", &[]),
             refused,
-            replay(epoch, 8, b, next, 100_000, QOS1, &[b"g/#"]),
-            replay(epoch, 9, c, routes, 200_000, QOS1, &[b"g/#"]),
+            replay(epoch, 8, b, next, QOS1, &[b"g/#"]),
+            replay(epoch, 9, c, routes, QOS1, &[b"g/#"]),
             of(next, 10, b"g/kept", b"", &[]),
-            replay(epoch, 11, b, next, 300_000, QOS1, &[b"g/#"]),
+            replay(epoch, 11, b, next, QOS1, &[b"g/#"]),
         ];
         assert_eq!(committed_now(&twin.compare(&seeds)), [true; 3]);
         assert_eq!(
             committed_now(&twin.compare(&group)),
             [true, true, true, false, false, true, true, true]
         );
+        let mut twin = twin.reopen();
+        assert_eq!(twin.state().kept.len(), 1, "for the replay of the first");
+        twin.serve(b, 12, 100_000);
+        twin.serve(c, 13, 200_000);
         let mut twin = twin.reopen();
         let row = |topic: &[u8], payload: &[u8]| (topic.to_vec(), payload.to_vec());
         let kept = row(b"g/kept", b"old");
@@ -188,30 +182,45 @@ fn the_end_of_a_copy_and_the_release_leave_the_retained_value() {
                 assert_eq!(kept.publication, publication_id(epoch, of));
             }
             let mut twin = twin.reopen();
-            let replay = replay(epoch, 6, c, routes, 100_000, QOS1, &[b"s/#"]);
+            let replay = replay(epoch, 6, c, routes, QOS1, &[b"s/#"]);
             assert!(twin.apply(&replay).committed_now());
+            twin.serve(c, 7, 100_000);
             assert_eq!(waiting(&mut twin, c), [(b"s/1".to_vec(), b"next".to_vec())]);
         }
     });
 }
 
-/// What a replay froze is given as it was, also once the store was closed.
+/// A replay gives what was retained at its SUBSCRIBE, though another value has
+/// taken its place, also once the store was closed.
 #[test]
-fn a_retained_value_and_its_replay_survive_a_reopening() {
+fn a_replay_and_the_value_it_was_promised_survive_a_reopening() {
     each_case(|case| {
         let mut twin = Twin::new(case, many());
         let (epoch, b, routes) = (twin.model.epoch, twin.model.b, twin.model.route_revision);
-        let frozen = value(&twin, routes, 1, TOPIC, b"frozen", QOS1, &[]);
-        let replay = replay(epoch, 2, b, routes, 1000, Qos::AtMostOnce, &[TOPIC]);
-        assert_eq!(committed_now(&twin.compare(&[frozen, replay])), [true; 2]);
+        let promised = value(&twin, routes, 1, TOPIC, b"promised", QOS1, &[]);
+        let replay = replay(epoch, 2, b, routes, Qos::AtMostOnce, &[TOPIC]);
+        let next = Revision::new(routes.get() + 1);
+        let later = value(&twin, next, 3, TOPIC, b"later", QOS1, &[]);
+        let group = [promised, replay, later];
+        assert_eq!(committed_now(&twin.compare(&group)), [true; 3]);
         let mut twin = twin.reopen();
+        twin.serve(b, 4, 1000);
+        let mut twin = twin.reopen();
+        assert_eq!(twin.state().kept.len(), 1);
         let page = twin.each(|store| store.read_work(b, None, 8));
         let page = page.expect("healthy");
         let [copy] = page.items.as_slice() else {
             panic!("one copy: {page:?}");
         };
         assert!(copy.retain);
-        assert_eq!(copy.payload.as_slice(), b"frozen");
+        assert_eq!(copy.payload.as_slice(), b"promised");
+        // Nothing is owed the value any more: the next commit lets it go.
+        let next = twin.state().route_revision;
+        let message = qos1(&altered(&twin.model.admission(5, 6, b"x", &[]), |admit| {
+            admit.route_revision = next;
+        }));
+        assert!(twin.apply(&message).committed_now());
+        assert!(twin.state().kept.is_empty());
     });
 }
 
@@ -232,16 +241,12 @@ fn by_pages(
     case: Case,
     check: impl Fn(&dyn Fn(StoreIncarnation, Limits) -> LogStore, &dyn Fn(LogStore) -> LogStore),
 ) {
-    let paged = |mut store: LogStore| {
-        store.set_inline_replays(InlineBounds::FORMAT);
-        store
-    };
     let last = RefCell::new(None);
     let make = |incarnation, limits| {
         let files = Files::new(case);
         let store = files.create(incarnation, limits);
         *last.borrow_mut() = Some(files);
-        paged(store)
+        store
     };
     check(&make, &|store| {
         let mut last = last.borrow_mut();
@@ -249,7 +254,7 @@ fn by_pages(
         let store = files.reopen(store);
         // From the log and from a checkpoint in turn.
         files.case.checkpointed = !files.case.checkpointed;
-        paged(store)
+        store
     });
 }
 
@@ -257,6 +262,14 @@ fn by_pages(
 fn a_large_replay_comes_in_pages() {
     each_case(|case| {
         by_pages(case, replay_conformance::a_large_replay_comes_in_pages);
+        by_pages(
+            case,
+            replay_conformance::a_replay_gives_what_was_retained_at_its_subscribe,
+        );
+        by_pages(case, |make, _| {
+            replay_conformance::the_values_kept_have_a_share(make);
+            replay_conformance::the_replays_have_a_limit(make);
+        });
         by_pages(case, |make, _| {
             replay_conformance::the_identities_of_a_page_are_closed_with_its_receipt(make);
         });

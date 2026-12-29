@@ -122,9 +122,9 @@ fn retained_publications_and_their_replay_commit_as_one_group() {
         let mut twin = Twin::new(case, limits);
         let world = &twin.sequential;
         let (routes, qos) = (world.route_revision, Qos::AtMostOnce);
-        let replay = replay(world.epoch, 2, world.b, routes, 1000, qos, &[TOPIC]);
+        let replay = replay(world.epoch, 2, world.b, routes, qos, &[TOPIC]);
         // The second member replaces the value the first one retained, and the
-        // replay freezes what the two members before it left.
+        // replay gives what the two members before it left.
         let commands = [
             retained(world, 1, b"frozen"),
             retained(world, 3, b"newer"),
@@ -136,6 +136,14 @@ fn retained_publications_and_their_replay_commit_as_one_group() {
         assert_eq!(state.retained.len(), 1);
         let kept = state.retained.values().next().expect("one retained value");
         assert_eq!(kept.publication, publication_id(twin.sequential.epoch, 3));
+        let b = twin.model.b;
+        twin.serve(b, 4, 1000);
+        let page = twin.each(|store| store.read_work(b, None, 8));
+        let page = page.expect("healthy");
+        let [copy] = page.items.as_slice() else {
+            panic!("one copy: {page:?}");
+        };
+        assert_eq!(copy.payload.as_slice(), b"newer");
     });
 }
 

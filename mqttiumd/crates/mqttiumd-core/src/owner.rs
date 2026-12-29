@@ -6020,16 +6020,17 @@ impl Owner {
                         && !page.session_ids.contains(session)
                         && !page.client_ids.contains(client_id.as_slice())
                 }
-                // A replay lasts no longer than the route of its filter, and
-                // a filter has one at most.
+                // A replay lasts no longer than the route of its filter.
                 RecoveredFact::ReplayStream {
-                    session, filter, ..
+                    session,
+                    cutoff,
+                    change,
+                    filter,
                 } => {
-                    let key = (*session, filter.as_slice());
-                    (page.route_keys.contains(&key)
+                    (page.route_keys.contains(&(*session, filter.as_slice()))
                         || self.route_by_key.contains_key(&(*session, filter.clone())))
-                        && !self.replays.holds(*session, filter)
-                        && !page.replays.contains(&key)
+                        && !self.replays.holds(*session, *cutoff, *change)
+                        && !page.replays.contains(&(*session, *cutoff, *change))
                 }
                 RecoveredFact::InboundExchange {
                     exchange,
@@ -6910,9 +6911,10 @@ impl Owner {
             }
             RecoveredFact::ReplayStream {
                 session,
+                cutoff,
+                change,
                 filter,
-                cutoff_rev,
-            } => self.recover_replay(*session, filter.clone(), *cutoff_rev),
+            } => self.recover_replay(*session, filter.clone(), (*cutoff, *change)),
             RecoveredFact::InboundExchange {
                 exchange,
                 packet_id,

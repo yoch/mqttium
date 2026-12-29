@@ -1,11 +1,8 @@
 //! Byte-level and adversarial checks for the temporal recipe envelopes.
-use mqttiumd_contract::capacity::{
-    BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
-};
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::command::{
     AdmitPublication, Costs, DeliveryCause, ExpireDelivery, ExpiringAdmission, ExpiringPublication,
-    FinishDelivery, PayloadRef, Recipe, RecipeError, Source, Target, TimedReplaySubscriptions,
-    UpdateSubscriptions,
+    FinishDelivery, PayloadRef, Recipe, RecipeError, Source, Target,
 };
 use mqttiumd_contract::ids::{
     ConnectionGeneration, DeliveryId, ExchangeGeneration, ExchangeId, InboundPacketId,
@@ -15,9 +12,8 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
 use mqttiumd_contract::receipts::ReceiptClass;
-use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication, RetainedQos0};
+use mqttiumd_contract::retained::{RetainedPublication, RetainedQos0};
 
 fn scope() -> (StoreIncarnation, RunEpoch, LogicalOwnerId) {
     (
@@ -104,26 +100,6 @@ fn qos0() -> RetainedQos0 {
         costs: a.costs,
         targets: a.targets.into_bounded(),
         retain_targets: mqttiumd_contract::retained::RetainMask::from_u16(1),
-    }
-}
-fn replay() -> ReplaySubscriptions {
-    ReplaySubscriptions {
-        update: UpdateSubscriptions {
-            operation: operation(4),
-            session: SessionId::new(8),
-            session_revision: Revision::new(9),
-            route_revision: Revision::new(12),
-            changes: BoundedVec::from_slice(
-                &[GrantedSubscriptionChange {
-                    topic: SharedBytes::copy_from(b"t", 1).unwrap(),
-                    granted: Some(Qos::AtLeastOnce),
-                    options: SubscriptionOptions::DEFAULT,
-                }],
-                8,
-            )
-            .unwrap(),
-        },
-        first_publication: publication(),
     }
 }
 fn finish() -> FinishDelivery {
@@ -232,17 +208,6 @@ fn legacy_admission_and_retained_layouts_have_independent_byte_expectations() {
     tail(&mut q0, true);
     q0.extend_from_slice(&1u16.to_be_bytes());
     assert_eq!(encode(&Recipe::RetainedQos0(qos0())), q0);
-    let mut update = b"MQDR\0\x01\x07".to_vec();
-    scoped(&mut update, 4);
-    for n in [8u64, 9, 12] {
-        update.extend_from_slice(&n.to_be_bytes());
-    }
-    update.extend_from_slice(&[1, 2, 0, 1, b't']);
-    let mut replay_bytes = b"MQDR\0\x01\x0c".to_vec();
-    replay_bytes.extend_from_slice(&(update.len() as u32).to_be_bytes());
-    replay_bytes.extend_from_slice(&update);
-    scoped(&mut replay_bytes, 5);
-    assert_eq!(encode(&Recipe::ReplaySubscriptions(replay())), replay_bytes);
 }
 
 #[test]
@@ -320,25 +285,6 @@ fn temporal_wrappers_do_not_admit_recursive_or_noncanonical_aliases() {
         expiry: expiry(),
     });
     assert!(bad_mask.check().is_err());
-}
-
-#[test]
-fn tag14_replays_inherit_the_frozen_observation_and_legacy_selection_recipe() {
-    let legacy = Recipe::ReplaySubscriptions(replay());
-    let recipe = Recipe::TimedReplaySubscriptions(TimedReplaySubscriptions {
-        replay: replay(),
-        observed: time(100),
-    });
-    let bytes = assert_strict(&recipe);
-    assert_eq!(bytes, envelope(14, &encode(&legacy), false));
-    assert_eq!(recipe.replay_subscriptions(), legacy.replay_subscriptions());
-    assert_eq!(recipe.operation(), legacy.operation());
-    assert_eq!(ReceiptClass::of(&recipe), ReceiptClass::Business);
-    for tag in [1, 10, 11, 13, 14, 15, 16] {
-        let mut invalid = bytes.clone();
-        invalid[17] = tag;
-        assert!(Recipe::decode_canonical(&invalid, 16, 1).is_err());
-    }
 }
 
 #[test]

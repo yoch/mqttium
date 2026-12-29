@@ -149,7 +149,6 @@ fn a_retained_value_that_is_replaced_leaves_the_memory() {
                 10,
                 c,
                 world.route_revision,
-                100_000,
                 Qos::AtLeastOnce,
                 &[TOPIC],
             );
@@ -157,6 +156,8 @@ fn a_retained_value_that_is_replaced_leaves_the_memory() {
                 assert!(twin.apply(command).committed_now());
                 assert_eq!(twin.in_memory(), (0, 0));
             }
+            twin.serve(c, 11, 100_000);
+            assert_eq!(twin.in_memory(), (0, 0));
             if again {
                 twin = twin.reopen();
                 assert_eq!(twin.in_memory(), (0, 0));

@@ -5,11 +5,14 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use mqttiumd_contract::flat_map::shared::Walk;
-use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
+use mqttiumd_contract::ids::{
+    DeliveryId, InboundPacketId, OperationId, PublicationId, Revision, SessionId,
+};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_store_api::changes::{Changes, Taken};
 
 use crate::messages::{contents, deliveries};
+use crate::replay::StreamKey;
 use crate::{OpenError, VolatileStore};
 
 /// A table whose rows have the keys `K` in the file. It is read as it is, and
@@ -85,7 +88,9 @@ pub(crate) struct StateChanges {
     pub wills: Taken<OperationId>,
     /// By filter: its targets are written together, for their places change.
     pub routes: Taken<SharedBytes>,
-    pub streams: Taken<(SessionId, SharedBytes)>,
+    pub streams: Taken<StreamKey>,
+    /// By the revision that ended them.
+    pub kept: Taken<Revision>,
     pub operations: Taken<OperationId>,
     pub fences: Taken<OperationId>,
     pub retained: Taken<SharedBytes>,
@@ -105,6 +110,7 @@ impl StateChanges {
             + self.wills.noted().len()
             + self.routes.noted().len()
             + self.streams.noted().len()
+            + self.kept.noted().len()
             + self.operations.noted().len()
             + self.fences.noted().len()
             + self.retained.noted().len()
@@ -134,8 +140,10 @@ impl VolatileStore {
         self.wills.follow(greatest);
         let greatest = self.routes.keys().max().cloned();
         self.routes.follow(greatest);
-        let greatest = self.streams.rows().keys().max().cloned();
+        let greatest = self.streams.rows().keys().next_back().copied();
         self.streams.follow(greatest);
+        let greatest = self.kept.rows().keys().next_back().copied();
+        self.kept.follow(greatest);
         let greatest = self.operations.keys().into_iter().max();
         self.operations.follow(greatest);
         let greatest = self.fences.keys().max().copied();
@@ -172,6 +180,7 @@ impl VolatileStore {
             wills: self.wills.take()?,
             routes: self.routes.take()?,
             streams: self.streams.take()?,
+            kept: self.kept.take()?,
             operations: self.operations.take()?,
             fences: self.fences.take()?,
             retained: self.retained.take()?,

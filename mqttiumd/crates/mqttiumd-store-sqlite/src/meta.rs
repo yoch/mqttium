@@ -39,6 +39,7 @@ pub(crate) fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
                 max_retained_topics, max_wills,
                 used_payloads, used_payload_bytes, used_publication_bytes, used_references,
                 used_wills, used_will_bytes, used_retained, used_retained_bytes,
+                used_kept, used_kept_bytes,
                 used_exchange_slots, used_receipt_slots
            FROM meta WHERE one = 1",
     )?;
@@ -106,6 +107,8 @@ pub(crate) fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
         will_bytes: next()?,
         retained: next()?,
         retained_bytes: next()?,
+        kept: next()?,
+        kept_bytes: next()?,
         exchange_slots: ExchangeSlots::new(next()?),
         receipt_slots: ReceiptSlots::new(next()?),
     };
@@ -132,9 +135,9 @@ pub(crate) fn create_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
              max_retained_topics, max_wills, budget_msg_overhead, budget_extra_recipient,
              used_payload_bytes, used_payloads, used_publication_bytes, used_references,
              used_exchange_slots, used_receipt_slots, used_wills, used_will_bytes,
-             used_retained, used_retained_bytes)
+             used_retained, used_retained_bytes, used_kept, used_kept_bytes)
          VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2,
-             ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
+             ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
         params![FORMAT, u64_blob(0).as_slice()],
     )?;
     write_run(conn, meta)?;
@@ -199,7 +202,8 @@ pub(crate) fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
                 route_revision = ?4, used_payloads = ?5, used_payload_bytes = ?6,
                 used_publication_bytes = ?7, used_references = ?8, used_wills = ?9,
                 used_will_bytes = ?10, used_retained = ?11, used_retained_bytes = ?12,
-                used_exchange_slots = ?13, used_receipt_slots = ?14
+                used_exchange_slots = ?13, used_receipt_slots = ?14, used_kept = ?15,
+                used_kept_bytes = ?16
           WHERE one = 1",
         )?
         .execute(params![
@@ -217,6 +221,8 @@ pub(crate) fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
             u64_blob(accounts.retained_bytes),
             u64_blob(accounts.exchange_slots.get()),
             u64_blob(accounts.receipt_slots.get()),
+            u64_blob(accounts.kept),
+            u64_blob(accounts.kept_bytes),
         ])?;
     if changed == 1 {
         Ok(())

@@ -9,7 +9,7 @@
 //! The builders at the top are public: the tests of the adapter use the
 //! same commands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
@@ -1112,16 +1112,46 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
 /// and per fence, an exchange slot per inbound marker or outgoing claim, a
 /// reference per obligation and retained value, the payloads kept and their
 /// bytes, the Wills and the retained messages and theirs, with the ClientID
-/// and the user that each of the last two keeps. Returns the first
-/// account that differs.
+/// and the user that each of the last two keeps. The values kept for a replay
+/// are apart: a message or a payload that nothing else holds is in no other
+/// account. Returns the first account that differs.
 pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static str> {
     let count = |n: usize| u64::try_from(n).expect("a count fits u64");
     let producer = |retained: &RetainedRecord| {
         let owner = retained.producer_owner.as_ref().map_or(0, Vec::len);
         count(retained.producer_client_id.len() + owner)
     };
+    let content = |retained: &RetainedRecord| {
+        let publication = &state.publications[&retained.publication];
+        let mut properties = Vec::new();
+        if let Some(some) = &publication.properties {
+            some.encode_canonical(&mut properties).expect("well formed");
+        }
+        let payload = &state.payloads[&publication.payload];
+        let content = payload.bytes.len() + publication.topic.len() + properties.len();
+        count(content) + producer(retained)
+    };
+    let kept = || state.kept.values().map(|row| &row.value);
+    let holders = (state.obligations.keys().map(|copy| copy.publication))
+        .chain(state.retained.values().map(|row| row.publication));
+    let held_payloads: BTreeSet<_> = holders
+        .filter_map(|id| Some(state.publications.get(&id)?.payload))
+        .collect();
+    let holders = (state.obligations.keys().map(|copy| copy.publication))
+        .chain(state.retained.values().map(|row| row.publication))
+        .chain(state.inbound.values().map(|row| row.publication));
+    let held_publications: BTreeSet<_> = holders.collect();
+    let kept_alone = |id: &PublicationId| {
+        !held_publications.contains(id) && kept().any(|value| value.publication == *id)
+    };
+    let payloads = || {
+        let rows = state.payloads.iter();
+        rows.filter(|(id, _)| held_payloads.contains(id))
+    };
     let held = Accounts {
-        payloads: count(state.payloads.len()),
+        kept: count(state.kept.len()),
+        kept_bytes: kept().map(content).sum(),
+        payloads: count(payloads().count()),
         wills: count(state.wills.len()),
         will_bytes: state
             .wills
@@ -1133,31 +1163,17 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
             })
             .sum(),
         retained: count(state.retained.len()),
-        retained_bytes: state
-            .retained
-            .values()
-            .map(|retained| {
-                let publication = &state.publications[&retained.publication];
-                let mut properties = Vec::new();
-                if let Some(some) = &publication.properties {
-                    some.encode_canonical(&mut properties).expect("well formed");
-                }
-                let payload = &state.payloads[&publication.payload];
-                let content = payload.bytes.len() + publication.topic.len() + properties.len();
-                count(content) + producer(retained)
-            })
-            .sum(),
+        retained_bytes: state.retained.values().map(content).sum(),
         payload_bytes: PayloadBytes::new(
-            state
-                .payloads
-                .values()
-                .map(|payload| count(payload.bytes.len()))
+            payloads()
+                .map(|(_, payload)| count(payload.bytes.len()))
                 .sum(),
         ),
         publication_bytes: state
             .publications
-            .values()
-            .map(|publication| {
+            .iter()
+            .filter(|(id, _)| !kept_alone(id))
+            .map(|(_, publication)| {
                 let mut properties = Vec::new();
                 if let Some(some) = &publication.properties {
                     some.encode_canonical(&mut properties).expect("well formed");
@@ -1192,6 +1208,9 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
     if (accounts.retained, accounts.retained_bytes) != (held.retained, held.retained_bytes) {
         return Err("retained messages");
     }
+    if (accounts.kept, accounts.kept_bytes) != (held.kept, held.kept_bytes) {
+        return Err("values kept for a replay");
+    }
     if accounts.references != held.references {
         return Err("references");
     }
@@ -1203,7 +1222,8 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
     }
     let mut holders = BTreeMap::new();
     let copies = state.obligations.keys().map(|copy| copy.publication);
-    for publication in copies.chain(state.retained.values().map(|row| row.publication)) {
+    let values = state.retained.values().chain(kept());
+    for publication in copies.chain(values.map(|row| row.publication)) {
         let message = state.publications.get(&publication);
         let message = message.ok_or("the message of a copy or of a retained value")?;
         *holders.entry(message.payload).or_insert(0) += 1;
@@ -3016,9 +3036,7 @@ pub fn changes_of_two_sessions_may_name_one_number<S: DurableStore>(
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
             session,
             route_revision: number,
-            replayed: 0,
-            replayed_qos0: 0,
-            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+            replays: None,
         }))
     };
     let refused = StoreReply::Outcome(StoreOutcome::RejectedCertain(
@@ -3079,9 +3097,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
             session: world.b,
             route_revision: before.route_revision.checked_next().unwrap(),
-            replayed: 0,
-            replayed_qos0: 0,
-            replay_order: mqttiumd_contract::outcome::ReplayOrder::None,
+            replays: None,
         }));
     assert_eq!(
         reply.reply(),

@@ -29,7 +29,7 @@ use mqttiumd_contract::receipts::ReceiptClosure;
 use mqttiumd_contract::session::{SessionChange, SessionDetachment, SessionExpiry};
 
 use super::adapter::{Answer, FaultId, FaultPoint, StoreEvent, Uncorrelated, WorkId, WorkKind};
-use super::durable::{Decision, DurableState, ObligationPhase, SessionState};
+use super::durable::{Decision, DurableState, ObligationPhase, SessionState, without_kept};
 
 /// A 64-bit value, as every JSON format of the bench writes it.
 fn decimal(value: u64) -> Value {
@@ -219,21 +219,18 @@ fn facts(facts: CommitFacts) -> Value {
         CommitFacts::SubscriptionsChanged {
             session: id,
             route_revision,
-            replayed,
-            replayed_qos0,
-            replay_order,
+            replays,
         } => {
+            // The change itself queues none of the retained messages.
             let mut row = json!({
                 "kind": "SubscriptionsChanged",
                 "session": session(id),
                 "route_revision": decimal(route_revision.get()),
-                "replayed": decimal(u64::from(replayed)),
-                "replayed_qos0": decimal(u64::from(replayed_qos0)),
+                "replayed": "0",
+                "replayed_qos0": "0",
             });
-            // The v1 receipt exposes only the page cutoff. Inline copies
-            // carry their order on the delivery rows in this snapshot.
-            if let Some(revision) = replay_order.cutoff_rev() {
-                row["cutoff_rev"] = json!(decimal(revision.get()));
+            if let Some(replays) = replays {
+                row["cutoff_rev"] = json!(decimal(replays.cutoff.get()));
             }
             row
         }
@@ -331,9 +328,11 @@ pub struct SnapshotContext<'a> {
 
 /// The durable state of a store as a store snapshot. Rows are in the
 /// order of their keys, as the collections of `DurableState` hold them,
-/// so that two stores in the same state write the same document.
+/// so that two stores in the same state write the same document. The values
+/// kept for the replays are no part of it.
 #[must_use]
 pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
+    let state = &without_kept(state);
     let sessions: Vec<Value> = state
         .sessions
         .iter()
@@ -542,11 +541,11 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
         document["replay_streams"] = state
             .replay_streams
             .iter()
-            .map(|((id, filter), stream)| {
+            .map(|((id, cutoff, _), stream)| {
                 json!({
                     "session": session(*id),
-                    "filter_hex": hex(filter),
-                    "cutoff_rev": decimal(stream.cutoff_rev.get()),
+                    "filter_hex": hex(stream.filter.as_slice()),
+                    "cutoff_rev": decimal(cutoff.get()),
                     "after_topic_hex": stream.after_topic.as_deref().map(hex),
                 })
             })
@@ -640,12 +639,13 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
         RecoveredFact::ReplayStream {
             session: id,
             filter,
-            cutoff_rev,
+            cutoff,
+            change: _,
         } => json!({
             "kind": "ReplayStream",
             "session": session(*id),
             "filter_hex": hex(filter.as_slice()),
-            "cutoff_rev": decimal(cutoff_rev.get()),
+            "cutoff_rev": decimal(cutoff.get()),
         }),
         RecoveredFact::InboundExchange {
             exchange,
@@ -999,11 +999,10 @@ impl<'a> TraceWriter<'a> {
                     | WorkKind::WithClaims
                     | WorkKind::WillPublication
                     | WorkKind::ExpiringPublication
-                    | WorkKind::TimedReplaySubscriptions
                     | WorkKind::ExpireDelivery
                     | WorkKind::RetainedPublication
                     | WorkKind::RetainedQos0
-                    | WorkKind::ReplaySubscriptions
+                    | WorkKind::ReplayPage
                     | WorkKind::AdmitPublication
                     | WorkKind::ClaimedPublication
                     | WorkKind::MultiClaimedPublication

@@ -51,8 +51,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::replay_page::InlineBounds;
-use mqttiumd_contract::retained::MAX_REPLAYS;
+use mqttiumd_contract::replay_page::PAGE_SIZE;
 use mqttiumd_contract::will::WillIntent;
 pub use mqttiumd_store_api::log_frame::WAL_VERSION;
 use mqttiumd_store_api::log_frame::{
@@ -82,7 +81,7 @@ use sha2::{Digest, Sha256};
 
 use crate::content::Contents;
 use crate::image::StateView;
-use crate::replay::{Framed, Page, Replay};
+use crate::replay::Page;
 use crate::{GroupRefused, Owners, Ruling, VolatileStore};
 
 mod handover;
@@ -341,13 +340,9 @@ const TAG_EXPIRE_MESSAGES: u8 = 7;
 const TAG_ADMIN: u8 = 8;
 /// The deliveries one page of a policy purge ended; replayed exactly.
 const TAG_END_DELIVERIES: u8 = 9;
-/// A SUBSCRIBE or a page of a replay from which the access policy kept a
-/// message: its command, then the publications served, in order.
-const TAG_SERVED_REPLAY: u8 = 10;
-/// A SUBSCRIBE whose retained messages come in pages: its command. Under any
-/// other tag they were served with it, whatever the settings of the run that
-/// reads the log would do.
-const TAG_REPLAY_IN_PAGES: u8 = 11;
+/// A page of a replay: its command, the publications it served, in order, and
+/// the topic after which the next page starts, or that none is left.
+const TAG_REPLAY_PAGE: u8 = 10;
 
 const ADMIN_CREATE_SESSION: u8 = 1;
 const ADMIN_ADD_ROUTE: u8 = 2;
@@ -3317,7 +3312,7 @@ impl LogStore {
     /// answered for its own cause. No frame is written.
     fn on_failing_medium(&mut self, commands: &[&Command]) -> Vec<Applied> {
         self.store.durability = Durability::Failing;
-        let replies = commands.iter().map(|c| self.store.apply(c)).collect();
+        let replies = commands.iter().map(|c| self.store.run(c)).collect();
         self.store.durability = Durability::Available;
         replies
     }
@@ -3331,8 +3326,8 @@ impl LogStore {
     ///
     /// Three exceptions: a group whose frame would exceed `MAX_FRAME_BYTES`
     /// is committed as two groups, the first half before the second; so is
-    /// one with a retained replay after a member that may change what it
-    /// serves, split before the replay; and while a
+    /// one with a page of a replay after a member that may change what it
+    /// serves, split before the page; and while a
     /// purge is under way, the members of a group with a claim or a
     /// consumption its fence may refuse are committed one by one.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
@@ -3345,7 +3340,7 @@ impl LogStore {
         match commands {
             [] => return Ok(Vec::new()),
             [only] => return Ok(vec![self.apply(only)]),
-            _ => {}
+            _ => self.store.trim_kept(),
         }
         let mut to_log: Vec<&Command> = Vec::new();
         for &cmd in commands {
@@ -3354,7 +3349,7 @@ impl LogStore {
             }
         }
         if to_log.is_empty() {
-            return Ok(commands.iter().map(|c| self.store.apply(c)).collect());
+            return Ok(commands.iter().map(|c| self.store.run(c)).collect());
         }
         if self.durability == Durability::Failing {
             let replies = self.on_failing_medium(commands);
@@ -3368,14 +3363,14 @@ impl LogStore {
             // depends on the state the members before it leave.
             return Ok(commands.iter().map(|command| self.apply(command)).collect());
         }
-        // What a replay serves is read on the state before the group: it
-        // holds as long as no member before it changes that.
-        if let Some(at) = self.first_replay_after_a_change(commands) {
+        // What a page serves is read on the state before the group: it holds
+        // as long as no member before it changes that.
+        if let Some(at) = self.first_page_after_a_change(commands) {
             return self.apply_in_two(commands, at);
         }
         let ruled: Result<Vec<(&Command, Ruling)>, UnknownCause> = to_log
             .iter()
-            .filter(|command| replaying_session(command.recipe.get()).is_some())
+            .filter(|command| matches!(command.recipe.get(), Recipe::ReplayPage(_)))
             .map(|command| Ok((*command, self.store.ruling(command.recipe.get())?)))
             .collect();
         let Ok(ruled) = ruled else {
@@ -3430,7 +3425,7 @@ impl LogStore {
                     let ruling = ruling.map_or(Ruling::AsIs, |(_, ruling)| ruling);
                     self.store.apply_ruled(c, ruling)
                 } else {
-                    self.store.apply(c)
+                    self.store.run(c)
                 };
                 // Which members need the frame was decided on the state
                 // before the group: no member may turn a settled one into
@@ -3460,14 +3455,16 @@ impl LogStore {
         Ok(replies)
     }
 
-    /// The position in `commands` of the first retained replay after a
-    /// member that may change what it serves, if there is one.
-    fn first_replay_after_a_change(&self, commands: &[&Command]) -> Option<usize> {
+    /// The position in `commands` of the first page of a replay after a member
+    /// that may change what it serves, if there is one.
+    fn first_page_after_a_change(&self, commands: &[&Command]) -> Option<usize> {
         commands.iter().enumerate().find_map(|(at, command)| {
-            let session = replaying_session(command.recipe.get())?;
-            commands[..at]
-                .iter()
-                .any(|earlier| self.store.may_change_replay(earlier.recipe.get(), session))
+            let Recipe::ReplayPage(page) = command.recipe.get() else {
+                return None;
+            };
+            let mut before = commands[..at].iter().map(|earlier| earlier.recipe.get());
+            before
+                .any(|earlier| self.store.may_change_replay(earlier, page.session))
                 .then_some(at)
         })
     }
@@ -3491,14 +3488,6 @@ impl Drop for LogStore {
         for worker in self.ended_workers.drain(..) {
             let _ = worker.join();
         }
-    }
-}
-
-impl LogStore {
-    /// `VolatileStore::set_inline_replays`: the log says how each SUBSCRIBE
-    /// was served, and is read whatever the bounds then are.
-    pub fn set_inline_replays(&mut self, bounds: InlineBounds) {
-        self.store.set_inline_replays(bounds);
     }
 }
 
@@ -3683,8 +3672,9 @@ impl DurableStore for LogStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
+        self.store.trim_kept();
         if self.store.command_needs_no_write(command) {
-            return self.store.apply(command);
+            return self.store.run(command);
         }
         if self.durability == Durability::Failing {
             return self.on_failing_medium(std::slice::from_ref(&command))[0];
@@ -3887,45 +3877,28 @@ fn first_conflicting_member(commands: &[&Command], to_log: &[&Command]) -> Optio
     split
 }
 
-/// The session that `recipe` serves retained messages to, if it serves any.
-fn replaying_session(recipe: &Recipe) -> Option<SessionId> {
-    match recipe {
-        Recipe::ReplayPage(page) => Some(page.session),
-        _ => recipe
-            .replay_subscriptions()
-            .map(|replay| replay.update.session),
-    }
-}
-
-/// The record of `cmd` as it was ruled on: one that recovery, which knows
-/// neither the policy nor the settings of this run, executes as it was.
+/// The record of `cmd` as it was ruled on: one that recovery, which does not
+/// know the policy of this run, executes as it was.
 fn encode_ruled_record(buf: &mut Vec<u8>, cmd: &Command, ruling: &Ruling) {
     match ruling {
         Ruling::Fenced => encode_resolve_and_fence_record(buf, cmd.recipe.operation()),
-        Ruling::Subscribe(Ok(Replay::InPages)) => {
-            buf.push(TAG_REPLAY_IN_PAGES);
+        Ruling::Page(Ok(Page { served, after })) => {
+            buf.push(TAG_REPLAY_PAGE);
             encode_recipe(buf, cmd);
-        }
-        Ruling::Subscribe(Ok(Replay::AtOnce {
-            served,
-            withheld: true,
-        }))
-        | Ruling::Page(Ok(Page {
-            served,
-            withheld: true,
-            ..
-        })) => {
-            buf.push(TAG_SERVED_REPLAY);
-            encode_recipe(buf, cmd);
-            let count = u32::try_from(served.len()).expect("a replay fits in u32");
+            let count = u16::try_from(served.len()).expect("PAGE_SIZE fits in u16");
             buf.extend_from_slice(&count.to_be_bytes());
-            for (publication, _) in served {
+            for publication in served {
                 buf.extend_from_slice(&publication.to_be_bytes());
             }
+            // 0 says that none is left: no page stops at the only node of the tree
+            // whose path is empty, the first one, which has no message.
+            let after = after.as_deref().unwrap_or_default();
+            let length = u32::try_from(after.len()).expect("a topic fits in u32");
+            buf.extend_from_slice(&length.to_be_bytes());
+            buf.extend_from_slice(after);
         }
-        // One refused is refused again when it is run as served at once: the
-        // reasons are in the state, and in the command.
-        Ruling::AsIs | Ruling::Subscribe(_) | Ruling::Page(_) => encode_command_record(buf, cmd),
+        // A page refused is refused when it is run again without what it served.
+        Ruling::AsIs | Ruling::Page(Err(_)) => encode_command_record(buf, cmd),
     }
 }
 
@@ -4584,12 +4557,9 @@ fn take_recipe(cur: &mut Cursor<'_>) -> Result<FrozenRecipe, OpenError> {
 fn replay_command(
     store: &mut VolatileStore,
     command: &Command,
-    framed: Framed<'_>,
+    page: Option<Page>,
 ) -> Result<(), OpenError> {
-    match store
-        .apply_framed(command, framed)
-        .map_err(OpenError::Read)?
-    {
+    match store.apply_framed(command, page).map_err(OpenError::Read)? {
         Some(applied) if !matches!(applied.reply(), StoreReply::Violation(_)) => Ok(()),
         _ => Err(OpenError::Corrupt),
     }
@@ -4627,38 +4597,30 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                         payload,
                         digest: None,
                     },
-                    Framed::AsIs,
+                    None,
                 )?;
             }
-            TAG_REPLAY_IN_PAGES => {
+            TAG_REPLAY_PAGE => {
                 let cmd = Command {
                     recipe: take_recipe(&mut cur)?,
                     payload: None,
                     digest: None,
                 };
-                replay_command(store, &cmd, Framed::InPages)?;
-            }
-            TAG_SERVED_REPLAY => {
-                let cmd = Command {
-                    recipe: take_recipe(&mut cur)?,
-                    payload: None,
-                    digest: None,
-                };
-                let count = cur.take_u32()? as usize;
-                if count > MAX_REPLAYS || cur.remaining() < count.saturating_mul(32) {
+                let count = usize::from(cur.take_u16()?);
+                if count > usize::from(PAGE_SIZE) || cur.remaining() < count * 32 {
                     return Err(OpenError::Corrupt);
                 }
-                let mut served = Vec::new();
-                served
-                    .try_reserve_exact(count)
-                    .map_err(|_| OpenError::Read(ReadError::AllocationFailed))?;
+                let mut served = Vec::with_capacity(count);
                 for _ in 0..count {
-                    served.push(
-                        PublicationId::from_be_slice(cur.take(32)?)
-                            .map_err(|_| OpenError::Corrupt)?,
-                    );
+                    let id = PublicationId::from_be_slice(cur.take(32)?);
+                    served.push(id.map_err(|_| OpenError::Corrupt)?);
                 }
-                replay_command(store, &cmd, Framed::Served(&served))?;
+                let length = cur.take_u32()? as usize;
+                if length > STORED_TOPIC_BYTES {
+                    return Err(OpenError::Corrupt);
+                }
+                let after = Some(cur.take(length)?.to_vec()).filter(|after| !after.is_empty());
+                replay_command(store, &cmd, Some(Page { served, after }))?;
             }
             TAG_OPEN_EPOCH => {
                 let attempt =
@@ -4822,18 +4784,18 @@ mod tests {
     use mqttiumd_contract::access::AllowAll;
     use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes, References};
     use mqttiumd_contract::command::UpdateSubscriptions;
-    use mqttiumd_contract::ids::{Revision, StoreIncarnation};
+    use mqttiumd_contract::ids::{Revision, SessionId, StoreIncarnation};
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
-    use mqttiumd_contract::retained::{ReplaySubscriptions, RetainMask, RetainedPublication};
+    use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
+    use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
     use mqttiumd_lab::store::conformance::{
         TOPIC, World, altered_recipe, fixture_limits, operation_id, power_cuts, publication_id,
         wide,
     };
-    use mqttiumd_lab::store::replay_conformance;
     use mqttiumd_lab::store::retained_conformance::expiry::at;
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_lab::store::wide_conformance;
-    use mqttiumd_store_api::{Budget, DurableState, ReceiptLimit, Shares};
+    use mqttiumd_store_api::{Budget, ReceiptLimit, Shares};
     use mqttiumd_store_sqlite::{Journal, OpenError, StateFile, inspect};
 
     use super::{
@@ -4841,12 +4803,11 @@ mod tests {
         DurableStore, Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_FOOTER_MAGIC,
         FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogPaths, LogRead, LogStore,
         MessageTime, Ordering, Points, Qos, ReadError, Recipe, SharedBytes, StateAt, StoredState,
-        TAG_COMMAND, TAG_SERVED_REPLAY, UnknownCause, VolatileStore, complete_rotation, crc32c,
-        decode_wal_header, encode_command_record, encode_expire_messages_record, encode_wal_header,
-        file_id, is_cut_write, own_temp_dir, read_log, replay_frame_body, seal_segment, tags_equal,
+        TAG_REPLAY_PAGE, UnknownCause, VolatileStore, complete_rotation, crc32c, decode_wal_header,
+        encode_command_record, encode_expire_messages_record, encode_wal_header, file_id,
+        is_cut_write, own_temp_dir, read_log, replay_frame_body, seal_segment, tags_equal,
     };
-    use super::{InlineBounds, Path, TAG_REPLAY_IN_PAGES};
-    use super::{next_path_for, wal_path_for};
+    use super::{Page, Ruling, encode_ruled_record};
 
     /// A frame that wrote nothing is cut from the log. A crash between the two
     /// leaves it: the checkpoint cuts it, though no revision moved.
@@ -4937,26 +4898,14 @@ mod tests {
         let mut kept = world.store.store.messages.iter();
         assert!(kept.all(|(_, message)| message.rest().is_none()));
         drop(kept);
-        let change = GrantedSubscriptionChange {
-            topic: SharedBytes::copy_from(TOPIC, TOPIC.len()).unwrap(),
-            granted: Some(Qos::AtLeastOnce),
-            options: SubscriptionOptions::DEFAULT,
-        };
-        let replay = Command {
-            recipe: FrozenRecipe::freeze(Recipe::ReplaySubscriptions(ReplaySubscriptions {
-                update: UpdateSubscriptions {
-                    operation: operation_id(world.epoch, 2),
-                    session: world.b,
-                    session_revision: Revision::new(1),
-                    route_revision: world.route_revision,
-                    changes: BoundedVec::from_slice(&[change], 1).unwrap(),
-                },
-                first_publication: publication_id(world.epoch, 100),
-            }))
-            .unwrap(),
-            payload: None,
-            digest: None,
-        };
+        let one = Revision::new(1);
+        for (seq, session) in [(5, world.b), (6, world.c)] {
+            let subscribe = subscribe(&world, seq, (session, one), TOPIC);
+            assert!(world.store.apply(&subscribe).committed_now());
+        }
+        let [replay, of_c] =
+            [(100, world.b), (200, world.c)].map(|(seq, session)| page(&world, seq, session));
+        world.route_revision = world.store.snapshot().unwrap().route_revision;
         let [before, after] = [(3, 3), (4, 4)]
             .map(|(sequence, packet)| world.admission(sequence, packet, b"other", &[world.c]));
         let file = world.store.store.filed.take();
@@ -4973,7 +4922,11 @@ mod tests {
         assert_eq!(again.snapshot().unwrap(), expected);
         // Nor does a recovery go on without it.
         let mut frame = 1u16.to_be_bytes().to_vec();
-        encode_command_record(&mut frame, &replay);
+        let served = Page {
+            served: vec![publication_id(world.epoch, 1)],
+            after: None,
+        };
+        encode_ruled_record(&mut frame, &replay, &Ruling::Page(Ok(served)));
         let file = again.store.filed.take();
         let unread = replay_frame_body(&frame, &mut again.store);
         assert!(matches!(
@@ -4983,20 +4936,11 @@ mod tests {
         again.store.filed = file;
         assert_eq!(again.snapshot().unwrap(), expected);
         // Read once, it is served to all who ask for it.
-        let of_c = altered_recipe(&replay, |recipe| {
-            let Recipe::ReplaySubscriptions(mut replay) = recipe else {
-                panic!("not a replay");
-            };
-            replay.update.operation = operation_id(world.epoch, 5);
-            replay.update.session = world.c;
-            replay.first_publication = publication_id(world.epoch, 100_000);
-            Recipe::ReplaySubscriptions(replay)
-        });
         assert!(again.apply(&replay).committed_now());
         again.store.filed = None;
         let reply = again.apply(&of_c);
         assert!(reply.committed_now(), "{reply:?}");
-        let topics = [1, 100, 100_000].map(|sequence| {
+        let topics = [1, 100_000, 200_000].map(|sequence| {
             let message = again
                 .store
                 .messages
@@ -5009,7 +4953,8 @@ mod tests {
         for _ in 0..2 {
             for session in [world.b, world.c] {
                 let page = again.read_work(session, None, 8).unwrap();
-                let copy = page.items.as_slice().last().unwrap();
+                let mut copies = page.items.as_slice().iter();
+                let copy = copies.find(|copy| copy.retain).unwrap();
                 assert_eq!(
                     (copy.topic.as_slice(), copy.payload.as_slice()),
                     (TOPIC, &b"value"[..])
@@ -5020,6 +4965,52 @@ mod tests {
             assert!(kept.all(|(_, message)| message.rest().is_none()));
         }
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The SUBSCRIBE `seq` of `session` to `filter`.
+    fn subscribe<S: DurableStore>(
+        world: &World<S>,
+        seq: u64,
+        (session, revision): (SessionId, Revision),
+        filter: &[u8],
+    ) -> Command {
+        let change = GrantedSubscriptionChange {
+            topic: SharedBytes::copy_from(filter, 16).unwrap(),
+            granted: Some(Qos::AtLeastOnce),
+            options: SubscriptionOptions::DEFAULT,
+        };
+        of(Recipe::UpdateSubscriptions(UpdateSubscriptions {
+            operation: operation_id(world.epoch, seq),
+            session,
+            session_revision: revision,
+            route_revision: world.store.snapshot().unwrap().route_revision,
+            changes: BoundedVec::from_slice(&[change], 1).unwrap(),
+        }))
+    }
+
+    /// The page `seq` of the replay that `session` has open.
+    fn page<S: DurableStore>(world: &World<S>, seq: u64, session: SessionId) -> Command {
+        let state = world.store.snapshot().unwrap();
+        let mut open = state.replay_streams.keys();
+        let &(_, cutoff, change) = open.find(|key| key.0 == session).unwrap();
+        of(Recipe::ReplayPage(ReplayPage {
+            operation: operation_id(world.epoch, seq),
+            session,
+            session_revision: state.sessions[&session].revision,
+            cutoff,
+            change,
+            first_publication: publication_id(world.epoch, seq * 1_000),
+            limit: PAGE_SIZE,
+            observed: at(0),
+        }))
+    }
+
+    fn of(recipe: Recipe) -> Command {
+        Command {
+            recipe: FrozenRecipe::freeze(recipe).unwrap(),
+            payload: None,
+            digest: None,
+        }
     }
 
     /// Changes left in the middle, by an attempt that could not undo them, are
@@ -5177,13 +5168,11 @@ mod tests {
         let commands = narrowed_replays(&mut world);
         let whole = frames(&commands, Some(Arc::new(AllowAll)));
         assert_eq!(whole, frames(&commands, None));
-        assert!(whole.iter().all(|body| body[2] == TAG_COMMAND));
     }
 
-    /// Clients that come back together and subscribe share one frame, hence one
-    /// sync, even with a policy that rules on what each is served: only a
-    /// command of the same session, or one that changes a retained message,
-    /// comes between two replays.
+    /// Clients that come back together share one frame, hence one sync, for
+    /// their SUBSCRIBEs, then another for the pages of their replays, even with
+    /// a policy that rules on what each is served.
     #[test]
     fn the_replays_of_a_mass_of_sessions_share_one_frame() {
         let mut world = World::with_limits(&VolatileStore::create, limits());
@@ -5191,6 +5180,7 @@ mod tests {
         let limits = Limits {
             max_targets_per_admission: 64,
             max_route_targets: 64,
+            references: Shares::of(256),
             ..limits()
         };
         let directory = std::env::temp_dir().join(format!("mqttiumd-mass-{}", std::process::id()));
@@ -5206,26 +5196,57 @@ mod tests {
         for command in &retained[..3] {
             assert!(world.store.apply(command).committed_now());
         }
-        let commands: Vec<_> = (0..64)
-            .map(|rank| subscription_of_a_new_session(&mut world, 1_000 + rank, rank))
+        let sessions: Vec<_> = (0..64)
+            .map(|rank| {
+                let client_id = format!("mass-{rank}").into_bytes();
+                let created = world.store.admin(AdminCommand::CreateSession { client_id });
+                let Ok(AdminDone::SessionCreated { session, revision }) = created else {
+                    panic!("not created: {created:?}");
+                };
+                (session, revision)
+            })
             .collect();
-        let start = world.store.wal_len;
-        let replies = world
-            .store
-            .apply_group(&commands.iter().collect::<Vec<_>>())
-            .unwrap();
-        assert!(replies.iter().all(|reply| reply.committed_now()));
-        let log = std::fs::read(&world.store.wal_path).unwrap();
-        let frame = &log[start as usize..world.store.wal_len as usize];
-        let length = u32::from_be_bytes(frame[..4].try_into().unwrap());
-        assert_eq!(
-            u64::from(length) + FRAME_HEADER_LEN + FRAME_FOOTER_LEN,
-            frame.len() as u64,
-            "one frame"
-        );
-        assert_eq!(frame[4..6], 64u16.to_be_bytes(), "of every command");
+        let one_frame = |world: &mut World<LogStore>, commands: &[Command]| {
+            let start = world.store.wal_len;
+            let replies = world
+                .store
+                .apply_group(&commands.iter().collect::<Vec<_>>());
+            let replies = replies.unwrap();
+            assert!(replies.iter().all(Applied::committed_now), "{replies:?}");
+            let log = std::fs::read(&world.store.wal_path).unwrap();
+            let frame = &log[start as usize..world.store.wal_len as usize];
+            let length = u32::from_be_bytes(frame[..4].try_into().unwrap());
+            assert_eq!(
+                u64::from(length) + FRAME_HEADER_LEN + FRAME_FOOTER_LEN,
+                frame.len() as u64,
+                "one frame"
+            );
+            assert_eq!(frame[4..6], 64u16.to_be_bytes(), "of every command");
+        };
+        let routes = world.store.snapshot().unwrap().route_revision.get();
+        let subscribes: Vec<_> = (0..)
+            .zip(&sessions)
+            .map(|(rank, session)| {
+                altered_recipe(
+                    &subscribe(&world, 1_000 + rank, *session, b"+/+"),
+                    |recipe| {
+                        let Recipe::UpdateSubscriptions(mut update) = recipe else {
+                            panic!("a SUBSCRIBE");
+                        };
+                        update.route_revision = Revision::new(routes + rank);
+                        Recipe::UpdateSubscriptions(update)
+                    },
+                )
+            })
+            .collect();
+        one_frame(&mut world, &subscribes);
+        let pages: Vec<_> = (2_000..)
+            .zip(&sessions)
+            .map(|(seq, (session, _))| page(&world, seq, *session))
+            .collect();
+        one_frame(&mut world, &pages);
         let state = world.store.snapshot().unwrap();
-        assert_eq!(state.obligations.len(), 64, "`r/1` for each");
+        assert_eq!(state.obligations.len(), 128, "`r/1` and `r/2` for each");
         drop(world);
         let again =
             LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true).unwrap();
@@ -5234,202 +5255,75 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// The SUBSCRIBE of a client that has just connected, the one after `rank`
-    /// others, to the messages `hiding_policy` hides and to one it does not.
-    fn subscription_of_a_new_session(world: &mut World<LogStore>, seq: u64, rank: u64) -> Command {
-        let created = world.store.admin(AdminCommand::CreateSession {
-            client_id: format!("mass-{rank}").into_bytes(),
-        });
-        let Ok(AdminDone::SessionCreated { session, revision }) = created else {
-            panic!("not created: {created:?}");
-        };
-        let change = |topic: &[u8]| GrantedSubscriptionChange {
-            topic: SharedBytes::copy_from(topic, 16).unwrap(),
-            granted: Some(Qos::AtLeastOnce),
-            options: SubscriptionOptions::DEFAULT,
-        };
-        let recipe = Recipe::ReplaySubscriptions(ReplaySubscriptions {
-            update: UpdateSubscriptions {
-                operation: operation_id(world.epoch, seq),
-                session,
-                session_revision: revision,
-                route_revision: Revision::new(world.route_revision.get() + rank),
-                changes: BoundedVec::from_slice(&[change(b"a/#"), change(b"r/1")], 2).unwrap(),
-            },
-            first_publication: publication_id(world.epoch, seq * 1_000_000),
-        });
-        Command {
-            recipe: FrozenRecipe::freeze(recipe).unwrap(),
-            payload: None,
-            digest: None,
-        }
-    }
-
-    /// Recovery serves the publications the record names, in their order,
-    /// and refuses a record that names another.
+    /// Recovery serves the messages that the record of a page names, those that
+    /// were replaced since the SUBSCRIBE too, and goes on from where it says.
+    /// It refuses a record that names what is no retained message, one cut
+    /// short, and one of another command.
     #[test]
-    fn a_served_replay_names_retained_values_its_filters_match() {
+    fn the_record_of_a_page_says_what_it_served() {
         let mut world = World::with_limits(&VolatileStore::create, limits());
         let commands = narrowed_replays(&mut world);
-        let body = frames(&commands[..4], Some(hiding_policy())).remove(3);
-        assert_eq!(body[2], TAG_SERVED_REPLAY);
+        let before = &commands[..6];
+        let bodies = frames(&commands[..7], Some(hiding_policy()));
+        let body = &bodies[6];
+        assert_eq!(body[2], TAG_REPLAY_PAGE);
         let recovered = |body: &[u8]| {
-            let mut world = World::with_limits(&VolatileStore::create, limits());
-            for command in &commands[..3] {
-                assert!(world.store.apply(command).committed_now());
+            let mut store = World::with_limits(&VolatileStore::create, limits()).store;
+            for command in before {
+                assert!(store.apply(command).committed_now());
             }
-            replay_frame_body(body, &mut world.store)
-                .map(|()| world.store.snapshot().unwrap().obligations.len())
+            replay_frame_body(body, &mut store).map(|()| store.snapshot().unwrap())
         };
-        assert_eq!(recovered(&body).unwrap(), 4, "r/1 and r/2 for each filter");
-        let last = body.len() - 32;
+        let state = recovered(body).unwrap();
+        let given: Vec<_> = state.publications.values().collect();
+        let given = given.iter().filter_map(|row| row.retained_version);
+        let first = [3, 4].map(|seq| publication_id(world.epoch, seq));
+        assert!(given.eq(first), "r/1 and r/2 as they were");
+        // The record ends with the messages, then where the page stops.
+        let last = body.len() - 4 - 32;
         let mut unknown = body.clone();
-        unknown[last..].fill(0xff);
+        unknown[last..last + 32].fill(0xff);
         assert!(matches!(recovered(&unknown), Err(OpenError::Corrupt)));
-        let mut swapped = body.clone();
-        swapped[last - 96..last - 32].rotate_left(32);
-        assert!(matches!(recovered(&swapped), Err(OpenError::Corrupt)));
         assert!(matches!(recovered(&body[..last]), Err(OpenError::Corrupt)));
-    }
-
-    /// What the store at `path` holds for a program whose SUBSCRIBEs serve
-    /// themselves what `bounds` allow.
-    fn read_under(path: &Path, bounds: InlineBounds) -> DurableState {
-        let (mut store, _) =
-            StoredState::read(path, None, |rows| VolatileStore::of_rows(rows)).unwrap();
-        let (revision, incarnation) = (store.revision, store.ledger.incarnation());
-        store.set_inline_replays(bounds);
-        let paths = LogPaths {
-            path,
-            wal_path: &wal_path_for(path),
-            next_path: &next_path_for(path),
+        let mut of_a_claim = 1u16.to_be_bytes().to_vec();
+        let page = Page {
+            served: Vec::new(),
+            after: None,
         };
-        read_log(&paths, &mut store, revision, incarnation).unwrap();
-        store.snapshot().unwrap()
+        let claim = &commands
+            .iter()
+            .find(|command| matches!(command.recipe.get(), Recipe::ClaimDelivery(_)));
+        encode_ruled_record(&mut of_a_claim, claim.unwrap(), &Ruling::Page(Ok(page)));
+        assert!(matches!(recovered(&of_a_claim), Err(OpenError::Corrupt)));
+        // A retained message shares its content, another has its own.
+        world.route_revision = state.route_revision;
+        let live = world.admission(20, 20, b"live", &[world.b]);
+        let mut store = VolatileStore::reopen(state);
+        assert!(store.apply(&live).committed_now());
+        let mut names_it = body.clone();
+        let id = publication_id(world.epoch, 20);
+        names_it[last..last + 32].copy_from_slice(&id.to_be_bytes());
+        let refused = replay_frame_body(&names_it, &mut store);
+        assert!(matches!(refused, Err(OpenError::Corrupt)));
     }
-
-    /// No replay with a message is served at once.
-    const ALWAYS_IN_PAGES: InlineBounds = InlineBounds {
-        nodes: 0,
-        messages: 0,
-    };
-    const READERS: [InlineBounds; 3] = [InlineBounds::WHOLE, InlineBounds::FORMAT, ALWAYS_IN_PAGES];
 
     /// Each replay under way holds the text of the row of its filter.
-    fn replays_share_the_text_of_their_filters(store: &VolatileStore) {
-        for ((_, filter), _) in store.streams.rows().iter() {
-            let (held, _) = store.routes.get_key_value(filter.as_slice()).unwrap();
-            assert!(filter.shares_storage_with(held));
-        }
-    }
-
-    /// The log says how each SUBSCRIBE was served: a program that would serve
-    /// it otherwise comes to the same state.
     #[test]
-    fn a_log_gives_the_state_it_was_written_from_whatever_serves_a_replay_now() {
-        let directory =
-            std::env::temp_dir().join(format!("mqttiumd-bounds-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let last = std::cell::RefCell::new(directory.clone());
-        let create = |written, incarnation, limits| {
-            static LOGS: AtomicU64 = AtomicU64::new(0);
-            let name = format!("{}.db", LOGS.fetch_add(1, Ordering::Relaxed));
-            *last.borrow_mut() = directory.join(name);
-            let mut store =
-                LogStore::open_or_create(&last.borrow(), incarnation, limits, None, false).unwrap();
-            store.set_inline_replays(written);
-            store
-        };
-        let read_by_all = |state: &DurableState| {
-            for bounds in READERS {
-                assert_eq!(read_under(&last.borrow(), bounds), *state, "{bounds:?}");
-            }
-        };
-
-        // In one group: three messages, a SUBSCRIBE, two messages, and two
-        // SUBSCRIBEs, the last of which adds to the replays of the first. The
-        // policy keeps a message from each.
+    fn a_replay_shares_the_text_of_its_filter() {
         let mut world = World::with_limits(&VolatileStore::create, limits());
         let commands = narrowed_replays(&mut world);
-        for written in READERS {
-            let mut world = World::with_limits(&|i, l| create(written, i, l), limits());
-            world.store.set_access_policy(hiding_policy());
-            let mut one_by_one = World::with_limits(&VolatileStore::create, limits());
-            one_by_one.store.set_inline_replays(written);
-            one_by_one.store.set_access_policy(hiding_policy());
-            let group: Vec<_> = commands[..8].iter().collect();
-            let replies = world.store.apply_group(&group).unwrap();
-            let alone: Vec<_> = (group.iter())
-                .map(|command| one_by_one.store.apply(command))
-                .collect();
-            assert_eq!(replies, alone);
-            let state = world.store.snapshot().unwrap();
-            assert_eq!(state, one_by_one.store.snapshot().unwrap());
-            let in_pages = written == ALWAYS_IN_PAGES;
-            assert_eq!(!state.replay_streams.is_empty(), in_pages);
-            assert_eq!(state.obligations.is_empty(), in_pages);
-            replays_share_the_text_of_their_filters(&world.store.store);
-            replays_share_the_text_of_their_filters(&VolatileStore::reopen(state.clone()));
-            drop(world);
-            read_by_all(&state);
+        let mut store = World::with_limits(&VolatileStore::create, limits()).store;
+        for command in &commands[..4] {
+            assert!(store.apply(command).committed_now());
         }
-
-        // Every history of the replays in pages, at each of its restarts.
-        replay_conformance::a_store_replays_as_the_reference_does(
-            &|i, l| create(InlineBounds::FORMAT, i, l),
-            &|store| {
-                let (state, limits) = (store.snapshot().unwrap(), store.limits().unwrap());
-                drop(store);
-                read_by_all(&state);
-                let incarnation = state.ledger.incarnation();
-                let mut store =
-                    LogStore::open_or_create(&last.borrow(), incarnation, limits, None, true)
-                        .unwrap();
-                store.set_inline_replays(InlineBounds::FORMAT);
-                store
-            },
-        );
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    /// A SUBSCRIBE served in pages has a record of its own, and no other
-    /// command has it.
-    #[test]
-    fn only_a_subscribe_is_served_in_pages() {
-        let mut world = World::with_limits(&VolatileStore::create, limits());
-        let commands = narrowed_replays(&mut world);
-        let bodies = frames(&commands[..4], None);
-        let recovered = |body: &[u8]| {
-            let mut world = World::with_limits(&VolatileStore::create, limits());
-            for body in &bodies[..3] {
-                replay_frame_body(body, &mut world.store).unwrap();
+        for store in [&VolatileStore::reopen(store.snapshot().unwrap()), &store] {
+            assert_eq!(store.streams.len(), 2);
+            for (_, replay) in store.streams.rows().iter() {
+                let filter = replay.filter.as_slice();
+                let (held, _) = store.routes.get_key_value(filter).unwrap();
+                assert!(replay.filter.shares_storage_with(held));
             }
-            replay_frame_body(body, &mut world.store).map(|()| world.store.snapshot().unwrap())
-        };
-        let in_pages = |body: &[u8]| {
-            assert_eq!((body[2], body.last()), (TAG_COMMAND, Some(&0)));
-            let mut body = body[..body.len() - 1].to_vec();
-            body[2] = TAG_REPLAY_IN_PAGES;
-            body
-        };
-        let state = recovered(&in_pages(&bodies[3])).unwrap();
-        assert_eq!(
-            (state.replay_streams.len(), state.obligations.len()),
-            (2, 0)
-        );
-        let claim = world.admission(1, 7, b"payload", &[]);
-        let mut body = 1u16.to_be_bytes().to_vec();
-        encode_command_record(
-            &mut body,
-            &Command {
-                payload: None,
-                ..claim
-            },
-        );
-        assert!(matches!(
-            recovered(&in_pages(&body)),
-            Err(OpenError::Corrupt)
-        ));
+        }
     }
 
     /// A wide publication comes back from its record as it was, its targets
@@ -5863,7 +5757,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_frame_body_refuses_truncated_served_and_purge_counts() {
+    fn replay_frame_body_refuses_truncated_page_and_purge_counts() {
         let mut store = VolatileStore::create(StoreIncarnation::new(1), limits());
 
         // TAG_END_DELIVERIES declaring max rows with zero entry bytes left.
@@ -5877,36 +5771,25 @@ mod tests {
             Err(OpenError::Corrupt)
         ));
 
-        // TAG_SERVED_REPLAY declaring MAX_REPLAYS with zero publication bytes left.
-        let epoch = mqttiumd_contract::ids::RunEpoch::new(1);
-        let op = operation_id(epoch, 1);
-        let recipe = Recipe::ReplaySubscriptions(ReplaySubscriptions {
-            update: UpdateSubscriptions {
-                operation: op,
-                session: mqttiumd_contract::ids::SessionId::new(1),
-                session_revision: Revision::new(1),
-                route_revision: Revision::new(1),
-                changes: BoundedVec::from_slice(
-                    &[GrantedSubscriptionChange {
-                        topic: SharedBytes::copy_from(b"t", 16).unwrap(),
-                        granted: Some(Qos::AtLeastOnce),
-                        options: SubscriptionOptions::DEFAULT,
-                    }],
-                    1,
-                )
-                .unwrap(),
-            },
-            first_publication: publication_id(epoch, 1),
-        });
-        let frozen = FrozenRecipe::freeze(recipe).unwrap();
-        let bytes = frozen.to_canonical_bytes();
+        // TAG_REPLAY_PAGE declaring PAGE_SIZE messages with zero bytes left.
+        let world = World::with_limits(&VolatileStore::create, limits());
+        let recipe = of(Recipe::ReplayPage(ReplayPage {
+            operation: operation_id(world.epoch, 1),
+            session: world.b,
+            session_revision: Revision::new(1),
+            cutoff: Revision::new(1),
+            change: 0,
+            first_publication: publication_id(world.epoch, 1),
+            limit: PAGE_SIZE,
+            observed: at(0),
+        }));
+        let bytes = recipe.recipe.to_canonical_bytes();
         let mut served_body = Vec::new();
         served_body.extend_from_slice(&1u16.to_be_bytes());
-        served_body.push(TAG_SERVED_REPLAY);
+        served_body.push(TAG_REPLAY_PAGE);
         served_body.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         served_body.extend_from_slice(&bytes);
-        served_body
-            .extend_from_slice(&(mqttiumd_contract::retained::MAX_REPLAYS as u32).to_be_bytes());
+        served_body.extend_from_slice(&PAGE_SIZE.to_be_bytes());
         assert!(matches!(
             replay_frame_body(&served_body, &mut store),
             Err(OpenError::Corrupt)

@@ -14,7 +14,6 @@ use crate::image::StateView;
 #[cfg(feature = "log-write-points")]
 use crate::messages::contents;
 use crate::messages::{HeldContent, Message, Rest};
-use crate::replay::Served;
 
 /// Where the messages are once a checkpoint wrote them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,8 +50,8 @@ impl VolatileStore {
     /// What a replay copies of the retained messages it serves is in memory:
     /// read again where the file alone has it, once for all who ask for it
     /// until the next checkpoint.
-    pub(crate) fn bring_back(&mut self, served: Option<&Served>) -> Result<(), ReadError> {
-        for &(id, _) in served.into_iter().flatten() {
+    pub(crate) fn bring_back(&mut self, served: &[PublicationId]) -> Result<(), ReadError> {
+        for &id in served {
             let Some(message) = self.messages.get(&id) else {
                 continue;
             };
@@ -87,7 +86,8 @@ impl VolatileStore {
     /// The file holds the message `id` for good, unless it has gone: its
     /// content leaves the memory, with all that never changes of it.
     pub(crate) fn leave_memory(&mut self, id: PublicationId) {
-        let is_retained = self.is_retained(id);
+        // A kept value has its topic too: `KeptValues` finds it by that.
+        let has_topic = self.is_retained(id) || self.is_kept(id);
         let Some(message) = self.messages.unwritten().get_mut(&id) else {
             return;
         };
@@ -96,7 +96,7 @@ impl VolatileStore {
         {
             shared.bytes = None;
         }
-        message.leave_memory(id, is_retained, self.claims.unwritten());
+        message.leave_memory(id, has_topic, self.claims.unwritten());
     }
 
     /// The contents in memory, those in the file alone, and the messages whose

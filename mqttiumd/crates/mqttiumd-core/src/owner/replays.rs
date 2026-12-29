@@ -1,10 +1,11 @@
 //! The replays of retained messages that come in pages.
 //!
-//! The store keeps each replay and how far it has come. The owner keeps which
-//! filters of each session are replayed, to ask for their pages: those of the
-//! lowest cut-off first, for a read of the stored work shows nothing beyond it.
+//! The store keeps each replay and how far it has come. The owner keeps those
+//! that each session has, to ask for their pages: those of the lowest cut-off
+//! first, for a read of the stored work shows nothing beyond it.
 
 use super::*;
+use crate::contract::outcome::OpenedReplays;
 use crate::contract::pubsub::GrantedSubscriptionChange;
 use crate::contract::receipts::ReceiptClass;
 use crate::contract::replay_page::{self, PAGE_SIZE, ReplayPage};
@@ -14,12 +15,13 @@ use core::convert::Infallible;
 /// The next page is asked when fewer copies than this are left to send.
 const COPIES_AHEAD: usize = 32;
 
-/// The replay of one filter of a session. In the order in which they are
-/// served.
+/// A replay of a filter of a session: each SUBSCRIBE has its own. In the order in
+/// which they are served.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Replay {
-    /// The revision of the SUBSCRIBE that started it.
+    /// The revision of the SUBSCRIBE that opened it, and its place there.
     cutoff: Revision,
+    change: u8,
     filter: SharedBytes,
 }
 
@@ -33,9 +35,7 @@ struct SessionReplays {
     one_by_one: u16,
     /// It refused even one copy: it has another that has expired, which the
     /// owner has let go. Nothing is asked before the store has removed it. It
-    /// cannot be one that the owner has still to read: a SUBSCRIBE stores no
-    /// copy itself while a replay is under way, and a session has one change of
-    /// its subscriptions with the store at a time.
+    /// cannot be one that the owner has still to read: only the pages store any.
     expired_copy: bool,
 }
 
@@ -115,8 +115,8 @@ pub(super) struct Replays {
 }
 
 impl Replays {
-    pub(super) fn holds(&self, session: SessionId, filter: &SharedBytes) -> bool {
-        self.of(session).any(|replay| replay.filter == *filter)
+    pub(super) fn holds(&self, session: SessionId, cutoff: Revision, change: u8) -> bool {
+        (self.of(session)).any(|replay| (replay.cutoff, replay.change) == (cutoff, change))
     }
 
     fn of(&self, session: SessionId) -> impl Iterator<Item = &Replay> {
@@ -163,14 +163,9 @@ impl Owner {
         self.replays.sessions.contains_key(&session)
     }
 
-    pub(super) fn open_replay(
-        &mut self,
-        session: SessionId,
-        filter: SharedBytes,
-        cutoff: Revision,
-    ) {
+    fn open_replay(&mut self, session: SessionId, replay: Replay) {
         let replays = self.replays.sessions.entry(session).or_default();
-        replays.under_way.insert(Replay { cutoff, filter });
+        replays.under_way.insert(replay);
         // The live messages wait for its copies.
         self.hold_qos0(session, true);
         // Copies of a replay before it may be left, also from before a restart.
@@ -181,13 +176,18 @@ impl Owner {
         &mut self,
         session: SessionId,
         filter: SharedBytes,
-        cutoff: Revision,
+        (cutoff, change): (Revision, u8),
     ) {
         // The facts give the filter twice: the replay shares that of its route.
         let route = (session, filter);
         let held = self.route_by_key.get_key_value(&route);
         let filter = held.map_or(&route.1, |((_, filter), _)| filter).clone();
-        self.open_replay(session, filter, cutoff);
+        let replay = Replay {
+            cutoff,
+            change,
+            filter,
+        };
+        self.open_replay(session, replay);
     }
 
     /// Ends the replays of `session` that `ended` names, if there are any. The
@@ -204,14 +204,17 @@ impl Owner {
         }
     }
 
-    /// Whether one of `changes`, their routes not applied yet, is owed the
-    /// retained messages of its filter.
-    pub(super) fn owes_replay(
+    /// Whether `changes`, their routes not applied yet, may have opened these
+    /// replays: each is owed the retained messages of its filter.
+    pub(super) fn may_open(
         &self,
         session: SessionId,
         changes: &[GrantedSubscriptionChange],
+        opened: OpenedReplays,
     ) -> bool {
-        self.replayed(session, changes).iter().any(Option::is_some)
+        let owed = self.replayed(session, changes);
+        let mut places = (0..u8::BITS as usize).filter(|at| opened.changes & 1 << at != 0);
+        opened.changes != 0 && places.all(|at| matches!(owed.get(at), Some(Some(_))))
     }
 
     /// `replay_page::replays`, for the routes the owner holds.
@@ -228,24 +231,26 @@ impl Owner {
     }
 
     /// The store has committed `changes` to the routes of `session`, which the
-    /// owner has not applied yet. The replays they start come in pages, from
-    /// `cutoff`; without one, the commit has served them whole.
+    /// owner has not applied yet, and `opened` these replays. A subscription that
+    /// goes takes its own with it; one that is made again leaves those before.
     pub(super) fn replays_changed(
         &mut self,
         session: SessionId,
         changes: &[GrantedSubscriptionChange],
-        cutoff: Option<Revision>,
+        opened: Option<OpenedReplays>,
     ) {
-        if cutoff.is_none() && !self.replaying(session) {
-            return;
-        }
-        let replayed = self.replayed(session, changes);
-        for (change, replayed) in changes.iter().zip(replayed) {
-            if replayed.is_some() || change.granted.is_none() {
+        for (at, change) in (0u8..).zip(changes) {
+            if change.granted.is_none() {
                 self.end_replay(session, |replay| replay.filter == change.topic);
-            }
-            if let (Some(_), Some(cutoff)) = (replayed, cutoff) {
-                self.open_replay(session, change.topic.clone(), cutoff);
+            } else if let Some(opened) = opened
+                && opened.changes & 1 << at != 0
+            {
+                let replay = Replay {
+                    cutoff: opened.cutoff,
+                    change: at,
+                    filter: change.topic.clone(),
+                };
+                self.open_replay(session, replay);
             }
         }
     }
@@ -326,8 +331,8 @@ impl Owner {
             operation,
             session,
             session_revision,
-            filter: replay.filter.clone(),
-            expected_cutoff_rev: replay.cutoff,
+            cutoff: replay.cutoff,
+            change: replay.change,
             first_publication: self.reserve_publications(u64::from(limit), draft)?,
             limit,
             observed: self.message_now.ok_or(IMPOSSIBLE)?,
@@ -371,8 +376,7 @@ impl Owner {
     }
 
     /// The outcome of the page that `operation` asked for is known. Its replay
-    /// may have ended or started again meanwhile: the answer says nothing of
-    /// the one that has another cut-off.
+    /// may have ended meanwhile: the answer says nothing of the others.
     pub(super) fn replay_page_done(
         &mut self,
         operation: OperationId,

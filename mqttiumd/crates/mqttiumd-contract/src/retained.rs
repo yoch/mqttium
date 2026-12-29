@@ -1,8 +1,6 @@
 //! Bounded retained values and transactional subscription replay (ADR 0032).
 use crate::capacity::BoundedVec;
-use crate::command::{
-    AdmitPublication, Costs, PayloadRef, Recipe, RecipeError, Target, UpdateSubscriptions,
-};
+use crate::command::{AdmitPublication, Costs, PayloadRef, Recipe, RecipeError, Target};
 use crate::ids::{
     ConnectionGeneration, OperationId, PayloadId, PublicationId, RequestId, Revision, SessionId,
 };
@@ -15,8 +13,6 @@ pub const MAX_RETAINED_TOPICS: usize = 4_096;
 pub const MAX_RETAIN_MASK_TARGETS: usize = 1_024;
 /// Historical target count threshold for legacy 16-bit RETAIN masks.
 pub const LEGACY_MAX_TARGETS: usize = 16;
-/// Eight ordered filter occurrences, each selecting at most the inventory.
-pub const MAX_REPLAYS: usize = crate::pubsub::MAX_FILTERS * MAX_RETAINED_TOPICS;
 
 /// Compact canonical per-target RETAIN bitset (RAP).
 ///
@@ -220,33 +216,6 @@ pub struct RetainedQos0 {
     pub retain_targets: RetainMask,
 }
 
-/// New tag 12. All replay publication identities are reserved before submission.
-/// The store consumes only a prefix; unused identities are burned, never reused.
-#[derive(PartialEq, Eq, Debug)]
-pub struct ReplaySubscriptions {
-    pub update: UpdateSubscriptions,
-    pub first_publication: PublicationId,
-}
-
-pub(crate) fn check(recipe: &Recipe) -> Result<(), RecipeError> {
-    match recipe {
-        Recipe::RetainedPublication(value) => value.check_retained(),
-        Recipe::RetainedQos0(value) => value.check_retained(),
-        Recipe::ReplaySubscriptions(value) => value.check_retained(),
-        _ => Err(RecipeError::InvalidField("retained_recipe")),
-    }
-}
-
-pub(crate) fn encode(recipe: &Recipe, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-    match recipe {
-        Recipe::RetainedPublication(value) => value.encode_retained(out)?,
-        Recipe::ReplaySubscriptions(value) => value.encode_retained(out)?,
-        Recipe::RetainedQos0(value) => value.encode_retained(out)?,
-        _ => return Err(RecipeError::InvalidField("retained_recipe")),
-    }
-    Ok(())
-}
-
 pub(crate) fn decode(
     kind: u8,
     bytes: &mut &[u8],
@@ -257,14 +226,11 @@ pub(crate) fn decode(
     use crate::command::{DeliveryCause, Reader};
     use crate::ids::DeliveryId;
     let mut r = Reader { bytes };
-    let recipe = if matches!(kind, 10 | 12 | 20) {
+    let recipe = if matches!(kind, 10 | 20) {
         let len = r.u32()? as usize;
         let nested = r.take(len)?;
         // Reject nested extensions before decoding: depth is exactly one.
-        if nested.len() < 7
-            || (matches!(kind, 10 | 20) && nested[6] != 1)
-            || (kind == 12 && !matches!(nested[6], 7 | 9))
-        {
+        if nested.len() < 7 || nested[6] != 1 {
             return Err(RecipeError::InvalidField("retained_nested_kind"));
         }
         match Recipe::decode_canonical(nested, max_targets, max_topic)? {
@@ -286,13 +252,6 @@ pub(crate) fn decode(
                 Recipe::RetainedPublication(RetainedPublication {
                     admission,
                     retain_targets,
-                })
-            }
-            Recipe::UpdateSubscriptions(update) if kind == 12 => {
-                Recipe::ReplaySubscriptions(ReplaySubscriptions {
-                    update,
-                    first_publication: PublicationId::from_be_slice(r.take(32)?)
-                        .map_err(|_| RecipeError::Truncated)?,
                 })
             }
             _ => return Err(RecipeError::InvalidField("retained_nested_kind")),
@@ -452,17 +411,6 @@ impl RetainedQos0 {
     }
 }
 
-impl ReplaySubscriptions {
-    pub(crate) fn check_retained(&self) -> Result<(), RecipeError> {
-        self.update.check_retained()?;
-        check_identity_range(
-            self.update.operation,
-            self.first_publication,
-            MAX_REPLAYS as u64,
-        )
-    }
-}
-
 /// Checks that `count` consecutive identities, the first of them `first`,
 /// exist and are of the producer of `operation`.
 pub(crate) fn check_identity_range(
@@ -549,19 +497,6 @@ impl RetainedQos0 {
                 .ok_or(RecipeError::InvalidField("retain_targets"))?;
             out.extend_from_slice(&mask.to_be_bytes());
         }
-
-        Ok(())
-    }
-}
-
-impl ReplaySubscriptions {
-    pub(crate) fn encode_retained(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        out.push(12);
-        let mut nested = Vec::new();
-        self.update.encode_retained(&mut nested)?;
-        out.extend_from_slice(&(nested.len() as u32).to_be_bytes());
-        out.extend_from_slice(&nested);
-        out.extend_from_slice(&self.first_publication.to_be_bytes());
 
         Ok(())
     }

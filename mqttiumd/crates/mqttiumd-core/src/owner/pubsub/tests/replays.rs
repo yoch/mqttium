@@ -3,6 +3,7 @@ use super::order::{PUBLISHER, at, claimable, is_claimed, item, persisted, publis
 use super::*;
 use crate::contract::live::Qos0Frame;
 use crate::contract::message_expiry::ExpiredDelivery;
+use crate::contract::outcome::OpenedReplays;
 use crate::contract::pubsub::{
     FilterList, LiveOrigin, Qos0Origin, SubscriptionFilter, SubscriptionOptions,
 };
@@ -89,8 +90,8 @@ pub(super) fn unsubscribe(filter: &[u8]) -> InboundPacket {
     }
 }
 
-/// `packet` of the target, which the store commits. The retained messages it
-/// asks for come in pages from `cutoff`, or are all in the commit.
+/// `packet` of the target, which the store commits. It opens a replay at
+/// `cutoff` for each filter that is owed one, or none.
 pub(super) fn change(owner: &mut Owner, packet: InboundPacket, cutoff: Option<u64>) {
     let revision = owner.route_revision.unwrap().checked_next().unwrap();
     let effects = apply(
@@ -102,6 +103,15 @@ pub(super) fn change(owner: &mut Owner, packet: InboundPacket, cutoff: Option<u6
         },
     );
     let (effect, command) = persisted(effects);
+    let Recipe::UpdateSubscriptions(update) = command.recipe.get() else {
+        panic!("{command:?}");
+    };
+    let owed = owner.replayed(TARGET, update.changes.as_slice());
+    let places = (0..).zip(owed).filter(|(_, owed)| owed.is_some());
+    let replays = cutoff.map(|cutoff| OpenedReplays {
+        cutoff: Revision::new(cutoff),
+        changes: places.fold(0, |all, (at, _)| all | 1 << at),
+    });
     let _ = apply(
         owner,
         Input::StoreResult {
@@ -111,12 +121,7 @@ pub(super) fn change(owner: &mut Owner, packet: InboundPacket, cutoff: Option<u6
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: revision,
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: cutoff
-                        .map_or(mqttiumd_contract::outcome::ReplayOrder::None, |n| {
-                            mqttiumd_contract::outcome::ReplayOrder::Pages(Revision::new(n))
-                        }),
+                    replays,
                 },
             )),
         },
@@ -128,8 +133,8 @@ fn replays(owner: &Owner) -> Vec<(u64, SharedBytes)> {
     owner.replays_of(TARGET)
 }
 
-/// A replay starts, starts again or ends with each change of its filter that
-/// the store has committed, as in the store.
+/// Each SUBSCRIBE opens its own replay of a filter, behind those under way, and
+/// the end of a subscription ends them all, as in the store.
 #[test]
 fn the_replays_follow_the_subscriptions() {
     let mut owner = world();
@@ -140,13 +145,17 @@ fn the_replays_follow_the_subscriptions() {
         // No replay is asked: the one under way goes on.
         (subscribe(&[(a, 2)]), None, vec![(5, a), (7, b)]),
         (subscribe(&[(a, 1)]), None, vec![(5, a), (7, b)]),
-        // It starts again, behind the other.
-        (subscribe(&[(a, 0)]), Some(9), vec![(7, b), (9, a)]),
-        // Nothing retained matches any more.
-        (subscribe(&[(b, 0)]), None, vec![(9, a)]),
-        (unsubscribe(a), None, vec![]),
+        // Another one, behind the two.
+        (subscribe(&[(a, 0)]), Some(9), vec![(5, a), (7, b), (9, a)]),
+        // Nothing retained matches any more: what is under way goes on.
+        (subscribe(&[(b, 0)]), None, vec![(5, a), (7, b), (9, a)]),
+        (unsubscribe(a), None, vec![(7, b)]),
         // The session does not hold the filter any more.
-        (subscribe(&[(a, 1), (a, 2)]), Some(11), vec![(11, a)]),
+        (
+            subscribe(&[(a, 1), (a, 2)]),
+            Some(11),
+            vec![(7, b), (11, a)],
+        ),
     ];
     for (packet, cutoff, expected) in steps {
         change(&mut owner, packet, cutoff);
@@ -235,9 +244,10 @@ fn a_cutoff_needs_a_filter_to_replay() {
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
-                    replayed: 0,
-                    replayed_qos0: 0,
-                    replay_order: mqttiumd_contract::outcome::ReplayOrder::Pages(Revision::new(5)),
+                    replays: Some(OpenedReplays {
+                        cutoff: Revision::new(5),
+                        changes: 1,
+                    }),
                 },
             )),
         },
@@ -268,8 +278,9 @@ fn with_replays(routes: &[&[u8]], replays: &[(u64, &[u8])]) -> (Owner, Input) {
             .iter()
             .map(|(cutoff, filter)| RecoveredFact::ReplayStream {
                 session: TARGET,
+                cutoff: Revision::new(*cutoff),
+                change: 0,
                 filter: bytes(filter),
-                cutoff_rev: Revision::new(*cutoff),
             }),
     );
     let facts = BoundedVec::from_slice(&facts, facts.len()).unwrap();
@@ -289,7 +300,7 @@ fn a_recovery_brings_the_replays_back() {
         assert!(routes.any(shared), "one text for the route and its replay");
     }
 
-    let refused: [&[(u64, &[u8])]; 2] = [&[(3, b"b")], &[(3, b"a"), (5, b"a")]];
+    let refused: [&[(u64, &[u8])]; 2] = [&[(3, b"b")], &[(3, b"a"), (3, b"a")]];
     for replays in refused {
         let (mut owner, facts) = with_replays(&[b"a"], replays);
         let result = owner.step_checked(facts, TURN);
@@ -301,26 +312,29 @@ fn a_recovery_brings_the_replays_back() {
 }
 
 /// The page a work turn of the target asks for, if it asks for one.
-struct Asked {
+pub(super) struct Asked {
     effect: EffectId,
     command: Command,
 }
 
 impl Asked {
-    fn page(&self) -> &ReplayPage {
+    pub(super) fn page(&self) -> &ReplayPage {
         let Recipe::ReplayPage(page) = self.command.recipe.get() else {
             panic!("a page: {:?}", self.command);
         };
         page
     }
 
-    /// The filter and the cut-off of its replay.
-    fn replay(&self) -> (u64, SharedBytes) {
-        let page = self.page();
-        (page.expected_cutoff_rev.get(), page.filter.clone())
+    /// The cut-off of its replay.
+    fn replay(&self) -> u64 {
+        self.page().cutoff.get()
     }
 
-    fn answered(&self, owner: &mut Owner, outcome: StoreOutcome) -> Vec<(EffectId, Effect)> {
+    pub(super) fn answered(
+        &self,
+        owner: &mut Owner,
+        outcome: StoreOutcome,
+    ) -> Vec<(EffectId, Effect)> {
         self.answered_as(owner, self.effect, outcome)
     }
 
@@ -344,7 +358,7 @@ impl Asked {
 }
 
 /// A page of `served` copies at QoS 1.
-fn served(served: u32, exhausted: bool) -> StoreOutcome {
+pub(super) fn served(served: u32, exhausted: bool) -> StoreOutcome {
     StoreOutcome::Committed(CommitFacts::ReplayPageServed {
         session: TARGET,
         served,
@@ -359,7 +373,7 @@ fn refused(reason: RejectReason) -> StoreOutcome {
 
 /// Offers the target its work, all it has stored being read behind `frontier`,
 /// until it asks for a page or has nothing left to do.
-fn asks(owner: &mut Owner, frontier: Option<u64>) -> Option<Asked> {
+pub(super) fn asks(owner: &mut Owner, frontier: Option<u64>) -> Option<Asked> {
     while owner.has_ready_work(TARGET) {
         let held = owner.pubsub.qos0_holds.contains_key(&TARGET);
         let effects = apply(owner, Input::WorkAvailable { session: TARGET });
@@ -406,15 +420,11 @@ fn copy(place: WorkCursor) -> WorkItem {
 fn a_replay_is_served_after_the_ones_before_it() {
     let mut owner = replaying(&[(b"b", 5), (b"a", 7)]);
     let mut reserved = Vec::new();
-    for (cutoff, filter, exhausted) in [
-        (5, b"b", false),
-        (5, b"b", true),
-        (7, b"a", false),
-        (7, b"a", true),
-    ] {
+    for (cutoff, exhausted) in [(5, false), (5, true), (7, false), (7, true)] {
         let asked = asks(&mut owner, Some(cutoff)).expect("a page");
-        assert_eq!(asked.replay(), (cutoff, bytes(filter)));
+        assert_eq!(asked.replay(), cutoff);
         assert_eq!(asked.page().limit, PAGE_SIZE);
+        assert_eq!(asked.page().observed, message_time(10));
         reserved.push(asked.page().first_publication.sequence().get());
         assert!(asks(&mut owner, Some(cutoff)).is_none(), "one at a time");
         asked.answered(&mut owner, served(1, exhausted));
@@ -424,6 +434,26 @@ fn a_replay_is_served_after_the_ones_before_it() {
     assert!(!owner.replaying(TARGET));
     let step = u64::from(PAGE_SIZE);
     assert!(reserved.windows(2).all(|pair| pair[1] - pair[0] == step));
+}
+
+/// With too few publication identities left for a page, none is asked for and
+/// nothing changes.
+#[test]
+fn a_page_without_its_identities_is_not_asked_for() {
+    let mut owner = replaying(&[(b"a", 5)]);
+    let (read, _) = scan(&mut owner);
+    page(&mut owner, read, &[], Some(5));
+    let left = u64::from(PAGE_SIZE) - 1;
+    owner.counters.publication = Some(PublicationSeq::new(u64::MAX - left + 1));
+    let before = owner.counters;
+    let work = Input::WorkAvailable { session: TARGET };
+    let result = owner.step_checked(work, TURN);
+    assert!(
+        matches!(result, StepOutcome::Exhausted { .. }),
+        "{result:?}"
+    );
+    assert_eq!(owner.counters, before);
+    assert!(drain(&mut owner).is_empty());
 }
 
 /// The copies of a page stand at the cut-off, perhaps before what the target
@@ -441,7 +471,7 @@ fn the_end_of_a_stream_reads_from_the_start() {
         (9, 0, true, true),
     ] {
         let asked = asks(&mut owner, Some(cutoff)).expect("a page");
-        assert_eq!(asked.replay().0, cutoff);
+        assert_eq!(asked.replay(), cutoff);
         asked.answered(&mut owner, served(messages, exhausted));
         assert_eq!(owner.pubsub.connections.known_through_of(CONNECTION), None);
         assert_eq!(settings(&owner).rescan_needed, reads);
@@ -633,8 +663,8 @@ fn a_read_that_a_replay_stops_opens_no_lane() {
     assert_eq!(sent_and_dropped(&mut owner, effects), (vec![1], vec![]));
 }
 
-/// A page answered after its replay has ended, or has started again, says
-/// nothing of the one under way: only the cut-off tells them apart.
+/// A page answered after its replay has ended says nothing of the one that has
+/// started since: only the cut-off tells them apart.
 #[test]
 fn a_late_page_leaves_the_replay_that_follows_it() {
     for outcome in [
@@ -644,12 +674,13 @@ fn a_late_page_leaves_the_replay_that_follows_it() {
     ] {
         let mut owner = replaying(&[(b"a", 5)]);
         let late = asks(&mut owner, Some(5)).expect("a page");
+        change(&mut owner, unsubscribe(b"a"), None);
         change(&mut owner, subscribe(&[(b"a", 0)]), Some(9));
         assert!(asks(&mut owner, Some(9)).is_none(), "one at a time");
         late.answered(&mut owner, outcome);
         assert_eq!(replays(&owner), [(9, bytes(b"a"))]);
         let asked = asks(&mut owner, Some(9)).expect("the page of the new one");
-        assert_eq!(asked.replay(), (9, bytes(b"a")));
+        assert_eq!(asked.replay(), 9);
 
         let mut owner = replaying(&[(b"a", 5)]);
         let late = asks(&mut owner, Some(5)).expect("a page");

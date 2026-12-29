@@ -8,8 +8,8 @@ use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
 use mqttiumd_contract::receipts::ReceiptClass;
-use mqttiumd_contract::replay_page::{self, InlineBounds, ReplayPage};
-use mqttiumd_contract::retained_trie::RetainedTrie;
+use mqttiumd_contract::replay_page::{self, ReplayPage};
+use mqttiumd_contract::retained_trie::{RetainedTrie, both};
 
 fn page() -> ReplayPage {
     let (incarnation, epoch, owner) = (
@@ -21,8 +21,8 @@ fn page() -> ReplayPage {
         operation: OperationId::new(incarnation, epoch, owner, OperationSeq::new(4)),
         session: SessionId::new(8),
         session_revision: Revision::new(9),
-        filter: SharedBytes::copy_from(b"a/+", 3).unwrap(),
-        expected_cutoff_rev: Revision::new(10),
+        cutoff: Revision::new(10),
+        change: 7,
         first_publication: PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(5)),
         limit: 64,
         observed: MessageTime { logical: 11 },
@@ -39,19 +39,19 @@ fn decode(bytes: &[u8]) -> Result<Recipe, RecipeError> {
     Recipe::decode_up_to(LAST_KIND, bytes, 0, 65_535)
 }
 
-const FILTER: usize = 7 + 48;
-const CUTOFF: usize = FILTER + 2 + 3;
-const FIRST: usize = CUTOFF + 8;
+const CUTOFF: usize = 7 + 48;
+const CHANGE: usize = CUTOFF + 8;
+const FIRST: usize = CHANGE + 1;
 const LIMIT: usize = FIRST + 32;
 
 #[test]
 fn a_page_has_the_bytes_of_its_layout() {
     let mut bytes = b"MQDR\0\x01\x1d".to_vec();
-    for number in [1u64, 2, 3, 4, 8, 9] {
+    for number in [1u64, 2, 3, 4, 8, 9, 10] {
         bytes.extend_from_slice(&number.to_be_bytes());
     }
-    bytes.extend_from_slice(b"\0\x03a/+");
-    for number in [10u64, 1, 2, 3, 5] {
+    bytes.push(7);
+    for number in [1u64, 2, 3, 5] {
         bytes.extend_from_slice(&number.to_be_bytes());
     }
     bytes.extend_from_slice(&[0, 64]);
@@ -89,12 +89,11 @@ fn generated_pages_round_trip() {
     };
     let ids = page();
     for _ in 0..1_000 {
-        let filter = vec![b'a' + (next() % 26) as u8; 1 + (next() % 300) as usize];
         let value = ReplayPage {
             session: SessionId::new(next()),
             session_revision: Revision::new(next()),
-            filter: SharedBytes::copy_from(&filter, filter.len()).unwrap(),
-            expected_cutoff_rev: Revision::new(1 + next()),
+            cutoff: Revision::new(1 + next()),
+            change: (next() % 8) as u8,
             first_publication: PublicationId::new(
                 ids.first_publication.incarnation(),
                 ids.first_publication.epoch(),
@@ -109,7 +108,7 @@ fn generated_pages_round_trip() {
         let frozen = FrozenRecipe::freeze(recipe).unwrap();
         let bytes = frozen.to_canonical_bytes();
         assert_eq!(decode(&bytes).as_ref(), Ok(frozen.get()));
-        assert!(bytes.len() <= Recipe::max_canonical_len(0, filter.len()));
+        assert!(bytes.len() <= Recipe::max_canonical_len(0, 0));
         assert!(bytes.len() <= frozen.get().receipt_most());
     }
 }
@@ -120,10 +119,8 @@ fn a_page_is_refused_outside_its_domain() {
     // An identity that starts at the last sequence has no second one.
     let last = u64::MAX.to_be_bytes();
     for (at, bytes, expected) in [
-        (FILTER + 2, b"a+b".as_slice(), field("topic_filter")),
-        (FILTER + 2, b"a/\0", field("topic_filter")),
-        (FILTER + 2, b"a/\xff", field("topic_filter")),
-        (CUTOFF, &[0; 8], field("replay_cutoff")),
+        (CUTOFF, [0; 8].as_slice(), field("replay_cutoff")),
+        (CHANGE, &[8], field("replay_change")),
         (LIMIT, &[0, 0], field("replay_limit")),
         (LIMIT, &[0, 65], field("replay_limit")),
         (LIMIT, &[1, 0], field("replay_limit")),
@@ -138,14 +135,6 @@ fn a_page_is_refused_outside_its_domain() {
         encoded[at..at + bytes.len()].copy_from_slice(bytes);
         assert_eq!(decode(&encoded), Err(expected));
     }
-    let bytes = encode(page());
-    assert_eq!(
-        Recipe::decode_up_to(LAST_KIND, &bytes, 0, 2),
-        Err(RecipeError::TopicTooLong(3))
-    );
-    let mut without_filter = bytes;
-    without_filter.splice(FILTER..CUTOFF, [0, 0]);
-    assert_eq!(decode(&without_filter), Err(field("topic_filter")));
 }
 
 /// The last sequence can serve a page of one message.
@@ -221,49 +210,49 @@ fn topics(names: impl IntoIterator<Item = String>) -> RetainedTrie<()> {
     topics
 }
 
-/// How many messages a SUBSCRIBE of `filters` serves itself.
-fn served_inline(
-    topics: &RetainedTrie<()>,
-    filters: &[&[u8]],
-    bounds: InlineBounds,
-) -> Option<usize> {
-    let walks = filters.iter().map(|filter| topics.walk(filter, None));
-    replay_page::inline(walks, bounds, false).map(|found| found.len())
+/// A replay is opened for the messages that a filter matches, and for a filter
+/// whose first 64 levels hold none: the pages look further.
+#[test]
+fn a_replay_is_opened_for_what_a_filter_may_match() {
+    let opens =
+        |topics: &RetainedTrie<()>, filter: &[u8]| replay_page::opens(topics.walk(filter, None));
+    let some = topics(["a/b".to_owned(), "c".to_owned()]);
+    for (filter, opened) in [
+        (b"#".as_slice(), true),
+        (b"a/+", true),
+        (b"+", true),
+        (b"a", false),
+        (b"b/#", false),
+    ] {
+        assert_eq!(opens(&some, filter), opened, "{filter:?}");
+    }
+    let levels = |count| topics((0..count).map(|k| format!("{k:02}/x")));
+    assert!(!opens(&levels(64), b"+"));
+    assert!(opens(&levels(65), b"+"));
 }
 
-/// The messages of a SUBSCRIBE come with it up to 64, and up to 64 levels
-/// visited, all its filters together; one more, and they all come in pages.
+/// The walks of two trees make one, in which each path comes once, with what
+/// both hold there, from any place.
 #[test]
-fn a_subscribe_serves_every_message_or_none() {
-    let format = InlineBounds::FORMAT;
-    // `a` and one level for each message: 63 of them make 64 nodes.
-    let most = topics((0..63).map(|k| format!("a/{k:02}")));
-    assert_eq!(served_inline(&most, &[b"a/#"], format), Some(63));
-    assert_eq!(served_inline(&most, &[b"a/#", b"a/00"], format), None);
-    let over = topics((0..64).map(|k| format!("a/{k:02}")));
-    assert_eq!(served_inline(&over, &[b"a/#"], format), None);
-    // Without a level above them, 64 messages.
-    let flat = topics((0..64).map(|k| format!("{k:02}")));
-    assert_eq!(served_inline(&flat, &[b"#"], format), Some(64));
-    assert_eq!(served_inline(&flat, &[b"+", b"00"], format), None);
-    // Levels alone count too, although nothing is served.
-    let empty = topics((0..65).map(|k| format!("{k:02}/x")));
-    assert_eq!(served_inline(&empty, &[b"+"], format), None);
-    let whole = InlineBounds::UNTIL_THE_CORE_ASKS_FOR_PAGES;
-    assert_eq!(
-        served_inline(&over, &[b"a/#".as_slice(); 8], whole),
-        Some(8 * 64)
-    );
-}
-
-/// A session with a replay under way is served nothing beside it.
-#[test]
-fn a_subscribe_during_a_replay_leaves_its_messages_to_pages() {
-    let topics = topics(["a/b".to_owned()]);
-    for (filter, found) in [(b"a/#".as_slice(), None), (b"a", Some(0)), (b"b", Some(0))] {
-        let walks = [topics.walk(filter, None)];
-        let served = replay_page::inline(walks, InlineBounds::FORMAT, true);
-        assert_eq!(served.map(|found| found.len()), found);
+fn two_trees_are_walked_as_one() {
+    let names = |from: usize, step: usize| (from..60).step_by(step).map(|k| format!("a/{k:02}/b"));
+    let (one, other) = (topics(names(0, 2)), topics(names(0, 3)));
+    for after in [None, Some(b"a/09".as_slice()), Some(b"a/12/b"), Some(b"b")] {
+        for filter in [b"#".as_slice(), b"a/+/b", b"+/12/#", b"a/+"] {
+            let found: Vec<_> = both(one.walk(filter, after), other.walk(filter, after)).collect();
+            let mut all: Vec<_> = one.walk(filter, after).map(|node| node.path).collect();
+            let mut more: Vec<_> = other.walk(filter, after).map(|node| node.path).collect();
+            more.retain(|path| !all.contains(path));
+            all.append(&mut more);
+            all.sort_unstable();
+            let paths: Vec<_> = found.iter().map(|(path, ..)| *path).collect();
+            assert_eq!(paths, all);
+            for (path, first, second) in found {
+                let matched = filter != b"a/+";
+                assert_eq!(first.is_some(), matched && one.get(path).is_some());
+                assert_eq!(second.is_some(), matched && other.get(path).is_some());
+            }
+        }
     }
 }
 

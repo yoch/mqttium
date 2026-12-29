@@ -25,7 +25,7 @@ use mqttiumd_contract::receipts::ReceiptClosure;
 use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::progress::{advance, watched};
 use mqttiumd_store_api::{
-    Accounts, DurableState, InboundRecord, Limits, ObligationRecord, OperationRecord,
+    Accounts, DurableState, InboundRecord, KeptRecord, Limits, ObligationRecord, OperationRecord,
     OutboundRecord, PayloadRecord, PublicationRecord, ReadError, ReplayStreamRecord,
     RetainedRecord, RouteTarget, SessionClockAnchor, SessionRecord,
 };
@@ -77,12 +77,15 @@ pub trait StateRows {
         write: impl FnMut(PublicationId, &PublicationRecord, Option<u64>) -> Written,
     ) -> Written;
     fn retained(&self, write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written;
+    /// The values before them that a replay still owes, by the revision that
+    /// ended each.
+    fn kept(&self, write: impl FnMut(Revision, &KeptRecord) -> Written) -> Written;
     /// The contents, each with its number.
     fn payloads(&self, write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written) -> Written;
     fn obligations(&self, write: impl FnMut(DeliveryId, &ObligationRecord) -> Written) -> Written;
     fn replay_streams(
         &self,
-        write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+        write: impl FnMut(SessionId, Revision, u8, &ReplayStreamRecord) -> Written,
     ) -> Written;
     fn outbound(&self, write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written;
     fn inbound(
@@ -151,6 +154,10 @@ impl StateRows for DurableState {
         (self.retained.iter()).try_for_each(|(topic, row)| write(topic, row))
     }
 
+    fn kept(&self, mut write: impl FnMut(Revision, &KeptRecord) -> Written) -> Written {
+        (self.kept.iter()).try_for_each(|(end, row)| write(*end, row))
+    }
+
     fn payloads(
         &self,
         mut write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written,
@@ -168,10 +175,10 @@ impl StateRows for DurableState {
 
     fn replay_streams(
         &self,
-        mut write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+        mut write: impl FnMut(SessionId, Revision, u8, &ReplayStreamRecord) -> Written,
     ) -> Written {
         (self.replay_streams.iter())
-            .try_for_each(|((session, filter), row)| write(*session, filter, row))
+            .try_for_each(|((session, cutoff, change), row)| write(*session, *cutoff, *change, row))
     }
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
@@ -663,6 +670,25 @@ pub(crate) fn insert_rows(
 
     {
         let mut stmt = tx.prepare(
+            "INSERT INTO kept (ended_rev, topic, publication, stored_rev, producer_client_id,
+                 producer_owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        state.kept(|end, KeptRecord { topic, value }| {
+            stmt.execute(params![
+                end.to_be_bytes().as_slice(),
+                topic.as_slice(),
+                value.publication.to_be_bytes().as_slice(),
+                value.stored_rev.to_be_bytes().as_slice(),
+                value.producer_client_id.as_slice(),
+                value.producer_owner.as_deref(),
+            ])?;
+            parts.written(tx, topic.len())
+        })?;
+    }
+
+    {
+        let mut stmt = tx.prepare(
             "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, retain, phase, order_rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
@@ -684,18 +710,22 @@ pub(crate) fn insert_rows(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO replay_streams (session, filter, cutoff_rev, after_topic)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO replay_streams (session, cutoff_rev, change, qos, options, filter,
+                 after_topic)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        state.replay_streams(|session, filter, row| {
+        state.replay_streams(|session, cutoff, change, row| {
             stmt.execute(params![
                 session.to_be_bytes().as_slice(),
-                filter,
-                row.cutoff_rev.to_be_bytes().as_slice(),
+                cutoff.to_be_bytes().as_slice(),
+                i64::from(change),
+                qos_code(row.qos),
+                i64::from(row.options.bits()),
+                row.filter.as_slice(),
                 row.after_topic.as_deref(),
             ])?;
             let after = row.after_topic.as_ref().map_or(0, Vec::len);
-            parts.written(tx, filter.len() + after)
+            parts.written(tx, row.filter.len() + after)
         })?;
     }
 

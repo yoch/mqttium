@@ -126,7 +126,10 @@ impl Owner {
                                 if id == session || name == client_id)
                     }),
                 RecoveredFact::ReplayStream {
-                    session, filter, ..
+                    session,
+                    cutoff,
+                    change,
+                    filter,
                 } => {
                     let routes = run(facts, &starts, FactRank::Route, position);
                     let routed = self
@@ -139,10 +142,10 @@ impl Owner {
                                 if topic == filter && target == session)
                         });
                     routed
-                        && !self.replays.holds(*session, filter)
+                        && !self.replays.holds(*session, *cutoff, *change)
                         && !same.iter().any(|other| {
-                            matches!(other, RecoveredFact::ReplayStream { session: of, filter: name, .. }
-                                if of == session && name == filter)
+                            matches!(other, RecoveredFact::ReplayStream { session: of, cutoff: at, change: place, .. }
+                                if (of, at, place) == (session, cutoff, change))
                         })
                 }
                 RecoveredFact::InboundExchange {
@@ -394,7 +397,8 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
         FactRank::ReplayStream => RecoveredFact::ReplayStream {
             session: session(choice),
             filter: bytes(TOPICS[choice.next(6) as usize]),
-            cutoff_rev: Revision::new(1 + choice.next(3)),
+            cutoff: Revision::new(1 + choice.next(3)),
+            change: choice.next(2) as u8,
         },
         FactRank::InboundExchange => {
             let epoch = if choice.one_in(15) { EPOCH } else { EPOCH - 1 };
