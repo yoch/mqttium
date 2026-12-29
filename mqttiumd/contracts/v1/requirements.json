@@ -297,7 +297,7 @@
     {
       "decision": "0055",
       "path": "docs/decisions/0055-logstore-append-only-wal.md",
-      "sha256": "bd7eb025c621a7813ad0783efdb529ae37cc82c6d689829c27354acd4f7ec620"
+      "sha256": "9d79576a32231e2fefe03a5552fdc0fc56cd96dfb3e31c87b5883c30428f6d57"
     },
     {
       "decision": "0056",
@@ -367,7 +367,7 @@
     {
       "decision": "0072",
       "path": "docs/decisions/0072-lot14-loom-and-trace-evidence-seams.md",
-      "sha256": "05377b49a3119b95bc4684e450105ac5ee7ab333640dc63fb1d55cac8c803eb2"
+      "sha256": "14e7ee96bf5dcb3aa59906288f31c0e7411ca491cd91d351f7fe7cb93e05c549"
     },
     {
       "decision": "0073",
