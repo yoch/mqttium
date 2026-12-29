@@ -1,0 +1,155 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/command.rs"
+# No `unsafe` in the contract nor in the proofs: its checks have nothing to find.
+kani_flags = ["--no-memory-safety-checks", "--no-assertion-reach-checks"]
+harnesses = [
+    "a_target_among_many_round_trips",
+    "expire_delivery_is_canonical",
+    "expire_delivery_round_trips",
+    "expiring_is_canonical",
+    "many_targets_are_canonical",
+    "mask_of_17_targets_is_canonical",
+    "mask_of_72_targets_is_canonical",
+    "replay_page_is_canonical",
+    "replay_page_round_trips",
+    "retained_head_is_canonical",
+    "retained_head_round_trips",
+    "will_head_is_canonical",
+    "will_head_round_trips",
+]
+
+# The connection and the revision of the session are read in the wrong order.
+[[mutants]]
+name = "retained-revisions-swapped"
+source = "crates/mqttiumd-contract/src/retained.rs"
+harnesses = ["retained_head_is_canonical", "retained_head_round_trips"]
+find = '''
+        let session_revision = Revision::new(r.u64()?);
+        let connection = ConnectionGeneration::new(r.u64()?);
+'''
+replace = '''
+        let connection = ConnectionGeneration::new(r.u64()?);
+        let session_revision = Revision::new(r.u64()?);
+'''
+fails = ["what is accepted is written again to the same bytes", "what is written is read back"]
+
+# The operation and the Will are read in the wrong order.
+[[mutants]]
+name = "will-operations-swapped"
+source = "crates/mqttiumd-contract/src/will.rs"
+harnesses = ["will_head_is_canonical", "will_head_round_trips"]
+find = '''
+        let operation = r.operation()?;
+        let will = r.operation()?;
+'''
+replace = '''
+        let will = r.operation()?;
+        let operation = r.operation()?;
+'''
+fails = ["what is accepted is written again to the same bytes", "what is written is read back"]
+
+# A mask that marks a target that there is not is read.
+[[mutants]]
+name = "mask-marks-too-many"
+source = "crates/mqttiumd-contract/src/retained.rs"
+harnesses = ["mask_of_17_targets_is_canonical"]
+find = '''
+        if rem != 0 && slice.last()'''
+replace = '''
+        if rem == 0 && slice.last()'''
+fails = ["a mask marks no target that there is not"]
+
+# The bytes of a mask above the eighth are lost.
+[[mutants]]
+name = "mask-loses-its-end"
+source = "crates/mqttiumd-contract/src/retained.rs"
+harnesses = ["mask_of_72_targets_is_canonical"]
+find = '''
+                let copy = byte_len.min(bytes.len());
+'''
+replace = '''
+                let copy = byte_len.min(bytes.len()).min(8);
+'''
+fails = ["a mask is written again to the same bytes"]
+
+# The flags that no target has are ignored.
+[[mutants]]
+name = "many-targets-any-flag"
+source = "crates/mqttiumd-contract/src/wide.rs"
+harnesses = ["many_targets_are_canonical"]
+find = '''
+        if flags & !(FLAG_QOS | FLAG_RETAIN) != 0 || flags & FLAG_QOS == FLAG_QOS {
+'''
+replace = '''
+        if flags & FLAG_QOS == FLAG_QOS {
+'''
+fails = ["a target is written again to the same bytes"]
+
+# RETAIN is written in a bit that has another meaning.
+[[mutants]]
+name = "a-target-among-many-without-retain"
+source = "crates/mqttiumd-contract/src/wide.rs"
+harnesses = ["a_target_among_many_round_trips"]
+find = '''
+if self.retain { FLAG_RETAIN } else { 0 }'''
+replace = '''
+if self.retain { FLAG_RETAIN << 1 } else { 0 }'''
+fails = ["a target written is accepted"]
+
+# The session is read for its revision.
+[[mutants]]
+name = "a-target-among-many-read-with-another-revision"
+source = "crates/mqttiumd-contract/src/wide.rs"
+harnesses = ["a_target_among_many_round_trips"]
+find = '''
+            session_revision: Revision::new(number(&entry[8..16])),
+'''
+replace = '''
+            session_revision: Revision::new(number(&entry[..8])),
+'''
+fails = ["a target is read back"]
+
+# Bytes after the expiry of a kind 13 are ignored.
+[[mutants]]
+name = "expiring-with-a-tail"
+source = "crates/mqttiumd-contract/src/message_expiry.rs"
+harnesses = ["expiring_is_canonical"]
+find = '''
+        let expiry = MessageExpiry::decode(&mut reader)?;
+        reader.end()?;
+'''
+replace = '''
+        let expiry = MessageExpiry::decode(&mut reader)?;
+'''
+fails = ["the parts are written again to the same bytes"]
+
+# The instant of the message is written for that of its expiry.
+[[mutants]]
+name = "expire-writes-another-instant"
+source = "crates/mqttiumd-contract/src/message_expiry.rs"
+harnesses = ["expire_delivery_is_canonical", "expire_delivery_round_trips"]
+find = '''
+        self.expiry.encode(out);
+        self.observed.encode(out);
+'''
+replace = '''
+        self.expiry.encode(out);
+        self.expiry.observed.encode(out);
+'''
+fails = ["what is accepted is written again to the same bytes", "what is written is read back"]
+
+# The cut-off is written before the revision of the session.
+[[mutants]]
+name = "page-revisions-swapped"
+source = "crates/mqttiumd-contract/src/replay_page.rs"
+harnesses = ["replay_page_is_canonical", "replay_page_round_trips"]
+find = '''
+        out.extend_from_slice(&self.session_revision.to_be_bytes());
+        out.extend_from_slice(&self.cutoff.to_be_bytes());
+'''
+replace = '''
+        out.extend_from_slice(&self.cutoff.to_be_bytes());
+        out.extend_from_slice(&self.session_revision.to_be_bytes());
+'''
+fails = ["what is accepted is written again to the same bytes", "what is written is read back"]

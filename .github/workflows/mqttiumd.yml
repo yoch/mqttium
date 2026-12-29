@@ -379,7 +379,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crates: [changes command durable-ack lease-lighten log-frame window, recipe wire]
+        crates:
+          - changes command durable-ack lease-lighten log-frame window
+          - recipe wire
+          - recipe-fields recipe-lists recipe-subscriptions
+          - recipe-openings recipe-publications recipe-session
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -393,7 +397,7 @@ jobs:
       - name: Install the pinned Kani
         run: tools/install-tools.sh kani
       - name: The runner refuses a proof or a mutant that shows nothing
-        if: startsWith(matrix.crates, 'recipe')
+        if: startsWith(matrix.crates, 'recipe ')
         run: python3 proofs/selftest.py
       - run: for crate in ${{ matrix.crates }}; do python3 proofs/prove.py "$crate"; done
 
