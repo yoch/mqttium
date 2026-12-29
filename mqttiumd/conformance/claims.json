@@ -3113,11 +3113,11 @@
       "statement": "MQTT-3.1.3-9",
       "witness": {
         "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+        "file": "mqttiumd/crates/mqttiumd/tests/will_delay_wire.rs",
         "test": "a_client_back_in_time_takes_its_will_back",
         "package": "mqttiumd",
-        "target": "wire",
-        "path": "will_delay::a_client_back_in_time_takes_its_will_back"
+        "target": "will_delay_wire",
+        "path": "a_client_back_in_time_takes_its_will_back"
       },
       "assertion": "will-withheld",
       "mutant": {
@@ -3131,17 +3131,17 @@
       "statement": "MQTT-3.1.3-10",
       "witness": {
         "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+        "file": "mqttiumd/crates/mqttiumd/tests/will_delay_wire.rs",
         "test": "a_will_goes_when_it_is_due_with_its_properties",
         "package": "mqttiumd",
-        "target": "wire",
-        "path": "will_delay::a_will_goes_when_it_is_due_with_its_properties"
+        "target": "will_delay_wire",
+        "path": "a_will_goes_when_it_is_due_with_its_properties"
       },
       "assertion": "will-user-properties-in-order",
       "mutant": {
-        "runtime": "user-properties-reversed"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.3-10.mutant"
       },
-      "mutant_does": "The forwarded User Properties are reversed",
+      "mutant_does": "The User Properties of a Will are kept in the reverse order",
       "excludes": "Excludes a Will published with its User Properties missing, altered or in another order, two of them being the same, whether it was due at once or after a delay, in each storage mode."
     },
     {

@@ -8,7 +8,14 @@
 //! read: a reader that must not get a Will gets the message published behind it
 //! first.
 #![cfg(target_os = "linux")]
-use crate::support::{Broker, Client, broker_command, packet, read_varint, text};
+
+#[path = "support/journal.rs"]
+mod journal;
+#[path = "wire/support.rs"]
+#[allow(dead_code)]
+mod support;
+
+use support::{Broker, Client, broker_command, packet, read_varint, text};
 
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};

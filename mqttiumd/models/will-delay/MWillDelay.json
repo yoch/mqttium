@@ -11,7 +11,7 @@
     "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/will/waits.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/will_barrier_once.rs",
-    "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+    "mqttiumd/crates/mqttiumd/tests/will_delay_wire.rs",
     "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs"
   ],
   "witnesses": {
@@ -127,7 +127,7 @@
       "allow_deadlock": "liveness mutant leaves a due Will permanently stranded at MaxTime; CHECK_DEADLOCK FALSE lets TLC report the temporal property violation",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd/tests/wire/will_delay.rs",
+          "file": "mqttiumd/crates/mqttiumd/tests/will_delay_wire.rs",
           "test": "a_will_that_waits_goes_after_a_restart"
         }
       ]
