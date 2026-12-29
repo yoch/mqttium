@@ -437,10 +437,25 @@ fn parse_failure_keeps_old_policy() {
     );
     std::fs::write(
         broker.files.conf(),
-        "listener 0 127.0.0.1\nno_such_directive 1\n",
+        "listener 0 127.0.0.1\nno_such_directive 1\nnor_this_one 1\n",
     )
     .unwrap();
-    broker.hup_until("policy_reload_failed", 1);
+    let record = broker.hup_until("policy_reload_failed", 1);
+    let details = &serde_json::from_str::<serde_json::Value>(&record).unwrap()["details"];
+    let start = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        .arg("-c")
+        .arg(broker.files.conf())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(start.stderr).unwrap();
+    let first = details["first"].as_str().expect("the first refusal");
+    let (_, refusals) = printed.split_once("configuration refused: ").unwrap();
+    assert!(refusals.starts_with(first), "{first}: {printed}");
+    assert!(
+        first.contains("mosquitto.conf:2: `no_such_directive`: "),
+        "{first}"
+    );
+    assert_eq!(details["errors"], 2, "{details}");
     assert!(alive(&mut alice), "a failed reload closed a client");
     let (_, ack) = open(
         broker.process.addr,

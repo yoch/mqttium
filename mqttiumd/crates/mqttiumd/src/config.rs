@@ -102,6 +102,19 @@ pub struct ConfigReport {
 }
 
 impl ConfigReport {
+    /// Why a start or a reload does not take the file, in the words of both:
+    /// `FILE:LINE: `DIRECTIVE`: REASON` of each refused directive, then the
+    /// errors of the file as a whole.
+    #[must_use]
+    pub fn refusals(self) -> Vec<String> {
+        let blocking = |r: &DirectiveReport| r.status == DirectiveStatus::Blocking;
+        let directives = self.reports.into_iter().filter(blocking).map(|r| {
+            let (file, line) = (r.file.display(), r.line);
+            format!("{file}:{line}: `{}`: {}", r.directive, r.reason)
+        });
+        directives.chain(self.errors).collect()
+    }
+
     /// Adds what the start would refuse and warn of in the files of the TLS
     /// listeners of `parsed`, which it loads as the start does. A reload does
     /// not ask: a pair that cannot be taken leaves the rest of the file valid.

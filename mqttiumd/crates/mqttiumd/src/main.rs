@@ -312,22 +312,8 @@ fn load_configuration(path: &Path) -> Result<Loaded, String> {
         mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
     }
     let Some(parsed) = parsed else {
-        let mut details = Vec::new();
-        for r in report
-            .reports
-            .iter()
-            .filter(|r| r.status == config::DirectiveStatus::Blocking)
-        {
-            details.push(format!(
-                "{}:{}: `{}`: {}",
-                r.file.display(),
-                r.line,
-                r.directive,
-                r.reason
-            ));
-        }
-        details.extend(report.errors);
-        return Err(format!("configuration refused: {}", details.join("; ")));
+        let refusals = report.refusals().join("; ");
+        return Err(format!("configuration refused: {refusals}"));
     };
     let access = mqttiumd::auth::acl::policy_of(&parsed.listeners)?;
     Ok((parsed, access.map(|rules| rules as _)))
