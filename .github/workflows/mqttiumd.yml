@@ -135,9 +135,8 @@ jobs:
     name: campaigns
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    # Isolated reconstruction of three deterministic crash campaigns and the
-    # bounded complementary experiments. Measured on the hosted runner: 19
-    # minutes, its first build apart.
+    # Its steps took 8 minutes on the hosted runner, those of the next job 10:
+    # the campaigns whose binary is built again from its archive.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -192,6 +191,38 @@ jobs:
         run: tools/run_loop_mutants.sh
       - name: The loop rejects its mutants on the log store
         run: tools/run_loop_mutants.sh --backend log
+      - name: Keep the campaign directories
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mqttiumd-campaigns
+          path: ${{ runner.temp }}/campaigns
+          if-no-files-found: warn
+
+  rebuilt-campaigns:
+    name: rebuilt campaigns
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # The toolchain is pinned by mqttiumd/rust-toolchain.toml.
+      - name: Install the pinned toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          rustc --version --verbose
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - name: Install the oracle and the second schema reader
+        run: >-
+          python -m pip install --disable-pip-version-check
+          -r tests/oracle/requirements.txt -r tools/requirements.txt
       # A result qualifies only for a run whose binary was rebuilt from the
       # archive the campaign keeps (record 0017). The step fails unless the
       # oracle writes a qualifying PASS that `validate` accepts and that
@@ -229,7 +260,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mqttiumd-campaigns
+          name: mqttiumd-rebuilt-campaigns
           path: ${{ runner.temp }}/campaigns
           if-no-files-found: warn
 
