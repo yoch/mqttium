@@ -7,8 +7,10 @@ name starts with ``loom_``; it exists only when the crate is compiled with
 ``--list``, and runs each selected harness in a process of its own
 (``<binary> --exact <name> --test-threads 1``, from the crate's directory),
 so that one harness's time is its own and a harness that does not end can
-be stopped alone. It prints one table, harness by harness, and exits
-non-zero when a harness fails, runs no test, or exceeds ``--bound``.
+be stopped alone. A harness uses one processor: ``--jobs`` run at a time, as
+many as there are processors by default. It prints one table, harness by
+harness, and exits non-zero when a harness fails, runs no test, or exceeds
+``--bound``.
 
 How a harness is judged is the test's own business and the runner adds
 nothing to it: libtest's verdict is the outcome. A mutant harness that must
@@ -21,10 +23,10 @@ panic ... ok``); the environment is passed on unchanged.
 
 Usage, from the repository root::
 
-    python tools/formal/run_loom.py --bound 5000
+    python tools/formal/run_loom.py --bound 1500
     python tools/formal/run_loom.py --list
-    python tools/formal/run_loom.py --bound 5000 --prefix auth::pool:: --prefix loom_counters_
-    python tools/formal/run_loom.py --binary PATH --bound 5000  # an existing test binary
+    python tools/formal/run_loom.py --bound 1500 --prefix auth::pool:: --prefix loom_counters_
+    python tools/formal/run_loom.py --binary PATH --bound 1500  # an existing test binary
 
 A prefix selects a harness whose path (``net::loom_tests::loom_...``) or
 function name starts with it. Standard library only.
@@ -40,6 +42,7 @@ import signal
 import subprocess  # nosec B404 - runs cargo and the built test binary only
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -193,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--bound", type=float, metavar="SECONDS", help="per-harness bound; over it, it fails"
     )
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="harnesses at a time")
     parser.add_argument("--verbose", action="store_true", help="print the output of a failure")
     args = parser.parse_args(argv)
     if not args.list and args.bound is None:
@@ -209,12 +213,12 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(selected))
         return 0
     results = []
-    for harness in selected:
-        result = run_one(binary, harness, args.bound)
-        results.append(result)
-        print(f"{result.outcome:<10} {result.seconds:8.1f} s  {harness}", flush=True)
-        if not result.ok and args.verbose:
-            print(result.output, file=sys.stderr)
+    with ThreadPoolExecutor(args.jobs) as pool:
+        for result in pool.map(lambda harness: run_one(binary, harness, args.bound), selected):
+            results.append(result)
+            print(f"{result.outcome:<10} {result.seconds:8.1f} s  {result.harness}", flush=True)
+            if not result.ok and args.verbose:
+                print(result.output, file=sys.stderr)
     print(table(results))
     return 0 if all(r.ok for r in results) else 1
 

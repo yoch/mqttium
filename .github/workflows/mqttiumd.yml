@@ -369,10 +369,9 @@ jobs:
     name: loom
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    # Measured, debug: the build 8 minutes, the 93 harnesses 5,802 s, the
-    # slowest loom_acceptor_lanes_of_two_acceptors_deliver_both_items
-    # 2,462 s: 105 minutes; the bound of one harness is twice the slowest.
-    timeout-minutes: 210
+    # Measured on the hosted runner, one harness after the other: 127 of them in
+    # 804 s, the slowest 226 s. They run one for each processor.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -389,7 +388,7 @@ jobs:
       - name: The Loom runner reads libtest and cargo as it claims
         run: python -B ../tools/formal/test_run_loom.py
       - name: Every Loom harness, alone, within its bound
-        run: python -B ../tools/formal/run_loom.py --bound 5000
+        run: python -B ../tools/formal/run_loom.py --bound 1500
 
   # Everything under mqttiumd/proofs/ is a workspace of its own: the checks
   # of the `contracts` job do not see it, and this job and the next are its
@@ -428,10 +427,14 @@ jobs:
 
   # The proofs of proofs/prove.py, each with its mutants.
   proofs:
-    name: proofs
+    name: proofs (${{ matrix.part }})
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -447,12 +450,15 @@ jobs:
       - name: The runner refuses a proof or a mutant that shows nothing
         run: python3 proofs/selftest.py
       # The solver uses one processor: as many crates at a time as there are,
-      # those with the most to prove first. What one says is written when it
-      # ends. `credits` is in the job above.
+      # those with the most to prove first, every other one in each part. What
+      # one says is written when it ends. `credits` is in the job above.
       - name: Every other proof, with its mutants
+        env:
+          PART: ${{ matrix.part }}
         run: |
           mkdir -p proofs/target/said
           ls -S proofs/*/proof.toml | cut -d/ -f2 | grep -vx credits |
+            awk -v part="$PART" 'NR % 2 == part' |
             xargs -P "$(nproc)" -I{} sh -c '
               python3 proofs/prove.py {} > proofs/target/said/{} 2>&1; ended=$?
               cat proofs/target/said/{}; exit $ended'
