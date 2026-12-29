@@ -7841,8 +7841,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
             .unwrap();
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut receiver).0, 0x90);
-        runtime.close(subscriber, "test_offline").unwrap();
-        until(runtime, |r| r.closing_facts() == 0);
+        detach(runtime, subscriber);
 
         let (publisher, mut sender) = peer(runtime);
         runtime
@@ -9080,12 +9079,7 @@ fn finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport
         clock.set(sample(2_000_000_100));
         runtime.expire_sessions().unwrap();
         assert!(runtime.expiry_timers.is_empty(), "active_session_expired");
-        runtime.close(generation, "test_lost").unwrap();
-        until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.closing_facts() == 0
-                && r.lifecycle_inflight.is_empty()
-        });
+        detach(runtime, generation);
         let timer = runtime.expiry_timers.values().next().unwrap();
         assert_eq!(timer.detached.deadline, Some(3_000_000_000));
         clock.set(sample(3_000_000_099));
@@ -9126,12 +9120,7 @@ fn due_connect_cannot_resume_while_the_expiration_timer_is_deliberately_unpolled
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut old_client);
         let original = runtime.peers[&old].session.unwrap();
-        runtime.close(old, "test_lost").unwrap();
-        until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.closing_facts() == 0
-                && r.lifecycle_inflight.is_empty()
-        });
+        detach(runtime, old);
         assert_eq!(runtime.expiry_timers.len(), 1);
         clock.set(sample(1_000_000_000));
         let (current, mut client) = peer(runtime);
@@ -9174,12 +9163,7 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
         assert_eq!(read_frame(&mut sub_client).0, 0x90);
 
         // Detach the subscriber so it has an expiry deadline at 1_000_000_000.
-        runtime.close(sub, "test_lost").unwrap();
-        until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.closing_facts() == 0
-                && r.lifecycle_inflight.is_empty()
-        });
+        detach(runtime, sub);
         assert_eq!(runtime.expiry_timers.len(), 1);
 
         // Connect a publisher and submit an admission against route "t",
@@ -9599,12 +9583,7 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
         will_beside_sessions::subscribe(runtime, old);
         assert_eq!(served_frame(runtime, &mut client).0, 0x90);
         let session = runtime.peers[&old].session.unwrap();
-        runtime.close(old, "test_lost").unwrap();
-        until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.closing_facts() == 0
-                && r.lifecycle_inflight.is_empty()
-        });
+        detach(runtime, old);
         // The expiry takes a subscription away: it waits for that of another
         // client, which is with the store. Its answer is not read yet.
         let (other, mut other_client) = connected(runtime, b"lane-other");
@@ -9655,12 +9634,7 @@ fn coalesced_clock_cas_reply_does_not_hide_an_uncheckpointed_interval() {
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut client);
         clock.set(sample(2_000_000_000));
-        runtime.close(generation, "test_lost").unwrap();
-        until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.closing_facts() == 0
-                && r.lifecycle_inflight.is_empty()
-        });
+        detach(runtime, generation);
         assert_eq!(
             runtime.clock_anchor.logical, 0,
             "adapter still has the earlier valid projection"
@@ -9718,12 +9692,7 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
             runtime.connect(generation, connect).unwrap();
             until(runtime, |r| r.session_requests.is_empty());
             read_frame(&mut finite_client);
-            runtime.close(generation, "test_lost").unwrap();
-            until(runtime, |r| {
-                !r.owner.session_status().lifecycle_pending
-                    && r.closing_facts() == 0
-                    && r.lifecycle_inflight.is_empty()
-            });
+            detach(runtime, generation);
         }
         assert_eq!(runtime.expiry_timers.len(), 8);
         clock.set(sample(1_000_000_000));

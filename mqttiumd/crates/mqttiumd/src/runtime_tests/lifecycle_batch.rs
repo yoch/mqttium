@@ -638,10 +638,7 @@ fn clients_that_start_anew_go_to_the_store_together() {
                 will_beside_sessions::subscribe(runtime, generation);
                 assert_eq!(served_frame(runtime, &mut client).0, 0x90);
             }
-            runtime.close(generation, "test_lost").unwrap();
-            until(runtime, |r| {
-                !r.owner.session_status().lifecycle_pending && r.closing_facts() == 0
-            });
+            detach(runtime, generation);
         }
         runtime.hold_effects = true;
         let mut clients: Vec<_> = (0..CLIENTS)

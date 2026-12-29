@@ -498,12 +498,7 @@ fn a_drain_with_lifecycle_sets_stays_within_its_bound() {
                 format!("due-{n}").as_bytes(),
                 SessionExpiry::After(1),
             );
-            runtime.close(generation, "test_lost").unwrap();
-            until(runtime, |r| {
-                !r.owner.session_status().lifecycle_pending
-                    && r.closing_facts() == 0
-                    && r.lifecycle_inflight.is_empty()
-            });
+            detach(runtime, generation);
         }
         super::settled_wait::quiesce(runtime);
         clock.set(SessionClockReading {

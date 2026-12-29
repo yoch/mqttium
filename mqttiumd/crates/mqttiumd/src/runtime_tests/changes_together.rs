@@ -43,10 +43,8 @@ fn leaves_a_session(runtime: &mut Runtime<'_>, client_id: &[u8]) {
     let (former, mut client) = external_release::connected(runtime, client_id, expiry);
     runtime.packet(former, 0x82, subscribe_to(b"t", 1)).unwrap();
     assert_eq!(served_frame(runtime, &mut client).0, 0x90);
-    runtime.close(former, "test_close").unwrap();
-    until(runtime, |r| {
-        at_rest(r) && r.closing_facts() == 0 && !r.owner.session_status().lifecycle_pending
-    });
+    detach(runtime, former);
+    until(runtime, at_rest);
 }
 
 /// The CONNECT `client_id` of `newcomer`, for a new session: that of

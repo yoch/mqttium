@@ -257,12 +257,7 @@ fn a_fifth_due_session_is_queued_for_expiry_before_a_wait() {
                 format!("due-{n}").as_bytes(),
                 SessionExpiry::After(1),
             );
-            runtime.close(generation, "test_lost").unwrap();
-            until(runtime, |r| {
-                !r.owner.session_status().lifecycle_pending
-                    && r.closing_facts() == 0
-                    && r.lifecycle_inflight.is_empty()
-            });
+            detach(runtime, generation);
         }
         quiesce(runtime);
         assert_eq!(runtime.expiry_timers.len(), SESSIONS);
