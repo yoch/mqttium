@@ -1,6 +1,7 @@
 """Will messages: QoS 0/1/2, retain, abrupt close, DISCONNECT with and without Will, takeover."""
 import mqttwire as wire
-from dsl import (ack, close, collect, connect, disconnect, mark, publish_sync, quiet, recv, scenario, send, subscribe)
+from dsl import (ack, close, collect, connect, disconnect, mark, publish_sync, quiet, recv, scenario, send, sleep,
+                 subscribe)
 from expectations import at, expectation
 
 
@@ -111,6 +112,51 @@ scenario(
         connect("sub", "w-delay-sub", level=5), subscribe("sub", 1, [("willdelay/t", 0)], level=5),
         connect("w", "w-delay", level=5, props={"session_expiry_interval": 60},
                 will={"topic": "willdelay/t", "payload": "gone", "qos": 1, "props": {"will_delay_interval": 1}}),
+        close("w"),
+        recv("sub"), quiet("sub"),
+    ],
+)
+
+scenario(
+    "will/session-end-before-delay-v5",
+    doc="""A Will with Will Delay Interval 60 on a session of one second is published when the
+    session ends (observed within 5 s, not timed).""",
+    steps=[
+        connect("sub", "w-end-sub", level=5), subscribe("sub", 1, [("willend/t", 0)], level=5),
+        connect("w", "w-end", level=5, props={"session_expiry_interval": 1},
+                will={"topic": "willend/t", "payload": "gone", "qos": 1, "props": {"will_delay_interval": 60}}),
+        close("w"),
+        recv("sub"), quiet("sub"),
+    ],
+)
+
+scenario(
+    "will/delay-taken-back-v5",
+    doc="""A client whose Will waits two seconds comes back to its session at once: the Will
+    is not published, neither then nor when its delay has passed.""",
+    steps=[
+        connect("sub", "w-back-sub", level=5), subscribe("sub", 1, [("willback/t", 0)], level=5),
+        connect("w", "w-back", level=5, props={"session_expiry_interval": 60},
+                will={"topic": "willback/t", "payload": "gone", "qos": 1, "props": {"will_delay_interval": 2}}),
+        close("w"),
+        connect("w2", "w-back", level=5, clean=False, props={"session_expiry_interval": 60}),
+        sleep(3),
+        publish_sync("w2", "willback/t", "marker", level=5),
+        collect("sub"),
+    ],
+)
+
+scenario(
+    "will/properties-v5",
+    doc="""The message of a Will has the properties that its CONNECT gave, its User Properties
+    in their order.""",
+    steps=[
+        connect("sub", "w-prop-sub", level=5), subscribe("sub", 1, [("willprop/t", 0)], level=5),
+        connect("w", "w-prop", level=5, will={
+            "topic": "willprop/t", "payload": "gone", "qos": 1, "props": [
+                ("payload_format_indicator", 1), ("content_type", "text"), ("response_topic", "answers"),
+                ("correlation_data", b"7"), ("user_property", ("b", "1")), ("user_property", ("a", "2")),
+                ("user_property", ("b", "1")), ("user_property", ("c", "3"))]}),
         close("w"),
         recv("sub"), quiet("sub"),
     ],

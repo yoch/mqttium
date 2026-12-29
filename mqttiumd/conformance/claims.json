@@ -159,7 +159,7 @@
         "mosquitto": "2.1.4",
         "result": "failed",
         "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 grants `$share/g/t` (shared subscriptions also at level 4) and the 1100-byte filter (0x01 each), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
+        "note": "Mosquitto 2.1.4 closes the connection of a 3.1.1 client on the filter `$share/g`, and grants one of 1100 bytes (0x01), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
       }
     },
     {
@@ -190,7 +190,7 @@
         "mosquitto": "2.1.4",
         "result": "failed",
         "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 grants `$share/g/t` (shared subscriptions also at level 4) and the 1100-byte filter (0x01 each), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
+        "note": "Mosquitto 2.1.4 closes the connection of a 3.1.1 client on the filter `$share/g`, and grants one of 1100 bytes (0x01), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
       }
     },
     {
@@ -3419,7 +3419,7 @@
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 supports the Will Delay Interval and admits, with CONNACK 0x00, the CONNECT this profile refuses for it (0x83), so the refusal this witness reads never comes; it then closes that connection on the CONNECT written behind it (a second CONNECT, a Protocol Error), and the holder of that ClientID still answers its PINGREQs. The statement binds a server that refuses the CONNECT, which Mosquitto does not here."
+        "note": "Mosquitto 2.1.4 admits, with CONNACK 0x00, a Will whose payload is not the UTF-8 that its Payload Format Indicator says, the CONNECT this profile refuses for it (0x99), so the refusal this witness reads never comes; it then closes that connection on the CONNECT written behind it (a second CONNECT, a Protocol Error)."
       }
     },
     {
@@ -4292,9 +4292,9 @@
       },
       "reference": {
         "mosquitto": "2.1.4",
-        "result": "guard-not-reached",
+        "result": "failed-at-assertion",
         "class": "witness-encodes-broker-choice",
-        "note": "Compared while the guard read a refusal of shared subscriptions, which Mosquitto 2.1.4 grants. The guard reads a grant now: to be compared again."
+        "note": "Mosquitto 2.1.4 refuses each of these filters by a DISCONNECT before it closes: 0x82 for `$share/g` and `$share/g/`, 0x81 for a ShareName with a wildcard and for a malformed filter, where this witness reads 0x82."
       },
       "reviewed": {
         "by": "independent review, topic names beside filters, then extraction of mqttiumd-wire",
@@ -5768,7 +5768,7 @@
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 supports the Will Delay Interval and admits, with CONNACK 0x00 and Session Present 1, the CONNECT on a stored session this profile refuses for it (0x83), so the refusal this witness reads never comes. The statement binds a server that refuses the CONNECT, which Mosquitto does not here."
+        "note": "Mosquitto 2.1.4 admits, with CONNACK 0x00 and Session Present 1, a Will whose payload is not the UTF-8 that its Payload Format Indicator says, the CONNECT on a stored session this profile refuses for it (0x99), so the refusal this witness reads never comes. The statement binds a server that refuses the CONNECT, which Mosquitto does not here."
       },
       "review": {
         "verdict": "sound",
@@ -7725,7 +7725,7 @@
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 accepts a Will Delay Interval, which this profile refuses, so the refusal this witness reads never comes from it; the statement binds the refusing server."
+        "note": "Mosquitto 2.1.4 accepts a Will whose payload is not the UTF-8 that its Payload Format Indicator says, which this profile refuses, so the refusal this witness reads never comes from it; the statement binds the refusing server."
       },
       "review": {
         "verdict": "sound",
