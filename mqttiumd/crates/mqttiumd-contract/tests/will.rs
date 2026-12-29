@@ -20,6 +20,7 @@ fn will_open_end_and_publication_have_distinct_strict_roundtrips() {
         qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
         topic: bytes(b"atelier/capteur/status"),
         payload: bytes(b"offline"),
+        properties: Default::default(),
     };
     let guard = SessionGuard {
         session: SessionId::new(4),
@@ -76,6 +77,7 @@ fn will_open_end_and_publication_have_distinct_strict_roundtrips() {
             receipt_slots: ReceiptSlots::new(1),
         },
         targets: BoundedVec::with_capacity(0).unwrap(),
+        now: Default::default(),
     }));
     for (i, recipe) in recipes.iter().enumerate() {
         let mut raw = vec![];
@@ -172,6 +174,7 @@ fn a_will_may_have_several_copies_for_a_session() {
                 receipt_slots: ReceiptSlots::new(1),
             },
             targets: BoundedVec::from_slice(&targets, targets.len()).unwrap(),
+            now: Default::default(),
         }))
     };
     let several = will_to(&[5, 5, 5, 6]).expect("ascending");
@@ -193,7 +196,8 @@ fn invalid_will_is_rejected_before_encoding() {
                 retain: false,
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: bytes(topic),
-                payload: bytes(b"secret")
+                payload: bytes(b"secret"),
+                properties: Default::default(),
             }
             .check()
             .is_err()
@@ -205,7 +209,8 @@ fn invalid_will_is_rejected_before_encoding() {
             retain: false,
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: bytes(b"t"),
-            payload: SharedBytes::copy_from(&payload, payload.len()).unwrap()
+            payload: SharedBytes::copy_from(&payload, payload.len()).unwrap(),
+            properties: Default::default(),
         }
         .check()
         .is_err()

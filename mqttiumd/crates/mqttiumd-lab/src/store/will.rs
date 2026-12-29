@@ -7,6 +7,7 @@ use mqttiumd_contract::will::{WillIntent, WillPublication, WillState};
 
 pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
     receipt_capacity(state, &[])?;
+    let mut clients = BTreeSet::new();
     for (id, intent) in &state.wills {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > mqttiumd_contract::will::MAX_WILL_TOPIC_BYTES
@@ -25,6 +26,7 @@ pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
             || intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.client_id.as_slice().contains(&0)
             || std::str::from_utf8(intent.client_id.as_slice()).is_err()
+            || !clients.insert(intent.client_id.as_slice())
             || intent.spec.check().is_err()
         {
             return Err(ReadError::InvalidData);
@@ -45,6 +47,7 @@ pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
 pub(super) fn page(
     state: &DurableState,
     after: Option<OperationId>,
+    now: u64,
     limit: usize,
     budget: ReadBudget,
 ) -> Result<WillPage, ReadError> {
@@ -56,13 +59,14 @@ pub(super) fn page(
     let mut meter = ReadMeter::new(budget);
     let mut more = false;
     for (id, intent) in &state.wills {
-        if intent.state != WillState::Pending || after.is_some_and(|a| *id <= a) {
+        if !intent.state.is_due(now) || after.is_some_and(|a| *id <= a) {
             continue;
         }
         let bytes = 128usize
             .checked_add(intent.client_id.len())
             .and_then(|n| n.checked_add(intent.spec.topic.len()))
             .and_then(|n| n.checked_add(intent.spec.payload.len()))
+            .and_then(|n| n.checked_add(intent.spec.properties.message_len()))
             .ok_or(ReadError::LimitExceeded)?;
         if items.len() == limit || meter.ends_before(bytes) {
             more = true;
@@ -79,7 +83,18 @@ pub(super) fn page(
     let next = more
         .then(|| items.as_slice().last().map(|i| i.id))
         .flatten();
-    Ok(WillPage { items, next })
+    let later = state
+        .wills
+        .values()
+        .filter_map(|intent| match intent.state {
+            WillState::Due(at) if at > now => Some(at),
+            _ => None,
+        });
+    Ok(WillPage {
+        items,
+        next,
+        next_due: later.min(),
+    })
 }
 
 pub(super) fn of(state: &DurableState, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
@@ -105,9 +120,6 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
     let owner_bytes = owner.as_ref().map(SharedBytes::as_slice);
     if super::owner_mismatch(state, client_id.as_slice(), owner_bytes) {
         return Err(RejectReason::OwnerMismatch);
-    }
-    if state.wills.values().any(|i| i.client_id == *client_id) {
-        return Err(failed);
     }
     if let Some(spec) = will
         && (spec.topic.len() > state.limits.max_topic_bytes
@@ -173,7 +185,7 @@ pub(super) fn end(state: &mut DurableState, command: &SessionLifecycle) -> Guard
             return Err(failed);
         }
         if publish {
-            intent.state = WillState::Pending;
+            intent.state = WillState::Due(intent.spec.due(observed_at, expiry));
         } else {
             remove(state, guard.opened_by.ok_or(failed)?).ok_or(failed)?;
         }
@@ -200,6 +212,7 @@ pub(super) fn remove(state: &mut DurableState, id: OperationId) -> Option<()> {
 pub(super) struct Message<'a> {
     operation: OperationId,
     will: OperationId,
+    now: MessageTime,
     publication: PublicationId,
     route_revision: Revision,
     retain: bool,
@@ -235,6 +248,7 @@ impl<'a> From<&'a WillPublication> for Message<'a> {
         Self {
             operation: value.operation,
             will: value.will,
+            now: value.now,
             publication: value.publication,
             route_revision: value.route_revision,
             retain: value.live_retain.is_some(),
@@ -253,6 +267,7 @@ impl<'a> From<&'a WideWill> for Message<'a> {
         Self {
             operation: value.operation,
             will: value.will,
+            now: value.now,
             publication: value.publication,
             route_revision: value.route_revision,
             retain: value.retain,
@@ -274,7 +289,7 @@ pub(super) fn publish(
     let failed = RejectReason::PreconditionFailed;
     let intent = state.wills.get(&value.will).ok_or(failed)?;
     // A receiver gets the Will at most at the QoS its client asked for.
-    if intent.state != WillState::Pending
+    if !intent.state.is_due(value.now.logical)
         || value
             .targets
             .iter()
@@ -291,13 +306,15 @@ pub(super) fn publish(
     let source_client = intent.client_id.clone();
     let source_owner = intent.owner.clone();
     let qos = intent.spec.qos;
+    let expiry = intent.lifetime(value.now);
+    let properties = intent.spec.properties.message.clone();
     // The message takes the place its Will held.
     let before = Some(state.accounts);
     remove(state, value.will).ok_or(failed)?;
     state.stage_publication(
         Admission {
-            expiry: None,
-            properties: None,
+            expiry,
+            properties: properties.as_ref(),
             operation: value.operation,
             request: None,
             will_source: Some((source_client.as_slice(), source_owner.as_ref())),
@@ -321,6 +338,10 @@ pub(super) fn publish(
         },
         payload,
     )?;
+    // It is due at its instant: the broker's time is no earlier from now on.
+    if let Some(anchor) = state.session_clock.as_mut() {
+        *anchor = anchor.at(value.now.logical).map_err(|_| failed)?;
+    }
     Ok(CommitFacts::WillPublished {
         will: value.will,
         publication: value.publication,
@@ -329,7 +350,7 @@ pub(super) fn publish(
 
 pub(super) fn receipt_capacity(state: &DurableState, receipt: &[u8]) -> Result<bool, ReadError> {
     let opening = |recipe: &[u8]| {
-        (recipe.get(6) == Some(&8) && matches!(recipe.get(39), Some(5 | 7 | 8)))
+        (recipe.get(6) == Some(&8) && matches!(recipe.get(39), Some(5 | 7 | 8 | 9)))
             .then_some(recipe.len())
     };
     state

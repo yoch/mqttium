@@ -15,7 +15,9 @@ use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, Sub
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::subscription_id::SubscriptionId;
 use mqttiumd_contract::topic::{self, MAX_SEPARATORS, MAX_TOPIC_BYTES};
-use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
+use mqttiumd_contract::will::{
+    MAX_WILL_PAYLOAD_BYTES, MAX_WILL_PROPERTY_BYTES, MAX_WILL_TOPIC_BYTES, WillProperties, WillSpec,
+};
 use mqttiumd_contract::window::Acknowledgement;
 
 use crate::FrameBytes;
@@ -743,6 +745,54 @@ struct Properties<'a> {
     authentication: bool,
 }
 
+/// The payload is not UTF-8, and its Payload Format Indicator says that it is.
+const FORMAT_INVALID: Error = Error {
+    kind: ErrorKind::Malformed,
+    code: "PayloadFormatInvalid",
+    reason: 0x99,
+    peer_maximum: None,
+};
+
+impl Properties<'_> {
+    fn format_is_broken(&self, payload: &[u8]) -> bool {
+        self.payload_format_indicator == Some(1) && std::str::from_utf8(payload).is_err()
+    }
+
+    /// The bytes in the packet of those that a message keeps.
+    fn message_len(&self) -> usize {
+        let texts = [
+            self.content_type,
+            self.response_topic,
+            self.correlation_data,
+        ];
+        let texts: usize = texts.iter().flatten().map(|text| 3 + text.len()).sum();
+        texts + self.user_properties.len() + 2 * usize::from(self.payload_format_indicator.is_some())
+    }
+
+    /// Those that a message keeps, of a PUBLISH or of a Will: None if it has
+    /// none.
+    fn of_message(&self) -> Result<Option<Arc<PublishProperties>>, Error> {
+        if self.message_len() == 0 {
+            return Ok(None);
+        }
+        let copy = |bytes: Option<&[u8]>| {
+            bytes
+                .map(|bytes| SharedBytes::copy_from(bytes, MAX_PROPERTY_BYTES))
+                .transpose()
+                .map_err(|_| oversized("PublishPropertiesTooLarge"))
+        };
+        Ok(Some(Arc::new(PublishProperties {
+            payload_format_indicator: self.payload_format_indicator,
+            content_type: copy(self.content_type)?,
+            response_topic: copy(self.response_topic)?,
+            correlation_data: copy(self.correlation_data)?,
+            user_properties: UserProperties::from_block(&self.user_properties)
+                .map_err(|_| malformed("InvalidUserProperty"))?,
+            subscription_ids: None,
+        })))
+    }
+}
+
 fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties<'a>, Error> {
     let length =
         usize::try_from(input.variable()?).map_err(|_| oversized("PropertyLengthTooLarge"))?;
@@ -807,17 +857,25 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
             )
             | (Context::Acknowledge | Context::Disconnect, 0x1f, _) => (),
             (Context::Disconnect, 0x11, Property::Four(n)) => result.expiry = Some(n),
-            (Context::Publish, 0x01, Property::Byte(n)) => {
+            (Context::Publish | Context::Will, 0x01, Property::Byte(n)) => {
                 result.payload_format_indicator = Some(n)
             }
             #[cfg(feature = "mutants")]
             (Context::Publish, 0x02, Property::Four(_))
                 if crate::mutant::active(crate::mutant::Mutant::MessageExpiryIgnored) => {}
-            (Context::Publish, 0x02, Property::Four(n)) => result.message_expiry = Some(n),
-            (Context::Publish, 0x03, Property::Text(s)) => result.content_type = Some(s),
-            (Context::Publish, 0x08, Property::Text(s)) => result.response_topic = Some(s),
-            (Context::Publish, 0x09, Property::Binary(b)) => result.correlation_data = Some(b),
-            (Context::Publish, 0x26, _) => {
+            (Context::Publish | Context::Will, 0x02, Property::Four(n)) => {
+                result.message_expiry = Some(n);
+            }
+            (Context::Publish | Context::Will, 0x03, Property::Text(s)) => {
+                result.content_type = Some(s);
+            }
+            (Context::Publish | Context::Will, 0x08, Property::Text(s)) => {
+                result.response_topic = Some(s);
+            }
+            (Context::Publish | Context::Will, 0x09, Property::Binary(b)) => {
+                result.correlation_data = Some(b);
+            }
+            (Context::Publish | Context::Will, 0x26, _) => {
                 match &mut result.user_properties {
                     Cow::Borrowed(block) if block.is_empty() || user_end == start => {
                         *block = &cursor.bytes[start - block.len()..cursor.at];
@@ -1023,9 +1081,6 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..unsupported("CredentialsOutsideProfile")
         });
     }
-    let will_outside_profile = will_fields.as_ref().is_some_and(|(_, _, properties)| {
-        properties.will_delay.is_some_and(|delay| delay != 0) || properties.unsupported
-    });
     if props.authentication {
         return Err(Error {
             peer_maximum,
@@ -1033,24 +1088,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..unsupported("AuthenticationMethodNotSupported")
         });
     }
-    // The mutant gives the refusal of a Will Delay Interval the code whose
-    // refusal it leaves open.
-    #[cfg(feature = "mutants")]
-    if will_fields
-        .as_ref()
-        .is_some_and(|(_, _, properties)| properties.will_delay.is_some_and(|delay| delay != 0))
-        && crate::mutant::active(crate::mutant::Mutant::WillQosRefusalKeptOpen)
-    {
-        return Err(Error {
-            peer_maximum,
-            ..unsupported("WillQosNotSupported")
-        });
-    }
-    if flags & !(2 | 0x1c | 0x20) != 0
-        || expiry.is_none()
-        || props.unsupported
-        || will_outside_profile
-    {
+    if flags & !(2 | 0x1c | 0x20) != 0 || expiry.is_none() || props.unsupported {
         return Err(Error {
             peer_maximum,
             ..unsupported("ConnectOutsideProfile")
@@ -1081,6 +1119,24 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..oversized("WillPayloadTooLarge")
         });
     }
+    if will_fields.as_ref().is_some_and(|(_, _, properties)| {
+        properties.message_len() > bounds.max_payload.min(MAX_WILL_PROPERTY_BYTES)
+    }) {
+        return Err(Error {
+            peer_maximum,
+            ..oversized("WillPropertiesTooLarge")
+        });
+    }
+    if will_fields
+        .as_ref()
+        .is_some_and(|(_, payload, properties)| properties.format_is_broken(payload))
+    {
+        return Err(Error {
+            peer_maximum,
+            code: "WillPayloadFormatInvalid",
+            ..FORMAT_INVALID
+        });
+    }
     #[cfg(feature = "mutants")]
     let client_id = crate::mutant::legacy_client_id(version, client_id);
     #[cfg(feature = "mutants")]
@@ -1099,7 +1155,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         }
     })?;
     let will = will_fields
-        .map(|(topic, payload, _)| {
+        .map(|(topic, payload, properties)| {
             #[cfg(feature = "mutants")]
             let retain = crate::mutant::will_retain(version, flags & 0x20 != 0);
             #[cfg(not(feature = "mutants"))]
@@ -1120,6 +1176,11 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
                     peer_maximum,
                     ..oversized("WillPayloadTooLarge")
                 })?,
+                properties: WillProperties {
+                    delay: properties.will_delay.unwrap_or(0),
+                    expiry: properties.message_expiry,
+                    message: properties.of_message()?,
+                },
             })
         })
         .transpose()?;
@@ -1144,6 +1205,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
                 .map_err(|_| oversized("WillTopicTooLarge"))?,
             payload: SharedBytes::copy_from(b"gone", MAX_WILL_PAYLOAD_BYTES)
                 .map_err(|_| oversized("WillPayloadTooLarge"))?,
+            properties: Default::default(),
         })
     } else {
         will
@@ -1361,19 +1423,9 @@ fn valid_publish(
     if props.unsupported {
         return Err(unsupported("PublishPropertiesOutsideProfile"));
     }
-    if props.payload_format_indicator == Some(1) && std::str::from_utf8(payload).is_err() {
-        return Err(Error {
-            kind: ErrorKind::Malformed,
-            code: "PayloadFormatInvalid",
-            reason: 0x99,
-            peer_maximum: None,
-        });
+    if props.format_is_broken(payload) {
+        return Err(FORMAT_INVALID);
     }
-    let has_props = props.payload_format_indicator.is_some()
-        || props.content_type.is_some()
-        || props.response_topic.is_some()
-        || props.correlation_data.is_some()
-        || !props.user_properties.is_empty();
     // Check every field before making any application-owned copy.
     if topic_bytes.len() > bounds.max_topic {
         return Err(topic_refused("TopicTooLarge"));
@@ -1381,34 +1433,7 @@ fn valid_publish(
     if payload.len() > bounds.max_payload {
         return Err(oversized("PayloadTooLarge"));
     }
-    let publish_props = if has_props {
-        let content_type = props
-            .content_type
-            .map(|s| SharedBytes::copy_from(s, MAX_PROPERTY_BYTES))
-            .transpose()
-            .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-        let response_topic = props
-            .response_topic
-            .map(|s| SharedBytes::copy_from(s, MAX_PROPERTY_BYTES))
-            .transpose()
-            .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-        let correlation_data = props
-            .correlation_data
-            .map(|b| SharedBytes::copy_from(b, MAX_PROPERTY_BYTES))
-            .transpose()
-            .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-        Some(Arc::new(PublishProperties {
-            payload_format_indicator: props.payload_format_indicator,
-            content_type,
-            response_topic,
-            correlation_data,
-            user_properties: UserProperties::from_block(&props.user_properties)
-                .map_err(|_| malformed("InvalidUserProperty"))?,
-            subscription_ids: None,
-        }))
-    } else {
-        None
-    };
+    let publish_props = props.of_message()?;
     let topic = match (aliased, topic_cache) {
         (Some(topic), _) => topic,
         (None, Some(cache)) => cache.intern(topic_bytes, bounds.max_topic)?,

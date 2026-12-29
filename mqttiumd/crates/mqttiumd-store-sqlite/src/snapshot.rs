@@ -474,7 +474,6 @@ fn write_snapshot_file(
         sessions::write_clock(&tx, anchor)?;
     }
     insert_rows(&tx, state, &mut parts)?;
-    tx.execute_batch(schema::INDEXES)?;
     tx.pragma_update(None, "user_version", expected_version)?;
     tx.commit()?;
     conn.close().map_err(|(_, error)| OpenError::Sql(error))?;
@@ -526,18 +525,26 @@ pub(crate) fn insert_rows(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO wills (id, session, state, client_id, topic, payload, retain, qos, owner)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO wills (id, session, due, client_id, topic, payload, retain, qos, owner,
+                 delay, expiry_interval, properties)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         state.wills(|id, intent| {
-            let state_code = match intent.state {
-                WillState::Armed => 1i64,
-                WillState::Pending => 2i64,
+            let due = match intent.state {
+                WillState::Armed => None,
+                WillState::Due(at) => Some(at.to_be_bytes()),
             };
+            let asked = &intent.spec.properties;
+            let properties = (asked.message.as_ref()).map(|message| {
+                let mut bytes = Vec::with_capacity(message.canonical_len());
+                // A Will with properties that have no such form is not stored.
+                let _ = message.encode_canonical(&mut bytes);
+                bytes
+            });
             stmt.execute(params![
                 id.to_be_bytes().as_slice(),
                 intent.session.to_be_bytes().as_slice(),
-                state_code,
+                due.as_ref().map(<[u8; 8]>::as_slice),
                 intent.client_id.as_slice(),
                 intent.spec.topic.as_slice(),
                 intent.spec.payload.as_slice(),
@@ -547,9 +554,13 @@ pub(crate) fn insert_rows(
                     .owner
                     .as_ref()
                     .map(mqttiumd_contract::packet::SharedBytes::as_slice),
+                i64::from(asked.delay),
+                asked.expiry.map(i64::from),
+                properties,
             ])?;
             let owner = intent.owner.as_ref().map_or(0, |name| name.len());
-            let will = intent.spec.topic.len() + intent.spec.payload.len();
+            let properties = properties.as_ref().map_or(0, Vec::len);
+            let will = intent.spec.topic.len() + intent.spec.payload.len() + properties;
             parts.written(tx, intent.client_id.len() + owner + will)
         })?;
     }
@@ -881,6 +892,7 @@ mod tests {
                     qos: Qos::AtLeastOnce,
                     topic: bytes(b"will"),
                     payload: bytes(&[FILL; MAX_WILL_PAYLOAD_BYTES]),
+                    properties: Default::default(),
                 },
                 state: WillState::Armed,
             };

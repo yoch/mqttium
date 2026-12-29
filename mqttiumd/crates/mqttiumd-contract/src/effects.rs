@@ -274,6 +274,8 @@ pub enum Input {
         effect: EffectId,
         items: BoundedVec<crate::will::WillIntent>,
         next: Option<OperationId>,
+        /// When the first of those that wait is to be published.
+        next_due: Option<u64>,
     },
     /// The broker's time, supplied by the clock adapter, outside the pure core.
     MessageClock {
@@ -312,10 +314,12 @@ pub enum Input {
         opened_by: Option<OperationId>,
         reason: crate::session::SessionEndReason,
     },
-    /// The end of a detached session whose owner a policy reload removed:
-    /// it ends whatever its expiry, its Wills are not published.
-    RevokeSession {
+    /// The end of a detached session, whatever its expiry: a policy reload
+    /// removed its owner (`PolicyRevoked`), or its client asks for a new one
+    /// while the Will of this one waits (`Replaced`).
+    EndAbsentSession {
         guard: crate::session::SessionGuard,
+        reason: crate::session::SessionEndReason,
     },
     /// Enable/pump bounded live receipt collection. Only product adapters that
     /// implement the control invoke it; ordinary S0 fixture runs do not.
@@ -466,9 +470,11 @@ pub enum CloseReason {
 /// An effect: a responsibility transferred to an adapter.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Effect {
+    /// Asks for the Wills to publish at `now`.
     LoadWills {
         after: Option<OperationId>,
         limit: u32,
+        now: u64,
     },
     /// A known failed session establishment has no invented SessionId.
     /// Reason is a valid MQTT 5 CONNACK failure code; transport then closes.

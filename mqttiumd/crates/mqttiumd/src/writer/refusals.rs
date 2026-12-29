@@ -432,6 +432,7 @@ mod tests {
                     qos: Qos::AtLeastOnce,
                     topic: bytes(b"status"),
                     payload: bytes(b"last"),
+                    properties: Default::default(),
                 }),
             });
             match reply {
@@ -606,6 +607,7 @@ mod tests {
                     receipt_slots: ReceiptSlots::new(1),
                 },
                 targets: BoundedVec::with_capacity(0).unwrap(),
+                now: Default::default(),
             })
         };
         let claimed = Recipe::WithClaims(WithClaims {

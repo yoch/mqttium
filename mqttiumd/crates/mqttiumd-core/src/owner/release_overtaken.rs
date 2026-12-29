@@ -28,7 +28,10 @@ fn revoke() -> Input {
         session: SESSION,
         opened_by: None,
     };
-    Input::RevokeSession { guard }
+    Input::EndAbsentSession {
+        guard,
+        reason: crate::contract::session::SessionEndReason::PolicyRevoked,
+    }
 }
 
 /// The release of exchange 1 is with the store, the client is gone and its

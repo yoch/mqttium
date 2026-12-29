@@ -1,29 +1,98 @@
-//! Durable zero-delay Will intentions (QoS 0, 1 or 2), independent of their source session.
+//! Durable Will intentions (QoS 0, 1 or 2), independent of their source session.
 //! The installing Open OperationId is the never-reused occurrence identity.
 use crate::capacity::BoundedVec;
 use crate::command::{Costs, DeliveryCause, PayloadRef, Reader, RecipeError, Target};
 use crate::ids::{DeliveryId, OperationId, PayloadId, PublicationId, Revision, SessionId};
+use crate::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECOND};
 use crate::packet::{Qos, SharedBytes};
+use crate::properties::PublishProperties;
 use crate::retained::{LEGACY_MAX_TARGETS, MAX_RETAIN_MASK_TARGETS, RetainMask};
+use crate::session::SessionExpiry;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
 pub const MAX_WILL_TOPIC_BYTES: usize = crate::topic::MAX_TOPIC_BYTES;
 /// Bound of a Will payload: a CONNECT carries no more.
 pub const MAX_WILL_PAYLOAD_BYTES: usize = 65_535;
+/// The most bytes that the properties of the message of a Will take in its
+/// CONNECT: as many as its payload.
+pub const MAX_WILL_PROPERTY_BYTES: usize = MAX_WILL_PAYLOAD_BYTES;
 /// The most Wills that one read gives: half of what one commit takes, or less.
 /// The next read waits for the first answer to each, so the publications have
 /// at least half of each commit when they are there to fill it.
 pub const MAX_WILLS_READ: u32 = 32;
 
-/// The supported profile has delay=0 and no other properties. `qos` is the
-/// Will QoS the client asked for; the action5/7 Open forms carry QoS 1 only.
+/// What the Will Properties of a CONNECT ask.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct WillProperties {
+    /// Will Delay Interval, in seconds: 0 without it.
+    pub delay: u32,
+    /// Message Expiry Interval, in seconds. It is counted from the publication of
+    /// the Will.
+    pub expiry: Option<u32>,
+    /// Those that its message has when it is published.
+    pub message: Option<Arc<PublishProperties>>,
+}
+
+impl WillProperties {
+    /// The bytes they take in a recipe.
+    fn encoded_len(&self) -> usize {
+        let message = self.message.as_ref();
+        14 + message.map_or(0, |message| message.canonical_len())
+    }
+
+    /// The bytes of the properties of the message.
+    #[must_use]
+    pub fn message_len(&self) -> usize {
+        (self.message.as_ref()).map_or(0, |message| message.canonical_len())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.delay.to_be_bytes());
+        out.push(u8::from(self.expiry.is_some()));
+        out.extend_from_slice(&self.expiry.unwrap_or(0).to_be_bytes());
+        out.push(u8::from(self.message.is_some()));
+        out.extend_from_slice(&(self.message_len() as u32).to_be_bytes());
+        if let Some(message) = &self.message {
+            // `WillSpec::check` has accepted them.
+            let _ = message.encode_canonical(out);
+        }
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, RecipeError> {
+        let delay = r.u32()?;
+        let expires = r.boolean("will_expiry")?;
+        let expiry = r.u32()?;
+        if !expires && expiry != 0 {
+            return Err(RecipeError::InvalidField("will_expiry"));
+        }
+        let message = r.boolean("will_properties")?;
+        let length =
+            usize::try_from(r.u32()?).map_err(|_| RecipeError::InvalidField("will_properties"))?;
+        let bytes = r.take(length)?;
+        if message == bytes.is_empty() {
+            return Err(RecipeError::InvalidField("will_properties"));
+        }
+        Ok(Self {
+            delay,
+            expiry: expires.then_some(expiry),
+            message: message
+                .then(|| PublishProperties::decode_canonical(bytes).map(Arc::new))
+                .transpose()?,
+        })
+    }
+}
+
+/// `qos` is the Will QoS the client asked for. The action5/7 Open forms carry
+/// QoS 1 only, and only action9 carries properties.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WillSpec {
     pub retain: bool,
     pub qos: Qos,
     pub topic: SharedBytes,
     pub payload: SharedBytes,
+    pub properties: WillProperties,
 }
 impl fmt::Debug for WillSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -32,6 +101,9 @@ impl fmt::Debug for WillSpec {
             .field("qos", &self.qos)
             .field("topic_bytes", &self.topic.len())
             .field("payload_bytes", &self.payload.len())
+            .field("delay", &self.properties.delay)
+            .field("expiry", &self.properties.expiry)
+            .field("property_bytes", &self.properties.message_len())
             .finish()
     }
 }
@@ -46,17 +118,41 @@ impl WillSpec {
         if self.payload.len() > MAX_WILL_PAYLOAD_BYTES {
             return Err(RecipeError::InvalidField("will_payload"));
         }
+        if let Some(message) = &self.properties.message {
+            if message.is_empty() || message.wire_len() > MAX_WILL_PROPERTY_BYTES {
+                return Err(RecipeError::InvalidField("will_properties"));
+            }
+            message.check()?;
+        }
         Ok(())
     }
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// The bytes of its fields without a fixed length.
+    pub(crate) fn varying(&self) -> usize {
+        self.topic.len() + self.payload.len() + self.properties.encoded_len()
+    }
+    /// The one instant at which a Will is due, once its connection has ended at
+    /// `observed_at` and its session lasts for `expiry` more: when its delay has
+    /// passed or its session ends, whichever comes first (MQTT 5, 3.1.3.2.2).
+    #[must_use]
+    pub fn due(&self, observed_at: u64, expiry: SessionExpiry) -> u64 {
+        due(self.properties.delay, observed_at, expiry)
+    }
+    pub(crate) fn encode(&self, out: &mut Vec<u8>, properties: bool) {
         out.extend_from_slice(&(self.topic.len() as u16).to_be_bytes());
         out.extend_from_slice(self.topic.as_slice());
         out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         out.extend_from_slice(self.payload.as_slice());
+        if properties {
+            self.properties.encode(out);
+        }
     }
-    /// The topic and payload of the descriptor; the QoS is the caller's
-    /// (QoS 1 until the caller says otherwise).
-    pub(crate) fn decode(r: &mut Reader<'_>, retain: bool) -> Result<Self, RecipeError> {
+    /// The topic, the payload and the `properties`, if the form has them; the QoS
+    /// is the caller's (QoS 1 until the caller says otherwise).
+    pub(crate) fn decode(
+        r: &mut Reader<'_>,
+        retain: bool,
+        properties: bool,
+    ) -> Result<Self, RecipeError> {
         let n = usize::from(r.u16()?);
         if n > MAX_WILL_TOPIC_BYTES {
             return Err(RecipeError::InvalidField("will_topic"));
@@ -74,15 +170,47 @@ impl WillSpec {
             qos: Qos::AtLeastOnce,
             topic,
             payload,
+            properties: if properties {
+                WillProperties::decode(r)?
+            } else {
+                WillProperties::default()
+            },
         };
         value.check()?;
         Ok(value)
     }
 }
+
+/// [`WillSpec::due`], of a Will with this `delay`.
+#[must_use]
+pub fn due(delay: u32, observed_at: u64, expiry: SessionExpiry) -> u64 {
+    let wait = match expiry {
+        SessionExpiry::OnDisconnect => 0,
+        SessionExpiry::After(lasts) => delay.min(lasts),
+        SessionExpiry::Never => delay,
+    };
+    observed_at.saturating_add(u64::from(wait).saturating_mul(NANOS_PER_SECOND))
+}
+
+/// The time of a Will that waits for nothing: its session ended.
+pub const AT_ONCE: u64 = 0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WillState {
+    /// Its client is connected.
     Armed,
-    Pending,
+    /// To publish from this instant on, in the broker's time. It is fixed once,
+    /// when the connection ends, and only the end of the session brings it
+    /// nearer.
+    Due(u64),
+}
+
+impl WillState {
+    /// Whether it may be published at `now`.
+    #[must_use]
+    pub const fn is_due(self, now: u64) -> bool {
+        matches!(self, Self::Due(at) if at <= now)
+    }
 }
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct WillIntent {
@@ -97,14 +225,36 @@ pub struct WillIntent {
     pub state: WillState,
 }
 
+impl WillIntent {
+    /// Whether an Open at `now` that resumes `resumed` takes it back: it is of
+    /// that very session and its time has not come (MQTT-3.1.3-9).
+    #[must_use]
+    pub fn is_taken_back(&self, resumed: Option<SessionId>, now: u64) -> bool {
+        resumed == Some(self.session) && matches!(self.state, WillState::Due(at) if now < at)
+    }
+
+    /// The lifetime of its message, published at `now`.
+    #[must_use]
+    pub fn lifetime(&self, now: MessageTime) -> Option<MessageExpiry> {
+        let interval = self.spec.properties.expiry?;
+        Some(MessageExpiry {
+            observed: now,
+            interval,
+        })
+    }
+}
+
 /// Kind17 (nonretained) or kind18 (retained) for up to 16 targets, or kind22
-/// for 17..=1024 targets: conditional consumption of one Pending intent and
-/// atomic publication admission.
+/// for 17..=1024 targets: conditional consumption of one intent that is due at
+/// `now` and atomic publication admission.
 /// No MQTT inbound Packet Identifier or fabricated exchange is required.
 #[derive(PartialEq, Eq, Debug)]
 pub struct WillPublication {
     pub operation: OperationId,
     pub will: OperationId,
+    /// The instant of the publication, from which the lifetime of its message is
+    /// counted.
+    pub now: MessageTime,
     pub publication: PublicationId,
     pub route_revision: Revision,
     pub topic: SharedBytes,
@@ -155,6 +305,7 @@ impl WillPublication {
         });
         out.extend_from_slice(&self.operation.to_be_bytes());
         out.extend_from_slice(&self.will.to_be_bytes());
+        self.now.encode(out);
         out.extend_from_slice(&self.publication.to_be_bytes());
         out.extend_from_slice(&self.route_revision.to_be_bytes());
         out.extend_from_slice(&(self.topic.len() as u16).to_be_bytes());
@@ -201,6 +352,7 @@ impl WillPublication {
         let wide = tag == 22;
         let operation = r.operation()?;
         let will = r.operation()?;
+        let now = MessageTime::decode(r)?;
         let publication =
             PublicationId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?;
         let route_revision = Revision::new(r.u64()?);
@@ -274,6 +426,7 @@ impl WillPublication {
         Ok(Self {
             operation,
             will,
+            now,
             publication,
             route_revision,
             topic,

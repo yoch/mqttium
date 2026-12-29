@@ -62,6 +62,9 @@ fn boot_timed(clock: &BrokerClock) -> bool {
 #[derive(Default)]
 pub(super) struct SessionDeadlines {
     owed: BTreeSet<(u64, SessionId)>,
+    /// When a Will that waits for its delay may come due, at the soonest
+    /// (`Owner::next_will`), after the last pass.
+    pub(super) next_will: Option<u64>,
     /// The checkpoint request the last pass offered was refused for want
     /// of room in the writer's control lane: its submission waits for the
     /// lane's space signal, not for an instant. Cleared by each pass.
@@ -166,13 +169,18 @@ impl SessionDeadlines {
     /// `fallback_changed` finds unchanged).
     #[inline]
     pub(super) fn at_rest(&self) -> bool {
-        self.owed.is_empty() && matches!(self.boot, Boot::Unopened) && self.reported.is_none()
+        self.earliest().is_none() && matches!(self.boot, Boot::Unopened) && self.reported.is_none()
     }
 
-    /// The earliest deadline owed, a logical instant.
+    /// The earliest deadline owed, a logical instant: the end of a session, or
+    /// the time of a Will.
     #[inline]
     pub(super) fn earliest(&self) -> Option<u64> {
-        self.owed.first().map(|(due, _)| *due)
+        let end = self.owed.first().map(|(due, _)| *due);
+        match (end, self.next_will) {
+            (Some(end), Some(will)) => Some(end.min(will)),
+            (end, will) => end.or(will),
+        }
     }
 
     /// The session whose deadline is the earliest owed, if it is due at

@@ -1770,6 +1770,7 @@ fn reconcile_completes_under_pingreq_flood_beyond_effect_box() {
                 qos: Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"w", 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+                properties: Default::default(),
             });
         });
         // carol does not read and floods PINGREQs.

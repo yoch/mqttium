@@ -63,6 +63,7 @@ impl Owner {
             closed: None,
             closed_continuation: None,
             receipt_issued: None,
+            next_will: None,
             receipt_consumed: None,
             released: None,
             inline_outcome: None,

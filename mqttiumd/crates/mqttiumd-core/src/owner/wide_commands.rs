@@ -341,14 +341,16 @@ fn a_will_to_1025_receivers_is_a_wide_will() {
                     qos: Qos::AtLeastOnce,
                     topic: bytes(b"a"),
                     payload: bytes(b"p"),
+                    properties: Default::default(),
                 },
-                state: WillState::Pending,
+                state: WillState::Due(0),
             };
             let read = applied(&mut owner, Input::DiscoverWills);
             let page = Input::WillPage {
                 effect: read[0].0,
                 items: BoundedVec::from_slice(core::slice::from_ref(&intent), 1).unwrap(),
                 next: None,
+                next_due: None,
             };
             let effects = applied(&mut owner, page);
             let (_, command) = command(&effects);

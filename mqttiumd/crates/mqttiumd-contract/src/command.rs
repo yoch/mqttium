@@ -1179,7 +1179,8 @@ impl Recipe {
         + crate::session::MAX_SESSION_CLIENT_BYTES
         + crate::session::MAX_SESSION_OWNER_BYTES
         + crate::will::MAX_WILL_TOPIC_BYTES
-        + crate::will::MAX_WILL_PAYLOAD_BYTES;
+        + crate::will::MAX_WILL_PAYLOAD_BYTES
+        + crate::will::MAX_WILL_PROPERTY_BYTES;
 
     /// The most bytes of the publication of a Will.
     #[must_use]
@@ -2764,6 +2765,7 @@ mod tests {
             },
             targets: will_targets,
             live_retain: Some(mask),
+            now: Default::default(),
         });
         let will_bytes = encode(&wide_will);
         assert_eq!(will_bytes[6], 22);
@@ -2880,6 +2882,7 @@ mod tests {
                     qos: Qos::ExactlyOnce,
                     topic: text(crate::will::MAX_WILL_TOPIC_BYTES),
                     payload: text(crate::will::MAX_WILL_PAYLOAD_BYTES),
+                    properties: Default::default(),
                 }),
                 owner: Some(text(crate::session::MAX_SESSION_OWNER_BYTES)),
             },
@@ -3335,6 +3338,7 @@ mod tests {
             },
             targets: BoundedVec::from_slice(targets, targets.len()).unwrap(),
             live_retain,
+            now: Default::default(),
         })
     }
 
@@ -3789,6 +3793,7 @@ mod tests {
                 },
                 targets: BoundedVec::from_slice(&[target(11, 0)], 1).unwrap(),
                 live_retain: Some(wide_short),
+                now: Default::default(),
             })),
             Err(RecipeError::InvalidField("will_live_retain"))
         );

@@ -192,6 +192,7 @@ pub(super) fn client_with_will(
             qos: mqttiumd_contract::packet::Qos::AtMostOnce,
             topic: SharedBytes::copy_from(&[TOPIC], 1).unwrap(),
             payload: SharedBytes::copy_from(&[body], 1).unwrap(),
+            properties: Default::default(),
         }),
         ..connect_packet(b"dying")
     };

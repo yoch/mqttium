@@ -381,7 +381,7 @@ impl LifecycleQueue {
                     .any(|(p, w)| *p == place && same(w))
         };
         match input {
-            Input::ExpireSession { guard, .. } | Input::RevokeSession { guard } => self
+            Input::ExpireSession { guard, .. } | Input::EndAbsentSession { guard, .. } => self
                 .expiry_of
                 .range((guard.session, 0)..)
                 .take_while(|(s, _)| *s == guard.session)

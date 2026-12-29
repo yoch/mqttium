@@ -58,7 +58,7 @@ use mqttiumd_contract::session::{
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
 use mqttiumd_contract::subscription_id::SubscriptionIds;
-use mqttiumd_contract::will::{WillIntent, WillState};
+use mqttiumd_contract::will::{AT_ONCE, WillIntent, WillState};
 
 pub use mqttiumd_store_api::*;
 pub use replay_memory::{settled, without_kept};
@@ -1585,9 +1585,6 @@ impl Staging for DurableState {
                 if matches!(expiry, SessionExpiry::After(_)) && self.session_clock.is_none() {
                     return Err(failed);
                 }
-                if self.wills.values().any(|i| i.client_id == *client_id) {
-                    return Err(failed);
-                }
                 let mut found = self.sessions.iter().filter(|(_, r)| {
                     r.state == SessionState::Active && r.client_id == client_id.as_slice()
                 });
@@ -1619,6 +1616,17 @@ impl Staging for DurableState {
                             .zip(now)
                             .is_some_and(|(deadline, now)| deadline <= now)
                 });
+                // A Will that is due, or not of the session this one resumes, is
+                // published first.
+                let resumed = (current.as_ref()).and_then(|(id, _)| (!replace).then_some(*id));
+                let mut wills = self.wills.values();
+                if let Some(held) = wills.find(|held| held.client_id == *client_id) {
+                    let id = held.id;
+                    if !now.is_some_and(|now| held.is_taken_back(resumed, now)) {
+                        return Err(failed);
+                    }
+                    will_memory::remove(self, id).ok_or(failed)?;
+                }
                 let mut cancelled = SessionCancellations::default();
                 let retired = if replace {
                     let id = current.as_ref().ok_or(failed)?.0;
@@ -1762,7 +1770,8 @@ impl Staging for DurableState {
                 }
                 // A revoked user's session ends whatever its expiry, and no
                 // Will of that user is published: the armed one goes before
-                // the cancel would make it Pending, the Pending ones with it.
+                // the cancel would make it due, and those of the user's clients
+                // that have left with it.
                 if *reason == SessionEndReason::PolicyRevoked {
                     let owner = row.owner.clone();
                     let session = guard.session;
@@ -1771,7 +1780,7 @@ impl Staging for DurableState {
                         .iter()
                         .filter(|(_, intent)| match intent.state {
                             WillState::Armed => intent.session == session,
-                            WillState::Pending => {
+                            WillState::Due(_) => {
                                 intent.owner.as_ref().map(SharedBytes::as_slice) == owner.as_deref()
                             }
                         })
@@ -1878,7 +1887,7 @@ fn cancel_session(
 ) -> Result<SessionCancellations, AdminRefused> {
     let broken = AdminRefused::Inconsistent;
     for intent in state.wills.values_mut().filter(|i| i.session == session) {
-        intent.state = WillState::Pending;
+        intent.state = WillState::Due(AT_ONCE);
     }
     let row = state
         .sessions
@@ -2039,12 +2048,13 @@ const fn deliveries_of(publication: PublicationId) -> std::ops::RangeInclusive<D
 
 impl DurableStore for MemoryStore {
     fn read_wills(
-        &self,
+        &mut self,
         after: Option<OperationId>,
+        now: u64,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
-        will_memory::page(&self.committed, after, limit, budget)
+        will_memory::page(&self.committed, after, now, limit, budget)
     }
 
     fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
@@ -2307,13 +2317,18 @@ impl DurableStore for MemoryStore {
             check_inventory_bound(&self.committed)?;
             let mut staged = self.committed.clone();
             staged.ledger = ledger;
-            for intent in staged.wills.values_mut() {
-                intent.state = WillState::Pending;
-            }
             // Previous transports are gone. Already-detached deadlines never
             // restart; attached finite sessions get the first reliable startup
             // observation exactly once in this new-epoch transaction.
             let now = staged.session_clock.map(|anchor| anchor.logical);
+            for intent in staged.wills.values_mut() {
+                let session = staged.sessions.get(&intent.session);
+                if intent.state == WillState::Armed {
+                    let lasts = session.map_or(SessionExpiry::OnDisconnect, |row| row.expiry);
+                    let due = intent.spec.due(now.unwrap_or(AT_ONCE), lasts);
+                    intent.state = WillState::Due(due);
+                }
+            }
             let mut expired = Vec::new();
             expired
                 .try_reserve_exact(staged.sessions.len())

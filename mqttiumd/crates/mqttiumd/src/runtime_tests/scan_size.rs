@@ -127,6 +127,7 @@ fn a_connect_and_a_close_visit_no_request_of_another_connection() {
                         connection: ConnectionGeneration::new(1_000_000 + n),
                         operation: None,
                         close_intent: None,
+                        takes_back_before: None,
                     },
                 );
             }

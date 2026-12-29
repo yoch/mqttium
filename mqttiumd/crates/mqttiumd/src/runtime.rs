@@ -43,6 +43,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
+use mqttiumd_contract::will::WillState;
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig};
 use mqttiumd_store_api::{
@@ -1820,6 +1821,8 @@ struct PendingSession {
     connection: ConnectionGeneration,
     operation: Option<OperationId>,
     close_intent: Option<CloseIntent>,
+    /// The time at which the Will that its open takes back would be published.
+    takes_back_before: Option<u64>,
 }
 /// A generation between the loss of its transport (its seal, at
 /// `finish_close`) and its logical retirement (its last closing fact
@@ -3164,6 +3167,7 @@ impl Runtime<'_> {
         #[cfg(feature = "model-trace")]
         self.trace_step();
         self.connections_at(now)?;
+        self.wills_come_due()?;
         self.discover_work_at(now);
         self.drain_pending_work();
         self.sys_topics_at(now)?;
@@ -3188,6 +3192,7 @@ impl Runtime<'_> {
         self.settle_peer_deadlines(now);
         #[cfg(test)]
         self.assert_closing_abandoned();
+        self.session_deadlines.next_will = self.owner.next_will();
         if !self.session_deadlines.at_rest() {
             self.session_deadlines.settle(&self.clock, &self.wake);
             if let Some(fallback) = self.session_deadlines.fallback_changed(&self.clock) {
@@ -3779,7 +3784,7 @@ impl Runtime<'_> {
                 | Input::EndSession { .. }
                 | Input::DetachSession { .. }
                 | Input::ExpireSession { .. }
-                | Input::RevokeSession { .. }
+                | Input::EndAbsentSession { .. }
                 | Input::ConnectionClosed { .. }
                 | Input::Deadline { .. }
         )
@@ -4174,7 +4179,7 @@ impl Runtime<'_> {
                 | Input::EndSession { .. }
                 | Input::DetachSession { .. }
                 | Input::ExpireSession { .. }
-                | Input::RevokeSession { .. }
+                | Input::EndAbsentSession { .. }
         )
     }
 
@@ -4271,11 +4276,12 @@ impl Runtime<'_> {
         self.owner.session_client(session).cloned()
     }
 
-    /// Queues a due expiry, or a revocation, in the lifecycle queue's
+    /// Queues a due expiry, or another end of an absent session, in the lifecycle queue's
     /// background class.
     fn queue_expiry(&mut self, input: Input) {
-        let (Input::ExpireSession { guard, .. } | Input::RevokeSession { guard }) = &input else {
-            unreachable!("an expiry or a revocation");
+        let (Input::ExpireSession { guard, .. } | Input::EndAbsentSession { guard, .. }) = &input
+        else {
+            unreachable!("the end of an absent session");
         };
         let session = guard.session;
         let client = self.client_of_session(session);
@@ -4965,10 +4971,12 @@ impl Runtime<'_> {
     }
 
     /// Whether the store holds an instant that a later run judges: the
-    /// deadline of a detached session, or a message that can expire. The
-    /// anchor is then written every 30 s.
+    /// deadline of a detached session, a Will that waits, or a message that can
+    /// expire. The anchor is then written every 30 s.
     fn anchor_is_used(&self) -> bool {
-        !self.expiry_timers.is_empty() || !self.writer.skip_empty_message_expiry_sweep()
+        !self.expiry_timers.is_empty()
+            || self.owner.next_will().is_some()
+            || !self.writer.skip_empty_message_expiry_sweep()
     }
 
     /// The instant of the clock checkpoint's next threshold while the
@@ -5795,7 +5803,7 @@ impl Runtime<'_> {
         ) {
             self.message_clock_needed = true;
         }
-        if let Input::RevokeSession { guard } = &input {
+        if let Input::EndAbsentSession { guard, .. } = &input {
             if !self.lifecycle.holds(&input) {
                 // The revocation supersedes a waiting expiry of its
                 // session: the waiting expiries stay within their bound,
@@ -8721,7 +8729,7 @@ impl Runtime<'_> {
             || self.message_clock_needed
             || self.message_last_time.is_none()
             || self.owner.has_expiring_messages();
-        if needs_clock {
+        if needs_clock || self.owner.will_discovery_owed() {
             let now = self.message_now()?;
             self.message_clock_needed = false;
             self.last_message_clock_sync = self.clock_now();
@@ -9860,11 +9868,13 @@ impl Runtime<'_> {
             Input::OpenSessionWillAt {
                 connection,
                 client_id,
+                now,
                 ..
             }
             | Input::OpenSessionAt {
                 connection,
                 client_id,
+                now,
                 ..
             } => {
                 if self.connect_ended(*connection) {
@@ -9878,10 +9888,16 @@ impl Runtime<'_> {
                 // that is blocked now waits as a pending CONNECT,
                 // its barrier sent again once nothing blocks it. One
                 // whose principal a reload under way touches, queued
-                // before it began, waits with the CONNECTs it holds.
-                if self
-                    .takeover_blocked_by(client_id.as_slice(), *connection)
-                    .is_some()
+                // before it began, waits with the CONNECTs it holds. One that
+                // comes too late to take a Will back waits for it.
+                let now = self.owner.time().max(*now);
+                let too_late = (self.session_requests.of(*connection))
+                    .and_then(|request| request.takes_back_before)
+                    .is_some_and(|due| due <= now);
+                if too_late
+                    || self
+                        .takeover_blocked_by(client_id.as_slice(), *connection)
+                        .is_some()
                     || self.reload_touches(*connection)
                 {
                     let open = slot.take().expect("taken above");
@@ -10139,7 +10155,7 @@ impl Runtime<'_> {
                     facts.ready_work = Some((*session, true));
                 }
             }
-            Input::ExpireSession { .. } | Input::RevokeSession { .. } => {
+            Input::ExpireSession { .. } | Input::EndAbsentSession { .. } => {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
             }
@@ -11083,7 +11099,7 @@ impl Runtime<'_> {
     fn apply_control_response(&mut self, response: ControlResponse) -> Result<(), Failure> {
         match response {
             ControlResponse::WillBarrier { connection, result } => {
-                let pending = result?;
+                let will = result?;
                 // A closing connection's waiter went at its first terminal
                 // decision (`abandon_pending_connect`): its answer finds
                 // nothing to advance.
@@ -11106,10 +11122,16 @@ impl Runtime<'_> {
                 });
                 // The store has the Will no more, and the owner may not know
                 // it yet: what the client says next would pass its Will.
-                let pending = pending
-                    || (self.will_connects.get(&connection)).is_some_and(|waiting| {
-                        self.owner.holds_will_of(&waiting.connect.client_id)
-                    });
+                let held = (self.will_connects.get(&connection))
+                    .is_some_and(|waiting| self.owner.holds_will_of(&waiting.connect.client_id));
+                let before = match will.filter(|_| !(held || blocked)) {
+                    Some((session, state)) => self.takes_back(connection, session, state)?,
+                    None => None,
+                };
+                if let Some(request) = self.session_requests.of_mut(connection) {
+                    request.takes_back_before = before;
+                }
+                let pending = held || will.is_some() && before.is_none();
                 // The open goes ahead of the settings if these still wait in
                 // the ordinary lane: it comes behind them instead
                 // (`applied_other_then`).
@@ -11409,6 +11431,7 @@ impl Runtime<'_> {
                             effect,
                             items: page.items,
                             next: page.next,
+                            next_due: page.next_due,
                         })?;
                     }
                     Response::Store {
@@ -11808,6 +11831,16 @@ impl Runtime<'_> {
             || (self.control_inputs.iter())
                 .chain(self.inputs.all())
                 .any(|input| matches!(input, Input::DiscoverWills))
+    }
+    /// Tells the owner the time once a Will that waits is due.
+    fn wills_come_due(&mut self) -> Result<(), Failure> {
+        if let Some(at) = self.owner.next_will()
+            && self.session_now()? >= at
+        {
+            self.message_clock_needed = true;
+            self.refresh_message_clock()?;
+        }
+        Ok(())
     }
     fn discover_work_at(&mut self, now: Instant) {
         // A read of the Will inventory is asked for only while one is owed
@@ -12584,6 +12617,7 @@ impl Runtime<'_> {
                 connection: generation,
                 operation: None,
                 close_intent: None,
+                takes_back_before: None,
             },
         );
         if let Some(peer) = self.peers.get_mut(&generation) {
@@ -13319,6 +13353,47 @@ impl Runtime<'_> {
         (!(self.will_barrier_blocked && retry_at <= now)
             && self.takeover_blocked_by(client, connection).is_none())
         .then_some(retry_at)
+    }
+    /// When the Will of `session`, in this `state`, would be published, if the
+    /// CONNECT of `connection` resumes that session in time and takes it back
+    /// (MQTT-3.1.3-9). If its client asks for a new session, the one it leaves
+    /// ends now: its Will is due at once, and the CONNECT waits for it.
+    fn takes_back(
+        &mut self,
+        connection: ConnectionGeneration,
+        session: SessionId,
+        state: WillState,
+    ) -> Result<Option<u64>, Failure> {
+        let Some(waiting) = self.will_connects.get(&connection) else {
+            return Ok(None);
+        };
+        let WillState::Due(at) = state else {
+            return Ok(None);
+        };
+        let now = self.session_now()?.max(self.owner.time());
+        if at <= now {
+            return Ok(None);
+        }
+        let connect = &waiting.connect;
+        let resumed = (self.owner).resumed_by(&connect.client_id, connect.clean_start, now);
+        if resumed == Some(session) {
+            return Ok(Some(at));
+        }
+        let guard = (self.sessions.get(connect.client_id.as_slice()))
+            .filter(|held| held.id == session)
+            .map(|held| SessionGuard {
+                session,
+                opened_by: held.opened_by,
+            });
+        if let Some(guard) = guard
+            && !self.owner.session_operation_in_flight(guard)
+        {
+            self.queue(Input::EndAbsentSession {
+                guard,
+                reason: SessionEndReason::Replaced,
+            })?;
+        }
+        Ok(None)
     }
     /// The Will of `client` may have gone, or has its last answer, a refusal
     /// too; or Wills of clients not known here may have gone, if none. The

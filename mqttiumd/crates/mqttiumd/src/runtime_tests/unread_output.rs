@@ -168,7 +168,10 @@ fn broker_serves_beside_clients_that_do_not_read(readers: usize, pings: usize) -
         );
         // A session revocation completes.
         runtime
-            .queue(Input::RevokeSession { guard: detached })
+            .queue(Input::EndAbsentSession {
+                guard: detached,
+                reason: SessionEndReason::PolicyRevoked,
+            })
             .unwrap();
         let deadline = Instant::now() + CONNECT_DEADLINE;
         while runtime.owner.session_owner(detached.session).is_some() && Instant::now() < deadline {

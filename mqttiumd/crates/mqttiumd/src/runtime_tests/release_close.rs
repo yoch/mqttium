@@ -319,6 +319,7 @@ fn a_barrier_answered_while_its_incumbent_is_open_defers_its_open() {
                 connection: b,
                 operation: None,
                 close_intent: None,
+                takes_back_before: None,
             },
         );
         runtime.will_connects.insert(
@@ -334,7 +335,7 @@ fn a_barrier_answered_while_its_incumbent_is_open_defers_its_open() {
         runtime
             .apply_control_response(ControlResponse::WillBarrier {
                 connection: b,
-                result: Ok(false),
+                result: Ok(None),
             })
             .unwrap();
         assert!(

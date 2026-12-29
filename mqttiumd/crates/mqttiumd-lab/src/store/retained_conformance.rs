@@ -1122,6 +1122,7 @@ pub(super) fn will_publication<S: DurableStore>(
         },
         targets: BoundedVec::from_slice(&targets, targets.len()).unwrap(),
         live_retain: retain.then_some(mqttiumd_contract::retained::RetainMask::EMPTY),
+        now: Default::default(),
     });
     frozen(recipe, Some(b"gone"))
 }

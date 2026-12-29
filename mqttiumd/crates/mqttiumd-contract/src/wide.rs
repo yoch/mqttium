@@ -39,6 +39,7 @@ use crate::ids::{
     ConnectionGeneration, ExchangeGeneration, ExchangeId, OperationId, PayloadId, PublicationId,
     RequestId, Revision, SessionId,
 };
+use crate::message_expiry::MessageTime;
 use crate::packet::{Qos, SharedBytes};
 use crate::retained::MAX_RETAIN_MASK_TARGETS;
 use crate::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES};
@@ -493,6 +494,8 @@ impl WideRetainedQos0 {
 pub struct WideWill {
     pub operation: OperationId,
     pub will: OperationId,
+    /// The instant of the publication (`WillPublication::now`).
+    pub now: MessageTime,
     pub publication: PublicationId,
     pub route_revision: Revision,
     pub retain: bool,
@@ -520,6 +523,7 @@ impl WideWill {
         out.push(KIND_WIDE_WILL);
         out.extend_from_slice(&self.operation.to_be_bytes());
         out.extend_from_slice(&self.will.to_be_bytes());
+        self.now.encode(out);
         out.extend_from_slice(&self.publication.to_be_bytes());
         out.extend_from_slice(&self.route_revision.to_be_bytes());
         out.push(u8::from(self.retain));
@@ -534,6 +538,7 @@ impl WideWill {
         Ok(Self {
             operation: r.operation()?,
             will: r.operation()?,
+            now: MessageTime::decode(r)?,
             publication: PublicationId::from_be_slice(r.take(32)?)
                 .map_err(|_| RecipeError::Truncated)?,
             route_revision: Revision::new(r.u64()?),

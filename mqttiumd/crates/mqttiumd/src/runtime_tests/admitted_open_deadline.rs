@@ -3076,7 +3076,10 @@ fn abandon_leaves_the_will_waiters(retry: bool) {
             runtime
                 .apply_control_response(ControlResponse::WillBarrier {
                     connection: successor,
-                    result: Ok(true),
+                    result: Ok(Some((
+                        SessionId::new(1),
+                        mqttiumd_contract::will::WillState::Due(0),
+                    ))),
                 })
                 .unwrap();
             assert!(

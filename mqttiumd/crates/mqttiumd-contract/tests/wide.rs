@@ -114,6 +114,7 @@ fn will() -> WideWill {
         route_revision: Revision::new(13),
         retain: false,
         message: message((Qos::AtLeastOnce, false), false, 0),
+        now: Default::default(),
     }
 }
 fn expiry() -> MessageExpiry {

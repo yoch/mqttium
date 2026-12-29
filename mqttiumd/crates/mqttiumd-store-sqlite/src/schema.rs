@@ -6,12 +6,13 @@
 
 /// `PRAGMA user_version` of the schema below. Any other version is
 /// refused before anything is written.
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
 
-/// The tables. [`INDEXES`] completes the schema.
+/// The tables. They have no other index than their keys: a start reads each of
+/// them whole, and a change finds its rows by their keys.
 pub const TABLES: &str = "
 CREATE TABLE meta (
     one INTEGER PRIMARY KEY CHECK (one = 1),
@@ -72,12 +73,15 @@ CREATE TABLE sessions (
 CREATE TABLE wills (
     id BLOB PRIMARY KEY CHECK (length(id)=32),
     session BLOB NOT NULL CHECK (length(session)=8),
-    state INTEGER NOT NULL,
+    due BLOB CHECK (due IS NULL OR length(due) = 8),
     retain INTEGER NOT NULL,
     qos INTEGER NOT NULL CHECK (qos IN (0, 1, 2)),
+    delay INTEGER NOT NULL CHECK (delay BETWEEN 0 AND 4294967295),
+    expiry_interval INTEGER CHECK (expiry_interval IS NULL OR expiry_interval BETWEEN 0 AND 4294967295),
     owner BLOB CHECK (owner IS NULL OR length(owner) <= 1024),
     client_id BLOB NOT NULL,
     topic BLOB NOT NULL,
+    properties BLOB CHECK (properties IS NULL OR length(properties) > 0),
     payload BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 
@@ -211,14 +215,4 @@ CREATE TABLE replay_streams (
     after_topic BLOB CHECK (after_topic IS NULL OR length(after_topic) BETWEEN 1 AND 65535),
     PRIMARY KEY (session, cutoff_rev, change)
 ) STRICT, WITHOUT ROWID;
-";
-
-/// The secondary indexes. An image creates them after its rows.
-pub const INDEXES: &str = "
-CREATE INDEX sessions_by_client ON sessions (client_id);
-CREATE INDEX wills_by_client ON wills (client_id);
-CREATE INDEX wills_by_session ON wills (session);
-CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
-CREATE INDEX routes_by_session ON routes (session);
-CREATE INDEX obligations_by_target_order ON obligations (target, order_rev, publication, idx);
 ";

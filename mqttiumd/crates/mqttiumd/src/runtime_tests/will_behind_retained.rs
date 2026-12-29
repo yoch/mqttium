@@ -45,6 +45,7 @@ fn a_retained_will_is_published_before_the_end_of_a_retained_qos0_flow() {
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(WILL, 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
+                properties: Default::default(),
             }),
             ..connect_packet(b"presence")
         };

@@ -662,7 +662,7 @@ fn beyond(input: &Input) -> Option<u64> {
         | Input::EndSessionWill { .. }
         | Input::DetachSession { .. }
         | Input::ExpireSession { .. }
-        | Input::RevokeSession { .. }
+        | Input::EndAbsentSession { .. }
         | Input::DiscoverWills
         | Input::MessageClock { .. }
         | Input::MaintainReceipts
@@ -752,6 +752,7 @@ fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
         qos: Qos::ExactlyOnce,
         topic: bytes(b"w/1/x"),
         payload: bytes(b"p"),
+        properties: Default::default(),
     };
     let items: Vec<WorkItem> = (0..WORK_PAGE_LIMIT)
         .map(|n| WorkItem {
@@ -834,7 +835,10 @@ fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
             },
             now: 1,
         },
-        Input::RevokeSession { guard },
+        Input::EndAbsentSession {
+            guard,
+            reason: SessionEndReason::PolicyRevoked,
+        },
         Input::DiscoverWills,
         Input::WillPage {
             effect,
@@ -845,12 +849,13 @@ fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
                     client_id: client_id(),
                     owner: None,
                     spec: spec(),
-                    state: WillState::Pending,
+                    state: WillState::Due(0),
                 }],
                 1,
             )
             .expect("one"),
             next: None,
+            next_due: None,
         },
         Input::MaintainReceipts,
         Input::ReceiptsCollected {

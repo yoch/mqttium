@@ -408,8 +408,9 @@ struct Session {
     detached: Option<alloc::boxed::Box<crate::contract::session::SessionDetachment>>,
     /// Product closure authority carries an explicit Will disposition.
     will_managed: bool,
-    /// It was opened with a Will, and has not ended since.
-    will_armed: bool,
+    /// The delay of its Will, if it was opened with one, until it ends or loses
+    /// its connection.
+    will_delay: Option<u32>,
     /// The exchanges of this session whose PUBACK awaits its write on
     /// `connection`, the connection bound to it, in slot order: those its
     /// close ends besides the ones `Owner::slots_by_closing` lists under
@@ -1527,6 +1528,8 @@ struct Draft {
     closed_continuation: Option<ContinuationId>,
     receipt_issued: Option<receipts::Entry>,
     receipt_consumed: Option<OperationId>,
+    /// When the next Will is due, as a page of them says.
+    next_will: Option<u64>,
     released: Option<Released>,
     inline_outcome: Option<InlineOutcome>,
     non_inline_resolved: Option<(OperationId, bool)>,
@@ -1608,6 +1611,7 @@ impl Draft {
         self.closed_continuation = None;
         self.receipt_issued = None;
         self.receipt_consumed = None;
+        self.next_will = None;
         self.released = None;
         self.inline_outcome = None;
         self.non_inline_resolved = None;
@@ -3020,7 +3024,7 @@ impl Owner {
     /// and its answer not yet applied, or fenced and owed again. The
     /// logical close of the session's connection, its end and the open of
     /// a session taking it over wait for none to be left. The revocation of
-    /// a session (`Input::RevokeSession`) is the one end that does not: a
+    /// a session (`Input::EndAbsentSession`) is the one end that does not: a
     /// removed user is out at once. The deadline of a release that was
     /// fenced, or refused behind that end, then gives back its place
     /// (`ended_release_kept_until`).
@@ -3279,6 +3283,7 @@ impl Owner {
             closed_continuation: None,
             receipt_issued: None,
             receipt_consumed: None,
+            next_will: None,
             released: None,
             inline_outcome: None,
             non_inline_resolved: None,
@@ -3817,7 +3822,8 @@ impl Owner {
                 effect,
                 items,
                 next,
-            } => self.plan_will_page(*effect, items.as_slice(), *next, draft),
+                next_due,
+            } => self.plan_will_page(*effect, items.as_slice(), *next, *next_due, draft),
             Input::MessageClock { .. } => Err(IMPOSSIBLE),
             Input::MessagesExpired { deliveries } => {
                 self.plan_messages_expired(deliveries.as_slice())
@@ -3865,7 +3871,9 @@ impl Owner {
                 detached,
                 now,
             } => self.plan_session_expire(*guard, *detached, *now, draft),
-            Input::RevokeSession { guard } => self.plan_session_revoke(*guard, draft),
+            Input::EndAbsentSession { guard, reason } => {
+                self.plan_absent_session_end(*guard, *reason, draft)
+            }
             Input::EndSession {
                 connection,
                 opened_by,
@@ -4176,7 +4184,7 @@ impl Owner {
                 opened_by: None,
                 detached: None,
                 will_managed: false,
-                will_armed: false,
+                will_delay: None,
                 acks: SmallIndexSet::default(),
             }),
         })
@@ -6338,6 +6346,9 @@ impl Owner {
         }
         self.receipts.apply_issued(draft.receipt_issued)?;
         self.receipts.consume(draft.receipt_consumed)?;
+        if let Some(at) = draft.next_will {
+            self.wills.comes_due(at, self.time());
+        }
         if let Some(connection) = draft.closed {
             for flight in &mut self.lifecycle {
                 if flight.connection == connection {
@@ -6395,6 +6406,7 @@ impl Owner {
                 self.last_step_absorbed = true;
             }
             Change::MessageClock(now) => {
+                self.wills.time_is(now.logical);
                 // A page is asked for at an instant, so none was before this one.
                 if self.message_now.replace(now).is_none() {
                     self.wake_replays();
@@ -6976,7 +6988,7 @@ impl Owner {
                     opened_by: *opened_by,
                     detached: detached.map(alloc::boxed::Box::new),
                     will_managed: false,
-                    will_armed: false,
+                    will_delay: None,
                     acks: SmallIndexSet::default(),
                 };
                 self.push_session(session)?;

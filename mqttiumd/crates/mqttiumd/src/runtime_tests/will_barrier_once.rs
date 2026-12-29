@@ -19,6 +19,7 @@ fn with_a_will(
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
             payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
+            properties: Default::default(),
         }),
         ..connect_packet(CLIENT)
     };
@@ -98,7 +99,10 @@ fn a_connect_whose_will_goes_during_the_answer_asks_again() {
             runtime.will_went(Some(&gone));
             let answer = ControlResponse::WillBarrier {
                 connection: again,
-                result: Ok(true),
+                result: Ok(Some((
+                    SessionId::new(1),
+                    mqttiumd_contract::will::WillState::Due(0),
+                ))),
             };
             runtime.apply_control_response(answer).unwrap();
             assert_eq!(due(runtime), asks);

@@ -1518,6 +1518,7 @@ fn a_question_about_a_will_does_not_divide_the_commit_of_the_session_commands() 
         qos: Qos::AtLeastOnce,
         topic: SharedBytes::copy_from(b"status", MAX_TOPIC).unwrap(),
         payload: SharedBytes::copy_from(b"gone", MAX_PAYLOAD).unwrap(),
+        properties: Default::default(),
     };
     let question = |connection, client: &[u8]| ControlRequest::WillBarrier {
         connection: ConnectionGeneration::new(connection),
@@ -1544,9 +1545,11 @@ fn a_question_about_a_will_does_not_divide_the_commit_of_the_session_commands() 
                 }
                 ("done", operation.sequence().get(), None)
             }
-            ControlResponse::WillBarrier { connection, result } => {
-                ("asked", connection.get(), result.ok())
-            }
+            ControlResponse::WillBarrier { connection, result } => (
+                "asked",
+                connection.get(),
+                result.ok().map(|will| will.is_some()),
+            ),
             _ => panic!("an answer to none of the requests"),
         };
         writer.control_receiver.try_iter().map(answer).collect()
@@ -1669,7 +1672,7 @@ fn both_lanes(writer: &Writer) -> (Answered, Answered, usize) {
                 sessions.push(committed(operation, reply));
             }
             ControlResponse::WillBarrier { result, .. } => {
-                assert_eq!(result.ok(), Some(false));
+                assert_eq!(result.ok(), Some(None));
                 questions += 1;
             }
             _ => panic!("an answer to none of the requests"),
@@ -1735,6 +1738,7 @@ fn a_wide_will_waits_for_the_answers_before_it() {
             route_revision: Revision::new(1),
             retain: false,
             message,
+            now: Default::default(),
         }))
         .unwrap(),
         payload: Some(one_byte()),

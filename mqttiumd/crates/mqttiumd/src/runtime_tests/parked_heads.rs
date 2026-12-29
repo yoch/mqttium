@@ -430,6 +430,7 @@ fn a_will_page_parked_aside_keeps_its_writer_charge_and_holds_shutdown() {
             },
             items: BoundedVec::with_capacity(1).unwrap(),
             next: None,
+            next_due: None,
         };
         // Waits for a grant no step makes: nothing releases it here.
         let park = runtime.park(mqttiumd_contract::capacity::CapacityNeed {

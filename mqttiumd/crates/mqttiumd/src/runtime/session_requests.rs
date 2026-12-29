@@ -282,6 +282,7 @@ mod tests {
                     connection: connection(10 + sequence),
                     operation: None,
                     close_intent: None,
+                    takes_back_before: None,
                 },
             );
             requests.check_consistent();

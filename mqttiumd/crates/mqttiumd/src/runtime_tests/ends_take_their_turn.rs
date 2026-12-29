@@ -57,6 +57,7 @@ fn with_will(client_id: &[u8]) -> codec::Connect {
             qos: Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(&[TOPIC], 1024).unwrap(),
             payload: SharedBytes::copy_from(b"w", 1024).unwrap(),
+            properties: Default::default(),
         }),
         ..passing(client_id)
     }

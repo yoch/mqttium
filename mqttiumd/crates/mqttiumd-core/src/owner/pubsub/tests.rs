@@ -3499,7 +3499,13 @@ fn session_end(owner: &mut Owner) -> (EffectId, Command) {
         session: TARGET,
         opened_by: None,
     };
-    message_command(apply(owner, Input::RevokeSession { guard }))
+    message_command(apply(
+        owner,
+        Input::EndAbsentSession {
+            guard,
+            reason: crate::contract::session::SessionEndReason::PolicyRevoked,
+        },
+    ))
 }
 
 fn outcome(effect: EffectId, command: &Command, outcome: StoreOutcome) -> Input {

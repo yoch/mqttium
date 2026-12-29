@@ -288,14 +288,16 @@ pub(super) fn will(owner: &mut Owner, topic: &[u8]) -> Vec<(EffectId, Effect)> {
             qos: Qos::AtLeastOnce,
             topic: bytes(topic),
             payload: bytes(b"p"),
+            properties: Default::default(),
         },
-        state: WillState::Pending,
+        state: WillState::Due(0),
     };
     let read = applied(owner, Input::DiscoverWills);
     let page = Input::WillPage {
         effect: read[0].0,
         items: BoundedVec::from_slice(core::slice::from_ref(&will), 1).unwrap(),
         next: None,
+        next_due: None,
     };
     run(owner, page)
 }

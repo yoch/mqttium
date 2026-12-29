@@ -21,7 +21,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
 use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry};
-use mqttiumd_contract::will::WillIntent;
+use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, Budget, DurableStore, ExpiryCursor, Limits, OpenReceipts,
@@ -174,13 +174,6 @@ impl StoreBackend {
         match self {
             Self::Log(s) => Ok(s.rows()?.meta().session_clock),
             Self::Volatile { handle, .. } => Ok(handle.rows()?.meta().session_clock),
-        }
-    }
-
-    fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
-        match self {
-            Self::Log(s) => s.has_will_for_client(client),
-            Self::Volatile { handle, .. } => handle.has_will_for_client(client),
         }
     }
 
@@ -464,14 +457,15 @@ fn report_log_stall(store: &mut mqttiumd_store_volatile::LogStore, events: &Even
 
 impl DurableStore for StoreBackend {
     fn read_wills(
-        &self,
+        &mut self,
         after: Option<OperationId>,
+        now: u64,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
         match self {
-            Self::Log(s) => s.read_wills(after, limit, budget),
-            Self::Volatile { handle, .. } => handle.read_wills(after, limit, budget),
+            Self::Log(s) => s.read_wills(after, now, limit, budget),
+            Self::Volatile { handle, .. } => handle.read_wills(after, now, limit, budget),
         }
     }
 
@@ -1150,7 +1144,9 @@ pub enum ControlRequest {
 pub enum ControlResponse {
     WillBarrier {
         connection: ConnectionGeneration,
-        result: Result<bool, Failure>,
+        /// The Will that the client still has: of which session, and when it is
+        /// to be published.
+        result: Result<Option<(SessionId, WillState)>, Failure>,
     },
     MessageExpiryUnknown {
         now: MessageTime,
@@ -5254,9 +5250,9 @@ fn effect_response(
                 targets: Vec::new(),
             }
         }
-        Effect::LoadWills { after, limit } => Response::Wills {
+        Effect::LoadWills { after, limit, now } => Response::Wills {
             effect,
-            result: store.read_wills(after, limit as usize, ReadBudget::WILLS),
+            result: store.read_wills(after, now, limit as usize, ReadBudget::WILLS),
         },
         Effect::LoadWork {
             session,
@@ -5713,7 +5709,8 @@ fn control_response(
         ControlRequest::WillBarrier { connection, client } => ControlResponse::WillBarrier {
             connection,
             result: store
-                .has_will_for_client(client.as_slice())
+                .read_will_of(client.as_slice())
+                .map(|will| will.map(|will| (will.session, will.state)))
                 .map_err(|error| Failure::read(error, ReadPhase::Lookup)),
         },
         ControlRequest::MessageExpiry { now, after, limit } => {
@@ -7021,6 +7018,7 @@ mod tests {
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"status", MAX_TOPIC).unwrap(),
                 payload: SharedBytes::copy_from(b"last", MAX_PAYLOAD).unwrap(),
+                properties: Default::default(),
             };
             let opened = store.apply(&Command {
                 recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
@@ -7192,6 +7190,7 @@ mod tests {
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(b"status", MAX_TOPIC).unwrap(),
             payload: SharedBytes::copy_from(b"SECRET-WILL", MAX_PAYLOAD).unwrap(),
+            properties: Default::default(),
         };
         let open = |spec| SessionAction::OpenWillAt {
             owner: None,
@@ -7236,7 +7235,7 @@ mod tests {
             &mut state,
         );
         assert!(
-            matches!(barrier,ControlResponse::WillBarrier {connection:c,result:Ok(true)} if c==connection),
+            matches!(barrier,ControlResponse::WillBarrier {connection:c,result:Ok(Some(_))} if c==connection),
             "installed Will must hold successor Open barrier"
         );
         let end = |guard, publish| SessionAction::EndWill {
@@ -7291,7 +7290,7 @@ mod tests {
                     &mut state
                 ),
                 ControlResponse::WillBarrier {
-                    result: Ok(false),
+                    result: Ok(None),
                     ..
                 }
             ),
@@ -7346,6 +7345,7 @@ mod tests {
                 Effect::LoadWills {
                     after: None,
                     limit: 1,
+                    now: 1,
                 },
             )),
             &events,
@@ -7364,7 +7364,7 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         let intent = &page.items.as_slice()[0];
         assert_eq!(intent.id, operation(3));
-        assert_eq!(intent.state, WillState::Pending);
+        assert_eq!(intent.state, WillState::Due(0));
         assert_eq!(intent.session, next_session);
         assert!(
             !store
@@ -7397,7 +7397,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .read_wills(None, 1, ReadBudget::PAGE)
+                .read_wills(None, 1, 1, ReadBudget::PAGE)
                 .unwrap()
                 .items
                 .as_slice()[0]
@@ -7414,7 +7414,7 @@ mod tests {
                 &mut state
             ),
             ControlResponse::WillBarrier {
-                result: Ok(true),
+                result: Ok(Some(_)),
                 ..
             }
         ));
@@ -7449,6 +7449,7 @@ mod tests {
                         receipt_slots: ReceiptSlots::new(1),
                     },
                     targets: mqttiumd_contract::capacity::BoundedVec::with_capacity(0).unwrap(),
+                    now: Default::default(),
                 },
             ))
             .unwrap(),
@@ -7477,7 +7478,7 @@ mod tests {
         );
         assert!(
             store
-                .read_wills(None, 1, ReadBudget::PAGE)
+                .read_wills(None, 1, 1, ReadBudget::PAGE)
                 .unwrap()
                 .items
                 .is_empty()

@@ -39,7 +39,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
 use mqttiumd_contract::subscription_id::MAX_SUBSCRIPTION_ID;
-use mqttiumd_contract::will::{WillIntent, WillPublication, WillSpec, WillState};
+use mqttiumd_contract::will::{WillIntent, WillProperties, WillPublication, WillSpec, WillState};
 
 /// Room for some twenty small messages, and as many recipients: every history
 /// fills both.
@@ -113,7 +113,8 @@ pub fn taken(state: &DurableState, gone: &dyn Fn(Holder<'_>) -> bool) -> Taken {
         .filter(|(id, _)| !gone(Holder::Will(**id)))
         .map(|(_, will)| {
             let owner = will.owner.as_ref().map(SharedBytes::as_slice);
-            (will.spec.payload.len() + will.spec.topic.len()) as u64
+            let properties = will.spec.properties.message_len();
+            (will.spec.payload.len() + will.spec.topic.len() + properties) as u64
                 + named(will.client_id.as_slice(), owner)
                 + MESSAGE_BYTES
         });
@@ -278,7 +279,7 @@ fn published(will: &WillIntent, targets: usize) -> Taken {
     let holders = value + targets as u64;
     let owner = will.owner.as_ref().map(SharedBytes::as_slice);
     let producer = value * named(will.client_id.as_slice(), owner);
-    let described = spec.topic.len() as u64;
+    let described = (spec.topic.len() + spec.properties.message_len()) as u64;
     Taken {
         messages: message(spec.payload.len(), described, holders, false) + producer,
         recipients: holders,
@@ -406,6 +407,7 @@ pub fn will_message(
             live_retain: spec
                 .retain
                 .then_some(mqttiumd_contract::retained::RetainMask::EMPTY),
+            now: Default::default(),
         }))
     }
 }
@@ -426,10 +428,10 @@ impl<S: DurableStore> Run<'_, S> {
         vec![7; self.random.below(longest)]
     }
 
-    /// `command` with properties, one time in three, and their length.
-    fn annotated(&mut self, command: Command) -> (Command, u64) {
+    /// Some properties, one time in three.
+    fn properties(&mut self) -> Option<PublishProperties> {
         if self.random.below(3) > 0 {
-            return (command, 0);
+            return None;
         }
         let mut text = |longest| {
             let bytes = vec![b'p'; self.random.below(longest)];
@@ -437,12 +439,19 @@ impl<S: DurableStore> Run<'_, S> {
         };
         let pairs: Vec<_> = (0..3).map(|_| (text(8), text(300))).collect();
         let kept = self.random.below(4);
-        let properties = PublishProperties {
+        Some(PublishProperties {
             payload_format_indicator: Some(1),
             correlation_data: (kept == 0).then(|| pairs[0].1.clone()),
             user_properties: UserProperties::from_pairs(pairs[..kept].iter().cloned())
                 .expect("short"),
             ..PublishProperties::default()
+        })
+    }
+
+    /// `command` with properties, one time in three, and their length.
+    fn annotated(&mut self, command: Command) -> (Command, u64) {
+        let Some(properties) = self.properties() else {
+            return (command, 0);
         };
         let mut canonical = Vec::new();
         command
@@ -853,6 +862,10 @@ impl<S: DurableStore> Run<'_, S> {
                 SharedBytes::copy_from(topic.as_bytes(), 256).expect("fits")
             },
             payload: SharedBytes::copy_from(&self.payload(), 1_024).expect("fits"),
+            properties: WillProperties {
+                message: self.properties().map(std::sync::Arc::new),
+                ..WillProperties::default()
+            },
         });
         self.connect_as(before, client, clean, will);
     }
@@ -878,8 +891,10 @@ impl<S: DurableStore> Run<'_, S> {
         let found = Self::session(before, client);
         let adds = will.as_ref().map_or(Taken::default(), |will| Taken {
             wills: 1,
-            will_bytes: message(will.payload.len(), will.topic.len() as u64, 1, false)
-                + named(client, user),
+            will_bytes: {
+                let described = will.topic.len() + will.properties.message_len();
+                message(will.payload.len(), described as u64, 1, false) + named(client, user)
+            },
             ..Taken::default()
         });
         let command = open_command(
@@ -917,7 +932,7 @@ impl<S: DurableStore> Run<'_, S> {
         if before
             .wills
             .values()
-            .any(|will| will.session == session && will.state == WillState::Pending)
+            .any(|will| will.session == session && will.state == WillState::Due(0))
         {
             return;
         }
@@ -955,7 +970,7 @@ impl<S: DurableStore> Run<'_, S> {
         let waiting: Vec<OperationId> = before
             .wills
             .iter()
-            .filter(|(_, will)| will.state == WillState::Pending)
+            .filter(|(_, will)| will.state == WillState::Due(0))
             .map(|(id, _)| *id)
             .collect();
         let Some(id) = self.random.one_of(&waiting) else {
@@ -1001,6 +1016,7 @@ impl<S: DurableStore> Run<'_, S> {
                 qos: Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
                 payload: SharedBytes::copy_from(&[], 1_024).expect("fits"),
+                properties: Default::default(),
             };
             self.connect_as(&before, client, false, Some(will));
         }
@@ -1561,6 +1577,7 @@ pub fn a_will() -> WillSpec {
         qos: Qos::AtLeastOnce,
         topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
         payload: SharedBytes::copy_from(&[7; 100], 256).expect("fits"),
+        properties: Default::default(),
     }
 }
 

@@ -161,12 +161,13 @@ impl DurableStore for VolatileHandle {
 
     #[inline]
     fn read_wills(
-        &self,
+        &mut self,
         after: Option<OperationId>,
+        now: u64,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
-        self.store.read_wills(after, limit, budget)
+        self.store.read_wills(after, now, limit, budget)
     }
 
     #[inline]

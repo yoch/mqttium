@@ -25,6 +25,7 @@ fn a_held_connect_goes_with_its_connection() {
                     qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                     topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
                     payload: SharedBytes::copy_from(&[0; 512], 1024).unwrap(),
+                    properties: Default::default(),
                 }),
                 ..connect_packet(format!("gone-{round}").as_bytes())
             };
@@ -68,6 +69,7 @@ fn a_held_connect_that_goes_leaves_the_other_held() {
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
                 payload: SharedBytes::copy_from(&[0; 16], 1024).unwrap(),
+                properties: Default::default(),
             }),
             ..connect_packet(client)
         };

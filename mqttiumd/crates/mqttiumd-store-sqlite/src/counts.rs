@@ -133,7 +133,7 @@ fn wills(conn: &Connection) -> Result<(u64, u64), Fault> {
     whole(
         conn,
         "SELECT count(*), coalesce(sum(length(payload)+length(topic)+length(client_id)\
-         +coalesce(length(owner),0)), 0) FROM wills",
+         +coalesce(length(properties),0)+coalesce(length(owner),0)), 0) FROM wills",
     )
 }
 

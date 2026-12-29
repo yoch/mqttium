@@ -813,11 +813,11 @@ pub fn client_bytes(client_id: &[u8], owner: Option<&[u8]>) -> u64 {
     (client_id.len() + owner.map_or(0, <[u8]>::len)) as u64
 }
 
-/// The content of a Will: its payload, its topic, and what it keeps of its
-/// client. A retained message without receivers has the same.
+/// The content of a Will: its payload, its topic, the properties of its message,
+/// and what it keeps of its client. A retained message without receivers has the same.
 #[must_use]
 pub fn will_content(spec: &WillSpec, client_id: &SharedBytes, owner: Option<&SharedBytes>) -> u64 {
-    (spec.payload.len() + spec.topic.len()) as u64
+    (spec.payload.len() + spec.topic.len() + spec.properties.message_len()) as u64
         + client_bytes(client_id.as_slice(), owner.map(SharedBytes::as_slice))
 }
 
@@ -1361,6 +1361,8 @@ pub struct WorkPage {
 pub struct WillPage {
     pub items: BoundedVec<WillIntent>,
     pub next: Option<OperationId>,
+    /// When the first of those that wait is due.
+    pub next_due: Option<u64>,
 }
 
 /// The retained message of a topic.
@@ -2026,19 +2028,21 @@ pub trait DurableStore {
         Err(ReadError::Unavailable)
     }
 
-    /// Bounded pending Will inventory. No notification is required for discovery.
+    /// The Wills to publish at `now`, after `after`. No notification is required for
+    /// discovery. `now` is no earlier than that of the read before it.
     fn read_wills(
-        &self,
+        &mut self,
         after: Option<OperationId>,
+        now: u64,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
-        let _ = (after, limit, budget);
+        let _ = (after, now, limit, budget);
         Err(ReadError::Unavailable)
     }
 
-    /// The Will of `client`, armed or pending; `None` when it has none. It has
-    /// one at most: its next session does not open before that one has left.
+    /// The Will of `client`; `None` when it has none. It has one at most: its
+    /// next connection takes it back, or waits until it is published.
     fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
         let _ = client;
         Err(ReadError::Unavailable)

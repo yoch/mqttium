@@ -49,6 +49,7 @@ fn read_on(owner: &mut Owner, stored: &[WillIntent]) -> Effects {
             effect: *effect,
             next: item.as_ref().filter(|_| more).map(|item| item.id),
             items: BoundedVec::from_slice(item.as_slice(), 1).expect("one"),
+            next_due: None,
         },
     )
 }

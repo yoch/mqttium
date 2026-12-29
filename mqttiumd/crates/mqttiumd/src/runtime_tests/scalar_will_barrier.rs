@@ -27,6 +27,7 @@ pub(super) fn pending_barrier(
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
             payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+            properties: Default::default(),
         }),
         ..connect_packet(client)
     };

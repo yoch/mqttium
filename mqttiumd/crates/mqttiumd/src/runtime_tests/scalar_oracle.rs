@@ -93,6 +93,7 @@ fn the_oracle_catches_each_defect_of_the_will_discovery() {
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+                properties: Default::default(),
             }),
             ..connect_packet(b"oracle-discovery")
         };
@@ -249,6 +250,7 @@ fn the_oracle_leaves_prepaid_answers_out_of_the_control_room() {
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+                properties: Default::default(),
             }),
             ..connect_packet(b"oracle-prepaid")
         };

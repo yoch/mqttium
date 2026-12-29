@@ -182,8 +182,9 @@ pub(super) fn will(sequence: u64) -> WillIntent {
             qos: crate::contract::packet::Qos::AtLeastOnce,
             topic: bytes(b"atelier/presence/status"),
             payload: bytes(b"offline"),
+            properties: Default::default(),
         },
-        state: WillState::Pending,
+        state: WillState::Due(0),
     }
 }
 
@@ -199,6 +200,7 @@ pub(super) fn read(owner: &mut Owner, items: &[WillIntent]) -> Vec<(EffectId, Ef
             effect: *effect,
             items: BoundedVec::from_slice(items, 1).expect("one"),
             next: items.first().map(|item| item.id),
+            next_due: None,
         },
     )
 }
@@ -791,6 +793,7 @@ fn a_will_put_off_for_a_receipt_goes_before_those_that_follow() {
             effect,
             next: Some(first.id),
             items: BoundedVec::from_slice(core::slice::from_ref(first), 1).expect("one"),
+            next_due: None,
         };
         let (.., facts) = admission(&applied(&mut owner, page));
         assert!(

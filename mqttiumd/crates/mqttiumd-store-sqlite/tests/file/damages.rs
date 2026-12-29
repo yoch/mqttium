@@ -361,8 +361,9 @@ fn a_damaged_will_is_refused() {
     invalid(
         &states::will(),
         &[
-            "UPDATE wills SET state=99",
             "UPDATE wills SET retain=2",
+            "UPDATE wills SET properties=x'ff'",
+            "UPDATE wills SET due=NULL",
             "UPDATE wills SET id=CAST(substr(id,1,24) || zeroblob(8) AS BLOB)",
             "UPDATE wills SET client_id=CAST('other-client' AS BLOB)",
             "UPDATE sessions SET opened_by=NULL WHERE opened_by IS NOT NULL",

@@ -1,26 +1,47 @@
 //! The rows of the Wills. The operation that opened its session is the identity
 //! of each.
 
+use std::sync::Arc;
+
 use rusqlite::Connection;
 
 use mqttiumd_contract::ids::{OperationId, SessionId};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::properties::{MAX_CANONICAL_PROPERTY_BYTES, PublishProperties};
 use mqttiumd_contract::will::{
-    MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillSpec, WillState,
+    MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillProperties, WillSpec, WillState,
 };
 use mqttiumd_store_api::{OpenReceipts, ReadBudget, ReadError};
 
-use crate::codec::Corrupt;
+use crate::codec::{Corrupt, blob_u64};
 use crate::error::Fault;
 use crate::meta::Meta;
 use crate::{Written, reader, sessions};
 
-fn state(raw: i64) -> Result<WillState, Fault> {
-    match raw {
-        1 => Ok(WillState::Armed),
-        2 => Ok(WillState::Pending),
-        _ => Err(Fault::Corrupt),
-    }
+fn state(row: &rusqlite::Row<'_>) -> Result<WillState, Fault> {
+    let due = reader::optional_blob(row, 2, 8)?;
+    Ok(match due {
+        None => WillState::Armed,
+        Some(at) => WillState::Due(blob_u64(&at)?),
+    })
+}
+
+/// What its Will Properties asked.
+fn asked(row: &rusqlite::Row<'_>) -> Result<WillProperties, Fault> {
+    let seconds = |raw: i64| u32::try_from(raw).map_err(|_| Fault::Corrupt);
+    let expiry: Option<i64> = row.get(10)?;
+    let message = match reader::optional_blob(row, 11, MAX_CANONICAL_PROPERTY_BYTES)? {
+        None => None,
+        Some(raw) => {
+            let properties = PublishProperties::decode_canonical(&raw);
+            Some(Arc::new(properties.map_err(|_| Fault::Corrupt)?))
+        }
+    };
+    Ok(WillProperties {
+        delay: seconds(row.get(9)?)?,
+        expiry: expiry.map(seconds).transpose()?,
+        message,
+    })
 }
 
 fn retain(raw: i64) -> Result<bool, Fault> {
@@ -55,13 +76,15 @@ fn metadata(
     if session.get() == 0 || session >= meta.next_session {
         return Err(Fault::Corrupt);
     }
-    let state = state(row.get(2)?)?;
+    let state = state(row)?;
     let retain = retain(row.get(6)?)?;
     qos(row.get(7)?)?;
     sessions::owner(row, 8)?;
     let client = reader::borrow_blob(row, 3, mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES)?;
     let topic = reader::borrow_blob(row, 4, MAX_WILL_TOPIC_BYTES)?;
     let payload = reader::borrow_blob(row, 5, MAX_WILL_PAYLOAD_BYTES)?;
+    let properties = reader::optional_blob(row, 11, MAX_CANONICAL_PROPERTY_BYTES)?;
+    let properties = properties.as_ref().map_or(0, Vec::len);
     if client.is_empty()
         || client.contains(&0)
         || std::str::from_utf8(client).is_err()
@@ -94,6 +117,7 @@ fn metadata(
         .checked_add(client.len())
         .and_then(|n| n.checked_add(topic.len()))
         .and_then(|n| n.checked_add(payload.len()))
+        .and_then(|n| n.checked_add(properties))
         .ok_or(ReadError::LimitExceeded)?;
     Ok((id, session, state, retain, bytes))
 }
@@ -123,18 +147,21 @@ fn build(
                 .map_err(|_| Fault::Read(ReadError::AllocationFailed))
         })
         .transpose()?;
+    let spec = WillSpec {
+        retain,
+        qos: qos(row.get(7)?)?,
+        topic: copy(4, MAX_WILL_TOPIC_BYTES)?,
+        payload: copy(5, MAX_WILL_PAYLOAD_BYTES)?,
+        properties: asked(row)?,
+    };
+    spec.check().map_err(|_| Fault::Corrupt)?;
     Ok(WillIntent {
         id,
         session,
         state,
         client_id: copy(3, mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES)?,
         owner,
-        spec: WillSpec {
-            retain,
-            qos: qos(row.get(7)?)?,
-            topic: copy(4, MAX_WILL_TOPIC_BYTES)?,
-            payload: copy(5, MAX_WILL_PAYLOAD_BYTES)?,
-        },
+        spec,
     })
 }
 
@@ -147,8 +174,8 @@ pub(crate) fn each(
 ) -> Written {
     let mut statement = conn
         .prepare(
-            "SELECT id,session,state,client_id,topic,payload,retain,qos,owner \
-             FROM wills ORDER BY id",
+            "SELECT id,session,due,client_id,topic,payload,retain,qos,owner,delay,\
+             expiry_interval,properties FROM wills ORDER BY id",
         )
         .map_err(Fault::from)?;
     let mut rows = statement.query([]).map_err(Fault::from)?;
@@ -167,7 +194,7 @@ pub(crate) fn check_open_receipts(conn: &Connection) -> Result<(), Fault> {
     let mut held = OpenReceipts::default();
     let mut statement = conn.prepare_cached(
         "SELECT length(recipe) FROM operations \
-         WHERE substr(recipe,7,1)=x'08' AND substr(recipe,40,1) IN (x'05',x'07',x'08')",
+         WHERE substr(recipe,7,1)=x'08' AND substr(recipe,40,1) IN (x'05',x'07',x'08',x'09')",
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {

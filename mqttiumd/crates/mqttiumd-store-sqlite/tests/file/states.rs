@@ -193,6 +193,7 @@ pub fn will() -> DurableState {
                 qos: Qos::AtLeastOnce,
                 topic: bytes(b"p1/topic"),
                 payload: bytes(b"offline"),
+                properties: Default::default(),
             }),
         },
     }));

@@ -406,7 +406,10 @@ fn passes_with_the_writer_held(world: &Shared, actions: &Actions, guard: Session
             .as_ref()
             .unwrap()
             .lifecycle
-            .holds(&Input::RevokeSession { guard })
+            .holds(&Input::EndAbsentSession {
+                guard,
+                reason: SessionEndReason::PolicyRevoked,
+            })
         {
             queued += 1;
         }

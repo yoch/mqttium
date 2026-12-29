@@ -36,6 +36,7 @@ fn opening(
                 qos: Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
                 payload: payload.clone(),
+                properties: Default::default(),
             }),
         },
     }))
@@ -105,6 +106,7 @@ fn message(
                 receipt_slots: ReceiptSlots::new(1),
             },
             targets: BoundedVec::from_slice(&targets, 2).expect("fits"),
+            now: Default::default(),
         }))
     }
 }
@@ -171,13 +173,13 @@ fn a_will_outlives_its_session_and_is_published_once() {
         let armed = twin.state();
         assert_eq!(armed.wills.len(), 1);
         assert_eq!(armed.wills[&will].state, WillState::Armed);
-        let due = twin.each(|store| store.read_wills(None, 4, ReadBudget::PAGE));
+        let due = twin.each(|store| store.read_wills(None, 0, 4, ReadBudget::PAGE));
         assert!(due.expect("healthy").items.is_empty());
         let end = end_will(operation_id(epoch, 2), guard, SHORT, true);
         assert!(twin.apply(&end).committed_now());
         let pending = twin.state();
         assert!(!pending.sessions.contains_key(&guard.session));
-        assert_eq!(pending.wills[&will].state, WillState::Pending);
+        assert_eq!(pending.wills[&will].state, WillState::Due(0));
 
         let publish = message(&twin, 3, will, (3, 3), &[b, c], None);
         let first = twin.apply(&publish);
@@ -237,7 +239,7 @@ fn a_restart_publishes_the_will_and_a_normal_end_drops_it() {
         let (epoch, b, c) = (twin.model.epoch, twin.model.b, twin.model.c);
         let pending = twin.state();
         assert!(!pending.sessions.contains_key(&guard.session));
-        assert_eq!(pending.wills[&will].state, WillState::Pending);
+        assert_eq!(pending.wills[&will].state, WillState::Due(0));
         let publish = message(&twin, 1, will, (1, 1), &[b, c], None);
         assert!(twin.apply(&publish).committed_now());
         let never = SessionExpiry::Never;

@@ -239,13 +239,15 @@ pub(super) fn will_page(read: EffectId, topic: &[u8]) -> Input {
             qos: Qos::AtLeastOnce,
             topic: bytes(topic),
             payload: bytes(b"will"),
+            properties: Default::default(),
         },
-        state: WillState::Pending,
+        state: WillState::Due(0),
     };
     Input::WillPage {
         effect: read,
         items: BoundedVec::from_slice(core::slice::from_ref(&will), 1).unwrap(),
         next: None,
+        next_due: None,
     }
 }
 

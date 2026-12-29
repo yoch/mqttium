@@ -120,7 +120,10 @@ impl Runtime<'_> {
             .iter()
             .filter(|(guard, _)| {
                 self.lifecycle
-                    .holds(&mqttiumd_contract::effects::Input::RevokeSession { guard: *guard })
+                    .holds(&mqttiumd_contract::effects::Input::EndAbsentSession {
+                        guard: *guard,
+                        reason: SessionEndReason::PolicyRevoked,
+                    })
             })
             .count();
         json!({

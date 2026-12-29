@@ -10,7 +10,7 @@ use crate::contract::will::WillSpec;
 
 /// The store commits the session command among `effects`, which makes
 /// `change`.
-fn committed(
+pub(super) fn committed(
     owner: &mut Owner,
     effects: &[(EffectId, Effect)],
     change: impl FnOnce(OperationId) -> SessionChange,
@@ -49,6 +49,7 @@ fn end_owes_a_read(
         qos: Qos::AtMostOnce,
         topic: bytes(b"status"),
         payload: bytes(b"offline"),
+        properties: Default::default(),
     });
     let open = Input::OpenSessionWillAt {
         owner: None,
@@ -140,6 +141,7 @@ fn an_end_beside_an_empty_page_keeps_its_read() {
         effect: *effect,
         items: BoundedVec::from_slice(&[], 1).expect("none"),
         next: None,
+        next_due: None,
     };
     assert!(applied(&mut owner, page).is_empty());
     assert!(

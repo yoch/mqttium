@@ -8,7 +8,7 @@ use mqttiumd_store_api::{InventoryRows, MAX_CLIENT_ID_BYTES, ReadError};
 use crate::{OpenError, SCHEMA_VERSION, reader};
 use std::collections::BTreeMap;
 
-pub const SECURE_SCHEMA_VERSION: i64 = 27;
+pub const SECURE_SCHEMA_VERSION: i64 = 29;
 /// A client has at most one session, and its owner lasts longer.
 const MAX_OWNERS: usize = InventoryRows::FORMAT.sessions;
 const MAX_PRINCIPAL_BYTES: usize = 64;

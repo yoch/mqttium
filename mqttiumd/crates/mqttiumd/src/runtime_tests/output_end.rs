@@ -60,6 +60,7 @@ fn ended_output(
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(WILL_TOPIC, 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+                properties: Default::default(),
             }),
             ..connect_packet(b"ended-victim")
         },

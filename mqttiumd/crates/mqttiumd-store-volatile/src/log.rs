@@ -2223,11 +2223,6 @@ impl LogStore {
         self.durability = durability;
     }
 
-    /// Bounded attachment barrier, O(log N) via `VolatileStore::has_will_for_client`.
-    pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
-        self.store.has_will_for_client(client)
-    }
-
     /// The state of the tables under the log ([`VolatileStore::rows`]).
     pub fn rows(&mut self) -> Result<impl StateRows, ReadError> {
         self.store.rows()
@@ -3502,12 +3497,13 @@ impl DurableStore for LogStore {
     }
 
     fn read_wills(
-        &self,
+        &mut self,
         after: Option<OperationId>,
+        now: u64,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
-        self.store.read_wills(after, limit, budget)
+        self.store.read_wills(after, now, limit, budget)
     }
 
     fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {

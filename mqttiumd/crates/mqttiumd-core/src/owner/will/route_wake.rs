@@ -168,8 +168,9 @@ fn presence() -> WillIntent {
             qos: crate::contract::packet::Qos::AtLeastOnce,
             topic: bytes(b"atelier/presence/status"),
             payload: bytes(b"offline"),
+            properties: Default::default(),
         },
-        state: WillState::Pending,
+        state: WillState::Due(0),
     }
 }
 
@@ -185,6 +186,7 @@ fn read(owner: &mut Owner, items: &[WillIntent]) -> Vec<(EffectId, Effect)> {
             effect: *effect,
             items: BoundedVec::from_slice(items, 1).expect("one"),
             next: items.first().map(|item| item.id),
+            next_due: None,
         },
     )
 }

@@ -2,12 +2,15 @@
 //! answered for good.
 //!
 //! Source-session cleanup never removes this work. The store authorizes and
-//! consumes the exact Pending intent in the same transaction as publication.
+//! consumes the exact intent, once it is due, in the same transaction as publication.
 use super::pubsub::LiveMessage;
 use super::*;
+use crate::contract::message_expiry::{MessageExpiry, MessageTime};
+use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::LiveOrigin;
 use crate::contract::wide::WideWill;
-use crate::contract::will::{MAX_WILLS_READ, WillIntent, WillPublication, WillState};
+use crate::contract::will::{MAX_WILLS_READ, WillIntent, WillPublication};
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 
 /// The work of planning one Will of a page, besides the selection of its
@@ -123,6 +126,13 @@ pub(super) struct State {
     /// start, or one refused for its receipt may find one: the read owed
     /// is not for nothing (`Owner::will_read_at_once`).
     pub(super) due: bool,
+    /// The earliest time at which a Will that waits for its delay may come due:
+    /// a read is owed then. Set by the answer to the command that left it,
+    /// cleared when a pass begins, brought nearer by the answers of its reads.
+    later: Option<u64>,
+    /// The latest loss of a connection with a Will: it is no later than now,
+    /// though the owner may not have been told the time since.
+    pub(super) lost_at: u64,
     /// The one deadline at which the deferred Wills are read again: after
     /// a fence (record 0071) or a decided refusal, one resolution delay
     /// later, never at once.
@@ -174,6 +184,8 @@ impl State {
             deferred: None,
             rescan: true,
             due: false,
+            later: None,
+            lost_at: 0,
             retry: None,
             fanout: false,
             wide: VecDeque::new(),
@@ -186,6 +198,21 @@ impl State {
                 stored: 0,
             },
             gated: false,
+        }
+    }
+    /// A Will is to be published from `at` on, at the soonest.
+    pub(super) fn comes_due(&mut self, at: u64, now: u64) {
+        if at <= now {
+            self.rescan = true;
+            self.due = true;
+        } else {
+            self.later = Some(self.later.map_or(at, |later| later.min(at)));
+        }
+    }
+    /// The broker's time is `now`.
+    pub(super) fn time_is(&mut self, now: u64) {
+        if let Some(at) = self.later.take() {
+            self.comes_due(at, now);
         }
     }
     fn owed(&self) -> bool {
@@ -297,7 +324,12 @@ pub(super) enum Change {
         flight: Flight,
         /// The claims that its commit makes, and what they hold.
         claims: InlineClaimPlans,
-        payload: SharedBytes,
+        /// Its payload, its lifetime and its properties.
+        message: Box<(
+            SharedBytes,
+            Option<MessageExpiry>,
+            Option<alloc::sync::Arc<PublishProperties>>,
+        )>,
         to: GoesOn,
     },
     Await {
@@ -408,6 +440,18 @@ impl Owner {
             && self.wills.read.is_none()
             && self.wills.flights.len() < MAX_UNANSWERED
             && !self.wills.awaits_first_answer()
+    }
+    /// When a Will that waits for its delay may come due, at the soonest: the
+    /// owner is told the time then (`Input::MessageClock`).
+    #[must_use]
+    pub fn next_will(&self) -> Option<u64> {
+        self.wills.later
+    }
+    /// The broker's time as the owner knows it.
+    #[must_use]
+    pub fn time(&self) -> u64 {
+        let told = self.message_now.map_or(0, |now| now.logical);
+        told.max(self.wills.lost_at)
     }
     /// Whether nothing is gained by waiting before the read owed: a Will
     /// came due since the last pass over them began, or the pass under way
@@ -546,7 +590,8 @@ impl Owner {
         let places = u32::try_from(MAX_UNANSWERED - self.wills.flights.len());
         let most = if turn.is_some() { 1 } else { MAX_WILLS_READ };
         let limit = places.unwrap_or(1).min(most);
-        let effect = draft.emit(|| Effect::LoadWills { after, limit })?;
+        let now = self.time();
+        let effect = draft.emit(|| Effect::LoadWills { after, limit, now })?;
         Ok(changed(Change::Scan(Read {
             effect,
             after,
@@ -562,6 +607,7 @@ impl Owner {
         effect: EffectId,
         items: &[WillIntent],
         next: Option<OperationId>,
+        next_due: Option<u64>,
         draft: &mut Draft,
     ) -> Result<super::Change, Stop> {
         let Some(read) = self.wills.read.filter(|read| read.effect == effect) else {
@@ -572,6 +618,7 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
+        draft.next_will = next_due;
         let Some((intent, behind)) = items
             .get(read.planned..)
             .and_then(<[WillIntent]>::split_first)
@@ -613,7 +660,7 @@ impl Owner {
             again: true,
             retry: None,
         };
-        if intent.state != WillState::Pending
+        if !intent.state.is_due(self.time())
             || intent.id.incarnation() != self.incarnation
             || intent.id.epoch().get() == 0
             || intent.id.epoch() > self.epoch
@@ -723,11 +770,18 @@ impl Owner {
             }
         };
         let topic = &intent.spec.topic;
-        let copies = selected.copies(None);
-        let message = (topic, &intent.spec.payload, false, &copies);
+        // Its lifetime begins now that the broker takes it, as that of a PUBLISH
+        // does when it is received.
+        let now = MessageTime {
+            logical: self.time(),
+        };
+        let expiry = intent.lifetime(now);
+        let properties = &intent.spec.properties.message;
+        let copies = selected.copies(properties.clone());
+        let message = (topic, &intent.spec.payload, expiry.is_some(), &copies);
         let mut in_memory = self.take_lines(&mut selected, retain, message, draft);
         self.find_line_room(None, &mut in_memory, message, draft)?;
-        let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
+        let queue = (!queue.is_empty()).then(|| Box::new(queue));
         let connected = self.take_connected(&mut selected, retain);
         let received = selected.len() > 0 || !connected.is_empty() || !in_memory.is_empty();
         // While Wills are behind this one, the page keeps the room of its own
@@ -782,6 +836,7 @@ impl Owner {
                         costs,
                         targets,
                     },
+                    now,
                 });
                 // No copy is claimed with the message: every receiver reads its own
                 // from the store, as for a PUBLISH.
@@ -806,12 +861,14 @@ impl Owner {
                     costs,
                     targets,
                     live_retain,
+                    now,
                 });
                 // The copies of those that keep up leave with the commit, as those
                 // of a PUBLISH do. Read after it, they could come behind what the
                 // client says next (`models/wills-together`).
-                let bytes = || super::pubsub::carried_bytes(topic, payload, None);
-                let (claims, unclaimed) = self.plan_claims(&selected, (retain, false), bytes())?;
+                let bytes = || super::pubsub::carried_bytes(topic, payload, properties.as_deref());
+                let kept = (retain, expiry.is_some());
+                let (claims, unclaimed) = self.plan_claims(&selected, kept, bytes())?;
                 (will, claims, unclaimed)
             };
         let submitted = Self::with_claims(will, &claims).and_then(|recipe| {
@@ -833,7 +890,7 @@ impl Owner {
                 origin: LiveOrigin::Will { will: intent.id },
                 topic: topic.clone(),
                 payload: payload.clone(),
-                expiry: None,
+                expiry,
                 properties: copies,
             };
             let client_id = &intent.client_id;
@@ -857,7 +914,7 @@ impl Owner {
         Ok(Change::Submit {
             flight,
             claims,
-            payload: payload.clone(),
+            message: Box::new((payload.clone(), expiry, properties.clone())),
             to,
         })
     }
@@ -993,6 +1050,7 @@ impl Owner {
                 if read.after.is_none() {
                     self.wills.rescan = false;
                     self.wills.due = false;
+                    self.wills.later = None;
                     self.wills.fanout = false;
                     self.wills.receipts = false;
                     self.wills.stored = false;
@@ -1044,7 +1102,7 @@ impl Owner {
             Change::Submit {
                 mut flight,
                 claims,
-                payload,
+                message,
                 to,
             } => {
                 self.will_pass_goes_on(to)?;
@@ -1070,7 +1128,8 @@ impl Owner {
                     self.pubsub.open_stored(flight.publication, sessions);
                 }
                 if !claims.is_empty() || !kept.is_empty() {
-                    let message = (flight.topic.clone(), payload, None, None);
+                    let (payload, expiry, properties) = *message;
+                    let message = (flight.topic.clone(), payload, expiry, properties);
                     let operation = flight.in_flight.operation;
                     self.apply_claims(operation, flight.publication, claims, kept, message)?;
                 }
@@ -1163,6 +1222,8 @@ mod passes;
 mod route_wake;
 #[cfg(test)]
 mod unanswered;
+#[cfg(test)]
+mod waits;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1304,8 +1365,9 @@ mod tests {
                 qos: crate::contract::packet::Qos::AtLeastOnce,
                 topic: bytes(b"atelier/capteur/status"),
                 payload: bytes(b"offline"),
+                properties: Default::default(),
             },
-            state: WillState::Pending,
+            state: crate::contract::will::WillState::Due(0),
         }
     }
     fn page(owner: &mut Owner, value: &WillIntent) -> Vec<(EffectId, Effect)> {
@@ -1317,6 +1379,7 @@ mod tests {
                 effect: read[0].0,
                 items: BoundedVec::from_slice(core::slice::from_ref(value), 1).unwrap(),
                 next: None,
+                next_due: None,
             },
         )
     }
@@ -1522,6 +1585,7 @@ mod tests {
                 effect: *effect,
                 items: BoundedVec::from_slice(core::slice::from_ref(&value), 1).unwrap(),
                 next: None,
+                next_due: None,
             },
         );
         assert!(
@@ -1758,6 +1822,7 @@ mod tests {
                 effect: read,
                 items: BoundedVec::from_slice(core::slice::from_ref(&value), 1).unwrap(),
                 next: None,
+                next_due: None,
             },
         );
         let (effect, operation, facts) = submitted(&effects);
@@ -1775,7 +1840,8 @@ mod tests {
                 Input::WillPage {
                     effect: read,
                     items: BoundedVec::from_slice(&[value], 1).unwrap(),
-                    next: None
+                    next: None,
+                    next_due: None,
                 }
             )
             .is_empty(),
@@ -1795,6 +1861,7 @@ mod tests {
                 effect: read,
                 items: BoundedVec::from_slice(core::slice::from_ref(&value), 1).unwrap(),
                 next: Some(value.id),
+                next_due: None,
             },
         );
         assert!(
@@ -1820,7 +1887,8 @@ mod tests {
                 Input::WillPage {
                     effect: read,
                     items: BoundedVec::with_capacity(0).unwrap(),
-                    next: None
+                    next: None,
+                    next_due: None,
                 }
             )
             .is_empty()
@@ -2123,6 +2191,7 @@ mod tests {
             effect: read,
             items: BoundedVec::from_slice(&[value], 1).unwrap(),
             next: None,
+            next_due: None,
         };
         let counters = owner.counters;
         let revision = owner.revision;
@@ -2166,6 +2235,7 @@ mod tests {
             effect: read,
             items: BoundedVec::from_slice(&[intent(9)], 1).unwrap(),
             next: None,
+            next_due: None,
         };
         let counters = owner.counters;
         let status = owner.will_status();
@@ -2350,7 +2420,8 @@ mod tests {
                 Input::WillPage {
                     effect: read,
                     items: BoundedVec::from_slice(&[intent(9)], 1).unwrap(),
-                    next: None
+                    next: None,
+                    next_due: None,
                 },
                 TURN
             ),

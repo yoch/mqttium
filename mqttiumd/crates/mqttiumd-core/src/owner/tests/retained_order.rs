@@ -402,13 +402,15 @@ impl Flow {
                 qos,
                 topic: bytes(topic),
                 payload: bytes(value),
+                properties: Default::default(),
             },
-            state: WillState::Pending,
+            state: WillState::Due(0),
         };
         let page = Input::WillPage {
             effect,
             items: BoundedVec::from_slice(&[will], 1).unwrap(),
             next: None,
+            next_due: None,
         };
         assert!(self.offer(page, None));
     }

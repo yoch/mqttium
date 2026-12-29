@@ -256,14 +256,16 @@ pub(crate) fn snapshot<P: ReadPayload>(
             ],
         ),
         (
-            "SELECT id,session,state,client_id,topic,payload,owner FROM wills",
+            "SELECT id,session,due,client_id,topic,payload,owner,properties FROM wills",
             &[
                 (0, 32),
                 (1, 8),
+                (2, 8),
                 (3, mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES),
                 (4, mqttiumd_contract::will::MAX_WILL_TOPIC_BYTES),
                 (5, mqttiumd_contract::will::MAX_WILL_PAYLOAD_BYTES),
                 (6, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
+                (7, mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES),
             ],
         ),
         (

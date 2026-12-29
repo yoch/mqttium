@@ -87,13 +87,15 @@ fn will_with(world: &mut World, qos: Qos, retain: bool, payload: &[u8]) -> (Flig
             qos,
             topic: bytes(TOPIC),
             payload: bytes(payload),
+            properties: Default::default(),
         },
-        state: WillState::Pending,
+        state: WillState::Due(0),
     };
     let page = Input::WillPage {
         effect: *read,
         items: BoundedVec::from_slice(core::slice::from_ref(&intent), 1).unwrap(),
         next: None,
+        next_due: None,
     };
     let grant = TurnGrant {
         work_limit: WorkUnits::new(1 << 16),

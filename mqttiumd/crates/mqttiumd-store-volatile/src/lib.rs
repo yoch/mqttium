@@ -65,7 +65,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
-use mqttiumd_contract::will::{WillIntent, WillState};
+use mqttiumd_contract::will::{AT_ONCE, WillIntent, WillState};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
@@ -1064,14 +1064,6 @@ impl VolatileStore {
         Ok(true)
     }
 
-    /// Bounded attachment barrier, O(log N).
-    pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
-        if !self.validated {
-            read::validate_wills(&self.tables())?;
-        }
-        Ok(self.wills.has_client(client))
-    }
-
     /// Applies up to `MAX_GROUP` commands in order, as one commit.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
         if commands.len() > MAX_GROUP {
@@ -1722,9 +1714,9 @@ impl VolatileStore {
             routes: routes_count,
             holds: _,
         } = cancellation;
-        if let Some(will) = self.armed_will(session) {
+        if let Some(will) = self.will_of_session(session) {
             note_end_visited(1);
-            self.wills.change(&will).set_pending(will);
+            self.wills.change(&will).set_due(will, AT_ONCE, AT_ONCE);
         }
         let markers = marker_keys.len() as u32;
         let deliveries = delivery_keys.len() as u32;
@@ -2159,7 +2151,14 @@ impl VolatileStore {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         let intent = self.wills.get(message.will).ok_or(failed)?.clone();
         let admit = message.admission(&intent, payload.as_ref()).ok_or(failed)?;
-        self.exec_publication(admit, payload, Some(message.will))
+        // It is due at its instant: the broker's time is no earlier from now on.
+        let clock = match self.session_clock {
+            Some(anchor) => Some(anchor.at(message.now.logical).map_err(|_| failed)?),
+            None => None,
+        };
+        let facts = self.exec_publication(admit, payload, Some(message.will))?;
+        self.session_clock = clock;
+        Ok(facts)
     }
 
     /// Whether `earlier`, executed first, may change what a page of `session`
@@ -2654,9 +2653,6 @@ impl VolatileStore {
                 {
                     return Err(CommitErr::Refused(RejectReason::OwnerMismatch));
                 }
-                if self.wills.has_client(client_id.as_slice()) {
-                    return Err(failed);
-                }
                 if let Some(spec) = will
                     && (spec.topic.len() > self.limits.max_topic_bytes
                         || spec.payload.len() > self.limits.max_payload_bytes)
@@ -2709,6 +2705,18 @@ impl VolatileStore {
                             .is_some_and(|(deadline, now)| deadline <= now)
                 });
                 let current_id = current.map(|(id, _)| id);
+                // A Will that is due, or not of the session this one resumes, is
+                // published first.
+                let resumed = current_id.filter(|_| !replace);
+                let taken_back = match self.wills.of_client(client_id.as_slice()) {
+                    None => None,
+                    Some(held) if now.is_some_and(|now| held.is_taken_back(resumed, now)) => {
+                        let content =
+                            will_content(&held.spec, &held.client_id, held.owner.as_ref());
+                        Some((held.id, Accounts::will(content)))
+                    }
+                    Some(_) => return Err(failed),
+                };
                 let cancel_plan = if replace {
                     let id = current_id.ok_or(failed)?;
                     Some((id, self.preflight_cancel_session(id).map_err(|_| failed)?))
@@ -2732,12 +2740,12 @@ impl VolatileStore {
                 }
                 if let Some(spec) = will {
                     // The deliveries of the session this one replaces have
-                    // left.
-                    let left = cancel_plan
-                        .as_ref()
-                        .map_or(Some(self.accounts), |(_, plan)| {
-                            self.accounts.released(plan.holds)
-                        });
+                    // left, or the Will it takes back.
+                    let left = match (&cancel_plan, taken_back) {
+                        (Some((_, plan)), _) => self.accounts.released(plan.holds),
+                        (_, Some((_, holds))) => self.accounts.released(holds),
+                        _ => Some(self.accounts),
+                    };
                     self.charged(
                         left.ok_or(failed)?,
                         Accounts::will(will_content(spec, client_id, owner)),
@@ -2747,6 +2755,9 @@ impl VolatileStore {
                 let _next_rev = self.next_revision()?;
 
                 // --- Infallible mutation phase ---
+                if let Some((will, _)) = taken_back {
+                    self.remove_will(will);
+                }
                 let mut cancelled = SessionCancellations::default();
                 let retired = if let Some((id, plan)) = cancel_plan {
                     cancelled = self.cancel_session_in_place(id, plan);
@@ -2861,8 +2872,10 @@ impl VolatileStore {
                     let will_id = guard.opened_by.expect("checked");
                     if !publish {
                         self.remove_will(will_id);
-                    } else {
-                        self.wills.change(&will_id).set_pending(will_id);
+                    } else if let Some(intent) = self.wills.get(will_id) {
+                        let at = intent.spec.due(*observed_at, *expiry);
+                        let wills = self.wills.change(&will_id);
+                        wills.set_due(will_id, at, *observed_at);
                     }
                 }
                 let change = if let Some(plan) = cancel_plan {
@@ -2947,14 +2960,14 @@ impl VolatileStore {
 
                 // A revoked user's session ends whatever its expiry, live or
                 // detached, and no Will of that user is published: the armed
-                // one goes before the cancel would make it Pending, and the
-                // user's Pending ones with it.
+                // one goes before the cancel would make it due, and those of
+                // the user's clients that have left with it.
                 if let Some(owner) = revoked_owner {
-                    let pending = (self.wills.pending_after(None))
+                    let left = (self.wills.left())
                         .filter(|intent| intent.owner == owner)
                         .map(|intent| intent.id);
-                    let armed = self.armed_will(guard.session);
-                    for will in pending.chain(armed).collect::<Vec<_>>() {
+                    let its_own = self.will_of_session(guard.session);
+                    for will in left.chain(its_own).collect::<Vec<_>>() {
                         self.remove_will(will);
                     }
                 }
@@ -2972,13 +2985,13 @@ impl VolatileStore {
         }
     }
 
-    /// The Will of `session` that is still armed. There is one at most, that
+    /// The Will of `session`, until it is published. There is one at most, that
     /// of the operation that opened it (`read::validate_wills`).
-    fn armed_will(&self, session: SessionId) -> Option<OperationId> {
+    fn will_of_session(&self, session: SessionId) -> Option<OperationId> {
         let row = self.sessions.get(&session)?;
         let will = self.sessions.opened_by(session, row)?;
         let intent = self.wills.get(will)?;
-        (intent.session == session && intent.state == WillState::Armed).then_some(will)
+        (intent.session == session).then_some(will)
     }
 
     /// Removes the Will `id`, if there is one, with its accounting.
@@ -3236,12 +3249,13 @@ impl VolatileStore {
 
 impl DurableStore for VolatileStore {
     fn read_wills(
-        &self,
+        &mut self,
         after: Option<OperationId>,
+        now: u64,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
-        read::will_page(self, after, limit, budget)
+        read::will_page(self, after, now, limit, budget)
     }
 
     fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
@@ -3760,8 +3774,15 @@ impl DurableStore for VolatileStore {
                 self.hot_scope = None;
                 self.hot_max_pub_seq = 0;
                 self.hot_max_payload_seq = 0;
+                // The connections are lost at the first instant of the start.
+                let now = now.unwrap_or(AT_ONCE);
                 for will in self.wills.armed() {
-                    self.wills.change(&will).set_pending(will);
+                    let due = (self.wills.get(will)).and_then(|intent| {
+                        let session = self.sessions.get(&intent.session)?;
+                        Some(intent.spec.due(now, session.expiry))
+                    });
+                    let wills = self.wills.change(&will);
+                    wills.set_due(will, due.unwrap_or(AT_ONCE), now);
                 }
                 for (id, detach) in to_detach {
                     if let Some(row) = self.sessions.change(&id).get_mut(&id) {

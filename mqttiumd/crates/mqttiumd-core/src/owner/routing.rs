@@ -1509,7 +1509,7 @@ mod tests {
             opened_by: None,
             detached: None,
             will_managed: false,
-            will_armed: false,
+            will_delay: None,
             acks: Default::default(),
         }
     }
@@ -3194,6 +3194,7 @@ mod tests {
             },
             items: BoundedVec::from_slice(&[], 0).unwrap(),
             next: None,
+            next_due: None,
         };
         assert_eq!(owner.cost(&page).get(), publish + will::PAGE_WORK);
     }

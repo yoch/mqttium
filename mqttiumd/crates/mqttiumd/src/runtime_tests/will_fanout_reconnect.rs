@@ -81,6 +81,7 @@ pub(super) fn deferred_will(runtime: &mut Runtime<'_>) -> Vec<(ConnectionGenerat
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(TOPIC, 1024).unwrap(),
             payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
+            properties: Default::default(),
         }),
         ..connect_packet(b"presence")
     };

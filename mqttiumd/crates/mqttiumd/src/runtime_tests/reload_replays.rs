@@ -1114,11 +1114,12 @@ fn a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once() {
             runtime
                 .lifecycle
                 .push_expiry(super::super::lifecycle_queue::waiting::Waiting {
-                    input: Input::RevokeSession {
+                    input: Input::EndAbsentSession {
                         guard: SessionGuard {
                             session: *session,
                             opened_by: None,
                         },
+                        reason: SessionEndReason::PolicyRevoked,
                     },
                     client: None,
                     session: Some(*session),
@@ -1135,7 +1136,10 @@ fn a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once() {
         runtime.reload.request.raise();
         runtime.reload_if_asked().unwrap();
         assert!(runtime.reload.event.is_some(), "the event did not begin");
-        let revoke = Input::RevokeSession { guard };
+        let revoke = Input::EndAbsentSession {
+            guard,
+            reason: SessionEndReason::PolicyRevoked,
+        };
         let queued = |r: &Runtime<'_>| r.lifecycle.all().filter(|w| w.input == revoke).count();
         for _ in 0..3 {
             runtime.dispatch().unwrap();

@@ -93,6 +93,56 @@ fn the_copy_of_a_will_leaves_with_its_answer() {
     assert_eq!(order, [will.delivery(), delivery_of(&later)]);
 }
 
+/// Its message has the properties that its client gave, and lives from the
+/// moment the broker takes it: in the command, and in the copy that leaves.
+#[test]
+fn the_copy_of_a_will_has_its_properties_and_its_lifetime() {
+    let mut owner = claimable(world());
+    let now = MessageTime {
+        logical: owner.time() + 30,
+    };
+    let _ = apply(&mut owner, Input::MessageClock { now });
+    let read = apply(&mut owner, Input::DiscoverWills)[0].0;
+    let mut page = will_page(read, b"t/order");
+    let Input::WillPage { items, .. } = &mut page else {
+        unreachable!("a page of Wills");
+    };
+    let mut left = items.as_slice()[0].clone();
+    let properties = alloc::sync::Arc::new(PublishProperties {
+        payload_format_indicator: Some(1),
+        ..PublishProperties::default()
+    });
+    left.state = crate::contract::will::WillState::Due(now.logical);
+    left.spec.properties = crate::contract::will::WillProperties {
+        delay: 9,
+        expiry: Some(60),
+        message: Some(properties.clone()),
+    };
+    *items = BoundedVec::from_slice(&[left], 1).expect("one");
+    let (effect, command) = persisted(apply(&mut owner, page));
+    let Recipe::WillPublication(recipe) = command.recipe.get().inner_publication() else {
+        panic!("a Will: {command:?}");
+    };
+    assert_eq!(recipe.now, now);
+    let will = Will {
+        effect,
+        command,
+        deadline: DeadlineToken::new(1),
+    };
+    let effects = will.answered(&mut owner, effect, will.committed());
+    let copy = effects.iter().find_map(|(_, effect)| match effect {
+        Effect::EmitPublish {
+            expiry, properties, ..
+        } => Some((expiry.as_deref().copied(), properties.clone())),
+        _ => None,
+    });
+    let lifetime = MessageExpiry {
+        observed: now,
+        interval: 60,
+    };
+    assert_eq!(copy, Some((Some(lifetime), Some(properties))));
+}
+
 /// A Will that the store refuses leaves nothing with its reader: its packet
 /// identifier is free again. It goes once more, later.
 #[test]

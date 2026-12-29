@@ -51,6 +51,7 @@ fn subscribed(store: &mut VolatileStore, n: u64) -> SessionId {
             qos: Qos::AtMostOnce,
             topic: bytes(b"w"),
             payload: bytes(b"gone"),
+            properties: Default::default(),
         },
         state: WillState::Armed,
     });
@@ -86,7 +87,7 @@ fn rows_visited(others: u64) -> u64 {
     assert_eq!(store.total_routes, kept.len() * FILTERS.len());
     for intent in store.wills.rows().values() {
         let state = if intent.session == ending {
-            WillState::Pending
+            WillState::Due(AT_ONCE)
         } else {
             WillState::Armed
         };

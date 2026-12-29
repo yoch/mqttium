@@ -63,6 +63,7 @@ fn an_assigned_client_id_never_takes_a_held_or_pending_identifier() {
                 connection: pending,
                 operation: None,
                 close_intent: None,
+                takes_back_before: None,
             },
         );
         draw(&[0, 1, 2]);

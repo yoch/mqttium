@@ -9749,6 +9749,7 @@ fn will_connect(name: &[u8], expiry: SessionExpiry) -> codec::Connect {
         qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
         topic: SharedBytes::copy_from(b"atelier/sensor/status", 1024).unwrap(),
         payload: SharedBytes::copy_from(b"offline-private", 32768).unwrap(),
+        properties: Default::default(),
     });
     connect
 }
@@ -10701,7 +10702,7 @@ fn overlapping_same_client_will_connects_leave_the_replacement_connected() {
             &one,
             ControlResponse::WillBarrier {
                 connection,
-                result: Ok(false),
+                result: Ok(None),
             } if *connection == first
         ));
         runtime.apply_control_response(one).unwrap();

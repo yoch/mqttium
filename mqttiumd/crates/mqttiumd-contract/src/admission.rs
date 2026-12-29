@@ -12,14 +12,14 @@ use crate::ids::{
     SessionId,
 };
 use crate::message_digest::MessageDigest;
-use crate::message_expiry::MessageExpiry;
+use crate::message_expiry::{MessageExpiry, MessageTime};
 use crate::outcome::{CommitFacts, RejectReason};
 use crate::packet::{Qos, SharedBytes};
 use crate::properties::PublishProperties;
 use crate::retained::{RetainMask, RetainedQos0};
 use crate::subscription_id::{ReceiverIds, SubscriptionIds};
 use crate::wide::{Wide, WideAdmit, WideRetainedQos0, WideTargets, WideWill};
-use crate::will::{WillIntent, WillPublication, WillState};
+use crate::will::{WillIntent, WillPublication};
 
 /// What a publication admits, whatever the kind of its recipe.
 #[derive(Clone, Copy)]
@@ -307,6 +307,7 @@ impl<'a> Admission<'a> {
 pub struct WillMessage<'a> {
     pub operation: OperationId,
     pub will: OperationId,
+    pub now: MessageTime,
     pub publication: PublicationId,
     route_revision: Revision,
     retain: bool,
@@ -323,6 +324,7 @@ impl<'a> From<&'a WillPublication> for WillMessage<'a> {
         Self {
             operation: value.operation,
             will: value.will,
+            now: value.now,
             publication: value.publication,
             route_revision: value.route_revision,
             retain: value.live_retain.is_some(),
@@ -341,6 +343,7 @@ impl<'a> From<&'a WideWill> for WillMessage<'a> {
         Self {
             operation: value.operation,
             will: value.will,
+            now: value.now,
             publication: value.publication,
             route_revision: value.route_revision,
             retain: value.retain,
@@ -382,7 +385,7 @@ impl<'a> WillMessage<'a> {
         payload: Option<&SharedBytes>,
     ) -> Option<Admission<'a>> {
         let (spec, targets) = (&intent.spec, self.targets);
-        let is_the_message = intent.state == WillState::Pending
+        let is_the_message = intent.state.is_due(self.now.logical)
             // A receiver gets the Will at most at the QoS its client asked for.
             && targets
                 .iter(self.publication)
@@ -392,9 +395,9 @@ impl<'a> WillMessage<'a> {
             && *self.topic == spec.topic
             && payload == Some(&spec.payload)
             && self.payload.length.get() == spec.payload.len() as u64;
-        is_the_message.then_some(Admission {
-            expiry: None,
-            properties: None,
+        is_the_message.then(|| Admission {
+            expiry: intent.lifetime(self.now),
+            properties: spec.properties.message.as_ref(),
             operation: self.operation,
             request: None,
             will_source: Some((intent.client_id.as_slice(), intent.owner.as_ref())),

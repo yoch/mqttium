@@ -98,7 +98,12 @@ fn a_connect_goes_on_once_its_will_is_refused() {
         else {
             panic!("the session of `other` alone");
         };
-        runtime.queue(Input::RevokeSession { guard }).unwrap();
+        runtime
+            .queue(Input::EndAbsentSession {
+                guard,
+                reason: SessionEndReason::PolicyRevoked,
+            })
+            .unwrap();
         until(runtime, |r| r.owner.session_owners().len() == 0);
         assert!(runtime.owner.will_operation_is_live(will));
         let state =

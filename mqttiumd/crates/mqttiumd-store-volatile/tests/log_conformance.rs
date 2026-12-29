@@ -23,7 +23,7 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::ownership_conformance::{open_command, opened};
 use mqttiumd_lab::store::{
     account_conformance, bounds_conformance, identifiers_conformance, limits_conformance,
-    retained_conformance,
+    retained_conformance, will_conformance,
 };
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, Durability, DurableStore, Limits, ReceiptLimit, RunLimits,
@@ -144,12 +144,13 @@ impl DurableStore for TempLogStore {
     }
 
     fn read_wills(
-        &self,
+        &mut self,
         after: Option<mqttiumd_contract::ids::OperationId>,
+        now: u64,
         limit: usize,
         budget: mqttiumd_store_api::ReadBudget,
     ) -> Result<mqttiumd_store_api::WillPage, mqttiumd_store_api::ReadError> {
-        self.store().read_wills(after, limit, budget)
+        self.store_mut().read_wills(after, now, limit, budget)
     }
 
     fn read_will_of(
@@ -2850,6 +2851,25 @@ fn a_copy_has_its_identifiers_for_as_long_as_it_is_held() {
     let dir = temp_dir("identifiers");
     let path = RefCell::new(PathBuf::new());
     identifiers_conformance::all(
+        &|incarnation, limits| {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            *path.borrow_mut() = dir.join(format!("{next}.sqlite"));
+            open_log(&path.borrow(), incarnation, limits, None, false).expect("a new store")
+        },
+        &|store| {
+            let (path, limits) = (path.borrow(), store.limits().expect("limits"));
+            drop(store);
+            open_log(&path, StoreIncarnation::new(999), limits, None, true).expect("the log opens")
+        },
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_will_waits_and_comes_back_after_a_restart() {
+    let dir = temp_dir("wills");
+    let path = RefCell::new(PathBuf::new());
+    will_conformance::all(
         &|incarnation, limits| {
             let next = NEXT.fetch_add(1, Ordering::Relaxed);
             *path.borrow_mut() = dir.join(format!("{next}.sqlite"));

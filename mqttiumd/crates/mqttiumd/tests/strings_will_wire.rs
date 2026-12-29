@@ -12,6 +12,7 @@
 //! asynchronous Will is awaited over rounds of fresh marker publications.
 #![cfg(target_os = "linux")]
 
+use mqttiumd_store_api::DurableStore as _;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -614,7 +615,8 @@ fn stored_wills(broker: &Broker, client_id: &[u8], want: usize) -> usize {
     let store = broker.dir.join("store.sqlite");
     loop {
         let count = mqttiumd_store_volatile::LogStore::inspect_with(&store, |store| {
-            store.has_will_for_client(client_id).map(usize::from)
+            let will = store.read_will_of(client_id)?;
+            Ok(usize::from(will.is_some()))
         });
         if matches!(count, Ok(count) if count == want) || std::time::Instant::now() >= deadline {
             return count

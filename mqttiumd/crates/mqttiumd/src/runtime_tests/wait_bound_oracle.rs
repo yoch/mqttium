@@ -229,6 +229,7 @@ fn a_will_discovery_read_stale_is_caught() {
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+                properties: Default::default(),
             }),
             ..connect_packet(b"oracle-discovery")
         };

@@ -19,7 +19,7 @@ const NO_RECEIPT: StoreOutcome =
 /// The owner asks for a page: where it begins, and how many Wills it takes.
 fn asked(owner: &mut Owner) -> (EffectId, Option<OperationId>, usize) {
     let load = applied(owner, Input::DiscoverWills);
-    let [(effect, Effect::LoadWills { after, limit })] = load.as_slice() else {
+    let [(effect, Effect::LoadWills { after, limit, .. })] = load.as_slice() else {
         panic!("no read of the inventory: {load:?}");
     };
     (*effect, *after, *limit as usize)
@@ -39,6 +39,7 @@ fn page(owner: &mut Owner, stored: &[WillIntent]) -> Option<Input> {
             .filter(|_| items.len() < due.len())
             .map(|item| item.id),
         items: BoundedVec::from_slice(items, limit).expect("within the limit"),
+        next_due: None,
     })
 }
 

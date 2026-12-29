@@ -281,12 +281,13 @@ impl DurableStore for Imaged {
     }
 
     fn read_wills(
-        &self,
+        &mut self,
         after: Option<OperationId>,
+        now: u64,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
-        self.store.read_wills(after, limit, budget)
+        self.store.read_wills(after, now, limit, budget)
     }
 
     fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
@@ -872,14 +873,14 @@ const REFUSED: &[(&str, Damage)] = &[
         let to_come = f.to_come();
         f.change_will(|will| {
             will.id = to_come;
-            will.state = WillState::Pending;
+            will.state = WillState::Due(0);
         });
     }),
     ("a Will of a session never made", |f| {
         let session = f.store.next_session;
         f.change_will(|will| {
             will.session = session;
-            will.state = WillState::Pending;
+            will.state = WillState::Due(0);
         });
     }),
     ("a Will of no topic name", |f| {

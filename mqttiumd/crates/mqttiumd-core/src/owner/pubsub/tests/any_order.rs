@@ -309,14 +309,16 @@ impl World {
                 qos: self.qos,
                 topic: bytes(b"t/order"),
                 payload: self.payload(number),
+                properties: Default::default(),
             },
-            state: WillState::Pending,
+            state: WillState::Due(0),
         };
         let effect = self.wills.take().expect("a read of the Wills");
         self.step(Input::WillPage {
             effect,
             items: BoundedVec::from_slice(core::slice::from_ref(&will), 1).unwrap(),
             next: None,
+            next_due: None,
         });
         let (_, command) = &self.commands[before];
         let recipe = command.recipe.get();

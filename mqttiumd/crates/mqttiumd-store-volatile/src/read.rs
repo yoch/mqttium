@@ -202,6 +202,7 @@ pub(crate) fn check_delivery(
 
 pub(crate) fn validate_wills(tables: &StateTables<'_>) -> Result<(), ReadError> {
     tables.open_receipts.within()?;
+    let mut clients = BTreeSet::new();
     for (id, intent) in tables.wills.iter() {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
@@ -219,6 +220,7 @@ pub(crate) fn validate_wills(tables: &StateTables<'_>) -> Result<(), ReadError> 
             || intent.client_id.is_empty()
             || intent.client_id.as_slice().contains(&0)
             || std::str::from_utf8(intent.client_id.as_slice()).is_err()
+            || !clients.insert(intent.client_id.as_slice())
             || intent.spec.check().is_err()
         {
             return Err(ReadError::InvalidData);
@@ -628,8 +630,9 @@ pub(crate) fn check_message_candidate(
 }
 
 pub(crate) fn will_page(
-    store: &VolatileStore,
+    store: &mut VolatileStore,
     after: Option<OperationId>,
+    now: u64,
     limit: usize,
     budget: ReadBudget,
 ) -> Result<WillPage, ReadError> {
@@ -642,11 +645,13 @@ pub(crate) fn will_page(
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut meter = ReadMeter::new(budget);
     let mut more = false;
-    for intent in store.wills.pending_after(after) {
+    let wills = store.wills.unwritten();
+    for intent in wills.due_after(after, now) {
         let bytes = 128usize
             .checked_add(intent.client_id.len())
             .and_then(|n| n.checked_add(intent.spec.topic.len()))
             .and_then(|n| n.checked_add(intent.spec.payload.len()))
+            .and_then(|n| n.checked_add(intent.spec.properties.message_len()))
             .ok_or(ReadError::LimitExceeded)?;
         if items.len() == limit || meter.ends_before(bytes) {
             more = true;
@@ -663,18 +668,22 @@ pub(crate) fn will_page(
     let next = more
         .then(|| items.as_slice().last().map(|i| i.id))
         .flatten();
-    Ok(WillPage { items, next })
+    let next_due = wills.next_due();
+    Ok(WillPage {
+        items,
+        next,
+        next_due,
+    })
 }
 
 pub(crate) fn will_of(
     store: &VolatileStore,
     client: &[u8],
 ) -> Result<Option<WillIntent>, ReadError> {
-    if !store.has_will_for_client(client)? {
-        return Ok(None);
+    if !store.validated {
+        validate_wills(&store.tables())?;
     }
-    let mut wills = store.wills.rows().values();
-    Ok(wills.find(|w| w.client_id.as_slice() == client).cloned())
+    Ok(store.wills.of_client(client).cloned())
 }
 
 pub(crate) fn work_page(
@@ -1190,6 +1199,7 @@ pub(crate) fn build_snapshot(
                 .checked_add(intent.client_id.len())
                 .and_then(|n| n.checked_add(intent.spec.topic.len()))
                 .and_then(|n| n.checked_add(intent.spec.payload.len()))
+                .and_then(|n| n.checked_add(intent.spec.properties.message_len()))
                 .and_then(|n| n.checked_add(intent.owner.as_ref().map_or(0, |o| o.len())))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;

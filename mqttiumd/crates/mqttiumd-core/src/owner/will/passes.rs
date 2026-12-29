@@ -40,6 +40,7 @@ fn turn(owner: &mut Owner, pending: &mut Vec<WillIntent>, full: Option<Operation
         effect: *effect,
         next: left.next().and(read.as_ref()).map(|intent| intent.id),
         items: BoundedVec::from_slice(read.as_slice(), 1).expect("one"),
+        next_due: None,
     };
     let effects = applied(owner, input);
     let Some(read) = read else {

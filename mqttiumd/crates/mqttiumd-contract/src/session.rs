@@ -105,7 +105,8 @@ pub enum SessionAction {
     /// Will-aware Open, new kind8/action5. None explicitly replaces an old Will.
     /// `owner` is the user name the session belongs to; None is the one
     /// shared anonymous principal. Action5/7 carry no owner and at most a
-    /// QoS 1 Will; action8 carries the rest.
+    /// QoS 1 Will; action8 carries the rest, and action9 the properties of the
+    /// Will besides.
     OpenWillAt {
         client_id: SharedBytes,
         expected: Option<SessionGuard>,
@@ -180,7 +181,7 @@ impl SessionAction {
                 owner,
                 ..
             } => {
-                let will = will.as_ref().map_or(0, |w| w.topic.len() + w.payload.len());
+                let will = will.as_ref().map_or(0, crate::will::WillSpec::varying);
                 client_id.len() + will + owner.as_ref().map_or(0, SharedBytes::len)
             }
             Self::Open { client_id, .. } | Self::OpenAt { client_id, .. } => client_id.len(),
@@ -309,11 +310,17 @@ impl SessionLifecycle {
                 will,
                 owner,
             } => {
-                let extended = owner.is_some()
+                let properties = will
+                    .as_ref()
+                    .is_some_and(|spec| spec.properties != Default::default());
+                let extended = properties
+                    || owner.is_some()
                     || will
                         .as_ref()
                         .is_some_and(|spec| spec.qos != crate::packet::Qos::AtLeastOnce);
-                out.push(if extended {
+                out.push(if properties {
+                    9
+                } else if extended {
                     8
                 } else if will.as_ref().is_some_and(|spec| spec.retain) {
                     7
@@ -342,7 +349,7 @@ impl SessionLifecycle {
                         out.push(u8::from(spec.retain));
                         out.push(spec.qos.to_wire());
                     }
-                    spec.encode(out);
+                    spec.encode(out, properties);
                 }
             }
             SessionAction::EndWill {
@@ -436,7 +443,7 @@ impl SessionLifecycle {
     pub(crate) fn decode(bytes: &mut &[u8]) -> Result<Self, RecipeError> {
         let operation = read_operation(bytes)?;
         let action = match read_byte(bytes)? {
-            tag @ (5 | 7 | 8) => {
+            tag @ (5 | 7 | 8 | 9) => {
                 let clean_start = read_bool(bytes)?;
                 let expiry = read_expiry(bytes)?;
                 let expected = if read_bool(bytes)? {
@@ -449,7 +456,7 @@ impl SessionLifecycle {
                 let client_id = SharedBytes::copy_from(take(bytes, n)?, MAX_SESSION_CLIENT_BYTES)
                     .map_err(|_| RecipeError::AllocationFailed)?;
                 let now = read_u64(bytes)?;
-                let owner = if tag == 8 && read_bool(bytes)? {
+                let owner = if tag >= 8 && read_bool(bytes)? {
                     let raw = take(bytes, 2)?;
                     let n = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
                     if n > MAX_SESSION_OWNER_BYTES {
@@ -463,7 +470,7 @@ impl SessionLifecycle {
                     None
                 };
                 let will = if read_bool(bytes)? {
-                    let (retain, qos) = if tag == 8 {
+                    let (retain, qos) = if tag >= 8 {
                         let retain = read_bool(bytes)?;
                         let qos = crate::packet::Qos::from_wire(read_byte(bytes)?)
                             .ok_or(RecipeError::InvalidField("will_qos"))?;
@@ -472,7 +479,7 @@ impl SessionLifecycle {
                         (tag == 7, crate::packet::Qos::AtLeastOnce)
                     };
                     let mut reader = crate::command::Reader { bytes };
-                    let mut value = crate::will::WillSpec::decode(&mut reader, retain)?;
+                    let mut value = crate::will::WillSpec::decode(&mut reader, retain, tag == 9)?;
                     *bytes = reader.bytes;
                     value.qos = qos;
                     Some(value)
@@ -481,8 +488,16 @@ impl SessionLifecycle {
                 } else {
                     None
                 };
-                // Action8 is the only form of an owner or of a Will at
-                // another QoS than 1, and never an alias of action5/7.
+                // Action9 is the only form of the properties of a Will, action8
+                // that of an owner or of a Will at another QoS than 1 without
+                // them. None is an alias of another.
+                if tag == 9
+                    && will
+                        .as_ref()
+                        .is_none_or(|spec| spec.properties == Default::default())
+                {
+                    return Err(RecipeError::InvalidField("noncanonical_open_will"));
+                }
                 if tag == 8
                     && owner.is_none()
                     && will
@@ -765,6 +780,7 @@ mod tests {
             qos,
             topic: SharedBytes::copy_from(b"will/topic", 1024).unwrap(),
             payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+            properties: Default::default(),
         }
     }
 

@@ -312,6 +312,7 @@ fn first_open<S>(world: &World<S>, sequence: u64, client: &[u8], will: bool) -> 
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: bytes(b"p1/will"),
                 payload: bytes(b"gone"),
+                properties: Default::default(),
             }),
         },
     }))
@@ -346,7 +347,7 @@ fn opens_after_a_member_that_installs_a_will_commit_in_the_same_group() {
         assert_eq!(committed_now(&replies), [true; 4]);
         assert_eq!(wrote(&replies), [true; 4]);
         for client in [b"will-first".as_slice(), b"will-second"] {
-            assert_eq!(twin.grouped.store.has_will_for_client(client), Ok(true));
+            assert!(matches!(twin.grouped.store.read_will_of(client), Ok(Some(_))));
         }
         // A client that still has a Will is refused in a group as outside it,
         // and by its Will alone: each reopening names the exact session it
@@ -621,6 +622,7 @@ fn open_with<S>(
                 qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: bytes(b"varied/will"),
                 payload: bytes(b"gone"),
+                properties: Default::default(),
             }),
         },
     }))

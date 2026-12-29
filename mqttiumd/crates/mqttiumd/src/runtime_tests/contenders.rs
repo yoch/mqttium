@@ -230,6 +230,7 @@ fn the_will_barriers_cost_one_lookup_per_pending_connect() {
                     connection,
                     operation: None,
                     close_intent: None,
+                    takes_back_before: None,
                 },
             );
             runtime.will_connects.insert(

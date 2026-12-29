@@ -15,7 +15,9 @@ use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::identifiers_conformance;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
-use mqttiumd_lab::store::{replay_conformance, retained_conformance, wide_conformance};
+use mqttiumd_lab::store::{
+    replay_conformance, retained_conformance, wide_conformance, will_conformance,
+};
 use mqttiumd_store_api::{
     AdminCommand, AdminRefused, Budget, Durability, DurableState, DurableStore, Limits, ReadError,
     ReceiptLimit, RunLimits,
@@ -154,6 +156,13 @@ fn wide_publications_are_those_of_the_reference() {
 #[test]
 fn a_copy_has_its_identifiers_for_as_long_as_it_is_held() {
     identifiers_conformance::all(&VolatileStore::create, &|store| {
+        VolatileStore::reopen(store.snapshot().expect("the state is read"))
+    });
+}
+
+#[test]
+fn a_will_waits_and_comes_back_after_a_restart() {
+    will_conformance::all(&VolatileStore::create, &|store| {
         VolatileStore::reopen(store.snapshot().expect("the state is read"))
     });
 }

@@ -104,6 +104,7 @@ fn a_client_with_a_will_comes_back_though_its_settings_come_late() {
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(&[TOPIC], 1024).unwrap(),
             payload: SharedBytes::copy_from(b"w", 1024).unwrap(),
+            properties: Default::default(),
         }),
         ..no_keep_alive(b"back")
     };

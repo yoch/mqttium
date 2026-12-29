@@ -47,6 +47,7 @@ pub fn world() -> World<MemoryStore> {
         qos: Qos::AtLeastOnce,
         topic: SharedBytes::copy_from(TOPIC, 256).expect("fits"),
         payload: SharedBytes::copy_from(b"wide", 4).expect("fits"),
+        properties: Default::default(),
     };
     let open = open_command(w.epoch, SEQUENCE + 1, b"will", None, None, true, Some(will));
     let guard = opened(w.store.apply(&open).reply(), w.epoch, SEQUENCE + 1);

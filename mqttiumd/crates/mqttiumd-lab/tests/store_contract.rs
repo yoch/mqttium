@@ -385,13 +385,13 @@ fn a_page_of_wills_over_its_bytes_is_refused() {
         true,
     );
     assert!(world.store.apply(&end).committed_now());
-    let page = |max_bytes| {
+    let mut page = |max_bytes| {
         let budget = ReadBudget {
             max_rows: 1,
             max_bytes,
             max_field_bytes: 32_768,
         };
-        world.store.read_wills(None, 1, budget)
+        world.store.read_wills(None, 0, 1, budget)
     };
     assert_eq!(page(100), Err(ReadError::LimitExceeded));
     assert_eq!(page(1 << 20).expect("fits").items.len(), 1);

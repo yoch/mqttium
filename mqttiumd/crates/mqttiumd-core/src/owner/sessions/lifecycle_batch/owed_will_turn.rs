@@ -27,13 +27,15 @@ fn page(owner: &mut Owner) -> Input {
             qos: Qos::AtLeastOnce,
             topic: bytes(b"atelier/presence/status"),
             payload: bytes(b"offline"),
+            properties: Default::default(),
         },
-        state: WillState::Pending,
+        state: WillState::Due(0),
     };
     Input::WillPage {
         effect: *effect,
         items: BoundedVec::from_slice(&[due], 1).expect("one"),
         next: None,
+        next_due: None,
     }
 }
 

@@ -117,6 +117,7 @@ fn with_a_will(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGenera
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
             payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+            properties: Default::default(),
         }),
         ..connect_packet(client_id)
     };

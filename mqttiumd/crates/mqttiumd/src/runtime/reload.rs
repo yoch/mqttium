@@ -690,7 +690,10 @@ impl Runtime<'_> {
             if bound || budget == 0 || !self.revocation_queueable(guard) {
                 continue;
             }
-            self.queue(Input::RevokeSession { guard })?;
+            self.queue(Input::EndAbsentSession {
+                guard,
+                reason: mqttiumd_contract::session::SessionEndReason::PolicyRevoked,
+            })?;
             budget -= 1;
         }
         Ok(())
@@ -725,8 +728,10 @@ impl Runtime<'_> {
     /// and the core no operation of it (from the drain that took one to
     /// the store's answer).
     fn revocation_queueable(&self, guard: SessionGuard) -> bool {
-        !self.lifecycle.holds(&Input::RevokeSession { guard })
-            && !self.lifecycle.closes_session(guard.session)
+        !self.lifecycle.holds(&Input::EndAbsentSession {
+            guard,
+            reason: mqttiumd_contract::session::SessionEndReason::PolicyRevoked,
+        }) && !self.lifecycle.closes_session(guard.session)
             && !self.owner.session_operation_in_flight(guard)
             && self.lifecycle.expiries_waiting() < self.limits.capacities().sessions()
     }

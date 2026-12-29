@@ -6,6 +6,7 @@ use crate::contract::session::{
     SessionAction, SessionChange, SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
     SessionLifecycle,
 };
+use crate::contract::will;
 
 /// Bounded facts about owner-held state; no transport/cache authority is inferred.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -725,6 +726,18 @@ impl Owner {
             | SessionAction::EndWill { .. } => None,
         }
     }
+    /// The session that an open of `client_id` at `now` would resume.
+    #[must_use]
+    pub fn resumed_by(
+        &self,
+        client_id: &SharedBytes,
+        clean_start: bool,
+        now: u64,
+    ) -> Option<SessionId> {
+        let index = *self.session_by_client.get(client_id)?;
+        let known = self.sessions.as_slice().get(index)?;
+        (!known.is_replaced(clean_start, Some(now))).then_some(known.id)
+    }
     /// Whether an open that finds the session `known` ends it, and it has
     /// subscriptions.
     fn replaces_routes(
@@ -913,7 +926,7 @@ impl Owner {
             Input::DetachSession { connection, .. } => {
                 end(connection.session, Some(connection.generation), false)
             }
-            Input::ExpireSession { guard, .. } | Input::RevokeSession { guard } => {
+            Input::ExpireSession { guard, .. } | Input::EndAbsentSession { guard, .. } => {
                 end(guard.session, None, true)
             }
             _ => None,
@@ -1096,7 +1109,7 @@ impl Owner {
                 | Input::EndSession { .. }
                 | Input::DetachSession { .. }
                 | Input::ExpireSession { .. }
-                | Input::RevokeSession { .. }
+                | Input::EndAbsentSession { .. }
         );
         if !is_session_input && !self.lifecycle_enabled {
             return 0;
@@ -1179,6 +1192,9 @@ impl Owner {
                 draft,
             );
         }
+        // A Will may have gone because its session ends by the time the owner
+        // knows: no open that comes behind says that it is earlier.
+        let now = now.map(|now| now.max(self.time()));
         let known = self
             .session_by_client
             .get(client_id)
@@ -1494,13 +1510,16 @@ impl Owner {
         )?;
         Ok(changed(Change::Submit(flight)))
     }
-    /// The end of the detached session `guard` names, whose owner a policy
-    /// reload removed: it ends whatever its expiry, and the store deletes
-    /// its Wills (`SessionEndReason::PolicyRevoked`). Like an expiry it has
-    /// no transport. Nothing when the session is not that detached one.
-    pub(super) fn plan_session_revoke(
+    /// The end of the detached session `guard` names, whatever its expiry: a
+    /// policy reload removed its owner, and the store deletes its Wills
+    /// (`SessionEndReason::PolicyRevoked`); or its client asks for a new one, and
+    /// the Will that waits in this one is to be published first (`Replaced`).
+    /// Like an expiry it has no transport. Nothing when the session is not that
+    /// detached one.
+    pub(super) fn plan_absent_session_end(
         &self,
         guard: SessionGuard,
+        reason: SessionEndReason,
         draft: &mut Draft,
     ) -> Result<super::Change, Stop> {
         let Some(session) = self
@@ -1526,10 +1545,7 @@ impl Owner {
             draft,
         )?;
         let flight = self.session_flight(
-            SessionAction::Close {
-                guard,
-                reason: SessionEndReason::PolicyRevoked,
-            },
+            SessionAction::Close { guard, reason },
             session.client_id.clone(),
             ConnectionGeneration::new(0),
             draft,
@@ -2216,14 +2232,30 @@ impl Owner {
                 let armed = ended
                     .and_then(|session| self.session_by_id.get(&session))
                     .and_then(|&index| self.sessions.as_slice().get(index))
-                    .is_some_and(|session| session.will_armed);
+                    .and_then(|session| session.will_delay);
                 let cancelled = matches!(
                     flight.command.action,
                     SessionAction::EndWill { publish: false, .. }
                 );
-                let left = armed && !cancelled;
-                self.wills.due |= left;
-                self.wills.rescan |= left;
+                let due = match flight.command.action {
+                    SessionAction::EndWill {
+                        expiry,
+                        observed_at,
+                        ..
+                    } => {
+                        self.wills.lost_at = self.wills.lost_at.max(observed_at);
+                        armed.map(|delay| will::due(delay, observed_at, expiry))
+                    }
+                    // It ends for want of the Will that waits in it.
+                    SessionAction::Close {
+                        reason: SessionEndReason::Replaced,
+                        ..
+                    } => Some(will::AT_ONCE),
+                    _ => armed.map(|_| will::AT_ONCE),
+                };
+                if let Some(at) = due.filter(|_| !cancelled) {
+                    self.wills.comes_due(at, self.time());
+                }
                 // A session that goes returns its routes and its stored
                 // deliveries, and a Will that is cancelled its room: one put
                 // off for want of them may go now.
@@ -2238,7 +2270,7 @@ impl Owner {
                 if goes {
                     self.will_routes_removed();
                 }
-                if goes || armed && cancelled {
+                if goes || armed.is_some() && cancelled {
                     self.will_stored_released();
                 }
                 match change {
@@ -2284,10 +2316,12 @@ impl Owner {
                                 flight.command.action,
                                 SessionAction::OpenWillAt { .. }
                             ),
-                            will_armed: matches!(
-                                flight.command.action,
-                                SessionAction::OpenWillAt { will: Some(_), .. }
-                            ),
+                            will_delay: match &flight.command.action {
+                                SessionAction::OpenWillAt {
+                                    will: Some(will), ..
+                                } => Some(will.properties.delay),
+                                _ => None,
+                            },
                             acks: Default::default(),
                         };
                         let bound = value.connection.is_some();
@@ -2321,7 +2355,7 @@ impl Owner {
                         let held = &mut self.sessions.as_mut_slice()[index];
                         held.expiry = expiry;
                         held.detached = Some(alloc::boxed::Box::new(detached));
-                        held.will_armed = false;
+                        held.will_delay = None;
                     }
                     SessionChange::Closed {
                         session,
@@ -3874,7 +3908,16 @@ mod tests {
             opened_by: Some(opened_by),
         };
         // Bound to its connection: nothing.
-        assert!(apply(&mut owner, Input::RevokeSession { guard }).is_empty());
+        assert!(
+            apply(
+                &mut owner,
+                Input::EndAbsentSession {
+                    guard,
+                    reason: SessionEndReason::PolicyRevoked
+                }
+            )
+            .is_empty()
+        );
         assert!(owner.lifecycle.is_empty(), "revoked_a_live_session");
         detach_at(&mut owner, 1, opened_by, SessionExpiry::Never, 0);
         // Another incarnation: nothing.
@@ -3882,9 +3925,24 @@ mod tests {
             session: SessionId::new(1),
             opened_by: None,
         };
-        assert!(apply(&mut owner, Input::RevokeSession { guard: stale }).is_empty());
+        assert!(
+            apply(
+                &mut owner,
+                Input::EndAbsentSession {
+                    guard: stale,
+                    reason: SessionEndReason::PolicyRevoked
+                }
+            )
+            .is_empty()
+        );
         assert!(owner.lifecycle.is_empty(), "revoked_another_incarnation");
-        apply(&mut owner, Input::RevokeSession { guard });
+        apply(
+            &mut owner,
+            Input::EndAbsentSession {
+                guard,
+                reason: SessionEndReason::PolicyRevoked,
+            },
+        );
         let flight = owner.lifecycle.first().expect("a revocation flight");
         assert_eq!(
             flight.command.action,
@@ -3948,7 +4006,13 @@ mod tests {
                 !owner.session_operation_in_flight(guard),
                 "before the revocation"
             );
-            apply(&mut owner, Input::RevokeSession { guard });
+            apply(
+                &mut owner,
+                Input::EndAbsentSession {
+                    guard,
+                    reason: SessionEndReason::PolicyRevoked,
+                },
+            );
             assert!(owner.session_operation_in_flight(guard), "submitted");
             answer(&mut owner, outcome);
             assert_eq!(owner.sessions.is_empty(), !held, "{label}");

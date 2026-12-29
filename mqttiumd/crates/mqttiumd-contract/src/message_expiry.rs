@@ -16,7 +16,7 @@ pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// An instant of the broker's time, supplied by the clock adapter: the same
 /// nanoseconds as the deadlines of the sessions, never a reading of a clock of
 /// the machine.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct MessageTime {
     pub logical: u64,
 }
