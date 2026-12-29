@@ -650,11 +650,8 @@ impl Owner {
         session: SessionId,
         topic: &SharedBytes,
     ) -> Vec<OperationId> {
-        let Some(slots) = self.slots.of(session) else {
-            return Vec::new();
-        };
-        let mut ahead: Vec<_> = (slots.iter())
-            .filter_map(|index| match &self.slots[index].state {
+        let mut ahead: Vec<_> = (self.slots.of_session(session))
+            .filter_map(|(_, slot)| match &slot.state {
                 SlotState::AdmissionPending(command, on) if on == topic => Some(command.operation),
                 _ => None,
             })

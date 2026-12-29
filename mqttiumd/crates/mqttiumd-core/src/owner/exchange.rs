@@ -237,6 +237,15 @@ impl Slot {
         )
     }
 
+    /// Whether the client owes its PUBREL: it may hold the PUBREC, even if a
+    /// copy of it waits for its turn.
+    pub(super) const fn awaits_release(&self) -> bool {
+        matches!(
+            self.state,
+            SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. }
+        )
+    }
+
     /// Whether the Packet Identifier leads to this exchange (`slot_by_key`). It
     /// is free again once its PUBACK is on its way.
     pub(super) const fn holds_identifier(&self) -> bool {
@@ -440,8 +449,13 @@ impl Exchanges {
 
     /// Those of `session`, in no order.
     #[inline]
-    pub(super) fn of(&self, session: SessionId) -> Option<&UnorderedIndexSet> {
-        self.slots_by_session.get(&session).map(|own| &own.rows)
+    pub(super) fn of_session(
+        &self,
+        session: SessionId,
+    ) -> impl Iterator<Item = (usize, &Slot)> + '_ {
+        (self.slots_by_session.get(&session).into_iter())
+            .flat_map(|own| &own.rows)
+            .map(|index| (index, &self.rows[index]))
     }
 
     /// Those of `session`, if the loss of its connection ends the answer of one
@@ -469,9 +483,92 @@ impl Exchanges {
         self.unanswered_admissions > 0
     }
 
+    /// What `order` asks of the exchanges of `session`, and how many they are.
+    fn answer_rows(
+        &self,
+        session: SessionId,
+    ) -> Option<(usize, impl Iterator<Item = order::Row> + '_)> {
+        let own = self.slots_by_session.get(&session)?;
+        let row = |index| {
+            let slot: &Slot = &self.rows[index];
+            (index, slot.unanswered(), slot.place_origin)
+        };
+        Some((own.rows.len(), own.rows.iter().map(row)))
+    }
+
+    /// Whether an answer at `order` on the connection of `session`, `current`,
+    /// would overtake: another exchange of the session whose PUBLISH came
+    /// earlier on that connection has no answer yet. `seen` replaces what the
+    /// row says of the one exchange the transition being planned changes.
+    pub(super) fn preceded(
+        &self,
+        session: SessionId,
+        order: u64,
+        seen: Option<Seen>,
+        current: impl FnOnce() -> Option<ConnectionGeneration>,
+    ) -> bool {
+        order::preceded(
+            self.unanswered,
+            order,
+            seen.map(|seen| (seen.slot, seen.order)),
+            || self.answer_rows(session),
+            current,
+        )
+    }
+
+    /// `preceded`, for an answer that no exchange owes.
+    pub(super) fn owes_answer_before(
+        &self,
+        session: SessionId,
+        order: u64,
+        current: impl FnOnce() -> Option<ConnectionGeneration>,
+    ) -> bool {
+        // The slot of no exchange: every row counts as it is.
+        let none = Seen {
+            slot: usize::MAX,
+            order: None,
+            serial: None,
+        };
+        self.unanswered > 0 && self.preceded(session, order, Some(none), current)
+    }
+
+    /// Whether the answer of `slot` must wait its turn on `current`, the
+    /// connection of its session.
+    pub(super) fn must_wait(
+        &self,
+        slot: &Slot,
+        current: impl FnOnce() -> Option<ConnectionGeneration>,
+    ) -> bool {
+        order::must_wait(
+            self.unanswered,
+            slot.unanswered(),
+            slot.place_origin,
+            || self.answer_rows(slot.session),
+            current,
+        )
+    }
+
+    /// The finished `operation`, if an exchange keeps it: its admission, or its
+    /// refused release.
+    pub(super) fn finished(&self, operation: OperationId) -> Option<&Finished> {
+        (self.values().filter_map(|slot| slot.admission.as_ref()))
+            .chain(self.retries().map(|(_, refused)| refused))
+            .find(|finished| finished.operation == operation)
+    }
+
+    /// The release that a wake submits, with its refusal if the store refused
+    /// it: one of those first, if there is room for its receipt (`control`),
+    /// then one that was only requested, in turn.
+    pub(super) fn release_due(&self, control: bool) -> Option<(usize, Option<&Finished>)> {
+        let refused = control.then(|| self.retries().next()).flatten();
+        refused
+            .map(|(index, refused)| (index, Some(refused)))
+            .or_else(|| self.next_requested().map(|index| (index, None)))
+    }
+
     /// Those whose release was refused and waits for its next issue, with that
     /// refusal.
-    pub(super) fn retries(&self) -> impl Iterator<Item = (usize, &Finished)> + '_ {
+    fn retries(&self) -> impl Iterator<Item = (usize, &Finished)> + '_ {
         self.release_retry_slots
             .iter()
             .filter_map(|&index| match &self.rows[index].state {
@@ -488,7 +585,7 @@ impl Exchanges {
 
     /// The requested release a wake serves: the first from the slot after
     /// the last one served, in turn, so that each is served within one round.
-    pub(super) fn next_requested(&self) -> Option<usize> {
+    fn next_requested(&self) -> Option<usize> {
         self.release_requested_slots
             .range(self.release_cursor..)
             .next()
@@ -676,7 +773,8 @@ impl Exchanges {
     /// `session` has ended, or ends: its set of exchanges goes with the last of
     /// them.
     pub(super) fn forget_if_none(&mut self, session: SessionId) {
-        if self.of(session).is_some_and(UnorderedIndexSet::is_empty) {
+        let own = self.slots_by_session.get(&session);
+        if own.is_some_and(|own| own.rows.is_empty()) {
             self.slots_by_session.remove(&session);
         }
     }

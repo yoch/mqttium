@@ -970,23 +970,7 @@ impl Owner {
     /// held): an answer made now would overtake it. Unlike
     /// [`Owner::preceded`], the asker holds no exchange of its own.
     pub(super) fn answer_owed_before(&self, session: SessionId, order: u64) -> bool {
-        if self.slots.unanswered() == 0 {
-            return false;
-        }
-        let (Some(indices), Some(generation)) =
-            (self.slots.of(session), self.connection_of(session))
-        else {
-            return false;
-        };
-        indices.iter().any(|index| {
-            let slot = &self.slots[index];
-            matches!(
-                slot.state,
-                SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
-            ) && slot
-                .place_origin
-                .is_some_and(|(origin, earlier)| origin == generation && earlier < order)
-        })
+        (self.slots).owes_answer_before(session, order, || self.connection_of(session))
     }
 
     /// Installs the access policy: the coordinator calls it at start-up and

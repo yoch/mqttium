@@ -2447,11 +2447,9 @@ impl Owner {
             let _ = self.remove_session_at(index)?;
         }
         self.remove_routes_of(session);
-        let mut slot_indices: alloc::vec::Vec<usize> = self
-            .slots
-            .of(session)
-            .map(|set| set.iter().collect())
-            .unwrap_or_default();
+        let mut slot_indices: alloc::vec::Vec<usize> = (self.slots.of_session(session))
+            .map(|(index, _)| index)
+            .collect();
         // The index is unordered; slots are freed in index order, which
         // decides the slots later exchanges take and the order of the
         // finished ring (review D1).

@@ -2375,13 +2375,11 @@ impl Owner {
     /// published. Its command names the session.
     fn messages_unanswered(&self, session: SessionId) -> bool {
         self.pubsub.retained.any_unanswered_of(session)
-            || self.slots.of(session).is_some_and(|slots| {
-                slots.iter().any(|index| {
-                    matches!(
-                        &self.slots[index].state,
-                        SlotState::AdmissionPending(in_flight, _) if !in_flight.store_answered
-                    )
-                })
+            || self.slots.of_session(session).any(|(_, slot)| {
+                matches!(
+                    &slot.state,
+                    SlotState::AdmissionPending(in_flight, _) if !in_flight.store_answered
+                )
             })
     }
 
@@ -2471,12 +2469,7 @@ impl Owner {
     pub fn awaits_release(&self, session: SessionId, packet_id: InboundPacketId) -> bool {
         self.slot_of(session, packet_id)
             .and_then(|slot| self.slots.get(slot))
-            .is_some_and(|slot| {
-                matches!(
-                    slot.state,
-                    SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. }
-                )
-            })
+            .is_some_and(Slot::awaits_release)
     }
 
     /// Whether a release of an exchange of `session` is unresolved: its
@@ -2490,16 +2483,7 @@ impl Owner {
     /// (`ended_release_kept_until`).
     #[must_use]
     pub fn releases_unresolved(&self, session: SessionId) -> bool {
-        self.slots.of(session).is_some_and(|indices| {
-            indices.iter().any(|index| {
-                matches!(
-                    self.slots[index].state,
-                    SlotState::ReleaseRequested
-                        | SlotState::ReleasePending(_)
-                        | SlotState::ReleaseRetry(_)
-                )
-            })
-        })
+        self.slots.of_session(session).any(|(_, slot)| slot.ends())
     }
 
     /// Whether `token` is the deadline of a release that is kept and whose
@@ -4148,22 +4132,14 @@ impl Owner {
         // exchanges the publication waits for it. When every one awaits a
         // PUBREL a wait would be the client's to end: its connection is
         // closed.
-        if qos == Qos::ExactlyOnce
-            && let Some(held) = self.slots.of(source.id)
-        {
+        if qos == Qos::ExactlyOnce {
             let exchanges = || {
-                held.iter()
-                    .map(|index| &self.slots[index])
+                (self.slots.of_session(source.id))
+                    .map(|(_, slot)| slot)
                     .filter(|slot| slot.qos == Qos::ExactlyOnce)
             };
             if exchanges().count() >= self.session_qos2_exchanges {
-                let owed = |slot: &Slot| {
-                    matches!(
-                        slot.state,
-                        SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. }
-                    )
-                };
-                if exchanges().all(owed) {
+                if exchanges().all(Slot::awaits_release) {
                     return never(draft);
                 }
                 return Err(lacking(Resource::ExchangeSlots, 1));
@@ -4693,10 +4669,8 @@ impl Owner {
         if self.release_continuation.is_some() {
             return Ok(None);
         }
-        let fenced = self.receipts.enabled
-            && self.receipts.control_available()
-            && (self.slots.retries().next().is_some() || self.has_control_work());
-        if !fenced && self.slots.requested() == 0 {
+        let control = self.receipts.enabled && self.receipts.control_available();
+        if self.slots.release_due(control).is_none() && !(control && self.has_control_work()) {
             return Ok(None);
         }
         let continuation = draw(
@@ -4714,14 +4688,13 @@ impl Owner {
     ) -> Result<Change, Stop> {
         if self.release_continuation == Some(continuation) {
             let control = self.receipts.control_available();
-            if control && let Some((slot, refused)) = self.slots.retries().next() {
-                return self.plan_release(slot, Some(refused.clone()), draft);
-            }
             // A requested release is submitted as a PUBREL with room would
             // have been. Refused, this wake waits for what it lacks.
-            if let Some(slot) = self.slots.next_requested() {
-                let change = self.plan_release(slot, None, draft)?;
-                self.plan_held_release(self.slots[slot].session, None, draft)?;
+            if let Some((slot, refused)) = self.slots.release_due(control) {
+                let change = self.plan_release(slot, refused.cloned(), draft)?;
+                if refused.is_none() {
+                    self.plan_held_release(self.slots[slot].session, None, draft)?;
+                }
                 return Ok(change);
             }
             // Another control may have used the available room since the
@@ -4787,44 +4760,15 @@ impl Owner {
         order::place(self.connection_of(slot.session)?, slot.place_origin)
     }
 
-    fn answer_rows(
-        &self,
-        session: SessionId,
-    ) -> Option<(usize, impl Iterator<Item = order::Row> + '_)> {
-        let indices = self.slots.of(session)?;
-        Some((
-            indices.len(),
-            indices.iter().map(|index| {
-                let slot = &self.slots[index];
-                (index, slot.unanswered(), slot.place_origin)
-            }),
-        ))
-    }
-
     /// Whether an answer at `order` on the connection of `session` would
-    /// overtake: another exchange of the session whose PUBLISH came
-    /// earlier on that connection has no answer yet, its admission pending
-    /// or its own answer held. `seen` replaces what the state says of the
-    /// one slot the transition being planned changes.
+    /// overtake (`Exchanges::preceded`).
     fn preceded(&self, session: SessionId, order: u64, seen: Option<Seen>) -> bool {
-        order::preceded(
-            self.slots.unanswered(),
-            order,
-            seen.map(|s| (s.slot, s.order)),
-            || self.answer_rows(session),
-            || self.connection_of(session),
-        )
+        (self.slots).preceded(session, order, seen, || self.connection_of(session))
     }
 
     /// Whether the answer of `slot` must wait its turn.
     fn must_wait(&self, slot: &Slot) -> bool {
-        order::must_wait(
-            self.slots.unanswered(),
-            slot.unanswered(),
-            slot.place_origin,
-            || self.answer_rows(slot.session),
-            || self.connection_of(slot.session),
-        )
+        (self.slots).must_wait(slot, || self.connection_of(slot.session))
     }
 
     /// Makes the oldest held answer of `session` eligible when nothing
@@ -4851,23 +4795,16 @@ impl Owner {
         let Some(generation) = self.connection_of(session) else {
             return Ok(());
         };
-        let Some(indices) = self.slots.of(session) else {
-            return Ok(());
-        };
         let place = |index: usize, slot: &Slot| match seen {
             Some(seen) if seen.slot == index => seen.order,
             _ => self.place(slot),
         };
-        let oldest = indices
-            .iter()
+        let oldest = (self.slots.of_session(session))
             // A slot the transition answers itself holds nothing to release.
-            .filter(|index| !seen.is_some_and(|seen| seen.slot == *index && seen.order.is_none()))
-            .filter_map(|index| {
-                let slot = &self.slots[index];
-                match slot.state {
-                    SlotState::AnswerHeld { frame, .. } => Some((place(index, slot), index, frame)),
-                    _ => None,
-                }
+            .filter(|(index, _)| !seen.is_some_and(|s| s.slot == *index && s.order.is_none()))
+            .filter_map(|(index, slot)| match slot.state {
+                SlotState::AnswerHeld { frame, .. } => Some((place(index, slot), index, frame)),
+                _ => None,
             })
             .min_by_key(|(order, index, _)| (*order, *index));
         let Some((order, index, frame)) = oldest else {
@@ -5239,13 +5176,7 @@ impl Owner {
             of_a_delivery = self.pubsub.known(operation);
             known = of_a_delivery.as_ref();
         }
-        let known = known.or_else(|| {
-            self.slots
-                .values()
-                .filter_map(|slot| slot.admission.as_ref())
-                .chain(self.slots.retries().map(|(_, refused)| refused))
-                .find(|finished| finished.operation == operation)
-        });
+        let known = known.or_else(|| self.slots.finished(operation));
         let Some(known) = known else {
             return Ok(Change::Nothing);
         };
