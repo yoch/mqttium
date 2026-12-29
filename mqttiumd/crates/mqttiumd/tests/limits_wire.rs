@@ -2966,16 +2966,14 @@ fn every_subscriber_of_one_filter_gets_the_message() {
 #[test]
 fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
     const MESSAGES: usize = 12;
-    // The receivers, and the clients that connect. The faster the store, the more
-    // receivers: a message has to take longer than the threads of this test are
-    // late, and nothing but the count of them says how long an answer took. In
-    // memory the others have the broker after a message for as long as it took: few
-    // clients connect, for what they send has to fit in that time.
-    const STORES: [(&str, usize, usize); 3] = [
-        ("durable", 1_500, 20),
-        ("log", 2_500, 20),
-        ("volatile", 4_000, 8),
-    ];
+    // Nearly as many as a broker keeps sessions by default: a message has to take
+    // longer than the threads of this test are late, and nothing but the count of
+    // these messages says how long an answer took.
+    const RECEIVERS: usize = 4_000;
+    // The clients that connect. In memory the others have the broker after a
+    // message for as long as it took: few clients connect, for what they send has
+    // to fit in that time.
+    const STORES: [(&str, usize); 3] = [("durable", 20), ("log", 20), ("volatile", 8)];
     /// The others end when the messages do, a failure included.
     struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
     impl Drop for Ends<'_> {
@@ -2983,18 +2981,18 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
             self.0.store(true, Ordering::Release);
         }
     }
-    for (mode, receivers, arriving) in STORES {
+    for (mode, arriving) in STORES {
         let start = Instant::now();
         // Nobody reads the messages: the limit lets all of them wait.
-        let room = 4 * receivers * MESSAGES;
+        let room = 4 * RECEIVERS * MESSAGES;
         // A machine with much other work takes seconds for one of these messages.
         let lines = format!("mqttiumd_max_stored_messages {room}\nmqttiumd_connect_timeout 60\n");
         let connections = CONNECTIONS.to_string();
         let options = ["--storage-mode", mode, "--max-connections", &connections];
         let broker = Broker::configured(&lines, &options);
-        matching_sessions(&broker, "flow", receivers - 1, "flow/#", "flow/+");
+        matching_sessions(&broker, "flow", RECEIVERS - 1, "flow/#", "flow/+");
         matching_sessions(&broker, "few", 1, "few/#", "few/+");
-        elapsed(start, &format!("{receivers} receivers"));
+        elapsed(start, &format!("{RECEIVERS} receivers"));
         // How many messages without an answer; `None` for the Wills.
         for window in [Some(8), Some(1), None] {
             let wills = if window.is_none() { MESSAGES } else { 0 };
