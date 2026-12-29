@@ -3918,6 +3918,7 @@ ready_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="ready", detai
  'sqlite_schema': 15,
  'storage_mode': 'volatile',
  'subscription_identifiers': False,
+ 'topic_alias_maximum': [10],
  'wildcard_subscriptions': True,
  'will': True,
  'will_delay_interval': 0,
