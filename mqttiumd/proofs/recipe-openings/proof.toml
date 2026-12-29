@@ -1,0 +1,153 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/session.rs"
+# No `unsafe` in the contract nor in the proofs: its checks have nothing to find.
+kani_flags = ["--no-memory-safety-checks", "--no-assertion-reach-checks"]
+harnesses = [
+    "an_opening_has_one_tag",
+    "no_owner_is_canonical",
+    "opening_is_canonical",
+    "opening_round_trips",
+    "opening_with_an_expiry_is_canonical",
+    "owner_is_canonical",
+    "owner_round_trips",
+    "tag_5_with_a_will_is_canonical",
+    "tag_7_is_canonical",
+    "tag_8_with_a_will_is_canonical",
+    "will_is_canonical",
+    "will_round_trips",
+    "will_times_are_canonical",
+]
+
+# The instant of an opening is written the wrong way round.
+[[mutants]]
+name = "opening-little-endian"
+harnesses = ["opening_is_canonical", "opening_with_an_expiry_is_canonical"]
+find = '''
+    out.extend_from_slice(client_id.as_slice());
+    out.extend_from_slice(&now.to_be_bytes());
+'''
+replace = '''
+    out.extend_from_slice(client_id.as_slice());
+    out.extend_from_slice(&now.to_le_bytes());
+'''
+fails = ["an opening is written again to the same bytes"]
+
+# An owner is written as if there were none.
+[[mutants]]
+name = "owner-is-not-said"
+harnesses = ["owner_is_canonical"]
+find = '''
+    out.push(u8::from(owner.is_some()));
+'''
+replace = '''
+    out.push(0);
+'''
+fails = ["an owner is written again to the same bytes"]
+
+# An owner is always announced.
+[[mutants]]
+name = "owner-is-always-said"
+harnesses = ["no_owner_is_canonical"]
+find = '''
+    out.push(u8::from(owner.is_some()));
+'''
+replace = '''
+    out.push(1);
+'''
+fails = ["no owner is written as one byte"]
+
+# A Will is written as if there were none.
+[[mutants]]
+name = "will-is-not-said"
+harnesses = ["tag_5_with_a_will_is_canonical", "tag_7_is_canonical"]
+find = '''
+    out.push(u8::from(will.is_some()));
+'''
+replace = '''
+    out.push(0);
+'''
+fails = ["a Will is written again to the same bytes"]
+
+# A Will at QoS 2 is written at QoS 1.
+[[mutants]]
+name = "will-loses-its-qos"
+harnesses = ["tag_8_with_a_will_is_canonical"]
+find = '''
+            out.push(spec.qos.to_wire());
+'''
+replace = '''
+            out.push(spec.qos.to_wire().min(1));
+'''
+fails = ["a Will is written again to the same bytes"]
+
+# A Will without properties is read under the tag of those that have some.
+[[mutants]]
+name = "two-tags-for-one-will"
+harnesses = ["an_opening_has_one_tag"]
+find = '''
+    if tag == 9 && will'''
+replace = '''
+    if tag == 10 && will'''
+fails = ["an opening has one tag"]
+
+# The length of the payload of a Will is written the wrong way round.
+[[mutants]]
+name = "will-payload-little-endian"
+source = "crates/mqttiumd-contract/src/will.rs"
+harnesses = ["will_is_canonical"]
+find = '''
+        out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
+'''
+replace = '''
+        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
+'''
+fails = ["a Will is written again to the same bytes"]
+
+# An expiry that is said not to be there is read and lost.
+[[mutants]]
+name = "will-expiry-of-two-forms"
+source = "crates/mqttiumd-contract/src/will.rs"
+harnesses = ["will_times_are_canonical"]
+find = '''
+        if !expires && expiry != 0 {
+'''
+replace = '''
+        if !expires && expiry == 1 {
+'''
+fails = ["the times are written again to the same bytes"]
+
+# The instants are read the wrong way round.
+[[mutants]]
+name = "opening-reads-little-endian"
+harnesses = ["opening_round_trips"]
+find = '''
+    Ok(u64::from_be_bytes(
+'''
+replace = '''
+    Ok(u64::from_le_bytes(
+'''
+fails = ["an opening is read back whole"]
+
+# The last byte of an owner is lost.
+[[mutants]]
+name = "owner-loses-a-byte"
+harnesses = ["owner_round_trips"]
+find = '''
+            SharedBytes::copy_from(take(bytes, n)?, MAX_SESSION_OWNER_BYTES)
+'''
+replace = '''
+            SharedBytes::copy_from(&take(bytes, n)?[1..], MAX_SESSION_OWNER_BYTES)
+'''
+fails = ["an owner is read back whole"]
+
+# The QoS of a Will is read and lost.
+[[mutants]]
+name = "will-reads-another-qos"
+harnesses = ["will_round_trips"]
+find = '''
+        value.qos = qos;
+'''
+replace = '''
+'''
+fails = ["a Will is read back"]
