@@ -6,33 +6,33 @@
 //! 3.1.1 and MQTT 5.0 wire readers, compiled without the `mutants` feature.
 //!
 //! Harnesses:
-//! 1. `encode_connack_and_wire_size_exact`: `encode_connack`,
-//!    `connack_wire_size`, and `announcing` across both V3.1.1 and V5.0 with
-//!    symbolic `session_present`, optional `session_expiry`,
-//!    `server_keep_alive`, and `assigned_client_id`.
-//! 2. `encode_connack_varint_boundaries_exact`: `encode_connack`,
-//!    `connack_wire_size`, and `announcing` across the MQTT 5.0 1-byte to
-//!    2-byte Remaining Length (`127 -> 128`) and Property Length (`127 -> 128`)
-//!    varint transitions (`assigned_client_id` lengths `102, 103, 105, 106`).
-//! 3. `encode_control_acks_and_pingresp_exact`: `encode_frame_bytes` and
-//!    `encode_for` for `PUBACK`, `PUBREC`, `PUBREL`, `PUBCOMP`, and `PINGRESP`
-//!    across both V3.1.1 and V5.0, arbitrary `packet_id`, and all
-//!    `PubackReason` / `AckReason` variants.
-//! 4a. `encode_filter_ack_short_exact`: `encode_filter_ack` and
-//!     `filter_ack_codes` for V3.1.1 and V5.0 SUBACK/UNSUBACK on arbitrary
-//!     `1..=4`-byte code slices.
-//! 4b. `encode_filter_ack_varint_boundary_exact`: `encode_filter_ack` across
-//!     the MQTT 3.1.1 and MQTT 5.0 1-byte to 2-byte Remaining Length boundary
-//!     (`124..=126` codes).
-//! 5. `encode_frame_bytes_suback_unsuback_exact`: `encode_frame_bytes` and
-//!    `encode_for` for `OutboundFrame::Suback` and `OutboundFrame::Unsuback`
-//!    in both V3.1.1 and V5.0 on `0..=3` arbitrary reason codes.
-//! 6. `disconnect_and_refusals_exact`: `disconnect_reason`, `refusal`,
-//!    `refusal_for`, and `session_refusal_for` exhaustively over all 256
-//!    `reason: u8` values, both versions, and `before_connack: bool`.
-//! 7. `acknowledgement_decode_and_roundtrip_exact`: `acknowledgement` on
-//!    both versions, all 256 `first: u8` values, and arbitrary `0..=4`-byte
-//!    bodies, plus round-trip from `encode_frame_bytes` PUBACK/PUBREC/PUBCOMP.
+//! - 1: `encode_connack_and_wire_size_exact`: `encode_connack`,
+//!   `connack_wire_size`, and `announcing` across both V3.1.1 and V5.0 with
+//!   symbolic `session_present`, optional `session_expiry`,
+//!   `server_keep_alive`, and `assigned_client_id`.
+//! - 2: `encode_connack_varint_boundaries_exact`: `encode_connack`,
+//!   `connack_wire_size`, and `announcing` across the MQTT 5.0 1-byte to
+//!   2-byte Remaining Length (`127 -> 128`) and Property Length (`127 -> 128`)
+//!   varint transitions (`assigned_client_id` lengths `102, 103, 105, 106`).
+//! - 3: `encode_control_acks_and_pingresp_exact`: `encode_frame_bytes` and
+//!   `encode_for` for `PUBACK`, `PUBREC`, `PUBREL`, `PUBCOMP`, and `PINGRESP`
+//!   across both V3.1.1 and V5.0, arbitrary `packet_id`, and all
+//!   `PubackReason` / `AckReason` variants.
+//! - 4a: `encode_filter_ack_short_exact`: `encode_filter_ack` and
+//!   `filter_ack_codes` for V3.1.1 and V5.0 SUBACK/UNSUBACK on arbitrary
+//!   `1..=4`-byte code slices.
+//! - 4b: `encode_filter_ack_varint_boundary_exact`: `encode_filter_ack` across
+//!   the MQTT 3.1.1 and MQTT 5.0 1-byte to 2-byte Remaining Length boundary
+//!   (`124..=126` codes).
+//! - 5: `encode_frame_bytes_suback_unsuback_exact`: `encode_frame_bytes` and
+//!   `encode_for` for `OutboundFrame::Suback` and `OutboundFrame::Unsuback`
+//!   in both V3.1.1 and V5.0 on `0..=3` arbitrary reason codes.
+//! - 6: `disconnect_and_refusals_exact`: `disconnect_reason`, `refusal`,
+//!   `refusal_for`, and `session_refusal_for` exhaustively over all 256
+//!   `reason: u8` values, both versions, and `before_connack: bool`.
+//! - 7: `acknowledgement_decode_and_roundtrip_exact`: `acknowledgement` on
+//!   both versions, all 256 `first: u8` values, and arbitrary `0..=4`-byte
+//!   bodies, plus round-trip from `encode_frame_bytes` PUBACK/PUBREC/PUBCOMP.
 
 #[cfg(kani)]
 mod harnesses {
