@@ -1342,10 +1342,10 @@
       },
       "excludes": "Excludes replaying a previous session\u2019s unacknowledged delivery or forwarding through its old subscription after the same ClientId connects with CleanSession 1.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "cea5b627c906a9a208335c46b103967177a4f303c571c112d20ac114fb6b352f",
-        "mutant": "4aebf9f73791bf7b42fff0ef45e866348e21146e24b0b7374eac0ad97fffcebd"
+        "mutant": "c0c0f827ec8f1b21bd3c34f580ca2be45ab215905515e1ecd4e96141ae61bc1f"
       }
     },
     {
@@ -1370,10 +1370,10 @@
       },
       "excludes": "Excludes reusing a clean session\u2019s subscription or unacknowledged delivery when the same ClientId reconnects after that session\u2019s connection ends.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "1302fbb487374462b59b259fb92bbea16360327d171908b70c4b5e2c0da3c231",
-        "mutant": "95ae831dd729a0212dc638c13b39668ca9d1c451cc820a04b74a2936744deb47"
+        "mutant": "71a790e5ecfd5a99d5006491532069ab14ccf1b4f09754d9b19a6f24c5c0e869"
       }
     },
     {
@@ -1398,10 +1398,10 @@
       },
       "excludes": "Excludes ignoring CleanSession 1 and continuing the named client\u2019s previous subscription or outstanding QoS 1 delivery.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "1b9c38c773ea96b4081b3ce75dd61d974a5e09fd7abb2d1ad29ac4cb75d98136",
-        "mutant": "35cd7228fae7560c5b15e7391e7e3dbfbba00b3437eb75a71a5b27917890e70a"
+        "mutant": "83ed6ffe644d3f450aa956f71ff4541dfdfe87fdb3c1a657bd648ab7046fae7a"
       }
     },
     {
@@ -1426,10 +1426,10 @@
       },
       "excludes": "Excludes losing a persistent session\u2019s subscription or unacknowledged QoS 1 delivery across disconnection and broker restart.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "ca54d3903350fd5a767bc752035fc32c559db58565dc3bd87bb5ff7aeebe28f0",
-        "mutant": "af8bba7dfa3222b7adbc143d3676e87fcf55f7842044b6460362a43c5ae4d536"
+        "mutant": "aef03318b6b8d3d5f824e4edfe0f901a2d982b799180174f679596a7b79fbef1"
       }
     },
     {
@@ -1454,10 +1454,10 @@
       },
       "excludes": "Excludes reporting an existing session for a new ClientId merely because it shares its first seven bytes with a ClientId that has stored state.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "49709f9f6e501eb18e71ce3346502954dd54de85d58a476113a8b7e7053088c0",
-        "mutant": "e8cfde91343ba7383e270d2a9b6d6cd3df04bfaff648f09ae59e01a5deb2548a"
+        "mutant": "8601cf4e44d6dad781f748f6c5350787cc890484784084a0b1c337e93130be09"
       }
     },
     {
@@ -1632,10 +1632,10 @@
       },
       "excludes": "Excludes accepting a CONNECT with a trailing byte after its last field or leaving that connection open.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "35c22806eea3d0874bee217027e33e21fb57e163ba3fedc5275ee8e9f842b20b",
-        "mutant": "4c8dc63374485e04ab82f4dc4a933f0a0d98ef5176580486c97273501b59701d"
+        "mutant": "8ea1bba6956d08b926020403e0e736a5a0d894b212e8437cc626389b8a5f57a7"
       }
     },
     {
@@ -1659,10 +1659,10 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "6214a21627f8393e4751cee233ed99dbea17a3078d0eaf93ab6e9aca49d7b053",
-        "mutant": "962a88a3e735488aca6d1a172d84e49f6239fb6a2b4951ff04836a42fdeaee17"
+        "mutant": "9c3bf7069d7ecf35c5a1fc604b9fc4c80b1b0452960bb01109759a7c3b2ca29f"
       },
       "excludes": "Excludes accepting a Will-Flag CONNECT that ends before any required Will field or omits only the Will Properties length byte, while accepting a present zero-length Will Payload."
     },
@@ -1716,10 +1716,10 @@
       },
       "excludes": "Excludes a broker that, on a listener serving zero-byte ClientIds with CleanSession 1, answers a zero-byte ClientId with CleanSession 0 otherwise than by return code 2 followed by closing the connection.",
       "reviewed": {
-        "by": "independent review, limits as settings, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "38371451d3c6c2a75126dd6406ef7bc32ae89437631633f3eeb5507cf8a2b7a2",
-        "mutant": "a31252d2e34130f0aa3c776f580081c4440de53da5bb9ef1e0ccc59e819d312f"
+        "mutant": "4594ee849c87d472d2a7800ee8cfe85f977287bd365597ebbf5f2ed716236ebd"
       }
     },
     {
@@ -1802,10 +1802,10 @@
       },
       "excludes": "Excludes rejecting a 1,025-byte ClientId without sending CONNACK 0x02 followed by connection closure.",
       "reviewed": {
-        "by": "independent review, limits as settings, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "74ff1377736fd8fb109c1ac389a6380a011e0c17391b2aa00d6f4a1fda72f35c",
-        "mutant": "92ef369caf1ad7d1a0419ea623cceee5124bdbdfb14f7631778c7d17fbbd9a49"
+        "mutant": "8151be835fcd00ded1deee7e26198f4819cf1cde9f6aae2a5860c35a70defefe"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -1899,10 +1899,10 @@
       },
       "excludes": "Excludes refusing valid alphanumeric MQTT 3.1.1 ClientIds at the permitted length boundaries of 1 and 23 bytes.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "7f05fcac902c784401deb6306f9a0eed3094f0d30c89ee6e1d97ef7eb3ec690f",
-        "mutant": "360de95e944cf9ae8c447d493f1331da93abdca1daec9e29285c10bfc4ce40e9"
+        "mutant": "930f2b0a53cb68927e34ae40166d7d5b2446d80b2a1660998418e13026e3957c"
       }
     },
     {
@@ -1926,10 +1926,10 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "2218f737ad21a6ea42059457693ce13e54a0110f13680e8ed1ff2ede8667de82",
-        "mutant": "faa7a048440d00125cad73e61ee15c017df4870e4f899c4d4e14221105d70168"
+        "mutant": "ae419d238491d3bbb5b9aaa435eb3272894e951d2432c7e9e7ddf334be7f98be"
       },
       "excludes": "Excludes accepting or answering CONNECT when the Will Flag is clear and the Will QoS bits encode 1, 2, or 3."
     },
@@ -1955,10 +1955,10 @@
       },
       "excludes": "Excludes ignoring Will Retain when Will Flag is clear by setting only the offending Will bit and requiring closure without CONNACK.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "9734f8594da1ad7357ec0cb9bf4681091c56dfe657744be32ba245ae713a2473",
-        "mutant": "158136f04adb860fcaf79fa6ff964e2c64e3f5adf522bb225632823e34507f7a"
+        "mutant": "4ee2933b6c9cc9ea08692644c216cfb2572a9829789e1b6a0fbe65e0ca01fefa"
       }
     },
     {
@@ -1982,10 +1982,10 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "c82f1b9e6694ea8d3423fc749e3879abf05df353f6df013b51d3fa1f6bd6116f",
-        "mutant": "49ed3936d039958b4c389629f74cc54eff1c8fb448ced3afdd246f15ea7a3183"
+        "mutant": "2bacdb67e27ea7d669d655352235d0931026dca03257873e31a36071647f4f60"
       },
       "excludes": "Excludes accepting or answering CONNECT with the Will Flag clear when Will QoS is 1, 2, or 3, Will Retain is set, or the payload contains a Will Topic alone or followed by a Will Message."
     },
@@ -3154,10 +3154,10 @@
       "mutant_does": "The User Properties of a Will are kept in the reverse order",
       "excludes": "Excludes a Will published with its User Properties missing, altered or in another order, two of them being the same, whether it was due at once or after a delay, in each storage mode.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "54f5c6af8f4e2db060fa9e61ae183eba6f9b4ee2",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "f8be2e5c73d9bff362b1e1242dbdcfc47a1087910117af10fda44efa77a6fcee",
-        "mutant": "e3b2a8e41526379bbb51def3d8d5b7e1e4a155f064200c697ef0b182f7b7ccd6"
+        "mutant": "e4b3d98038b896196f1a6635839729727a639c39a52f1c335efd867923016225"
       },
       "review": {
         "verdict": "sound",
@@ -3272,10 +3272,10 @@
       },
       "excludes": "Excludes accepting the protocol name MQIsdp, mqtt or MQTTx as MQTT 5, or leaving the connection open after refusing it.",
       "reviewed": {
-        "by": "independent review, wills corrections, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "c8faf1165db38c8310f6c68deb4c6cebea6063f9d3b7541cc94db47f50d277b7",
-        "mutant": "ccba44f1732a3169b6aadfe4aea252bdc905510fd628369099de7450a5fd4cf2"
+        "mutant": "408a7e69c19fd5db37ed4e963797ae8bf6170530bab7f21b7ec08a9d62450568"
       }
     },
     {
@@ -3300,10 +3300,10 @@
       },
       "excludes": "Excludes accepting an otherwise valid CONNECT with its reserved Connect Flags bit set to one.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "5f8753c58e077c625587a1822e7170b3470e9a256ec914296ee8f5813b4457e2",
-        "mutant": "d0637d01371833c9ad0bb66176e8b2659c2c221f8afe0f903ab793c0083624c6"
+        "mutant": "a97ee38e16e83261dbca63c6ba808ce1b041d4fb35bdc804dbb275bf833c57e5"
       }
     },
     {
@@ -3328,10 +3328,10 @@
       },
       "excludes": "Excludes accepting the trailing User Name with its flag clear or returning the credential refusal observed when the same field is correctly flagged.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "bfd695712c75e42995a25803411166373f962d7be2f1670b70001342432e0a05",
-        "mutant": "15b835ff411a088655edd16419fd2a220bb8bfc9f9338ffe9c3ffe7a32f32cd5"
+        "mutant": "9d0bc811293341fed7e21cc73ffeda5b61f3018c39ebe65a5a7a074a32e4ca60"
       }
     },
     {
@@ -3356,10 +3356,10 @@
       },
       "excludes": "Excludes accepting an unflagged text or binary Password or returning a credential refusal for it instead of closing immediately or after a malformed-packet refusal.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "c3a5cc33ca6c7626725c729cbcc246fd0acc050952a4bab795eb8db98bbf15c0",
-        "mutant": "004ae827291d59caf554bf2bc380a4cd3665841566cc55361158c7f27b456d3e"
+        "mutant": "7e1312986b15ed9151bf94d64a1ae025582a83c039a7ffd6bffb647ede5106ef"
       }
     },
     {
@@ -3508,10 +3508,10 @@
       },
       "excludes": "Excludes processing MQIsdp, mqtt, or MQTTx as a valid MQTT 3.1.1 protocol name on the broker\u2019s disconnect path.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "885f6cc66893de73a989dd4681837bd62353393893f941a355592766c7e29cb1",
-        "mutant": "f5b1d3fc896109b583f5f250ab2bb4c904bd45c7b8c790ba99a587c71d5d8c7e"
+        "mutant": "c2dc025f0295251e00df44b01f623b8137eaf1dee1a78cab141f2cddb4db1f2d"
       }
     },
     {
@@ -3536,10 +3536,10 @@
       },
       "excludes": "Excludes continuing the connection after receiving a CONNECT with its reserved flag set.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "2b96068d0d23204e0d10b3a98cf47975ceafdbcd20a0107c69ca24b5cbc500de",
-        "mutant": "79abc7f894aa022071a4140566fa47fe6689ce9da6c025a91baee18c2720b95f"
+        "mutant": "38d760d390be1b261fe80627f1a6c49f1c49bf28d3f268bdb9e1ecf5ef6096b2"
       }
     },
     {
@@ -3563,10 +3563,10 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "c28897104c328a28391a89a48e6e97c6128ae615fcee502cce34fb0137341586",
-        "mutant": "90ed28f3212486ca72034503f9d2488dd164b57ea1ddd176547e264ae3972dbd"
+        "mutant": "f8e8f59e6446b792ee1899e788db0afa6051519cf3ced3718b2c2ae1c2f7583e"
       },
       "excludes": "Excludes accepting a Will-Flag CONNECT that ends before the Will Topic or before the Will Message, while accepting a present zero-length Will Message."
     },
@@ -3592,10 +3592,10 @@
       },
       "excludes": "A broker that consumes the trailing User Name with its flag clear and accepts the otherwise valid level-4 CONNECT would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "c4919c3c652e0f4ba10d98e66d0c1dc2d5123f4a021e777545a82c0394917059",
-        "mutant": "6f9857754dba5fface28b531325d2b5ae2e9220e6924aec4d15467f5661e08c2"
+        "mutant": "cad819563bb754456f7f5d3ae00411b8a90b80e4e631328f8c6fc816d487aa01"
       }
     },
     {
@@ -3620,10 +3620,10 @@
       },
       "excludes": "Excludes accepting trailing length-prefixed binary data as a password in an MQTT 3.1.1 CONNECT with the Password Flag clear.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "658402fbf7dd6a0c680585c483559b04093633c0b8f253a865b1b2d24cfc483e",
-        "mutant": "c735bbb04dbad31dab0af36035c80dde6d9883603183c8186eb9d8af25ae6f7a"
+        "mutant": "75c4eef665ce47bfcc79b24091f01143f32086d156439c2709a801c36632615b"
       }
     },
     {
@@ -3648,10 +3648,10 @@
       },
       "excludes": "Excludes accepting a 3.1.1 CONNECT with Password Flag set and User Name Flag clear, or sending a CONNACK before closing it.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "c76e7a69002621e29201b564d63cbe55cb99f11f8acd0f538a28e95018465ec3",
-        "mutant": "8c91f13043ba804600c2c2a1f4bd09e8cf5774a89eee81712e7827fb1735fc56"
+        "mutant": "8c83089c45198c9a7db89f23ac924476c7fc848ecd18fe31579e10f1d97cecbe"
       }
     },
     {
@@ -4051,10 +4051,10 @@
         "note": "Mosquitto 2.1.4 answers a SUBSCRIBE without a filter with DISCONNECT 0x81; MQTT 5.0 3.8.3 calls it a Protocol Error (0x82)."
       },
       "reviewed": {
-        "by": "independent review, topic names beside filters, then extraction of mqttiumd-wire",
-        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "f109b462f5f420750e5518176645ed3c34de45552cd9e9a2e4d0db689882b908",
-        "mutant": "0990c3c93539bd9110ebd3ce34d6ba2dc687d93cb0665a141ad6bc44cc7ee851"
+        "mutant": "d61fa884845169ff6a7a215b8a1ff1e39b186161334e26d9e57bd08a210c0307"
       },
       "excludes": "Excludes accepting an empty SUBSCRIBE payload or supplying missing Subscription Options, while requiring a matching one-result SUBACK for one complete pair."
     },
@@ -4080,10 +4080,10 @@
       },
       "excludes": "A broker that accepts an UNSUBSCRIBE containing its identifier and property length but zero filters and answers with UNSUBACK would fail this.",
       "reviewed": {
-        "by": "independent review, topic names beside filters, then extraction of mqttiumd-wire",
-        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "1c7c1905f78589ac951e109088caa6ad99c15bf891450a8383578736dfab3330",
-        "mutant": "9a9a1eb0af95f2ab9658baac07089b75a978d3c2c776b963b921b8c7e748a631"
+        "mutant": "a08cd7a5236fcdfcc17430f6f0a43099222159c8894e6331d81bbd4a025f7344"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -4113,10 +4113,10 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, topic names beside filters, then extraction of mqttiumd-wire",
-        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "3ae02989df5af7d91944025eae52b4e41ac80cda1a8c3dfef3f71f2b91223109",
-        "mutant": "4b8bf6d7a457e3b6c0bd0429c49b75789f56047b1e51c3196ba191ae2c75a8b4"
+        "mutant": "6d28281a41b6b70db9ae356c50229709b8e241ef52a59d0e3ada5be1867ec0bf"
       },
       "excludes": "Excludes accepting an empty SUBSCRIBE payload or a lone filter missing its requested QoS, while accepting the same filter with its QoS byte present."
     },
@@ -4142,10 +4142,10 @@
       },
       "excludes": "A broker that accepts an identifier-only level-4 UNSUBSCRIBE and acknowledges it would fail this.",
       "reviewed": {
-        "by": "independent review, topic names beside filters, then extraction of mqttiumd-wire",
-        "at": "1352b7d1ffbd9ba957f917d52e09ddc7f5b70d59",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "69fcd4cb1ce84c431166d011bde20c10e47d15f0d38a1ce6a07ee4e5f0314b13",
-        "mutant": "1ceacb69232cbb110440d831af34c98440a14188c71bcd9d26e2c0a0ecdd7d45"
+        "mutant": "b88cb4d6519e60f6828f530c2b3b058dce1469bdf94eb5611e05ba1b31e79d3b"
       }
     },
     {
@@ -4754,10 +4754,10 @@
       },
       "excludes": "Excludes publishing a Will Retain 0 Will live and then replaying it to a later subscriber before the marker.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "2aa48914ba9f1fab1fe9c8ae13a47ad2d18f9acc30aff5e14fef58fdfc0b98a6",
-        "mutant": "c15877a67cdb0f3364e25bc3a1e3d34399bc3934c4758a4e1638e4f627fcee60"
+        "mutant": "c747a62e130dfdb2b182431f925367f3e0956af836689fa7ed6bac264fbbb57a"
       }
     },
     {
@@ -4782,10 +4782,10 @@
       },
       "excludes": "Excludes publishing an MQTT 3.1.1 Will Retain 0 Will live and then replaying it to a later subscriber before the marker.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "8ccbd2c558fcb0adaf3e141629e5ed9d87ceaed8f0dd56025721c47af8890bf7",
-        "mutant": "8839b1ac8326dab93fd0f407ac37eb41d16a9e7dbb4fcd671059839891925f22"
+        "mutant": "c5404218d861b0971b79617482fce620e259866b17d5738fa1c426841c0598e8"
       }
     },
     {
@@ -4810,10 +4810,10 @@
       },
       "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "c45a8aa68e9b8a32fac2a6bffdbb076f780b3d04c443c56d7e1b4c1987005de0",
-        "mutant": "793e2a2b80317da572433c580d740d42182053c93e4aa65886a70a9c978531fc"
+        "mutant": "d83f6f1bdfced5d9453e0710e976a055882bb867184cb8d4eb4449c4dde83375"
       }
     },
     {
@@ -6505,10 +6505,10 @@
       },
       "excludes": "Excludes resuming the old subscription when the same MQTT 5 ClientId connects with Clean Start 1.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "bd8aebdf219d7e6033f056740229d11b2709017d15a5546db71d79ee3b0e669f",
-        "mutant": "4a6e23f64b7c6d71aad4c9a92566704e729484e3686940ae4d15106ccf01e477"
+        "mutant": "0d96decebd1a7d98ddb9f0e3486d5adc7c4fbb0593415ddaa446eab2ffac4424"
       }
     },
     {
@@ -6533,10 +6533,10 @@
       },
       "excludes": "Excludes discarding the subscription on connection close and thereby losing a matching offline publication before a Session Expiry Interval of 2 or 300 seconds elapses, or under the one that never does (0xFFFFFFFF).",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "d1d08dad13f75369e9a35e77ffe1c6695cb9843969710400433a5eafeaa4c1d5",
-        "mutant": "ca23f86963ce620dcd05ca18a3757ff1b1d4deae9fa13c9d5242d60529abd252"
+        "mutant": "db4d65d89e5a02c57f9cf5fd13fef10e2dbef9b5d357cf5ff9dcc1461313c059"
       }
     },
     {
@@ -6589,10 +6589,10 @@
       },
       "excludes": "Excludes treating a returning MQTT 3.1.1 client with CleanSession 0 as a fresh session and losing delivery queued under its existing subscription.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "51dfb25090f2430d13727afd0da7fe8c48e62ca396b56858e49f32345c1444d6",
-        "mutant": "a024bcdac24cdeff024125b9bf640c4f30932367b6f00ffcd001c9c0158a498c"
+        "mutant": "f8a2a4f2b3ab9a3d4dce42f7db8f74ddb550279bccf1c09e53190aecfdc77708"
       }
     },
     {
@@ -6793,10 +6793,10 @@
       },
       "excludes": "Excludes starting an empty session and losing the existing subscription when an MQTT 5 client reconnects with Clean Start 0.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "1d87bf02240e3e52270831f105f4eac09099aa8a03f25d7854cc28391a9146e3",
-        "mutant": "d91e0059d9a7b1fe4a490a9fc67b476b6bf2769d5fe6db1dda6d3222d82b05d8"
+        "mutant": "12f554523ceded9f9743038b73061c453efbbe27d57178ebbe119391541bae42"
       }
     },
     {
@@ -7221,10 +7221,10 @@
       },
       "excludes": "Excludes losing either of two concurrently registered Wills or associating one with the wrong session, as each connection loss must publish only its own Will topic.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "f4cb902765a8e5f66d6325432eec290003e58d125c1cd303fca365c38288cafd",
-        "mutant": "fe1264eda71ac5a488236274192faaf7076fc698f463ad9ad985baba4b20edbf"
+        "mutant": "dfe0bcba8204edd7c37b5bec8c5e4285ea0cf78cb9a0914f4ec4a543b9b76b40"
       }
     },
     {
@@ -7249,10 +7249,10 @@
       },
       "excludes": "Excludes publishing an MQTT 5 Will with Will Retain 1 only to current subscribers, leaving a later matching subscriber without the Will payload.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "d7552c2b23fb9ea0e732ba1adb6521c3265ccf2699e5992cf0be3a647d4cba71",
-        "mutant": "4cb8224ef729cb667798bb034b1233ee30f35a4a16dbb4f87a3722dfe9c5de7d"
+        "mutant": "4bd5fa0b56205081721780e52225d2d3bfe234cf669ad09577d84747fef2e3f0"
       }
     },
     {
@@ -7277,10 +7277,10 @@
       },
       "excludes": "Excludes publishing an MQTT 3.1.1 Will with Will Retain 1 only to current subscribers, leaving a later matching subscriber without the Will payload.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "411d0f8f1df6a80471b8921acda8c64efea2068baa7ea679cabec81f63c0f5bf",
-        "mutant": "b5111efba6d9337146ba01416ba4c2c431aecc987eab092719e0a698caf54e89"
+        "mutant": "d924dea938cbf98299d2b4d8355f360a001cf3c0ac1f6d2af466156d3d0b61e4"
       }
     },
     {
@@ -7304,10 +7304,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "45fc3eba907949ed16b6dbc0549a384264345763422905ab5be8782823a73dc3",
-        "mutant": "6615a81a811a36d8a16583d68710f4e804878bc96740480e85397c1ecae96eef"
+        "mutant": "4ae9913b603933533e00d6f69190e0090216cf9b1cdb996deb2c918cc52050e2"
       },
       "excludes": "Excludes successfully accepting CONNECT with the Will Flag clear for each nonzero Will QoS bit pattern, 1, 2, and 3."
     },
@@ -7333,10 +7333,10 @@
       },
       "excludes": "Excludes accepting an otherwise valid CONNECT with Will Retain set and Will Flag clear.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "52a1b61814c9042a6c65c0f53d962fb79b0f4d9d66b5090b38a73c96d8b78220",
-        "mutant": "de1ff1d6c06ef12048bb9ab610aa67fe2bce01e0d9c3881e2126fa54d8d1c7a0"
+        "mutant": "5c49b748db477c40d5e46753676ad52482b790002dcf1648bbac2d636680f89e"
       }
     },
     {
@@ -7591,10 +7591,10 @@
       },
       "excludes": "Excludes conflating the queued deliveries of two persistent ClientIDs sharing a seven-byte prefix or reporting a session for a previously unseen third ID with that prefix.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "ddd39e51d36ae7ccea887b539a0f470d93cc75c97448c9c494d61702bf41a552",
-        "mutant": "f5f257c667a1ff1fa1a0d5755f1286cd80ba9da983f2509efd34c0189fc38d11"
+        "mutant": "39c0e1b9c3afd0f8f8d196930f6e858149345535ee469a44c4d6a71cf617e1c3"
       }
     },
     {
@@ -7618,10 +7618,10 @@
         "source": "audit:certify-wave20 (af27be70)"
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "054aaf3e14cdceb8fbe105b44d33e8dc6a793e17651fe1d02167a0bf9b8abacc",
-        "mutant": "3997253105a232e89baba33dc0ace6dd1112b4cc6305407b8374df0e9ac24b9e"
+        "mutant": "c35b6da06021453c2ea49bebf441de93903f73bcf08c17b4f3fe1ddeff6d712d"
       },
       "excludes": "Excludes retaining the offline session, its matching subscription or its queued delivery until another publication or reconnect triggers cleanup, for both one-second and two-second expiry intervals."
     },
@@ -8254,10 +8254,10 @@
       },
       "excludes": "Excludes reporting the expected Session Present bits while losing the queued delivery on Clean Start 0 or preserving the old route or debt on Clean Start 1.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "ba39737ed00e506e320c0bc93810ab45d7cd893ae0c6b57409aafac3e8424ec3",
-        "mutant": "a875459d877c38566fbf3b7119f66a80d98f9aafd151ead8ebc99bcbd66a2dfe"
+        "mutant": "7029dd8a19cfdf0bc96f6c4cd159e707417357a4f23576f221c52beabc08a982"
       }
     },
     {
@@ -8849,10 +8849,10 @@
       },
       "excludes": "Excludes refusing the tested MQTT 5 ClientIDs at the 1-byte and 23-byte boundaries or on account of any character in the required alphanumeric alphabet.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
+        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
+        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
         "witness": "116ae59ae7ac07065b60dea5d65541e2950595731f64b83176e6db685302ee34",
-        "mutant": "fc359a277716b037005ac188b7343277a81fd5365a2abb397d285c21a164fdf3"
+        "mutant": "384a81bcd4d8aa159e6be8d6351b85c48ec2076fdddb86815829f10355c9f320"
       }
     },
     {
