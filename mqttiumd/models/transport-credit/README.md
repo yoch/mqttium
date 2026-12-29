@@ -1,6 +1,6 @@
 # Frames and receipts of one connection
 
-`MTransportCredit` models the bounded queues between the producers and
+`MTransportCredit` models the bounded queues between the core and
 the transport task of one connection of the runtime of ADR 0044: the
 frames the core submits, the receipts that come back,
 the flush of what was admitted before a close and the facts of that close
@@ -10,16 +10,11 @@ the flush of what was admitted before a close and the facts of that close
 in `net/reactor.rs` and of `Sink::try_submit`, `collect_written`, `close`
 and `finish_close` in `runtime.rs`. It is not a proof of that code.
 
-The module can also have a delivery shard as a second producer
-(`WithShard`). The broker has no shards any more, and every configuration
-sets `WithShard = FALSE`: what is said of a shard below is about the module
-only.
-
 ## Scope
 
 One connection. Two switches select what is in a run:
 
-- `WithFlush`: a producer may submit a frame that asks for no receipt
+- `WithFlush`: the core may submit a frame that asks for no receipt
   (`WriteReport::None`, no correlation: the product's QoS 1 or 2 PUBLISH
   without expiry, a PINGRESP), and the core may begin a closing flush (the
   peer ended its input, or the core queued a closing reply), with the
@@ -28,7 +23,7 @@ One connection. Two switches select what is in a run:
   `NoCloseSweep`): a correlated PUBLISH above QoS 0 is pending.
   The code tests nothing of the kind any more.
 
-With both switches off a run is the single-owner connection with tracked
+With both switches off a run is the connection with tracked
 frames only that this model described first; the trace check below runs
 there.
 
@@ -81,7 +76,7 @@ with one or two frames: each is found within a few hundred states.
 
 ## What is modelled
 
-The producers submit frames in order; every admitted frame has a sequence
+The core submits frames in order; every admitted frame has a sequence
 number, its order of admission, which is its number in the model. The core
 reads the receipt lane one receipt at a time, may close the connection at
 any time, learns that the task ended, and runs `finish_close`. The task
@@ -89,8 +84,7 @@ takes one frame, or the first frames of the queue for one write, disposes
 of a single tracked frame with NotStarted before its first byte, or
 writes: Complete for each tracked frame at the last byte, nothing for an
 untracked one. Its receipts wait in `reports`; `stalledN` counts those the
-lane has refused. A turn's flush routes the receipts of the shard's frames
-to its inbox and offers the coordinator's to the lane. The task ends on
+lane has refused. A turn's flush offers them to the lane. The task ends on
 cancellation, on one of its deadlines, on frames it took and cannot start,
 or on a transport error at any time. The write's budget ends the task
 only after an attempt that leaves bytes of the write outstanding
@@ -106,22 +100,20 @@ Complete.
 the queue stops accepting (`OutgoingState::accepting_frames`) and its
 frames are taken. `FinishPublish`: the receipts the task held and those
 `Task::finish` retired from a partly written batch, in order, then Failed
-for each tracked frame in progress or taken from the queue, each through
-the router of its owner: the shard's to its inbox, the coordinator's to
-its lane past its slots, since nothing follows them. `retire` sets
+for each tracked frame in progress or taken from the queue, into the lane
+past its slots, since nothing follows them. `retire` sets
 `Link::finished` after that (`FinishFlag`).
 
 The watermark. The task records the highest frame number every frame up
 to which finished on the wire (`wireSeq`), and publishes it as the
 watermark (`publishedSeq`) at a step that leaves it holding no receipt:
 every frame up to the watermark was written, or expired before its first
-byte, and its receipt, if it asked for one, is in its owner's lane. A
+byte, and its receipt, if it asked for one, is in the lane. A
 failure never advances it.
 
 The closing flush (`CoreBeginFlush`). For a closing reply the core
 queued, the core latches the close facts (the cause and the session clock,
-both at the decision), sets `closing`, which refuses the shard's frames
-from now on, and takes as target the frames admitted so far. The end of
+both at the decision), sets `closing`, and takes as target the frames admitted so far. The end of
 the peer's input is two steps, as `Runtime::on_input_ended` is: the end is
 decided and its facts latched (`CoreInputEndRead`), the inputs already
 queued are applied while the task keeps writing (any step of the core or
@@ -132,12 +124,11 @@ taken during the drain keeps the end's facts. The retirement begins when the wat
 (`CoreFlushComplete`, at once when it already has), when the clock reaches
 the fallback (`CoreFlushFallback`), when a receipt reports a failure
 (`CoreCollect`), or when the task ends (`CoreObserveEnd`); none of them
-changes the latched facts. A coordinator's frame submitted after the
+changes the latched facts. A frame submitted after the
 decision is above the target and is not waited for.
 
-`finish_close` waits, while a tracked frame of the coordinator remains,
-for the end of the task and for a lane read to its end; with a shard, for
-the end of the task and for the shard to have read its inbox. Its sweep
+`finish_close` waits, while a tracked frame remains, for the end of the
+task and for a lane read to its end. Its sweep
 then finds nothing to fail: it stays as the backstop of a lane nobody can
 read (a poisoned lock), which is not modelled.
 
@@ -181,9 +172,8 @@ read (a poisoned lock), which is not modelled.
   PUBLISH; the model lets it sweep at any instant after the retirement
   began, a superset that contains the one chunk. The witness pins the
   chunk: a completion at `WRITTEN_SLOTS + 1`.
-- `finish_close` waits for the task while a tracked frame of the
-  coordinator remains, a publication or not (a PUBREL, an
-  acknowledgement, a CONNACK). The kind of a frame (`kind`) is chosen
+- `finish_close` waits for the task while a tracked frame
+  remains, a publication or not (a PUBREL, an acknowledgement, a CONNACK). The kind of a frame (`kind`) is chosen
   only in `mut-close-waits-for-publications-only`, the released close that
   waited for publications alone: elsewhere the close treats both kinds
   alike and the choice would only duplicate states. Only a publication
@@ -223,24 +213,22 @@ read (a poisoned lock), which is not modelled.
 | `ReportsBounded` | The task holds at most `Burst - 1` receipts of a turn plus those of one more write outside the lane: `BURST - 1 + MAX_COALESCE_FRAMES`, 95, in a product build. |
 | `AtMostOneTerminal` | The task decides at most one of NotStarted, Complete, Failed for a frame. |
 | `ReceiptsInOrder` | The receipts of the lane keep the order of their frames. |
-| `NothingAfterFinished` | Nothing is published, to the lane or to the inbox, once `Link::finished` reads true. |
+| `NothingAfterFinished` | Nothing is published once `Link::finished` reads true. |
 | `TerminalWhenRoom` | A task that ended decided a terminal outcome for every admitted frame (the lane refuses nothing any more at the end: `NoRefusedAtEndWitness` holds). |
-| `OneResultPerFrame` | A tracked frame of the coordinator is in `Runtime::frames` until its one terminal result is queued; none is queued twice, none for a receipt that correlates with nothing. |
-| `RetiredFramesResolved` | Once the peer is removed every tracked frame of the coordinator has its terminal result. |
+| `OneResultPerFrame` | A tracked frame is in `Runtime::frames` until its one terminal result is queued; none is queued twice, none for a receipt that correlates with nothing. |
+| `RetiredFramesResolved` | Once the peer is removed every tracked frame has its terminal result. |
 | `FactsPreserved` | A terminal fact the task published is the result of its frame: the close does not replace it. |
-| `NoMisroutedShardReceipt` | (I1a) Each receipt is in the lane of its frame's owner, and the shard reads at most one terminal outcome per frame. |
-| `WireOutcomeExact` | (I1a) A frame that was written, or expired before its first byte, is never told Failed, to either owner. |
-| `WatermarkSound` | (I1b) Every frame up to the watermark finished on the wire and its receipt, if it asked for one, is in its owner's lane. |
+| `WireOutcomeExact` | (I1a) A frame that was written, or expired before its first byte, is never told Failed. |
+| `WatermarkSound` | (I1b) Every frame up to the watermark finished on the wire and its receipt, if it asked for one, is in the lane. |
 | `FlushCoversAdmitted` | (I1b) A flush that ended as done left no frame of its target unwritten. |
 | `CloseFactsImmutable` | (I2) The close facts of a removed peer are those of the first decision: the cause and the clock it was taken at. |
-| `ShardWritesCleanOnFinish` | A finished task left no reservation of the shard without its receipt. |
 | `WholeWriteNotTimedOut` | The write's budget never ends the task once every byte of the write left: that write is complete and the connection goes on. |
-| `EveryFrameResolved` | Under weak fairness of the task, its deadlines and the core's reads, every tracked frame gets its terminal outcome at its owner. |
+| `EveryFrameResolved` | Under weak fairness of the task, its deadlines and the core's reads, every tracked frame gets its terminal result. |
 | `ClosingEventuallyRetires` | Under the same fairness and the fallback's, a closing connection is removed (`liveness-flush`). |
 
 "Exactly one terminal outcome per admitted frame" is these statements
 together. The task decides one for every frame; a tracked frame's receipt
-reaches its owner's router once, and the coordinator reads the lane to its
+reaches the lane once, and the core reads the lane to its
 end before a close, so the close never decides in its place; an untracked
 frame has no receipt, and what the flush owes it is the watermark.
 
@@ -252,7 +240,9 @@ frame has no receipt, and what the flush owes it is the watermark.
 | `reach-sealed-refusal` | The core has a frame for a peer it has not closed and the queue is sealed: `Sink::try_submit` gets Disconnected and closes the connection. |
 
 `reach-backpressure` and `reach-mixed-outcome` show a full output queue
-with another frame waiting, and one frame written while another failed.
+with another frame waiting, and one frame written while another failed;
+`reach-flush`, a closing flush that waited for a frame with a receipt and for
+one without, and ended with both written.
 
 ## Mutants
 
@@ -268,7 +258,7 @@ with another frame waiting, and one frame written while another failed.
 | `mut-flush-newest-first` | `flush_reports` offers the newest pending receipt first. | `ReceiptsInOrder` |
 | `mut-drop-at-finish` | `finish_task` offers each terminal fact once and drops what the lane has no room for, as it did before the receipts went past the slots. | `NoRefusedAtEndWitness` |
 | `mut-single-chunk-before-sweep` | The released close: without a PUBLISH above QoS 0 pending it sweeps after one chunk of the lane (here at any instant), a completion past the chunk still unread. | `FactsPreserved` |
-| `mut-coord-only-cutoff` | The flush is done once the coordinator's table holds nothing up to the target: untracked frames are not seen. | `FlushCoversAdmitted` |
+| `mut-coord-only-cutoff` | The flush is done once the core's table holds nothing up to the target: untracked frames are not seen. | `FlushCoversAdmitted` |
 | `mut-unlatched-refusal-observed-at` | A closing reply latches its code and leaves the clock to the retirement. | `CloseFactsImmutable` |
 | `mut-timeout-overwrites-cause` | The failure of a write during the flush replaces the latched code. | `CloseFactsImmutable` |
 | `mut-single-frame-failed-at-deadline` | On the released rule of the write's budget, `Task::finish` retires only the frames of a coalesced write: a single frame whose last byte left before the budget was observed (`write_timeout`) is failed. | `WireOutcomeExact` |
@@ -421,8 +411,6 @@ the runtime's frame table and close.
 | `CoreClose` | `Runtime::close`, `Connection::close` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more` (`net.rs`); `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`) |
 | `CoreObserveEnd` | `Incoming::Closed`, or `DrainStatus::Disconnected` from the input lane, in `connections_at` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) reads the fact from the lane; in `a_publish_retained_before_enqueue_reports_failure_and_resumes_the_same_claim` (`runtime_tests.rs`) the runtime removes a peer whose client shut its socket |
 | `CoreFinishClose` | `finish_close`, from `Runtime::close` and from the retiring pass of `connections_at`. The frames it answers are found from the connection (`Runtime::waiting_frames`), and none outlives its peer | `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`), without `Preserve`. No test pins the path with a QoS 1 PUBLISH pending |
-| `ShardSubmit` | Disabled (`WithShard = FALSE`). | none |
-| `ShardCollect` | Disabled (`WithShard = FALSE`). | none |
 | `CoreBeginFlush` | `Runtime::begin_closing_flush`, from every closing reply the core queues (a refusal, its DISCONNECT, a take-over) in the step that queued it: `Runtime::latch_close_facts`, then `ConnCore::arm_flush` under the output lock; done at once, `Runtime::close` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`) |
 | `CoreSettleReply` | None: only the mutation `ReplyClockAtNextVisit` reaches it (`Runtime::settle_closing` at the visit after the decision) | No deterministic replay |
 | `CoreInputEndRead` | `Runtime::on_input_ended`: the end's facts latched before `drain_inputs` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |

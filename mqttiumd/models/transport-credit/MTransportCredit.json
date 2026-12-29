@@ -146,12 +146,10 @@
         "OneResultPerFrame",
         "RetiredFramesResolved",
         "FactsPreserved",
-        "NoMisroutedShardReceipt",
         "WireOutcomeExact",
         "WatermarkSound",
         "FlushCoversAdmitted",
         "CloseFactsImmutable",
-        "ShardWritesCleanOnFinish",
         "WholeWriteNotTimedOut"
       ]
     },
@@ -170,12 +168,10 @@
         "OneResultPerFrame",
         "RetiredFramesResolved",
         "FactsPreserved",
-        "NoMisroutedShardReceipt",
         "WireOutcomeExact",
         "WatermarkSound",
         "FlushCoversAdmitted",
         "CloseFactsImmutable",
-        "ShardWritesCleanOnFinish",
         "WholeWriteNotTimedOut"
       ]
     },
@@ -194,12 +190,10 @@
         "OneResultPerFrame",
         "RetiredFramesResolved",
         "FactsPreserved",
-        "NoMisroutedShardReceipt",
         "WireOutcomeExact",
         "WatermarkSound",
         "FlushCoversAdmitted",
         "CloseFactsImmutable",
-        "ShardWritesCleanOnFinish",
         "WholeWriteNotTimedOut"
       ]
     },
@@ -218,12 +212,10 @@
         "OneResultPerFrame",
         "RetiredFramesResolved",
         "FactsPreserved",
-        "NoMisroutedShardReceipt",
         "WireOutcomeExact",
         "WatermarkSound",
         "FlushCoversAdmitted",
         "CloseFactsImmutable",
-        "ShardWritesCleanOnFinish",
         "WholeWriteNotTimedOut"
       ]
     },
@@ -242,12 +234,10 @@
         "OneResultPerFrame",
         "RetiredFramesResolved",
         "FactsPreserved",
-        "NoMisroutedShardReceipt",
         "WireOutcomeExact",
         "WatermarkSound",
         "FlushCoversAdmitted",
         "CloseFactsImmutable",
-        "ShardWritesCleanOnFinish",
         "WholeWriteNotTimedOut"
       ]
     },
@@ -285,6 +275,11 @@
       "config": "MTransportCredit-reach-receipts-of-two-frames.cfg",
       "expect": "violation",
       "invariant": "OneFrameOutsideLaneWitness"
+    },
+    {
+      "config": "MTransportCredit-reach-flush.cfg",
+      "expect": "violation",
+      "invariant": "NoFlushWitness"
     },
     {
       "config": "MTransportCredit-reach-mixed-outcome.cfg",

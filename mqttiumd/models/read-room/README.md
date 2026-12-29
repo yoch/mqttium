@@ -366,8 +366,7 @@ the core; in the broker those of the line are in `runtime/turns.rs`,
 the slow clients in `runtime/room.rs`, that of a claim made again in
 `runtime_tests/combined_charging.rs`, and that of the table in
 `tests/limits_wire.rs`. Each guard names the tests that were seen to fail with
-its defect in the code, but two that have only a neighbour, a test of another
-schedule: `mut-page-wakes-nobody` and `mut-end-of-connection-wakes-nobody`.
+its defect in the code.
 
 | Model action | Rule | Code | Replay |
 | - | - | - | - |
