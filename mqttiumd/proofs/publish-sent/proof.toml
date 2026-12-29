@@ -5,6 +5,7 @@ harnesses = [
     "framing",
     "limits",
     "client_limit",
+    "read_back",
 ]
 
 [[mutants]]
@@ -35,3 +36,10 @@ find = "Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,"
 replace = "Ok(encoded) if true => encoded,"
 harnesses = ["client_limit"]
 fails = ["S4: exact client cap"]
+
+[[mutants]]
+name = "expiry-as-content-type"
+find = "header.push(0x02);"
+replace = "header.push(0x03);"
+harnesses = ["read_back"]
+fails = ["S5: field bytes"]

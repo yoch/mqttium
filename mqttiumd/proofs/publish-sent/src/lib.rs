@@ -234,4 +234,101 @@ mod harnesses {
             "conservative legacy"
         );
     }
+
+    fn props(mask: u8, pfi: u8, c: u8) -> PublishProperties {
+        PublishProperties {
+            payload_format_indicator: (mask & 1 != 0).then_some(pfi),
+            content_type: (mask & 2 != 0).then_some(octet(b'x')),
+            response_topic: (mask & 4 != 0).then_some(octet(b'r')),
+            correlation_data: (mask & 8 != 0).then_some(octet(c)),
+            subscription_ids: (mask & 16 != 0).then_some(SharedBytes {
+                data: [11, 1, 11, 128, 1, 0, 0],
+                n: 5,
+            }),
+            user_properties: SharedBytes {
+                data: [38, 0, 1, b'k', 0, 1, b'v'],
+                n: if mask & 32 != 0 { 7 } else { 0 },
+            },
+        }
+    }
+    fn letter() -> u8 {
+        b'a' + (kani::any::<u8>() & 15)
+    }
+    fn identifier() -> OutboundPacketId {
+        let raw: u16 = kani::any();
+        kani::assume(raw != 0);
+        OutboundPacketId::new(raw).unwrap()
+    }
+    struct Reader<'a> {
+        frame: &'a FrameBytes,
+        pos: usize,
+    }
+    impl Reader<'_> {
+        fn take(&mut self, want: &[u8]) {
+            let end = self.pos + want.len();
+            assert!(end <= self.frame.n);
+            if (self.pos..end).contains(&self.frame.at) {
+                assert!(
+                    self.frame.byte == want[self.frame.at - self.pos],
+                    "S5: field bytes"
+                );
+            }
+            self.pos = end;
+        }
+    }
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn read_back() {
+        let (v, q, id) = (version(), qos(), identifier());
+        let has_id = q != Qos::AtMostOnce;
+        let (topic, payload) = (letter(), letter());
+        let exp: u32 = kani::any();
+        let pfi = u8::from(kani::any::<bool>());
+        let correlation: u8 = kani::any();
+        let properties = props(63, pfi, correlation);
+        let dup = has_id && kani::any();
+        let retain: bool = kani::any();
+        let msg = encode_publication(
+            v,
+            has_id.then_some((id, q)),
+            &octet(topic),
+            &octet(payload),
+            dup,
+            retain,
+            Some(exp),
+            Some(&properties),
+        )
+        .unwrap();
+        let f = &msg.bytes.out;
+        let mut r = Reader { frame: f, pos: 0 };
+        let v5 = v == Version::V5;
+        let body = 4 + 2 * u8::from(has_id) + 32 * u8::from(v5);
+        r.take(&[
+            48 + 2 * q as u8 + 8 * u8::from(dup) + u8::from(retain),
+            body,
+            0,
+            1,
+            topic,
+        ]);
+        if has_id {
+            r.take(&id.get().to_be_bytes());
+        }
+        if v5 {
+            r.take(&[31, 2]);
+            assert!(msg.expiry_value_offset == Some(r.pos));
+            r.take(&exp.to_be_bytes());
+            r.take(&[1, pfi, 3, 0, 1, b'x', 8, 0, 1, b'r', 9, 0, 1, correlation]);
+            r.take(&[11, 1, 11, 128, 1, 38, 0, 1, b'k', 0, 1, b'v']);
+        } else {
+            assert!(msg.expiry_value_offset.is_none());
+        }
+        r.take(&[payload]);
+        assert!(r.pos == f.n, "S5: no trailing bytes");
+        kani::cover!(v5 && !has_id && f.at == 6, "expiry tag");
+        kani::cover!(
+            v5 && q == Qos::ExactlyOnce && f.at == 30 && id.get() == 65535,
+            "second subscription"
+        );
+        kani::cover!(!v5 && has_id && f.at == 7, "legacy payload");
+    }
 }

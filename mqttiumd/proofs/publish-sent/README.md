@@ -31,3 +31,17 @@ identifier or expiry patching, queueing or transport.
   The codec has no client cap argument. Scratch encoding can precede this
   check. By inspection runtime/given.rs relies on core admission for live
   QoS 1/2. These proofs do not follow control flow to a socket.
+
+## 2. Independent read-back
+
+read_back consumes the contiguous output in order, comparing each field
+against its expected bytes and requiring exact exhaustion. Both versions,
+all legal flags, nonzero u16 identifiers, one letter each for topic and
+payload (a..p), any expiry, both payload formats, content type x, response
+topic r, one arbitrary correlation byte, subscription identifiers 1 and
+128 in order and user property k=v. Only v5 carries these properties.
+
+The separate roundtrip integration test uses the actual buffers and
+decoder for a QoS 2 example in both versions. It omits server-only
+subscription identifiers. Run with
+`cargo test --manifest-path proofs/Cargo.toml -p mqttiumd-proof-publish-sent --test roundtrip`.
