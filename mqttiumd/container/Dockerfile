@@ -30,7 +30,7 @@ RUN apt-get update \
       /mosquitto /mosquitto/config /mosquitto/data /mosquitto/log \
  && ln -s /usr/bin/mqttiumd /usr/sbin/mosquitto
 COPY --from=build /mqttiumd/target/dist/mqttiumd /usr/bin/
-COPY --from=build /mqttiumd/target/third-party-licences.txt debian/copyright \
+COPY --from=build /mqttiumd/target/third-party-licences.txt /mqttiumd/debian/copyright \
      /usr/share/doc/mqttiumd/
 COPY container/docker-entrypoint.sh /
 COPY container/mosquitto.conf /mosquitto/config/
