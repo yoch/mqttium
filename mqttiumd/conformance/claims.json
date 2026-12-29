@@ -121,13 +121,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the body of the test is unchanged. A helper of its file that many tests share has lost arms that this test does not reach. The second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. A message can wait for a place at the store, or for a change of subscriptions or of a session: the test sets no bound and has no such change under way, so its second PUBLISH waits for neither."
+        "note": "Read again at the stated commit. The test is unchanged; the check that its helper makes after each step now also covers the indexes of the exchanges, which the planted defect leaves consistent. The defect still sends the refusing PUBREC, then keeps the exchange as if it awaited its PUBREL. The next PUBLISH with that identifier, on the same connection, then gets a PUBREC again and no new admission, and the test fails there. Two refusal reasons are tried, each with DUP clear and set."
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "e7953aaa89353ff26655a8e859a44afc3e535e9450b5f8db46d95cf03117c7cd",
-        "mutant": "bd6832482e5a52df92218dcd3e618faf5e45bb4157791afafcc03b590fa0d9ee"
+        "by": "independent review, the exchange as one module, the stored commands in parts",
+        "at": "c8aef4ed8d6ce8f73365fd8fa88100cc55f8d40c",
+        "witness": "30ddf5dd08c7d640bd871b0376a7a9ce8cd505e5dab22825e7eade447175dc2d",
+        "mutant": "c3285b7be0158f697f44f647d609de3d5d48ddf39298952ef34de54a52a8121e"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
     },
@@ -1479,13 +1479,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: an exchange has three fields more, the digest of its message, whether another message took its identifier and whether the store has nothing of it, and the planted defect adds its own beside them. It stands in the last arm of a committed result, which only a release reaches. The rest is as before: PUBCOMP is left out only once the interval of that exchange has passed, and the unexpired one still gets its own. The publisher of the test keeps its connection, so nothing takes its identifiers. The test is unchanged."
+        "note": "Read again at the stated commit. The test is unchanged. The planted defect records, with each exchange that the store admits, the expiry of the PUBLISH that opened it; an exchange read back at a start, or one the store has nothing of, records none, and the test has neither. Once that expiry has passed, the committed release ends the exchange as usual and only its PUBCOMP is left out. The test first sees the expired message leave the store and an unexpired exchange get its PUBCOMP."
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the exchange as one module, the stored commands in parts",
+        "at": "c8aef4ed8d6ce8f73365fd8fa88100cc55f8d40c",
         "witness": "d80cc5245172de7ee980225dc9f13561f5bfc932a0e04cb69f7ec1917cc7905e",
-        "mutant": "64fa38e8345dc93560923cb878ed8ef69e5b068240d22a8b48b813ae57e60315"
+        "mutant": "def4e8e656ec9f96de46d3403a0d23de14cdff314148b3feb9c06f78056a710d"
       },
       "excludes": "Excludes suppressing the successful same-identifier PUBCOMP after the message has demonstrably expired, or withholding it until the publisher sends another packet."
     },
@@ -5221,13 +5221,14 @@
       "mutant_does": "Neither the codec nor the contract checks the Will Topic UTF-8",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "Read again at the stated commit. The test is unchanged, and the planted defect makes the same replacements in code that was split in parts. The Will Topic is checked as UTF-8 when the CONNECT is read and when the command is made or read back; the defect removes both, and no other check stands before the CONNACK. The first ill-formed topic is then accepted, which the test refuses. The defect still refuses U+0000, which the test covers by its own assertion."
       },
       "reviewed": {
-        "by": "independent review, mutant written again for the shared topic rule",
-        "at": "69ed3053b6322fe3dc30b0ee196a50801ba00edd",
+        "by": "independent review, the exchange as one module, the stored commands in parts",
+        "at": "c8aef4ed8d6ce8f73365fd8fa88100cc55f8d40c",
         "witness": "8e909bb9645f40c1035ce336e9f5a1acceb5b691cf600038da5291f8957175dc",
-        "mutant": "cdaf0d0a5ffa03fdc33f8efc6d3b841d292124a0038fbc5187f3abf25ce015de"
+        "mutant": "a2729819c5b4382c353b739a0eaa4d834e3cad36ef4984e416b9f250b9957b1b"
       },
       "excludes": "Excludes accepting a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000, with passive closure required for each and a valid topic accepted."
     },
@@ -5249,13 +5250,14 @@
       "mutant_does": "Neither the codec nor the contract checks the Will Topic UTF-8",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "Read again at the stated commit. The test is unchanged, and the planted defect makes the same replacements in code that was split in parts. The Will Topic is checked as UTF-8 when the CONNECT is read and when the command is made or read back; the defect removes both, and no other check stands before the CONNACK. The first ill-formed topic then gets a CONNACK, where the test requires a close without any packet. The defect still refuses U+0000, which the test covers by its own assertion."
       },
       "reviewed": {
-        "by": "independent review, mutant written again for the shared topic rule",
-        "at": "69ed3053b6322fe3dc30b0ee196a50801ba00edd",
+        "by": "independent review, the exchange as one module, the stored commands in parts",
+        "at": "c8aef4ed8d6ce8f73365fd8fa88100cc55f8d40c",
         "witness": "3c5a265534df3a7cb6e299c1ef33092c96b0ad1647204b289471fbcf83c9f064",
-        "mutant": "a34b09569ffd3c0ade69ca4a5ff821b1211949d8a04de7212297bedc3a2d7bb2"
+        "mutant": "49f609c0dd7fe0b4d46f3a3520709f82fc1b62cb102c831b3b1f56f20754e132"
       },
       "excludes": "Excludes accepting or sending CONNACK for a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000."
     },
