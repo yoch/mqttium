@@ -522,17 +522,17 @@ impl Limits {
     /// when there were more.
     #[must_use]
     pub fn within_sessions(self, capacities: &Capacities) -> (Self, Option<String>) {
-        let (connections, sessions) = (self.connections, capacities.sessions());
-        if connections <= sessions {
-            return (self, None);
+        match capacities.connections(self.connections) {
+            (_, None) => (self, None),
+            (sessions, warning) => (Self::new(sessions).with_settings(self.settings), warning),
         }
-        let warning = format!(
-            "each connection needs a session, and the broker holds {sessions} at most (global_max_clients): at most {sessions} connections of the {connections} configured (max_connections or global_max_connections) are served"
-        );
-        (
-            Self::new(sessions).with_settings(self.settings),
-            Some(warning),
-        )
+    }
+
+    /// The limits of a configuration that allows `connections` at most, or that
+    /// says nothing of them.
+    #[must_use]
+    pub fn of(connections: Option<usize>, capacities: &Capacities) -> Self {
+        connections.map_or_else(|| Self::unset(capacities), Self::new)
     }
 
     /// The limits of a configuration that sets no `max_connections`: as many
@@ -716,6 +716,41 @@ pub struct Config {
     /// The service manager told that the run is ready, stops and advances;
     /// the default tells nobody.
     pub service_manager: crate::service_manager::ServiceManager,
+}
+impl Config {
+    /// The run of a configuration file, requiring `--db` when disk
+    /// storage or snapshotting is active.
+    pub fn of(parsed: crate::config::ParsedConfig, hooks: Hooks) -> Result<Self, String> {
+        let access = crate::auth::acl::policy_of(&parsed.listeners)?;
+        let events = parsed.journal_file();
+        let capacities = parsed.settings.capacities.capacities();
+        let limits = Limits::of(parsed.connections, &capacities);
+        let needs_db = parsed.needs_db();
+        let db = if needs_db {
+            parsed.db.ok_or_else(|| {
+                "database path missing (set persistence_location/mqttiumd_db or --db)".to_owned()
+            })?
+        } else {
+            parsed.db.unwrap_or_default()
+        };
+        Ok(Self {
+            db,
+            require_existing_db: parsed.require_existing_db,
+            storage_mode: parsed.storage_mode,
+            listeners: parsed.listeners,
+            user: parsed.user,
+            events,
+            sinks: parsed.sinks,
+            event_level: parsed.event_level,
+            limits,
+            hooks,
+            settings: parsed.settings,
+            auth: parsed.auth,
+            access,
+            reload: None,
+            service_manager: crate::service_manager::ServiceManager::default(),
+        })
+    }
 }
 /// The shortest time between two `session_queue_dropped` records of one
 /// session.

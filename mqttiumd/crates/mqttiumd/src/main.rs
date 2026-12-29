@@ -376,9 +376,10 @@ fn from_arguments(
             mqttiumd::events::Level::Ops
         }
     });
-    let mut limits = loaded
-        .as_ref()
-        .map_or_else(|| Limits::unset(&Capacities::DEFAULT), |c| c.limits);
+    let mut limits = loaded.as_ref().map_or_else(
+        || Limits::unset(&Capacities::DEFAULT),
+        |c| Limits::of(c.connections, &c.settings.capacities.capacities()),
+    );
     let mut io_threads = loaded.as_ref().and_then(|c| c.io_threads);
     // A configuration file's listener offers credentials; the command
     // line's does not (`auth::gate::ListenerAuth`).

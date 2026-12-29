@@ -76,6 +76,20 @@ impl Capacities {
         self.sessions as usize
     }
 
+    /// As many of `connections` as there may be sessions, and a warning when
+    /// they were more.
+    #[must_use]
+    pub fn connections(&self, connections: usize) -> (usize, Option<String>) {
+        let sessions = self.sessions();
+        if connections <= sessions {
+            return (connections, None);
+        }
+        let warning = format!(
+            "each connection needs a session, and the broker holds {sessions} at most (global_max_clients): at most {sessions} connections of the {connections} configured (max_connections or global_max_connections) are served"
+        );
+        (sessions, Some(warning))
+    }
+
     /// The exchange slots of an owner: every session's window of exchanges,
     /// which only its client ends (record 0061), whatever the connections.
     #[must_use]

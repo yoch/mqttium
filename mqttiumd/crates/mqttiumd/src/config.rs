@@ -23,14 +23,12 @@ const MAX_PAYLOAD_BYTES: u32 = mqttiumd_wire::MAX_PAYLOAD as u32;
 use crate::capacities::Capacities;
 use crate::events::Level;
 use crate::events::sink::{FACILITY_DAEMON, FACILITY_LOCAL0, Target};
-use crate::runtime::{Config, Limits};
 use crate::security::{
     BindTo, DEFAULT_AUTO_ID_PREFIX, Family, ListenerTransport, ParsedListener, SecurityScope,
     TlsFiles, TlsFloor, WebSocket,
 };
 use crate::settings::Settings;
 use crate::stored_memory::StorageMode;
-use crate::writer::Hooks;
 
 /// Maximum size of a single configuration file (256 KiB).
 pub const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
@@ -140,7 +138,7 @@ impl ConfigReport {
     }
 }
 
-/// Validated configuration ready to construct a runtime [`Config`].
+/// Validated configuration, ready to be run (`runtime::Config::of`).
 #[derive(Clone)]
 pub struct ParsedConfig {
     pub db: Option<PathBuf>,
@@ -156,7 +154,9 @@ pub struct ParsedConfig {
     /// The journal's outputs besides its file (`log_dest stdout|stderr|syslog`).
     pub sinks: Vec<Target>,
     pub event_level: Level,
-    pub limits: Limits,
+    /// The most connections of all the listeners, no more than the sessions;
+    /// `None`: as many as sessions.
+    pub connections: Option<usize>,
     /// `user`: the account the broker drops to when started as root.
     pub user: Option<String>,
     pub io_threads: Option<usize>,
@@ -204,7 +204,7 @@ pub const MAX_AUTO_ID_PREFIX: usize = 64;
 
 impl ParsedConfig {
     /// Disk storage or snapshotting needs a database path.
-    fn needs_db(&self) -> bool {
+    pub(crate) fn needs_db(&self) -> bool {
         matches!(
             self.storage_mode,
             StorageMode::Durable
@@ -217,7 +217,7 @@ impl ParsedConfig {
 
     /// The options a launch must still be given, because this file names
     /// neither the path they give. The same conditions as
-    /// [`ParsedConfig::into_runtime_config`], which refuses without them.
+    /// `runtime::Config::of`, which refuses without them.
     #[must_use]
     pub fn launch_requires(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
@@ -236,38 +236,6 @@ impl ParsedConfig {
             (self.needs_db() && !self.settings.log_dest_none)
                 .then(|| self.db.as_ref().map(|db| db.with_extension("events.jsonl")))
                 .flatten()
-        })
-    }
-
-    /// Finalizes into a runnable [`Config`], requiring `--db` when disk
-    /// storage or snapshotting is active.
-    pub fn into_runtime_config(self, hooks: Hooks) -> Result<Config, String> {
-        let access = crate::auth::acl::policy_of(&self.listeners)?;
-        let events = self.journal_file();
-        let needs_db = self.needs_db();
-        let db = if needs_db {
-            self.db.ok_or_else(|| {
-                "database path missing (set persistence_location/mqttiumd_db or --db)".to_owned()
-            })?
-        } else {
-            self.db.unwrap_or_default()
-        };
-        Ok(Config {
-            db,
-            require_existing_db: self.require_existing_db,
-            storage_mode: self.storage_mode,
-            listeners: self.listeners,
-            user: self.user,
-            events,
-            sinks: self.sinks,
-            event_level: self.event_level,
-            limits: self.limits,
-            hooks,
-            settings: self.settings,
-            auth: self.auth,
-            access,
-            reload: None,
-            service_manager: crate::service_manager::ServiceManager::default(),
         })
     }
 }
@@ -1675,7 +1643,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     "`-1`: as many connections as the broker may hold sessions (`global_max_clients`)",
                 );
             }
-            Ok(n) if (1..=Limits::MAX_CONNECTIONS as i64).contains(&n) => {
+            Ok(n) if (1..=i64::from(Capacities::MOST_SESSIONS)).contains(&n) => {
                 acc.listener().max_connections = Some(n as usize);
                 acc.record(
                     path,
@@ -1692,7 +1660,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 DirectiveStatus::Blocking,
                 format!(
                     "max_connections must be -1 or 1..={}",
-                    Limits::MAX_CONNECTIONS
+                    Capacities::MOST_SESSIONS
                 ),
             ),
         },
@@ -3157,9 +3125,13 @@ fn directive_plugin(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     directive_auth(acc, &translated) || directive_acl(acc, &translated)
 }
 
-/// The limits: the connection bound and what the experimental
-/// single-owner mode refuses.
-fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]) -> Limits {
+/// The connection bound (`ParsedConfig::connections`), and the refusals of the
+/// capacities and of the experimental single-owner mode.
+fn resolve_connections(
+    acc: &mut Accumulator,
+    tls: bool,
+    listeners: &[ParsedListener],
+) -> Option<usize> {
     if acc.io_threads == Some(0) && tls {
         acc.errors.push(
             "mqttiumd_io_threads 0 (single-owner, experimental) does not support TLS".to_owned(),
@@ -3176,12 +3148,11 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]
     let capacities = acc.settings.capacities.capacities();
     let listeners = per_listener.filter(|_| !listeners.is_empty());
     let global = acc.settings.max_connections.map(|max| max as usize);
-    let Some(bound) = listeners.into_iter().chain(global).min() else {
-        return Limits::unset(&capacities);
-    };
-    let (limits, fewer) = Limits::new(bound).within_sessions(&capacities);
+    let bound = listeners.into_iter().chain(global).min()?;
+    let (connections, fewer) =
+        capacities.connections(bound.clamp(1, Capacities::MOST_SESSIONS as usize));
     acc.warnings.extend(fewer);
-    limits
+    Some(connections)
 }
 
 /// The start-up report's warnings about the security scopes: a scope where
@@ -3423,7 +3394,7 @@ fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
     let any_tls = listeners
         .iter()
         .any(|listener| !matches!(listener.transport, ListenerTransport::Plain));
-    let limits = resolve_limits(&mut acc, any_tls, &listeners);
+    let connections = resolve_connections(&mut acc, any_tls, &listeners);
     let auth = resolve_auth(&mut acc, &listeners);
     resolve_warnings(&mut acc, &listeners);
     if let Some(refusal) = acc.settings.bounds.tls_handshake_refusal(any_tls) {
@@ -3463,7 +3434,7 @@ fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
             events: acc.events,
             sinks: acc.sinks,
             event_level: acc.event_level.unwrap_or(default_level),
-            limits,
+            connections,
             user: acc.user,
             io_threads: acc.io_threads,
             settings: acc.settings,
@@ -3483,6 +3454,8 @@ fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{Config, Limits};
+    use crate::writer::Hooks;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3551,7 +3524,7 @@ mqttiumd_io_threads 4
             parsed.listeners[0].bind,
             BindTo::Address("127.0.0.1".parse().unwrap())
         );
-        assert_eq!(parsed.limits.connections, 512);
+        assert_eq!(parsed.connections, Some(512));
         assert_eq!(parsed.storage_mode, StorageMode::Durable);
         // `persistence_file` names Mosquitto's file: the store adds a suffix.
         assert_eq!(
@@ -3686,7 +3659,7 @@ log_dest file ./events.jsonl
                 snapshot_interval: None
             }
         );
-        let runtime_cfg = parsed.into_runtime_config(Hooks::default()).unwrap();
+        let runtime_cfg = Config::of(parsed, Hooks::default()).unwrap();
         assert_eq!(
             runtime_cfg.storage_mode,
             StorageMode::Volatile {
@@ -4125,7 +4098,7 @@ log_dest file ./events.jsonl
         assert!(report.ok, "{:?}", statuses(&report));
         let parsed = parsed.unwrap();
         assert_eq!(parsed.listeners[0].max_connections, Some(5));
-        assert_eq!(parsed.limits.connections, 5);
+        assert_eq!(parsed.connections, Some(5));
         let (_, parsed) = check(
             &dir,
             "n.conf",
@@ -4242,7 +4215,7 @@ log_dest file ./events.jsonl
             let parsed = parsed.unwrap();
             (
                 parsed.settings.applied().capacities.sessions,
-                parsed.limits.connections,
+                Limits::of(parsed.connections, &parsed.settings.applied().capacities).connections,
                 report.warnings,
             )
         };
@@ -4369,7 +4342,7 @@ log_dest file ./events.jsonl
         let parsed = parsed.unwrap();
         assert_eq!(parsed.journal_file(), None);
         assert!(parsed.sinks.is_empty());
-        let config = parsed.into_runtime_config(Hooks::default()).unwrap();
+        let config = Config::of(parsed, Hooks::default()).unwrap();
         assert_eq!(config.events, None);
         let _ = fs::remove_dir_all(&dir);
     }
