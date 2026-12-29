@@ -49,6 +49,7 @@ use mqttiumd_contract::will::WillState;
 use mqttiumd_core::connect_cutoff::{Cutoff, Waited, cutoff};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig};
+use mqttiumd_core::times::{self, ReadDeferral};
 use mqttiumd_store_api::{
     ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
 };
@@ -160,14 +161,15 @@ const _: () = assert!(crate::writer::permits::Pool::Resolve.total() <= LIFECYCLE
 /// coordinator's passes for one such deadline are bounded by one per step
 /// over its grace, and a packet recorded meanwhile is served at the
 /// signal of its lane, not at the step.
-pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
+pub(crate) const READ_DEFER_STEP: Duration = Duration::from_nanos(times::STEP_NS);
 /// How long a deadline charged to the peer, past its instant, may wait
 /// for the transport to read what the peer sent (`Peer::read_grace`),
 /// from its first deferral. Fixed, and independent of the partial-packet
 /// timeout (`mqttiumd_partial_packet_timeout`, up to an hour): tied to it,
 /// it would let a peer hold an unauthenticated connection, or one past its
 /// Keep Alive, that long past its deadline.
-pub(crate) const READ_DEFER_GRACE: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub(crate) const READ_DEFER_GRACE: Duration = Duration::from_nanos(times::GRACE_NS);
 /// Bounded fallback deadline for retiring a closing peer whose terminal
 /// `DISCONNECT` / refusal `CONNACK` frame cannot flush onto a genuinely
 /// stalled socket; healthy sockets retire immediately upon that frame's own
@@ -1133,32 +1135,6 @@ struct Peer {
     /// (`PeerCold::behind`) have changed none yet.
     aliases: TopicAliases,
 }
-/// A deadline charged to the peer deferred to read what it sent
-/// (`Peer::read_grace`), in nanoseconds since `Runtime::started`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ReadDeferral {
-    /// The instant the deferred deadline runs from; `u64::MAX` for none.
-    basis: u64,
-    /// The first deferral past it, from which the grace runs. `u64::MAX`: the
-    /// system of the peer is asked whether it is there, until `recheck`,
-    /// whatever is heard meanwhile.
-    first: u64,
-    /// The instant the deadline is judged again: later than the last
-    /// deferral, and never earlier than before it.
-    recheck: u64,
-}
-
-impl ReadDeferral {
-    const NONE: Self = Self {
-        basis: u64::MAX,
-        first: 0,
-        recheck: 0,
-    };
-
-    const fn asks(self) -> bool {
-        self.first == u64::MAX
-    }
-}
 
 /// `at` in nanoseconds since `started`.
 #[inline]
@@ -1425,25 +1401,8 @@ impl Peer {
     /// the grace is judged at `now`, the instant the pass read what it saw.
     fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
         let (basis, now) = (ns_since(started, basis), ns_since(started, now));
-        let mut from = now;
-        if self.read_deferred.basis != basis {
-            from = now.max(ns_since(started, crate::mono::now()));
-            self.read_deferred = ReadDeferral {
-                basis,
-                first: from,
-                recheck: from,
-            };
-        }
-        let grace_end = self
-            .read_deferred
-            .first
-            .saturating_add(span_ns(READ_DEFER_GRACE))
-            .saturating_add(1);
-        let step = from.saturating_add(span_ns(READ_DEFER_STEP));
-        let within = now < grace_end;
-        let recheck = if within { step.min(grace_end) } else { step };
-        self.read_deferred.recheck = self.read_deferred.recheck.max(recheck);
-        within
+        self.read_deferred
+            .read_grace(basis, now, || ns_since(started, crate::mono::now()))
     }
 
     /// Whether Keep Alive, running from `basis` and past its instant at `now`,
@@ -1459,7 +1418,10 @@ impl Peer {
     ) -> bool {
         let unread = self.io.leaves_unread();
         let mut asked = self.read_deferred.asks();
-        if asked && !(unread && self.read_deferred.basis == ns_since(started, basis)) {
+        if self
+            .read_deferred
+            .stale_ask(unread, || ns_since(started, basis))
+        {
             self.io.ask_no_more();
             self.read_deferred = ReadDeferral::NONE;
             asked = false;
@@ -1484,12 +1446,8 @@ impl Peer {
             Some(net::JudgedAgain::Asked(after)) => (after, true),
         };
         let from = ns_since(started, now.max(crate::mono::now()));
-        let recheck = from.saturating_add(span_ns(after));
-        self.read_deferred = ReadDeferral {
-            basis: ns_since(started, basis),
-            first: if asks { u64::MAX } else { recheck },
-            recheck,
-        };
+        self.read_deferred =
+            ReadDeferral::after_read(ns_since(started, basis), from, span_ns(after), asks);
         true
     }
 
@@ -1501,13 +1459,7 @@ impl Peer {
     fn read_deferred_at(&self, basis: Instant, fire: Instant, started: Instant) -> Instant {
         let deferral = self.read_deferred;
         let recheck = started + Duration::from_nanos(deferral.recheck);
-        if deferral.asks() {
-            return recheck;
-        }
-        if deferral.basis == u64::MAX || deferral.basis != ns_since(started, basis) {
-            return fire;
-        }
-        fire.max(recheck)
+        deferral.judgment(|| ns_since(started, basis), fire, recheck)
     }
 
     /// Whether its TLS handshake is not over (`Runtime::authenticated`).
@@ -1553,7 +1505,7 @@ impl Peer {
     #[inline]
     fn keep_alive_at(&self, basis: Instant, started: Instant) -> Option<Instant> {
         // A client that ended its input has nothing more to say.
-        if self.keep_alive == 0
+        if !times::keep_alive_enabled(self.keep_alive)
             || self
                 .cold
                 .as_deref()
@@ -17161,7 +17113,7 @@ fn keep_alive_ms(keep_alive: u16) -> u64 {
     if crate::mutant::active(crate::mutant::Mutant::KeepAliveFactorDoubled) {
         return u64::from(keep_alive) * 3000;
     }
-    u64::from(keep_alive) * 1500
+    times::keep_alive_ms(keep_alive)
 }
 
 /// An assigned ClientID: `prefix`, then 128 random bits written as

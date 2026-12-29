@@ -3138,7 +3138,8 @@ pub fn encode_delivery_segments(
     )
 }
 
-fn push_varint_frame(bytes: &mut crate::FrameBytes, mut value: usize) {
+/// Append an MQTT variable byte integer (value at most 268,435,455) to a frame with room.
+pub fn push_varint_frame(bytes: &mut crate::FrameBytes, mut value: usize) {
     for _ in 0..4 {
         let mut part = (value % 128) as u8;
         value /= 128;
@@ -3150,6 +3151,33 @@ fn push_varint_frame(bytes: &mut crate::FrameBytes, mut value: usize) {
             break;
         }
     }
+}
+
+/// Property bytes, Remaining Length and wire size before the local packet cap.
+/// The caller supplies the properties and expiry selected for the destination.
+#[inline]
+#[must_use]
+pub fn publication_lengths(
+    v5: bool,
+    topic: usize,
+    payload: usize,
+    identifier: bool,
+    expiry: bool,
+    properties: usize,
+) -> Option<(usize, usize, usize)> {
+    let prop_bytes = (if expiry { 5usize } else { 0usize }).checked_add(properties)?;
+    let prop_section = if v5 {
+        varint_len(prop_bytes).checked_add(prop_bytes)?
+    } else {
+        0
+    };
+    let body = topic
+        .checked_add(payload)
+        .and_then(|n| n.checked_add(2 + if identifier { 2 } else { 0 }))
+        .and_then(|n| n.checked_add(prop_section))?;
+    let length_bytes = varint_len(body);
+    let total = body.checked_add(1 + length_bytes)?;
+    Some((prop_bytes, body, total))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3192,39 +3220,20 @@ fn encode_publication_segments(
         p.check_copy()
             .map_err(|_| protocol("InvalidOutgoingProperties"))?;
     }
-    let prop_bytes = (if remaining.is_some() { 5usize } else { 0usize })
-        .checked_add(props.map_or(0, PublishProperties::wire_len))
-        .ok_or_else(|| oversized("PacketTooLarge"))?;
-    let prop_section = if version == Version::V5 {
-        varint_len(prop_bytes)
-            .checked_add(prop_bytes)
-            .ok_or_else(|| oversized("PacketTooLarge"))?
-    } else {
-        0
-    };
     #[cfg(feature = "mutants")]
     let qos0_identifier = packet.is_none() && crate::mutant::qos0_identifier_written(version);
     #[cfg(not(feature = "mutants"))]
     let qos0_identifier = false;
-    let body = topic_name
-        .len()
-        .checked_add(payload.len())
-        .and_then(|n| {
-            n.checked_add(
-                2 + if packet.is_some() || qos0_identifier {
-                    2
-                } else {
-                    0
-                },
-            )
-        })
-        .and_then(|n| n.checked_add(prop_section))
-        .ok_or_else(|| oversized("PacketTooLarge"))?;
-    let length_bytes = varint_len(body);
-    let total = body
-        .checked_add(1 + length_bytes)
-        .filter(|n| *n <= crate::MAX_PACKET_BYTES)
-        .ok_or_else(|| oversized("PacketTooLarge"))?;
+    let (prop_bytes, body, total) = publication_lengths(
+        version == Version::V5,
+        topic_name.len(),
+        payload.len(),
+        packet.is_some() || qos0_identifier,
+        remaining.is_some(),
+        props.map_or(0, PublishProperties::wire_len),
+    )
+    .filter(|&(_, _, total)| total <= crate::MAX_PACKET_BYTES)
+    .ok_or_else(|| oversized("PacketTooLarge"))?;
     let header_len = total - payload.len();
     let mut header = crate::FrameBytes::try_with_capacity(header_len)
         .map_err(|_| protocol("OutgoingAllocationFailed"))?;

@@ -90,6 +90,7 @@ pub use changes::{ChangesInFlight, MAX_CHANGES_TOGETHER};
 pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
 pub use pubsub::{
     Freed, LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
+    publish_packet_size,
 };
 pub use receivers::{WidePlace, WideSender};
 pub use sessions::{

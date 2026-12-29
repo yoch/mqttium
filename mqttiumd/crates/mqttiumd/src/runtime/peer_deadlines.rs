@@ -31,6 +31,7 @@ use super::{
     ns_since,
 };
 use crate::settings::Bounds;
+use mqttiumd_core::times;
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
@@ -65,25 +66,15 @@ pub(super) struct Progress {
 /// at 211 ms) leaves the entry at the first instant (410 ms), where the
 /// wait ends, finds nothing due and moves the entry to its instant
 /// (411 ms): two wake-ups for one shrink.
-pub(super) const SETTLE_GRID: Duration = Duration::from_millis(100);
+pub(super) const SETTLE_GRID: Duration = Duration::from_nanos(times::GRID_NS as u64);
 
 /// Whether `a` and `b` lie in the same cell of `SETTLE_GRID`.
 #[inline]
 pub(super) fn same_cell(started: Instant, a: Instant, b: Instant) -> bool {
-    grid_cell(started, a) == grid_cell(started, b)
-}
-
-/// The cell of `SETTLE_GRID` (a tenth of a second) that `at` lies in,
-/// counted from `started`: whole seconds and the tenth of the second's
-/// nanoseconds, without a division of 128-bit nanoseconds.
-#[inline]
-fn grid_cell(started: Instant, at: Instant) -> u64 {
-    const _: () = assert!(SETTLE_GRID.as_nanos() == 100_000_000);
-    let since = at.saturating_duration_since(started);
-    since
-        .as_secs()
-        .saturating_mul(10)
-        .saturating_add(u64::from(since.subsec_nanos() / 100_000_000))
+    times::same_cell(
+        a.saturating_duration_since(started),
+        b.saturating_duration_since(started),
+    )
 }
 
 /// The first instant at which a check of `now - base` against `span`
@@ -91,12 +82,7 @@ fn grid_cell(started: Instant, at: Instant) -> u64 {
 /// the instant is not representable: the check never holds.
 #[inline]
 pub(super) fn fire_instant(base: Instant, span: Duration, strict: bool) -> Option<Instant> {
-    let at = base.checked_add(span)?;
-    if strict {
-        at.checked_add(Duration::from_nanos(1))
-    } else {
-        Some(at)
-    }
+    base.checked_add(times::fire_after(span, strict)?)
 }
 
 /// The first instant at which a check of `now - base` against `span` ends a

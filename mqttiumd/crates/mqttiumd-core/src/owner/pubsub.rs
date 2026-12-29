@@ -1549,11 +1549,12 @@ pub(super) enum Emission {
 
 /// The size of the PUBLISH the profile sends for these bytes. There is one
 /// encoding: fixed header, minimal Remaining Length, Topic Name, the Packet
-/// Identifier above QoS 0, a one-byte Property Length and the Message
+/// Identifier above QoS 0, a variable-byte Property Length and the Message
 /// Expiry Interval when the message has one (MQTT-3.3.2-6), payload. No
 /// property is optional, so nothing can be left out to make a packet fit.
 /// `None` is an arithmetic overflow.
-pub(super) fn publish_packet_size(
+#[must_use]
+pub fn publish_packet_size(
     topic: usize,
     payload: usize,
     packet_identifier: bool,

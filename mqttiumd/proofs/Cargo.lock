@@ -79,6 +79,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-times"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-core",
+ "mqttiumd-wire",
+]
+
+[[package]]
 name = "mqttiumd-proof-topics"
 version = "0.0.0"
 dependencies = [

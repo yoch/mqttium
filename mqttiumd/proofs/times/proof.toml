@@ -1,0 +1,69 @@
+source = "crates/mqttiumd-core/src/times.rs"
+harnesses = [
+    "keep_alive",
+    "first_instant",
+    "ordered_grid",
+    "grace_and_recheck",
+    "unread",
+    "publication",
+    "deferred_wake",
+    "length_octets",
+]
+
+[[mutants]]
+name = "one-period"
+find = "u64::from(seconds) * 1500"
+replace = "u64::from(seconds) * 1000"
+harnesses = ["keep_alive"]
+fails = ["T1: strict Keep Alive deadline or disabled"]
+
+[[mutants]]
+name = "inclusive"
+find = "if strict {"
+replace = "if !strict {"
+harnesses = ["first_instant"]
+fails = ["T3: first nanosecond or unrepresentable"]
+
+[[mutants]]
+name = "double-cell"
+find = "/ GRID_NS"
+replace = "/ (GRID_NS * 2)"
+harnesses = ["ordered_grid"]
+fails = ["T5: equal cells are less than 100 ms apart"]
+
+[[mutants]]
+name = "extra-grace"
+find = "now < grace_end"
+replace = "now <= grace_end"
+harnesses = ["grace_and_recheck"]
+fails = ["T6: grace is fixed by the first reading"]
+
+[[mutants]]
+name = "recheck-in-past"
+find = "from.saturating_add(after)"
+replace = "from.saturating_sub(after)"
+harnesses = ["unread"]
+fails = ["T8: unread recheck saturates"]
+
+[[mutants]]
+name = "short-identifier"
+source = "crates/mqttiumd-core/src/owner/pubsub.rs"
+find = "usize::from(packet_identifier) * 2"
+replace = "usize::from(packet_identifier)"
+harnesses = ["publication"]
+fails = ["T9: admission equals encoder including overflow"]
+
+[[mutants]]
+name = "early-wake"
+find = "fire.max(recheck)"
+replace = "fire.min(recheck)"
+harnesses = ["deferred_wake"]
+fails = ["T14: only the matching basis may postpone the check"]
+
+[[mutants]]
+name = "three-byte-ceiling"
+source = "crates/mqttiumd-wire/src/codec.rs"
+find = "for _ in 0..4 {\n        let mut part = (value % 128) as u8;"
+replace = "for _ in 0..3 {\n        let mut part = (value % 128) as u8;"
+harnesses = ["length_octets"]
+fails = ["T15: encoder writes the predicted digit count"]
