@@ -985,10 +985,6 @@ ShardWritesCleanOnFinish == finished => shardWrites = {}
 EveryFrameResolved ==
     \A f \in Frames : (f \in pendingF) ~> (result[f] \in Terminals)
 
-\* Every tracked frame of the shard gets its terminal outcome.
-EveryShardFrameResolved ==
-    \A f \in Frames : (f \in shardWrites) ~> (shardResult[f] \in Terminals)
-
 \* A closing connection is removed.
 ClosingEventuallyRetires == closing ~> ~peer
 

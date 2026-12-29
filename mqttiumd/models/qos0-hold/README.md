@@ -114,8 +114,7 @@ module does in several steps: the queue only adds delays.
 - A copy can be read, and sent, before the hold of its SUBSCRIBE arrives. It is
   early, and nothing passes it.
 
-The module names a mutation for most of these rules. Only
-`raise-asks-for-no-read` has a configuration: the others are not run.
+Each `mut-*` configuration leaves out one of these rules.
 
 ## Configurations
 
@@ -161,7 +160,19 @@ The module names a mutation for most of these rules. Only
 | `repaired-fenced` | Three of the same, a lane of two; commands refused, or fenced and issued again | the same |
 | `repaired-cut` | Three of the same, one connection lost, before its attach or after it, and a return | the same |
 | `repaired-restart` | Three of the same, one restart | the same |
+| `mut-close-with-the-suback` | The hold leaves with the SUBACK, and not with the answer | `InOrder` violated |
+| `mut-close-needs-a-connection` | The reader forgets a hold told while it has no connection | `InOrder` violated |
+| `mut-detach-forgets-the-hold` | The hold ends with the connection | `InOrder` violated |
+| `mut-recovery-tells-no-reader` | Recovery does not tell that the session has rows | `InOrder` violated |
+| `mut-attach-says-nothing` | The attach does not say that a command is open | `InOrder` violated |
+| `mut-live-before-the-attach` | A live message goes before the attach of its connection | `AttachGoesFirst` violated |
+| `mut-live-beside-its-subscribe` | A message is taken while the session has a SUBSCRIBE open | `InOrder` violated |
+| `mut-refusal-is-not-told` | A refusal is not told | deadlock |
 | `mut-raise-asks-for-no-read` | A row told while a page is in flight asks for no read | deadlock |
+| `mut-raise-keeps-the-read` | A row that is told does not undo what the reads have passed | `InOrder` violated |
+| `mut-read-in-flight-counts` | A read begun before the row was told gives the bound | `InOrder` violated |
+| `mut-stopped-read-passes` | A read that a replay stream stops counts as one that saw every row | `InOrder` violated |
+| `mut-end-of-stream-is-not-told` | The end of a replay stream is not told | `EveryRowIsRead` violated |
 
 ## Bounds
 

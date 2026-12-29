@@ -1,8 +1,8 @@
 --------------------------- MODULE MStoredQos0Read ---------------------------
 (***************************************************************************)
 (* The rule of MQos0Hold when the deliveries of a session belong to a      *)
-(* reader: the coordinator takes the messages, gives the commands to the    *)
-(* store and learns their answers; the reader has the lane, reads the rows  *)
+(* reader: the coordinator takes the messages, gives the commands to the   *)
+(* store and learns their answers; the reader has the lane, reads the rows *)
 (* and sends.                                                              *)
 (*                                                                         *)
 (* The coordinator tells the reader, in one queue and in this order, what   *)
@@ -11,18 +11,16 @@
 (*   stored a row, and whether a command that may store one for this       *)
 (*   session is still open. It is sent for an absent session too, names no *)
 (*   connection, and does not wait for the SUBACK;                         *)
-(* - `dirty`, which asks for a read of the rows: with the answer, or for a *)
-(*   SUBSCRIBE once its SUBACK is queued;                                  *)
 (* - `attach`, which says whether such a command is open, and not whether  *)
-(*   there is a row: the reader keeps that by session;                      *)
+(*   there is a row: the reader keeps that by session;                     *)
 (* - each live message, with the connection it is for; `detach`.           *)
 (* For the choice between the lane and the store, the session is connected *)
 (* from the step that sends `attach`: a message with RETAIN accepted while *)
-(* its connection is open and the reader does not know it yet is stored, as *)
+(* its connection is open and the reader does not know it yet is stored, as*)
 (* while the session is absent. It is connected until the reader has let the*)
 (* connection go.                                                          *)
 (*                                                                         *)
-(* The reader ends the hold, from what it has read and sent. The rows are   *)
+(* The reader ends the hold, from what it has read and sent. The rows are  *)
 (* read in the order of their commits, and nobody tells the reader the      *)
 (* revision of a row: it has to pass the revision of the store at the first*)
 (* page of a read begun after it was told, which is not before the row. A  *)
@@ -67,7 +65,6 @@ CONSTANTS
 Mutations == {
     "none",
     "close-with-the-suback",
-    "coordinator-ends-the-hold",
     "close-needs-a-connection",
     "detach-forgets-the-hold",
     "attach-says-nothing",
@@ -79,7 +76,6 @@ Mutations == {
     "raise-asks-for-no-read",
     "stopped-read-passes",
     "end-of-stream-is-not-told",
-    "end-of-stream-asks-for-no-read",
     "live-beside-its-subscribe"
 }
 
@@ -160,7 +156,6 @@ Init ==
 
 \* The reader is told that there is a row, or none; which one is for the witnesses.
 Close(row, awaits) == [type |-> "hold", stored |-> row # 0, row |-> row, awaits |-> awaits]
-Dirty == <<>>
 Message(i, c) == [type |-> "live", item |-> i, for |-> c]
 AttachTo(c, awaits) == [type |-> "attach", for |-> c, awaits |-> awaits]
 Detach == [type |-> "detach"]
@@ -268,9 +263,7 @@ Answer ==
                         ELSE IF ~row /\ Mutation = "close-with-the-suback" THEN <<>>
                         ELSE IF kind[i] = "page" /\ Mutation = "end-of-stream-is-not-told" THEN <<>>
                         ELSE <<Close(i, awaits)>>
-               read == /\ row /\ close # <<>> /\ store[i] # "refused"
-                       /\ kind[i] = "page" => Mutation # "end-of-stream-asks-for-no-read"
-           IN Tell(close \o IF read THEN Dirty ELSE <<>>)
+           IN Tell(close)
         /\ owed' = (owed \/ (kind[i] = "copy" /\ conn # 0 /\ ~closing))
         /\ UNCHANGED <<next, kind, value, retained, conn, given, attached, closing, left, store,
                        turn, rev, readerVars, outVars>>
@@ -281,7 +274,7 @@ Suback ==
     /\ owed' = FALSE
     /\ LET last == MaxOf({i \in answered : kind[i] = "copy" /\ store[i] # "refused"})
        IN Tell(IF Mutation = "close-with-the-suback" /\ last # 0
-               THEN <<Close(last, RowOpen(answered))>> \o Dirty ELSE Dirty)
+               THEN <<Close(last, RowOpen(answered))>> ELSE <<>>)
     /\ UNCHANGED <<next, kind, value, retained, conn, given, attached, closing, left, storeVars,
                    readerVars, outVars>>
 
@@ -361,12 +354,6 @@ TakeHold(m) ==
        /\ cursor' = IF asks THEN 0 ELSE cursor
        /\ UNCHANGED <<live, lane, here, page, seen, more, stopped, reading, table>>
 
-TakeDirty ==
-    /\ dirty' = (here # 0) /\ cursor' = 0
-    /\ IF Mutation = "coordinator-ends-the-hold"
-       THEN hold' = NoHold /\ held' = FALSE ELSE UNCHANGED <<hold, held>>
-    /\ UNCHANGED <<live, lane, here, page, seen, more, stopped, reading, table>>
-
 \* The reads start again from the first row, and so does what the hold knows of
 \* them.
 TakeAttach(m) ==
@@ -390,7 +377,6 @@ Take ==
     /\ queue' = Tail(queue)
     /\ LET m == Head(queue)
        IN CASE m.type = "hold" -> TakeHold(m)
-            [] m.type = "dirty" -> TakeDirty
             [] m.type = "attach" -> TakeAttach(m)
             [] m.type = "detach" -> TakeDetach
             [] m.type = "live" -> /\ live' = Append(live, m)
@@ -512,7 +498,7 @@ InOrder == disorder # "yes"
 \* A row of an attached session, whose answer the coordinator has, is in memory, or
 \* the read in progress will come to it, or another read is owed. One behind a stream
 \* waits until the reader is told of its end.
-Asks(m) == m.type \in {"dirty", "attach"} \/ (m.type = "hold" /\ m.stored)
+Asks(m) == m.type = "attach" \/ (m.type = "hold" /\ m.stored)
 Comes(i) ==
     IF reading THEN more /\ \A j \in page : rev[i] > rev[j] ELSE cursor # 0 /\ rev[i] > cursor
 EveryRowIsRead ==

@@ -73,8 +73,8 @@ python ../tools/formal/run_tlc.py --models-dir models/transport-credit --list
 python ../tools/formal/run_tlc.py --models-dir models/transport-credit
 ```
 
-32 configurations. The liveness ones have two frames, and no closing
-flush. The five mutations of the
+33 configurations. The liveness ones have two frames, and only
+`liveness-flush` has a closing flush. The five mutations of the
 released write budget (two), the end in two steps, the close that waits
 for publications only and the reply's clock read at the next visit run
 with one or two frames: each is found within a few hundred states.
@@ -236,7 +236,7 @@ read (a poisoned lock), which is not modelled.
 | `ShardWritesCleanOnFinish` | A finished task left no reservation of the shard without its receipt. |
 | `WholeWriteNotTimedOut` | The write's budget never ends the task once every byte of the write left: that write is complete and the connection goes on. |
 | `EveryFrameResolved` | Under weak fairness of the task, its deadlines and the core's reads, every tracked frame gets its terminal outcome at its owner. |
-| `ClosingEventuallyRetires` | Under the same fairness and the fallback's, a closing connection is removed. No configuration checks it. |
+| `ClosingEventuallyRetires` | Under the same fairness and the fallback's, a closing connection is removed (`liveness-flush`). |
 
 "Exactly one terminal outcome per admitted frame" is these statements
 together. The task decides one for every frame; a tracked frame's receipt
@@ -465,7 +465,7 @@ and `mut-no-close-sweep`
 `a_terminal_turn_publishes_its_facts_before_the_link_reads_finished`
 (`net/reactor.rs`) passes with the flag set first and is not a replay.
 
-No test replays the path of `Preserve`, the liveness property, a TLS frame
+No test replays the path of `Preserve`, the liveness properties, a TLS frame
 that cannot be sealed, or `mut-double-receipt` as a change of the code:
 the test of the frame that cannot start asserts one receipt for the frame
 completed in the turn that ends the task, which is where the mutant gives

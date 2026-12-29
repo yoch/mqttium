@@ -152,6 +152,8 @@ separate evidence, not inferred from these model configurations.
 | `ReplayOld` | Retired operation check precedes physical rows; retained nonretired commands keep canonical-byte mismatch protection. | Safety configurations; concrete same/different old operation recipes. |
 | `Idle` | Scheduler choice, without a liveness promise or busy-loop proof. | Every configuration; production scheduling and maintenance reserve are independently tested. |
 
-The two identity mutants have no counterpart in the code. This table names contracts and intended predicates; the model
+The store tests `the_identity_of_a_publication_is_used_once` and
+`the_identity_of_a_content_is_used_once` hold for the rule of the two identity
+mutants. This table names contracts and intended predicates; the model
 remains a specification model rather than asserting a machine-checked Rust
 refinement or a global MQTT/storage proof.

@@ -2,10 +2,10 @@
 
 Run from ``mqttiumd/``::
 
-    python models/check_trace.py models/shard-stop/trace/r2.ndjson
-    python models/check_trace.py --expect model-refused \
-      models/shard-stop/trace/r2-skip-redrain.ndjson
-    python models/check_trace.py --record      # record R2 and R1 again, judge, compare
+    python models/check_trace.py models/session-open-batch/trace/TRACE.ndjson
+    python models/check_trace.py --expect model-refused TRACE
+    python models/check_trace.py --kept        # judge every kept trace
+    python models/check_trace.py --record      # record them again, judge, compare
 
 A trace (ADR 0072 §4) is NDJSON: a header ``{"schema": "mqttiumd-trace/v1",
 "family", "scope"}``, then one record per step of an actor of the runtime,
@@ -13,7 +13,6 @@ built under the test-only feature ``model-trace`` (``src/model_trace.rs``).
 These families are known, each with its trace specification under
 ``models/<family>/trace/`` and its design in the README of the model
 ("Trace check": scope, linearisation points, stutters, observations):
-``shard-stop`` (MShardStop, recorded from replay R2) and
 ``session-open-batch`` (MSessionOpenBatch, recorded from replay R1 and its
 refused control), and families kept in their own modules
 (``models/trace_<family>.py``: ``group-commit``, MGroupCommit, recorded
@@ -42,16 +41,13 @@ A trace gets one of five verdicts:
     an inconsistent observation, a per-actor sequence that is not 0, 1,
     2, ..., emission ordinals that are not 1..N, increasing along each
     actor and after each cause, a cause received that no other actor sent
-    or sent twice, no terminal record or more than one; for shard-stop, lane messages not
-    numbered 1, 2, ... on each side, more messages than the scope bounds,
-    a shard named by anything but an integer of the scope, or no record of
-    a shard of the scope; for session-open-batch, an operation or session
-    id that is not a canonical 64-bit integer, an operation of another
+    or sent twice, no terminal record or more than one; for
+    session-open-batch, an operation or session id that is not a canonical 64-bit integer, an operation of another
     store incarnation, epoch or owner than the run's, a client that is not
     one of the scope's, or more operations than the model.
 ``model-refused``
     TLC ran to its end on the family's trace specification (for example
-    ``MShardStopTrace.tla``) without coverage and found no legal execution
+    ``MSessionOpenBatchTrace.tla``) without coverage and found no legal execution
     of the model in the recorded order that consumes every record and ends
     in the observed terminal state, or found a safety invariant violated
     on the way.
@@ -73,15 +69,13 @@ trace against its fixture, the one list of kept traces and their verdicts
 credited; it fails too on a missing kept trace and on a ``.ndjson`` file
 under a ``trace/`` directory that no family keeps. ``--kept --list``
 prints the list. ``--record`` runs the replay
-tests that record R2, its planted missing re-drain and its failed
-``stopped`` record, and R1, its refused control and R1 under the runtime
-that applies an undecided answer as a refusal (``cargo test -p mqttiumd
---lib --features model-trace,test-hooks -- r2_records r1_records``),
+tests that record R1, its refused control and R1 under the runtime that
+applies an undecided answer as a refusal, and those of the other families,
 requires each fixture, by its file name, to be of its family and run
 (replay, fault, planted defect) and to get its verdict, and requires the
-traces byte-identical to those kept under ``models/shard-stop/trace/`` and
-``models/session-open-batch/trace/``; ``--update`` rewrites the kept
-traces, only once every fixture of both families got its verdict.
+traces byte-identical to those kept, but for the families on real threads;
+``--update`` rewrites the kept traces, only once every fixture got its
+verdict.
 
 What an accepted trace shows: that recorded run, in its recorded order,
 refines the model under these observations. Nothing about a branch no
@@ -129,7 +123,7 @@ VERDICTS = ("accepted", "model-refused", "coverage-refused", "malformed", "incon
 class Label:
     """What a record of this label carries besides actor, seq, ord and action."""
 
-    actor: str | re.Pattern  # "coord", "writer", "shard", an actor or a pattern
+    actor: str | re.Pattern  # "coord", "writer", an actor or a pattern
     obs: frozenset[str]
     send: str | re.Pattern | None = None  # "lane", "exit", a fixed name or a pattern
     recv: str | re.Pattern | None = None
@@ -171,8 +165,8 @@ class Family:
     data: Callable[[Trace, bool], str]
     constants: Callable[[Trace], str]
     debts: frozenset[str] = field(default_factory=frozenset)
-    # Observations recorded and type-checked, but compared with nothing:
-    # MShardStop has no cancellation.
+    # Observations recorded and type-checked, but compared with nothing: the
+    # model does not have them.
     diagnostic: frozenset[str] = field(default_factory=frozenset)
 
 

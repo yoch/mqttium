@@ -385,8 +385,9 @@ violated when a held guard spanned a sleep. The configuration
 release and is declared violated: a holder takes its hold and keeps it, a
 message is queued for a blocked reactor under it, and nothing gives the
 wake-up. In the current single-owner code `Runtime::turn` always drops its
-hold guard before waiting. `hold-kept-liveness` stays as the
-counterexample of the earlier behaviour.
+hold guard before waiting, and `served_wait` checks it before each wait in
+tests and debug builds (`an_owner_that_holds_wake_ups_does_not_wait`).
+`hold-kept-liveness` stays as the counterexample of the earlier behaviour.
 
 ## MLaneOwed
 
@@ -609,7 +610,7 @@ attempts) have no trace check.
 | `ProducerHold` | `MReactorWake` | `Reactors::hold`: the thread-local `HOLDING` set to the pool (released: `held.store(true)`); `hold_wakes` of `net.rs`, called by `Runtime::turn` | `a_held_wake_up_is_given_when_the_hold_ends`; `a_hold_of_another_thread_does_not_defer_a_signal` (`net/reactor.rs`) |
 | `ProducerPreload` | `MReactorWake` | None: only the mutant `CheckBeforePush` reaches it | No deterministic replay |
 | `ProducerPush`, `ProducerOwe`, `ProducerReadHeld` | `MReactorWake` | `Link::ask_run`, `Shared::send`: push under the queue lock, `owing.store(true)`, `HOLDING.get() != self.pool` (released: `held.load()`) | `a_held_wake_up_is_given_when_the_hold_ends`: a notification under a hold; `a_hold_of_another_thread_does_not_defer_a_signal`: a send that holds nothing while another thread holds; the lost-message interleavings have no deterministic replay |
-| `ProducerRelease` | `MReactorWake` | The drop of the guard of `Reactors::hold` (`Held`): `HOLDING` restored (released: `held.store(false)`), then `Shared::release`, which kicks | `a_held_wake_up_is_given_when_the_hold_ends`; no test shows that a holder releases before it waits (`hold-kept-liveness` is the earlier behaviour) |
+| `ProducerRelease` | `MReactorWake` | The drop of the guard of `Reactors::hold` (`Held`): `HOLDING` restored (released: `held.store(false)`), then `Shared::release`, which kicks | `a_held_wake_up_is_given_when_the_hold_ends`; `an_owner_that_holds_wake_ups_does_not_wait`, the check that a holder releases before it waits (`hold-kept-liveness` is the earlier behaviour) |
 | `ProducerKick`, `ProducerLoad`, `ProducerWake` | `MReactorWake` | `Shared::kick`: `owing.swap(false)`, `sleeping.load()`, `waker.wake()` | `a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline`; `a_held_wake_up_is_given_when_the_hold_ends` |
 | `ProducerUnhold` | `MReactorWake` | None: only the mutant `DebtReadBeforeRelease` of the released `global` hold reaches it | No deterministic replay: it needs a second sending thread |
 | `ReactorTake`, `ReactorHandle` | `MReactorWake` | `Shared::take` and the `Message::Run` arm of `run` | `a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline` |

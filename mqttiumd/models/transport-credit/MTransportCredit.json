@@ -262,6 +262,11 @@
       "property": "EveryFrameResolved"
     },
     {
+      "config": "MTransportCredit-liveness-flush.cfg",
+      "expect": "pass",
+      "property": "ClosingEventuallyRetires"
+    },
+    {
       "config": "MTransportCredit-reach-backpressure.cfg",
       "expect": "violation",
       "invariant": "NoBackpressureWitness"
