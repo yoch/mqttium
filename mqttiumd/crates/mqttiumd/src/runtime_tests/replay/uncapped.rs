@@ -215,7 +215,6 @@ expect-wait-for-a-signal
 stop-run
 writer
 writer
-writer
 poll
 "
     );

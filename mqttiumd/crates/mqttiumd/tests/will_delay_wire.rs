@@ -69,7 +69,7 @@ fn of_message() -> Vec<u8> {
         properties.push(id);
         text(value, &mut properties);
     }
-    for (name, value) in [("b", "1"), ("a", "2"), ("b", "1")] {
+    for (name, value) in [("b", "1"), ("a", "2"), ("b", "1"), ("c", "3")] {
         properties.push(0x26);
         text(name, &mut properties);
         text(value, &mut properties);
@@ -173,12 +173,17 @@ fn a_will_goes_when_it_is_due_with_its_properties() {
                 says(&mut other, "before");
                 assert_eq!(reads(&mut reader).0, "before");
             }
+            // One more message is there within 5 s of its time.
+            let patience = Duration::from_secs(wait + 5).saturating_sub(lost.elapsed());
+            reader.stream.set_read_timeout(Some(patience)).unwrap();
+            assert!(
+                reader.stream.peek(&mut [0]).is_ok_and(|bytes| bytes > 0),
+                "conformance-assert: will-published-when-due ({mode} {delay} {expiry})"
+            );
             let (payload, mut properties) = reads(&mut reader);
             let after = lost.elapsed();
             assert_eq!(payload, "offline", "{mode} {delay} {expiry}");
             assert!(after >= Duration::from_secs(wait), "{mode}: {after:?}");
-            let due = Duration::from_secs(wait + 5);
-            assert!(after < due, "{mode} {delay} {expiry}: {after:?}");
             let lifetime = properties.iter().position(|byte| *byte == 0x02).unwrap();
             let left = &mut properties[lifetime + 1..lifetime + 5];
             assert!((95..=100).contains(&left[3]), "{left:?}");

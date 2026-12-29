@@ -722,13 +722,13 @@ fn a_qos2_message_ends_with_the_session_of_its_member() {
 /// What the members of a group read once one of them has refused a message at
 /// `qos` with the packet `refusal`: the others at once, and all of them when this
 /// one is back. Their sessions are of `expiry` seconds.
-fn read_once_refused(expiry: u32, qos: u8, refusal: u8) -> Vec<(u8, String)> {
+fn read_once_refused(expiry: u32, qos: u8, refusal: u8, reason: u8) -> Vec<(u8, String)> {
     let broker = Broker::start("volatile");
     let mut publisher = broker.client("publisher");
     let [mut one, mut two] = members_for(expiry, &broker, ["refuses", "other"]);
     publisher.publish(qos, false, "work/a", "x");
     let [high, low] = one.is_sent(qos);
-    one.send(refusal, &[high, low, 0x80]);
+    one.send(refusal, &[high, low, reason]);
     publisher.publish(qos, false, "end", "");
     let mut read = [one.reads_until_the_end(), two.reads_until_the_end()].concat();
     one.leaves();
@@ -748,11 +748,11 @@ fn read_once_refused(expiry: u32, qos: u8, refusal: u8) -> Vec<(u8, String)> {
 /// one again.
 #[test]
 fn a_message_refused_by_a_puback_goes_to_nobody_else() {
-    for expiry in [HOUR, 0] {
-        let read = read_once_refused(expiry, 1, 0x40);
+    for (expiry, reason) in [(HOUR, 0x80), (0, 0x80), (HOUR, 0x97), (0, 0x97)] {
+        let read = read_once_refused(expiry, 1, 0x40, reason);
         assert!(
             read.is_empty(),
-            "conformance-assert: refused-by-puback-discarded ({read:?}, {expiry} s)"
+            "conformance-assert: refused-by-puback-discarded ({read:?}, {expiry} s, {reason:#x})"
         );
     }
 }
@@ -760,11 +760,11 @@ fn a_message_refused_by_a_puback_goes_to_nobody_else() {
 /// The same with a PUBREC.
 #[test]
 fn a_message_refused_by_a_pubrec_goes_to_nobody_else() {
-    for expiry in [HOUR, 0] {
-        let read = read_once_refused(expiry, 2, 0x50);
+    for (expiry, reason) in [(HOUR, 0x80), (0, 0x80), (HOUR, 0x97), (0, 0x97)] {
+        let read = read_once_refused(expiry, 2, 0x50, reason);
         assert!(
             read.is_empty(),
-            "conformance-assert: refused-by-pubrec-discarded ({read:?}, {expiry} s)"
+            "conformance-assert: refused-by-pubrec-discarded ({read:?}, {expiry} s, {reason:#x})"
         );
     }
 }

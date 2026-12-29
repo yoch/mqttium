@@ -280,7 +280,7 @@ check-reconciled # no open left undecided
 check-live r1-a # session of r1-a live at revision 1
 stop-run # stop path exit ok
 writer # again
-writer # exit ok; 3 unread by the coordinator
+writer # exit ok; 2 unread by the coordinator
 poll # the stop wait polls again
 expect closed A # closed, nothing received
 expect closed B # closed, nothing received

@@ -461,6 +461,11 @@
             "assertion": "will-published-after-loss"
           },
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/will_delay_wire.rs",
+            "test": "a_will_goes_when_it_is_due_with_its_properties",
+            "assertion": "will-published-when-due"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "disconnect_four_before_real_open_reply_survives_source_cleanup_and_admits_once"
           },
@@ -483,7 +488,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a Will that waits is that of 5.0 MQTT-3.1.3-9. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. With a Will Delay Interval, `crates/mqttiumd/tests/will_delay_wire.rs`: it is published once the delay has passed or the session has ended, also after a restart, and not if its client comes back to the session before."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a Will that waits is that of 5.0 MQTT-3.1.3-9. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. With a Will Delay Interval, `crates/mqttiumd/tests/will_delay_wire.rs`: it is published within 5 s of the end of the delay or of the session, whichever comes first (`will-published-when-due`, diff mutant `MQTT-3.1.2-8-delay.mutant`), also after a restart, and not if its client comes back to the session before."
       },
       {
         "id": "MQTT-3.1.2-9",
@@ -1107,7 +1112,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/will_delay_wire.rs::a_will_goes_when_it_is_due_with_its_properties`), in each storage mode: a Will with three User Properties, two of them the same, is published with them in their order (`will-user-properties-in-order`). Diff mutant `MQTT-3.1.3-10.mutant`."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/will_delay_wire.rs::a_will_goes_when_it_is_due_with_its_properties`), in each storage mode: a Will with four User Properties, two of them the same, is published with them in their order (`will-user-properties-in-order`). Diff mutant `MQTT-3.1.3-10.mutant`."
       },
       {
         "id": "MQTT-3.1.3-11",
@@ -4705,7 +4710,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "A member answers a PUBLISH with PUBACK or PUBREC 0x80: the other member, connected all along, gets nothing, nor does this one when it is back (`refused-by-puback-discarded`, `refused-by-pubrec-discarded`), whether their sessions are stored or end with their connection. Diff mutant `MQTT-4.8.2-6`: the message goes to another subscriber. One that stays with the member that refused it is the mutant of MQTT-4.4.0-2. The claim waits for an independent reading.",
+        "note": "A member answers a PUBLISH with PUBACK or PUBREC 0x80, then 0x97: the other member, connected all along, gets nothing, nor does this one when it is back (`refused-by-puback-discarded`, `refused-by-pubrec-discarded`), whether their sessions are stored or end with their connection. Diff mutant `MQTT-4.8.2-6`: the message goes to another subscriber. One that stays with the member that refused it is the mutant of MQTT-4.4.0-2. The claim waits for an independent reading.",
         "evidence_kind": "direct"
       },
       {

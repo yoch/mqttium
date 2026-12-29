@@ -7142,7 +7142,7 @@ mod tests {
             assert_eq!(refused.code, "store_format_unsupported");
             let names = [
                 ("format", format!("schema {version}")),
-                ("reads", "schema 26 or 27".to_owned()),
+                ("reads", "schema 28 or 29".to_owned()),
             ];
             assert_eq!(refused.names, names);
             assert_eq!(std::fs::read(&path).unwrap(), file, "schema {version}");

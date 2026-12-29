@@ -135,13 +135,17 @@ pub(super) fn refuse_retained(runtime: &mut Runtime<'_>, older: usize, reason: R
         crate::writer::ReplyPermit::none(),
     );
     assert!(runtime.writer.try_send_control(resolution).is_ok());
-    let answer = if runtime.writer.is_direct() {
-        runtime.writer.try_recv_control().unwrap()
-    } else {
-        next_control_reply(runtime)
-    };
-    let ControlResponse::Lifecycle { reply, .. } = answer else {
-        panic!("actual writer fence result")
+    let reply = loop {
+        let answer = if runtime.writer.is_direct() {
+            runtime.writer.try_recv_control().unwrap()
+        } else {
+            next_control_reply(runtime)
+        };
+        match answer {
+            ControlResponse::Lifecycle { reply, .. } => break reply,
+            wills @ ControlResponse::Wills { .. } => runtime.apply_control_response(wills).unwrap(),
+            _ => panic!("actual writer fence result"),
+        }
     };
     assert_eq!(
         reply,

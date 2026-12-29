@@ -1,0 +1,14 @@
+diff --git a/mqttiumd/crates/mqttiumd-contract/src/will.rs b/mqttiumd/crates/mqttiumd-contract/src/will.rs
+index 3902c39b5..15f0306e6 100644
+--- a/mqttiumd/crates/mqttiumd-contract/src/will.rs
++++ b/mqttiumd/crates/mqttiumd-contract/src/will.rs
+@@ -186,7 +186,8 @@ impl WillSpec {
+ pub fn due(delay: u32, observed_at: u64, expiry: SessionExpiry) -> u64 {
+     let wait = match expiry {
+         SessionExpiry::OnDisconnect => 0,
+-        SessionExpiry::After(lasts) => delay.min(lasts),
++        // MUTANT MQTT-3.1.2-8: the end of the delay is not a time at which a Will is due.
++        SessionExpiry::After(lasts) => lasts,
+         SessionExpiry::Never => delay,
+     };
+     observed_at.saturating_add(u64::from(wait).saturating_mul(NANOS_PER_SECOND))
