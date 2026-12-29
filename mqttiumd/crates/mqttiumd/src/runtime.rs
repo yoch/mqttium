@@ -11849,12 +11849,11 @@ impl Runtime<'_> {
     }
     /// Whether a CONNECT can be served now, before `connect`: `Pending`
     /// when its password must be checked off the coordinator (the verdict
-    /// comes back through `drain_auth_results`). A second CONNECT goes on to
-    /// `connect`, which refuses it; one that comes during the check is not
-    /// read before its end (`Peer::input_held`). The ClientID's own rules are
-    /// judged here, once for every first CONNECT and before its password
-    /// check is queued: a CONNECT they refuse is answered (`Answered`) and
-    /// causes no check.
+    /// comes back through `drain_auth_results`). A second CONNECT is served
+    /// at once: `connect` refuses it. The ClientID's own rules are judged
+    /// here, once for every first CONNECT and before its password check is
+    /// queued: a CONNECT they refuse is answered (`Answered`) and causes no
+    /// check.
     fn admit_connect(
         &mut self,
         generation: ConnectionGeneration,
@@ -11863,6 +11862,8 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(ConnectAdmission::Ready);
         };
+        // A second CONNECT, for `connect` to refuse. One that comes during the
+        // check is not read before its end (`Peer::input_held`).
         if peer.version.is_some() || self.auth.is_waiting(generation) {
             return Ok(ConnectAdmission::Ready);
         }
