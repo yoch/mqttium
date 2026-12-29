@@ -25,6 +25,18 @@ fails on a call to the property parser. The other disables the shortcut
 and leaves the zero for that parser. Both check acceptance and all fields
 of the accepted packet.
 
+P4 uses MQTT 5 QoS 0 with an empty name, a new one-byte name or a
+wildcard, and one arbitrary payload byte. The table model observes the
+queried key and every give. For all u16 maxima and all optional nonzero
+aliases, the result uses the right name and only an accepted definition
+writes the supplied key and name, once. The old name is distinct and
+assumed valid under unchanged connection limits.
+
+P4 uses a three-byte symbolic projection of properties, not a wire
+encoding. It supplies alias or absence, unsupported, text format and
+materialization failure independently. The real table allocation,
+property syntax, expiry and forwarded metadata are outside this model.
+
 ## Assumed
 
 build.rs takes verbatim ranges of codec.rs, including frame_admitted,

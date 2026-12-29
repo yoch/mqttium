@@ -5,6 +5,7 @@ harnesses = [
     "fields",
     "empty_fast",
     "empty_general",
+    "aliases",
 ]
 
 [[mutants]]
@@ -34,3 +35,10 @@ find = "payload_start: body.len() - payload.len(),"
 replace = "payload_start: body.len() - payload.len() - 1,"
 harnesses = ["empty_general"]
 fails = ["P3: consume exactly the zero byte"]
+
+[[mutants]]
+name = "forget-give"
+find = "aliases.give(alias, topic.clone());"
+replace = "let _ = (aliases, alias);"
+harnesses = ["aliases"]
+fails = ["P4: update on accepted definition only"]

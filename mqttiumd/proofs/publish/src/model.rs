@@ -59,16 +59,29 @@ impl TopicCache {
 trait Aliases {
     fn table(&mut self) -> Option<&mut TopicAliases>;
 }
-struct TopicAliases;
+// Observe one lookup key and every write without allocating a u16-sized table.
+struct TopicAliases {
+    maximum: u16,
+    key: u16,
+    existing: Option<SharedBytes>,
+    given: Option<(u16, SharedBytes)>,
+}
+impl Aliases for TopicAliases {
+    fn table(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+}
 impl TopicAliases {
     fn maximum(&self) -> u16 {
-        0
+        self.maximum
     }
-    fn topic(&self, _: NonZeroU16) -> Option<&SharedBytes> {
-        None
+    fn topic(&self, id: NonZeroU16) -> Option<&SharedBytes> {
+        assert!(id.get() == self.key && id.get() <= self.maximum && self.given.is_none());
+        self.existing.as_ref()
     }
-    fn give(&mut self, _: NonZeroU16, _: SharedBytes) {
-        panic!("no aliases")
+    fn give(&mut self, id: NonZeroU16, name: SharedBytes) {
+        assert!(self.given.is_none());
+        self.given = Some((id.get(), name));
     }
 }
 enum Context {
@@ -78,14 +91,24 @@ enum Context {
 struct Properties {
     topic_alias: Option<NonZeroU16>,
     unsupported: bool,
+    text: bool,
+    refuse_copy: bool,
     message_expiry: Option<u32>,
 }
 impl Properties {
-    fn format_is_broken(&self, _: &[u8]) -> bool {
-        false
+    fn format_is_broken(&self, payload: &[u8]) -> bool {
+        if !self.text {
+            return false;
+        }
+        assert!(payload.len() == 1);
+        payload[0] >= 128
     }
     fn of_message(&self) -> Result<Option<Arc<PublishProperties>>, Error> {
-        Ok(None)
+        if self.refuse_copy {
+            Err(protocol("Materialization"))
+        } else {
+            Ok(None)
+        }
     }
 }
 const FORMAT_INVALID: Error = malformed("PayloadFormatInvalid");
@@ -135,4 +158,20 @@ fn topic(b: &[u8]) -> Result<usize, Error> {
     } else {
         Ok(0)
     }
+}
+
+// Three symbolic bytes stand for the property parser's relevant results.
+// Zero in the two-byte field denotes absence, never a wire alias of zero.
+fn projection(v: Version, input: &mut Cursor<'_>, _: Context) -> Result<Properties, Error> {
+    assert!(v == Version::V5);
+    let tag = input.byte()?;
+    assert!(tag & 1 == 1);
+    let topic_alias = NonZeroU16::new(input.u16()?);
+    Ok(Properties {
+        topic_alias,
+        unsupported: tag & 2 != 0,
+        text: tag & 4 != 0,
+        refuse_copy: tag & 8 != 0,
+        ..Properties::default()
+    })
 }

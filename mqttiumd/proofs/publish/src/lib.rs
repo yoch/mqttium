@@ -267,4 +267,77 @@ mod harnesses {
     fn empty_general() {
         empty_property_case()
     }
+
+    fn alias_text(b: &[u8]) -> Result<(), Error> {
+        assert!(b.is_empty() || b.len() == 1 && (b[0] == b'b' || b[0] == b'+'));
+        Ok(())
+    }
+    #[kani::proof]
+    #[kani::stub(utf8, alias_text)]
+    #[kani::unwind(1)]
+    #[kani::stub(versioned_properties, projection)]
+    fn aliases() {
+        let max: u16 = kani::any();
+        let alias: u16 = kani::any();
+        let known = alias != 0 && alias <= max && kani::any();
+        let mut table = TopicAliases {
+            maximum: max,
+            key: alias,
+            existing: known.then(|| SharedBytes::copy_from(b"a", 1).unwrap()),
+            given: None,
+        };
+        let [hi, lo] = alias.to_be_bytes();
+        let empty: bool = kani::any();
+        let name = if kani::any() { b'b' } else { b'+' };
+        let payload: u8 = kani::any();
+        let tag = 1 | (kani::any::<u8>() & 14);
+        let named = [0, 1, name, tag, hi, lo, payload];
+        let omitted = [0, 0, tag, hi, lo, payload];
+        let b = if empty { &omitted[..] } else { &named[..] };
+        let allowed = alias <= max
+            && (if empty { known } else { name == b'b' })
+            && tag & 10 == 0
+            && (tag & 4 == 0 || payload < 128);
+        let r = read(Version::V5, 0x30, b, bounds(), Some(&mut table));
+        assert!(r.is_ok() == allowed, "P4: alias acceptance");
+        if alias > max {
+            assert!(matches!(&r,Err(e) if e.reason==0x94));
+        }
+        if let Ok(packet) = r {
+            let Packet::Core(InboundPacket::Publish { topic, .. }) = packet else {
+                panic!("P4: publish")
+            };
+            assert!(
+                same(topic.as_slice(), if empty { b"a" } else { b"b" }),
+                "P4: resolved topic"
+            );
+        }
+        assert!(
+            table.given.is_some() == (allowed && !empty && alias != 0),
+            "P4: update on accepted definition only"
+        );
+        if let Some((id, value)) = table.given {
+            assert!(id == alias && same(value.as_slice(), b"b"));
+        }
+        kani::cover!(empty && allowed, "lookup");
+        kani::cover!(empty && alias == 0 && max > 0 && tag == 1, "missing");
+        kani::cover!(
+            empty && alias == 2 && max == 2 && !known && tag == 1,
+            "unknown"
+        );
+        kani::cover!(
+            alias > max && name == b'b' && !empty && tag == 1,
+            "above maximum"
+        );
+        kani::cover!(!empty && known && alias == 1 && allowed, "reassignment");
+        kani::cover!(alias == 65535 && !known && allowed, "new alias");
+        kani::cover!(
+            !empty && name == b'b' && known && tag == 5 && payload == 255,
+            "bad payload leaves old topic"
+        );
+        kani::cover!(
+            !empty && name == b'b' && known && tag == 9,
+            "materialization refused"
+        );
+    }
 }
