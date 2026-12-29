@@ -2724,7 +2724,11 @@ fn a_deferred_subscription_cannot_be_overtaken_by_its_later_unsubscribe() {
         runtime
             .packet(generation, 0xa2, vec![0, 3, 0, 0, 1, b'u'])
             .unwrap();
-        until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+        // The UNSUBSCRIBE waits among the deferred inputs for the answer of the
+        // SUBSCRIBE before it: nothing is in flight between the two.
+        until(runtime, |r| {
+            r.inputs.is_empty() && r.deferred_inputs.is_empty() && r.inflight.is_empty()
+        });
         let state =
             mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert!(state.routes.contains_key(b"t".as_slice()));
