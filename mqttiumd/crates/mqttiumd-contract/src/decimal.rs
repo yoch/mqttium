@@ -25,6 +25,17 @@ pub const MAX_DIGITS: usize = 20;
 /// Parses the canonical decimal spelling of a `u64`, checking the whole string.
 pub fn parse_u64(text: &str) -> Result<u64, DecimalError> {
     let bytes = text.as_bytes();
+    check_spelling(bytes)?;
+    let mut value = 0;
+    for digit in bytes {
+        value = append_digit(value, digit - b'0')?;
+    }
+    Ok(value)
+}
+
+/// Check the spelling before accumulating the digits.
+#[inline]
+pub fn check_spelling(bytes: &[u8]) -> Result<(), DecimalError> {
     if bytes.is_empty() {
         return Err(DecimalError::Empty);
     }
@@ -37,14 +48,16 @@ pub fn parse_u64(text: &str) -> Result<u64, DecimalError> {
     if bytes.len() > MAX_DIGITS {
         return Err(DecimalError::TooLong);
     }
-    let mut value: u64 = 0;
-    for digit in bytes {
-        value = value
-            .checked_mul(10)
-            .and_then(|scaled| scaled.checked_add(u64::from(digit - b'0')))
-            .ok_or(DecimalError::Overflow)?;
-    }
-    Ok(value)
+    Ok(())
+}
+
+/// Append one decoded digit of a checked spelling.
+#[inline]
+pub fn append_digit(value: u64, digit: u8) -> Result<u64, DecimalError> {
+    value
+        .checked_mul(10)
+        .and_then(|scaled| scaled.checked_add(u64::from(digit)))
+        .ok_or(DecimalError::Overflow)
 }
 
 #[cfg(test)]

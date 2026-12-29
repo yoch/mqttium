@@ -43,7 +43,13 @@ impl MessageExpiry {
     #[must_use]
     pub const fn state(self, now: MessageTime) -> ExpiryState {
         let elapsed = now.logical.saturating_sub(self.observed.logical);
-        let waited = elapsed / NANOS_PER_SECOND;
+        self.after_seconds(elapsed / NANOS_PER_SECOND)
+    }
+
+    /// Classify a complete-second age, including ages above the wire range.
+    #[inline]
+    #[must_use]
+    pub const fn after_seconds(self, waited: u64) -> ExpiryState {
         if waited >= self.interval as u64 {
             return ExpiryState::Expired;
         }
@@ -52,7 +58,8 @@ impl MessageExpiry {
         }
     }
 
-    /// The instant from which the message is expired.
+    /// A wake for checking expiry. At clock saturation or for a zero
+    /// interval before observation, use `state` to decide expiry.
     #[must_use]
     pub const fn deadline(self) -> u64 {
         self.observed

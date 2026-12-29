@@ -8,6 +8,12 @@ harnesses = [
     "publication",
     "deferred_wake",
     "length_octets",
+    "message_lifetime",
+    "detachment",
+    "generation",
+    "identities",
+    "decimal_text",
+    "decimal_step",
 ]
 
 [[mutants]]
@@ -67,3 +73,51 @@ find = "for _ in 0..4 {\n        let mut part = (value % 128) as u8;"
 replace = "for _ in 0..3 {\n        let mut part = (value % 128) as u8;"
 harnesses = ["length_octets"]
 fails = ["T15: encoder writes the predicted digit count"]
+
+[[mutants]]
+name = "late-expiry"
+source = "crates/mqttiumd-contract/src/message_expiry.rs"
+find = "if waited >= self.interval as u64"
+replace = "if waited > self.interval as u64"
+harnesses = ["message_lifetime"]
+fails = ["S1: only complete seconds count"]
+
+[[mutants]]
+name = "exclude-minimum"
+source = "crates/mqttiumd-contract/src/session.rs"
+find = "|minimum| deadline >= minimum"
+replace = "|minimum| deadline > minimum"
+harnesses = ["detachment"]
+fails = ["S5: policy matches durable shape"]
+
+[[mutants]]
+name = "cross-epoch"
+source = "crates/mqttiumd-core/src/owner.rs"
+find = "if next.get() >> GENERATION_BITS == current.get() >> GENERATION_BITS"
+replace = "if next.get() > current.get()"
+harnesses = ["generation"]
+fails = ["S7: advance only within epoch"]
+
+[[mutants]]
+name = "wrong-epoch"
+source = "crates/mqttiumd-contract/src/ids.rs"
+find = "epoch: RunEpoch::new(read_u64(&bytes[8..16]))"
+replace = "epoch: RunEpoch::new(read_u64(&bytes[0..8]))"
+harnesses = ["identities"]
+fails = ["S9: scoped identity round trip"]
+
+[[mutants]]
+name = "omit-leading-zero-rule"
+source = "crates/mqttiumd-contract/src/decimal.rs"
+find = "bytes.len() > 1 && bytes[0]"
+replace = "bytes.len() > 2 && bytes[0]"
+harnesses = ["decimal_text"]
+fails = ["S14: exact canonical syntax"]
+
+[[mutants]]
+name = "wrong-radix"
+source = "crates/mqttiumd-contract/src/decimal.rs"
+find = ".checked_mul(10)"
+replace = ".checked_mul(9)"
+harnesses = ["decimal_step"]
+fails = ["S19: exact digit step"]

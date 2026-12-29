@@ -12,8 +12,8 @@ python3 proofs/prove.py credits                          # from mqttiumd/
 cd proofs && cargo test --locked -p mqttiumd-proof-credits   # no allocation
 ```
 
-The first command verifies the twelve harnesses with all their witnesses,
-then applies each of the twelve mutants of `proof.toml` to a copy of the
+The first command verifies the thirteen harnesses with all their witnesses,
+then applies each of the thirteen mutants of `proof.toml` to a copy of the
 sources: each must make the checks it aims at fail. CI runs both in the job
 `pilot proof`, on the sources of the revision it checks.
 
@@ -37,6 +37,7 @@ a witness of non-vacuity (a cover property).
 | Coherent account | `used <= limit` preserved by every outcome | `p10_coherence_is_preserved` | P10a |
 | Reserve then release | The account as it was | `p11_reserve_then_release_restores_the_account` | P11a, P11b |
 | The precondition, broken on purpose | What the function then does | `p12_a_second_record_of_a_held_lease_is_released_too` | P12a, P12b; see "Preconditions and assumptions" |
+| Any account and cost | Exact reservation or atomic refusal, bytes first | `p13_reservation` | P13a–e cover identity, limits, both charges, lease and refusal |
 
 A failed assertion ends its path, as a panic does: a later assertion is
 examined only where the earlier ones hold. So each harness asserts the
@@ -83,6 +84,7 @@ nothing about the lease, the account or the key.
 | `p10` | The account is coherent | W10a: a release; W10b: a refusal |
 | `p11` | `reserve` succeeds | W11a: a cost in both dimensions |
 | `p12` | None; the second record copies the first | W12a: both releases succeed; W12b: the second is refused only when the usage no longer covers the cost |
+| `p13` | None | W13a–d cover exact fits, both sums overflowing, only slots overflowing and finite refusal |
 
 ## Bounds
 

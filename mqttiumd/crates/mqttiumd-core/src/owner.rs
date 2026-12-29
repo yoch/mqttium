@@ -371,7 +371,7 @@ impl Counters {
 }
 
 /// The generation after `current` within its run epoch.
-fn next_generation(current: ExchangeGeneration) -> Result<ExchangeGeneration, Exhausted> {
+pub fn next_generation(current: ExchangeGeneration) -> Result<ExchangeGeneration, Exhausted> {
     let next = current.checked_next()?;
     if next.get() >> GENERATION_BITS == current.get() >> GENERATION_BITS {
         Ok(next)

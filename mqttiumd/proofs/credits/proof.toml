@@ -14,6 +14,7 @@ harnesses = [
     "p10_coherence_is_preserved",
     "p11_reserve_then_release_restores_the_account",
     "p12_a_second_record_of_a_held_lease_is_released_too",
+    "p13_reservation",
 ]
 
 # The generation is ignored: a key is current when its account and slot match.
@@ -212,3 +213,10 @@ replace = '''
 '''
 harnesses = ["p2_stale_key_mutates_nothing"]
 fails = ["P2a: the result of a stale key is Stale"]
+
+[[mutants]]
+name = "reject-exact-fits"
+find = "if bytes.get() <= self.limit.bytes.get() => bytes"
+replace = "if bytes.get() < self.limit.bytes.get() => bytes"
+harnesses = ["p13_reservation"]
+fails = ["P13d: charge both sums exactly"]

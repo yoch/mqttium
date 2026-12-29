@@ -692,4 +692,68 @@ mod harnesses {
             "W12b: the second release is refused only when the usage no longer covers it"
         );
     }
+
+    /// P13. A complete reservation decision even for incoherent accounts.
+    #[kani::proof]
+    fn p13_reservation() {
+        use mqttiumd_core::credits::ReserveError::LimitExceeded;
+        let mut account = any_account();
+        let (id, used, limit) = (account.id(), account.used(), account.limit());
+        let slot = kani::any();
+        let generation = LeaseGeneration::new(kani::any());
+        let cost = any_credits();
+        let bytes = u128::from(used.bytes.get()) + u128::from(cost.bytes.get());
+        let slots = u128::from(used.slots.get()) + u128::from(cost.slots.get());
+        let error = if bytes > u128::from(limit.bytes.get()) {
+            Some(LimitExceeded(Resource::PayloadBytes))
+        } else if slots > u128::from(limit.slots.get()) {
+            Some(LimitExceeded(Resource::ExchangeSlots))
+        } else {
+            None
+        };
+        let result = account.reserve(slot, generation, cost);
+        assert!(
+            account.id() == id && account.limit() == limit,
+            "P13a: identity and limits are fixed"
+        );
+        if let Some(reason) = error {
+            assert!(account.used() == used, "P13b: refusal is atomic");
+            assert!(result == Err(reason), "P13c: bytes refused before slots");
+        } else {
+            assert!(
+                u128::from(account.used().bytes.get()) == bytes
+                    && u128::from(account.used().slots.get()) == slots,
+                "P13d: charge both sums exactly"
+            );
+            assert!(
+                result
+                    == Ok(LeaseRecord::from_parts(
+                        LeaseKey {
+                            account: id,
+                            slot,
+                            generation
+                        },
+                        cost,
+                        LeaseState::Held
+                    )),
+                "P13e: issue the requested held lease"
+            );
+        }
+        kani::cover!(
+            error.is_none() && bytes == u128::from(u64::MAX) && slots == u128::from(u64::MAX),
+            "W13a: exact fits"
+        );
+        kani::cover!(
+            bytes > u128::from(u64::MAX) && slots > u128::from(u64::MAX),
+            "W13b: both overflow"
+        );
+        kani::cover!(
+            bytes <= u128::from(limit.bytes.get()) && slots > u128::from(u64::MAX),
+            "W13c: only slots overflow"
+        );
+        kani::cover!(
+            error.is_some() && bytes <= u128::from(u64::MAX) && slots <= u128::from(u64::MAX),
+            "W13d: finite refusal"
+        );
+    }
 }

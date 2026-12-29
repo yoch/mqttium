@@ -48,3 +48,43 @@ exact millisecond conversion and an accurate packet basis. Clock offsets
 stay below the reserved u64 maximum. A current query starts at or after
 its original deadline. The MQTT 5 inputs describe the same validated
 destination fields, with property lengths excluding the separate expiry.
+
+## Scalar results
+
+These one-step properties use the same production sources without stubs.
+
+- S1–S2, S22. For every u64 complete-second age and u32 interval,
+  the wire remainder is the positive part of interval minus age.
+  It therefore cannot increase with age. The deadline is the sum clamped
+  to u64 for every observation. The adapter in `state` computes age by
+  saturating subtraction and division by a billion. That composition is
+  read and checked at regression, the last nanosecond and expiry. At the
+  saturated deadline a message can still be fresh. A zero interval expires
+  even before its observation. Use state to decide expiry.
+- S3–S6. Every wire policy round trips, including zero and infinity.
+  For all u64 clocks and optional deadlines with finite intervals of
+  1–255 or 4294967294 seconds, deadlines add the interval in nanoseconds or refuse overflow. A detached
+  row must have the right shape and a finite deadline at least the interval.
+  The operation is fixed because validation never reads it. Invalid finite
+  encodings of zero and infinity are checked separately. The full product
+  of intervals and clocks timed out. By inspection, all intermediate
+  intervals scale exactly (4294967294 × 1000000000 < 2^64), checked
+  addition is increasing until refusal, and the same zero-origin value is
+  the lower bound in valid_for.
+- S7–S13 and S15. Every u64 exchange generation advances exactly once
+  or exhausts at the low 32-bit maximum. OperationSeq and OperationId round
+  trip over all components, one instance per byte macro. Components are
+  big endian. Scalar byte order preserves numeric order, hence concatenating fixed-width
+  components preserves tuple order. Wrong lengths are checked at 0–33
+  bytes with zero-filled input on one expansion of each macro. The length
+  guard precedes any byte access. Both u16 packet IDs exclude zero.
+- S14 and S19–S20. The spelling check covers arbitrary byte strings of
+  length 0–21. The inductive step covers every u64 prefix and decimal
+  digit, with exact u128 reference and refusal above u64::MAX. Starting
+  at zero, a refused prefix cannot regain range. The assembled parser is
+  checked at the maximum and its successor. The traversal in order, the
+  str-to-bytes conversion and standard decimal formatting are read or
+  assumed, outside the universal step proof.
+
+Unwinds are 10 for IDs, 23 for syntax and 22 for the assembled parser.
+See `../credits/PROOF.md` for the independent reservation proof.
