@@ -17,6 +17,7 @@
 extern crate alloc;
 
 pub mod access;
+pub mod access_rule;
 pub mod admission;
 pub mod capacity;
 pub mod command;

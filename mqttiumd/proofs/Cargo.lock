@@ -14,6 +14,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-access-rule"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+ "mqttiumd-proof-topics",
+]
+
+[[package]]
 name = "mqttiumd-proof-changes"
 version = "0.0.0"
 dependencies = [

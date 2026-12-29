@@ -1,0 +1,105 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py). The memory checks are left out: the crate forbids
+# `unsafe`, so they would look again at the standard library alone. So are
+# the checks that each assertion is reached, which the covers show here.
+source = "crates/mqttiumd-contract/src/access_rule.rs"
+kani_flags = ["-Z", "stubbing", "--no-assertion-reach-checks", "--no-memory-safety-checks"]
+harnesses = [
+    "a_covered_filter_gives_no_topic_that_its_rule_does_not",
+    "a_disjoint_filter_has_no_topic_of_the_rule",
+    "a_line_without_values_is_a_filter",
+    "a_pattern_covered_as_a_text_is_covered_for_each_identity",
+    "a_rule_matches_what_its_line_says",
+    "the_model_of_a_search_is_that_of_the_library",
+]
+
+# `a/#` does not match `a`.
+[[mutants]]
+name = "a-rule-without-its-parent"
+harnesses = ["a_rule_matches_what_its_line_says"]
+find = '''
+            (Some(b"#"), _) => return true,
+            (Some(b"+"), Some(_)) => {}
+            (Some(r), Some(t)) => {'''
+replace = '''
+            (Some(b"#"), Some(_)) => return true,
+            (Some(b"+"), Some(_)) => {}
+            (Some(r), Some(t)) => {'''
+fails = ["R1: a rule matches the topics that its line says"]
+
+# `+` covers `#`: a client reads below the level that it was given.
+[[mutants]]
+name = "plus-covers-hash"
+harnesses = ["a_covered_filter_gives_no_topic_that_its_rule_does_not"]
+find = '(Some(_), Some(b"#")) => return false,'
+replace = '(Some(r), Some(b"#")) if r != b"+" => return false,'
+fails = ["C1: a rule that covers a filter matches each of its topics"]
+
+# `a/b/c` is taken for disjoint from `a/#`: a refusal is forgotten.
+[[mutants]]
+name = "a-refusal-below-a-hash-is-forgotten"
+harnesses = ["a_disjoint_filter_has_no_topic_of_the_rule"]
+find = 'if r == b"#" || f == b"#" {'
+replace = 'if r == b"#" {'
+fails = ["D1: no topic is that of a rule and of a filter disjoint from it"]
+
+# The model does not look at the last byte.
+[[mutants]]
+name = "a-search-of-the-first-byte"
+source = "proofs/access-rule/src/pattern.rs"
+harnesses = ["the_model_of_a_search_is_that_of_the_library"]
+find = "value.len() > 1 && value[1] == byte"
+replace = "value.len() > 2 && value[1] == byte"
+fails = ["U2: the model finds what the library finds"]
+
+# The definition of a line forgets the parent level.
+[[mutants]]
+name = "a-line-without-its-parent"
+source = "proofs/access-rule/src/pattern.rs"
+harnesses = ["a_line_without_values_is_a_filter"]
+find = "parent || (f[i] == b'+' && after[j])"
+replace = "f[i] == b'+' && after[j]"
+fails = ["O1: a line without values matches what the standard says of a filter"]
+
+# An empty user name gives the empty level.
+[[mutants]]
+name = "an-empty-value-is-a-level"
+harnesses = ["a_rule_matches_what_its_line_says"]
+find = '''v| !v.is_empty() && !v.contains(&b'/') && v == other'''
+replace = '''v| !v.contains(&b'/') && v == other'''
+fails = ["R1: a rule matches the topics that its line says"]
+
+# The rule `%u` covers a filter whose level is the text `%u`.
+[[mutants]]
+name = "a-pattern-covers-the-token"
+harnesses = ["a_covered_filter_gives_no_topic_that_its_rule_does_not"]
+find = '''
+                if !level_eq(r, f, subst) {
+                    return false;'''
+replace = '''
+                if !level_eq(r, f, subst) && r != f {
+                    return false;'''
+fails = ["C1: a rule that covers a filter matches each of its topics"]
+
+# A refusal of `%u` is compared as a text.
+[[mutants]]
+name = "a-refusal-compared-before-its-values"
+harnesses = ["a_disjoint_filter_has_no_topic_of_the_rule"]
+find = '''
+                if !level_eq(r, f, subst) {
+                    return true;'''
+replace = '''
+                if !level_eq(r, f, None) {
+                    return true;'''
+fails = ["D1: no topic is that of a rule and of a filter disjoint from it"]
+
+# `$` is not looked at in the texts: `#` keeps `$c/#`.
+[[mutants]]
+name = "texts-without-the-dollar-test"
+harnesses = ["a_pattern_covered_as_a_text_is_covered_for_each_identity"]
+find = '''
+    if dollar(rule) != dollar(filter) {
+        return false;
+    }'''
+replace = ""
+fails = ["T1: a pattern that covers another as a text gives all that it gave"]
