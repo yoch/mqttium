@@ -8,6 +8,7 @@ use crate::contract::retained::RetainMask;
 use crate::contract::subscription_id::ReceiverIds;
 use crate::contract::wide::{MIN_WIDE_TARGETS, WideTarget, WideTargets};
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 /// The copies of `publication` for `selected`, one by one: at most
 /// `MIN_WIDE_TARGETS - 1`, see [`packed`].
@@ -57,31 +58,51 @@ pub(super) fn packed<'a>(
     }
 }
 
-/// `recipe`, with the identifiers `ids` of its receivers, if any of them has one.
-/// `selected` are those receivers, in the order of the recipe, which is that of
-/// their sessions; `ids` may have others too.
-pub(super) fn with_identifiers<'a>(
-    recipe: Recipe,
-    selected: impl Iterator<Item = &'a Selected>,
+/// The identifiers of the copies for `selected`, by session, each under what
+/// `name` makes of its place, if it makes anything: those of `ids` for the
+/// subscriptions of a session, which may have others too, and for a group its
+/// own.
+pub(super) fn named<'a, N: Copy + Ord>(
+    selected: impl Iterator<Item = &'a Selected> + Clone,
     ids: Option<&ReceiverIds<SessionId>>,
-) -> Result<Recipe, Stop> {
-    let Some(ids) = ids else {
-        return Ok(recipe);
-    };
-    let mut places = selected.map(|to| to.session).zip(0_u32..).peekable();
-    let identifiers = ids.renamed(|session| {
-        while places.next_if(|(to, _)| *to < session).is_some() {}
-        places
-            .next_if(|(to, _)| *to == session)
-            .map(|(_, place)| place)
+    name: impl Fn(usize) -> Option<N>,
+) -> Result<Option<ReceiverIds<N>>, Stop> {
+    let mut named = Vec::new();
+    if let Some(ids) = ids {
+        let own = selected.clone().enumerate();
+        let mut own = own.filter(|(_, to)| to.group.is_none()).peekable();
+        let place = |session: SessionId| {
+            while own.next_if(|(_, to)| to.session < session).is_some() {}
+            let (place, _) = own.next_if(|(_, to)| to.session == session)?;
+            name(place)
+        };
+        ids.rename(place, &mut named);
+    }
+    let of_groups = selected.enumerate().filter_map(|(place, to)| {
+        let id = to.group?.identifier()?;
+        Some((name(place)?, id))
     });
-    Ok(match identifiers.map_err(|_| IMPOSSIBLE)? {
+    named.extend(of_groups);
+    ReceiverIds::new(named).map_err(|_| IMPOSSIBLE)
+}
+
+/// [`named`] by the places of the copies, for [`with_identifiers`].
+pub(super) fn by_place<'a>(
+    selected: impl Iterator<Item = &'a Selected> + Clone,
+    ids: Option<&ReceiverIds<SessionId>>,
+) -> Result<Option<ReceiverIds<u32>>, Stop> {
+    named(selected, ids, |place| u32::try_from(place).ok())
+}
+
+/// `recipe`, with the identifiers `ids` of its copies, if any of them has one.
+pub(super) fn with_identifiers(recipe: Recipe, ids: Option<ReceiverIds<u32>>) -> Recipe {
+    match ids {
         Some(identifiers) => Recipe::WithIdentifiers(WithIdentifiers {
             inner: Box::new(recipe),
             identifiers,
         }),
         None => recipe,
-    })
+    }
 }
 
 /// Wide commands of messages in flight at most. Each is a long commit of its

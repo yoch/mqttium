@@ -74,6 +74,7 @@ impl Owner {
             message_held: false,
             qos0_queues: None,
             lines: None,
+            turns: alloc::vec::Vec::new(),
         };
         let change = match if self.revision.checked_next().is_ok() {
             self.plan_change(input, &mut draft)

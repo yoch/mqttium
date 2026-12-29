@@ -1,12 +1,14 @@
-//! The Subscription Identifiers of what the broker sends (MQTT 5 §3.3.2.3.8 and
-//! §3.3.4), against the real executable over loopback TCP, with bytes written
-//! here: for a session that is stored and for one that ends with its
-//! connection, and once the broker was started again in each storage mode.
+//! The copies that subscriptions give: their Subscription Identifiers (MQTT 5
+//! §3.3.2.3.8 and §3.3.4) and the shared subscriptions (§4.8.2), against the real
+//! executable over loopback TCP, with bytes written here: for a session that is
+//! stored and for one that ends with its connection, and once the broker was
+//! started again in each storage mode.
 //!
 //! Native witnesses of the conformance gate: a message `conformance-guard:
 //! <name>` names what must hold before a claim is graded, `conformance-assert:
 //! <name>` the claim's own observation. No absence is inferred from a silent
-//! read: each publication that must have no identifier is read.
+//! read: each publication that must have no identifier is read, and a client that
+//! must not get a message gets the next one.
 #![cfg(target_os = "linux")]
 
 use std::collections::VecDeque;
@@ -38,7 +40,7 @@ struct Broker {
 impl Broker {
     fn start(mode: &'static str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-subscription-identifier-{}-{}",
+            "mqttiumd-subscription-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -120,9 +122,15 @@ type Read1 = (String, Vec<u32>, String);
 impl Client {
     /// The connection, its session of `expiry` seconds in MQTT 5, with a Will on
     /// a topic if one is given, and its CONNACK's body.
-    fn connect(
+    fn connect(to: SocketAddr, level: (u8, u32), id: &str, will: Option<&str>) -> (Self, Vec<u8>) {
+        Self::connect_with(to, level, 0, id, will)
+    }
+
+    /// `connect`, whose Connect Flags have those of `flags` too.
+    fn connect_with(
         to: SocketAddr,
         (level, expiry): (u8, u32),
+        flags: u8,
         id: &str,
         will: Option<&str>,
     ) -> (Self, Vec<u8>) {
@@ -136,7 +144,8 @@ impl Client {
         };
         let mut body = b"\0\x04MQTT".to_vec();
         // A Will at QoS 1 that is not retained.
-        body.extend([level, if will.is_some() { 0x0c } else { 0 }, 0, 0]);
+        let of_will = if will.is_some() { 0x0c } else { 0 };
+        body.extend([level, flags | of_will, 0, 0]);
         if level == 5 {
             body.extend([5, 0x11]);
             body.extend(expiry.to_be_bytes());
@@ -193,6 +202,10 @@ impl Client {
     /// Subscribes to `filters` at QoS 2 in one packet, with the identifier `id`
     /// if it is not 0. Its options are `options`.
     fn subscribe(&mut self, id: u32, options: u8, filters: &[&str]) {
+        self.subscribe_at(2, id, options, filters);
+    }
+
+    fn subscribe_at(&mut self, qos: u8, id: u32, options: u8, filters: &[&str]) {
         let mut body = vec![0, 7];
         if id == 0 {
             body.push(0);
@@ -203,10 +216,10 @@ impl Client {
         }
         for filter in filters {
             body.extend(text(filter));
-            body.push(2 | options);
+            body.push(qos | options);
         }
         self.send(0x82, &body);
-        let granted = [vec![0, 7, 0], vec![2; filters.len()]].concat();
+        let granted = [vec![0, 7, 0], vec![qos; filters.len()]].concat();
         assert_eq!(self.read(), (0x90, granted), "conformance-guard: granted");
     }
 
@@ -230,6 +243,11 @@ impl Client {
 
     /// The next publication, acknowledged. It has no property but identifiers.
     fn reads(&mut self) -> Read1 {
+        self.reads_at().1
+    }
+
+    /// The next publication, acknowledged, and its QoS.
+    fn reads_at(&mut self) -> (u8, Read1) {
         let (first, body) = self.read();
         assert_eq!(first & 0xf0, 0x30, "conformance-guard: a publication");
         let qos = first >> 1 & 3;
@@ -259,7 +277,30 @@ impl Client {
             }
         }
         let part = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
-        (part(&body[2..topic]), ids, part(&body[end..]))
+        let read = (part(&body[2..topic]), ids, part(&body[end..]));
+        (qos, read)
+    }
+
+    /// The payloads of the publications before the one on `end`, with their QoS.
+    fn reads_until_the_end(&mut self) -> Vec<(u8, String)> {
+        let mut read = Vec::new();
+        loop {
+            let (qos, (topic, _, payload)) = self.reads_at();
+            if topic == "end" {
+                return read;
+            }
+            read.push((qos, payload));
+        }
+    }
+
+    /// The Packet Identifier of the next packet, a publication at `qos` which is
+    /// not acknowledged.
+    fn is_sent(&mut self, qos: u8, dup: bool) -> [u8; 2] {
+        let (first, body) = self.read();
+        let expected = 0x30 | qos << 1 | u8::from(dup) << 3;
+        assert_eq!(first, expected, "conformance-guard: sent ({body:02x?})");
+        let topic = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+        [body[topic], body[topic + 1]]
     }
 
     /// The connection ends without its Will.
@@ -358,26 +399,31 @@ fn a_copy_has_the_identifiers_of_all_the_subscriptions_that_match() {
     }
 }
 
-/// The CONNACK does not say that Subscription Identifiers are not available
-/// (§3.2.2.3.12).
-#[test]
-fn the_connack_announces_the_identifiers() {
-    let broker = Broker::start("volatile");
+/// The value of the `property` of a CONNACK.
+fn announced(broker: &Broker, property: u8) -> Vec<u8> {
     let (_, connack) = Client::connect(broker.address, (5, HOUR), "told", None);
     let mut at = 3;
     while at < connack.len() {
         let length = match connack[at] {
-            0x29 => {
-                assert_eq!(connack[at + 1], 1);
-                return;
-            }
             0x13 | 0x21 | 0x22 => 2,
             0x11 | 0x27 => 4,
-            0x24 | 0x25 | 0x28 | 0x2a => 1,
+            0x24 | 0x25 | 0x28 | 0x29 | 0x2a => 1,
             other => panic!("property {other:#04x} in {connack:02x?}"),
         };
+        let value = &connack[at + 1..at + 1 + length];
+        if connack[at] == property {
+            return value.to_vec();
+        }
         at += 1 + length;
     }
+    panic!("no property {property:#04x} in {connack:02x?}");
+}
+
+/// The CONNACK says that Subscription Identifiers are available (§3.2.2.3.12).
+#[test]
+fn the_connack_announces_the_identifiers() {
+    let broker = Broker::start("volatile");
+    assert_eq!(announced(&broker, 0x29), [1]);
 }
 
 /// The identifier is that of the subscription: a SUBSCRIBE that replaces it
@@ -468,4 +514,326 @@ fn an_older_client_reads_no_identifier() {
     broker.client("publisher").publish(1, false, "a", "x");
     assert_eq!(client.reads(), read("a", &[9], "x"));
     assert_eq!(older.read(), (0x30, b"\0\x01ax".to_vec()));
+}
+
+/// Members of the group `$share/g/work/+` at QoS 2, which subscribe to `end` too.
+/// Their sessions are stored.
+fn members<const N: usize>(broker: &Broker, ids: [&str; N]) -> [Client; N] {
+    members_for(HOUR, broker, ids)
+}
+
+/// The same, with sessions of `expiry` seconds.
+fn members_for<const N: usize>(expiry: u32, broker: &Broker, ids: [&str; N]) -> [Client; N] {
+    ids.map(|id| {
+        let (mut member, _) = Client::connect(broker.address, (5, expiry), id, None);
+        member.subscribe(0, 0, &["$share/g/work/+", "end"]);
+        member
+    })
+}
+
+/// A message that matches the filter of a group goes to one of its members, each
+/// in its turn while they all read. It goes to the other clients that subscribe,
+/// and to another group on the same filter, as if there were none. A client of
+/// MQTT 3.1.1 may be a member too.
+#[test]
+fn a_group_gets_one_copy_of_each_message() {
+    // The sessions of its members end with their connection, or one of the two, or
+    // none.
+    for expiry in [[0, 0], [0, HOUR], [HOUR, HOUR]] {
+        let broker = Broker::start("volatile");
+        let [mut one] = members_for(expiry[0], &broker, ["one"]);
+        let [mut two] = members_for(expiry[1], &broker, ["two"]);
+        let (mut older, _) = Client::connect(broker.address, (4, 0), "older", None);
+        older.send(0x82, b"\0\x01\0\x0f$share/g/work/+\0\0\x03end\0");
+        assert_eq!(older.read(), (0x90, vec![0, 1, 0, 0]));
+        let mut other_group = broker.client("other group");
+        other_group.subscribe(0, 0, &["$share/h/work/+", "end"]);
+        let mut alone = broker.client("alone");
+        alone.subscribe(0, 0, &["work/#", "end"]);
+        let mut publisher = broker.client("publisher");
+        for qos in 0..=2 {
+            let sent: Vec<_> = (0..6).map(|number| (qos, number.to_string())).collect();
+            for (_, payload) in &sent {
+                publisher.publish(qos, false, "work/a", payload);
+            }
+            publisher.publish(qos, false, "end", "");
+            assert_eq!(alone.reads_until_the_end(), sent, "{expiry:?}");
+            assert_eq!(other_group.reads_until_the_end(), sent, "{expiry:?}");
+            let mut read = [one.reads_until_the_end(), two.reads_until_the_end()].concat();
+            for _ in 0..2 {
+                let (first, body) = older.read();
+                assert_eq!((first, &body[..8]), (0x30, &b"\0\x06work/a"[..]));
+                read.push((qos, String::from_utf8(body[8..].to_vec()).unwrap()));
+            }
+            assert_eq!(older.read(), (0x30, b"\0\x03end".to_vec()));
+            read.sort();
+            assert_eq!(read, sent, "qos {qos}, {expiry:?}");
+        }
+    }
+}
+
+/// MQTT-4.8.2-3: each member gets its copies at the QoS that it was granted, not
+/// at that of the message, nor of another member.
+#[test]
+fn a_member_gets_its_copies_at_its_granted_qos() {
+    let broker = Broker::start("volatile");
+    let mut members = [0, 1, 2].map(|qos| {
+        let mut member = broker.client(&format!("at {qos}"));
+        member.subscribe_at(qos, 0, 0, &["$share/g/a", "end"]);
+        member
+    });
+    let mut publisher = broker.client("publisher");
+    for sent in 0..=2 {
+        for _ in 0..3 {
+            publisher.publish(sent, false, "a", "x");
+        }
+        publisher.publish(sent, false, "end", "");
+        for (granted, member) in (0..).zip(&mut members) {
+            assert_eq!(
+                member.reads_until_the_end(),
+                [(sent.min(granted), "x".to_owned())],
+                "conformance-assert: granted-qos-of-the-member (granted {granted}, sent {sent})"
+            );
+        }
+    }
+}
+
+/// MQTT-4.8.2-4 and MQTT-4.8.2-5: a message at QoS 2 that a member was sent stays
+/// its own when its connection breaks. It gets the rest when it is back, and
+/// nobody gets it if its session ends.
+#[test]
+fn a_started_qos2_delivery_stays_with_its_member() {
+    let broker = Broker::start("volatile");
+    let mut publisher = broker.client("publisher");
+    for (round, received, ends) in [
+        ("sent", false, false),
+        ("received", true, false),
+        ("ended", false, true),
+    ] {
+        let [mut one, mut two] = members(&broker, [round, &format!("{round} too")]);
+        publisher.publish(2, false, "work/a", "x");
+        let packet = one.is_sent(2, false);
+        if received {
+            one.send(0x50, &packet);
+            assert_eq!(one.read(), (0x62, packet.to_vec()));
+        }
+        // It closes without a DISCONNECT.
+        drop(one);
+        let flags = if ends { 2 } else { 0 };
+        let (mut one, connack) =
+            Client::connect_with(broker.address, (5, HOUR), flags, round, None);
+        assert_eq!(
+            connack[0],
+            u8::from(!ends),
+            "conformance-guard: session ({round})"
+        );
+        if received {
+            let resumed = one.read();
+            assert_eq!(
+                resumed,
+                (0x62, packet.to_vec()),
+                "conformance-assert: qos2-delivery-completed ({round})"
+            );
+            one.send(0x70, &packet);
+        } else if !ends {
+            let again = one.is_sent(2, true);
+            assert_eq!(
+                again, packet,
+                "conformance-assert: qos2-delivery-completed ({round})"
+            );
+            one.send(0x50, &packet);
+            assert_eq!(one.read(), (0x62, packet.to_vec()));
+            one.send(0x70, &packet);
+        }
+        publisher.publish(2, false, "end", "");
+        let read = two.reads_until_the_end();
+        assert!(
+            read.is_empty(),
+            "conformance-assert: qos2-message-of-another-member ({round}: {read:?})"
+        );
+        if !ends {
+            assert!(one.reads_until_the_end().is_empty(), "{round}");
+        }
+        // The group of the next round has its own members only.
+        for mut member in [one, two] {
+            member.send(0xa2, &[&[0, 8, 0][..], &text("$share/g/work/+")].concat());
+            assert_eq!(member.read().0, 0xb0);
+        }
+    }
+}
+
+/// What the members of a group read once one of them has refused a message at
+/// `qos` with the packet `refusal`: the others at once, and all of them when this
+/// one is back.
+fn read_once_refused(qos: u8, refusal: u8) -> Vec<(u8, String)> {
+    let broker = Broker::start("volatile");
+    let mut publisher = broker.client("publisher");
+    let [mut one, mut two] = members(&broker, ["refuses", "other"]);
+    publisher.publish(qos, false, "work/a", "x");
+    let [high, low] = one.is_sent(qos, false);
+    one.send(refusal, &[high, low, 0x80]);
+    publisher.publish(qos, false, "end", "");
+    let mut read = [one.reads_until_the_end(), two.reads_until_the_end()].concat();
+    one.leaves();
+    one = broker.client("refuses");
+    publisher.publish(qos, false, "end", "");
+    read.extend(one.reads_until_the_end());
+    read.extend(two.reads_until_the_end());
+    read
+}
+
+/// MQTT-4.8.2-6: a message that a member refuses goes to nobody else, nor to this
+/// one again.
+#[test]
+fn a_message_refused_by_a_puback_goes_to_nobody_else() {
+    let read = read_once_refused(1, 0x40);
+    assert!(
+        read.is_empty(),
+        "conformance-assert: refused-by-puback-discarded ({read:?})"
+    );
+}
+
+/// The same with a PUBREC.
+#[test]
+fn a_message_refused_by_a_pubrec_goes_to_nobody_else() {
+    let read = read_once_refused(2, 0x50);
+    assert!(
+        read.is_empty(),
+        "conformance-assert: refused-by-pubrec-discarded ({read:?})"
+    );
+}
+
+/// A member that is away gets nothing while another is connected. Once they are
+/// all away, what is stored for one of them waits for it.
+#[test]
+fn a_connected_member_goes_first() {
+    let broker = Broker::start("volatile");
+    let [one, mut two] = members(&broker, ["one", "two"]);
+    one.leaves();
+    let mut publisher = broker.client("publisher");
+    for number in 0..4 {
+        publisher.publish(1, false, "work/a", &number.to_string());
+        assert_eq!(two.reads(), read("work/a", &[], &number.to_string()));
+    }
+    two.leaves();
+    for payload in ["x", "y"] {
+        publisher.publish(1, false, "work/a", payload);
+    }
+    publisher.publish(1, false, "end", "");
+    let mut read = Vec::new();
+    for id in ["one", "two"] {
+        let mut member = broker.client(id);
+        let of = member.reads_until_the_end();
+        assert_eq!(of.len(), 1, "{id}: {of:?}");
+        read.extend(of);
+    }
+    read.sort();
+    assert_eq!(read, [(1, "x".to_owned()), (1, "y".to_owned())]);
+}
+
+/// No retained message comes with a shared subscription, whatever its Retain
+/// Handling. A group ends with the UNSUBSCRIBE of its last member, which names
+/// its whole filter.
+#[test]
+fn a_shared_subscription_begins_and_ends_without_a_message() {
+    let broker = Broker::start("volatile");
+    let mut publisher = broker.client("publisher");
+    publisher.publish(1, true, "work/a", "kept");
+    let [mut member] = members(&broker, ["member"]);
+    publisher.publish(1, true, "work/a", "live");
+    assert_eq!(member.reads(), read("work/a", &[], "live"));
+    for (filter, code) in [
+        ("work/+", 0x11),
+        ("$share/g/work/+", 0),
+        ("$share/g/work/+", 0x11),
+    ] {
+        member.send(0xa2, &[&[0, 8, 0][..], &text(filter)].concat());
+        assert_eq!(member.read(), (0xb0, vec![0, 8, 0, code]), "{filter}");
+    }
+    publisher.publish(1, false, "work/a", "after");
+    publisher.publish(1, false, "end", "");
+    assert!(member.reads_until_the_end().is_empty());
+}
+
+/// A client with three subscriptions for one message: its own, with the
+/// identifier 7, and as the only member of two groups, one with 300.
+fn three_times(broker: &Broker, expiry: u32, id: &str) -> Client {
+    let (mut client, _) = Client::connect(broker.address, (5, expiry), id, None);
+    client.subscribe(7, 0, &["+"]);
+    client.subscribe(300, 0, &["$share/g/t"]);
+    client.subscribe(0, 0, &["$share/h/#"]);
+    client
+}
+
+/// The identifiers of the next three copies, which are of `payload`.
+fn three_copies(client: &mut Client, payload: &str) -> [Vec<u32>; 3] {
+    let mut ids = [(); 3].map(|()| {
+        let (topic, ids, read) = client.reads();
+        assert_eq!((&topic[..], &read[..]), ("t", payload));
+        ids
+    });
+    ids.sort();
+    ids
+}
+
+/// MQTT-3.3.4-5: a client gets a copy for its own subscriptions, and one for each
+/// group that chose it. Each has the identifiers of its subscriptions alone.
+#[test]
+fn each_copy_of_a_client_has_its_own_identifiers() {
+    for expiry in [HOUR, 0] {
+        let broker = Broker::start("volatile");
+        let mut client = three_times(&broker, expiry, "three");
+        let mut publisher = broker.client("publisher");
+        for qos in 0..=2 {
+            for retain in [false, true] {
+                let payload = format!("{qos} {retain}");
+                publisher.publish(qos, retain, "t", &payload);
+                assert_eq!(
+                    three_copies(&mut client, &payload),
+                    [vec![], vec![7], vec![300]],
+                    "conformance-assert: identifiers-of-each-copy (qos {qos}, retain {retain}, \
+                     {expiry} s)"
+                );
+            }
+        }
+        // It closes without a DISCONNECT.
+        drop(Client::connect(
+            broker.address,
+            (5, HOUR),
+            "gone",
+            Some("t"),
+        ));
+        assert_eq!(
+            three_copies(&mut client, "will"),
+            [vec![], vec![7], vec![300]]
+        );
+    }
+}
+
+/// So have the copies that are stored for a client, once the broker was started
+/// again. It still knows the groups then.
+#[test]
+fn the_stored_copies_of_a_client_have_their_own_identifiers() {
+    for mode in ["volatile", "log", "durable"] {
+        let mut broker = Broker::start(mode);
+        three_times(&broker, HOUR, "away").leaves();
+        broker.client("publisher").publish(1, false, "t", "before");
+        broker.starts_again();
+        let mut client = broker.client("away");
+        let mut publisher = broker.client("publisher");
+        for payload in ["before", "after"] {
+            if payload == "after" {
+                publisher.publish(1, false, "t", payload);
+            }
+            let copies = three_copies(&mut client, payload);
+            assert_eq!(copies, [vec![], vec![7], vec![300]], "{mode}, {payload}");
+        }
+    }
+}
+
+/// The CONNACK says that shared subscriptions are available (§3.2.2.3.13).
+#[test]
+fn the_connack_announces_the_shared_subscriptions() {
+    let broker = Broker::start("volatile");
+    assert_eq!(announced(&broker, 0x2a), [1]);
 }

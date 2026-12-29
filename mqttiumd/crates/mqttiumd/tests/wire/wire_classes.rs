@@ -412,10 +412,10 @@ fn no_property_is_sent_to_a_client_that_refused_problem_information() {
     assert_eq!(read_packet(&mut client), (0x90, vec![0, 4, 0, 1]));
     // DISCONNECT of the broker: a reason and an empty property list.
     let mut body = vec![0, 5, 0];
-    text("$share/group/t", &mut body);
+    text("$share//t", &mut body);
     body.push(1);
     client.write_all(&packet(0x82, &body)).unwrap();
-    assert_eq!(until_close(&mut client), [0xe0, 2, 0x9e, 0]);
+    assert_eq!(until_close(&mut client), [0xe0, 2, 0x82, 0]);
     for (name, first, body, reason) in [
         ("a malformed packet", 0xc1u8, vec![], 0x81u8),
         (

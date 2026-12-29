@@ -1,7 +1,10 @@
 //! Indexed per-destination routing projection, shared by durable and volatile
 //! admission (ADR 0051).
 use super::filter_tree::FilterTree;
+use super::groups::Groups;
 use super::*;
+use crate::contract::subscription_id::GroupCopy;
+use crate::contract::topic::{matched, shared};
 use crate::filter_hash::FilterHash;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -13,8 +16,8 @@ pub(super) const DEFAULT_TARGETS: usize = 1_024;
 const INLINE_TARGETS: usize = 8;
 
 /// The work a selection is charged (`Owner::selection_work`): per target,
-/// more when wildcard filters may overlap on it; per wildcard filter; per
-/// session whose read right is asked; for the route table.
+/// more when wildcard filters may overlap on it; per wildcard filter, and per
+/// member of a group; per session whose read right is asked; for the route table.
 const TARGET_WORK: u64 = 8;
 const WILDCARD_TARGET_WORK: u64 = 16;
 const WILDCARD_WORK: u64 = 2;
@@ -42,6 +45,8 @@ pub(super) struct Selected {
     pub(super) revision: Revision,
     pub(super) qos: Qos,
     pub(super) rap: bool,
+    /// None: the copy is for its own subscriptions, all together.
+    pub(super) group: Option<GroupCopy>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Refusal {
@@ -53,9 +58,12 @@ pub(super) struct Selection {
     inline: [Option<Selected>; INLINE_TARGETS],
     wide: Option<Vec<Selected>>,
     count: usize,
-    /// The Subscription Identifiers of the receivers: also of those that
-    /// `retain` left out.
+    /// The Subscription Identifiers that the receivers get for their own
+    /// subscriptions: also of those that `retain` left out.
     identifiers: Option<ReceiverIds<SessionId>>,
+    /// A copy was chosen for a group, even if `retain` left it out: the bytes of
+    /// the longest identifier that such a one has.
+    of_groups: Option<usize>,
 }
 impl Selection {
     pub(super) const fn empty() -> Self {
@@ -64,6 +72,7 @@ impl Selection {
             wide: None,
             count: 0,
             identifiers: None,
+            of_groups: None,
         }
     }
     pub(super) fn len(&self) -> usize {
@@ -72,11 +81,45 @@ impl Selection {
     pub(super) fn identifiers(&self) -> Option<&ReceiverIds<SessionId>> {
         self.identifiers.as_ref()
     }
+    /// The identifiers of the copies, by their places.
+    pub(super) fn identifiers_by_place(&self) -> Result<Option<ReceiverIds<u32>>, Stop> {
+        if self.identifiers.is_none() && self.of_groups.is_none() {
+            return Ok(None);
+        }
+        receivers::by_place(self.iter(), self.identifiers())
+    }
+    /// Those of the copies that are the only one of their session here, by
+    /// session.
+    pub(super) fn identifiers_by_session(&self) -> Result<Option<ReceiverIds<SessionId>>, Stop> {
+        if self.of_groups.is_none() {
+            return Ok(self.identifiers.clone());
+        }
+        receivers::named(self.iter(), self.identifiers(), |place| {
+            let only = self.get(place).filter(|_| !self.has_another(place));
+            only.map(|to| to.session)
+        })
+    }
+    fn get(&self, place: usize) -> Option<&Selected> {
+        match &self.wide {
+            Some(items) => items.get(place),
+            None => self.inline.get(place)?.as_ref(),
+        }
+    }
+    /// Whether the session of the copy at `place` has another one here: it is a
+    /// member of a group, or of several, that chose it.
+    pub(super) fn has_another(&self, place: usize) -> bool {
+        self.of_groups.is_some() && {
+            let session = |place| self.get(place).map(|to| to.session);
+            let of = session(place);
+            session(place + 1) == of || (place > 0 && session(place - 1) == of)
+        }
+    }
     /// The properties of the copies of a message that has those of `message`.
     pub(super) fn copies(&self, message: Option<Arc<PublishProperties>>) -> CopyProperties {
         CopyProperties {
             message,
             identifiers: self.identifiers.clone(),
+            of_groups: self.of_groups.unwrap_or(0),
         }
     }
     pub(super) fn iter(&self) -> SelectionIter<'_> {
@@ -101,6 +144,32 @@ impl Selection {
             self.count = items.len();
             self.wide = Some(items);
         }
+    }
+    /// How many copies above QoS 0 `session` gets. The first `own` receivers are by
+    /// session.
+    pub(super) fn copies_for(&self, session: SessionId, own: usize) -> u32 {
+        let counts = |item: &Selected| item.session == session && item.qos != Qos::AtMostOnce;
+        let (of_itself, of_groups) = match &self.wide {
+            Some(items) => {
+                let (own, others) = items.split_at(own);
+                let at = own.binary_search_by_key(&session, |item| item.session);
+                let others = others.iter().filter(|item| counts(item)).count();
+                (at.is_ok_and(|at| counts(&own[at])), others)
+            }
+            None => {
+                let (own, others) = self.inline.split_at(own);
+                let others = others.iter().flatten().filter(|item| counts(item)).count();
+                (own.iter().flatten().any(counts), others)
+            }
+        };
+        u32::from(of_itself) + of_groups as u32
+    }
+    /// Adds the copy of a group. The receivers have no order then
+    /// (`sort_copies`).
+    pub(super) fn push_for_group(&mut self, item: Selected) {
+        let bytes = item.group.map_or(0, GroupCopy::wire_len);
+        self.of_groups = self.of_groups.max(Some(bytes));
+        self.push(item);
     }
     /// Keeps the receivers `keep` accepts, in their order.
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Selected) -> bool) {
@@ -134,6 +203,17 @@ impl Selection {
                 .sort_unstable_by_key(|item| item.map(|target| target.session));
         }
     }
+    /// By session, the copy for its own subscriptions before those for groups.
+    pub(super) fn sort_copies(&mut self) {
+        if self.of_groups.is_none() {
+            return;
+        }
+        let key = |item: &Selected| (item.session, item.group);
+        match &mut self.wide {
+            Some(items) => items.sort_unstable_by_key(key),
+            None => self.inline[..self.count].sort_unstable_by_key(|item| item.as_ref().map(key)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -157,7 +237,7 @@ impl<'a> Iterator for SelectionIter<'a> {
     }
 }
 
-/// The routes of the exact filters of one hash. The filter is compared in
+/// What the exact filters of one hash lead to. The filter is compared in
 /// full: one that shares the hash of another has its own routes.
 #[derive(Debug)]
 enum ExactBucket {
@@ -176,7 +256,7 @@ impl ExactBucket {
         }
     }
 
-    /// The routes of `topic`, in an entry made where it is missing.
+    /// What `topic` leads to, in an entry made where it is missing.
     fn bucket(&mut self, topic: &SharedBytes) -> &mut Vec<usize> {
         if let Self::Single(key, indices) = self
             && key != topic
@@ -241,13 +321,13 @@ impl core::fmt::Debug for Access {
 /// about once, for its first route that is not fully covered. The first
 /// sessions are kept in place, the others in a map.
 #[derive(Default)]
-struct ReadRights {
+pub(super) struct ReadRights {
     first: [Option<(SessionId, bool)>; INLINE_TARGETS],
     others: FlatMap<SessionId, bool>,
 }
 
 impl ReadRights {
-    fn of(&mut self, session: SessionId, ask: impl FnOnce() -> bool) -> bool {
+    pub(super) fn of(&mut self, session: SessionId, ask: impl FnOnce() -> bool) -> bool {
         for place in &mut self.first {
             match place {
                 Some((asked, answer)) if *asked == session => return *answer,
@@ -259,20 +339,102 @@ impl ReadRights {
     }
 }
 
-/// Deterministic hash-indexed exact-map + tree of the wildcard filters
-/// pointing at indices in `Owner::routes`.
+/// Deterministic hash-indexed exact-map + tree of the wildcard filters, each
+/// with a list of numbers: its routes or its groups, by their places.
 #[derive(Debug)]
-pub(super) struct RouteIndex {
+pub(super) struct FilterIndex {
     /// Under the hash of their filter by `key`; only looked up, never
     /// walked, so that nothing depends on the key.
     exact: SegmentedMap<FilterHash, ExactBucket>,
     key: FilterKey,
     wildcard: FilterTree,
+}
+
+impl FilterIndex {
+    pub(super) fn new(key: FilterKey, limit: usize) -> Self {
+        Self {
+            exact: SegmentedMap::with_limit(limit),
+            key,
+            wildcard: FilterTree::default(),
+        }
+    }
+
+    /// Lets `edit` change the list of `filter`, empty if the index does not
+    /// hold it. The index then holds it if its list is not.
+    pub(super) fn edit<R>(
+        &mut self,
+        filter: &SharedBytes,
+        edit: impl FnOnce(&mut Vec<usize>) -> R,
+    ) -> R {
+        let bytes = filter.as_slice();
+        if has_wildcard(bytes) {
+            return self.wildcard.edit(bytes, edit);
+        }
+        let hash = self.key.hash(bytes);
+        let entry = self.exact.get_or_insert_with(hash, || {
+            ExactBucket::Single(filter.clone(), Vec::with_capacity(1))
+        });
+        let list = entry.bucket(filter);
+        let result = edit(list);
+        if list.is_empty() && entry.prune() {
+            self.exact.remove(&hash);
+        }
+        result
+    }
+
+    /// Calls `f` with the list of each filter that matches `topic`.
+    pub(super) fn visit<'a, F>(&'a self, topic: &[u8], f: &mut F)
+    where
+        F: FnMut(&'a [usize]),
+    {
+        if let Some(exact) = self
+            .exact
+            .get(&self.key.hash(topic))
+            .and_then(|bucket| bucket.get(topic))
+        {
+            f(exact);
+        }
+        if self.wildcard.is_empty() {
+            return;
+        }
+        let mut stack_levels: [&[u8]; 32] = [&[]; 32];
+        let mut level_count = 0usize;
+        let mut overflow_levels: Option<Vec<&[u8]>> = None;
+        for seg in topic.split(|&b| b == b'/') {
+            if let Some(v) = &mut overflow_levels {
+                v.push(seg);
+            } else if level_count < stack_levels.len() {
+                stack_levels[level_count] = seg;
+                level_count += 1;
+            } else {
+                let mut v = Vec::with_capacity(64);
+                v.extend_from_slice(&stack_levels);
+                v.push(seg);
+                overflow_levels = Some(v);
+            }
+        }
+        let levels = match &overflow_levels {
+            Some(v) => v.as_slice(),
+            None => &stack_levels[..level_count],
+        };
+        self.wildcard.visit(levels, f);
+    }
+}
+
+/// The routes of `Owner::routes`, by their places there: those of shared
+/// subscriptions in their groups, the others under their filters.
+#[derive(Debug)]
+pub(super) struct RouteIndex {
+    filters: FilterIndex,
+    pub(super) groups: Groups,
+    /// How many routes have a filter with a wildcard, and how many are in a
+    /// group: none is both.
     wildcard_count: usize,
     /// The routes to the topics of the broker (`broker_topics::reads`).
     broker_count: usize,
-    /// Where each route of the table stands among the routes of its filter:
-    /// a removal finds its own entry, however many share the filter.
+    grouped_count: usize,
+    /// Where each route of the table stands among the routes of its filter, or
+    /// of its group: a removal finds its own entry, however many share it.
     places: Vec<usize>,
     /// The policy every selection asks for the sessions of the routes that
     /// are not fully covered, and how many indexed routes are not.
@@ -295,11 +457,11 @@ pub(super) fn has_wildcard(filter: &[u8]) -> bool {
 impl RouteIndex {
     pub(super) fn new(key: FilterKey, max_routes: usize) -> Self {
         Self {
-            exact: SegmentedMap::with_limit(max_routes),
-            key,
-            wildcard: FilterTree::default(),
+            filters: FilterIndex::new(key, max_routes),
+            groups: Groups::new(key, max_routes),
             wildcard_count: 0,
             broker_count: 0,
+            grouped_count: 0,
             places: Vec::new(),
             access: Access::default(),
             uncovered: 0,
@@ -316,39 +478,49 @@ impl RouteIndex {
         self.wildcard_count > 0
     }
 
-    pub(super) fn wildcard_count(&self) -> usize {
-        self.wildcard_count
+    /// Whether the client of `session` may read `topic`.
+    pub(super) fn can_read(&self, session: &Session, topic: &[u8]) -> bool {
+        self.access.0.can_read(
+            session.owner.as_ref().map(SharedBytes::as_slice),
+            session.client_id.as_slice(),
+            topic,
+        )
     }
 
     pub(super) fn broker_count(&self) -> usize {
         self.broker_count
     }
 
-    /// Lets `edit` change the routes of `filter`, none if the index does not
-    /// hold it. The index then holds it if it has a route.
+    /// Lets `edit` change the routes of `filter`, or those of the group that it
+    /// names, none if the index does not hold it. The index then holds it if it
+    /// has a route.
     fn edit<R>(&mut self, filter: &SharedBytes, edit: impl FnOnce(&mut Vec<usize>) -> R) -> R {
-        let bytes = filter.as_slice();
-        if has_wildcard(bytes) {
-            return self.wildcard.edit(bytes, edit);
+        if shared(filter.as_slice()).is_some() {
+            self.groups.edit(filter, edit)
+        } else {
+            self.filters.edit(filter, edit)
         }
-        let hash = self.key.hash(bytes);
-        let entry = self.exact.get_or_insert_with(hash, || {
-            ExactBucket::Single(filter.clone(), Vec::with_capacity(1))
-        });
-        let routes = entry.bucket(filter);
-        let result = edit(routes);
-        if routes.is_empty() && entry.prune() {
-            self.exact.remove(&hash);
-        }
-        result
+    }
+
+    /// The counts of the routes like those of `filter`.
+    fn counts_of(&mut self, filter: &SharedBytes) -> impl Iterator<Item = &mut usize> {
+        let broker = super::broker_topics::reads(filter).then_some(&mut self.broker_count);
+        let filter = filter.as_slice();
+        let of_kind = if shared(filter).is_some() {
+            Some(&mut self.grouped_count)
+        } else {
+            has_wildcard(filter).then_some(&mut self.wildcard_count)
+        };
+        broker.into_iter().chain(of_kind)
     }
 
     /// Adds the route the table just took at its end. Another route of its
     /// filter, if there is one.
     fn push(&mut self, route: &Route) -> Option<usize> {
         self.uncovered += usize::from(!route.fully_covered);
-        self.wildcard_count += usize::from(has_wildcard(route.topic.as_slice()));
-        self.broker_count += usize::from(super::broker_topics::reads(&route.topic));
+        for count in self.counts_of(&route.topic) {
+            *count += 1;
+        }
         let index = self.places.len();
         let (place, other) = self.edit(&route.topic, |bucket| {
             let other = bucket.first().copied();
@@ -364,8 +536,9 @@ impl RouteIndex {
     fn swap_remove(&mut self, routes: &[Route], index: usize) {
         let filter = &routes[index].topic;
         self.uncovered -= usize::from(!routes[index].fully_covered);
-        self.wildcard_count -= usize::from(has_wildcard(filter.as_slice()));
-        self.broker_count -= usize::from(super::broker_topics::reads(filter));
+        for count in self.counts_of(filter) {
+            *count -= 1;
+        }
         let place = self.places[index];
         let moved = self.edit(filter, |bucket| {
             bucket.swap_remove(place);
@@ -389,6 +562,7 @@ impl RouteIndex {
         clippy::too_many_arguments,
         reason = "shared indexed selector accepts read-only owner tables without cloning"
     )]
+    #[cfg(test)]
     pub(super) fn select_client(
         &self,
         routes: &[Route],
@@ -408,13 +582,15 @@ impl RouteIndex {
             topic,
             qos,
             maximum,
+            &mut ReadRights::default(),
             &mut selected,
         )
         .map(|()| selected)
     }
 
-    /// [`Self::select_client`] into the empty `selected` of the caller, where
-    /// the selection is built: it is not moved out of a return value.
+    /// The sessions whose own subscriptions match `topic`, into the empty
+    /// `selected` of the caller, where the selection is built: it is not moved
+    /// out of a return value.
     #[expect(
         clippy::too_many_arguments,
         reason = "shared indexed selector accepts read-only owner tables without cloning"
@@ -428,11 +604,11 @@ impl RouteIndex {
         topic: &[u8],
         qos: Qos,
         maximum: u32,
+        read_rights: &mut ReadRights,
         selected: &mut Selection,
     ) -> Result<(), Refusal> {
         let limit = usize::try_from(maximum).unwrap_or(usize::MAX);
         let mut wide_positions: Option<BTreeMap<SessionId, usize>> = None;
-        let mut read_rights = ReadRights::default();
         let mut identifiers = Vec::new();
         let mut refusal: Option<Refusal> = None;
 
@@ -460,13 +636,7 @@ impl RouteIndex {
                 // fully covered route (every route under allow-all) pays
                 // this one branch.
                 if !route.fully_covered
-                    && !read_rights.of(route.target, || {
-                        self.access.0.can_read(
-                            target_session.owner.as_ref().map(SharedBytes::as_slice),
-                            target_session.client_id.as_slice(),
-                            topic,
-                        )
-                    })
+                    && !read_rights.of(route.target, || self.can_read(target_session, topic))
                 {
                     continue;
                 }
@@ -512,6 +682,7 @@ impl RouteIndex {
                         revision: route.target_revision,
                         qos: effective,
                         rap: route.options.retain_as_published(),
+                        group: None,
                     });
                     if let Some(map) = &mut wide_positions {
                         map.insert(route.target, pos);
@@ -520,36 +691,7 @@ impl RouteIndex {
             }
         };
 
-        if let Some(exact_indices) = self
-            .exact
-            .get(&self.key.hash(topic))
-            .and_then(|bucket| bucket.get(topic))
-        {
-            apply_bucket(exact_indices);
-        }
-        if self.wildcard_count > 0 {
-            let mut stack_levels: [&[u8]; 32] = [&[]; 32];
-            let mut level_count = 0usize;
-            let mut overflow_levels: Option<Vec<&[u8]>> = None;
-            for seg in topic.split(|&b| b == b'/') {
-                if let Some(v) = &mut overflow_levels {
-                    v.push(seg);
-                } else if level_count < stack_levels.len() {
-                    stack_levels[level_count] = seg;
-                    level_count += 1;
-                } else {
-                    let mut v = Vec::with_capacity(64);
-                    v.extend_from_slice(&stack_levels);
-                    v.push(seg);
-                    overflow_levels = Some(v);
-                }
-            }
-            let levels = match &overflow_levels {
-                Some(v) => v.as_slice(),
-                None => &stack_levels[..level_count],
-            };
-            self.wildcard.visit(levels, &mut apply_bucket);
-        }
+        self.filters.visit(topic, &mut apply_bucket);
         if let Some(err) = refusal {
             return Err(err);
         }
@@ -646,6 +788,7 @@ mod reference {
                     revision: route.target_revision,
                     qos: effective,
                     rap: route.options.retain_as_published(),
+                    group: None,
                 });
                 if let Some(map) = &mut wide_positions {
                     map.insert(route.target, pos);
@@ -854,17 +997,12 @@ impl Owner {
         self.session_by_id
             .get(&session)
             .and_then(|&index| self.sessions.as_slice().get(index))
-            .is_some_and(|session| {
-                self.route_index.access.0.can_read(
-                    session.owner.as_ref().map(SharedBytes::as_slice),
-                    session.client_id.as_slice(),
-                    topic,
-                )
-            })
+            .is_some_and(|session| self.route_index.can_read(session, topic))
     }
 
-    /// How `session` subscribes to `topic` now: `None`, no filter it holds
-    /// matches it; otherwise whether one of them asks for RETAIN as published.
+    /// How `session` subscribes to `topic` now, but for a group: `None`, no filter
+    /// it holds matches it; otherwise whether one of them asks for RETAIN as
+    /// published. No topic begins as a shared filter does (`reserved_for_broker`).
     /// `ids` gets the identifiers of those that match.
     pub(super) fn subscribed(
         &self,
@@ -970,7 +1108,7 @@ impl Owner {
                 self.route_index.access.0.covers(
                     session.owner.as_ref().map(SharedBytes::as_slice),
                     session.client_id.as_slice(),
-                    route.topic.as_slice(),
+                    matched(route.topic.as_slice()),
                 )
             })
     }
@@ -1003,6 +1141,7 @@ impl Owner {
         if !self.lifecycle_enabled
             && self.pubsub.connections.is_empty()
             && !self.route_index.has_wildcards()
+            && self.route_index.groups.is_empty()
             && self.route_index.uncovered() == 0
             && self
                 .routes
@@ -1020,14 +1159,15 @@ impl Owner {
     pub(super) fn selection_work(&self) -> u64 {
         // Indexed exact lookup plus bounded wildcard trie walk (which may visit
         // up to `wildcard_count` overlapping filters that deduplicate onto a
-        // single subscriber), per-target O(log S) session verification, and
-        // O(T log T) canonical sort (ADR 0051).
+        // single subscriber), one pass over each group at most, per-target
+        // O(log S) session verification, and O(T log T) canonical sort (ADR 0051).
         let targets = self
             .limits
             .map_or(0, |limits| u64::from(limits.max_targets))
             .min(capacity_of(self.routes.capacity()));
-        let wildcard_work =
-            capacity_of(self.route_index.wildcard_count()).saturating_mul(WILDCARD_WORK);
+        let index = &self.route_index;
+        let visited = index.wildcard_count + index.grouped_count;
+        let wildcard_work = capacity_of(visited).saturating_mul(WILDCARD_WORK);
         let per_target = if self.route_index.has_wildcards() {
             WILDCARD_TARGET_WORK
         } else {
@@ -1091,29 +1231,17 @@ mod tests {
         pub(in crate::owner) fn empty(&self) -> Self {
             Self {
                 access: Access::new(self.access.0.clone()),
-                ..Self::new(self.key, 0)
+                ..Self::new(self.filters.key, 0)
             }
         }
 
-        /// Everything indexed: the routes of each filter and of each node of
-        /// the tree, in the order of the table, and the counts. Each route
-        /// stands where `places` says.
-        pub(in crate::owner) fn listed(&self) -> (BTreeMap<Vec<u8>, Vec<usize>>, [usize; 4]) {
-            let mut all = Vec::new();
-            for (filter, routes) in self.wildcard.listed() {
-                all.push(([b"tree:", &filter[..]].concat(), routes));
-            }
-            for (_, bucket) in self.exact.iter() {
-                let entries = match bucket {
-                    ExactBucket::Single(topic, routes) => alloc::vec![(topic, routes)],
-                    ExactBucket::Collision(entries) => {
-                        entries.iter().map(|(t, r)| (t, r)).collect()
-                    }
-                };
-                for (topic, routes) in entries {
-                    all.push(([b"exact:", topic.as_slice()].concat(), routes.clone()));
-                }
-            }
+        /// Everything indexed: the routes of each filter, of each node of the
+        /// tree and of each group, in the order of the table, and the counts.
+        /// Each route stands where `places` says, and each group where its
+        /// filter does.
+        pub(in crate::owner) fn listed(&self) -> (BTreeMap<Vec<u8>, Vec<usize>>, [usize; 5]) {
+            let mut all = self.filters.listed();
+            all.extend(self.groups.listed());
             for (filter, routes) in &mut all {
                 for (place, &route) in routes.iter().enumerate() {
                     assert_eq!(self.places[route], place, "{filter:?}");
@@ -1123,10 +1251,33 @@ mod tests {
             let counts = [
                 self.wildcard_count,
                 self.broker_count,
+                self.grouped_count,
                 self.uncovered,
                 self.places.len(),
             ];
             (all.into_iter().collect(), counts)
+        }
+    }
+
+    impl FilterIndex {
+        /// The list of each filter and of each node of the tree.
+        pub(in crate::owner) fn listed(&self) -> Vec<(Vec<u8>, Vec<usize>)> {
+            let mut all = Vec::new();
+            for (filter, list) in self.wildcard.listed() {
+                all.push(([b"tree:", &filter[..]].concat(), list));
+            }
+            for (_, bucket) in self.exact.iter() {
+                let entries = match bucket {
+                    ExactBucket::Single(topic, list) => alloc::vec![(topic, list)],
+                    ExactBucket::Collision(entries) => {
+                        entries.iter().map(|(t, r)| (t, r)).collect()
+                    }
+                };
+                for (topic, list) in entries {
+                    all.push(([b"exact:", topic.as_slice()].concat(), list.clone()));
+                }
+            }
+            all
         }
     }
 
@@ -1249,7 +1400,10 @@ mod tests {
             index.rebuild(&routes[..filters]);
             let all: usize = topics
                 .iter()
-                .map(|topic| index.exact.visited(&index.key.hash(topic.as_slice())))
+                .map(|topic| {
+                    let FilterIndex { exact, key, .. } = &index.filters;
+                    exact.visited(&key.hash(topic.as_slice()))
+                })
                 .sum();
             all / topics.len()
         })

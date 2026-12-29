@@ -11,6 +11,7 @@ use crate::message_expiry::MessageExpiry;
 use crate::packet::{Qos, SharedBytes};
 use crate::properties::{CopyProperties, PublishProperties};
 use crate::pubsub::{LiveOrigin, Qos0Origin, VolatilePublicationId};
+use crate::subscription_id::GroupCopy;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -317,6 +318,8 @@ pub struct LivePlace {
     pub connection: ConnectionKey,
     pub qos: Qos,
     pub retain: bool,
+    /// None: the copy is for its own subscriptions.
+    pub group: Option<GroupCopy>,
     /// The owner asks to be told once the output has got so far
     /// (`Input::ExchangesGone`), at once if it has already. A newer point takes
     /// the place of the one before.

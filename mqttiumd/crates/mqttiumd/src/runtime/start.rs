@@ -2805,7 +2805,7 @@ pub(super) fn run_inner_with(
                 "work_scan_ms": 100,
                 "wildcard_subscriptions": true,
                 "no_local": true,
-                "shared_subscriptions": false,
+                "shared_subscriptions": true,
                 "subscription_identifiers": true,
                 "sqlite_schema": sqlite_schema,
                 "retained_available": true,

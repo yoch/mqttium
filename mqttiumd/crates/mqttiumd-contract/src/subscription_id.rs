@@ -159,6 +159,34 @@ impl SubscriptionIds {
     }
 }
 
+/// A copy of a message for a group that chose its receiver (MQTT 5.0, 4.8.2),
+/// beside the one that a session gets for its own subscriptions: it has the
+/// identifier of its subscription to the group, if that one has any, and no
+/// other.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct GroupCopy(NonZeroU32);
+
+impl GroupCopy {
+    #[must_use]
+    pub const fn new(identifier: Option<SubscriptionId>) -> Self {
+        Self(NonZeroU32::MIN.saturating_add(to_number(identifier)))
+    }
+
+    #[must_use]
+    pub const fn identifier(self) -> Option<SubscriptionId> {
+        SubscriptionId::new(self.0.get() - 1)
+    }
+
+    /// The bytes that its identifier takes in the copy.
+    #[must_use]
+    pub const fn wire_len(self) -> usize {
+        match self.identifier() {
+            Some(id) => id.len(),
+            None => 0,
+        }
+    }
+}
+
 /// The identifiers that the receivers of a message get, those without any left
 /// out: by receiver, then as in a copy. `K` names a receiver: its session, or its
 /// place in the list of a recipe.
@@ -217,19 +245,19 @@ impl<K: Copy + Ord> ReceiverIds<K> {
         self.by_receiver().map(of_one).max().unwrap_or(0)
     }
 
-    /// The same ones, for the receivers that `place` still has, by the name that
-    /// it gives them.
-    pub fn renamed<N: Copy + Ord>(
+    /// Adds to `renamed` the same ones, for the receivers that `place` still has,
+    /// by the name that it gives them.
+    pub fn rename<N: Copy>(
         &self,
         mut place: impl FnMut(K) -> Option<N>,
-    ) -> Result<Option<ReceiverIds<N>>, RecipeError> {
-        let mut renamed = Vec::with_capacity(self.0.len());
+        renamed: &mut Vec<(N, SubscriptionId)>,
+    ) {
+        renamed.reserve(self.0.len());
         for ids in self.by_receiver() {
             if let Some(name) = ids.first().and_then(|&(of, _)| place(of)) {
                 renamed.extend(ids.iter().map(|&(_, id)| (name, id)));
             }
         }
-        ReceiverIds::new(renamed)
     }
 }
 
@@ -369,9 +397,14 @@ mod tests {
         // 0x0b before each: 1 and 9 in a byte, 300 in two.
         assert_eq!([3, 5, 7].map(|of| ids.len_of(of)), [4, 0, 7]);
         assert_eq!(ids.most_of_one(), 7 + 3 * size_of::<(i32, u32)>());
-        let renamed = ids.renamed(|of| (of == 7).then_some(0_u8));
-        assert_eq!(values(renamed.unwrap().unwrap().of(0)), [1, 9, 300]);
-        assert_eq!(ids.renamed(|_| None::<u8>), Ok(None));
+        let renamed = |place: fn(u32) -> Option<u8>| {
+            let mut renamed = Vec::new();
+            ids.rename(place, &mut renamed);
+            ReceiverIds::new(renamed)
+        };
+        let only = renamed(|of| (of == 7).then_some(0));
+        assert_eq!(values(only.unwrap().unwrap().of(0)), [1, 9, 300]);
+        assert_eq!(renamed(|_| None), Ok(None));
         assert_eq!(ReceiverIds::<u32>::new(vec![]), Ok(None));
     }
 

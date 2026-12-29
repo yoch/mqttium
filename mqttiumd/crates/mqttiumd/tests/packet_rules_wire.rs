@@ -1177,11 +1177,11 @@ fn a_legacy_plus_not_filling_its_level_is_not_granted() {
 
 #[test]
 fn a_share_name_with_a_wildcard_is_a_protocol_error() {
-    // The well-formed shared filter is refused as unsupported (0x9E).
     let valid = subscribe_answer(V5, "$share/g/t");
-    assert!(
-        matches!(&valid, Read1::Packet(0xe0, body) if body.first() == Some(&0x9e)),
-        "conformance-guard: shared-subscriptions-unsupported ({valid:02x?})"
+    assert_eq!(
+        valid,
+        granted_qos1(V5),
+        "conformance-guard: shared-subscription-granted"
     );
     // A ShareName holding a wildcard, a ShareName with no `/` after it,
     // a `/` with no Topic Filter after it, and a malformed Topic Filter suffix.
@@ -1205,23 +1205,16 @@ fn a_share_name_with_a_wildcard_is_a_protocol_error() {
 #[test]
 fn an_empty_share_name_is_a_protocol_error() {
     let empty = subscribe_answer(V5, "$share//t");
-    // A 1-character ShareName is a well-formed shared filter and must receive
-    // the profile's unsupported-shared-subscription refusal (0x9E), distinct
-    // from the empty-ShareName Protocol Error.
-    let one_char_shared = subscribe_answer(V5, "$share/g/t");
-    // The prefix is exactly `$share/`: another case is an ordinary Topic
-    // Filter, granted, where a shared one is refused (0x9E) or, with an
-    // empty ShareName, a Protocol Error.
-    let misread: Vec<_> = ["$Share/g/t", "$Share//t"]
+    // A ShareName of one character is enough. The prefix is exactly `$share/`:
+    // another case is an ordinary Topic Filter, granted with an empty level.
+    let misread: Vec<_> = ["$share/g/t", "$Share/g/t", "$Share//t"]
         .into_iter()
         .map(|filter| (filter, subscribe_answer(V5, filter)))
         .filter(|(_, read)| *read != granted_qos1(V5))
         .collect();
     assert!(
-        protocol_error(&empty)
-            && matches!(&one_char_shared, Read1::Packet(0xe0, body) if body.first() == Some(&0x9e))
-            && misread.is_empty(),
-        "conformance-assert: share-name-empty-refused (empty ShareName: {empty:02x?}; 1-char ShareName: {one_char_shared:02x?}; ordinary filters not granted: {misread:02x?})"
+        protocol_error(&empty) && misread.is_empty(),
+        "conformance-assert: share-name-empty-refused (empty ShareName: {empty:02x?}; filters not granted: {misread:02x?})"
     );
 }
 

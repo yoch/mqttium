@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// What comes of `input`. No session has a message in the store.
-fn run(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
+pub(super) fn run(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     run_with(owner, input, &mut &[][..])
 }
 
@@ -59,7 +59,7 @@ fn run_with(owner: &mut Owner, input: Input, stored: &mut &[WorkItem]) -> Vec<(E
 }
 
 /// The store commits the command of `effects`.
-fn commit(owner: &mut Owner, effects: &[(EffectId, Effect)]) -> Vec<(EffectId, Effect)> {
+pub(super) fn commit(owner: &mut Owner, effects: &[(EffectId, Effect)]) -> Vec<(EffectId, Effect)> {
     let (effect, command) = command(effects);
     committed(owner, effect, command)
 }
@@ -122,7 +122,7 @@ fn committed(owner: &mut Owner, effect: EffectId, command: &Command) -> Vec<(Eff
     run(owner, answer)
 }
 
-fn packet(session: u64, ingress_order: u64, packet: InboundPacket) -> Input {
+pub(super) fn packet(session: u64, ingress_order: u64, packet: InboundPacket) -> Input {
     Input::Packet {
         connection: ConnectionGeneration::new(CONN + session),
         ingress_order,
@@ -134,7 +134,12 @@ fn connect(owner: &mut Owner, session: u64, maximum_packet_size: u32) {
     connect_with(owner, session, 8, maximum_packet_size);
 }
 
-fn connect_with(owner: &mut Owner, session: u64, receive_maximum: u16, maximum_packet_size: u32) {
+pub(super) fn connect_with(
+    owner: &mut Owner,
+    session: u64,
+    receive_maximum: u16,
+    maximum_packet_size: u32,
+) {
     connect_to(owner, session, (receive_maximum, maximum_packet_size), &[]);
 }
 
@@ -164,7 +169,7 @@ fn connect_to(
 }
 
 /// The answer to each filter of a SUBSCRIBE or an UNSUBSCRIBE of `session`.
-fn answers(owner: &mut Owner, session: u64, of: InboundPacket) -> Vec<u8> {
+pub(super) fn answers(owner: &mut Owner, session: u64, of: InboundPacket) -> Vec<u8> {
     let mut effects = run(owner, packet(session, 1, of));
     if (effects.iter()).any(|(_, effect)| matches!(effect, Effect::Persist { .. })) {
         effects = commit(owner, &effects);
@@ -201,7 +206,7 @@ fn subscribe<F: AsRef<[u8]>>(
     answers(owner, session, of)
 }
 
-fn publish(
+pub(super) fn publish(
     order: u64,
     (qos, retain): (Qos, bool),
     topic: &[u8],
@@ -226,7 +231,7 @@ fn values(ids: Option<&SubscriptionIds>) -> Vec<u32> {
 }
 
 /// Who gets a copy in `effects`, with which identifiers and which Content Type.
-fn copies(effects: &[(EffectId, Effect)]) -> Vec<(u64, Vec<u32>, Option<SharedBytes>)> {
+pub(super) fn copies(effects: &[(EffectId, Effect)]) -> Vec<(u64, Vec<u32>, Option<SharedBytes>)> {
     let copy = |(_, effect): &(EffectId, Effect)| {
         let (Effect::EmitQos0 {
             connection,
@@ -252,7 +257,7 @@ fn copies(effects: &[(EffectId, Effect)]) -> Vec<(u64, Vec<u32>, Option<SharedBy
 }
 
 /// The receivers that the command of `effects` names, with their identifiers.
-fn named(effects: &[(EffectId, Effect)]) -> Vec<(u64, Vec<u32>)> {
+pub(super) fn named(effects: &[(EffectId, Effect)]) -> Vec<(u64, Vec<u32>)> {
     let (_, command) = command(effects);
     let recipe = command.recipe.get();
     let targets = match recipe.inner_publication() {

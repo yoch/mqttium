@@ -10,8 +10,8 @@
   {
     "id": "connect/connack-capabilities-v5",
     "class": "profile-refused",
-    "difference": "Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Maximum Packet Size 1 048 584, and shared subscriptions not available.",
-    "lot": "The capabilities of the v0.1 profile: Shared subscriptions (CMP-002); Maximum Packet Size of the runtime profile",
+    "difference": "Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Maximum Packet Size 1 048 584.",
+    "lot": "Maximum Packet Size of the runtime profile",
     "fingerprint": "79d5a57c9deeedb0"
   },
   {
@@ -161,23 +161,6 @@
     "statement": "MQTT-3.3.4-2 requires the copy at the highest QoS; section 3.3.4 allows further copies",
     "decision": "0049",
     "fingerprint": "041811d9fa699fcb"
-  },
-  {
-    "id": "subscribe/share-literal-filter-v4",
-    "class": "profile-refused",
-    "difference": "Mosquitto, which offers shared subscriptions to MQTT 3.1.1 clients too, grants `$share/group/lit/t` at QoS 0; mqttiumd reads it as an ordinary Topic Filter of MQTT 3.1.1 and refuses to hold it: SUBACK with return code 0x80 (Failure), connection kept.",
-    "statement": "MQTT-3.8.4-5 allows a return code that says the subscription failed",
-    "lot": "Shared subscriptions (CMP-002)",
-    "decision": "0049",
-    "fingerprint": "427ec304ee5b275f"
-  },
-  {
-    "id": "subscribe/shared-subscription-v5",
-    "class": "profile-refused",
-    "difference": "Mosquitto grants `$share/group/shared/t` and delivers to it; mqttiumd, whose CONNACK announces Shared Subscription Available 0, answers the SUBSCRIBE with DISCONNECT 0x9E (Shared Subscriptions not supported) and closes; the plain subscription of the other client is served by both.",
-    "statement": "MQTT-4.13.1-1, with section 3.2.2.3.13: how a broker that announced the feature as not available refuses it",
-    "lot": "Shared subscriptions (CMP-002)",
-    "fingerprint": "123224fc7a862456"
   },
   {
     "id": "subscribe/sys-explicit-filter-v4",

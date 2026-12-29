@@ -26,7 +26,8 @@
 //!   topic_len:u16 topic
 //!   payload.id:32 payload.length:8
 //!   costs: payload_bytes:8 references:8 exchange_slots:8 receipt_slots:8
-//!   target_count:u32, then per target, by ascending session:
+//!   target_count:u32, then per target, by ascending session, which has
+//!   several in a row if it gets copies for groups:
 //!     session:8 session_revision:8 flags:u8 (bits 0-1 QoS, bit 2 RETAIN)
 //! ```
 
@@ -101,8 +102,9 @@ impl WideTarget {
 /// The targets of a wide publication, in one buffer.
 ///
 /// A value of this type holds between [`MIN_WIDE_TARGETS`] and
-/// [`FORMAT_MAX_TARGETS`] targets, by strictly ascending session, each with
-/// valid flags: every way to build one checks it.
+/// [`FORMAT_MAX_TARGETS`] targets, by ascending session, each with valid flags:
+/// every way to build one checks it. A session has a target for its own
+/// subscriptions, and one for each group that chose it ([`crate::topic::shared`]).
 #[derive(PartialEq, Eq, Debug)]
 pub struct WideTargets {
     packed: Vec<[u8; TARGET_BYTES]>,
@@ -111,7 +113,7 @@ pub struct WideTargets {
 }
 
 impl WideTargets {
-    /// Packs `targets`, which must come by strictly ascending session.
+    /// Packs `targets`, which must come by ascending session.
     pub fn pack(targets: impl IntoIterator<Item = WideTarget>) -> Result<Self, RecipeError> {
         let targets = targets.into_iter();
         let mut packed = Vec::new();
@@ -204,7 +206,7 @@ fn check_entries(entries: &[[u8; TARGET_BYTES]]) -> Result<(Qos, bool), RecipeEr
             return Err(RecipeError::InvalidField("wide_target_flags"));
         }
         let target = WideTarget::unpack(entry);
-        if last.is_some_and(|last| last >= target.session) {
+        if last.is_some_and(|last| last > target.session) {
             return Err(RecipeError::InvalidField("wide_target_order"));
         }
         last = Some(target.session);

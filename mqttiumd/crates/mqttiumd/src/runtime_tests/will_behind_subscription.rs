@@ -19,9 +19,9 @@ pub(super) fn subscribe_to(topic: &[u8], id: u16) -> Vec<u8> {
 }
 
 /// A SUBSCRIBE of an MQTT 3.1.1 client that the broker refuses: that of a
-/// shared subscription.
+/// shared subscription that lacks its filter.
 pub(super) fn refused_subscribe() -> Vec<u8> {
-    let filter = b"$share/group/topic";
+    let filter = b"$share/group";
     let mut body = vec![0, 1, 0, filter.len() as u8];
     body.extend_from_slice(filter);
     body.push(1);

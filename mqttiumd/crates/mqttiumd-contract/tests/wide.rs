@@ -396,6 +396,17 @@ fn a_packed_list_gives_back_its_targets() {
     assert_eq!(packed.get(2_000), None);
 }
 
+/// A session has a target for its own subscriptions and one for each group that
+/// chose it, even all alike: each is a copy of its own.
+#[test]
+fn a_session_may_come_several_times_in_a_row() {
+    let mut list: Vec<WideTarget> = targets(1_025, (Qos::ExactlyOnce, true)).collect();
+    list.splice(1..2, [list[1]; 3]);
+    list[2].effective_qos = Qos::AtLeastOnce;
+    let packed = WideTargets::pack(list.iter().copied()).unwrap();
+    assert!(packed.iter().eq(list.iter().copied()));
+}
+
 #[test]
 fn a_list_outside_its_bounds_or_its_order_cannot_be_packed() {
     let plain = (Qos::AtMostOnce, false);
@@ -458,8 +469,7 @@ fn the_message_of_each_kind_is_refused_for_the_same_reasons() {
                 },
             ),
             (COUNT, &1_000_000u32.to_be_bytes(), RecipeError::Truncated),
-            // The third session comes again, or before the second.
-            (TARGETS + 2 * 17 + 7, &[101], field("wide_target_order")),
+            // The third session comes before the second.
             (TARGETS + 2 * 17 + 7, &[99], field("wide_target_order")),
             (TARGETS + 16, &[0b011], field("wide_target_flags")),
             (TARGETS + 16, &[0b1000], field("wide_target_flags")),

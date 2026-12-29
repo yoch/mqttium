@@ -322,8 +322,9 @@ impl crate::contract::access::AccessCheck for AsksAboutB {
 }
 
 /// Four sessions subscribe, repeat, unsubscribe and end at random, over
-/// filters they share, some of them never seen before. All along, the
-/// indexes are those the table alone makes, no node left behind, and so are
+/// filters they share, some of them never seen before, for themselves and in
+/// groups. All along, the indexes are those the table alone makes, no node nor
+/// group left behind, and so are
 /// the receivers of a publication: who, in which order, their QoS and their
 /// retain flag.
 #[test]
@@ -375,7 +376,8 @@ fn the_route_index_is_the_one_its_table_makes() {
                         let new = named(["a/new/", "b/+/new/"][n % 2], round);
                         return new;
                     }
-                    let mut filter = alloc::string::String::new();
+                    let group = ["", "", "$share/g/", "$share/h/"][next(4)];
+                    let mut filter = alloc::string::String::from(group);
                     for depth in 0..next(3) + 1 {
                         let level = LEVELS[next(5)];
                         if depth > 0 {

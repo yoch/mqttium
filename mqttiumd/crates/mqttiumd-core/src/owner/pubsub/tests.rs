@@ -25,6 +25,7 @@ fn a_live_message_reaches_its_clients_in_any_order() {
             target,
             connection: None,
             retain: false,
+            group: None,
         });
         let live = super::Live::Queued {
             items: items.collect(),
@@ -7347,6 +7348,7 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
         revision: Revision::new(1),
         qos: Qos::AtMostOnce,
         rap: false,
+        group: None,
     };
     (owner.pubsub.retained).set_targets(alloc::boxed::Box::new([selected(TARGET)]));
     let grant = TurnGrant {

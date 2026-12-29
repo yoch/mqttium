@@ -32,6 +32,7 @@ use super::*;
 use crate::contract::live::{Held, LiveContent, LivePlace, OutputMark};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{DeliveryDiscardReason, LiveOrigin, WorkCursor};
+use crate::contract::subscription_id::GroupCopy;
 
 /// How many messages a connection is given before it has written some, and the
 /// bytes that end them before their number does. Below these one more goes,
@@ -51,6 +52,7 @@ pub(super) struct LineTarget {
     connection: ConnectionKey,
     qos: Qos,
     retain: bool,
+    group: Option<GroupCopy>,
 }
 
 /// Why a receiver loses a message kept in memory.
@@ -71,6 +73,7 @@ struct Place {
     content: Arc<LiveContent>,
     qos: Qos,
     retain: bool,
+    group: Option<GroupCopy>,
 }
 
 /// The messages of a connection: all that it was given since it began, how far
@@ -109,11 +112,15 @@ impl MemoryLine {
         messages < self.own && bytes < AHEAD_BYTES
     }
 
-    /// Whether as many wait for its client as may, wherever they are.
-    fn is_full(&self) -> bool {
+    /// How many wait for its client, wherever they are.
+    fn count(&self) -> usize {
         let (ahead, _) = self.given.since(self.gone);
-        let here = self.waiting.len() + self.held.len() + self.behind;
-        usize::from(ahead) + here >= self.most
+        usize::from(ahead) + self.waiting.len() + self.held.len() + self.behind
+    }
+
+    /// Whether as many wait as may, once `more` do.
+    fn is_full_with(&self, more: usize) -> bool {
+        self.count() + more >= self.most
     }
 
     /// Gives what waits, as far as there is room.
@@ -139,6 +146,7 @@ impl MemoryLine {
             },
             qos: place.qos,
             retain: place.retain,
+            group: place.group,
             tell,
         }
     }
@@ -371,6 +379,7 @@ impl Lines {
                 content: Arc::clone(content),
                 qos: to.qos,
                 retain: to.retain,
+                group: to.group,
             };
             let generation = to.connection.generation;
             match self.of.get_mut(&generation) {
@@ -483,6 +492,21 @@ impl Owner {
         self.lines.of.insert(generation, line);
     }
 
+    /// How many messages wait for the client on `generation`, whose session is in
+    /// memory, and how many may, if there is a bound. None without a line.
+    pub(super) fn line_fill(&self, generation: ConnectionGeneration) -> Option<(u32, Option<u32>)> {
+        let line = self.lines.of.get(&generation)?;
+        let [held, most] =
+            [line.count(), line.most].map(|of| u32::try_from(of).unwrap_or(u32::MAX));
+        Some((held, (most != u32::MAX).then_some(most)))
+    }
+
+    /// `session`, in memory, loses the message that its group had for it: as many
+    /// wait for it as may.
+    pub(super) fn lose_for_group(draft: &mut Draft, session: SessionId) {
+        lose(draft, session, LineLoss::QueueFull);
+    }
+
     /// Takes out of `selected` the receivers at QoS 1 and 2 whose session is in
     /// memory. One whose connection is over loses the message with its session.
     /// One that has too many, or too short a Maximum Packet Size, loses it too.
@@ -494,8 +518,8 @@ impl Owner {
         draft: &mut Draft,
     ) -> Vec<LineTarget> {
         let mut targets = Vec::new();
-        let size = |to| {
-            let properties = properties.wire_len_of(to);
+        let size = |to: &routing::Selected| {
+            let properties = properties.wire_len_of(to.session, to.group);
             pubsub::publish_packet_size(topic.len(), payload.len(), true, expires, properties)
         };
         selected.retain(|target| {
@@ -509,10 +533,10 @@ impl Owner {
             let Some((generation, line)) = row.connection.and_then(line) else {
                 return false;
             };
-            if size(session).is_none_or(|size| size > line.maximum_packet_size) {
+            if size(target).is_none_or(|size| size > line.maximum_packet_size) {
                 let reason = DeliveryDiscardReason::PacketTooLarge;
                 lose(draft, session, LineLoss::Discarded(reason));
-            } else if line.is_full() {
+            } else if line.is_full_with(copies_of(&targets, session)) {
                 lose(draft, session, LineLoss::QueueFull);
             } else {
                 targets.push(LineTarget {
@@ -522,6 +546,7 @@ impl Owner {
                     },
                     qos: target.qos,
                     retain: retain && target.rap,
+                    group: target.group,
                 });
             }
             false
@@ -585,13 +610,14 @@ impl Owner {
             // Its identifiers are among them.
             properties: CopyProperties {
                 message: d.properties.clone(),
-                identifiers: None,
+                ..CopyProperties::default()
             },
         };
         let target = LineTarget {
             connection,
             qos: d.qos,
             retain: d.retain,
+            group: None,
         };
         self.plan_leave(message, alloc::vec![target], LeavesFrom::Copy, draft)
     }
@@ -923,6 +949,23 @@ pub(super) const GIVEN_COST: Credits = Credits::new(PayloadBytes::ZERO, Exchange
 /// The commit before `revision`.
 fn before(revision: Revision) -> Revision {
     Revision::new(revision.get().saturating_sub(1))
+}
+
+#[cfg(test)]
+impl Owner {
+    /// The client on `generation` has `count` messages that wait for it.
+    pub(super) fn fill_line(&mut self, generation: ConnectionGeneration, count: u32) {
+        let line = self.lines.of.get_mut(&generation).expect("a line");
+        line.behind = count as usize;
+    }
+}
+
+/// How many copies `session` has at the end of `targets`: those of a session are
+/// together.
+fn copies_of(targets: &[LineTarget], session: SessionId) -> usize {
+    let last = targets.iter().rev();
+    last.take_while(|to| to.connection.session == session)
+        .count()
 }
 
 /// The plan of `draft` gives `session` nothing.

@@ -25,7 +25,7 @@ fn receivers(batch: Option<crate::owner::LiveQos0Batch>) -> Vec<(SessionId, bool
         .collect()
 }
 
-fn given(owner: &Owner, topic: &[u8]) -> Vec<(SessionId, bool)> {
+fn given(owner: &mut Owner, topic: &[u8]) -> Vec<(SessionId, bool)> {
     receivers(owner.broker_message(&bytes(topic), &bytes(b"v")).unwrap())
 }
 
@@ -84,7 +84,7 @@ fn a_wildcard_first_reads_no_topic_of_the_broker() {
     change(&mut owner, subscribe(&filters), None);
     assert!(owed(&mut owner).is_empty());
     assert_eq!(owner.broker_subscriptions(), 0);
-    assert!(given(&owner, VERSION).is_empty());
+    assert!(given(&mut owner, VERSION).is_empty());
 }
 
 /// A new value has RETAIN 0, or 1 where Retain As Published asks for it; the
@@ -110,8 +110,8 @@ fn a_value_goes_to_the_connected_readers_of_its_topic() {
             };
             change(&mut owner, packet, None);
         }
-        assert_eq!(given(&owner, VERSION), [(TARGET, as_published)]);
-        assert_eq!(given(&owner, UPTIME), [(TARGET, as_published)]);
+        assert_eq!(given(&mut owner, VERSION), [(TARGET, as_published)]);
+        assert_eq!(given(&mut owner, UPTIME), [(TARGET, as_published)]);
         let present = |owner: &Owner| {
             let reader = (TARGET, &bytes(VERSION));
             owner.broker_message_to(reader, &bytes(VERSION), &bytes(b"v"))
@@ -137,7 +137,7 @@ fn a_value_goes_to_the_connected_readers_of_its_topic() {
                 connection: CONNECTION,
             },
         );
-        assert!(given(&owner, VERSION).is_empty());
+        assert!(given(&mut owner, VERSION).is_empty());
         assert!(present(&owner).is_none());
     }
 }
@@ -164,7 +164,7 @@ fn a_client_is_given_the_values_it_may_read() {
     change(&mut owner, subscribe(&[(b"$SYS/#", 0)]), None);
     owner.set_access(alloc::sync::Arc::new(NoUptime));
     for (topic, may) in [(VERSION, true), (UPTIME, false)] {
-        assert_eq!(!given(&owner, topic).is_empty(), may);
+        assert_eq!(!given(&mut owner, topic).is_empty(), may);
         let reader = (TARGET, &bytes(b"$SYS/#"));
         let present = owner.broker_message_to(reader, &bytes(topic), &bytes(b"v"));
         assert_eq!(present.is_some(), may);

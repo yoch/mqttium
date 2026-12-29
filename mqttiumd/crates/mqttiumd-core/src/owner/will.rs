@@ -664,16 +664,6 @@ impl Owner {
             });
         }
         self.no_change_in_flight(draft)?;
-        // A deferred Will is read again at the retry deadline.
-        let mut defer = |reason| -> Result<Change, Stop> {
-            let retry = self.retry_deadline(draft)?;
-            Ok(Change::Page {
-                to,
-                deferred: Some((intent.id, reason)),
-                again: false,
-                retry,
-            })
-        };
         // A Will its owner may not write now is consumed and published to
         // nobody, its retained copy included, as Mosquitto drops it when it
         // fires; the CONNECT that carried it was accepted. It selects nobody,
@@ -698,38 +688,45 @@ impl Owner {
         } else {
             max_targets.min(MOST_WITHOUT_A_TURN)
         };
-        let mut selected = if refused {
-            super::routing::Selection::empty()
+        // A QoS 1/2 receiver at its queue bound is skipped, as for any
+        // publication; the Will goes to the others.
+        let mut selected = super::routing::Selection::empty();
+        let queue = if refused {
+            Default::default()
         } else {
-            match self.route_index.select_client(
-                self.routes.as_slice(),
-                self.sessions.as_slice(),
-                &self.session_by_id,
-                Some(intent.client_id.as_slice()),
-                intent.spec.topic.as_slice(),
+            let message = super::groups::Published {
+                source: Some(intent.client_id.as_slice()),
+                topic: intent.spec.topic.as_slice(),
                 // The Will is published at the QoS its client asked for.
-                intent.spec.qos,
-                most,
-            ) {
-                Ok(selected) => selected,
+                qos: intent.spec.qos,
+                maximum: most,
+            };
+            match self.choose_receivers(message, &mut selected, draft) {
+                Ok(choice) => choice.queue,
                 Err(super::routing::Refusal::Capacity) if most < max_targets => {
                     return Ok(Change::WaitsForTurn {
                         will: intent.id,
                         to,
                     });
                 }
-                Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
+                // A deferred Will is read again at the retry deadline.
+                Err(super::routing::Refusal::Capacity) => {
+                    let retry = self.retry_deadline(draft)?;
+                    return Ok(Change::Page {
+                        to,
+                        deferred: Some((intent.id, WillDeferredReason::Fanout)),
+                        again: false,
+                        retry,
+                    });
+                }
                 Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
             }
         };
-        // A QoS 1/2 receiver at its queue bound is skipped, as for any
-        // publication; the Will goes to the others.
         let topic = &intent.spec.topic;
         let copies = selected.copies(None);
         let message = (topic, &intent.spec.payload, false, &copies);
         let mut in_memory = self.take_lines(&mut selected, retain, message, draft);
         self.find_line_room(None, &mut in_memory, message, draft)?;
-        let queue = self.plan_queue(&mut selected);
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let connected = self.take_connected(&mut selected, retain);
         let received = selected.len() > 0 || !connected.is_empty() || !in_memory.is_empty();
@@ -814,12 +811,12 @@ impl Owner {
                 // of a PUBLISH do. Read after it, they could come behind what the
                 // client says next (`models/wills-together`).
                 let bytes = || super::pubsub::carried_bytes(topic, payload, None);
-                let (claims, unclaimed) = self.plan_claims(&selected, (retain, false), bytes());
+                let (claims, unclaimed) = self.plan_claims(&selected, (retain, false), bytes())?;
                 (will, claims, unclaimed)
             };
         let submitted = Self::with_claims(will, &claims).and_then(|recipe| {
-            let ids = selected.identifiers();
-            let recipe = receivers::with_identifiers(recipe, selected.iter(), ids)?;
+            let ids = selected.identifiers_by_place()?;
+            let recipe = receivers::with_identifiers(recipe, ids);
             self.plan_submission(operation, recipe, Some(payload.clone()), draft)
         });
         let in_flight = match submitted {

@@ -510,13 +510,18 @@ class _Reader:
 
 def _valid_filter(topic: bytes) -> bool:
     # This independent format reader validates grammar, never computes fanout.
-    if not topic or len(topic) > 65535 or b"\x00" in topic or topic.startswith(b"$share/"):
+    if not topic or len(topic) > 65535 or b"\x00" in topic:
         return False
     try:
         topic.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         return False
     levels = topic.split(b"/")
+    if levels[0] == b"$share" and len(levels) > 1:
+        # $share/{ShareName}/{filter} (MQTT 5.0, 4.8.2)
+        name, levels = levels[1], levels[2:]
+        if not name or b"+" in name or b"#" in name or levels in ([], [b""]):
+            return False
     return all((b"#" not in level or level == b"#" and index == len(levels) - 1)
                and (b"+" not in level or level == b"+")
                for index, level in enumerate(levels))

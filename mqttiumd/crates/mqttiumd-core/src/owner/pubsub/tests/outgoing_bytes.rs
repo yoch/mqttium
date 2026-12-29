@@ -38,6 +38,7 @@ fn places(message: LiveMessage, receivers: impl IntoIterator<Item = u64>) -> Vec
         target: SessionId::new(receiver),
         connection: Some(connection(receiver)),
         retain: false,
+        group: None,
     };
     receivers.into_iter().map(place).collect()
 }
@@ -1341,6 +1342,7 @@ fn a_client_that_holds_enough_is_given_no_claimed_content() {
             revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
             rap: false,
+            group: None,
         };
         let taken = owner.pubsub.taken_bytes();
         (owner.plan_inline_claim_target(target, (taken, weight(1)), false)).is_some()
@@ -1390,6 +1392,7 @@ fn no_message_is_claimed_while_a_read_waits() {
             revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
             rap: false,
+            group: None,
         };
         assert_eq!(owner.plan_inline_claim(target, 1, false).is_none(), waits);
     }

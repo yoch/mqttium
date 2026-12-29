@@ -187,6 +187,19 @@ fn a_change_is_owed_a_replay_by_its_retain_handling() {
     }
 }
 
+/// A shared subscription gets no retained message when it is made, whatever its
+/// Retain Handling (MQTT 5.0, 4.8.2); one that only looks like it does.
+#[test]
+fn a_shared_subscription_is_owed_no_replay() {
+    let qos = Some(Qos::AtLeastOnce);
+    for handling in [0, 1, 2] {
+        assert_eq!(owed(b"a", &[(b"$share/g/a", qos, handling)]), [None]);
+    }
+    let changes: [(&[u8], _, _); 3] =
+        [(b"$share", qos, 0), (b"$share/g/b", qos, 0), (b"b", qos, 0)];
+    assert_eq!(owed(b"a", &changes), [qos, None, qos]);
+}
+
 /// A change finds what the ones before it in the packet have done, not what
 /// they leave at the end.
 #[test]

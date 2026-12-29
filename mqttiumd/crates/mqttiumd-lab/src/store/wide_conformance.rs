@@ -3,7 +3,7 @@
 use super::account_conformance::end_will;
 use super::conformance::{
     TOPIC, World, accounts_match_what_is_held, create_session, operation_id, publication_id, wide,
-    wide_from,
+    wide_from, wide_to,
 };
 use super::durable::*;
 use super::ownership_conformance::{open_command, opened};
@@ -63,14 +63,19 @@ fn snapshot<S: DurableStore>(store: &S) -> DurableState {
     store.snapshot().expect("healthy durable snapshot")
 }
 
-/// Every kind, in every wrapper, does what the reference does; asked for
-/// again it answers the same and changes nothing, also once the store was
-/// closed; with other targets it is not the same command.
+/// Every kind, in every wrapper, does what the reference does, and so does a
+/// message with two copies for each session; asked for again it answers the same
+/// and changes nothing, also once the store was closed; with other targets it is
+/// not the same command.
 pub fn a_wide_publication_goes_to_every_target<S: DurableStore>(open: Open<'_, S>) {
     let w = world();
     let before = snapshot(&w.store);
     let others = wide_from(&w, SEQUENCE, SessionId::new(2));
-    for (command, other) in wide(&w, SEQUENCE).iter().zip(&others) {
+    let twice = (1..).flat_map(|session| [session; 2]);
+    let twice = wide_to(&w, SEQUENCE, twice).swap_remove(0);
+    let commands = wide(&w, SEQUENCE);
+    let commands = commands.iter().zip(&others);
+    for (command, other) in commands.chain([(&twice, &others[0])]) {
         let mut reference = MemoryStore::reopen(before.clone());
         let expected = reference.apply(command);
         assert!(expected.committed_now(), "{expected:?}");

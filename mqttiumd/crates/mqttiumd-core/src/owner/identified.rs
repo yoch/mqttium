@@ -1,5 +1,5 @@
 //! The subscriptions of each session that have a wildcard and a Subscription
-//! Identifier.
+//! Identifier, without those to a group.
 //!
 //! The copy of a message carries the identifiers of all those of its receiver
 //! that match its topic, in one packet, and `MAX_WILDCARD_IDS` is the most: a
@@ -13,6 +13,7 @@ use super::routing::has_wildcard;
 use super::*;
 use crate::contract::pubsub::MAX_FILTERS;
 use crate::contract::subscription_id::MAX_WILDCARD_IDS;
+use crate::contract::topic::shared;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 
@@ -30,10 +31,17 @@ struct Held {
     tree: Option<Box<FilterTree>>,
 }
 
+/// Whether a subscription to `filter` with `identifier` is counted here. One
+/// without a wildcard has its place besides, and a copy for a group has no other
+/// identifier than its own.
+pub(super) fn is_counted(filter: &SharedBytes, identifier: Option<SubscriptionId>) -> bool {
+    let filter = filter.as_slice();
+    identifier.is_some() && has_wildcard(filter) && shared(filter).is_none()
+}
+
 impl Route {
-    /// Whether it is counted here.
     fn counted(&self) -> bool {
-        self.identifier.is_some() && has_wildcard(self.topic.as_slice())
+        is_counted(&self.topic, self.identifier)
     }
 }
 

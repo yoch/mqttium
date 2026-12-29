@@ -5020,6 +5020,16 @@ pub fn wide<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
 /// Those of [`wide`], to as many sessions of consecutive numbers from `first`.
 #[must_use]
 pub fn wide_from<S>(world: &World<S>, sequence: u64, first: SessionId) -> Vec<Command> {
+    wide_to(world, sequence, first.get()..)
+}
+
+/// Those of [`wide`], to the first ones of `sessions`, in ascending order.
+#[must_use]
+pub fn wide_to<S>(
+    world: &World<S>,
+    sequence: u64,
+    sessions: impl Iterator<Item = u64> + Clone,
+) -> Vec<Command> {
     let command = world.admission(sequence, 7, b"wide", &[]);
     let Recipe::AdmitPublication(admit) = command.recipe.get() else {
         unreachable!("an admission")
@@ -5032,7 +5042,7 @@ pub fn wide_from<S>(world: &World<S>, sequence: u64, first: SessionId) -> Vec<Co
             exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
             ..admit.costs
         },
-        targets: WideTargets::pack((first.get()..).take(MIN_WIDE_TARGETS).map(|session| {
+        targets: WideTargets::pack(sessions.clone().take(MIN_WIDE_TARGETS).map(|session| {
             let asked = [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce];
             WideTarget {
                 session: SessionId::new(session),

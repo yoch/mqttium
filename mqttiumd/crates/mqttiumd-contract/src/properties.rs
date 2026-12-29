@@ -18,7 +18,7 @@ use core::borrow::Borrow;
 use crate::command::{Reader, RecipeError};
 use crate::ids::SessionId;
 use crate::packet::SharedBytes;
-use crate::subscription_id::{ReceiverIds, SubscriptionIds};
+use crate::subscription_id::{GroupCopy, ReceiverIds, SubscriptionIds};
 
 /// The most bytes these properties take in a PUBLISH: those of the longest
 /// packet a broker receives, which is their only bound, and that of the number
@@ -85,33 +85,65 @@ pub fn valid_response_topic(bytes: &[u8]) -> bool {
 }
 
 /// The properties of the copies of a message: those of the message, which all
-/// have, and the Subscription Identifiers of each receiver.
+/// have, and the Subscription Identifiers of each.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct CopyProperties {
     pub message: Option<Arc<PublishProperties>>,
+    /// Those of the copy that a receiver gets for its own subscriptions.
     pub identifiers: Option<ReceiverIds<SessionId>>,
+    /// The most bytes that the identifier of a copy for a group takes in it. Each
+    /// says its own ([`GroupCopy`]).
+    pub of_groups: usize,
 }
 
 impl CopyProperties {
-    /// Those of the copy of `receiver`.
+    /// Those of the copy of `receiver` for its own subscriptions.
     #[must_use]
     pub fn of(&self, receiver: SessionId) -> Option<Arc<PublishProperties>> {
-        let ids = self.identifiers.as_ref().and_then(|ids| ids.of(receiver));
-        PublishProperties::of_copy(self.message.clone(), ids)
+        self.of_copy(receiver, None)
+    }
+
+    /// Those of the copy of `receiver` for its own subscriptions, or for `group`.
+    #[must_use]
+    pub fn of_copy(
+        &self,
+        receiver: SessionId,
+        group: Option<GroupCopy>,
+    ) -> Option<Arc<PublishProperties>> {
+        PublishProperties::of_copy(self.message.clone(), self.identifiers_of(receiver, group))
+    }
+
+    /// The identifiers alone of that copy.
+    #[must_use]
+    pub fn identifiers_of(
+        &self,
+        receiver: SessionId,
+        group: Option<GroupCopy>,
+    ) -> Option<SubscriptionIds> {
+        match group {
+            Some(group) => group.identifier().map(SubscriptionIds::one),
+            None => self.identifiers.as_ref().and_then(|ids| ids.of(receiver)),
+        }
     }
 
     /// Their bytes in the packet (`PublishProperties::wire_len`).
     #[must_use]
-    pub fn wire_len_of(&self, receiver: SessionId) -> usize {
-        let ids = self.identifiers.as_ref();
-        self.message_len() + ids.map_or(0, |ids| ids.len_of(receiver))
+    pub fn wire_len_of(&self, receiver: SessionId, group: Option<GroupCopy>) -> usize {
+        let ids = match group {
+            Some(group) => group.wire_len(),
+            None => self
+                .identifiers
+                .as_ref()
+                .map_or(0, |ids| ids.len_of(receiver)),
+        };
+        self.message_len() + ids
     }
 
     /// What those of any copy count, no less than their bytes in the packet.
     #[must_use]
     pub fn most(&self) -> usize {
         let ids = self.identifiers.as_ref();
-        self.message_len() + ids.map_or(0, ReceiverIds::most_of_one)
+        self.message_len() + ids.map_or(0, ReceiverIds::most_of_one).max(self.of_groups)
     }
 
     fn message_len(&self) -> usize {
@@ -488,7 +520,7 @@ mod tests {
     /// identifiers, and the message stays as it was.
     #[test]
     fn a_copy_adds_its_identifiers_to_the_properties_of_the_message() {
-        use crate::subscription_id::SubscriptionId;
+        use crate::subscription_id::{MAX_SUBSCRIPTION_ID, SubscriptionId};
         let one = || SubscriptionId::new(200).map(SubscriptionIds::one);
         let message = Arc::new(PublishProperties {
             content_type: Some(sb(b"text")),
@@ -516,13 +548,30 @@ mod tests {
         let copies = CopyProperties {
             message: Some(message.clone()),
             identifiers: ReceiverIds::new(alloc::vec![(SessionId::new(2), id)]).unwrap(),
+            of_groups: 0,
         };
         let [first, second] = [1, 2].map(|of| copies.of(SessionId::new(of)).unwrap());
         assert!(Arc::ptr_eq(&first, &message));
         assert_eq!(second, copy);
-        let length = |of| copies.wire_len_of(SessionId::new(of));
+        let length = |of| copies.wire_len_of(SessionId::new(of), None);
         assert_eq!([1, 2].map(length), [first.wire_len(), second.wire_len()]);
         assert!(copies.most() > second.wire_len());
+
+        // Its copies for groups have the identifier of the group alone, or none.
+        for id in [0, 1, MAX_SUBSCRIPTION_ID].map(SubscriptionId::new) {
+            let group = GroupCopy::new(id);
+            assert_eq!(group.identifier(), id);
+            let copies = CopyProperties {
+                of_groups: group.wire_len(),
+                ..copies.clone()
+            };
+            let copy = copies.of_copy(SessionId::new(2), Some(group)).unwrap();
+            let ids = copy.subscription_ids.iter().flat_map(SubscriptionIds::iter);
+            assert!(ids.eq(id));
+            let length = copies.wire_len_of(SessionId::new(2), Some(group));
+            assert_eq!(copy.wire_len(), length);
+            assert!(copies.most() >= length);
+        }
     }
 
     /// The pairs keep their order and their duplicates, empty names and

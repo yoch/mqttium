@@ -571,6 +571,7 @@ impl Owner {
                     generation,
                 }),
                 retain: retain && target.rap,
+                group: target.group,
             });
             false
         });

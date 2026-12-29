@@ -57,7 +57,7 @@ use crate::contract::packet::{
 use crate::contract::properties::{CopyProperties, PublishProperties};
 use crate::contract::retained::{RetainMask, RetainedPublication};
 use crate::contract::step::{CoreFault, Exhaustion, Progress, StepOutcome, TurnGrant};
-use crate::contract::subscription_id::{ReceiverIds, SubscriptionId, SubscriptionIds};
+use crate::contract::subscription_id::{GroupCopy, ReceiverIds, SubscriptionId, SubscriptionIds};
 use crate::contract::wide::{MIN_WIDE_TARGETS, WideAdmit, WideMessage};
 use crate::credits::{Credits, ReleaseOutcome};
 use crate::filter_hash::FilterKey;
@@ -72,6 +72,7 @@ mod changes;
 mod connections;
 mod deliveries;
 mod filter_tree;
+mod groups;
 mod identified;
 mod lines;
 mod pubsub;
@@ -121,6 +122,8 @@ pub struct LiveQos0Target {
     pub connection: Option<ConnectionKey>,
     /// The RETAIN bit of its frame.
     pub retain: bool,
+    /// None: the copy is for its own subscriptions.
+    pub group: Option<GroupCopy>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1221,7 +1224,7 @@ enum InlineClaimPlans {
 impl InlineClaimPlans {
     /// The same claims, whose receivers have `ids`; so have those for which memory
     /// keeps the message, if there are any (`kept`).
-    fn with_identifiers(self, ids: Option<&ReceiverIds<SessionId>>, kept: bool) -> Self {
+    fn with_identifiers(self, ids: Option<ReceiverIds<SessionId>>, kept: bool) -> Self {
         let Some(ids) = ids.filter(|_| kept || !self.is_empty()) else {
             return self;
         };
@@ -1231,7 +1234,7 @@ impl InlineClaimPlans {
             Self::Many(plans) => plans,
             Self::Identified(of) => of.0,
         };
-        Self::Identified(alloc::boxed::Box::new((plans, ids.clone())))
+        Self::Identified(alloc::boxed::Box::new((plans, ids)))
     }
 
     fn identifiers(&self) -> Option<&ReceiverIds<SessionId>> {
@@ -1544,6 +1547,9 @@ struct Draft {
     qos0_queues: Option<alloc::boxed::Box<qos0_queue::Step>>,
     /// What it does to the messages of the sessions in memory.
     lines: Option<alloc::boxed::Box<lines::Step>>,
+    /// The groups that chose a member, and where each goes on after it
+    /// (`groups::Groups::pass_turn`).
+    turns: alloc::vec::Vec<(usize, usize)>,
 }
 
 impl Draft {
@@ -1611,6 +1617,7 @@ impl Draft {
         self.page_refused = false;
         self.changes_awaited = false;
         self.message_held = false;
+        self.turns.clear();
     }
 
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
@@ -3282,6 +3289,7 @@ impl Owner {
             message_held: false,
             qos0_queues: None,
             lines: None,
+            turns: alloc::vec::Vec::new(),
         }
     }
 
@@ -4639,6 +4647,7 @@ impl Owner {
             return Err(IMPOSSIBLE);
         };
         let never = |draft: &mut Draft| {
+            draft.turns.clear();
             Self::plan_close(
                 connection,
                 Some(session),
@@ -4649,29 +4658,25 @@ impl Owner {
         let length = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         let fits = |len: usize, max: u32| u32::try_from(len).is_ok_and(|len| len <= max);
         let mut selected = routing::Selection::empty();
-        match self.route_index.select_client_into(
-            self.routes.as_slice(),
-            self.sessions.as_slice(),
-            &self.session_by_id,
-            Some(source.client_id.as_slice()),
-            topic.as_slice(),
+        let message = groups::Published {
+            source: Some(source.client_id.as_slice()),
+            topic: topic.as_slice(),
             qos,
-            limits.max_targets,
-            &mut selected,
-        ) {
-            Ok(()) => {}
-            Err(routing::Refusal::Capacity) => return never(draft),
-            Err(routing::Refusal::Revision) => return Err(IMPOSSIBLE),
-        }
+            maximum: limits.max_targets,
+        };
         // A QoS 1/2 receiver at its queue bound is skipped; the others
         // receive the publication and its publisher is answered as usual:
         // a publication that matched receivers is not "unmatched", even
         // when the bound skipped every one of them.
-        let matched = selected.len();
+        let groups::Choice { matched, queue } =
+            match self.choose_receivers(message, &mut selected, draft) {
+                Ok(choice) => choice,
+                Err(routing::Refusal::Capacity) => return never(draft),
+                Err(routing::Refusal::Revision) => return Err(IMPOSSIBLE),
+            };
         let copies = selected.copies(properties.clone());
         let message = (topic, payload, expiry.is_some(), &copies);
         let mut in_memory = self.take_lines(&mut selected, *retain, message, draft);
-        let queue = self.plan_queue(&mut selected);
         let connected = self.take_connected(&mut selected, *retain);
         let targets = selected.len();
         // Nor could its receivers find it.
@@ -4811,7 +4816,7 @@ impl Owner {
         } else {
             let bytes = || pubsub::carried_bytes(topic, payload, properties.as_deref());
             let kept = (*retain, expiry.is_some());
-            self.plan_claims(&selected, kept, bytes())
+            self.plan_claims(&selected, kept, bytes())?
         };
         // The command's payload is the PUBLISH's own, moved in once the step
         // is committed (`Owner::lend_admitted_payload`).
@@ -4864,8 +4869,8 @@ impl Owner {
                 }),
                 None => recipe,
             };
-            let ids = selected.identifiers();
-            let recipe = receivers::with_identifiers(recipe, selected.iter(), ids)?;
+            let ids = selected.identifiers_by_place()?;
+            let recipe = receivers::with_identifiers(recipe, ids);
             self.plan_submission(operation, recipe, None, draft)
         });
         let in_flight = match submitted {
@@ -4984,18 +4989,20 @@ impl Owner {
         selected: &routing::Selection,
         kept: (bool, bool),
         bytes: u64,
-    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<Unclaimed>>) {
-        let ids = selected.identifiers();
-        let of_ids = ids.map_or(0, ReceiverIds::most_of_one) as u64;
+    ) -> Result<(InlineClaimPlans, Option<alloc::boxed::Box<Unclaimed>>), Stop> {
+        // A claim names its session, which has no other copy then.
+        let ids = selected.identifiers_by_session()?;
+        let of_ids = ids.as_ref().map_or(0, ReceiverIds::most_of_one) as u64;
         let (claims, unclaimed) = self.local_claims(selected, kept, bytes + of_ids);
         let in_memory = unclaimed.as_ref().is_some_and(|of| !of.kept.is_empty());
-        (claims.with_identifiers(ids, in_memory), unclaimed)
+        Ok((claims.with_identifiers(ids, in_memory), unclaimed))
     }
 
     /// The inline claims the owner plans when it keeps its deliveries:
     /// the only target when it can be claimed or, with several targets,
     /// each one that can while the delivery table has a free row and the
-    /// payload budget room for it. For the others the message is stored, and
+    /// payload budget room for it; of a session with several copies none, since
+    /// an operation claims one at most for each. For the others the message is stored, and
     /// memory keeps it if it can (`Self::plan_keep`). The rest read it from the
     /// store after the commit.
     fn local_claims(
@@ -5021,7 +5028,9 @@ impl Owner {
         let mut read = alloc::vec::Vec::new();
         let mut kept = alloc::vec::Vec::new();
         for (idx, target) in selected.iter().enumerate() {
-            let room = remaining_slots > 0 && self.pubsub.has_room(running_bytes, bytes);
+            let room = remaining_slots > 0
+                && self.pubsub.has_room(running_bytes, bytes)
+                && !selected.has_another(idx);
             // The only target was refused its claim above.
             if room
                 && several
@@ -5092,6 +5101,7 @@ impl Owner {
         let properties = CopyProperties {
             message: properties,
             identifiers: claims.identifiers().cloned(),
+            of_groups: 0,
         };
         for &keep in kept {
             self.apply_keep(
@@ -6254,6 +6264,7 @@ impl Owner {
         if let Some(step) = draft.lines.take() {
             self.apply_lines(*step, draft)?;
         }
+        self.pass_turns(draft);
         if let Some((effect, connection, frame, ids)) = lent {
             Self::emit_lent_qos0(draft, effect, connection, frame, ids, input)?;
         }
@@ -7050,6 +7061,8 @@ mod release_requested;
 mod release_wake;
 #[cfg(test)]
 mod route_work;
+#[cfg(test)]
+mod shared_subscriptions;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

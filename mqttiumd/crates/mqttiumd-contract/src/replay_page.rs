@@ -24,6 +24,7 @@ use crate::message_expiry::MessageTime;
 use crate::packet::{Qos, SharedBytes};
 use crate::pubsub::{GrantedSubscriptionChange, MAX_FILTERS};
 use crate::retained_trie::Node;
+use crate::topic::shared;
 
 /// The most messages of one page.
 pub const PAGE_SIZE: u16 = 64;
@@ -45,7 +46,7 @@ pub(crate) const KIND_REPLAY_PAGE: u8 = 29;
 /// filter, and then the most QoS they are sent at: with Retain Handling 0
 /// always, with 1 if the session does not hold the filter yet. `held` tells
 /// whether it did before the command; a change also finds what the ones before
-/// it have done.
+/// it have done. A shared subscription is owed none (MQTT 5.0, 4.8.2).
 ///
 /// A change that removes a filter ends its replays. No other touches them: each
 /// serves what its own SUBSCRIBE was owed, at the QoS and with the options that
@@ -57,6 +58,7 @@ pub fn replays<E>(
     let mut replays = Vec::with_capacity(changes.len());
     for (step, change) in changes.iter().enumerate() {
         let owed = match change.options.retain_handling() {
+            _ if shared(change.topic.as_slice()).is_some() => false,
             0 => true,
             1 => !match changes[..step].iter().rfind(|c| c.topic == change.topic) {
                 Some(earlier) => earlier.granted.is_some(),

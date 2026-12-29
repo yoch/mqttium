@@ -133,7 +133,8 @@ impl Owner {
     }
 
     /// Drops from `selected` each QoS 1/2 receiver at its bound, and says
-    /// what the change will count. A receiver at its bound is tested again
+    /// what the change will count. Those whose session is in memory are counted
+    /// there (`Owner::take_lines`).
     pub(super) fn plan_queue(&self, selected: &mut routing::Selection) -> QueuePlan {
         let mut plan = QueuePlan::default();
         if self.queue.limit == 0 {
@@ -147,11 +148,12 @@ impl Owner {
             let Some(&index) = self.session_by_id.get(&target.session) else {
                 return true;
             };
-            let held = self.sessions.as_slice()[index].queued_messages;
-            let room = match self.queue_cap(index) {
-                None => true,
-                Some(cap) => held < cap,
-            };
+            let session = &self.sessions.as_slice()[index];
+            if session.in_memory {
+                return true;
+            }
+            let held = session.queued_messages;
+            let room = self.queue_cap(index).is_none_or(|cap| held < cap);
             if room {
                 plan.counted.push(target.session);
             } else {

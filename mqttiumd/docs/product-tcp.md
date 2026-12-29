@@ -796,16 +796,16 @@ through the core and produces PINGRESP.
 User Name and Password are checked against the `password_file` of a
 configuration file's listener (see the [migration guide](migration-from-mosquitto.md)); the command line's listener and
 the pinned-certificate listener do not offer them, and refuse a CONNECT that
-sets either (0x83 / return code 4). Enhanced Authentication and shared
-subscriptions are outside this
+sets either (0x83 / return code 4). Enhanced Authentication is outside this
 profile, and the broker sends no topic alias. No Local,
 Retain As Published and valid Retain
 Handling values are accepted and durably preserved per subscription. No Local
 removes only its own matching contribution before aggregation. RAP is combined across eligible live contributions; retained replay always sets
 RETAIN1. RH is evaluated per ordered filter occurrence as described below.
 
-A client gets one copy of a message, with the Subscription Identifier of each
-of its subscriptions that matches it and has one, two equal ones both; a
+A client gets one copy of a message for its own subscriptions, with the
+Subscription Identifier of each of them that matches it and has one, two equal
+ones both; a
 retained message sent for a SUBSCRIBE has that of its subscription alone. They
 are those of the time the message came: a message that waits for a client keeps
 them when the subscription is replaced or removed, and once the broker is
@@ -814,6 +814,23 @@ have more is refused for the filters that would do it, with 0x97 in the SUBACK,
 and the others are served: no message is refused, or loses an identifier, for
 that. The store counts 64 bytes and the identifiers for each copy that has some,
 until that copy ends.
+
+The clients that subscribe to one `$share/{ShareName}/{filter}` are a group,
+those of MQTT 3.1.1 too, and the group gets one copy of each message that the
+filter matches, beside those of the other subscriptions of its members. So a
+client may get several copies of a message: one for its own subscriptions, and
+one for each group that chose it, with the identifier of that subscription
+alone. The member is chosen for each message, from the one after the last one
+chosen: the first that is connected with room in its window, else the first that
+is connected with room in its queue (`max_queued_messages`), else the first that
+is away with room in its queue. One that may not read the topic is passed over,
+as is one that is away for a copy at QoS 0. If nobody can take the message, the
+group does not get it; if that is for a full queue, it is counted as any other
+that a full queue refused. A member gets its copies at the QoS that it was granted, and
+they are its own from then on: they wait for it while it is away, and nobody else
+gets them if it refuses them, if it unsubscribes or if its session ends. A shared
+subscription is given no retained message, and it has no No Local: a member may
+get what it publishes. A group ends with its last member.
 
 Information the protocol gives a server nothing to do with is validated and left unused: a User Property on CONNECT,
 SUBSCRIBE, UNSUBSCRIBE, an acknowledgement or DISCONNECT, the Reason String of an acknowledgement or of a DISCONNECT, and
@@ -838,8 +855,8 @@ local limit; QoS 0 neither consumes nor returns receive-window credit in either
 direction. Topic Alias Maximum and Request Problem Information are checked;
 no alias or diagnostic string is emitted. CONNACK advertises Receive Maximum 20 (or `max_inflight_messages`),
 Maximum Packet Size 1,048,584 (or `max_packet_size`), Topic Alias Maximum 10 (or
-`max_topic_alias`), wildcard, retained and subscription-identifier availability, and no shared-subscription
-support. The announced size follows the payload limit: no
+`max_topic_alias`), wildcard, retained, subscription-identifier and
+shared-subscription availability. The announced size follows the payload limit: no
 PUBLISH within it carries more than 1,048,576 bytes of payload, so none is refused
 for its size. The announcement is also a limit: an MQTT 5 packet larger than
 it, of any kind, is answered DISCONNECT 0x95 and the connection is closed.
@@ -1351,11 +1368,11 @@ with HTTP/1.1 then. A proxy in front of the broker must speak HTTP/1.1 to it, no
 ## Filters, ordering and initially QoS 0
 
 SUBSCRIBE grants the requested QoS 0, 1 or 2 to an eligible filter, with
-results in request order. A `$share/` filter from an MQTT 5 client is
-answered DISCONNECT 0x9E (Shared Subscriptions not supported, as the CONNACK
-announces) and the connection is closed. In MQTT 3.1.1 such a filter is an
-ordinary Topic Filter, which the broker refuses to hold: return code 0x80
-for that filter, its neighbours served and the connection kept. The durable SessionId/revision owns the subscription. Replacement
+results in request order. A filter that begins with `$share/` and lacks its
+ShareName or its filter, or whose ShareName has a wildcard, is a Protocol Error
+in MQTT 5: DISCONNECT 0x82, and the connection is closed. MQTT 3.1.1 has no rule
+for it: return code 0x80 for that filter, its neighbours served and the
+connection kept. The durable SessionId/revision owns the subscription. Replacement
 of the same session/filter, including 0→1 and 1→0, is atomic without duplicate
 or remove/add gap. An unknown mutation retains its OperationId and authorizes
 no positive SUBACK.
@@ -2577,7 +2594,7 @@ reserves one runtime input for the end of its frame, plus the effect box.
 Correlated lifecycle/receipt controls retain independent lanes.
 
 Message Expiry does not implement
-shared subscriptions, dynamic authentication or schema migration.
+dynamic authentication or schema migration.
 
 
 ## Zero-delay durable Will (record 0034)

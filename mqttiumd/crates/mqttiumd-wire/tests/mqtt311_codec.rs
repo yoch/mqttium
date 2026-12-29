@@ -256,11 +256,11 @@ fn versioned_subscription_acknowledgements_and_disconnect() {
     );
 }
 
-/// MQTT 3.1.1 has no shared subscriptions: a filter that begins with
-/// `$share/` is an ordinary filter there, to be answered in the SUBACK and
-/// not by closing the connection (MQTT-3.8.4-1).
+/// MQTT 3.1.1 has no rule for a filter that begins with `$share/`: whatever
+/// follows, it is answered in the SUBACK and not by closing the connection
+/// (MQTT-3.8.4-1).
 #[test]
-fn a_share_prefixed_filter_is_an_ordinary_filter_in_3_1_1() {
+fn a_share_prefixed_filter_is_answered_in_3_1_1() {
     for filter in ["$share/x", "$share/g/t"] {
         let mut body = vec![0, 1, 0, filter.len() as u8];
         body.extend_from_slice(filter.as_bytes());

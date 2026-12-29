@@ -32,8 +32,8 @@ impl Headers {
         let copy = matches!(place.content.message().origin, LiveOrigin::Copy { .. });
         let retain = place.retain && peer.is_told_retain(copy);
         let message = place.content.message();
-        let ids = message.properties.identifiers.as_ref();
-        let ids = ids.and_then(|ids| ids.of(place.connection.session));
+        let receiver = (place.connection.session, place.group);
+        let ids = message.properties.identifiers_of(receiver.0, receiver.1);
         let key = (version, place.qos, retain, ids);
         let at = self.made.iter().position(|(made, _)| *made == key);
         let at = at.unwrap_or_else(|| {
@@ -47,7 +47,7 @@ impl Headers {
                 &message.payload,
                 retain,
                 message.expiry.map(|expiry| expiry.interval),
-                (message.properties.of(place.connection.session)).as_deref(),
+                (message.properties.of_copy(receiver.0, receiver.1)).as_deref(),
             );
             self.made.push((key, encoded.ok()));
             self.made.len() - 1

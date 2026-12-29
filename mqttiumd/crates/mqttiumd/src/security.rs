@@ -5,6 +5,7 @@ use crate::codec;
 use crate::config::{ListenerTransport, ParsedListener, TlsFloor};
 use mqttiumd_contract::packet::InboundPacket;
 use mqttiumd_contract::pubsub::{FilterList, SubscriptionFilter};
+use mqttiumd_contract::topic;
 use mqttiumd_store_sqlite::StoragePolicy;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
@@ -946,7 +947,10 @@ impl Policy {
                 .is_ok()
     }
 
+    /// Whether the client may subscribe to `filter`, that of a shared subscription
+    /// as an ordinary one to the same topics.
     pub fn allows_filter(&self, principal: Principal, filter: &[u8]) -> bool {
+        let filter = topic::matched(filter);
         let rules = &self.rules[principal.0];
         rules.subscribe.iter().any(|prefix| within(filter, prefix))
             || rules
@@ -1420,7 +1424,11 @@ mod tests {
         ] {
             assert!(!exact.allows_publish(Principal(0), denied));
             assert!(!exact.allows_filter(Principal(0), denied));
+            // In a group, it is the filter of the group that counts.
+            let shared = [b"$share/atelier/", denied].concat();
+            assert!(!exact.allows_filter(Principal(0), &shared));
         }
+        assert!(exact.allows_filter(Principal(0), b"$share/g/atelier/a"));
         config["principals"][0]["certificates"] = json!(["cd".repeat(32)]);
         assert_eq!(
             parse(&config).storage.fingerprint,

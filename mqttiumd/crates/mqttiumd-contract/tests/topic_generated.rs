@@ -191,9 +191,9 @@ fn malformed_wildcard_placements_are_outside_the_level_grammar() {
             "invalid_grammar_accepted: {invalid:?}"
         );
     }
-    // Shared filters are a valid separate MQTT feature, outside this profile.
-    for unsupported in ["$share/g/#", "$share/g/a/+", "$share/g/a"] {
-        assert!(!valid_filter(unsupported.as_bytes()));
+    // The filter of a shared subscription has the grammar of any other.
+    for valid in ["$share/g/#", "$share/g/a/+", "$share/g/a"] {
+        assert!(valid_filter(valid.as_bytes()));
     }
     for invalid_utf8 in [b"\xff".as_slice(), b"\xed\xa0\x80", b"a/\xc0\xaf"] {
         assert!(!valid_filter(invalid_utf8));

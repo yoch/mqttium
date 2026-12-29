@@ -7,6 +7,8 @@
 //! the present one, as it owes a retained message.
 use alloc::vec::Vec;
 
+use super::groups::Published;
+use super::routing::{Selected, Selection};
 use super::{CapacityNeed, CoreFault, Exhaustion, LiveQos0Batch, LiveQos0Target, Owner, Stop};
 use crate::contract::effects::ReserveRefused;
 use crate::contract::ids::SessionId;
@@ -14,12 +16,13 @@ use crate::contract::live::LiveMessage;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::CopyProperties;
 use crate::contract::pubsub::{GrantedSubscriptionChange, LiveOrigin};
-use crate::contract::subscription_id::ReceiverIds;
+use crate::contract::subscription_id::{GroupCopy, ReceiverIds};
+use crate::contract::topic::matched;
 
 /// Whether `filter` may match a topic of the broker: one that begins with a
 /// wildcard does not (MQTT-4.7.2-1).
 pub(super) fn reads(filter: &SharedBytes) -> bool {
-    filter.as_slice().starts_with(b"$SYS/")
+    matched(filter.as_slice()).starts_with(b"$SYS/")
 }
 
 /// How many sessions an owner holds, and what they are.
@@ -86,33 +89,31 @@ impl Owner {
         }
     }
 
-    /// `payload`, the new value of `topic`, for its connected readers; `None`
-    /// if there is none. The error is the number of receivers when there are
-    /// more than a message may have: it goes to nobody.
+    /// `payload`, the new value of `topic`, for its connected readers and one
+    /// member of each group that reads it; `None` if there is none. The error is
+    /// the number of receivers when there are more than a message may have: it
+    /// goes to nobody.
     pub fn broker_message(
-        &self,
+        &mut self,
         topic: &SharedBytes,
         payload: &SharedBytes,
     ) -> Result<Option<LiveQos0Batch>, u32> {
         let maximum = self.limits.map_or(0, |limits| limits.max_targets);
-        let selected = (self.route_index)
-            .select_client(
-                self.routes.as_slice(),
-                self.sessions.as_slice(),
-                &self.session_by_id,
-                None,
-                topic.as_slice(),
-                Qos::AtMostOnce,
-                maximum,
-            )
+        let message = Published {
+            source: None,
+            topic: topic.as_slice(),
+            qos: Qos::AtMostOnce,
+            maximum,
+        };
+        let mut selected = Selection::empty();
+        let mut draft = self.new_draft();
+        self.choose_receivers(message, &mut selected, &mut draft)
             .map_err(|_| maximum.saturating_add(1))?;
-        let targets = selected
-            .iter()
-            .filter(|reader| self.connection_of(reader.session).is_some())
-            .map(|reader| self.broker_target(reader.session, reader.rap))
-            .collect();
-        let ids = selected.identifiers().cloned();
-        Ok(self.broker_batch((topic, payload, ids), false, targets))
+        self.pass_turns(&mut draft);
+        let reads = |to: &Selected| self.broker_target((to.session, to.group), to.rap);
+        let targets = selected.iter().filter_map(reads).collect();
+        let copies = selected.copies(None);
+        Ok(self.broker_batch((topic, payload, copies), false, targets))
     }
 
     /// `payload`, the present value of `topic`, for `session`, which has just
@@ -126,26 +127,37 @@ impl Owner {
         topic: &SharedBytes,
         payload: &SharedBytes,
     ) -> Option<LiveQos0Batch> {
-        self.connection_of(session)?;
-        let allowed = self.may_read(session, topic.as_slice());
-        let targets = allowed.then(|| self.broker_target(session, true));
+        let target = self.broker_target((session, None), true)?;
+        if !self.may_read(session, topic.as_slice()) {
+            return None;
+        }
         let &route = self.route_by_key.get(&(session, filter.clone()))?;
         let id = self.routes.as_slice()[route].identifier;
-        let ids = id.and_then(|id| ReceiverIds::new(alloc::vec![(session, id)]).ok()?);
-        self.broker_batch((topic, payload, ids), true, targets.into_iter().collect())
+        let copies = CopyProperties {
+            identifiers: id.and_then(|id| ReceiverIds::new(alloc::vec![(session, id)]).ok()?),
+            ..CopyProperties::default()
+        };
+        self.broker_batch((topic, payload, copies), true, alloc::vec![target])
     }
 
-    fn broker_target(&self, session: SessionId, retain: bool) -> LiveQos0Target {
-        LiveQos0Target {
+    /// `session`, if its client is connected.
+    fn broker_target(
+        &self,
+        (session, group): (SessionId, Option<GroupCopy>),
+        retain: bool,
+    ) -> Option<LiveQos0Target> {
+        self.connection_of(session)?;
+        Some(LiveQos0Target {
             target: session,
             connection: self.live_connection(session),
             retain,
-        }
+            group,
+        })
     }
 
     fn broker_batch(
         &self,
-        (topic, payload, identifiers): (&SharedBytes, &SharedBytes, Option<ReceiverIds<SessionId>>),
+        (topic, payload, properties): (&SharedBytes, &SharedBytes, CopyProperties),
         present: bool,
         targets: Vec<LiveQos0Target>,
     ) -> Option<LiveQos0Batch> {
@@ -155,10 +167,7 @@ impl Owner {
             topic: topic.clone(),
             payload: payload.clone(),
             expiry: None,
-            properties: CopyProperties {
-                message: None,
-                identifiers,
-            },
+            properties,
         };
         (!targets.is_empty()).then_some(LiveQos0Batch { message, targets })
     }

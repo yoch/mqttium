@@ -9,14 +9,39 @@ pub const MAX_TOPIC_BYTES: usize = u16::MAX as usize;
 /// their levels; a retained replay visits each level of the topics it meets.
 pub const MAX_SEPARATORS: usize = 200;
 
-/// Shared subscriptions belong to a separate unsupported profile.
+/// What a shared subscription begins with.
+const SHARED: &[u8] = b"$share/";
+
+/// The filter that the topics of a shared subscription are matched with: that
+/// of `$share/{ShareName}/{filter}`, whose whole text names a group of sessions
+/// (MQTT 5.0, 4.8.2). None for an ordinary filter, and for one that begins so
+/// but lacks a ShareName ([MQTT-4.8.2-1]), or the filter ([MQTT-4.8.2-2]).
+#[must_use]
+pub fn shared(filter: &[u8]) -> Option<&[u8]> {
+    let named = filter.strip_prefix(SHARED)?;
+    let end = named.iter().position(|b| *b == b'/')?;
+    let (name, filter) = (&named[..end], &named[end + 1..]);
+    let is_name = !name.is_empty() && !name.contains(&b'+') && !name.contains(&b'#');
+    (is_name && !filter.is_empty()).then_some(filter)
+}
+
+/// The filter that topics are matched with, which the access rules judge too:
+/// that of [`shared`], or `filter` itself.
+#[must_use]
+pub fn matched(filter: &[u8]) -> &[u8] {
+    shared(filter).unwrap_or(filter)
+}
+
+/// A filter that a session may subscribe to, of a shared subscription or not.
 #[must_use]
 pub fn valid_filter(filter: &[u8]) -> bool {
+    let whole = filter;
+    let filter = matched(whole);
     if filter.is_empty()
-        || filter.len() > MAX_TOPIC_BYTES
-        || filter.starts_with(b"$share/")
-        || filter.contains(&0)
-        || core::str::from_utf8(filter).is_err()
+        || whole.len() > MAX_TOPIC_BYTES
+        || (filter.len() == whole.len() && filter.starts_with(SHARED))
+        || whole.contains(&0)
+        || core::str::from_utf8(whole).is_err()
     {
         return false;
     }
@@ -99,13 +124,79 @@ mod tests {
     }
     #[test]
     fn independent_filter_grammar() {
-        for f in ["", "a#", "a/+x", "a/#/b", "a/++", "$share/g/a", "a\0b"] {
+        for f in ["", "a#", "a/+x", "a/#/b", "a/++", "a\0b"] {
             assert!(!valid_filter(f.as_bytes()), "{f}");
         }
         for f in ["#", "+", "a/+/#", "/", "a//+", "$SYS/#", "温度/+"] {
             assert!(valid_filter(f.as_bytes()), "{f}");
         }
     }
+
+    /// The grammar of MQTT 5.0, 4.8.2: a ShareName of one character at least,
+    /// without `/`, `+` nor `#`, then a `/` and a filter.
+    #[test]
+    fn a_shared_subscription_has_a_name_and_a_filter() {
+        for (filter, topics) in [
+            ("$share/g/a", "a"),
+            ("$share/g//", "/"),
+            ("$share/g//a", "/a"),
+            ("$share/g/#", "#"),
+            ("$share/g/+/b", "+/b"),
+            ("$share/é/温度/+", "温度/+"),
+            ("$share/$share/$SYS/#", "$SYS/#"),
+        ] {
+            assert_eq!(shared(filter.as_bytes()), Some(topics.as_bytes()));
+            assert_eq!(matched(filter.as_bytes()), topics.as_bytes());
+            assert!(valid_filter(filter.as_bytes()), "{filter}");
+        }
+        for filter in [
+            "$share/",
+            "$share//",
+            "$share//a",
+            "$share/g",
+            "$share/g/",
+            "$share/g+/a",
+            "$share/+/a",
+            "$share/#",
+            "$share/g#/a",
+        ] {
+            assert_eq!(shared(filter.as_bytes()), None, "{filter}");
+            assert!(!valid_filter(filter.as_bytes()), "{filter}");
+        }
+        // The filter within has the grammar of any other.
+        for filter in [
+            "$share/g/a#",
+            "$share/g/a/#/b",
+            "$share/g/a\0",
+            "$share/\0/a",
+        ] {
+            assert!(!valid_filter(filter.as_bytes()), "{filter}");
+        }
+        // Ordinary filters, though they look like one.
+        for filter in ["$share", "$shared/g/a", "a/$share/g/a", "+/g/a"] {
+            assert_eq!(shared(filter.as_bytes()), None, "{filter}");
+            assert_eq!(matched(filter.as_bytes()), filter.as_bytes());
+            assert!(valid_filter(filter.as_bytes()), "{filter}");
+        }
+    }
+
+    /// The levels of the name are not those of the filter, and the whole text
+    /// is a string of MQTT.
+    #[test]
+    fn a_shared_filter_has_as_many_levels_as_another() {
+        let most = alloc::vec!["+"; MAX_SEPARATORS + 1].join("/");
+        let shared = alloc::format!("$share/g/{most}");
+        assert!(valid_filter(shared.as_bytes()));
+        assert!(!valid_filter(alloc::format!("{shared}/+").as_bytes()));
+        let longest = "a".repeat(MAX_TOPIC_BYTES - "$share/g/".len());
+        assert!(valid_filter(
+            alloc::format!("$share/g/{longest}").as_bytes()
+        ));
+        assert!(!valid_filter(
+            alloc::format!("$share/gg/{longest}").as_bytes()
+        ));
+    }
+
     #[test]
     fn a_name_and_a_filter_have_a_most_of_levels() {
         for level in ["", "a", "+"] {

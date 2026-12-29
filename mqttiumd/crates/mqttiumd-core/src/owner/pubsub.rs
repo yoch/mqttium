@@ -20,6 +20,7 @@ use crate::contract::pubsub::{
     MAX_FILTERS, PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT,
     WorkCursor, WorkItem,
 };
+use crate::contract::subscription_id::GroupCopy;
 use crate::contract::wide::WideRetainedQos0;
 use crate::contract::window::Acknowledgement;
 use alloc::collections::{BTreeSet, BinaryHeap, VecDeque};
@@ -152,6 +153,8 @@ pub(super) struct Volatile {
     pub(super) connection: Option<ConnectionKey>,
     /// The RETAIN bit of its frame.
     pub(super) retain: bool,
+    /// As in `LiveQos0Target`.
+    pub(super) group: Option<GroupCopy>,
 }
 
 /// What a message published at QoS 0 gives its connected receivers.
@@ -2030,6 +2033,7 @@ impl Owner {
                         generation,
                     }),
                     retain: target.rap,
+                    group: target.group,
                 }),
                 None => absent.push(*target),
             }
@@ -2040,7 +2044,7 @@ impl Owner {
             .and_then(|selected| selected.identifiers());
         let mut flight =
             self.retained_qos0_flight(session, origin, packet, (absent.into(), ids), draft)?;
-        let lanes = (lanes, ids.cloned());
+        let lanes = (lanes, selected.as_ref().map(|of| of.copies(None)));
         let live = self.plan_retained_live(session, packet, live, flight.place, lanes, draft)?;
         flight.loss_recorded = selected.is_none();
         Ok(changed(Change::RetainedSubmit {
@@ -2051,18 +2055,18 @@ impl Owner {
     }
 
     /// The message of `packet`, whose value the retained command `operation` of
-    /// the session at `session` stores, for the clients of `lanes`, with their
-    /// identifiers. It waits in the queues if an older one is there, of its
-    /// client or retained on its topic: a second issue as the first.
+    /// the session at `session` stores, for the clients of `lanes`, whose
+    /// identifiers are in `copies`. It waits in the queues if an older one is
+    /// there, of its client or retained on its topic: a second issue as the first.
     fn plan_retained_live(
         &self,
         session: usize,
         packet: &InboundPacket,
         origin: LiveOrigin,
         operation: OperationId,
-        (lanes, identifiers): (
+        (lanes, copies): (
             alloc::vec::Vec<super::LiveQos0Target>,
-            Option<ReceiverIds<SessionId>>,
+            Option<CopyProperties>,
         ),
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
@@ -2084,7 +2088,7 @@ impl Owner {
             expiry: *expiry,
             properties: CopyProperties {
                 message: properties.clone(),
-                identifiers,
+                ..copies.unwrap_or_default()
             },
         };
         let source = &self.sessions.as_slice()[session];
@@ -2221,7 +2225,8 @@ impl Owner {
         } else {
             recipe
         };
-        let recipe = super::receivers::with_identifiers(recipe, selected.iter(), ids)?;
+        let ids = super::receivers::by_place(selected.iter(), ids)?;
+        let recipe = super::receivers::with_identifiers(recipe, ids);
         let in_flight = self.plan_submission(operation, recipe, Some(payload.clone()), draft)?;
         Ok(RetainedFlight {
             publication,
@@ -2440,8 +2445,8 @@ impl Owner {
             && let Some(target) = selected.iter().next()
             && let Some(target_gen) = self.connection_of(target.session)
             && self.pubsub.volatile.open(target_gen)
-            && let ids = selected.identifiers()
-            && let of_ids = ids.map_or(0, |ids| ids.len_of(target.session)) as u64
+            && let copies = selected.copies(None)
+            && let of_ids = copies.wire_len_of(target.session, target.group) as u64
             && let heading = heading_bytes(topic, properties.as_deref()) + of_ids
             && let part = RECEIVER_BYTES + heading
             && let length = payload.len() as u64
@@ -2473,7 +2478,7 @@ impl Owner {
                     publication,
                     to: target_conn,
                     bytes: length + part,
-                    ids: ids.and_then(|ids| ids.of(target.session)),
+                    ids: copies.identifiers_of(target.session, target.group),
                 }));
             }
         }
@@ -2489,6 +2494,7 @@ impl Owner {
             target: target.session,
             connection: self.live_connection(target.session),
             retain: false,
+            group: target.group,
         });
         admit(if waits {
             self.plan_live_behind(&source.client_id, message, targets, (ahead, None), draft)?
@@ -2517,16 +2523,15 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<Option<super::routing::Selection>, Stop> {
         let maximum = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
-        match self.route_index.select_client(
-            self.routes.as_slice(),
-            self.sessions.as_slice(),
-            &self.session_by_id,
-            Some(source.client_id.as_slice()),
-            topic.as_slice(),
-            Qos::AtMostOnce,
+        let message = super::groups::Published {
+            source: Some(source.client_id.as_slice()),
+            topic: topic.as_slice(),
+            qos: Qos::AtMostOnce,
             maximum,
-        ) {
-            Ok(selected) => Ok(Some(selected)),
+        };
+        let mut selected = super::routing::Selection::empty();
+        match self.choose_receivers(message, &mut selected, draft) {
+            Ok(_) => Ok(Some(selected)),
             Err(super::routing::Refusal::Revision) => Err(IMPOSSIBLE),
             Err(super::routing::Refusal::Capacity) => {
                 draft.emit(|| Effect::Qos0Dropped {
@@ -2566,6 +2571,7 @@ impl Owner {
             target: to.target,
             connection: to.connection,
             retain: to.retain,
+            group: to.group,
         }));
         let continuation = self.qos0_continuation_unless_running(draft)?;
         Ok(Some(Live::Queued {
@@ -2835,7 +2841,7 @@ impl Owner {
                     &message.topic,
                     &message.payload,
                     expiry,
-                    message.properties.wire_len_of(v.target),
+                    message.properties.wire_len_of(v.target, v.group),
                 ) =>
             {
                 Some(Qos0DropReason::PacketTooLarge)
@@ -2855,7 +2861,7 @@ impl Owner {
             topic: message.topic.clone(),
             payload: message.payload.clone(),
             expiry: message.expiry.map(alloc::boxed::Box::new),
-            properties: message.properties.of(v.target),
+            properties: message.properties.of_copy(v.target, v.group),
         })?;
         Ok(())
     }
@@ -3513,11 +3519,7 @@ impl Owner {
                         continue;
                     }
                     if !crate::contract::topic::valid_filter(item.filter.as_slice()) {
-                        codes[len] = if item.filter.as_slice().starts_with(b"$share/") {
-                            0x9e
-                        } else {
-                            0x8f
-                        };
+                        codes[len] = 0x8f;
                         len += 1;
                         continue;
                     }
@@ -3526,9 +3528,8 @@ impl Owner {
                         .iter()
                         .any(|c: &GrantedSubscriptionChange| c.topic == item.filter);
                     let held = self.route_by_key.get(&(session, item.filter.clone()));
-                    let adds_identifier = item.identifier.is_some()
-                        && !repeated
-                        && super::routing::has_wildcard(item.filter.as_slice())
+                    let adds_identifier = !repeated
+                        && super::identified::is_counted(&item.filter, item.identifier)
                         && !held.is_some_and(|&index| self.is_identified(index));
                     if adds_identifier && !self.takes_identifier(session, &item.filter, identified)
                     {
@@ -4911,7 +4912,11 @@ impl Owner {
             publication: kept.origin,
         };
         // Behind what came since, which the queues keep by the operation.
-        let lanes = (lanes, ids);
+        let copies = CopyProperties {
+            identifiers: ids,
+            ..CopyProperties::default()
+        };
+        let lanes = (lanes, Some(copies));
         let live =
             self.plan_retained_live(session, &kept.packet, origin, flight.place, lanes, draft)?;
         flight.place = kept.place;
@@ -5000,6 +5005,7 @@ impl Owner {
                         generation,
                     }),
                     retain,
+                    group: None,
                 });
             } else if let Some(&index) = self.session_by_id.get(&session) {
                 stored.push(super::routing::Selected {
@@ -5007,6 +5013,7 @@ impl Owner {
                     revision: self.sessions.as_slice()[index].revision,
                     qos: Qos::AtMostOnce,
                     rap: retain,
+                    group: None,
                 });
             }
         }

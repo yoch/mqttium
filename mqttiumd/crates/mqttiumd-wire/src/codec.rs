@@ -14,7 +14,7 @@ use mqttiumd_contract::properties::{
 use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, SubscriptionOptions};
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::subscription_id::SubscriptionId;
-use mqttiumd_contract::topic::{MAX_SEPARATORS, MAX_TOPIC_BYTES};
+use mqttiumd_contract::topic::{self, MAX_SEPARATORS, MAX_TOPIC_BYTES};
 use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
 use mqttiumd_contract::window::Acknowledgement;
 
@@ -579,8 +579,8 @@ fn topic_refused(code: &'static str) -> Error {
 
 /// Validates a topic filter, says whether it is a shared subscription and
 /// counts its `/`.
-/// The `$share/` form belongs to MQTT 5: in 3.1.1 such a filter is an
-/// ordinary one.
+/// One that begins as a shared subscription and is none is refused here in
+/// MQTT 5 only: MQTT 3.1.1 has no rule for it, and the core answers it.
 fn filter(version: Version, bytes: &[u8]) -> Result<(bool, usize), Error> {
     #[cfg(feature = "mutants")]
     let empty_accepted = bytes.is_empty() && crate::mutant::empty_filter_accepted(version);
@@ -589,29 +589,13 @@ fn filter(version: Version, bytes: &[u8]) -> Result<(bool, usize), Error> {
     if bytes.is_empty() && !empty_accepted {
         return Err(protocol("EmptyTopicFilter"));
     }
-    let shared_form = if version == Version::V5 {
-        bytes.strip_prefix(b"$share/")
-    } else {
-        None
-    };
-    let (shared, bytes) = if let Some(rest) = shared_form {
-        let slash = rest
-            .iter()
-            .position(|b| *b == b'/')
-            .ok_or_else(|| protocol("InvalidSharedFilter"))?;
-        let group = &rest[..slash];
-        #[cfg(feature = "mutants")]
-        let group = crate::mutant::share_name(group);
-        if group.is_empty()
-            || group.iter().any(|b| matches!(b, b'+' | b'#'))
-            || slash + 1 == rest.len()
-        {
-            return Err(protocol("InvalidSharedFilter"));
-        }
-        (true, &rest[slash + 1..])
-    } else {
-        (false, bytes)
-    };
+    let shared = topic::shared(bytes);
+    #[cfg(feature = "mutants")]
+    let shared = shared.or_else(|| crate::mutant::misnamed_share(bytes));
+    if shared.is_none() && version == Version::V5 && bytes.starts_with(b"$share/") {
+        return Err(protocol("InvalidSharedFilter"));
+    }
+    let (shared, bytes) = (shared.is_some(), shared.unwrap_or(bytes));
     let mut separators = 0;
     for (index, b) in bytes.iter().enumerate() {
         separators += usize::from(*b == b'/');
@@ -1750,7 +1734,7 @@ const CONNACK_PROPERTIES: usize = 20;
 /// The properties of an MQTT 5 success CONNACK, preceded by their length:
 /// Receive Maximum, Maximum Packet Size, Retain Available, Topic Alias
 /// Maximum, Wildcard Subscription Available, Subscription Identifiers
-/// Available, no Shared Subscriptions.
+/// Available, Shared Subscription Available.
 fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
     let _ = info;
     let [high, low] = crate::DEFAULT_RECEIVE_MAXIMUM.to_be_bytes();
@@ -1775,7 +1759,7 @@ fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
         0x29,
         1,
         0x2a,
-        0,
+        1,
     ]
 }
 
@@ -1973,13 +1957,6 @@ impl<'a> Filter<'a> {
         let shared_no_local = shared && options & 4 != 0;
         if options & 3 == 3 || (options >> 4) & 3 == 3 || shared_no_local {
             return Err(protocol("InvalidSubscriptionOptions"));
-        }
-        if shared {
-            // Shared Subscription Available 0 was announced.
-            return Err(Error {
-                reason: 0x9e,
-                ..protocol("SharedSubscriptionsNotSupported")
-            });
         }
         Ok(Self {
             text,
@@ -4861,13 +4838,53 @@ mod tests {
         kind(decode(0x60, &[0, 7], BOUNDS), ErrorKind::Malformed);
     }
 
-    /// What the broker announced it does not support is refused with the
-    /// reason the specification names, not with a generic one: a shared
-    /// subscription (0x9E) and an Authentication Method (0x8C).
+    /// The filter of a shared subscription is read whole, without No Local
+    /// (MQTT-3.8.3-4). One that lacks its name or its filter is a Protocol Error
+    /// in MQTT 5; MQTT 3.1.1 does not know of them, and the client may be told
+    /// that this one is refused.
     #[test]
-    fn unsupported_features_are_refused_with_their_own_reason() {
-        let shared = decode(0x82, b"\0\x01\0\0\x0a$share/g/t\0", BOUNDS).unwrap_err();
-        assert_eq!(shared.reason, 0x9e, "{}", shared.code);
+    fn a_shared_subscription_is_read() {
+        let subscribe = |version, filter: &[u8], options| {
+            let properties: &[u8] = if version == Version::V5 { &[0] } else { &[] };
+            let length = (filter.len() as u16).to_be_bytes();
+            let body = [&[0, 1], properties, &length, filter, &[options]].concat();
+            decode_for(version, 0x82, &body, BOUNDS)
+        };
+        for version in [Version::V5, Version::V311] {
+            for filter in ["$share/g/t", "$share/g/+/#", "$share/g//", "$shared/g"] {
+                let read = subscribe(version, filter.as_bytes(), 1).unwrap();
+                let Packet::Core(InboundPacket::Subscribe { filters, .. }) = read else {
+                    panic!("{filter}: {read:?}");
+                };
+                assert_eq!(filters.as_slice()[0].filter.as_slice(), filter.as_bytes());
+            }
+            for filter in ["$share/g", "$share/g/", "$share//t", "$share/+/t"] {
+                let read = subscribe(version, filter.as_bytes(), 0);
+                match version {
+                    Version::V5 => assert_eq!(read.unwrap_err().reason, 0x82, "{filter}"),
+                    Version::V311 => assert!(read.is_ok(), "{filter}"),
+                }
+            }
+            let misplaced = subscribe(version, b"$share/g/a/#/b", 0).unwrap_err();
+            assert_eq!(misplaced.code, "InvalidTopicFilter");
+        }
+        // The name of a group in MQTT 5, and the wrong place of a wildcard in a
+        // filter of MQTT 3.1.1.
+        let in_the_name = |version| subscribe(version, b"$share/a#/t", 0).unwrap_err();
+        assert_eq!(in_the_name(Version::V5).reason, 0x82);
+        assert_eq!(in_the_name(Version::V311).code, "InvalidTopicFilter");
+        let no_local = subscribe(Version::V5, b"$share/g/t", 4).unwrap_err();
+        assert_eq!(
+            (no_local.reason, no_local.code),
+            (0x82, "InvalidSubscriptionOptions")
+        );
+    }
+
+    /// What the broker does not support is refused with the reason that the
+    /// specification names, not with a generic one: an Authentication Method
+    /// (0x8C).
+    #[test]
+    fn an_authentication_method_is_refused_with_its_own_reason() {
         let authenticated = decode(
             0x10,
             b"\0\x04MQTT\x05\x02\0\x1e\x06\x15\0\x03abc\0\x03cid",
@@ -5010,7 +5027,7 @@ mod tests {
                 0x29,
                 1,
                 0x2a,
-                0
+                1
             ]
         );
         assert_eq!(encode(OutboundFrame::Pingresp).unwrap(), [0xd0, 0]);

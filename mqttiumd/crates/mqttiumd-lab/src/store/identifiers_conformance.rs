@@ -247,7 +247,47 @@ pub fn a_retained_message_has_the_identifier_of_its_subscription<S: DurableStore
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
 }
 
+/// A session may have several copies of one message, each with identifiers of
+/// its own, and each ends alone. A shared subscription asks for no retained
+/// message.
+pub fn a_session_may_have_several_copies_of_a_message<S: DurableStore>(
+    make: Make<'_, S>,
+    reopen: &dyn Fn(S) -> S,
+) {
+    let mut w = World::with_limits(make, limits());
+    let (b, c) = (w.b, w.c);
+    let one = Qos::AtLeastOnce;
+    let value = admitted(&w, 1, b"m", b"value", one, &[]);
+    commit(&mut w.store, &value);
+    let ask = subscribe(&w, 2, b, 1_000, &[(b"$share/g/m", one, 0)]);
+    commit(&mut w.store, &asking(&ask, &[300]));
+    let message = admitted(&w, 3, b"m", b"payload", one, &[b, b, b, c]);
+    commit(&mut w.store, &identified(message, &[(1, 7), (2, 300)]));
+    let copies: [&[u32]; 3] = [&[], &[7], &[300]];
+    for _ in 0..2 {
+        assert_eq!(read(&w.store, b), copies);
+        assert_eq!(read(&w.store, c), [[0; 0]]);
+        let state = w.store.snapshot().expect("a snapshot");
+        assert_eq!(
+            state.routes[b"$share/g/m".as_slice()][0].identifier,
+            Some(id(300))
+        );
+        assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+        w.store = reopen(w.store);
+    }
+    let copy = DeliveryId {
+        publication: publication_id(w.epoch, 3),
+        index: 1,
+    };
+    let finish = claim(&mut w, 4, copy, b, 5);
+    commit(&mut w.store, &frozen(Recipe::FinishDelivery(finish), None));
+    assert_eq!(read(&w.store, b), [copies[0], copies[2]]);
+    let state = w.store.snapshot().expect("a snapshot");
+    assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+}
+
 pub fn all<S: DurableStore>(make: Make<'_, S>, reopen: &dyn Fn(S) -> S) {
+    a_session_may_have_several_copies_of_a_message(make, reopen);
     a_copy_keeps_the_identifiers_it_was_admitted_with(make, reopen);
     every_end_of_a_copy_gives_back_its_identifiers(make);
     a_retained_message_has_the_identifier_of_its_subscription(make);

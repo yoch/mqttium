@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-/// The routes of each filter, as indices of the table of the routes.
+/// The routes of each filter, or its groups, as indices of their table.
 #[derive(Debug, Default)]
 pub(super) struct FilterTree {
     /// The place before the first level.
@@ -83,6 +83,11 @@ impl FilterTree {
             Some(path) => self.root.edit_below(path, edit),
             None => edit(&mut self.root),
         }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        let root = &self.root;
+        root.children.is_empty() && root.plus.is_none() && root.multi_wildcard.is_empty()
     }
 
     /// How many filters of the tree match one topic that `filter` matches too, for

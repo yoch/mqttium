@@ -914,16 +914,17 @@ pub fn misplaced_wildcards(version: Version, hash: bool, plus: bool) -> (bool, b
     (hash && !active(hash_mutant), plus && !active(plus_mutant))
 }
 
-/// The ShareName of a `$share/` filter as the selected mutant checks it:
-/// without its wildcards, or a stand-in for an empty one.
-pub fn share_name(group: &[u8]) -> &[u8] {
-    if group.is_empty() && active(Mutant::ShareNameEmptyAccepted) {
-        return b"g";
-    }
-    if group.iter().any(|b| matches!(b, b'+' | b'#')) && active(Mutant::ShareNameWildcardAccepted) {
-        return b"g";
-    }
-    group
+/// The filter within a `$share/` one, if its ShareName is empty or has a
+/// wildcard and the selected mutant accepts that.
+pub fn misnamed_share(filter: &[u8]) -> Option<&[u8]> {
+    let named = filter.strip_prefix(b"$share/")?;
+    let (name, filter) = named.split_at(named.iter().position(|b| *b == b'/')?);
+    let accepted = active(if name.is_empty() {
+        Mutant::ShareNameEmptyAccepted
+    } else {
+        Mutant::ShareNameWildcardAccepted
+    });
+    (accepted && filter.len() > 1).then(|| &filter[1..])
 }
 
 /// The Packet Identifier an outgoing SUBACK (`!unsubscribe`) or UNSUBACK

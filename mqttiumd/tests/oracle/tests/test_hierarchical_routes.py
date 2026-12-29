@@ -51,8 +51,14 @@ class HierarchicalFormatReaders(unittest.TestCase):
             recipe.decode(encoded(options=4, grant=0))
 
     def test_bad_hierarchical_filters_are_not_silently_read_as_exact_topics(self):
-        for topic in [b"", b"a#", b"a/+x", b"a/#/b", b"a/++", b"$share/g/a", b"a\x00b", b"\xff"]:
+        for topic in [b"", b"a#", b"a/+x", b"a/#/b", b"a/++", b"a\x00b", b"\xff",
+                      b"$share/", b"$share/g", b"$share/g/", b"$share//a", b"$share/+/a", b"$share/g#/a", b"$share/g/a#"]:
             with self.subTest(topic=topic), self.assertRaises(recipe.RecipeError):
+                recipe.decode(encoded(topic=topic))
+
+    def test_shared_filters_are_read(self):
+        for topic in [b"$share/g/a/+", b"$share/g/#", b"$share/g//", b"$share"]:
+            with self.subTest(topic=topic):
                 recipe.decode(encoded(topic=topic))
 
     def test_route_options_are_optional_for_legacy_evidence_and_bounded_when_present(self):
