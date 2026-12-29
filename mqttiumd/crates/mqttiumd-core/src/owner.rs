@@ -7052,6 +7052,8 @@ mod collector_room;
 #[cfg(test)]
 mod copied_identifiers;
 #[cfg(test)]
+mod exchange_indexes;
+#[cfg(test)]
 mod grant_pins;
 #[cfg(test)]
 mod held_repeat;

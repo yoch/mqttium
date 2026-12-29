@@ -165,11 +165,13 @@ impl State {
 }
 
 impl Owner {
-    /// Steps the owner and verifies that every incremental pub/sub index
-    /// and counter matches a clean rebuild from the rows, on every outcome.
+    /// Steps the owner and verifies that every incremental index and counter,
+    /// of pub/sub and of the exchanges, says what the rows say, on every
+    /// outcome.
     pub(in crate::owner) fn step_checked(&mut self, input: Input, grant: TurnGrant) -> StepOutcome {
         let outcome = self.step(input, grant);
         self.pubsub.assert_indices_kept();
+        self.assert_exchange_indexes();
         outcome
     }
 }
