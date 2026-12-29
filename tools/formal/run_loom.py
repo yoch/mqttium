@@ -19,7 +19,13 @@ libtest reports it as passing only when it panics with that message; some
 mutants run their scenario in a child process of the same test binary and
 turn the child's report into that panic. The table's ``kind`` column says
 ``should panic`` when libtest announced the test so (``test NAME - should
-panic ... ok``); the environment is passed on unchanged.
+panic ... ok``).
+
+The harnesses set the bounds of Loom's search in code. The runner also refuses
+to start while its environment, which it passes on unchanged, holds a variable
+that Loom reads to bound, cut short or resume that search. When it builds, it
+first checks that the library without its tests refuses ``--cfg loom``: no
+program that ships can hold Loom's types.
 
 Usage, from the repository root::
 
@@ -51,6 +57,17 @@ WORKSPACE = ROOT / "mqttiumd"
 CRATE = WORKSPACE / "crates" / "mqttiumd"
 PACKAGE = "mqttiumd"
 PREFIX = "loom_"
+# What Loom 0.7.3 reads to bound, cut short or resume its search.
+EXPLORATION = (
+    "LOOM_MAX_PERMUTATIONS",
+    "LOOM_MAX_DURATION",
+    "LOOM_MAX_PREEMPTIONS",
+    "LOOM_MAX_BRANCHES",
+    "LOOM_CHECKPOINT_FILE",
+    "LOOM_CHECKPOINT_INTERVAL",
+)
+# The error of ``src/sync.rs`` for a build that is not a test.
+GUARD = "`cfg(loom)` is test-only and forbidden in non-test builds (ADR 0072)"
 
 _LISTED = re.compile(r"^(\S+): test$", re.MULTILINE)
 _RAN = re.compile(r"^test (\S+)( - should panic)? \.\.\. (\w+)$", re.MULTILINE)
@@ -125,9 +142,31 @@ def executable(messages: str) -> Path | None:
     return found
 
 
+def guarded(returncode: int, output: str) -> bool:
+    """Whether a build under ``--cfg loom`` was refused by the guard."""
+    return returncode != 0 and GUARD in output
+
+
+def check_guard(environment: dict[str, str]) -> None:
+    """The library without its tests does not build under ``--cfg loom``."""
+    completed = subprocess.run(  # nosec B603 B607 - fixed argv, no shell
+        ["cargo", "check", "-p", PACKAGE, "--lib", "--locked"],
+        cwd=WORKSPACE,
+        env=environment,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if not guarded(completed.returncode, completed.stderr):
+        print(completed.stderr, file=sys.stderr)
+        raise SystemExit("the library without its tests is not refused under --cfg loom")
+    print("the library without its tests is refused under --cfg loom", file=sys.stderr)
+
+
 def build(release: bool) -> Path:
     environment = dict(os.environ)
     environment["RUSTFLAGS"] = (environment.get("RUSTFLAGS", "") + " --cfg loom").strip()
+    check_guard(environment)
     command = [
         "cargo",
         "test",
@@ -201,6 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.list and args.bound is None:
         parser.error("--bound is required to run the harnesses")
+    if overrides := [name for name in EXPLORATION if name in os.environ]:
+        raise SystemExit(f"these would bound Loom's search, unset them: {', '.join(overrides)}")
     binary = args.binary or build(args.release)
     listing = subprocess.run(  # nosec B603 - the built test binary, fixed argv
         [str(binary), "--list"], cwd=CRATE, capture_output=True, text=True, check=True

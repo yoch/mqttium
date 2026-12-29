@@ -100,6 +100,14 @@ class Parsing(unittest.TestCase):
         # A pass that the process does not confirm is not a pass.
         self.assertEqual(run_loom.judge(name, 134, ok), (False, "FAILED"))
 
+    def test_the_library_alone_is_refused_by_its_guard_only(self) -> None:
+        refusal = f"error: {run_loom.GUARD}\n"
+        self.assertTrue(run_loom.guarded(101, refusal))
+        self.assertFalse(run_loom.guarded(0, ""))
+        self.assertFalse(run_loom.guarded(101, "error: another one\n"))
+        source = run_loom.CRATE / "src" / "sync.rs"
+        self.assertIn(f'compile_error!("{run_loom.GUARD}");', source.read_text(encoding="utf-8"))
+
     def test_the_test_binary_is_read_from_cargo_messages(self) -> None:
         def artifact(name: str, kind: list[str], test: bool, path: str | None) -> str:
             return json.dumps(
@@ -164,6 +172,18 @@ class Runs(unittest.TestCase):
         self.assertEqual((code, out), (0, "b::loom_two\n"))
         code, _ = self.run_main(["a::loom_one"], "--list", "--prefix", "z::")
         self.assertEqual(code, 1)
+
+    def test_nothing_runs_under_a_variable_that_bounds_the_search(self) -> None:
+        for name in run_loom.EXPLORATION:
+            with (
+                self.subTest(name),
+                mock.patch.dict(run_loom.os.environ, {name: ""}),
+                self.assertRaisesRegex(SystemExit, name),
+            ):
+                self.run_main(["m::loom_one"], "--bound", "20")
+        with mock.patch.dict(run_loom.os.environ, {"LOOM_LOG": "trace"}):
+            code, _ = self.run_main(["m::loom_one"], "--bound", "20")
+        self.assertEqual(code, 0)
 
     def test_a_run_needs_a_bound(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
