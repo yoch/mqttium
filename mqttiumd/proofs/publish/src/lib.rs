@@ -340,4 +340,74 @@ mod harnesses {
             "materialization refused"
         );
     }
+
+    fn no_copy(_: &[u8], _: usize) -> Result<SharedBytes, ()> {
+        panic!("P5: premature copy")
+    }
+    fn no_give(_: &mut TopicAliases, _: NonZeroU16, _: SharedBytes) {
+        panic!("P5: premature alias")
+    }
+    fn no_materialization(_: &Properties) -> Result<Option<Arc<PublishProperties>>, Error> {
+        panic!("P5: premature properties")
+    }
+
+    fn limit_text(b: &[u8]) -> Result<(), Error> {
+        assert!(b.len() == 2 && b[0] == b'a' && b[1] == b'b');
+        Ok(())
+    }
+    #[kani::proof]
+    #[kani::stub(utf8, limit_text)]
+    #[kani::unwind(1)]
+    #[kani::stub(versioned_properties, projection)]
+    #[kani::stub(SharedBytes::copy_from, no_copy)]
+    #[kani::stub(TopicAliases::give, no_give)]
+    #[kani::stub(Properties::of_message, no_materialization)]
+    fn over_limit() {
+        let v = version();
+        let with_alias = v == Version::V5 && kani::any();
+        let mut table = TopicAliases {
+            maximum: 1,
+            key: 1,
+            existing: None,
+            given: None,
+        };
+        let limit = Bounds {
+            max_topic: kani::any(),
+            max_payload: kani::any(),
+            ..bounds()
+        };
+        let v3 = [0, 2, b'a', b'b', 42, 17];
+        let fast = [0, 2, b'a', b'b', 0, 42, 17];
+        let general = [0, 2, b'a', b'b', 1, 0, 1, 42, 17];
+        let b = if with_alias {
+            &general[..]
+        } else if v == Version::V5 {
+            &fast[..]
+        } else {
+            &v3[..]
+        };
+        kani::assume(limit.max_topic < 2 || limit.max_payload < 2);
+        let r = read(v, 0x30, b, limit, Some(&mut table));
+        let Err(e) = r else { panic!("P5: refused") };
+        assert!(
+            e.reason == if limit.max_topic < 2 { 0x90 } else { 0x95 },
+            "P5: exact refusal"
+        );
+        kani::cover!(
+            v == Version::V311 && limit.max_payload == 1 && limit.max_topic == 2,
+            "311 payload"
+        );
+        kani::cover!(
+            v == Version::V5 && !with_alias && limit.max_topic == 1 && limit.max_payload == 2,
+            "fast topic"
+        );
+        kani::cover!(
+            with_alias && limit.max_topic == 1 && limit.max_payload == 2,
+            "alias topic"
+        );
+        kani::cover!(
+            with_alias && limit.max_topic == 2 && limit.max_payload == 1,
+            "alias payload"
+        );
+    }
 }

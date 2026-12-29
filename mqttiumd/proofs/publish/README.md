@@ -32,10 +32,15 @@ aliases, the result uses the right name and only an accepted definition
 writes the supplied key and name, once. The old name is distinct and
 assumed valid under unchanged connection limits.
 
-P4 uses a three-byte symbolic projection of properties, not a wire
-encoding. It supplies alias or absence, unsupported, text format and
+P4 and P5 use a three-byte symbolic projection of parsed properties. It supplies alias or absence, unsupported, text format and
 materialization failure independently. The real table allocation,
 property syntax, expiry and forwarded metadata are outside this model.
+
+P5 uses a two-byte name and a two-byte payload with arbitrary usize
+limits, at least one exceeded. It checks the refusal reason and fails
+on any application byte copy, property materialization or alias update.
+Cases cover MQTT 3.1.1 and MQTT 5 with and without an alias definition.
+Temporary storage inside the property parser is outside the check.
 
 ## Assumed
 
@@ -52,11 +57,11 @@ broker profile (including control and noncharacter exclusions). Up to
 three bytes cannot reach the separator limit. See proofs/wire for the
 separate checks of these primitives.
 
-The property table and successful materialization are assumed. On a
-nonempty name through five body bytes only an
-empty property section can fit. An
-empty topic cannot succeed with maximum alias zero. This stub projects
-the table onto acceptance. It does not check forwarded properties.
+The short layout checks assume the property table and successful
+materialization. Through five body bytes a nonempty name leaves room
+only for an empty property section. An empty topic cannot succeed with
+maximum alias zero. This stub projects the table onto acceptance. It
+does not check forwarded properties.
 
 ## Read, not proved
 

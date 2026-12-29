@@ -6,6 +6,7 @@ harnesses = [
     "empty_fast",
     "empty_general",
     "aliases",
+    "over_limit",
 ]
 
 [[mutants]]
@@ -42,3 +43,10 @@ find = "aliases.give(alias, topic.clone());"
 replace = "let _ = (aliases, alias);"
 harnesses = ["aliases"]
 fails = ["P4: update on accepted definition only"]
+
+[[mutants]]
+name = "copy-too-early"
+find = "// Check every field before making any application-owned copy."
+replace = "let _ = SharedBytes::copy_from(topic_bytes, bounds.max_topic);"
+harnesses = ["over_limit"]
+fails = ["P5: premature copy"]
