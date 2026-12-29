@@ -851,6 +851,10 @@ struct PeerCold {
     grace_entered: bool,
 }
 
+/// How long an end for room (`net::ROOM_NEEDED`) waits at most while nothing
+/// of its client is taken: others wait for its room.
+const ROOM_END_WAIT: Duration = Duration::from_secs(5);
+
 /// An end of a connection that waits for what its client sent before it: the
 /// end of the client's input for all of it (`Runtime::take_input_end`), any
 /// other end for what the core has put aside (`Runtime::finish_close`).
@@ -859,6 +863,9 @@ struct EndWait {
     /// of it was last taken. `None` once the limit was reached: the end waits
     /// for nothing more.
     since: Option<Instant>,
+    /// How long it waits while nothing is taken: `Bounds::credit`, and
+    /// `ROOM_END_WAIT` at most for an end that others wait for.
+    span: Duration,
     /// The end of the input, read and not yet taken.
     input: Option<CloseFacts>,
     /// Packets of the connection wait in `Runtime::deferred_inputs`.
@@ -881,13 +888,13 @@ impl EndWait {
         self.in_line = in_line;
     }
 
-    /// The instant from which the end waits for nothing more: `credit` after
+    /// The instant from which the end waits for nothing more: `span` after
     /// the last progress. For a connection that waits in the line, the head
     /// that leaves it is progress too.
-    fn limit(&self, line: Instant, credit: Duration) -> Option<Instant> {
+    fn limit(&self, line: Instant) -> Option<Instant> {
         let since = self.since?;
         let since = if self.in_line { since.max(line) } else { since };
-        peer_deadlines::end_instant(since, credit, true)
+        peer_deadlines::end_instant(since, self.span, true)
     }
 }
 
@@ -5262,7 +5269,7 @@ impl Runtime<'_> {
         {
             owe(
                 PeerDeadline::CapacityWait,
-                wait.limit(self.progress_at.line, self.limits.settings.bounds.credit),
+                wait.limit(self.progress_at.line),
             );
         }
         if cold.is_some_and(|c| c.retire_code.is_some()) {
@@ -7467,7 +7474,7 @@ impl Runtime<'_> {
     /// Whether an end of `generation` waits: the end `input` of its input
     /// for everything received before it, any other (`None`) for what the
     /// core has put aside. It waits until its turn, or until nothing of the
-    /// client was taken for `Bounds::credit` (`EndWait::limit`). One that
+    /// client was taken for a time (`EndWait::span`). One that
     /// waits behind other packets of the line only is not visited meanwhile
     /// (`rests_in_line`).
     #[cold]
@@ -7479,6 +7486,7 @@ impl Runtime<'_> {
                 matches!(input, Input::Packet { connection, .. } if *connection == generation)
             });
         let progress = self.progress_at;
+        let span = self.limits.settings.bounds.credit;
         let Some(peer) = self.peers.get_mut(&generation) else {
             return false;
         };
@@ -7505,11 +7513,21 @@ impl Runtime<'_> {
             .map_or(now, |since| since.max(progress.credit));
         let wait = cold.end_wait.get_or_insert(EndWait {
             since: Some(since),
+            span,
             input: None,
             in_line,
             taken,
         });
         wait.stands(in_line, progress.line);
+        if input.is_some_and(|end| end.code == net::ROOM_NEEDED) && wait.span > ROOM_END_WAIT {
+            wait.span = ROOM_END_WAIT;
+            self.peer_deadlines.comes_sooner(
+                generation,
+                PeerDeadline::CapacityWait,
+                peer,
+                self.started,
+            );
+        }
         let at_limit = self.end_at_limit(generation, now);
         if at_limit {
             self.give_up_before_end(generation);
@@ -7548,6 +7566,7 @@ impl Runtime<'_> {
         }
         let in_line = self.deferred_by_conn.contains_key(&generation);
         let progress = self.progress_at;
+        let span = self.limits.settings.bounds.credit;
         let Some(peer) = self.peers.get_mut(&generation) else {
             return Ok(());
         };
@@ -7570,6 +7589,7 @@ impl Runtime<'_> {
         let now = crate::mono::now();
         let wait = cold.end_wait.get_or_insert(EndWait {
             since: Some(now),
+            span,
             input: None,
             in_line,
             taken,
@@ -7602,14 +7622,13 @@ impl Runtime<'_> {
     /// answers are being written. The limit of a write ends a client that
     /// takes nothing. An end for room gives no such time: others wait for it.
     fn end_at_limit(&mut self, generation: ConnectionGeneration, now: Instant) -> bool {
-        let (line, credit) = (self.progress_at.line, self.limits.settings.bounds.credit);
         let Some((peer, cold, wait)) = self.peers.get(&generation).and_then(|peer| {
             let cold = peer.cold.as_deref()?;
             Some((peer, cold, cold.end_wait.as_ref()?))
         }) else {
             return true;
         };
-        if wait.limit(line, credit).is_some_and(|limit| now < limit) {
+        if (wait.limit(self.progress_at.line)).is_some_and(|limit| now < limit) {
             return false;
         }
         let taken = peer.io.output_progress().taken;

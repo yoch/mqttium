@@ -156,7 +156,7 @@ pub(super) fn deadline_of(
     let cold = peer.cold.as_deref();
     let end = || {
         cold.and_then(|c| c.end_wait.as_ref())
-            .and_then(|wait| wait.limit(progress.line, bounds.credit))
+            .and_then(|wait| wait.limit(progress.line))
     };
     if cold.is_some_and(|c| c.retire_code.is_some()) {
         return (kind == PeerDeadline::CapacityWait).then(end).flatten();
@@ -342,6 +342,20 @@ impl PeerDeadlines {
         self.owed.insert(entry);
         if self.first.is_none_or(|(_, first)| entry < first) {
             self.first = Some((instant(started, entry.0), entry));
+        }
+    }
+
+    /// The deadline of `kind` of `peer` comes before its entry, if it has one,
+    /// which is no lower bound any more: `arm` holds the new one.
+    pub(super) fn comes_sooner(
+        &mut self,
+        generation: ConnectionGeneration,
+        kind: PeerDeadline,
+        peer: &mut Peer,
+        started: Instant,
+    ) {
+        if peer.armed & kind.bit() != 0 {
+            self.remove(generation, kind, peer, started);
         }
     }
 

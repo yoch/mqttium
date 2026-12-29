@@ -817,7 +817,7 @@ fn threaded_returned_room_serves_releases_and_ordinary_work() {
 /// PUBLISH on: its admission must come from the release's commit, with no
 /// time passing on that clock. In real time the waiter's wait spans the
 /// releaser's durable commits, which a loaded disk stretches past the
-/// product's capacity wait (`CAPACITY_WAIT`, 5 s), after which the product
+/// product's capacity wait (`CAPACITY_WAIT`), after which the product
 /// rightly closes the waiter (`input_capacity`); what the test establishes
 /// does not depend on that race.
 fn a_release_behind_its_discarded_publish_completes_at_the_close(

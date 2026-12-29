@@ -225,7 +225,7 @@ fn the_connect_timeout_closes_a_connection_without_connect() {
 
 /// `mqttiumd_credit_timeout`: a packet waiting for a credit closes its
 /// connection one nanosecond past the configured wait (1 s), not at the
-/// default (5 s).
+/// default (60 s).
 #[test]
 fn the_credit_timeout_closes_a_connection_waiting_for_a_credit() {
     with_runtime(128, |runtime, _| {

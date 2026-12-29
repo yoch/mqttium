@@ -52,7 +52,7 @@ pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// and applies no answer of the store, before its connection is closed
 /// with `input_capacity` (the default of `mqttiumd_credit_timeout`,
 /// independent of the partial-packet timeout).
-pub(crate) const CAPACITY_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const CAPACITY_WAIT: Duration = Duration::from_secs(60);
 /// The default time of a TLS client for its first record, then for the end of
 /// its handshake (`mqttiumd_tls_handshake_timeout`).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);

@@ -93,6 +93,10 @@ pub(super) fn at_its_limit(runtime: &mut Runtime<'_>, generation: ConnectionGene
 fn limit(runtime: &mut Runtime<'_>, credit: Duration) {
     runtime.limits.settings.bounds.credit = credit;
     runtime.peer_deadlines.bounds.credit = credit;
+    let waits = runtime.peers.values_mut();
+    for wait in waits.filter_map(|peer| peer.cold.as_deref_mut()?.end_wait.as_mut()) {
+        wait.span = credit;
+    }
 }
 
 fn sorted(text: &str) -> String {
@@ -404,6 +408,41 @@ fn leaves_behind(
     (generation, sender)
 }
 
+/// Others wait for the room of a connection that ends for them: its end waits
+/// for 5 seconds at most while nothing of its client is taken, where any other
+/// waits for as long as a publication does for a credit. The visit that ends
+/// it comes sooner, whatever was planned before the end was read.
+#[test]
+fn an_end_for_room_does_not_wait_for_as_long_as_the_others() {
+    with_held_store(|mut world| {
+        let (generation, _sender) = leaves_behind(&mut world, 4, false);
+        let runtime = &mut *world.runtime;
+        until(runtime, |r| {
+            end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
+        });
+        let visit = |runtime: &Runtime<'_>| {
+            let peer = &runtime.peers[&generation];
+            let since = end_wait(runtime, generation).unwrap().since.unwrap();
+            let line = runtime.progress_at.line.max(since);
+            let mut entries = runtime.peer_deadlines.entries(runtime.started);
+            let entry = entries
+                .find(|(_, of, kind)| *of == generation && *kind == PeerDeadline::CapacityWait);
+            assert_ne!(peer.armed & PeerDeadline::CapacityWait.bit(), 0);
+            entry.expect("a visit is planned").0 - line
+        };
+        assert!(visit(runtime) > Duration::from_secs(59));
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        let wait = peer.cold_mut().end_wait.as_mut().unwrap();
+        let end = wait.input.take().unwrap();
+        let end = CloseFacts {
+            code: net::ROOM_NEEDED,
+            ..end
+        };
+        assert!(runtime.end_waits(generation, Some(end)));
+        assert!(visit(runtime) <= Duration::from_secs(5) + Duration::from_nanos(1));
+    });
+}
+
 /// A message of the connection that is taken from the line is its progress
 /// (`Ages` in the model): the limit counts from there, also once the line has
 /// nothing more of it.
@@ -540,6 +579,7 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
         let publisher = world.runtime.peers.get_mut(&generation).unwrap();
         publisher.cold_mut().end_wait = Some(EndWait {
             since: Some(Instant::now()),
+            span: CAPACITY_WAIT,
             input: None,
             in_line: true,
             taken: 0,
@@ -699,6 +739,7 @@ fn the_limit_of_an_end_does_not_count_during_the_closing_flush() {
         cold(runtime, |cold, now| {
             cold.end_wait = Some(EndWait {
                 since: Some(now),
+                span: CAPACITY_WAIT,
                 input: None,
                 in_line: true,
                 taken: 0,
