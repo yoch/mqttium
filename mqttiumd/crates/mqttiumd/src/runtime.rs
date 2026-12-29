@@ -46,6 +46,7 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_contract::will::WillState;
+use mqttiumd_core::connect_cutoff::{Cutoff, Waited, cutoff};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig};
 use mqttiumd_store_api::{
@@ -12879,38 +12880,38 @@ impl Runtime<'_> {
         if !self.connect_overdue_at(generation, now) {
             return Ok(None);
         }
-        // A hold ends either way; the incumbent of a takeover begun closes
-        // on its own.
-        if let Some(connect) = self.reload_release(generation) {
-            if !self.takeover_begun(generation) {
-                return self.expire_busy(
-                    generation,
-                    "reload_hold",
-                    connect.version,
-                    connect.max_packet_size as usize,
-                );
-            }
+        // A hold ends either way, and what waits is taken out of where it
+        // waits, before the decision (`connect_cutoff::cutoff`).
+        let (waited, version, max_packet) = if let Some(connect) = self.reload_release(generation) {
+            (
+                Waited::ReloadHold,
+                connect.version,
+                connect.max_packet_size as usize,
+            )
         } else if let Some(connect) = self.auth.expire(generation) {
             // The check is cancelled and its source's slot released.
             if !self.end_authenticating(generation) {
                 return Ok(None);
             }
-            return self.expire_busy(
-                generation,
-                crate::auth::gate::STAGE_CHECK_DEADLINE,
+            (
+                Waited::PasswordCheck,
                 connect.version,
                 connect.max_packet_size as usize,
-            );
-        } else if let Some(stage) = self.withdraw_cancellable_attempt(generation) {
+            )
+        } else {
+            let waited = self.withdraw_cancellable_attempt(generation);
             let (version, max_packet) = self
                 .peers
                 .get(&generation)
                 .map_or((codec::Version::default(), usize::MAX), |peer| {
                     (peer.version.unwrap_or_default(), peer.max_packet as usize)
                 });
-            return self.expire_busy(generation, stage, version, max_packet);
+            (waited, version, max_packet)
+        };
+        match cutoff(waited, self.takeover_begun(generation)) {
+            Cutoff::Busy(stage) => self.expire_busy(generation, stage, version, max_packet),
+            Cutoff::Silent => self.expire_silently(generation),
         }
-        self.expire_silently(generation)
     }
 
     /// A withdrawn CONNECT past its budget answered busy (MQTT 5 0x89,
@@ -12999,34 +13000,30 @@ impl Runtime<'_> {
     }
 
     /// At its CONNECT deadline, the attempt of `generation` withdrawn if
-    /// the broker can still cancel it for certain, and the stage it was
-    /// withdrawn from: waiting for the Will lookup of its Client
-    /// Identifier (`will_lookup`), its waiter removed so that a late answer
-    /// is ignored; or its open waiting in the lifecycle queue, local to the
-    /// coordinator (`open_queued`), removed from it. In both, no closure of
-    /// an incumbent began for it and neither the owner nor the writer holds
-    /// anything of it. Otherwise (a takeover begun, an open the queue
-    /// planned, the owner took or the writer was offered) nothing changes:
-    /// `None`, and the connection is closed silently, its open reconciled
-    /// (record 0071).
+    /// the broker can still cancel it for certain, and where it waited: for
+    /// the Will lookup of its Client Identifier (`WillLookup`), its waiter
+    /// removed so that a late answer is ignored; or its open in the
+    /// lifecycle queue, local to the coordinator (`OpenQueued`), removed
+    /// from it. In both, no closure of an incumbent began for it and
+    /// neither the owner nor the writer holds anything of it. Otherwise (a
+    /// takeover begun, an open the queue planned, the owner took or the
+    /// writer was offered) nothing changes: `Nowhere`, and the connection
+    /// is closed silently, its open reconciled (record 0071).
     #[cold]
     #[inline(never)]
-    fn withdraw_cancellable_attempt(
-        &mut self,
-        generation: ConnectionGeneration,
-    ) -> Option<&'static str> {
+    fn withdraw_cancellable_attempt(&mut self, generation: ConnectionGeneration) -> Waited {
         if !self.attempt_withdrawable(generation) {
-            return None;
+            return Waited::Nowhere;
         }
-        let stage = if self.will_connects.remove(&generation).is_some() {
-            "will_lookup"
+        let waited = if self.will_connects.remove(&generation).is_some() {
+            Waited::WillLookup
         } else if self.lifecycle.forget_open_of(generation) {
-            "open_queued"
+            Waited::OpenQueued
         } else {
-            return None;
+            return Waited::Nowhere;
         };
         self.withdraw_attempt(generation);
-        Some(stage)
+        waited
     }
 
     /// Whether nothing of the attempt of `generation` is with the owner or

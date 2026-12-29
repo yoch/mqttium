@@ -49,7 +49,7 @@ pub const STAGE_QUEUE_WAIT_FULL: &str = "auth_queue_wait_full";
 /// The pool takes no check at all, and holds none that would end a wait.
 pub const STAGE_POOL_UNAVAILABLE: &str = "auth_pool_unavailable";
 /// Its deadline came before its verdict, or was too near for a check.
-pub const STAGE_CHECK_DEADLINE: &str = "check_deadline";
+pub const STAGE_CHECK_DEADLINE: &str = mqttiumd_core::connect_cutoff::CHECK_DEADLINE;
 
 /// The authentication settings of one listener scope.
 #[derive(Clone, Debug, Default)]

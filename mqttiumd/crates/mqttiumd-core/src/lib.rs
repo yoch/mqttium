@@ -17,6 +17,7 @@ extern crate alloc;
 pub use mqttiumd_contract as contract;
 
 pub mod command;
+pub mod connect_cutoff;
 pub mod credits;
 pub mod durable_ack;
 pub mod filter_hash;
