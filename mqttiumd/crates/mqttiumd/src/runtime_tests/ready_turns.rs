@@ -230,32 +230,64 @@ fn a_receiver_that_is_away_has_no_turn() {
     });
 }
 
+/// `count` clients, each in a session of its own, with nothing to do.
+fn many_clients(
+    runtime: &mut Runtime<'_>,
+    count: usize,
+) -> (Vec<(ConnectionGeneration, TcpStream)>, Vec<SessionId>) {
+    runtime.set_limits(Limits::new(2 * count));
+    let clients: Vec<_> = (0..count)
+        .map(|n| {
+            let (generation, mut client) = peer(runtime);
+            let connect = connect_packet(format!("many-{n}").as_bytes());
+            runtime.connect(generation, connect).unwrap();
+            let answer = served_frame(runtime, &mut client);
+            assert_eq!(answer.0, 0x20, "client {n}: {answer:?}");
+            (generation, client)
+        })
+        .collect();
+    until(runtime, |r| {
+        r.inputs.is_empty() && r.pending_work.is_empty()
+    });
+    let session = |(generation, _): &(ConnectionGeneration, _)| {
+        let peer = &runtime.peers[generation];
+        peer.session.unwrap()
+    };
+    let sessions = clients.iter().map(session).collect();
+    (clients, sessions)
+}
+
+/// A stop waits for as long as it advances. The lane is full again after each
+/// load of turns, while other sessions wait for a place: each load is a step.
+#[test]
+fn a_stop_advances_with_each_load_of_turns() {
+    with_runtime(128, |runtime, _| {
+        let (_clients, sessions) = many_clients(runtime, 2 * LANE_TURNS);
+        for session in sessions {
+            runtime.queue_work(session);
+        }
+        let mut fewest = Fewest::new();
+        let mut steps = fewest.steps(runtime.left_at_stop());
+        for _ in 0..2 {
+            assert!(!runtime.inputs.is_empty());
+            runtime.drain_inputs().unwrap();
+            let now = fewest.steps(runtime.left_at_stop());
+            assert!(now > steps, "no step: {:?}", runtime.left_at_stop());
+            steps = now;
+        }
+        assert!(runtime.inputs.is_empty() && runtime.pending_work.is_empty());
+    });
+}
+
 /// One message makes more sessions ready than the lane takes turns. The packet
-/// of another client waits behind `LANE_TURNS` of them at most, those that the
+/// of another client finds `LANE_TURNS` of them before it at most, those that the
 /// core refuses keep their places, so that a release is offered to no more, and
 /// every session has its turn, in order; one named meanwhile goes last.
 #[test]
 fn the_turns_of_many_sessions_leave_its_own_to_another_client() {
     const MANY: usize = LANE_TURNS + 10;
     with_runtime(128, |runtime, _| {
-        runtime.set_limits(Limits::new(2 * MANY));
-        let clients: Vec<_> = (0..MANY + 1)
-            .map(|n| {
-                let (generation, mut client) = peer(runtime);
-                let connect = connect_packet(format!("many-{n}").as_bytes());
-                runtime.connect(generation, connect).unwrap();
-                let answer = served_frame(runtime, &mut client);
-                assert_eq!(answer.0, 0x20, "client {n}: {answer:?}");
-                (generation, client)
-            })
-            .collect();
-        until(runtime, |r| {
-            r.inputs.is_empty() && r.pending_work.is_empty()
-        });
-        let sessions: Vec<_> = clients
-            .iter()
-            .map(|(generation, _)| runtime.peers[generation].session.unwrap())
-            .collect();
+        let (clients, sessions) = many_clients(runtime, MANY + 1);
         let (last, many) = sessions.split_last().unwrap();
         for session in many {
             runtime.queue_work(*session);

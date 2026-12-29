@@ -2613,8 +2613,9 @@ fn ordinary_room(inputs: &Ordered, reservations: usize, limit: usize) -> usize {
 }
 /// The most work turns in the ordinary lane, those refused and set aside
 /// included; the other sessions wait in `pending_work`. The packet of another
-/// client waits behind so many at most, and a release is offered to so many,
-/// however many sessions one message made ready.
+/// client finds so many before it at most, and a release is offered to so many,
+/// however many sessions one message made ready. A session that has more to
+/// send takes its next turn at the front, for as long as its window lets it.
 const LANE_TURNS: usize = 64;
 /// Whether the ordinary lane, with `room` places free, takes one more of the
 /// `turns`.
@@ -8114,6 +8115,7 @@ impl Runtime<'_> {
                 && status.retired_flights == 0
                 && self.sessions.all_settled()
                 && self.inputs.total() == 0
+                && self.pending_work.is_empty()
                 && self.ack_inputs.is_empty()
                 && self.deferred_packets() == 0
                 && self.owner.releases_requested() == 0
@@ -8262,6 +8264,7 @@ impl Runtime<'_> {
         let peers = self.peers.len();
         let work = self.sessions.unsettled()
             + self.inputs.total()
+            + self.pending_work.len()
             + self.ack_inputs.len()
             + self.deferred_packets()
             + self.closing_inputs.len()
