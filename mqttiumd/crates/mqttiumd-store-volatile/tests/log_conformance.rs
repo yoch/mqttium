@@ -2822,24 +2822,22 @@ fn a_qos0_message_loses_its_copies_then_its_value() {
 #[test]
 fn the_account_is_the_sum_of_the_messages() {
     let dir = temp_dir("account");
-    let path = RefCell::new(PathBuf::new());
     account_conformance::all(
-        &|incarnation, limits| {
-            let next = NEXT.fetch_add(1, Ordering::Relaxed);
-            *path.borrow_mut() = dir.join(format!("{next}.sqlite"));
-            open_log(&path.borrow(), incarnation, limits, None, false).expect("a new store")
-        },
-        &|store| {
-            let limits = store.limits().expect("limits");
-            drop(store);
-            open_log(
-                &path.borrow(),
-                StoreIncarnation::new(999),
-                limits,
-                None,
-                true,
-            )
-            .expect("the log opens")
+        |check| {
+            let path = RefCell::new(PathBuf::new());
+            check(
+                &|incarnation, limits| {
+                    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+                    *path.borrow_mut() = dir.join(format!("{next}.sqlite"));
+                    open_log(&path.borrow(), incarnation, limits, None, false).expect("a new store")
+                },
+                &|store: LogStore| {
+                    let limits = store.limits().expect("limits");
+                    drop(store);
+                    let next = StoreIncarnation::new(999);
+                    open_log(&path.borrow(), next, limits, None, true).expect("the log opens")
+                },
+            );
         },
         800,
     );

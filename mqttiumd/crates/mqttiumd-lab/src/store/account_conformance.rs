@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::conformance::{
     INCARNATION, TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for,
-    fixture_limits, message_bytes, open, operation_id, publication_id,
+    fixture_limits, message_bytes, on_every_processor, open, operation_id, publication_id,
 };
 use super::durable::*;
 use super::identifiers_conformance::{asking, held, identified, length_of};
@@ -1356,59 +1356,68 @@ pub fn a_history<S: DurableStore>(
     (run.state(), run.answers, run.met)
 }
 
+/// A creation of a store, and what closes one and opens it again.
+type MakeAndReopen<'a, S> = &'a dyn Fn(&dyn Fn(StoreIncarnation, Limits) -> S, &dyn Fn(S) -> S);
+
 /// Histories long enough to meet every refusal, each compared with the one
-/// the deterministic store makes of the same commands.
-pub fn all<S: DurableStore>(
+/// the deterministic store makes of the same commands. They share nothing:
+/// `with_a_store` gives each its store.
+pub fn all<S: DurableStore>(with_a_store: impl Fn(MakeAndReopen<'_, S>) + Sync, steps: usize) {
+    on_every_processor(2, |number| {
+        with_a_store(&|make, reopen| one(make, reopen, number as u64 + 1, steps));
+    });
+}
+
+fn one<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
     reopen: &dyn Fn(S) -> S,
+    seed: u64,
     steps: usize,
 ) {
-    for seed in 1..=2 {
-        // After a restart a store may have more of the values kept for the
-        // replays: the other one goes on from the same state.
-        let restarts = RefCell::new(VecDeque::new());
-        let reopened = |store| {
-            let store = reopen(store);
-            restarts.borrow_mut().push_back(store.snapshot().unwrap());
-            store
-        };
-        let (state, answers, met) = a_history(make, &reopened, seed, steps);
-        let same = |_| {
-            let state = restarts.borrow_mut().pop_front();
-            MemoryStore::reopen(state.expect("the same restarts"))
-        };
-        let (expected, others, _) = a_history(&MemoryStore::create, &same, seed, steps);
-        for (number, (answer, other)) in answers.iter().zip(&others).enumerate() {
-            assert_eq!(answer, other, "seed {seed}, command {number}");
-        }
-        assert_eq!(settled(&state), settled(&expected), "seed {seed}");
-        for (what, times) in [
-            ("commits", met.committed),
-            ("refusals for the messages", met.refused_for_the_messages),
-            ("refusals for the retained", met.refused_for_the_retained),
-            ("refusals for the Wills", met.refused_for_the_wills),
-            (
-                "refusals for the recipients",
-                met.refused_for_the_recipients,
-            ),
-            (
-                "messages in the place of a Will",
-                met.in_the_place_of_a_will,
-            ),
-            ("messages without their copies", met.without_its_copies),
-            ("messages of which nothing is kept", met.discarded),
-            (
-                "ends of copies with identifiers",
-                met.identifiers_given_back,
-            ),
-            ("restarts", met.restarts),
-            (
-                "restarts with several copies for a session",
-                met.restarts_with_several_copies,
-            ),
-        ] {
-            assert!(times > 0, "seed {seed} met no {what}: {met:?}");
-        }
+    // After a restart a store may have more of the values kept for the
+    // replays: the other one goes on from the same state.
+    let restarts = RefCell::new(VecDeque::new());
+    let reopened = |store| {
+        let store = reopen(store);
+        restarts.borrow_mut().push_back(store.snapshot().unwrap());
+        store
+    };
+    let (state, answers, met) = a_history(make, &reopened, seed, steps);
+    let same = |_| {
+        let state = restarts.borrow_mut().pop_front();
+        MemoryStore::reopen(state.expect("the same restarts"))
+    };
+    let (expected, others, _) = a_history(&MemoryStore::create, &same, seed, steps);
+    for (number, (answer, other)) in answers.iter().zip(&others).enumerate() {
+        assert_eq!(answer, other, "seed {seed}, command {number}");
+    }
+    assert_eq!(settled(&state), settled(&expected), "seed {seed}");
+    for (what, times) in [
+        ("commits", met.committed),
+        ("refusals for the messages", met.refused_for_the_messages),
+        ("refusals for the retained", met.refused_for_the_retained),
+        ("refusals for the Wills", met.refused_for_the_wills),
+        (
+            "refusals for the recipients",
+            met.refused_for_the_recipients,
+        ),
+        (
+            "messages in the place of a Will",
+            met.in_the_place_of_a_will,
+        ),
+        ("messages without their copies", met.without_its_copies),
+        ("messages of which nothing is kept", met.discarded),
+        (
+            "ends of copies with identifiers",
+            met.identifiers_given_back,
+        ),
+        ("restarts", met.restarts),
+        (
+            "restarts with several copies for a session",
+            met.restarts_with_several_copies,
+        ),
+    ] {
+        assert!(times > 0, "seed {seed} met no {what}: {met:?}");
     }
 }
 

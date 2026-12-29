@@ -2,7 +2,7 @@
 use mqttiumd_contract::opening::OpeningOutcome;
 
 use super::*;
-use mqttiumd_lab::store::conformance::opening_command;
+use mqttiumd_lab::store::conformance::{on_every_processor, opening_command};
 use mqttiumd_store_api::AdminRefused;
 
 #[derive(Clone, Copy, Debug)]
@@ -75,24 +75,17 @@ fn pages(store: &dyn DurableStore) -> String {
 
 /// The same answers and the same state after each step of each sequence, and
 /// once the store opened again from its log, then from a checkpoint. Each
-/// sequence has its own stores: one thread for each processor plays them.
+/// sequence has its own stores.
 #[test]
 fn every_sequence_of_three_steps_is_answered_as_by_the_reference() {
     let runs = STEPS.len().pow(3);
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
-            scope.spawn(|| {
-                loop {
-                    let number = next.fetch_add(1, Ordering::Relaxed);
-                    match number / runs {
-                        0 => sequence(Contents::InMemory, number),
-                        1 => sequence(Contents::OnFile, number % runs),
-                        _ => break,
-                    }
-                }
-            });
-        }
+    on_every_processor(2 * runs, |number| {
+        let contents = if number < runs {
+            Contents::InMemory
+        } else {
+            Contents::OnFile
+        };
+        sequence(contents, number % runs);
     });
 }
 

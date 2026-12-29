@@ -171,7 +171,9 @@ fn a_will_waits_and_comes_back_after_a_restart() {
 fn volatile_replays_in_pages() {
     let make = &VolatileStore::create;
     replay_conformance::a_large_replay_comes_in_pages(make, &again);
-    replay_conformance::a_store_replays_as_the_reference_does(make, &again);
+    replay_conformance::a_store_replays_as_the_reference_does(|check| {
+        check(&VolatileStore::create, &again);
+    });
     replay_conformance::a_replay_gives_what_was_retained_at_its_subscribe(make, &again);
     replay_conformance::a_replay_keeps_the_grant_of_its_subscribe(make);
     replay_conformance::a_replay_gives_nothing_that_has_expired(make);
@@ -190,7 +192,7 @@ fn volatile_replays_in_pages() {
 
 #[test]
 fn the_account_is_the_sum_of_the_messages() {
-    account_conformance::all(&VolatileStore::create, &again, 1_500);
+    account_conformance::all(|check| check(&VolatileStore::create, &again), 1_500);
 }
 
 #[test]

@@ -10,6 +10,8 @@
 //! same commands.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
@@ -53,6 +55,32 @@ pub const INCARNATION: StoreIncarnation = StoreIncarnation::new(1);
 
 /// The topic of the fixture route.
 pub const TOPIC: &[u8] = b"p1/example";
+
+/// What `make` returns for each number under `count`, in that order. Each
+/// processor takes the next number: for checks that share nothing.
+pub fn on_every_processor<T: Send>(count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let made = Mutex::new(BTreeMap::new());
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for _ in 0..processors.min(count) {
+            scope.spawn(|| {
+                loop {
+                    let number = next.fetch_add(1, Ordering::Relaxed);
+                    if number >= count {
+                        return;
+                    }
+                    let one = make(number);
+                    made.lock()
+                        .expect("no check panics here")
+                        .insert(number, one);
+                }
+            });
+        }
+    });
+    let made = made.into_inner().expect("no check panics here");
+    made.into_values().collect()
+}
 
 /// The limits of the fixture `three-persistent-sessions`.
 #[must_use]

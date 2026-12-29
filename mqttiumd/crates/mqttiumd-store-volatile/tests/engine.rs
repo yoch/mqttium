@@ -40,7 +40,7 @@ mod targets;
 mod will;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, References};
 use mqttiumd_contract::command::{

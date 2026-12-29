@@ -21,7 +21,7 @@ fn memory(incarnation: StoreIncarnation, limits: Limits) -> MemoryStore {
 
 #[test]
 fn the_account_is_the_sum_of_the_messages() {
-    account_conformance::all(&memory, &|store| store, 1_500);
+    account_conformance::all(|check| check(&memory, &|store| store), 1_500);
 }
 
 #[test]

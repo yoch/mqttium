@@ -1,7 +1,10 @@
 //! The replays of retained messages, served in pages.
+use std::cell::Cell;
+
 use super::account_conformance::{Random, finish_of};
 use super::conformance::{
-    World, accounts_match_what_is_held, budget_for, operation_id, publication_id,
+    World, accounts_match_what_is_held, budget_for, on_every_processor, operation_id,
+    publication_id,
 };
 use super::durable::*;
 use super::identifiers_conformance::{asking, identified, read};
@@ -1185,6 +1188,20 @@ struct Met {
     work_in_pages: u32,
 }
 
+impl Met {
+    /// What two histories met.
+    fn and(self, other: Self) -> Self {
+        Self {
+            replays: self.replays + other.replays,
+            one_after_a_refusal: self.one_after_a_refusal + other.one_after_a_refusal,
+            above_the_limits: self.above_the_limits + other.above_the_limits,
+            values_kept: self.values_kept + other.values_kept,
+            too_many_kept: self.too_many_kept + other.too_many_kept,
+            work_in_pages: self.work_in_pages + other.work_in_pages,
+        }
+    }
+}
+
 /// The reference, the store it is compared with, and what comes next.
 struct Compared<'a, S> {
     reference: Replays<MemoryStore>,
@@ -1408,44 +1425,18 @@ pub(super) fn assert_same_after_a_restart(before: &DurableState, after: &Durable
 }
 
 /// Random histories of two sessions, on a store that the messages of the other
-/// one can fill: the store of `make` gives the answers of the reference, comes
-/// to the same state and has the same work for each session at every step, and
-/// every replay ends.
+/// one can fill: the store that `with_a_store` gives has the answers of the
+/// reference, comes to the same state and has the same work for each session at
+/// every step, and every replay ends. The histories share nothing.
 pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
-    make: Make<'_, S>,
-    reopen: &dyn Fn(S) -> S,
+    with_a_store: impl Fn(&dyn Fn(Make<'_, S>, &dyn Fn(S) -> S)) + Sync,
 ) {
-    let mut met = Met::default();
-    for seed in 0..8 {
-        let mut limits = roomy();
-        if seed % 2 == 0 {
-            limits.references = Shares::of(budget_for(130));
-        } else {
-            limits.budget = Budget::of(budget_for(200 * MESSAGE_BYTES));
-        }
-        let reference = Replays::new(&MemoryStore::create, limits);
-        let mut c = Compared {
-            state: reference.state(),
-            reference,
-            store: Replays::new(make, limits),
-            random: Random(seed),
-            refused: [false; 2],
-            reopen,
-            met,
-        };
-        for _ in 0..110 {
-            c.retain(true);
-        }
-        for _ in 0..200 {
-            if c.random.below(24) == 0 {
-                c = c.restarted();
-            } else {
-                c.step();
-            }
-        }
-        c.end();
-        met = c.met;
-    }
+    let met = on_every_processor(8, |seed| {
+        let met = Cell::new(Met::default());
+        with_a_store(&|make, reopen| met.set(a_history(seed as u64, make, reopen)));
+        met.get()
+    });
+    let met = met.into_iter().fold(Met::default(), Met::and);
     assert!(
         met.replays > 20
             && met.one_after_a_refusal > 0
@@ -1455,6 +1446,38 @@ pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
             && met.work_in_pages > 0,
         "{met:?}"
     );
+}
+
+/// The history of `seed`, and what it met.
+fn a_history<S: DurableStore>(seed: u64, make: Make<'_, S>, reopen: &dyn Fn(S) -> S) -> Met {
+    let mut limits = roomy();
+    if seed.is_multiple_of(2) {
+        limits.references = Shares::of(budget_for(130));
+    } else {
+        limits.budget = Budget::of(budget_for(200 * MESSAGE_BYTES));
+    }
+    let reference = Replays::new(&MemoryStore::create, limits);
+    let mut c = Compared {
+        state: reference.state(),
+        reference,
+        store: Replays::new(make, limits),
+        random: Random(seed),
+        refused: [false; 2],
+        reopen,
+        met: Met::default(),
+    };
+    for _ in 0..110 {
+        c.retain(true);
+    }
+    for _ in 0..200 {
+        if c.random.below(24) == 0 {
+            c = c.restarted();
+        } else {
+            c.step();
+        }
+    }
+    c.end();
+    c.met
 }
 
 #[cfg(test)]

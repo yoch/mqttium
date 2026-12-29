@@ -290,8 +290,5 @@ fn a_store_replays_as_the_reference_does() {
         contents: Contents::OnFile,
         checkpointed: true,
     };
-    by_pages(
-        case,
-        replay_conformance::a_store_replays_as_the_reference_does,
-    );
+    replay_conformance::a_store_replays_as_the_reference_does(|check| by_pages(case, check));
 }
