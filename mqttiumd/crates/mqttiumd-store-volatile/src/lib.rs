@@ -260,6 +260,8 @@ pub struct VolatileStore {
     back: Vec<PublicationId>,
     /// The file, for what is no longer in memory.
     filed: Option<StoredContents>,
+    /// Whether it follows a file (`follow_file`).
+    follows_file: bool,
     // Maintained secondary indices for O(1)/O(log N) operations:
     pub(crate) active_sessions: usize,
     pub(crate) active_by_client: BTreeMap<SharedBytes, SessionId>,
@@ -520,6 +522,7 @@ impl VolatileStore {
             leaving: Vec::new(),
             back: Vec::new(),
             filed: None,
+            follows_file: false,
             active_sessions: 0,
             active_by_client: BTreeMap::new(),
             total_routes: 0,
@@ -665,6 +668,7 @@ impl VolatileStore {
                 let content = SharedContent {
                     number,
                     bytes: Some(row.bytes.clone()),
+                    check: row.check,
                     length,
                     holders: row.references,
                     kept: false,
@@ -685,6 +689,7 @@ impl VolatileStore {
                     Some((number, size)) => Some(SharedContent {
                         number,
                         bytes: None,
+                        check: 0,
                         length: u32::try_from(size.length).map_err(|_| OpenError::Corrupt)?,
                         holders: size.references,
                         kept: false,
@@ -788,7 +793,7 @@ impl VolatileStore {
                     (0, 0)
                 }
                 (Some(content), false) => {
-                    rest.content = content.bytes;
+                    (rest.content, rest.check) = (content.bytes, content.check);
                     (content.number, content.length)
                 }
             };
@@ -960,6 +965,7 @@ impl VolatileStore {
             leaving: Vec::new(),
             back: Vec::new(),
             filed: None,
+            follows_file: false,
             active_sessions,
             active_by_client,
             total_routes,
@@ -2047,17 +2053,19 @@ impl VolatileStore {
             );
             if reference_count > 0 {
                 let bytes = payload.take().expect("preflighted payload");
+                let check = self.check_of(&bytes);
                 if admit.retain {
                     let row = SharedContent {
                         number: order_rev.get(),
                         bytes: Some(bytes),
+                        check,
                         length: stored_length,
                         holders: reference_count,
                         kept: false,
                     };
                     self.shared.insert(admit.payload.id, row);
                 } else {
-                    rest.content = Some(bytes);
+                    (rest.content, rest.check) = (Some(bytes), check);
                 }
             }
             let mut message = Message::new(order_rev, rest, stored_length);

@@ -1284,10 +1284,7 @@ pub(crate) fn build_snapshot(
         meter.field(length, STORED_PAYLOAD_BYTES)?;
         let charged = 168usize.checked_add(length);
         meter.step(charged.ok_or(ReadError::LimitExceeded)?)?;
-        let record = PayloadRecord {
-            bytes: store.bytes_of(id, held)?,
-            references: held.references(),
-        };
+        let record = PayloadRecord::new(store.bytes_of(id, held)?, held.references());
         payloads.insert(id, record);
         Ok::<_, ReadError>(())
     };

@@ -49,6 +49,8 @@ pub(crate) struct StateView {
     pub(crate) shared: View<SharedContents>,
     claims: View<Claims>,
     inbound: OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
+    /// Whether each content has its check (`VolatileStore::check_of`).
+    checked: bool,
     /// What the file lacks of it, if it holds the state these follow.
     changes: Option<StateChanges>,
 }
@@ -78,6 +80,7 @@ impl VolatileStore {
     pub(crate) fn share_state(&mut self) -> StateView {
         StateView {
             changes: None,
+            checked: self.follows_file,
             meta: StateMeta {
                 ledger: self.ledger,
                 collected_through: self.collected_through,
@@ -363,7 +366,17 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
                 return Err(OpenError::Corrupt);
             };
             let references = held.references();
-            write(held.number, id, &PayloadRecord { bytes, references })
+            let record = if self.state.checked {
+                let check = held.check;
+                PayloadRecord {
+                    bytes,
+                    references,
+                    check,
+                }
+            } else {
+                PayloadRecord::new(bytes, references)
+            };
+            write(held.number, id, &record)
         })
     }
 

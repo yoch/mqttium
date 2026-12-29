@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use mqttiumd_contract::flat_map::shared::Walk;
 use mqttiumd_contract::ids::{PayloadId, PublicationId};
 use mqttiumd_contract::packet::SharedBytes;
-use mqttiumd_store_api::ReadError;
+use mqttiumd_store_api::{ReadError, crc32c};
 
 use mqttiumd_store_sqlite::StoredContents;
 
@@ -135,6 +135,17 @@ impl VolatileStore {
             return Err(ReadError::InvalidData);
         }
         Ok(Rest::of(id, &row))
+    }
+
+    /// The check of a content that is stored now. The log that has it leaves
+    /// once a file has it too: a store without one needs none.
+    #[inline]
+    pub(crate) fn check_of(&self, bytes: &SharedBytes) -> u32 {
+        if self.follows_file {
+            crc32c(bytes.as_slice())
+        } else {
+            0
+        }
     }
 
     /// The bytes of the content `id`.

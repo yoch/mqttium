@@ -407,8 +407,8 @@ fn a_start_refuses_a_content_that_is_not_the_one_it_names() {
             "UPDATE publications SET content = NULL WHERE content = 2",
             "UPDATE payloads SET id = zeroblob(32) WHERE number = 1",
             "DELETE FROM payloads WHERE number = 2",
-            "INSERT INTO payloads (id, refs, bytes) \
-             SELECT zeroblob(32), refs, bytes FROM payloads",
+            "INSERT INTO payloads (id, refs, crc, bytes) \
+             SELECT zeroblob(32), refs, crc, bytes FROM payloads",
         ],
     );
 }
@@ -416,8 +416,8 @@ fn a_start_refuses_a_content_that_is_not_the_one_it_names() {
 /// The start of a store sees the contents by the messages that name them.
 #[test]
 fn a_content_that_no_message_names_is_refused() {
-    let damage = "INSERT INTO payloads (id, refs, bytes) \
-         SELECT zeroblob(32), refs, x'' FROM payloads; \
+    let damage = "INSERT INTO payloads (id, refs, crc, bytes) \
+         SELECT zeroblob(32), refs, 0, x'' FROM payloads; \
          UPDATE meta SET used_payloads=x'0000000000000002'";
     refused_by(
         By::Start,
@@ -454,4 +454,25 @@ fn two_contents_of_one_identity_are_not_read_as_one() {
         damage,
         ReadError::InvalidData,
     );
+}
+
+/// A content is not the one that was stored: whoever reads its bytes finds it.
+/// The start of a store that leaves them in the file does not read them, and
+/// the reading of that one content does.
+#[test]
+fn an_altered_content_is_found_where_it_is_read() {
+    let state = states::two_messages();
+    let altered = "UPDATE payloads SET bytes = zeroblob(length(bytes)) WHERE number = 2";
+    let its_check = "UPDATE payloads SET crc = crc + 1 - 2 * (crc & 1) WHERE number = 2";
+    for damage in [altered, its_check] {
+        refused_by(By::Inspection, &state, "", damage, ReadError::InvalidData);
+        let files = Files::of(&state);
+        let (path, limits) = (files.path(), state.limits);
+        files.change(damage);
+        let in_memory = served(&path, limits, Contents::InMemory);
+        assert_eq!(in_memory, Err(ReadError::InvalidData), "{damage}");
+        let store = start(&path, limits, Contents::OnFile).unwrap();
+        assert!(store.recover(None, 64).is_ok());
+        assert_eq!(store.snapshot().map(drop), Err(ReadError::InvalidData));
+    }
 }

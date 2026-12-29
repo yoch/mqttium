@@ -614,13 +614,19 @@ pub(crate) fn insert_rows(
     }
 
     {
-        let mut stmt =
-            tx.prepare("INSERT INTO payloads (number, id, refs, bytes) VALUES (?1, ?2, ?3, ?4)")?;
+        let mut stmt = tx.prepare(
+            "INSERT INTO payloads (number, id, refs, crc, bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
         state.payloads(|number, id, payload| {
+            // Altered in memory: the log, which nobody lets go then, has them whole.
+            if !payload.is_whole() {
+                return Err(OpenError::Corrupt);
+            }
             stmt.execute(params![
                 content_number(number)?,
                 id.to_be_bytes().as_slice(),
                 u64_blob(payload.references).as_slice(),
+                payload.check,
                 payload.bytes.as_slice(),
             ])?;
             parts.written(tx, payload.bytes.len())
@@ -858,10 +864,8 @@ mod tests {
         let mut wills = state.clone();
         for sequence in 1..=40 {
             let sequence = PayloadSeq::new(sequence);
-            let row = PayloadRecord {
-                bytes: SharedBytes::copy_from(&[FILL; PAYLOAD], PAYLOAD).unwrap(),
-                references: 1,
-            };
+            let bytes = SharedBytes::copy_from(&[FILL; PAYLOAD], PAYLOAD).unwrap();
+            let row = PayloadRecord::new(bytes, 1);
             let id = PayloadId::new(incarnation, RunEpoch::new(1), owner, sequence);
             state.payloads.insert(id, row);
         }

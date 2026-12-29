@@ -170,10 +170,7 @@ fn hold(state: &mut DurableState, id: PublicationId, indexes: &[u32], target: Se
         );
     }
     if !indexes.is_empty() {
-        let row = PayloadRecord {
-            bytes: payload(),
-            references: indexes.len() as u64,
-        };
+        let row = PayloadRecord::new(payload(), indexes.len() as u64);
         state.payloads.insert(payload_id, row);
         state.accounts.payloads += 1;
         state.accounts.payload_bytes = PayloadBytes::new(state.accounts.payload_bytes.get() + 1);
@@ -251,10 +248,7 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
                     state.accounts.payloads += 1;
                     state.accounts.payload_bytes =
                         PayloadBytes::new(state.accounts.payload_bytes.get() + 1);
-                    PayloadRecord {
-                        bytes: payload(),
-                        references: 0,
-                    }
+                    PayloadRecord::new(payload(), 0)
                 });
             row.references += 1;
             state.accounts.references = References::new(state.accounts.references.get() + 1);

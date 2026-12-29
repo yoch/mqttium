@@ -980,10 +980,7 @@ impl Staging for DurableState {
         if reference_count > 0 {
             self.payloads.insert(
                 admit.payload.id,
-                PayloadRecord {
-                    bytes: bytes.clone(),
-                    references: reference_count,
-                },
+                PayloadRecord::new(bytes.clone(), reference_count),
             );
         }
         for (place, (target, retain)) in (0..).zip(&targets) {

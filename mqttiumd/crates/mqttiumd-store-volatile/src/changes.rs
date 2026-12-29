@@ -134,6 +134,7 @@ impl VolatileStore {
             return Err(OpenError::Corrupt);
         }
         self.written = self.revision;
+        self.follows_file = true;
         let greatest = self.sessions.iter().map(|(id, _)| *id).max();
         self.sessions.follow(greatest);
         let greatest = self.wills.rows().keys().max().copied();

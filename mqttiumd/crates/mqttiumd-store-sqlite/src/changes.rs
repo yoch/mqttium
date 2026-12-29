@@ -13,7 +13,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
 use mqttiumd_contract::packet::SharedBytes;
-use mqttiumd_store_api::{PublicationRecord, ReadBudget, ReadError};
+use mqttiumd_store_api::{PublicationRecord, ReadBudget, ReadError, crc32c};
 
 use crate::error::Fault;
 use crate::meta::{read_meta, write_meta, write_run};
@@ -299,7 +299,8 @@ impl StoredContents {
         Ok(record)
     }
 
-    /// The bytes of the content `id`, which has this number and this length.
+    /// The bytes of the content `id`, which has this number and this length, as
+    /// they were stored: a file that altered them is damaged.
     pub fn read(
         &self,
         number: u64,
@@ -308,12 +309,15 @@ impl StoredContents {
     ) -> Result<SharedBytes, ReadError> {
         let number = i64::try_from(number).map_err(|_| ReadError::InvalidData)?;
         let id = id.to_be_bytes();
-        let bytes = (self.conn)
-            .prepare_cached("SELECT bytes FROM payloads WHERE number = ?1 AND id = ?2")
-            .and_then(|mut found| found.query_row(params![number, id.as_slice()], |row| row.get(0)))
-            .map_err(not_found)?;
-        let bytes: Vec<u8> = bytes;
-        if bytes.len() != length {
+        let found: Result<(u32, Vec<u8>), _> = (self.conn)
+            .prepare_cached("SELECT crc, bytes FROM payloads WHERE number = ?1 AND id = ?2")
+            .and_then(|mut found| {
+                found.query_row(params![number, id.as_slice()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+            });
+        let (check, bytes) = found.map_err(not_found)?;
+        if bytes.len() != length || crc32c(&bytes) != check {
             return Err(ReadError::InvalidData);
         }
         SharedBytes::tail_of(bytes, 0, length).map_err(|_| ReadError::InvalidData)

@@ -166,6 +166,7 @@ CREATE TABLE payloads (
     number INTEGER PRIMARY KEY,
     id BLOB NOT NULL CHECK (length(id) = 32),
     refs BLOB NOT NULL CHECK (length(refs) = 8),
+    crc INTEGER NOT NULL CHECK (crc >= 0 AND crc <= 4294967295),
     bytes BLOB NOT NULL
 ) STRICT;
 

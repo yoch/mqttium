@@ -135,7 +135,7 @@ mod tests {
         let conn = Connection::open_in_memory().expect("memory");
         conn.execute_batch(schema::TABLES).expect("tables");
         let number = conn
-            .prepare("INSERT INTO payloads (id, refs, bytes) VALUES (?1, ?2, ?3)")
+            .prepare("INSERT INTO payloads (id, refs, crc, bytes) VALUES (?1, ?2, 0, ?3)")
             .and_then(|mut add| add.insert(params![[7_u8; 32], u64_blob(3), bytes]))
             .expect("stored");
         (conn, number)

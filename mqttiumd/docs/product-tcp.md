@@ -2181,7 +2181,7 @@ files, each at the `ops` level and once per occurrence
 | - | - | - |
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
 | `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until it is written, then the store writes again by itself. At the default size this needs 32 MiB of log in `durable` mode, 256 MiB in `log` mode, during one checkpoint (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
-| `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it; or, with `cause: InvalidData`, a state that no start would accept, a defect of the broker with which every attempt fails, while the files keep every acknowledged write): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
+| `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it; or, with `cause: InvalidData`, a state that no start would accept, by a defect of the broker or because a message was altered in its memory since it was stored: every attempt fails, the files keep every acknowledged write, and a restart reads them again): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
 | `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop, or that of a start in `volatile` mode after a kill in another one) |
 | `log_store_leftovers` | `images: <count>`, `cleanup: operator` | at start, files `<db>.snapshot.<pid>.<seq>.tmp` beside the database look like checkpoint images an earlier binary left after a crash. They are kept, as is any `-journal` beside them, since a backup can look the same: remove them yourself once you know they are not yours |
 
@@ -2262,11 +2262,12 @@ Where the database is damaged:
 1. Stop the service, so that it is not started again and again. A broker that
    stopped while it was serving may start again and stop at the same place: the
    check at the start reads the structure of every page, and does not compare
-   an index with its table. Neither `PRAGMA quick_check` at the start nor
-   reading a message from `store.sqlite` checksums payload bytes: a byte
-   altered inside a stored payload while SQLite's page structure stays valid is
-   not detected and is delivered as altered (uncheckpointed frames in
-   `<db>.mlog` are checksummed with CRC-32C).
+   an index with its table. The content of each message is compared with its
+   CRC-32C each time it is read from the file, and one that differs is sent to
+   nobody. A `log` broker reads them all at its start; a `durable` one reads
+   each when it sends it, so that its start does not say that all are whole. A
+   topic, a property, a session or a subscription has no such check: one that is
+   altered while the structure of its page stays valid is not detected.
 2. Move the database and every file whose name begins with that of the database
    to another place, and keep them. None of them may stay beside a backup: the
    old `-wal` would be read into it. Look at the disk too, before it holds the

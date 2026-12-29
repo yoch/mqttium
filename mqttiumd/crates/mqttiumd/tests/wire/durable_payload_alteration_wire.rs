@@ -1,16 +1,15 @@
-//! A payload byte altered inside the store file while SQLite stays structurally
-//! valid (`PRAGMA integrity_check` reports `ok`), contrasted with an altered
-//! payload byte inside an uncheckpointed `log`-mode `.mlog` segment.
+//! A payload byte altered in the files of a store, where SQLite finds nothing
+//! (`PRAGMA integrity_check` reports `ok`), or in the log: no client gets it.
 //!
 //! Pure outside-only wire tests: nothing imported from inside the broker
 //! crate, stores kept under `/dev/shm` and removed on drop.
 #![cfg(target_os = "linux")]
 
-use crate::support::{Broker, Client};
+use crate::support::{Broker, Client, read_packet};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -77,14 +76,6 @@ impl Drop for Case {
     }
 }
 
-impl Broker {
-    fn stop_with_events(self) -> PathBuf {
-        let path = self.events.clone();
-        self.stop();
-        path
-    }
-}
-
 fn push_utf8(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&(text.len() as u16).to_be_bytes());
     out.extend_from_slice(text.as_bytes());
@@ -109,8 +100,16 @@ fn encode_packet(first: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
+fn subscribe_packet(filter: &str, qos: u8) -> Vec<u8> {
+    let mut body = vec![0, 1, 0];
+    push_utf8(&mut body, filter);
+    body.push(qos);
+    encode_packet(0x82, &body)
+}
+
 impl Client {
-    fn connect_payload(addr: SocketAddr, client_id: &str, clean_start: bool, expiry: u32) -> Self {
+    /// Sends CONNECT, and reads nothing.
+    fn connecting(addr: SocketAddr, client_id: &str, clean_start: bool, expiry: u32) -> Self {
         let stream = TcpStream::connect(addr).expect("tcp connect");
         stream.set_read_timeout(Some(WAIT)).expect("read timeout");
         stream.set_write_timeout(Some(WAIT)).expect("write timeout");
@@ -125,6 +124,11 @@ impl Client {
             session_present: false,
         };
         client.send(&encode_packet(0x10, &body));
+        client
+    }
+
+    fn connect_payload(addr: SocketAddr, client_id: &str, clean_start: bool, expiry: u32) -> Self {
+        let mut client = Self::connecting(addr, client_id, clean_start, expiry);
         let (first, connack) = client.read();
         assert!(first == 0x20 && connack[1] == 0x00);
         client.session_present = (connack[0] & 0x01) != 0;
@@ -132,10 +136,7 @@ impl Client {
     }
 
     fn subscribe_payload(&mut self, filter: &str, qos: u8) {
-        let mut body = vec![0, 1, 0];
-        push_utf8(&mut body, filter);
-        body.push(qos);
-        self.send(&encode_packet(0x82, &body));
+        self.send(&subscribe_packet(filter, qos));
         let (first, suback) = self.read();
         assert_eq!((first, suback.as_slice()), (0x90, &[0, 1, 0, qos][..]));
     }
@@ -159,37 +160,11 @@ impl Client {
         }
     }
 
-    fn next_publish_payload(&mut self) -> (String, Vec<u8>, u16, bool) {
-        let (first, body) = self.read();
-        assert_eq!(first & 0xf0, 0x30);
-        let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
-        let topic = std::str::from_utf8(&body[2..2 + topic_len])
-            .expect("utf8")
-            .to_owned();
-        let mut at = 2 + topic_len;
-        let pid = u16::from_be_bytes([body[at], body[at + 1]]);
-        at += 2;
-        let prop_len = usize::from(body[at]);
-        at += 1 + prop_len;
-        (topic, body[at..].to_vec(), pid, (first & 0x01) != 0)
-    }
-
-    fn puback(&mut self, packet_id: u16) {
-        let [hi, lo] = packet_id.to_be_bytes();
-        self.send(&[0x40, 2, hi, lo]);
-    }
-
     fn disconnect_payload(mut self) {
         self.send(&[0xe0, 0]);
         let mut rest = Vec::new();
         self.stream.read_to_end(&mut rest).expect("eof");
     }
-}
-
-fn flip_first_byte(orig: &[u8]) -> Vec<u8> {
-    let mut flipped = orig.to_vec();
-    flipped[0] ^= 0x01;
-    flipped
 }
 
 fn flip_unique_occurrence(image: &mut [u8], needle: &[u8]) {
@@ -202,7 +177,7 @@ fn flip_unique_occurrence(image: &mut [u8], needle: &[u8]) {
     image[at] ^= 0x01;
 }
 
-fn flip_stored_payloads_in_sqlite_file(db: &Path) {
+fn flip_stored_payload_in_sqlite_file(db: &Path, payload: &[u8]) {
     {
         let conn = rusqlite::Connection::open(db).expect("open store.sqlite");
         let before: String = conn
@@ -216,8 +191,7 @@ fn flip_stored_payloads_in_sqlite_file(db: &Path) {
         "expected clean stop to checkpoint WAL"
     );
     let mut image = std::fs::read(db).expect("read raw store.sqlite");
-    flip_unique_occurrence(&mut image, ORIG_QUEUED);
-    flip_unique_occurrence(&mut image, ORIG_RETAINED);
+    flip_unique_occurrence(&mut image, payload);
     std::fs::write(db, &image).expect("write altered store.sqlite");
     {
         let conn = rusqlite::Connection::open(db).expect("reopen store.sqlite");
@@ -228,61 +202,72 @@ fn flip_stored_payloads_in_sqlite_file(db: &Path) {
     }
 }
 
-/// In both `durable` and a checkpointed `log` image (`store.sqlite`), flipping
-/// a payload byte inside the raw SQLite file leaves `PRAGMA integrity_check`
-/// valid; the broker starts without error and delivers the altered bytes on
-/// both queued and retained paths.
+/// The start of `command` is refused for a file that is damaged.
+fn assert_start_is_refused((mut command, events): (Command, PathBuf)) {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mqttiumd");
+    let mut line = String::new();
+    let _ = BufReader::new(child.stdout.take().expect("stdout")).read_line(&mut line);
+    if line.starts_with("mqttiumd ready ") {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("a damaged store is served: {line:?}");
+    }
+    assert_stopped_for_damage(child.wait().expect("wait"), &events);
+}
+
+fn assert_stopped_for_damage(status: ExitStatus, events: &Path) {
+    assert!(!status.success(), "{status}");
+    let journal = std::fs::read_to_string(events).expect("read events");
+    assert!(
+        journal.contains("\"durable_read\"") && journal.contains("\"InvalidData\""),
+        "{journal}"
+    );
+}
+
+/// One byte of a stored content is altered in `store.sqlite`, which SQLite
+/// finds whole. In `log` mode the start reads every content, and is refused.
+/// In `durable` mode it reads none: the broker stops at the first read of this
+/// one, for a session that comes back or for a new subscription, before it
+/// sends anything of it.
 #[test]
-fn payload_byte_flipped_inside_valid_sqlite_is_delivered_without_detection() {
+fn a_payload_byte_altered_in_the_file_reaches_no_client() {
     for mode in ["durable", "log"] {
-        let case = Case::new("sqlite-flip", mode);
-        let broker1 = case.start("run1");
-        let mut sub = Client::connect_payload(broker1.addr, CLIENT_ID, false, 600);
-        assert!(!sub.session_present);
-        sub.subscribe_payload(QUEUED_TOPIC, 1);
-        sub.disconnect_payload();
+        for altered in [ORIG_QUEUED, ORIG_RETAINED] {
+            let case = Case::new("sqlite-flip", mode);
+            let broker = case.start("run1");
+            let mut sub = Client::connect_payload(broker.addr, CLIENT_ID, false, 600);
+            assert!(!sub.session_present);
+            sub.subscribe_payload(QUEUED_TOPIC, 1);
+            sub.disconnect_payload();
+            let mut publisher = Client::connect_payload(broker.addr, "alter-pub", true, 0);
+            publisher.publish_qos1_payload(1, QUEUED_TOPIC, ORIG_QUEUED, false);
+            publisher.publish_qos1_payload(2, RETAINED_TOPIC, ORIG_RETAINED, true);
+            publisher.disconnect_payload();
+            broker.stop();
+            flip_stored_payload_in_sqlite_file(&case.db_path(), altered);
 
-        let mut pub_client = Client::connect_payload(broker1.addr, "alter-pub", true, 0);
-        pub_client.publish_qos1_payload(1, QUEUED_TOPIC, ORIG_QUEUED, false);
-        pub_client.publish_qos1_payload(2, RETAINED_TOPIC, ORIG_RETAINED, true);
-        pub_client.disconnect_payload();
-        broker1.stop_with_events();
-
-        flip_stored_payloads_in_sqlite_file(&case.db_path());
-
-        let broker2 = case.start("run2");
-        let mut sub = Client::connect_payload(broker2.addr, CLIENT_ID, false, 600);
-        assert!(sub.session_present);
-        let (q_topic, q_bytes, q_pid, q_retain) = sub.next_publish_payload();
-        assert_eq!(
-            (q_topic.as_str(), q_bytes.as_slice(), q_retain),
-            (QUEUED_TOPIC, flip_first_byte(ORIG_QUEUED).as_slice(), false),
-            "{mode}: expected altered queued bytes"
-        );
-        sub.puback(q_pid);
-        sub.disconnect_payload();
-
-        let mut obs = Client::connect_payload(broker2.addr, "alter-obs", true, 0);
-        obs.subscribe_payload(RETAINED_TOPIC, 1);
-        let (r_topic, r_bytes, r_pid, r_retain) = obs.next_publish_payload();
-        assert_eq!(
-            (r_topic.as_str(), r_bytes.as_slice(), r_retain),
-            (
-                RETAINED_TOPIC,
-                flip_first_byte(ORIG_RETAINED).as_slice(),
-                true
-            ),
-            "{mode}: expected altered retained bytes"
-        );
-        obs.puback(r_pid);
-        obs.disconnect_payload();
-
-        let events2 = broker2.stop_with_events();
-        let journal = std::fs::read_to_string(&events2).expect("read run2 events");
-        assert!(
-            !journal.contains("durable_read"),
-            "{mode}: unexpected durable_read error in journal: {journal}"
-        );
+            if mode == "log" {
+                assert_start_is_refused(case.command("run2"));
+                continue;
+            }
+            let mut broker = case.start("run2");
+            let mut reader = if altered == ORIG_QUEUED {
+                Client::connecting(broker.addr, CLIENT_ID, false, 600)
+            } else {
+                let mut reader = Client::connect_payload(broker.addr, "alter-obs", true, 0);
+                reader.send(&subscribe_packet(RETAINED_TOPIC, 1));
+                reader
+            };
+            while let Ok((first, body)) = read_packet(&mut reader.stream) {
+                assert_ne!(first & 0xf0, 0x30, "delivered: {body:?}");
+            }
+            let status = broker.child.wait().expect("wait");
+            assert_stopped_for_damage(status, &broker.events);
+        }
     }
 }
 
@@ -308,27 +293,5 @@ fn payload_byte_flipped_inside_log_segment_is_refused_on_open() {
     flip_unique_occurrence(&mut mlog, ORIG_QUEUED);
     std::fs::write(case.mlog_path(), &mlog).expect("write altered mlog");
 
-    let (mut cmd, events2) = case.command("run2");
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn mqttiumd on corrupted mlog");
-    let mut line = String::new();
-    let _ = BufReader::new(child.stdout.take().expect("stdout")).read_line(&mut line);
-    if line.starts_with("mqttiumd ready ") {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("broker accepted corrupted non-tail .mlog frame instead of refusing: {line:?}");
-    }
-    let status = child.wait().expect("wait for refused broker");
-    assert!(
-        !status.success(),
-        "broker must refuse a corrupted non-tail frame in .mlog (exit {status})"
-    );
-    let journal = std::fs::read_to_string(&events2).expect("read run2 events");
-    assert!(
-        journal.contains("\"durable_read\"") && journal.contains("\"InvalidData\""),
-        "expected durable_read/InvalidData refusal, got journal:\n{journal}"
-    );
+    assert_start_is_refused(case.command("run2"));
 }

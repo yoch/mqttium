@@ -64,6 +64,9 @@ pub(crate) struct Rest {
     /// None if no delivery holds it, or if the RETAIN flag is set
     /// (`SharedContents`).
     pub content: Option<SharedBytes>,
+    /// The CRC-32C of its content when it was stored, in a store that follows a
+    /// file (`VolatileStore::check_of`).
+    pub check: u32,
     pub qos: Qos,
     pub retain: bool,
 }
@@ -142,6 +145,8 @@ pub(crate) struct SharedContent {
     pub number: u64,
     /// None once the file alone has them.
     pub bytes: Option<SharedBytes>,
+    /// As `Rest::check`.
+    pub check: u32,
     pub length: u32,
     /// How many deliveries and retained values hold it. The accounts count it
     /// as long as one does.
@@ -156,6 +161,7 @@ impl SharedContent {
         HeldContent {
             number: self.number,
             bytes: self.bytes.as_ref(),
+            check: self.check,
             length: self.length,
             holders: self.holders,
             kept: self.kept,
@@ -169,6 +175,8 @@ pub(crate) struct HeldContent<'a> {
     pub number: u64,
     /// None if the file alone has them.
     pub bytes: Option<&'a SharedBytes>,
+    /// That of `bytes`, as `Rest::check`.
+    pub check: u32,
     pub length: u32,
     pub holders: u64,
     pub kept: bool,
@@ -202,6 +210,7 @@ impl Rest {
             topic,
             properties,
             content: None,
+            check: 0,
             qos,
             retain,
         }
@@ -432,15 +441,16 @@ impl Message {
     /// Its content, if it does not share it: its deliveries hold it.
     #[inline]
     pub(crate) fn own_content(&self) -> Option<HeldContent<'_>> {
-        let bytes = match self.rest() {
-            Some(rest) => Some(rest.content.as_ref()?),
+        let (bytes, check) = match self.rest() {
+            Some(rest) => (Some(rest.content.as_ref()?), rest.check),
             None if self.retain() => return None,
-            None => None,
+            None => (None, 0),
         };
         let holders = self.count() as u64;
         (holders != 0).then(|| HeldContent {
             number: self.number(),
             bytes,
+            check,
             length: self.length,
             holders,
             kept: false,

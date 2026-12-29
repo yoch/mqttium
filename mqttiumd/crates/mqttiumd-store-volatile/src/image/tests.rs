@@ -30,7 +30,8 @@ use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, DurableState, DurableStore,
     ExpiryCursor, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep, PolicyPurgePage,
     PurgeScope, QueuedCount, ReadBudget, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved,
-    SessionClockAnchor, SessionClockReading, SessionState, WillPage, WorkPage, will_content,
+    SessionClockAnchor, SessionClockReading, SessionState, WillPage, WorkPage, crc32c,
+    will_content,
 };
 use mqttiumd_store_sqlite::{
     Journal, StateFile, StoredState, WriterLease, acquire_writer_lock, inspect, save_state_atomic,
@@ -455,6 +456,7 @@ fn furnished() -> Furnished {
         (Qos::AtLeastOnce, false),
     );
     rest.content = Some(bytes(b"live"));
+    rest.check = crc32c(b"live");
     let mut message = Message::new(Revision::new(store.revision), rest, 4);
     message.add_delivery(0, sent(2));
     store.messages.unwritten().insert(inline, message);
@@ -463,6 +465,7 @@ fn furnished() -> Furnished {
     let row = SharedContent {
         number: message.number(),
         bytes: message.own_content().unwrap().bytes.cloned(),
+        check: message.own_content().unwrap().check,
         length: message.length(),
         holders: 1,
         kept: false,

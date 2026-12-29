@@ -69,7 +69,7 @@ use mqttiumd_store_api::{
     ExpiryCursor, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep, ReadBudget,
     ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RunLimits,
     STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor,
-    SessionClockReading, UnknownCause, WillPage, WorkPage,
+    SessionClockReading, UnknownCause, WillPage, WorkPage, crc32c,
 };
 use mqttiumd_store_sqlite::{
     ChangedRows, Journal, OpenError, PreparedImage, StateFile, StateRows, StoragePolicy,
@@ -357,59 +357,6 @@ static ROTATE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "log-write-points")]
 pub fn advance_temporary_names_to(seq: u64) {
     ROTATE_SEQ.fetch_max(seq, Ordering::Relaxed);
-}
-
-/// Pure-Rust Slice-by-8 Castagnoli CRC-32C (`0x82F63B78` reflected polynomial).
-const CRC32C_TABLES: [[u32; 256]; 8] = {
-    let mut tables = [[0u32; 256]; 8];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0x82F6_3B78;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        tables[0][i] = crc;
-        i += 1;
-    }
-    let mut t = 1usize;
-    while t < 8 {
-        let mut i = 0usize;
-        while i < 256 {
-            let prev = tables[t - 1][i];
-            tables[t][i] = tables[0][(prev & 0xff) as usize] ^ (prev >> 8);
-            i += 1;
-        }
-        t += 1;
-    }
-    tables
-};
-
-#[must_use]
-pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
-        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        crc = CRC32C_TABLES[7][(lo & 0xff) as usize]
-            ^ CRC32C_TABLES[6][((lo >> 8) & 0xff) as usize]
-            ^ CRC32C_TABLES[5][((lo >> 16) & 0xff) as usize]
-            ^ CRC32C_TABLES[4][(lo >> 24) as usize]
-            ^ CRC32C_TABLES[3][(hi & 0xff) as usize]
-            ^ CRC32C_TABLES[2][((hi >> 8) & 0xff) as usize]
-            ^ CRC32C_TABLES[1][((hi >> 16) & 0xff) as usize]
-            ^ CRC32C_TABLES[0][(hi >> 24) as usize];
-    }
-    for &b in chunks.remainder() {
-        crc = CRC32C_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
 }
 
 fn wal_path_for(db_path: &Path) -> PathBuf {
@@ -4963,6 +4910,57 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// A content altered in memory before the file has it is not written there:
+    /// the checkpoint fails, the log is kept, and a restart takes from it the
+    /// bytes that were stored.
+    #[test]
+    fn a_content_altered_in_memory_goes_in_no_file_and_its_log_is_kept() {
+        for (at, contents) in [Contents::InMemory, Contents::OnFile]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("mqttiumd-altered-content-{at}-{}", std::process::id());
+            let directory = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("store.db");
+            let open = |incarnation, limits| {
+                LogStore::open_with_contents(&path, incarnation, limits, None, false, contents)
+                    .unwrap()
+            };
+            let mut world = World::with_limits(&open, limits());
+            let targets = [world.b];
+            let first = world.admission(1, 1, b"first", &targets);
+            assert!(world.store.apply(&first).committed_now());
+            world.store.compact().unwrap();
+            let second = world.admission(2, 2, b"second", &targets);
+            assert!(world.store.apply(&second).committed_now());
+            let expected = world.store.snapshot().unwrap();
+            let held = std::fs::read(&path).unwrap();
+
+            let id = publication_id(world.epoch, 2);
+            let messages = world.store.store.messages.unwritten();
+            let message = messages.get_mut(&id).unwrap();
+            let altered = SharedBytes::copy_from(b"sfcond", 6).unwrap();
+            message.change_rest(|rest| rest.content = Some(altered));
+            for _ in 0..2 {
+                let refused = world.store.compact();
+                assert!(matches!(refused, Err(OpenError::Corrupt)), "{refused:?}");
+            }
+            let notice = world.store.take_checkpoint_failure_notice();
+            assert_eq!(notice, Some("InvalidData"));
+            assert!(std::fs::read(&path).unwrap() == held, "the file is changed");
+            drop(world.store);
+
+            let mut again = open(StoreIncarnation::new(1), limits());
+            assert_eq!(again.snapshot().unwrap(), expected);
+            again.compact().unwrap();
+            drop(again);
+            let again = open(StoreIncarnation::new(1), limits());
+            assert_eq!(again.snapshot().unwrap(), expected);
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
+    }
+
     /// The SUBSCRIBE `seq` of `session` to `filter`.
     fn subscribe<S: DurableStore>(
         world: &World<S>,
@@ -5646,12 +5644,6 @@ mod tests {
         seal_segment(&file).expect("seal again");
         assert_eq!(std::fs::read(&path).expect("segment"), sealed);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn crc32c_matches_iscsi_standard_check_value() {
-        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
-        assert_eq!(crc32c(b""), 0x0000_0000);
     }
 
     /// On an injected WAL frame failure (a read-only WAL handle), a command

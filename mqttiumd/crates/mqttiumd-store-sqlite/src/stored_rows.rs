@@ -52,7 +52,8 @@ pub(crate) trait ReadPayload: Clone {
 }
 
 impl ReadPayload for PayloadRecord {
-    const SELECT: &'static str = "SELECT id, refs, bytes, number FROM payloads ORDER BY number";
+    const SELECT: &'static str =
+        "SELECT id, refs, bytes, number, crc FROM payloads ORDER BY number";
 
     fn given(contents: &Contents) -> (u64, u64) {
         (contents.bytes, contents.longest)
@@ -62,7 +63,15 @@ impl ReadPayload for PayloadRecord {
         let most = budget.max_field_bytes;
         let bytes = SharedBytes::tail_of(reader::copy_blob(row, 2, most)?, 0, most)
             .map_err(|_| Fault::Read(ReadError::LimitExceeded))?;
-        Ok(Self { bytes, references })
+        let record = Self {
+            bytes,
+            references,
+            check: row.get("crc")?,
+        };
+        if !record.is_whole() {
+            return Err(Fault::Corrupt);
+        }
+        Ok(record)
     }
 }
 

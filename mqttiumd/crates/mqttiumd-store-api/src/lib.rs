@@ -11,11 +11,13 @@
 #![forbid(unsafe_code)]
 
 pub mod changes;
+mod crc32c;
 pub mod log_frame;
 pub mod progress;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use crc32c::crc32c;
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
@@ -1257,6 +1259,28 @@ pub struct PayloadRecord {
     /// payload with no responsibility is not kept, and its bytes are
     /// not charged.
     pub references: u64,
+    /// The CRC-32C that `bytes` had when they were stored. Whoever writes them
+    /// in a file, or reads them there, holds them against it.
+    pub check: u32,
+}
+
+impl PayloadRecord {
+    /// That of `bytes` as they are.
+    #[must_use]
+    pub fn new(bytes: SharedBytes, references: u64) -> Self {
+        let check = crc32c(bytes.as_slice());
+        Self {
+            bytes,
+            references,
+            check,
+        }
+    }
+
+    /// Whether the bytes are those that were stored.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        crc32c(self.bytes.as_slice()) == self.check
+    }
 }
 
 /// A payload without its bytes: what the start of a broker reads of each one,
