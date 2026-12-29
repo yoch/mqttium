@@ -20,7 +20,7 @@ const WHOLE: TurnGrant = TurnGrant {
 
 /// The work an owner reported since it was watched, by kind.
 #[derive(Debug, Default)]
-pub(super) struct Counts([AtomicUsize; 5]);
+pub(super) struct Counts([AtomicUsize; 4]);
 
 impl Counts {
     /// Makes `owner` report its work to the counts it returns.
@@ -36,7 +36,6 @@ impl Counts {
             Work::RouteInspected => 1,
             Work::RouteMoved => 2,
             Work::ReadyRowExamined => 3,
-            Work::BindingSlotExamined => 4,
         }
     }
 
@@ -272,39 +271,10 @@ fn closing_a_connection_examines_only_its_own_exchanges() {
     );
 }
 
-/// The slots whose close is their connection's (`Slot::closed_by`, the
-/// set the closing index once held for every exchange) on `connection`,
-/// in slot order.
-fn closed_by(owner: &Owner, connection: u64) -> Vec<usize> {
-    owner
-        .slots
-        .iter()
-        .filter(|(_, slot)| slot.closed_by() == Some(ConnectionGeneration::new(connection)))
-        .map(|(index, _)| index)
-        .collect()
-}
-
-/// The slots a close of `connection` would end (`Owner::closing_slots`),
-/// in slot order, put back as they were found.
-fn closing(owner: &mut Owner, connection: u64) -> Vec<usize> {
-    let generation = ConnectionGeneration::new(connection);
-    let found: Vec<usize> = owner
-        .closing_slots(generation)
-        .map(|set| set.iter().collect())
-        .unwrap_or_default();
-    for &index in &found {
-        owner.index_closing(index);
-    }
-    found
-}
-
-/// A healthy PUBACK pending enters no closing index; the close of its
-/// connection still finds each one. Three PUBACKs pending on the producer's
-/// bound connection are found in its session's own set: the set a
-/// close would end is the set of slots whose close is that connection's
-/// (the set the closing index held for each), and the close ends exactly
-/// those. A newer connection that takes the session over leaves both sets
-/// equal on both generations.
+/// The three PUBACKs that wait to be written on the connection of a session
+/// are what the loss of that connection examines and ends, whether it closes
+/// or another connection takes the session over. The close of the first one
+/// then finds nothing.
 #[test]
 fn a_close_ends_the_slots_its_connection_closes() {
     let resume = |connection: u64| Input::Packet {
@@ -314,42 +284,35 @@ fn a_close_ends_the_slots_its_connection_closes() {
             client_id: bytes(b"producer"),
         },
     };
-    let generation = ConnectionGeneration::new(CONN);
     let pending = || {
         let mut owner = crowded();
         let _ = applied(&mut owner, resume(CONN));
         for raw in [7, 8, 9] {
             ack_pending(&mut owner, raw);
         }
+        let on = Some(ConnectionGeneration::new(CONN));
+        let ending = |(_, slot): &(usize, &Slot)| slot.closed_by() == on;
+        assert_eq!(owner.slots.iter().filter(ending).count(), 3);
         owner
     };
 
     let mut owner = pending();
     let counts = Counts::watch(&mut owner);
-    assert!(
-        owner.slots_by_closing.get(&generation).is_none(),
-        "a PUBACK pending on the bound connection is listed under it"
-    );
-    let expected = closed_by(&owner, CONN);
-    assert_eq!(expected.len(), 3);
-    assert_eq!(closing(&mut owner, CONN), expected);
-    let before = owner.slots.len();
     assert_eq!(close(&mut owner, &counts, CONN), 3);
-    assert_eq!(owner.slots.len(), before - 3, "the PUBACKs ended");
-    assert!(closed_by(&owner, CONN).is_empty());
-    assert!(owner.slots_by_closing.get(&generation).is_none());
+    assert_eq!(owner.slots.len(), usize::from(OTHERS), "the PUBACKs ended");
 
     let mut owner = pending();
+    let counts = Counts::watch(&mut owner);
     let _ = applied(&mut owner, resume(CONN + 1));
     assert_eq!(
         owner.session_for_connection(ConnectionGeneration::new(CONN + 1)),
         Some(SessionId::new(1)),
         "the newer connection took the session over"
     );
-    for connection in [CONN, CONN + 1] {
-        let expected = closed_by(&owner, connection);
-        assert_eq!(closing(&mut owner, connection), expected, "{connection}");
-    }
+    assert_eq!(counts.take(Work::ClosedSlot), 3);
+    assert_eq!(owner.slots.len(), usize::from(OTHERS), "the PUBACKs ended");
+    assert_eq!(close(&mut owner, &counts, CONN), 0);
+    assert_eq!(close(&mut owner, &counts, CONN + 1), 0);
 }
 
 /// Removing a session moves the last row of the table into its place: the
@@ -378,7 +341,7 @@ fn removing_a_session_examines_no_exchange_of_the_session_moved_into_its_place()
     let removed = owner.remove_session_at(0).expect("the first session");
     assert_eq!(removed.id, SessionId::new(1));
     assert_eq!(
-        counts.take(Work::BindingSlotExamined),
+        counts.take(Work::ClosedSlot),
         0,
         "the exchanges of the session moved were examined"
     );
@@ -414,60 +377,18 @@ fn binding_and_closing_a_session_with_no_puback_pending_examine_none_of_its_exch
         owner.session_for_connection(reader),
         Some(SessionId::new(3))
     );
-    let bind = counts.take(Work::BindingSlotExamined);
+    let bind = counts.take(Work::ClosedSlot);
     let closed = close(&mut owner, &counts, CONN + 3);
-    let unbind = counts.take(Work::BindingSlotExamined);
     assert_eq!(
         owner.slots.len(),
         usize::from(OTHERS),
         "the close ended none"
     );
     assert_eq!(
-        (bind, closed, unbind),
-        (0, 0, 0),
-        "slots examined by the bind, the close and the unbind"
+        (bind, closed),
+        (0, 0),
+        "slots examined by the bind and the close"
     );
-}
-
-/// An unbind merges the PUBACKs its session awaited on the connection
-/// with those already listed under it in one pass: each entry of either
-/// set is visited once, and the result is in slot order. With low slots in
-/// the session's set and higher ones listed, an insertion per slot would
-/// shift every higher listed one at each, while the count reported only
-/// the session's set.
-#[test]
-fn an_unbind_merges_its_acknowledgements_with_those_listed_in_one_pass() {
-    const EACH: usize = 3_000;
-    let mut owner = crowded();
-    let generation = ConnectionGeneration::new(CONN + 9);
-    let mut acks = SmallIndexSet::default();
-    let mut listed = SmallIndexSet::default();
-    for index in 0..EACH {
-        acks.insert(index);
-        listed.insert(EACH + index);
-    }
-    for index in (2 * EACH..3 * EACH).step_by(2) {
-        acks.insert(index);
-        listed.insert(index + 1);
-    }
-    let visited = acks.len() + listed.len();
-    owner.sessions.as_mut_slice()[0].acks = acks;
-    *owner.slots_by_closing.get_or_insert_default(generation) = listed;
-    let counts = Counts::watch(&mut owner);
-    owner.unbind_acks(0, generation);
-    assert_eq!(
-        counts.take(Work::BindingSlotExamined),
-        visited,
-        "entries visited by the unbind"
-    );
-    assert!(owner.sessions.as_slice()[0].acks.is_empty());
-    let merged: Vec<usize> = owner
-        .slots_by_closing
-        .get(&generation)
-        .expect("listed")
-        .iter()
-        .collect();
-    assert_eq!(merged, (0..3 * EACH).collect::<Vec<_>>(), "slot order");
 }
 
 /// A session ends with exchanges that wait for their PUBREL, and one whose

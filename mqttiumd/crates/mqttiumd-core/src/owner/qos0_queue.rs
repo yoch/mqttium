@@ -650,7 +650,7 @@ impl Owner {
         session: SessionId,
         topic: &SharedBytes,
     ) -> Vec<OperationId> {
-        let Some(slots) = self.slots_by_session.get(&session) else {
+        let Some(slots) = self.slots_of(session) else {
             return Vec::new();
         };
         let mut ahead: Vec<_> = (slots.iter())

@@ -92,7 +92,7 @@ mod will;
 pub use broker_topics::{Population, TopicOutcome};
 pub use changes::{ChangesInFlight, MAX_CHANGES_TOGETHER};
 pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
-use exchange::{Next, Opening, Released, Seen, Slot, SlotState};
+use exchange::{Next, OfSession, Opening, Released, Seen, Slot, SlotState};
 pub use pubsub::{
     Freed, LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
     publish_packet_size,
@@ -417,13 +417,6 @@ struct Session {
     /// The delay of its Will, if it was opened with one, until it ends or loses
     /// its connection.
     will_delay: Option<u32>,
-    /// The exchanges of this session whose PUBACK awaits its write on
-    /// `connection`, the connection bound to it, in slot order: those its
-    /// close ends besides the ones `Owner::slots_by_closing` lists under
-    /// it. Entered and left where the exchange enters and leaves
-    /// `AckPending` (`Owner::index_closing`), and moved to or from that
-    /// index when the binding changes.
-    acks: SmallIndexSet,
     /// The user the session belongs to; None is the shared anonymous
     /// principal. Compared before a takeover of the session.
     owner: Option<SharedBytes>,
@@ -433,16 +426,6 @@ struct Session {
     /// It ends with its connection, and nothing was resumed: its messages at
     /// QoS 1 and 2 stay in memory (`lines`).
     in_memory: bool,
-}
-
-/// Where an exchange is listed for the close that ends it
-/// (`Owner::closing_place`).
-#[derive(Clone, Copy)]
-enum ClosingPlace {
-    /// Under the generation, in `Owner::slots_by_closing`.
-    Listed(ConnectionGeneration),
-    /// In the `acks` of the session at this row of the table.
-    Session(usize),
 }
 
 impl Session {
@@ -1573,15 +1556,7 @@ pub struct Owner {
     slot_by_op: ScopedSeqMap<OperationId, usize>,
     slot_by_deadline: SeqMap<DeadlineToken, usize>,
     slot_by_effect: ScopedSeqMap<EffectId, usize>,
-    slots_by_session: SegmentedMap<SessionId, UnorderedIndexSet>,
-    /// The exchanges the close of a connection generation ends that its
-    /// session's own exchanges do not list: those whose answer is held
-    /// after a PUBLISH it received, and those whose PUBACK awaits its write
-    /// on a generation no longer bound to their session. A PUBACK awaited
-    /// on the generation bound to its session is kept in that session's
-    /// `acks` (`closing_slots`): a healthy QoS 1 exchange enters and
-    /// leaves no map here. In slot order, the order a close ends them.
-    slots_by_closing: SegmentedMap<ConnectionGeneration, SmallIndexSet>,
+    slots_by_session: SegmentedMap<SessionId, OfSession>,
     /// Told the work of some transitions; nothing reads it back.
     work: alloc::boxed::Box<dyn crate::work::WorkObserver>,
     held_answers: usize,
@@ -1942,7 +1917,6 @@ impl Owner {
             slot_by_deadline: SeqMap::with_limit(max_exchanges),
             slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner()), max_exchanges),
             slots_by_session: SegmentedMap::with_limit(max_sessions),
-            slots_by_closing: SegmentedMap::with_limit(max_exchanges),
             work: alloc::boxed::Box::new(crate::work::Unobserved),
             held_answers: 0,
             unanswered_slots: 0,
@@ -2315,7 +2289,6 @@ impl Owner {
         if let Some(conn) = session.connection {
             self.session_by_conn.insert(conn, index);
             self.note_rebound(session_id, conn);
-            self.bind_acks(index, conn);
         }
     }
 
@@ -2327,7 +2300,6 @@ impl Owner {
         if let Some(conn) = session.connection {
             self.session_by_conn.remove(&conn);
             self.note_rebound(session_id, conn);
-            self.unbind_acks(index, conn);
         }
     }
 
@@ -2341,8 +2313,10 @@ impl Owner {
     }
 
     fn replace_session(&mut self, index: usize, session: Session) -> Result<(), CoreFault> {
-        if index >= self.sessions.len() {
-            return Err(CoreFault::StalePlan);
+        let held = (self.sessions.as_slice().get(index)).ok_or(CoreFault::StalePlan)?;
+        let (id, old) = (held.id, held.connection);
+        if let Some(old) = old.filter(|_| old != session.connection) {
+            self.end_answers(id, old)?;
         }
         self.unindex_session(index);
         self.sessions.as_mut_slice()[index] = session;
@@ -2355,21 +2329,18 @@ impl Owner {
         index: usize,
         connection: Option<ConnectionGeneration>,
     ) -> Result<(), CoreFault> {
-        let held = self
-            .sessions
-            .as_mut_slice()
-            .get_mut(index)
-            .ok_or(CoreFault::StalePlan)?;
-        let session = held.id;
-        let replaced = held.connection.filter(|old| Some(*old) != connection);
-        let unbound = held.connection;
+        let held = (self.sessions.as_slice().get(index)).ok_or(CoreFault::StalePlan)?;
+        let (session, unbound) = (held.id, held.connection);
+        let replaced = unbound.filter(|old| Some(*old) != connection);
+        if let Some(old) = replaced {
+            self.end_answers(session, old)?;
+        }
         if let Some(old) = unbound {
             self.session_by_conn.remove(&old);
         }
-        held.connection = connection;
+        self.sessions.as_mut_slice()[index].connection = connection;
         if let Some(old) = unbound {
             self.note_rebound(session, old);
-            self.unbind_acks(index, old);
         }
         if let Some(old) = replaced {
             self.keep_discovery_of(session, old);
@@ -2380,7 +2351,6 @@ impl Owner {
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
             self.note_rebound(session, new);
-            self.bind_acks(index, new);
             self.hand_discovery_owed(session);
         }
         Ok(())
@@ -2416,7 +2386,7 @@ impl Owner {
         if self
             .slots_by_session
             .get(&session)
-            .is_some_and(UnorderedIndexSet::is_empty)
+            .is_some_and(|own| own.rows.is_empty())
         {
             self.slots_by_session.remove(&session);
         }
@@ -2449,7 +2419,7 @@ impl Owner {
     /// published. Its command names the session.
     fn messages_unanswered(&self, session: SessionId) -> bool {
         self.pubsub.retained.any_unanswered_of(session)
-            || self.slots_by_session.get(&session).is_some_and(|slots| {
+            || self.slots_of(session).is_some_and(|slots| {
                 slots.iter().any(|index| {
                     matches!(
                         &self.slots[index].state,
@@ -2466,125 +2436,29 @@ impl Owner {
         self.lifecycle.iter().any(|flight| flight.mutates_routes)
     }
 
-    /// Where the slot at `index` is listed for the close that ends it:
-    /// in the `acks` of its own session when it is a PUBACK awaited on the
-    /// generation bound to that session, under the generation in
-    /// `slots_by_closing` otherwise. `None` when no close ends it.
-    #[inline]
-    fn closing_place(&self, index: usize) -> Option<ClosingPlace> {
-        let slot = self.slots.get(index)?;
-        let generation = slot.closed_by()?;
-        if slot.ack_pending_on().is_some()
-            && let Some(row) = self.session_of(generation)
-            && self.sessions.as_slice()[row].id == slot.session
-        {
-            return Some(ClosingPlace::Session(row));
-        }
-        Some(ClosingPlace::Listed(generation))
-    }
-
-    /// Enters the slot at `index` where the close that ends it finds it.
-    fn index_closing(&mut self, index: usize) {
-        match self.closing_place(index) {
-            Some(ClosingPlace::Session(row)) => {
-                self.sessions.as_mut_slice()[row].acks.insert(index);
-            }
-            Some(ClosingPlace::Listed(generation)) => {
-                self.slots_by_closing
-                    .get_or_insert_default(generation)
-                    .insert(index);
-            }
-            None => {}
-        }
-    }
-
-    fn unindex_closing(&mut self, index: usize) {
-        match self.closing_place(index) {
-            Some(ClosingPlace::Session(row)) => {
-                self.sessions.as_mut_slice()[row].acks.remove(&index);
-            }
-            Some(ClosingPlace::Listed(generation)) => {
-                if let Some(set) = self.slots_by_closing.get_mut(&generation) {
-                    set.remove(&index);
-                    if set.is_empty() {
-                        self.slots_by_closing.remove(&generation);
-                    }
-                }
-            }
-            None => {}
-        }
-    }
-
-    /// `generation` is now bound to the session at `row`: that session's
-    /// PUBACKs awaited on it leave `slots_by_closing` for its `acks`. Only
-    /// the slots listed under the generation are examined.
-    fn bind_acks(&mut self, row: usize, generation: ConnectionGeneration) {
-        let Some(listed) = self.slots_by_closing.get_mut(&generation) else {
-            return;
-        };
-        self.work
-            .note(crate::work::Work::BindingSlotExamined, listed.len());
-        let id = self.sessions.as_slice()[row].id;
-        let slots = &self.slots;
-        let adopted = listed.take_where(|index| {
-            slots
-                .get(index)
-                .is_some_and(|slot| slot.session == id && slot.ack_pending_on() == Some(generation))
-        });
-        if adopted.is_empty() {
-            return;
-        }
-        if listed.is_empty() {
-            self.slots_by_closing.remove(&generation);
-        }
-        // The adopted ones were counted where they were listed.
-        let adopted_count = adopted.len();
-        let visited = self.sessions.as_mut_slice()[row].acks.merge(adopted);
-        self.work.note(
-            crate::work::Work::BindingSlotExamined,
-            visited - adopted_count,
-        );
-    }
-
-    /// `generation` is no longer bound to the session at `row`: the
-    /// PUBACKs that session awaited on it go to `slots_by_closing`.
-    fn unbind_acks(&mut self, row: usize, generation: ConnectionGeneration) {
-        let acks = core::mem::take(&mut self.sessions.as_mut_slice()[row].acks);
-        if acks.is_empty() {
-            return;
-        }
-        let visited = self
-            .slots_by_closing
-            .get_or_insert_default(generation)
-            .merge(acks);
-        self.work
-            .note(crate::work::Work::BindingSlotExamined, visited);
-    }
-
-    /// The exchanges the close of `connection` ends, in slot order, taken
-    /// from where they are listed: under the generation in
-    /// `slots_by_closing`, and in the `acks` of the session it is bound
-    /// to. No other exchange is examined. `None` when there is none.
-    fn closing_slots(&mut self, connection: ConnectionGeneration) -> Option<SmallIndexSet> {
-        let mut candidates = self.slots_by_closing.remove(&connection);
-        let mut examined = candidates.as_ref().map_or(0, SmallIndexSet::len);
-        if let Some(row) = self.session_of(connection) {
-            let acks = core::mem::take(&mut self.sessions.as_mut_slice()[row].acks);
-            examined += acks.len();
-            match candidates.as_mut() {
-                _ if acks.is_empty() => {}
-                None => candidates = Some(acks),
-                Some(listed) => {
-                    listed.merge(acks);
-                }
-            }
-        }
-        self.work.note(crate::work::Work::ClosedSlot, examined);
-        candidates
-    }
-
+    /// The exchange at `index` has its new state.
     fn index_slot_state(&mut self, index: usize) {
-        self.index_closing(index);
+        let slot = &self.slots[index];
+        if slot.closed_by().is_some()
+            && let Some(own) = self.slots_by_session.get_mut(&slot.session)
+        {
+            own.answers += 1;
+        }
+        self.index_state(index);
+    }
+
+    /// The exchange at `index` is about to leave its state.
+    fn unindex_slot_state(&mut self, index: usize) {
+        let slot = &self.slots[index];
+        if slot.closed_by().is_some()
+            && let Some(own) = self.slots_by_session.get_mut(&slot.session)
+        {
+            own.answers -= 1;
+        }
+        self.unindex_state(index);
+    }
+
+    fn index_state(&mut self, index: usize) {
         let slot = &self.slots[index];
         if slot.holds_identifier() {
             self.slot_by_key
@@ -2626,8 +2500,7 @@ impl Owner {
         }
     }
 
-    fn unindex_slot_state(&mut self, index: usize) {
-        self.unindex_closing(index);
+    fn unindex_state(&mut self, index: usize) {
         let slot = &self.slots[index];
         if slot.holds_identifier() {
             self.slot_by_key.remove(&(slot.session, slot.packet_id));
@@ -2670,23 +2543,25 @@ impl Owner {
     }
 
     fn index_slot(&mut self, index: usize) {
-        let session = self.slots[index].session;
-        self.slots_by_session
-            .get_or_insert_default(session)
-            .insert(index);
-        self.index_slot_state(index);
+        let slot = &self.slots[index];
+        let own = self.slots_by_session.get_or_insert_default(slot.session);
+        own.rows.insert(index);
+        own.answers += usize::from(slot.closed_by().is_some());
+        self.index_state(index);
     }
 
     fn unindex_slot(&mut self, index: usize) {
-        let session = self.slots[index].session;
-        if let Some(set) = self.slots_by_session.get_mut(&session) {
-            set.remove(&index);
+        let slot = &self.slots[index];
+        let (session, retired) = (slot.session, slot.retired);
+        if let Some(own) = self.slots_by_session.get_mut(&session) {
+            own.rows.remove(&index);
+            own.answers -= usize::from(slot.closed_by().is_some());
         }
-        if self.slots[index].retired {
+        if retired {
             self.retired_slots.remove(&index);
             self.forget_empty_set(session);
         }
-        self.unindex_slot_state(index);
+        self.unindex_state(index);
     }
 
     /// Adds the slot `make` builds, in its place of the table.
@@ -2809,7 +2684,7 @@ impl Owner {
     /// (`ended_release_kept_until`).
     #[must_use]
     pub fn releases_unresolved(&self, session: SessionId) -> bool {
-        self.slots_by_session.get(&session).is_some_and(|indices| {
+        self.slots_of(session).is_some_and(|indices| {
             indices.iter().any(|index| {
                 matches!(
                     self.slots[index].state,
@@ -3770,6 +3645,11 @@ impl Owner {
         self.session_by_conn.get(&connection).copied()
     }
 
+    /// The slots of the exchanges of `session`, in no order.
+    fn slots_of(&self, session: SessionId) -> Option<&UnorderedIndexSet> {
+        self.slots_by_session.get(&session).map(|own| &own.rows)
+    }
+
     fn slot_of(&self, session: SessionId, packet_id: InboundPacketId) -> Option<usize> {
         self.slot_by_key.get(&(session, packet_id)).copied()
     }
@@ -3964,7 +3844,6 @@ impl Owner {
                 detached: None,
                 will_managed: false,
                 will_delay: None,
-                acks: SmallIndexSet::default(),
             }),
         })
     }
@@ -4499,7 +4378,7 @@ impl Owner {
         // PUBREL a wait would be the client's to end: its connection is
         // closed.
         if qos == Qos::ExactlyOnce
-            && let Some(held) = self.slots_by_session.get(&source.id)
+            && let Some(held) = self.slots_of(source.id)
         {
             let exchanges = || {
                 held.iter()
@@ -5149,7 +5028,7 @@ impl Owner {
         &self,
         session: SessionId,
     ) -> Option<(usize, impl Iterator<Item = order::Row> + '_)> {
-        let indices = self.slots_by_session.get(&session)?;
+        let indices = self.slots_of(session)?;
         Some((
             indices.len(),
             indices.iter().map(|index| {
@@ -5190,8 +5069,9 @@ impl Owner {
     /// and only while the plan has room for its frame and the box could
     /// ever hold the plan with it. The receipt of the frame, or a later
     /// result of the session, is an input of its own, which releases the
-    /// next (record 0050). The end of a connection ends the answers held for
-    /// it (`finish_closed_ack`), so all of them are for the current one.
+    /// next (record 0050). A session that loses its connection loses the
+    /// answers held for it (`end_answers`): all of them are for the current
+    /// one.
     fn plan_held_release(
         &self,
         session: SessionId,
@@ -5208,7 +5088,7 @@ impl Owner {
         let Some(generation) = self.connection_of(session) else {
             return Ok(());
         };
-        let Some(indices) = self.slots_by_session.get(&session) else {
+        let Some(indices) = self.slots_of(session) else {
             return Ok(());
         };
         let place = |index: usize, slot: &Slot| match seen {
@@ -6127,9 +6007,9 @@ impl Owner {
             // Closing a generation is terminal for its queued/emitting
             // ACKs, even if the adapter never accepted their Outbox effect.
             // Uncertain admissions are deliberately kept for reconciliation.
-            self.finish_closed_acks(connection)?;
             if let Some(index) = self.session_of(connection) {
                 let session = self.sessions.as_slice()[index].id;
+                self.end_answers(session, connection)?;
                 self.keep_discovery_of(session, connection);
             }
             for (_, _, done) in self.pubsub.close(connection, &*self.work) {
@@ -6309,13 +6189,11 @@ impl Owner {
                 publish_origin,
             } => {
                 // A held answer follows the PUBLISH received last.
-                self.unindex_closing(slot);
                 let held = self.slots.get_mut(slot).ok_or(STALE)?;
                 held.publish_origin = Some(publish_origin);
                 if held.place_origin.map(|(origin, _)| origin) != Some(publish_origin.0) {
                     held.place_origin = Some(publish_origin);
                 }
-                self.index_closing(slot);
             }
             Change::AckReady {
                 slot,
@@ -6587,68 +6465,42 @@ impl Owner {
         }
     }
 
-    /// Ends the exchanges the close of `connection` ends, in slot order:
-    /// a held answer goes where it would have taken the exchange, and a
-    /// PUBACK not yet written is dropped. Only the slots listed for the
-    /// generation are examined (`closing_slots`); none is examined, and
-    /// nothing allocated, for a connection that has none.
-    fn finish_closed_acks(&mut self, connection: ConnectionGeneration) -> Result<(), CoreFault> {
-        let Some(candidates) = self.closing_slots(connection) else {
-            return Ok(());
-        };
-        // A bound connection ends the exchanges of its own session only.
-        let session = self
-            .session_of(connection)
-            .map(|index| self.sessions.as_slice()[index].id);
-        for (done, index) in candidates.iter().enumerate() {
-            if let Err(fault) = self.finish_closed_ack(connection, session, index) {
-                // The exchanges not reached stay indexed as they are.
-                for later in candidates.iter().skip(done) {
-                    self.index_closing(later);
-                }
-                return Err(fault);
-            }
-        }
-        Ok(())
-    }
-
-    fn finish_closed_ack(
+    /// `session` loses `connection`: what waits to be written there ends, in
+    /// slot order. A PUBREC that was held counts as sent, and its exchange
+    /// waits for the PUBREL. A session with no such answer costs one lookup.
+    fn end_answers(
         &mut self,
+        session: SessionId,
         connection: ConnectionGeneration,
-        session: Option<SessionId>,
-        index: usize,
     ) -> Result<(), CoreFault> {
-        let Some(held) = self.slots.get(index) else {
+        let own = self.slots_by_session.get(&session);
+        let Some(own) = own.filter(|own| own.answers > 0) else {
             return Ok(());
         };
-        if session.is_some_and(|session| held.session != session) {
-            self.index_closing(index);
-            return Ok(());
-        }
-        match held.state {
-            SlotState::AnswerHeld { frame, .. }
-                if held
-                    .publish_origin
-                    .is_some_and(|(origin, _)| origin == connection) =>
-            {
-                if matches!(
-                    frame,
+        self.work
+            .note(crate::work::Work::ClosedSlot, own.rows.len());
+        let mut ending: alloc::vec::Vec<usize> = (own.rows.iter())
+            .filter(|&index| self.slots[index].closed_by().is_some())
+            .collect();
+        // The order decides the slots that later exchanges take, and which
+        // ended operations are remembered.
+        ending.sort_unstable();
+        for index in ending {
+            let held = &self.slots[index];
+            debug_assert_eq!(held.closed_by(), Some(connection));
+            if let SlotState::AnswerHeld {
+                frame:
                     OutboundFrame::Pubrec {
                         reason: AckReason::Success,
                         ..
-                    }
-                ) {
-                    self.await_pubrel(index)?;
-                } else {
-                    self.end_slot(index)?;
-                }
-            }
-            SlotState::AckPending {
-                connection: key, ..
-            } if key.generation == connection => {
+                    },
+                ..
+            } = held.state
+            {
+                self.await_pubrel(index)?;
+            } else {
                 self.end_slot(index)?;
             }
-            _ => {}
         }
         Ok(())
     }
@@ -6733,7 +6585,6 @@ impl Owner {
                     detached: detached.map(alloc::boxed::Box::new),
                     will_managed: false,
                     will_delay: None,
-                    acks: SmallIndexSet::default(),
                 };
                 self.push_session(session)?;
             }
@@ -6787,6 +6638,8 @@ mod exchange_indexes;
 mod grant_pins;
 #[cfg(test)]
 mod held_repeat;
+#[cfg(test)]
+mod lost_bindings;
 #[cfg(test)]
 mod ready_work;
 #[cfg(test)]

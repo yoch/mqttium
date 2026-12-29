@@ -70,31 +70,27 @@ impl Owner {
     }
 
     /// Each set holds an exchange once, and only its own: the sizes then say
-    /// that none is missing. `closed` exchanges end with their connection.
-    fn assert_sets_of_exchanges(&self, closed: usize) {
-        let mut listed = 0;
-        for (session, set) in self.slots_by_session.iter() {
-            assert!(
-                set.iter()
-                    .all(|index| self.slots[index].session == *session)
-            );
-            assert!(!set.is_empty() || self.session_by_id.contains_key(session));
-            listed += set.len();
+    /// that none is missing. The `ending` answers are each for the connection
+    /// bound to their session.
+    fn assert_sets_of_exchanges(&self, ending: usize) {
+        let (mut listed, mut answers) = (0, 0);
+        for (session, own) in self.slots_by_session.iter() {
+            let bound = self.connection_of(*session);
+            let mut closed = 0;
+            for index in &own.rows {
+                let slot = &self.slots[index];
+                assert_eq!(slot.session, *session);
+                if let Some(connection) = slot.closed_by() {
+                    assert_eq!(Some(connection), bound, "{index} answers {session:?}");
+                    closed += 1;
+                }
+            }
+            assert_eq!(own.answers, closed, "answers of {session:?}");
+            assert!(!own.rows.is_empty() || self.session_by_id.contains_key(session));
+            listed += own.rows.len();
+            answers += closed;
         }
         assert_eq!(listed, self.slots.len(), "by session");
-        let mut closing = 0;
-        for session in self.sessions.as_slice() {
-            closing += session.acks.len();
-            assert!(session.acks.iter().all(|index| {
-                self.slots[index].session == session.id
-                    && self.slots[index].ack_pending_on() == session.connection
-            }));
-        }
-        for (generation, set) in self.slots_by_closing.iter() {
-            closing += set.len();
-            assert!(!set.is_empty());
-            assert!((set.iter()).all(|index| self.slots[index].closed_by() == Some(*generation)));
-        }
-        assert_eq!(closing, closed, "by closing");
+        assert_eq!(answers, ending, "answers that end with a connection");
     }
 }

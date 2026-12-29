@@ -39,6 +39,15 @@ pub(super) enum SlotState {
     },
 }
 
+/// The exchanges of a session.
+#[derive(Clone, Default, Debug)]
+pub(super) struct OfSession {
+    pub(super) rows: UnorderedIndexSet,
+    /// How many of them have an answer that ends with the connection
+    /// (`Slot::closed_by`).
+    pub(super) answers: usize,
+}
+
 /// A held answer the plan of a transition releases beside its change.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Released {
@@ -292,20 +301,12 @@ impl Slot {
         })
     }
 
-    /// The connection whose close ends this exchange: the one its PUBACK
-    /// awaits a write on, or the one whose PUBLISH its held answer follows.
+    /// The connection whose loss ends the answer of this exchange, which waits
+    /// for its write or for its turn: the one bound to the session.
     pub(super) fn closed_by(&self) -> Option<ConnectionGeneration> {
         match self.state {
             SlotState::AckPending { connection, .. } => Some(connection.generation),
             SlotState::AnswerHeld { .. } => self.publish_origin.map(|(origin, _)| origin),
-            _ => None,
-        }
-    }
-
-    /// The generation of the PUBACK this exchange awaits a write on.
-    pub(super) fn ack_pending_on(&self) -> Option<ConnectionGeneration> {
-        match self.state {
-            SlotState::AckPending { connection, .. } => Some(connection.generation),
             _ => None,
         }
     }

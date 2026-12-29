@@ -973,10 +973,9 @@ impl Owner {
         if self.unanswered_slots == 0 {
             return false;
         }
-        let (Some(indices), Some(generation)) = (
-            self.slots_by_session.get(&session),
-            self.connection_of(session),
-        ) else {
+        let (Some(indices), Some(generation)) =
+            (self.slots_of(session), self.connection_of(session))
+        else {
             return false;
         };
         indices.iter().any(|index| {
@@ -1526,7 +1525,6 @@ mod tests {
             detached: None,
             will_managed: false,
             will_delay: None,
-            acks: Default::default(),
         }
     }
     #[test]

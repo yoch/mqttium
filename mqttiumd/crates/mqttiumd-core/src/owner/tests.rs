@@ -9711,12 +9711,7 @@ fn retained_qos2_pubrel_never_remutates_a_newer_retained_version() {
 /// 9 takes slot 2 and 10 slot 1, and the index of the session holds
 /// [0, 2, 1]. The PUBACKs of 9 and 10 are made eligible and never written;
 /// the connection closes. The finished ring then records 10 (slot 1)
-/// before 9 (slot 2), as the sorted index of revision 06db9a64 did.
-///
-/// Through `ConnectionClosed` the session is unbound before
-/// `finish_closed_acks` runs, which then scans the slab in index order: this
-/// passes on the branch before the fix too, and guards the order whichever
-/// path a later change takes.
+/// before 9 (slot 2).
 #[test]
 fn a_closed_connection_finishes_its_acknowledgements_in_slot_order() {
     let wide = OwnerConfig {

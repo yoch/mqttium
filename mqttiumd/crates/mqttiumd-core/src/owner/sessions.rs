@@ -2322,7 +2322,6 @@ impl Owner {
                                 } => Some(will.properties.delay),
                                 _ => None,
                             },
-                            acks: Default::default(),
                         };
                         let bound = value.connection.is_some();
                         if let Some(&index) = self.session_by_id.get(&session) {
@@ -2449,8 +2448,7 @@ impl Owner {
         }
         self.remove_routes_of(session);
         let mut slot_indices: alloc::vec::Vec<usize> = self
-            .slots_by_session
-            .get(&session)
+            .slots_of(session)
             .map(|set| set.iter().collect())
             .unwrap_or_default();
         // The index is unordered; slots are freed in index order, which
