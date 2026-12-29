@@ -1,0 +1,40 @@
+# Received PUBLISH
+
+Run `python3 proofs/prove.py publish` from mqttiumd. Each mutant edits
+the wire source and must fail its named assertion.
+
+## Shown
+
+P1 checks all first bytes and every 0–5 byte body at both levels,
+with room for the frame, topic and payload and no aliases negotiated.
+Acceptance matches an independent layout check and the returned payload
+is the entire suffix. A zero identifier is forbidden at QoS 1 and 2.
+At QoS 0 those same bytes may be data. The flags include the DUP
+prohibition at QoS 0.
+
+## Assumed
+
+build.rs takes verbatim ranges of codec.rs, including frame_admitted,
+flags, Cursor, identifier, valid_publish, publish and with_payload.
+They compile against the production QoS, identifier and bounds types
+and small proof-local storage and packet types. Every byte of a copy
+is modeled up to three bytes. The allocator, Arc and packet destructors
+are outside this check. An unmatched or ambiguous range fails the build.
+
+The framing layer supplies exactly the body. Topic and UTF-8 predicates
+are shared assumptions with the layout oracle. They implement the short
+broker profile (including control and noncharacter exclusions). Up to
+three bytes cannot reach the separator limit. See proofs/wire for the
+separate checks of these primitives.
+
+The property table and successful materialization are assumed. On a
+nonempty name through five body bytes only an
+empty property section can fit. An
+empty topic cannot succeed with maximum alias zero. This stub projects
+the table onto acceptance. It does not check forwarded properties.
+
+## Read, not proved
+
+The wrapper mirrors the PUBLISH dispatch. Other packet types, the
+owned-frame sharing path, the topic cache and resource exhaustion
+are outside these proofs.

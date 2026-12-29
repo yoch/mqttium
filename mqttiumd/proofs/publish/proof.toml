@@ -1,0 +1,12 @@
+source = "crates/mqttiumd-wire/src/codec.rs"
+kani_flags = ["-Z", "stubbing"]
+harnesses = [
+    "short_publish",
+]
+
+[[mutants]]
+name = "zero-identifier"
+find = "InboundPacketId::new(raw).ok_or_else(|| protocol(\"ZeroPacketIdentifier\"))"
+replace = "InboundPacketId::new(raw.max(1)).ok_or_else(|| protocol(\"ZeroPacketIdentifier\"))"
+harnesses = ["short_publish"]
+fails = ["P1: exact acceptance"]
