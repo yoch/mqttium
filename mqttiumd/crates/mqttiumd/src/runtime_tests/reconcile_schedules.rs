@@ -292,9 +292,9 @@ fn subscribed(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGenerat
     (generation, client)
 }
 
-/// Schedule 4: a retained QoS 1 write and a SUBSCRIBE whose retained
-/// replay are both drafted under the old policy commit before the event's
-/// purge, which then removes the replayed copy (unclaimed). After the
+/// Schedule 4: a retained QoS 1 write and a SUBSCRIBE that opens a replay,
+/// both drafted under the old policy, commit before the event's purge. The
+/// replay goes on under the new policy, which gives it nothing. After the
 /// event a SUBSCRIBE of the narrowed reader replays nothing (it may not
 /// read), and a reader that may read is not served a retained value whose
 /// producer may no longer write it (`check_retain_source`).
@@ -321,16 +321,14 @@ fn reconcile_retained_in_flight_ordering() {
             store.retained.contains_key(b"t".as_slice()),
             "the old retained write did not commit"
         );
-        assert!(store.obligations.is_empty(), "the replayed copy was kept");
-        let completed = records(directory, "policy_reload_completed");
-        assert!(
-            completed[0].contains("\"purged_obligations\":1"),
-            "the old replay did not commit before the purge: {completed:?}"
-        );
+        assert!(store.obligations.is_empty(), "a replayed copy was kept");
         assert!(
             silent_for(runtime, &mut sub, Duration::from_millis(300)),
-            "the purged replay was sent"
+            "the old replay was served under the new policy"
         );
+        let store =
+            mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert!(store.replay_streams.is_empty(), "the old replay goes on");
         // After the event: the narrowed reader is replayed nothing.
         let (_, mut late) = subscribed(runtime, b"late");
         assert!(

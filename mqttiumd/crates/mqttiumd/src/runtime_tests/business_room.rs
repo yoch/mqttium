@@ -756,8 +756,8 @@ fn the_binding_table_at_its_bound() {
     let slots = table.slots();
     let bytes = slot * slots;
     println!("binding table: {ROWS} bindings, {slots} slots of {slot} bytes, {bytes} bytes");
-    assert_eq!(ROWS, 65_536);
-    assert!(bytes <= 16 << 20, "{bytes} bytes");
+    assert_eq!(ROWS, 180_000);
+    assert!(bytes <= 64 << 20, "{bytes} bytes");
 }
 
 /// A CONNACK at the head of the box with no ordinary place left: its work

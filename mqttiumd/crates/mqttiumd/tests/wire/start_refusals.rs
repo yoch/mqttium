@@ -383,7 +383,16 @@ fn places_that_cannot_be_reserved_are_named() {
 fn a_durable_store_larger_than_the_memory_starts() {
     let dir = temp_dir("larger");
     let db = dir.join("store.sqlite");
-    let args = limited(&db, "durable", "256M");
+    // The tables of the broker reserve room for as many messages, not memory;
+    // the limit below counts both.
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(
+        &conf,
+        "allow_anonymous true\nmqttiumd_max_stored_messages 65536\n",
+    )
+    .unwrap();
+    let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
+    args.extend(limited(&db, "durable", "256M"));
     let mut broker = RetainedSession::start(&args);
     for topic in b'0'..b'0' + 64 {
         broker.retain(topic, 1_000_000);
@@ -393,7 +402,7 @@ fn a_durable_store_larger_than_the_memory_starts() {
     RetainedSession::run(
         Command::new("sh")
             .args(["-c", script, env!("CARGO_BIN_EXE_mqttiumd")])
-            .args(limited(&db, "durable", "256M")),
+            .args(args),
     )
     .stop();
     let _ = std::fs::remove_dir_all(&dir);
@@ -419,7 +428,7 @@ fn a_store_of_another_format_is_refused_by_its_name() {
             serde_json::json!({
                 "code": "store_format_unsupported",
                 "format": "schema 18",
-                "reads": "schema 22 or 23",
+                "reads": "schema 24 or 25",
             }),
             "{mode}"
         );

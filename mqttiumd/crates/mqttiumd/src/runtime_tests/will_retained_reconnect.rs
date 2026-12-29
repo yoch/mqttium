@@ -8,7 +8,7 @@ use super::*;
 
 const TOPIC: &[u8] = b"atelier/presence/status";
 /// The topics of a full retained inventory.
-const TOPICS: usize = mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
+const TOPICS: usize = 64;
 /// The connections that fill it, eight publications each at a time.
 const FILLERS: usize = 8;
 
@@ -116,78 +116,87 @@ fn fill(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
 #[test]
 fn a_reconnect_behind_a_will_refused_for_the_retained_inventory_is_answered_once_a_topic_is_cleared()
  {
-    with_runtime(128, |runtime, _| {
-        let (filler, mut filler_socket) = fill(runtime);
-        let (watcher, mut watching) = client(runtime, b"watcher");
-        let mut subscribe = vec![0, 1, 0, 0, TOPIC.len() as u8];
-        subscribe.extend_from_slice(TOPIC);
-        subscribe.push(1);
-        runtime.packet(watcher, 0x82, subscribe).unwrap();
-        assert_eq!(served_frame(runtime, &mut watching).0, 0x90);
-        let (dying, mut dying_client) = peer(runtime);
-        let connect = codec::Connect {
-            keep_alive: 0,
-            clean_start: true,
-            expiry: SessionExpiry::OnDisconnect,
-            will: Some(mqttiumd_contract::will::WillSpec {
-                retain: true,
-                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
-                topic: SharedBytes::copy_from(TOPIC, 1024).unwrap(),
-                payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
-            }),
-            ..connect_packet(b"presence")
-        };
-        runtime.connect(dying, connect).unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        assert_eq!(read_frame(&mut dying_client).0, 0x20);
-        runtime.close(dying, "test_close").unwrap();
-        let refused = std::cell::Cell::new(false);
-        until(runtime, |r| {
-            let status = r.owner.will_status();
-            if matches!(
-                status.deferred,
-                Some((_, mqttiumd_core::owner::WillDeferredReason::StoreRefusal))
-            ) {
-                refused.set(true);
-            }
-            refused.get()
-                && !r.owner.will_discovery_owed()
-                && !status.reading
-                && !status.admission_pending
-        });
-        // `presence` reconnects: its CONNECT waits behind the Will.
-        let (reconnect, mut reconnect_client) = peer(runtime);
-        let connect = codec::Connect {
-            keep_alive: 0,
-            clean_start: true,
-            ..connect_packet(b"presence")
-        };
-        runtime.connect(reconnect, connect).unwrap();
-        until(runtime, |r| {
-            r.will_connects
-                .get(&reconnect)
-                .is_some_and(|waiting| waiting.reported_pending)
-        });
-        assert!(
-            frame_within(runtime, &mut reconnect_client, Duration::from_millis(300)).is_none(),
-            "the reconnect overtook its pending Will"
-        );
-        // One retained topic is cleared.
-        runtime
-            .packet(filler, 0x33, retained(b"inventory/0", 9, b""))
-            .unwrap();
-        let (first, body) = served_frame(runtime, &mut filler_socket);
-        assert_eq!((first, &body[..2]), (0x40, &[0, 9][..]));
-        let cleared = Instant::now();
-        let answer = frame_within(runtime, &mut reconnect_client, Duration::from_secs(1));
-        assert!(
-            matches!(&answer, Some((0x20, body)) if body[..2] == [0, 0]),
-            "the reconnect waiting behind its Will was not answered within a second of the \
+    let directory = Directory::new();
+    let writer = TestWriter::Retains(TOPICS as u32);
+    with_runtime_at(
+        &directory.0,
+        128,
+        128,
+        writer,
+        Hooks::default(),
+        |runtime, _| {
+            let (filler, mut filler_socket) = fill(runtime);
+            let (watcher, mut watching) = client(runtime, b"watcher");
+            let mut subscribe = vec![0, 1, 0, 0, TOPIC.len() as u8];
+            subscribe.extend_from_slice(TOPIC);
+            subscribe.push(1);
+            runtime.packet(watcher, 0x82, subscribe).unwrap();
+            assert_eq!(served_frame(runtime, &mut watching).0, 0x90);
+            let (dying, mut dying_client) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                clean_start: true,
+                expiry: SessionExpiry::OnDisconnect,
+                will: Some(mqttiumd_contract::will::WillSpec {
+                    retain: true,
+                    qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
+                    topic: SharedBytes::copy_from(TOPIC, 1024).unwrap(),
+                    payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
+                }),
+                ..connect_packet(b"presence")
+            };
+            runtime.connect(dying, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut dying_client).0, 0x20);
+            runtime.close(dying, "test_close").unwrap();
+            let refused = std::cell::Cell::new(false);
+            until(runtime, |r| {
+                let status = r.owner.will_status();
+                if matches!(
+                    status.deferred,
+                    Some((_, mqttiumd_core::owner::WillDeferredReason::StoreRefusal))
+                ) {
+                    refused.set(true);
+                }
+                refused.get()
+                    && !r.owner.will_discovery_owed()
+                    && !status.reading
+                    && !status.admission_pending
+            });
+            // `presence` reconnects: its CONNECT waits behind the Will.
+            let (reconnect, mut reconnect_client) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                clean_start: true,
+                ..connect_packet(b"presence")
+            };
+            runtime.connect(reconnect, connect).unwrap();
+            until(runtime, |r| {
+                r.will_connects
+                    .get(&reconnect)
+                    .is_some_and(|waiting| waiting.reported_pending)
+            });
+            assert!(
+                frame_within(runtime, &mut reconnect_client, Duration::from_millis(300)).is_none(),
+                "the reconnect overtook its pending Will"
+            );
+            // One retained topic is cleared.
+            runtime
+                .packet(filler, 0x33, retained(b"inventory/0", 9, b""))
+                .unwrap();
+            let (first, body) = served_frame(runtime, &mut filler_socket);
+            assert_eq!((first, &body[..2]), (0x40, &[0, 9][..]));
+            let cleared = Instant::now();
+            let answer = frame_within(runtime, &mut reconnect_client, Duration::from_secs(1));
+            assert!(
+                matches!(&answer, Some((0x20, body)) if body[..2] == [0, 0]),
+                "the reconnect waiting behind its Will was not answered within a second of the \
              clear ({:?}): {answer:?}",
-            cleared.elapsed()
-        );
-        let (first, body) = frame_within(runtime, &mut watching, PATIENCE).expect("the Will");
-        assert_eq!(first >> 4, 3);
-        assert_eq!(&body[2..2 + TOPIC.len()], TOPIC);
-    });
+                cleared.elapsed()
+            );
+            let (first, body) = frame_within(runtime, &mut watching, PATIENCE).expect("the Will");
+            assert_eq!(first >> 4, 3);
+            assert_eq!(&body[2..2 + TOPIC.len()], TOPIC);
+        },
+    );
 }

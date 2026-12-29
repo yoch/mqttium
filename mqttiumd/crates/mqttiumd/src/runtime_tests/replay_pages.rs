@@ -2,29 +2,13 @@
 //! page: the store serves them a page at a time, as the client reads.
 use super::fenced_retained::{delays_end, refuse_retained, step_retained, step_subscribe};
 use super::*;
-use crate::writer::INLINE_REPLAYS;
 use mqttiumd_contract::outcome::RejectReason;
-use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE};
+use mqttiumd_contract::replay_page::PAGE_SIZE;
 
 /// Two full pages and a third.
 const MESSAGES: usize = 150;
 /// The filter of their topics.
 const REPLAYED: &[u8] = b"r/+";
-/// Every store this thread opens leaves to pages what the format says.
-struct Pages;
-
-impl Pages {
-    fn on() -> Self {
-        INLINE_REPLAYS.set(InlineBounds::FORMAT);
-        Self
-    }
-}
-
-impl Drop for Pages {
-    fn drop(&mut self) {
-        INLINE_REPLAYS.set(InlineBounds::default());
-    }
-}
 
 fn at(directory: &Path, test: impl FnOnce(&mut Runtime<'_>, &Path)) {
     let writer = TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap()));
@@ -138,7 +122,6 @@ fn everything() -> Vec<Vec<u8>> {
 /// comes after the last of them published at QoS 0 (MQTT-4.6.0-5).
 #[test]
 fn a_long_replay_comes_whole_before_the_live_messages() {
-    let _pages = Pages::on();
     {
         let directory = Directory::new();
         at(&directory.0, |runtime, directory| {
@@ -177,7 +160,6 @@ fn a_long_replay_comes_whole_before_the_live_messages() {
 /// after the value before it or without that one.
 #[test]
 fn a_fenced_message_that_a_long_replay_crosses_is_read_last() {
-    let _pages = Pages::on();
     {
         for replay_first in [false, true] {
             let directory = Directory::new();
@@ -221,7 +203,6 @@ fn a_fenced_message_that_a_long_replay_crosses_is_read_last() {
 /// at once when the replay ends.
 #[test]
 fn a_long_replay_that_is_ended_hides_no_message() {
-    let _pages = Pages::on();
     {
         let directory = Directory::new();
         at(&directory.0, |runtime, _| {
@@ -299,7 +280,6 @@ fn rest_to(mut socket: TcpStream, before: Vec<(u8, Vec<u8>)>, runtime: &mut Runt
 
 #[test]
 fn a_long_replay_goes_on_with_the_next_connection() {
-    let _pages = Pages::on();
     {
         let directory = Directory::new();
         at(&directory.0, |runtime, _| {
@@ -317,7 +297,6 @@ fn a_long_replay_goes_on_with_the_next_connection() {
 /// connection tells it, and nothing else would.
 #[test]
 fn a_long_replay_begins_without_the_suback_of_a_lost_connection() {
-    let _pages = Pages::on();
     let directory = Directory::new();
     at(&directory.0, |runtime, _| {
         let (_, _publishing) = fill(runtime, false);
@@ -378,7 +357,6 @@ fn back_before_the_answer(runtime: &mut Runtime<'_>, filter: &[u8]) -> TcpStream
 /// nothing to do, is told of the replay all the same.
 #[test]
 fn a_long_replay_begins_on_a_connection_older_than_the_answer() {
-    let _pages = Pages::on();
     {
         let directory = Directory::new();
         at(&directory.0, |runtime, _| {
@@ -412,7 +390,6 @@ fn live_messages_go_on_after_a_connection_older_than_the_answer() {
 
 #[test]
 fn a_long_replay_goes_on_after_a_restart() {
-    let _pages = Pages::on();
     {
         let directory = Directory::new();
         let mut before = Vec::new();

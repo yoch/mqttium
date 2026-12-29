@@ -156,6 +156,7 @@ fn volatile_replays_in_pages() {
     replay_conformance::a_large_replay_comes_in_pages(make, &again);
     replay_conformance::a_store_replays_as_the_reference_does(make, &again);
     replay_conformance::a_replay_gives_what_was_retained_at_its_subscribe(make, &again);
+    replay_conformance::a_replay_keeps_the_grant_of_its_subscribe(make);
     replay_conformance::a_replay_gives_nothing_that_has_expired(make);
     replay_conformance::the_values_kept_have_a_share(make);
     replay_conformance::the_replays_have_a_limit(make);

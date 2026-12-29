@@ -657,7 +657,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_serves_large_replays_in_pages"
+          "test": "volatile_replays_in_pages"
         }
       ]
     },
@@ -669,7 +669,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_serves_large_replays_in_pages"
+          "test": "volatile_replays_in_pages"
         }
       ]
     },
@@ -681,7 +681,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_serves_large_replays_in_pages"
+          "test": "volatile_replays_in_pages"
         }
       ]
     },
@@ -693,7 +693,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_serves_large_replays_in_pages"
+          "test": "volatile_replays_in_pages"
         }
       ]
     },
@@ -705,7 +705,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_serves_large_replays_in_pages"
+          "test": "volatile_replays_in_pages"
         }
       ]
     },
@@ -717,7 +717,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_serves_large_replays_in_pages"
+          "test": "volatile_replays_in_pages"
         }
       ]
     },
@@ -729,7 +729,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_serves_large_replays_in_pages"
+          "test": "volatile_replays_in_pages"
         }
       ]
     },
@@ -741,7 +741,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
-          "test": "volatile_serves_large_replays_in_pages"
+          "test": "volatile_replays_in_pages"
         }
       ]
     }

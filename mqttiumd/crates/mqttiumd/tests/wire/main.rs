@@ -46,6 +46,7 @@ mod reactor_wake;
 mod refused_publish_wire;
 mod reload_wire;
 mod restart_time_wire;
+mod retained_pages;
 mod service_manager;
 mod session_bounds_wire;
 mod session_wire;

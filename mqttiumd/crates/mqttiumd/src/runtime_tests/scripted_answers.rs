@@ -639,10 +639,7 @@ fn lose_first_answer_of_a_request() -> impl FnMut(&Recipe) -> ScriptedReply {
     move |recipe| {
         let request = matches!(
             recipe,
-            Recipe::ChangeSubscriptions(_)
-                | Recipe::UpdateSubscriptions(_)
-                | Recipe::ReplaySubscriptions(_)
-                | Recipe::TimedReplaySubscriptions(_)
+            Recipe::ChangeSubscriptions(_) | Recipe::UpdateSubscriptions(_)
         );
         if request && !lost {
             lost = true;

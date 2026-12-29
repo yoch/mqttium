@@ -631,7 +631,15 @@ fn full_retained_inventory_rejects_a_new_topic_and_replays_every_admitted_topic(
 
 fn check_full_retained_inventory() {
     const TOPICS: u16 = 4_096;
-    let broker = start_broker("retained-inventory", "volatile");
+    let conf = std::env::temp_dir().join(format!(
+        "mqttiumd-delivery-inventory-{}.conf",
+        std::process::id()
+    ));
+    let limit = format!("allow_anonymous true\nmqttiumd_max_retained_messages {TOPICS}\n");
+    std::fs::write(&conf, limit).unwrap();
+    let named = ["-c", conf.to_str().unwrap()];
+    let broker = start_broker_with_args("retained-inventory", "volatile", &named);
+    let _ = std::fs::remove_file(&conf);
     let mut publisher = connect_v5(broker.addr, "inventory-writer");
     for batch in (1..=TOPICS).step_by(8) {
         let mut packets = Vec::new();

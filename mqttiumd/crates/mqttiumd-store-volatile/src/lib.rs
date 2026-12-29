@@ -3026,6 +3026,7 @@ impl VolatileStore {
     /// `DirectWriter` execution: moves `command.recipe` and `command.payload`
     /// straight into the store without cloning or dropping `Arc` refcounts.
     pub fn apply_owned(&mut self, command: Command) -> Applied {
+        self.trim_kept();
         self.apply_owned_inner(command, None)
     }
 

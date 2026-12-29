@@ -147,6 +147,85 @@ fn retained_publications_and_their_replay_commit_as_one_group() {
     });
 }
 
+/// A page in a group behind another change, or before one, serves what it would
+/// alone, and the log gives back the same state after each group: the page is
+/// not read again there. One behind the UNSUBSCRIBE of its own session serves
+/// nothing.
+#[test]
+fn a_page_in_a_group_comes_back_as_it_was_served() {
+    const QOS1: Qos = Qos::AtLeastOnce;
+    let topics: [&[u8]; 3] = [b"a/1", b"a/2", b"a/3"];
+    let filter: &[u8] = b"a/#";
+    each_case(|case| {
+        let limits = Limits {
+            exchange_slots: ExchangeSlots::new(256),
+            ..roomy()
+        };
+        let mut twin = Twin::new(case, limits);
+        let (epoch, b) = (twin.model.epoch, twin.model.b);
+        let value = |twin: &Twin, sequence, topic: &[u8], payload: &[u8]| {
+            let routes = twin.state().route_revision;
+            super::retained::value(twin, routes, sequence, topic, payload, QOS1, &[])
+        };
+        let first: Vec<_> = (1..)
+            .zip(topics)
+            .map(|(sequence, topic)| value(&twin, sequence, topic, b"first"))
+            .collect();
+        assert_eq!(committed_now(&twin.compare(&first)), [true; 3]);
+        let routes = twin.state().route_revision;
+        let asks = replay(epoch, 4, b, routes, Qos::AtMostOnce, &[filter]);
+        assert!(twin.apply(&asks).committed_now());
+
+        let page = |twin: &Twin, sequence| {
+            let numbers = (sequence, 1000 * sequence);
+            let page = pages(&twin.state(), epoch, b, numbers, at(0)).remove(0);
+            let Recipe::ReplayPage(page) = page.recipe.get() else {
+                panic!("a page");
+            };
+            command(Recipe::ReplayPage(ReplayPage {
+                limit: 1,
+                ..page.clone()
+            }))
+        };
+        let ends = |twin: &Twin, sequence| {
+            command(Recipe::UpdateSubscriptions(UpdateSubscriptions {
+                operation: operation_id(epoch, sequence),
+                session: b,
+                session_revision: Revision::new(1),
+                route_revision: twin.state().route_revision,
+                changes: BoundedVec::from_slice(
+                    &[GrantedSubscriptionChange {
+                        topic: SharedBytes::copy_from(filter, 256).expect("fits"),
+                        granted: None,
+                        options: SubscriptionOptions::DEFAULT,
+                    }],
+                    1,
+                )
+                .expect("fits"),
+            }))
+        };
+        let group = [value(&twin, 5, topics[0], b"new"), page(&twin, 6)];
+        assert_eq!(committed_now(&twin.compare(&group)), [true; 2]);
+        let mut twin = twin.reopen();
+        let group = [page(&twin, 7), value(&twin, 8, topics[2], b"")];
+        assert_eq!(committed_now(&twin.compare(&group)), [true; 2]);
+        let mut twin = twin.reopen();
+        let given = |twin: &mut Twin| super::retained::waiting(twin, b);
+        let served = |count| -> Vec<_> {
+            let topics = topics[..count].iter();
+            topics
+                .map(|topic| (topic.to_vec(), b"first".to_vec()))
+                .collect()
+        };
+        assert_eq!(given(&mut twin), served(2));
+        let group = [ends(&twin, 9), page(&twin, 10)];
+        assert_eq!(committed_now(&twin.compare(&group)), [true, false]);
+        let mut twin = twin.reopen();
+        assert!(twin.state().replay_streams.is_empty());
+        assert_eq!(given(&mut twin), served(2));
+    });
+}
+
 pub(super) fn lifecycle<S>(world: &World<S>, sequence: u64, replace: bool) -> Command {
     let guard = SessionGuard {
         session: world.b,

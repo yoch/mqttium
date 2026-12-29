@@ -154,6 +154,14 @@ impl StoreBackend {
         }
     }
 
+    /// `VolatileStore::values_given_up`.
+    fn values_given_up(&self) -> u64 {
+        match self {
+            Self::Log(s) => s.store().values_given_up(),
+            Self::Volatile { handle, .. } => handle.values_given_up(),
+        }
+    }
+
     #[cfg(feature = "bench-stats")]
     fn log_wal_len(&self) -> Option<u64> {
         match self {
@@ -746,6 +754,11 @@ pub(crate) const GROUP: usize = if QUEUE < mqttiumd_store_volatile::LOG_MAX_GROU
     mqttiumd_store_volatile::LOG_MAX_GROUP
 };
 
+/// The pages of replays that one commit takes at most. Each stores 64 copies:
+/// the acknowledgements of the messages in the same group do not wait for those
+/// of a crowd that subscribes at once.
+const REPLAY_PAGES: usize = 4;
+
 /// The longest that the pages of stored messages take between two commits,
 /// beyond the first one, however long the last commit took: a slow one, with its
 /// checkpoint, does not make the next wait as long again.
@@ -860,7 +873,6 @@ impl CommandKind {
                     Self::RetainedQos0
                 }
             },
-            Recipe::TimedReplaySubscriptions(_) => Self::Subscriptions,
             Recipe::PreparePubrel(_) => Self::DeliveryPubrelReady,
             Recipe::ExpireDelivery(_) => Self::MessageExpire,
             Recipe::RetainedPublication(_)
@@ -869,7 +881,7 @@ impl CommandKind {
             | Recipe::MultiClaimedPublication(_)
             | Recipe::WideAdmit(_) => Self::Admission,
             Recipe::RetainedQos0(_) | Recipe::WideRetainedQos0(_) => Self::RetainedQos0,
-            Recipe::ReplaySubscriptions(_) | Recipe::ReplayPage(_) => Self::Subscriptions,
+            Recipe::ReplayPage(_) => Self::Subscriptions,
             Recipe::ReleaseInbound(_) => Self::Release,
             Recipe::ChangeSubscriptions(_) => Self::Subscriptions,
             Recipe::ClaimDelivery(_) => Self::Claim,
@@ -1466,18 +1478,6 @@ pub struct Writer {
 
 #[cfg(test)]
 thread_local! {
-    /// What a SUBSCRIBE serves itself of its retained replay in the SQLite
-    /// stores opened by the writers this thread makes.
-    pub(crate) static INLINE_REPLAYS: std::cell::Cell<mqttiumd_contract::replay_page::InlineBounds> =
-        const {
-            std::cell::Cell::new(
-                mqttiumd_contract::replay_page::InlineBounds::UNTIL_THE_CORE_ASKS_FOR_PAGES,
-            )
-        };
-}
-
-#[cfg(test)]
-thread_local! {
     /// The per-session queued counts the coordinator of this thread asked
     /// the store for (`StoreHandle::exec_queued_counts`).
     pub(crate) static QUEUED_COUNTS_REQUESTS: std::cell::Cell<u32> =
@@ -1756,8 +1756,6 @@ impl Writer {
                 log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
                 clock_start: ClockStart::DEFAULT,
                 limits: limits(STORED_BYTES).into(),
-                #[cfg(test)]
-                inline_replays: INLINE_REPLAYS.get(),
             },
         ))
     }
@@ -1827,9 +1825,6 @@ pub(crate) struct WriterStart {
     limits: RunLimits,
     /// What the start does about the civil clock of the machine.
     clock_start: ClockStart,
-    /// `INLINE_REPLAYS`.
-    #[cfg(test)]
-    inline_replays: mqttiumd_contract::replay_page::InlineBounds,
 }
 
 impl WriterStart {
@@ -1893,8 +1888,6 @@ impl WriterStart {
             log_checkpoint_bytes,
             limits,
             clock_start,
-            #[cfg(test)]
-            inline_replays,
         } = self;
         let opened = bootstrap_bound(
             &opening,
@@ -1925,10 +1918,6 @@ impl WriterStart {
             && let StoreBackend::Log(log) = &mut store
         {
             log.set_checkpoint_bytes(log_checkpoint_bytes);
-        }
-        #[cfg(test)]
-        if let StoreBackend::Log(log) = &mut store {
-            log.set_inline_replays(inline_replays);
         }
         #[cfg(feature = "test-hooks")]
         log_test_controls(&mut store, &hooks);
@@ -1961,6 +1950,7 @@ impl WriterStart {
             state: BusinessState::default(),
             members: Vec::with_capacity(group),
             deferred_reads: VecDeque::new(),
+            replay_pages: VecDeque::new(),
             pages_time: Duration::ZERO,
             rx_buf: VecDeque::new(),
             cancel_announced: false,
@@ -2118,6 +2108,9 @@ pub(crate) struct WriterLoop {
     /// The pages asked for and not read yet, in order. The core has one page
     /// at most on its way for each session (`permits::Pool::Page`).
     deferred_reads: VecDeque<(EffectId, Effect)>,
+    /// The pages of replays beyond those a group takes, in order. They come
+    /// first in the next groups, and before a request that no group takes.
+    replay_pages: VecDeque<Member>,
     /// How long the pages may take between two commits: as long as the last
     /// commit, `PAGES_MOST` at most.
     pages_time: Duration,
@@ -2215,6 +2208,7 @@ impl WriterLoop {
             state,
             members,
             deferred_reads,
+            replay_pages,
             pages_time,
             rx_buf,
             ending,
@@ -2489,7 +2483,12 @@ impl WriterLoop {
                         coord_closed = true;
                     }
                 }
-                while members.len() < room && deferred_reads.len() < QUEUE {
+                members.extend(replay_pages.drain(..replay_pages.len().min(REPLAY_PAGES)));
+                let mut pages = members.len();
+                while members.len() < room
+                    && deferred_reads.len() < QUEUE
+                    && replay_pages.len() < QUEUE
+                {
                     let Some(request) = rx_buf.pop_front() else {
                         let (taken, disconnected) =
                             lane.rx.drain_into_deque(rx_buf, room - members.len());
@@ -2507,12 +2506,24 @@ impl WriterLoop {
                         rx_buf.push_front(request);
                         break;
                     }
+                    if !(replay_pages.is_empty() || is_grouped(&request)) {
+                        rx_buf.push_front(request);
+                        break;
+                    }
                     match request {
                         Request::Effect(effect) => match effect.into_parts() {
                             (effect, Effect::Persist { command })
                                 if group > 1 && !command.recipe.get().is_wide() =>
                             {
-                                members.push(Member { effect, command });
+                                let member = Member { effect, command };
+                                if !matches!(member.command.recipe.get(), Recipe::ReplayPage(_)) {
+                                    members.push(member);
+                                } else if pages < REPLAY_PAGES {
+                                    pages += 1;
+                                    members.push(member);
+                                } else {
+                                    replay_pages.push_back(member);
+                                }
                             }
                             (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
                                 deferred_reads.push_back((effect, work));
@@ -2665,7 +2676,7 @@ impl WriterLoop {
                     Progress::until(Arc::clone(cancel))
                 })
                 .into_iter()
-                .chain(state.refusals.due())
+                .chain(state.refusals.due(store))
                 .min()
                 .map(|due| due.saturating_duration_since(crate::mono::now()));
             bound = match (bound, owed) {
@@ -2702,6 +2713,14 @@ fn joins_a_group(effect: &Effect) -> bool {
 fn is_wide_request(request: &Request) -> bool {
     matches!(request, Request::Effect(effect)
         if matches!(effect.effect(), Effect::Persist { command } if command.recipe.get().is_wide()))
+}
+
+/// Whether a group takes `request`, or the reads behind it.
+fn is_grouped(request: &Request) -> bool {
+    matches!(request, Request::Effect(effect) if match effect.effect() {
+        Effect::Persist { command } => !command.recipe.get().is_wide(),
+        effect => matches!(effect, Effect::LoadWork { .. }),
+    })
 }
 
 /// Single-threaded synchronous store engine for `--storage-mode volatile`
@@ -2993,7 +3012,7 @@ impl DirectWriter {
 
     /// The first instant at which `on_timer` has something to do.
     pub(crate) fn timer_due(&self) -> Option<Instant> {
-        let looks = self.state.refusals.due();
+        let looks = self.state.refusals.due(&self.store);
         self.store.snapshot_due().into_iter().chain(looks).min()
     }
 
@@ -3302,7 +3321,7 @@ impl StoreHandle<'_> {
     #[cfg(test)]
     pub(crate) fn refusals_due(&self) -> Option<Instant> {
         match self {
-            Self::Direct(direct) => direct.state.refusals.due(),
+            Self::Direct(direct) => direct.state.refusals.due(&direct.store),
             Self::Threaded(_) => None,
         }
     }
@@ -3502,9 +3521,7 @@ fn publication_targets(recipe: &Recipe) -> &[Target] {
 /// no target, or claims for all of them, needs no clone of its recipe after the
 /// store took it.
 fn has_targets(recipe: &Recipe) -> bool {
-    recipe.wide().is_some()
-        || recipe.claims().len() < publication_targets(recipe).len()
-        || recipe.replay_subscriptions().is_some()
+    recipe.wide().is_some() || recipe.claims().len() < publication_targets(recipe).len()
 }
 
 /// The sessions a committed command may have given work to.
@@ -3512,10 +3529,6 @@ fn has_targets(recipe: &Recipe) -> bool {
 fn push_targets_of(recipe: &Recipe, out: &mut Vec<SessionId>) {
     if let Some(wide) = recipe.wide() {
         out.extend(wide.message().targets.iter().map(|target| target.session));
-        return;
-    }
-    if let Some(a) = recipe.replay_subscriptions() {
-        out.push(a.update.session);
         return;
     }
     // The claims are in the order of the targets.
@@ -4032,7 +4045,7 @@ fn store_fault_label_plain(recipe: &Recipe) -> &'static str {
             SessionAction::Expire { .. } => "expire",
             SessionAction::Close { .. } => "close",
         },
-        Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => "subscribe-replay",
+        Recipe::ReplayPage(_) => "replay-page",
         Recipe::ChangeSubscriptions(_) | Recipe::UpdateSubscriptions(_) => "subscriptions",
         Recipe::PreparePubrel(_) => "pubrel-ready",
         Recipe::ExpireDelivery(_) => "message-expire",
@@ -6111,12 +6124,12 @@ fn recipe_identity_highwater(recipe: &Recipe) -> Result<(u64, u64), Failure> {
             a.payload.id.sequence().get(),
         ));
     }
-    if let Some(a) = recipe.replay_subscriptions() {
+    if let Recipe::ReplayPage(page) = recipe {
         return Ok((
-            a.first_publication
+            page.first_publication
                 .sequence()
                 .get()
-                .checked_add(mqttiumd_contract::retained::MAX_REPLAYS as u64 - 1)
+                .checked_add(u64::from(page.limit.max(1)) - 1)
                 .ok_or_else(|| Failure::plain("receipt_replay_exhausted"))?,
             0,
         ));
@@ -7117,7 +7130,7 @@ mod tests {
             assert_eq!(refused.code, "store_format_unsupported");
             let names = [
                 ("format", format!("schema {version}")),
-                ("reads", "schema 22 or 23".to_owned()),
+                ("reads", "schema 24 or 25".to_owned()),
             ];
             assert_eq!(refused.names, names);
             assert_eq!(std::fs::read(&path).unwrap(), file, "schema {version}");
@@ -7901,39 +7914,31 @@ mod tests {
 
     #[cfg(feature = "test-hooks")]
     #[test]
-    fn retired_probe_respects_the_entire_reserved_replay_range() {
+    fn retired_probe_respects_all_the_identities_a_page_reserves() {
         use mqttiumd_contract::ids::{
             LogicalOwnerId, OperationSeq, PublicationId, PublicationSeq, RunEpoch,
         };
-        let recipe =
-            Recipe::ReplaySubscriptions(mqttiumd_contract::retained::ReplaySubscriptions {
-                update: mqttiumd_contract::command::UpdateSubscriptions {
-                    operation: OperationId::new(
-                        StoreIncarnation::new(1),
-                        RunEpoch::new(2),
-                        LogicalOwnerId::new(0),
-                        OperationSeq::new(3),
-                    ),
-                    session: SessionId::new(1),
-                    session_revision: Revision::new(1),
-                    route_revision: Revision::new(1),
-                    changes: mqttiumd_contract::capacity::BoundedVec::with_capacity(0).unwrap(),
-                },
-                first_publication: PublicationId::new(
-                    StoreIncarnation::new(1),
-                    RunEpoch::new(2),
-                    LogicalOwnerId::new(0),
-                    PublicationSeq::new(1000),
-                ),
-            });
-        assert_eq!(
-            recipe_identity_highwater(&recipe).unwrap(),
-            (
-                1000 + mqttiumd_contract::retained::MAX_REPLAYS as u64 - 1,
-                0
+        let recipe = Recipe::ReplayPage(mqttiumd_contract::replay_page::ReplayPage {
+            operation: OperationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(2),
+                LogicalOwnerId::new(0),
+                OperationSeq::new(3),
             ),
-            "retired_probe_reused_reserved_replay_identity"
-        );
+            session: SessionId::new(1),
+            session_revision: Revision::new(1),
+            cutoff: Revision::new(1),
+            change: 0,
+            first_publication: PublicationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(2),
+                LogicalOwnerId::new(0),
+                PublicationSeq::new(1000),
+            ),
+            limit: 64,
+            observed: MessageTime { logical: 1 },
+        });
+        assert_eq!(recipe_identity_highwater(&recipe).unwrap(), (1063, 0));
     }
 
     #[test]

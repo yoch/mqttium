@@ -322,8 +322,9 @@ fn the_read_of_a_will_waits_for_one_change_of_the_line() {
             gate.free();
             until(runtime, |r| r.owner.will_status().reading);
             let gone = LINE - left(runtime);
+            // One beside the end of the session, and the two that may go before.
             assert!(
-                gone <= 2,
+                gone <= 3,
                 "{gone} changes went before the read, {longer:?} more a commit"
             );
             let (again, mut client) = peer(runtime);

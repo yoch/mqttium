@@ -418,6 +418,48 @@ fn a_command_waits_for_one_page_however_many_were_asked_for_before_it() {
     }
 }
 
+/// Many clients read retained messages at once. A commit takes a few of their
+/// pages, and the commands asked for behind the others are in it. The pages
+/// left keep their order, and a stop waits for them.
+#[test]
+fn a_commit_takes_a_few_pages_of_retained_messages() {
+    let dir = directory("replay-pages");
+    let (writer, mut writer_loop, boot) = booted(&dir);
+    let send = |request| assert!(writer.sender.try_send(request).is_ok());
+    let replay = |seq| {
+        let operation = operation(&boot, 0, seq);
+        persist(
+            Recipe::ReplayPage(ReplayPage {
+                operation,
+                session: SessionId::new(1),
+                session_revision: Revision::new(1),
+                cutoff: Revision::new(1),
+                change: 0,
+                first_publication: PublicationId::new(
+                    operation.incarnation(),
+                    operation.epoch(),
+                    operation.owner(),
+                    PublicationSeq::new(64 * seq),
+                ),
+                limit: PAGE_SIZE,
+                observed: MessageTime { logical: 0 },
+            }),
+            None,
+        )
+    };
+    (1..=10).for_each(|seq| send(replay(seq)));
+    (11..=12).for_each(|seq| send(persist(session_open(operation(&boot, 0, seq)), None)));
+    send(Request::Stop);
+    while !matches!(writer_loop.turn(), WriterTurn::Exit(Ok(()))) {}
+    let mut answered = Vec::new();
+    while let Ok(Response::Store { operation, .. }) = writer.receiver.try_recv() {
+        answered.push(operation.sequence().get());
+    }
+    assert_eq!(answered, [1, 2, 3, 4, 11, 12, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(groups(&dir), [6, 4, 2]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A message to many receivers has a commit of its own. It waits for one page,
 /// as the others do, and so does what comes behind it.
 #[test]
@@ -679,6 +721,7 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
 use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
 use mqttiumd_contract::session::{SessionChange, SessionGuard, SessionLifecycle};
 use mqttiumd_contract::wide::{
     MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideTarget, WideTargets, WideWill,

@@ -37,9 +37,8 @@ impl Capacities {
     pub const MOST_STORED_MESSAGES: u32 = InventoryRows::FORMAT.obligations as u32;
     /// The most Wills.
     pub const MOST_WILLS: u32 = InventoryRows::FORMAT.wills as u32;
-    /// The most retained messages: a SUBSCRIBE reserves the identities of the
-    /// copies of as many (`MAX_REPLAYS`).
-    pub const MOST_RETAINED_MESSAGES: u32 = mqttiumd_contract::retained::MAX_RETAINED_TOPICS as u32;
+    /// The most retained messages.
+    pub const MOST_RETAINED_MESSAGES: u32 = 1_000_000;
     /// The most receivers of a message: those one command names.
     pub const MOST_RECEIVERS: u32 = mqttiumd_contract::wide::FORMAT_MAX_TARGETS as u32;
 
@@ -48,8 +47,10 @@ impl Capacities {
         exchanges: crate::settings::DEFAULT_INFLIGHT,
         subscriptions: SUBSCRIPTIONS_PER_SESSION * 4_096,
         subscriptions_per_client: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32,
-        stored_messages: 65_536,
-        retained_messages: mqttiumd_contract::retained::MAX_RETAINED_TOPICS as u32,
+        // Room for as many retained messages, for the Wills, and for 57,500
+        // messages still to deliver.
+        stored_messages: 180_000,
+        retained_messages: 100_000,
         wills: 4_096,
         receivers: 4_096,
     };
@@ -467,7 +468,7 @@ mod tests {
              mqttiumd_max_subscriptions 500000 (5 per client), \
              mqttiumd_max_subscriptions_per_client 16384, \
              mqttiumd_max_stored_messages 1000000 (10 per client), \
-             mqttiumd_max_retained_messages 4096, \
+             mqttiumd_max_retained_messages 100000, \
              mqttiumd_max_wills 100000 (1 per client), \
              mqttiumd_max_receivers 100000 (1 per client)"
         );

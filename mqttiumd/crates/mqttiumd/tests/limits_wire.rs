@@ -36,6 +36,10 @@ const SESSIONS: usize = 4_096;
 const REFERENCES: usize = 65_536;
 const RECEIPT_SLOTS: usize = 65_536;
 const RETAINED_TOPICS: usize = 4_096;
+/// The two limits above, for the tests that fill the store: by default it takes
+/// 180,000 messages, 100,000 of them retained.
+const SMALL_STORE: &str =
+    "mqttiumd_max_stored_messages 65536\nmqttiumd_max_retained_messages 4096\n";
 /// The limit of receivers that the tests of it write; left out, it is the
 /// number of sessions.
 const TARGETS: usize = 1_024;
@@ -105,7 +109,7 @@ impl Broker {
     /// A broker whose messages have `TARGETS` receivers at most.
     fn with_few_receivers() -> Self {
         Self::configured(
-            &format!("mqttiumd_max_receivers {TARGETS}\n"),
+            &format!("mqttiumd_max_receivers {TARGETS}\n{SMALL_STORE}"),
             &["--max-connections", &CONNECTIONS.to_string()],
         )
     }
@@ -908,7 +912,7 @@ fn the_announced_limits_are_the_production_constants() {
     };
     expect("max_sessions", SESSIONS);
     expect("receipt_slots", RECEIPT_SLOTS);
-    expect("retained_topics", RETAINED_TOPICS);
+    expect("retained_topics", 100_000);
     expect("max_targets", SESSIONS);
     expect("output_slots", OUTPUT_SLOTS);
     expect("max_connections", CONNECTIONS);
@@ -1957,7 +1961,7 @@ fn a_small_limit_of_receivers() {
 /// publication is then admitted and served to all three.
 #[test]
 fn references_at_their_limit() {
-    let broker = Broker::start(&[]);
+    let broker = Broker::configured(SMALL_STORE, &[]);
     let addr = broker.addr;
     let start = Instant::now();
     // 1,023 held sessions on `held/most`; session 0 also on `held/one`.
@@ -2321,7 +2325,7 @@ fn every_expired_retained_slot_comes_back() {
 }
 
 fn retained_under_message_expiry(every_slot: bool) {
-    let broker = Broker::start(&[]);
+    let broker = Broker::configured(SMALL_STORE, &[]);
     let addr = broker.addr;
     let (mut source, _) = Client::session(addr, "retained-source", true, 0);
     let turn = fill_turn();

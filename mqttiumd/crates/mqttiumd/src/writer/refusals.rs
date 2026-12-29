@@ -1,7 +1,8 @@
 //! The journal of a store that refuses messages because one of its limits has
 //! no room for them (`stored_messages_refused`): a record when a limit begins
 //! to refuse, and one when it has room again. What it refused in between is
-//! counted, and never written message by message.
+//! counted, and never written message by message. And that of the former values
+//! that left while a new subscriber was still to read them (`replay_overtaken`).
 
 use super::StoreBackend;
 use crate::events::Events;
@@ -150,7 +151,43 @@ struct Refusing {
 
 /// The limits of the store that refuse messages.
 #[derive(Debug, Default)]
-pub(super) struct Refusals(Vec<Refusing>);
+pub(super) struct Refusals(Vec<Refusing>, Overtaken);
+
+/// What the journal says of the values given up
+/// (`VolatileStore::values_given_up`): the first ones at once, then those of
+/// each half minute together.
+#[derive(Debug, Default)]
+struct Overtaken {
+    /// How many it has told.
+    told: u64,
+    /// When it may tell the next ones, once it has told some.
+    next: Option<Instant>,
+}
+
+impl Overtaken {
+    /// Of these `total` values, those to tell `now`.
+    fn to_tell(&mut self, total: u64, now: Instant) -> Option<u64> {
+        if total == self.told || self.next.is_some_and(|next| now < next) {
+            return None;
+        }
+        let values = total - self.told;
+        (self.told, self.next) = (total, Some(now + QUIET));
+        Some(values)
+    }
+
+    fn look(&mut self, store: &StoreBackend, events: &Events, cancel: &AtomicBool, now: Instant) {
+        let total = store.values_given_up();
+        if let Some(values) = self.to_tell(total, now) {
+            let details = json!({"values": values.to_string(), "total": total.to_string()});
+            emit("replay_overtaken", details, events, cancel);
+        }
+    }
+
+    /// When it tells those that it has not, of these `total` values.
+    fn due(&self, total: u64) -> Option<Instant> {
+        (total != self.told).then(|| self.next.unwrap_or_else(crate::mono::now))
+    }
+}
 
 impl Refusals {
     /// Counts what `applied` refused for want of room of what the command
@@ -221,8 +258,13 @@ impl Refusals {
         record(details, events, cancel);
     }
 
-    /// When a limit is to be looked at.
-    pub(super) fn due(&self) -> Option<Instant> {
+    /// When a limit is to be looked at, or values given up are to be told.
+    pub(super) fn due(&self, store: &StoreBackend) -> Option<Instant> {
+        let overtaken = self.1.due(store.values_given_up());
+        self.limits_due().into_iter().chain(overtaken).min()
+    }
+
+    fn limits_due(&self) -> Option<Instant> {
         self.0.iter().map(|refusing| refusing.look_at).min()
     }
 
@@ -236,7 +278,8 @@ impl Refusals {
         cancel: &AtomicBool,
         now: Instant,
     ) {
-        if self.due().is_some_and(|due| due <= now) {
+        self.1.look(store, events, cancel, now);
+        if self.limits_due().is_some_and(|due| due <= now) {
             self.look_at_each(store, events, cancel, now);
         }
     }
@@ -279,10 +322,11 @@ impl Refusals {
 }
 
 fn record(details: serde_json::Value, events: &Events, cancel: &AtomicBool) {
-    if events
-        .emit("stored_messages_refused", json!({ "details": details }))
-        .is_err()
-    {
+    emit("stored_messages_refused", details, events, cancel);
+}
+
+fn emit(kind: &str, details: serde_json::Value, events: &Events, cancel: &AtomicBool) {
+    if events.emit(kind, json!({ "details": details })).is_err() {
         cancel.store(true, Ordering::Relaxed);
     }
 }
@@ -509,6 +553,32 @@ mod tests {
             drop(store);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The first values given up are told at once, and no more than one record
+    /// each half minute tells the others, the last of them included.
+    #[test]
+    fn the_values_given_up_are_told_together() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut overtaken = Overtaken::default();
+        assert_eq!(
+            (overtaken.due(0), overtaken.to_tell(0, start)),
+            (None, None)
+        );
+        assert!(overtaken.due(3).is_some_and(|due| due >= start), "at once");
+        assert_eq!(overtaken.to_tell(3, start), Some(3));
+        assert_eq!(overtaken.due(3), None, "nothing more to tell");
+        assert_eq!(overtaken.to_tell(3, at(10)), None);
+        for (total, seconds) in [(4, 11), (9, 29)] {
+            assert_eq!(overtaken.due(total), Some(at(30)));
+            assert_eq!(overtaken.to_tell(total, at(seconds)), None);
+        }
+        assert_eq!(
+            (overtaken.to_tell(9, at(30)), overtaken.due(9)),
+            (Some(6), None)
+        );
+        assert_eq!(overtaken.to_tell(10, at(90)), Some(1), "at once again");
     }
 
     /// The message of a Will is one, with claims in its commit or without.

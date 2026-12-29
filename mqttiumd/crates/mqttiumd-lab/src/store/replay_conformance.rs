@@ -639,6 +639,34 @@ pub fn a_replay_gives_what_was_retained_at_its_subscribe<S: DurableStore>(
     assert_eq!((state.publications.len(), state.payloads.len()), (2, 2));
 }
 
+/// A replay gives its copies at the QoS that its SUBSCRIBE was granted, though
+/// the client has subscribed again at another one before the end.
+pub fn a_replay_keeps_the_grant_of_its_subscribe<S: DurableStore>(make: Make<'_, S>) {
+    let mut r = Replays::new(make, roomy());
+    let b = r.w.b;
+    for topic in [b"a/1", b"a/2", b"a/3"] {
+        let seq = r.next();
+        let command = admitted(&r.w, seq, topic, b"value", Qos::AtLeastOnce, &[]);
+        commit(&mut r.w.store, &command);
+    }
+    let grants = [Qos::AtLeastOnce, Qos::AtMostOnce];
+    let mut replays = Vec::new();
+    for qos in grants {
+        let cutoff = r.subscribe(b, &[(b"a/#", qos, 0)]);
+        replays.push((cutoff.expect("pages"), 0));
+        let page = r.page(b, replays[0], 1);
+        assert!(r.serve(&page).is_ok_and(|page| page.served == 1));
+    }
+    for replay in replays {
+        let page = r.page(b, replay, PAGE_SIZE);
+        assert!(r.serve(&page).is_ok_and(|page| page.exhausted));
+    }
+    let work = r.work(b);
+    let items = work.iter().flat_map(|page| page.items.as_slice());
+    let given: Vec<_> = items.map(|item| item.qos).collect();
+    assert_eq!(given, [[grants[0]; 3], [grants[1]; 3]].concat());
+}
+
 /// A value that has expired is not kept, and one that expires while it is kept
 /// is not served.
 pub fn a_replay_gives_nothing_that_has_expired<S: DurableStore>(make: Make<'_, S>) {

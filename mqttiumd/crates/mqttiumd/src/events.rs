@@ -179,6 +179,7 @@ const OPS_KINDS: &[&str] = &[
     "ready",
     "receipt_policy",
     "receipt_window_pressure",
+    "replay_overtaken",
     "restart_required",
     "save_without_effect",
     "session_changed",

@@ -107,6 +107,8 @@ enum TestWriter {
     LogGated(Arc<TurnGate>),
     /// The same for the durable store.
     DurableGated(Arc<TurnGate>),
+    /// The durable store with room for so many retained messages.
+    Retains(u32),
 }
 
 /// The turns of a writer whose loop a test runs: free until the test
@@ -394,6 +396,25 @@ fn with_runtime_at(
             gate,
             crate::writer::StorageMode::Durable,
         ),
+        TestWriter::Retains(retained_messages) => {
+            let capacities = Capacities {
+                retained_messages,
+                ..Capacities::DEFAULT
+            };
+            Writer::spawn_with_access(
+                path,
+                events.clone(),
+                hooks.clone(),
+                cancel.clone(),
+                None,
+                false,
+                crate::writer::StorageMode::Durable,
+                None,
+                mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
+                crate::writer::run_limits(crate::writer::STORED_BYTES, &capacities).into(),
+                crate::session_time::ClockStart::DEFAULT,
+            )
+        }
     };
     let mut writer = writer.unwrap();
     let boot = wait_for_boot(&writer);
@@ -1653,21 +1674,19 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
             runtime
                 .packet(sub, 0x82, vec![0, 1, 0, 0, 1, b'+', 0])
                 .unwrap();
-            // The SUBSCRIBE first, then each page of retained replays: its
-            // read, then its consumes, all submitted before the grant.
+            // The SUBSCRIBE and the page of its replay, then each page of work:
+            // its read, then its consumes, all submitted before the grant.
             let committed = || gate.consume_groups.lock().unwrap().iter().sum::<usize>();
             let mut grants = 0;
             while committed() < QOS0_CONSUMED_WINDOW {
                 let page = (QOS0_CONSUMED_WINDOW - committed()).min(WORK_PAGE_LIMIT as usize);
-                let first = grants == 0;
+                let alone = committed() == 0;
                 until(runtime, |r| {
+                    let commands = r.inflight.len();
                     r.owner.outbox_is_empty()
-                        && if first {
-                            r.inflight.len() == 1
-                        } else {
-                            r.inflight.len() == page
-                                || (r.inflight.is_empty() && !r.work_reads.is_empty())
-                        }
+                        && (commands == page
+                            || (commands == 1 && alone)
+                            || (commands == 0 && !r.work_reads.is_empty()))
                 });
                 gate.grant();
                 grants += 1;
@@ -1691,8 +1710,8 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
             });
             let frames_after = count_mlog_frames(&mlog);
             let added = frames_after - frames_before;
-            // One frame for the SUBSCRIBE, then one per page of replays:
-            // the core loads a session's work `WORK_PAGE_LIMIT` (8) rows at
+            // One frame for the SUBSCRIBE and one for the page of its replay,
+            // then one per page of work: the core loads a session's work `WORK_PAGE_LIMIT` (8) rows at
             // a time, the consumes of a page are all in flight at once
             // (the window, `QOS0_CONSUMED_WINDOW`, is 16), and one group
             // takes them all (a log group takes up to `LOG_MAX_GROUP`).
@@ -1703,7 +1722,7 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
                 [WORK_PAGE_LIMIT as usize; 2],
                 "the consumes of each page commit as one group"
             );
-            assert_eq!(added, 3, "one frame for the SUBSCRIBE and one per page");
+            assert_eq!(added, 4, "the SUBSCRIBE, its replay and two pages of work");
         },
     );
 }

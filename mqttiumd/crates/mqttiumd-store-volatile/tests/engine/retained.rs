@@ -17,7 +17,7 @@ fn many() -> Limits {
 }
 
 /// The message `sequence` on `topic`, at `qos` for `targets`, to retain.
-fn value(
+pub(super) fn value(
     twin: &Twin,
     routes: Revision,
     sequence: u64,

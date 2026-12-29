@@ -36,6 +36,16 @@ impl Broker {
 
     /// A broker with `extra` arguments after the usual ones.
     fn start_with(extra: &[&str]) -> Self {
+        Self::configured("", extra)
+    }
+
+    /// A broker that takes `TOPICS` retained topics.
+    fn with_few_retained_topics() -> Self {
+        Self::configured(&format!("mqttiumd_max_retained_messages {TOPICS}\n"), &[])
+    }
+
+    /// A broker whose configuration file holds `lines`, if there are any.
+    fn configured(lines: &str, extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-retained-wire-{}-{}",
             std::process::id(),
@@ -51,6 +61,11 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        if !lines.is_empty() {
+            let conf = dir.join("mosquitto.conf");
+            std::fs::write(&conf, format!("allow_anonymous true\n{lines}")).expect("written");
+            command.arg("-c").arg(conf);
+        }
         command.args(extra);
         let mut child = command
             .stdout(Stdio::piped())
@@ -751,10 +766,7 @@ fn a_legacy_suback_follows_the_order_of_the_filters() {
 
 #[test]
 fn a_puback_carries_a_puback_reason() {
-    // The volatile store: the facility fills the retained inventory with
-    // 4,096 admissions, minutes on the durable store; what a PUBACK carries
-    // does not depend on the store.
-    let broker = Broker::start_with(&["--storage-mode", "volatile"]);
+    let broker = Broker::with_few_retained_topics();
     let mut client = connected(&broker, V5, b"no-subscriber");
     let mut body = Vec::new();
     bytes_field(b"nobody/listens", &mut body);
@@ -799,14 +811,16 @@ fn a_puback_carries_a_puback_reason() {
 /// has refused.
 const OVERFLOW_ID: u16 = 0xfff0;
 
+/// The retained topics of `Broker::with_few_retained_topics`.
+const TOPICS: u16 = 64;
+
 /// Facility (d), a failure acknowledgement a client can provoke: fills the
-/// broker's retained inventory (`MAX_RETAINED_TOPICS`, 4,096 topics) with
-/// QoS 1 retained publications of `client` (MQTT 5, each acknowledged),
-/// then sends one more retained publication of a new topic at `qos` (1 or
-/// 2, identifier `OVERFLOW_ID`): returns the broker's answer to it, a
-/// refusing PUBACK or PUBREC (Quota exceeded).
+/// retained inventory of a broker that has `TOPICS` of them with QoS 1
+/// retained publications of `client` (MQTT 5, each acknowledged), then sends
+/// one more retained publication of a new topic at `qos` (1 or 2, identifier
+/// `OVERFLOW_ID`): returns the broker's answer to it, a refusing PUBACK or
+/// PUBREC (Quota exceeded).
 fn refused_by_full_retained_inventory(client: &mut Client, qos: u8) -> Read1 {
-    const TOPICS: u16 = 4_096;
     // Within the broker's Receive Maximum.
     const BATCH: u16 = 8;
     let retained = |id: u16, qos: u8, topic: &[u8]| {

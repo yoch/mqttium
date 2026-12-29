@@ -2773,7 +2773,6 @@ pub(super) fn run_inner_with(
                 "sqlite_schema": sqlite_schema,
                 "retained_available": true,
                 "retained_topics": capacities.retained_messages,
-                "max_replay_candidates": mqttiumd_contract::retained::MAX_REPLAYS,
                 "profile": profile,
             },
         });
