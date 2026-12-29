@@ -20,6 +20,7 @@
 #[path = "support/recorded.rs"]
 mod recorded;
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -2475,6 +2476,37 @@ fn retained_topics_at_their_limit_under_message_expiry() {
 /// the test reads further).
 fn drop_transport(client: Client) {
     let _ = client.writer.shutdown(std::net::Shutdown::Both);
+}
+
+/// Thousands of clients lost at once, each with a Will, do not stand before
+/// the one that watches them: what it is sent leaves while they are ended, so
+/// its queue has room for every Will, though they are QoS 0 for it and would be
+/// dropped.
+#[test]
+fn a_crowd_lost_at_once_has_all_its_wills_seen() {
+    const CROWD: usize = 3_000;
+    // In memory: no commit of a store spreads the ends out.
+    let broker = Broker::start(&["--storage-mode", "volatile"]);
+    let (mut watcher, _) = Client::session(broker.addr, "watcher", true, 0);
+    watcher.subscribe(1, &[("gone/#", 0)]);
+    let crowd = std::sync::Mutex::new(Vec::with_capacity(CROWD));
+    parallel(0..CROWD, MAKERS, |index| {
+        let name = format!("crowd-{index}");
+        let will = Will {
+            topic: format!("gone/{index}"),
+            payload: b"gone".to_vec(),
+            retain: false,
+        };
+        let mut client = Client::open(broker.addr, &name);
+        assert_eq!(
+            client.connect(&connect(&name, true, 0, Some(&will))),
+            (false, 0)
+        );
+        crowd.lock().unwrap().push(client);
+    });
+    drop(crowd);
+    let seen: BTreeSet<_> = (0..CROWD).map(|_| watcher.next_message().topic).collect();
+    assert_eq!(seen.len(), CROWD);
 }
 
 /// The session store full while a Will source is connected: a new

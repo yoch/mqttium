@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
 
+use super::ready_line::ReadyLine;
+
 // `Link::dirty`, which the Loom harnesses of `Link::notify` model.
 use crate::sync::AtomicU64 as SyncAtomicU64;
 use crate::wake::{Wake, publication_fence};
@@ -986,7 +988,7 @@ fn apply_message(
     poll: &Poll,
     slots: &mut Vec<Option<Entry>>,
     free: &mut Vec<usize>,
-    ready: &mut VecDeque<(usize, u64)>,
+    ready: &mut ReadyLine,
     next_gen: &mut u32,
     next_epoch: &mut u64,
 ) -> bool {
@@ -1097,8 +1099,8 @@ struct Loop {
     events: Events,
     slots: Vec<Option<Entry>>,
     free: Vec<usize>,
-    /// Ordinary ready tasks in FIFO order.
-    ready: VecDeque<(usize, u64)>,
+    /// Ordinary ready tasks.
+    ready: ReadyLine,
     /// Due-deadline tasks in earliest-first FIFO order, as `(slot, ticket)`
     /// (`Entry::due_ticket`); bounded ahead of `ready` by `DUE_SHARE` so
     /// successive due cohorts cannot starve ordinary work.
@@ -1158,7 +1160,7 @@ impl Loop {
     #[inline]
     fn runnable_slot<'a>(
         slots: &'a mut [Option<Entry>],
-        ready: &mut VecDeque<(usize, u64)>,
+        ready: &mut ReadyLine,
         packed: u64,
     ) -> Option<&'a mut Entry> {
         let generation = (packed >> 32) as u32;
@@ -1190,7 +1192,7 @@ impl Loop {
             events: Events::with_capacity(1024),
             slots: Vec::new(),
             free: Vec::new(),
-            ready: VecDeque::new(),
+            ready: ReadyLine::default(),
             due: VecDeque::new(),
             due_streak: 0,
             messages: Vec::with_capacity(64),
@@ -1205,7 +1207,7 @@ impl Loop {
         }
     }
 
-    fn prune_front(ready: &mut VecDeque<(usize, u64)>, slots: &mut [Option<Entry>]) {
+    fn prune_front(ready: &mut ReadyLine, slots: &mut [Option<Entry>]) {
         while let Some(&(slot, epoch)) = ready.front() {
             let live = slots
                 .get_mut(slot)
@@ -1278,7 +1280,7 @@ impl Loop {
                 next += 1;
             }
         }
-        for (slot, epoch) in &mut self.ready {
+        for (slot, epoch) in self.ready.iter_mut() {
             if let Some(Some(entry)) = slots.get(*slot) {
                 *epoch = entry.slot_epoch;
             }
@@ -1738,7 +1740,12 @@ impl Loop {
                 entry.run_needed = true;
                 if !entry.in_ready {
                     entry.in_ready = true;
-                    self.ready.push_back((slot, entry.slot_epoch));
+                    let task = (slot, entry.slot_epoch);
+                    if event.is_read_closed() || event.is_error() {
+                        self.ready.push_gone(task);
+                    } else {
+                        self.ready.push_back(task);
+                    }
                 }
             }
         }
@@ -2566,7 +2573,7 @@ mod tests {
         ));
         let mut slots: Vec<Option<Entry>> = Vec::new();
         let mut free: Vec<usize> = Vec::new();
-        let mut ready: VecDeque<(usize, u64)> = VecDeque::new();
+        let mut ready = ReadyLine::default();
         let mut next_gen: u32 = 1;
         let mut next_epoch: u64 = 1;
 
@@ -3497,14 +3504,12 @@ mod tests {
         name: &'static str,
         log: Arc<Mutex<Vec<&'static str>>>,
         script: VecDeque<Result<Turn, &'static str>>,
-        pipe: Option<(std::io::PipeReader, std::io::PipeWriter)>,
+        pipe: Option<std::io::PipeReader>,
     }
 
     impl Driven for Scripted {
         fn descriptor(&self) -> RawFd {
-            self.pipe
-                .as_ref()
-                .map_or(-1, |(reader, _)| reader.as_raw_fd())
+            self.pipe.as_ref().map_or(-1, |reader| reader.as_raw_fd())
         }
         fn turn(
             &mut self,
@@ -3523,6 +3528,8 @@ mod tests {
         shared: Arc<Shared>,
         lp: Loop,
         log: Arc<Mutex<Vec<&'static str>>>,
+        /// The other end of each pipe, in the order of `add`.
+        clients: Vec<std::io::PipeWriter>,
     }
 
     impl ScriptedLoop {
@@ -3536,13 +3543,14 @@ mod tests {
                 shared,
                 lp: Loop::new(poll),
                 log: Arc::new(Mutex::new(Vec::new())),
+                clients: Vec::new(),
             }
         }
 
         /// Sends the registration of a task; `script: None` is refused by
         /// the poll.
         fn add(
-            &self,
+            &mut self,
             name: &'static str,
             script: Option<Vec<Result<Turn, &'static str>>>,
         ) -> Arc<Link> {
@@ -3557,7 +3565,11 @@ mod tests {
                 gate: None,
                 ended: AtomicBool::new(false),
             });
-            let pipe = script.is_some().then(|| std::io::pipe().unwrap());
+            let pipe = script.is_some().then(|| {
+                let (reader, client) = std::io::pipe().unwrap();
+                self.clients.push(client);
+                reader
+            });
             self.shared.send(Message::Register(
                 Arc::clone(&link),
                 Box::new(Scripted {
@@ -3634,6 +3646,29 @@ mod tests {
             ["X", "D0", "D1", "X"],
             "the continuation of X kept the due place its ordinary turn had serviced"
         );
+    }
+
+    /// Clients that are gone do not stand before one that stays, though their
+    /// ends were reported first.
+    #[test]
+    fn a_crowd_of_clients_gone_keeps_no_other_waiting() {
+        let mut fx = ScriptedLoop::new();
+        for name in ["1", "2", "3", "4", "5"] {
+            fx.add(name, Some(Vec::new()));
+        }
+        let stays = fx.add("stays", Some(Vec::new()));
+        assert!(fx.lp.take(&fx.shared));
+        let _ = fx.lp.run_ready(None);
+        fx.runs();
+
+        fx.clients.drain(..5);
+        assert!(fx.lp.wait_with(&fx.shared, None, &|| false).is_some());
+        stays.notify();
+        assert!(fx.lp.take(&fx.shared));
+        let _ = fx.lp.run_ready(None);
+        let runs = fx.runs();
+        assert_eq!(runs.len(), 6, "{runs:?}");
+        assert!(runs[..2].contains(&"stays"), "{runs:?}");
     }
 
     /// When the loop's epoch counter is exhausted, a stale queue entry of a

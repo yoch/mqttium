@@ -55,6 +55,7 @@ mod live_tests;
 #[cfg(all(loom, test))]
 mod loom_tests;
 pub(crate) mod reactor;
+mod ready_line;
 mod room;
 #[cfg(all(loom, test))]
 mod room_loom_tests;
