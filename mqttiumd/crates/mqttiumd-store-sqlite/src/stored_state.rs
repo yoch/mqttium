@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-use mqttiumd_store_api::{DurableState, PayloadRecord, PayloadSize, ReadBudget, ReadError};
+use mqttiumd_store_api::{DurableState, Limits, PayloadRecord, PayloadSize, ReadBudget, ReadError};
 
 use crate::changes::{settle_commit, sync_fully};
 use crate::error::Fault;
@@ -233,6 +233,15 @@ pub fn inspect(path: &Path) -> Result<DurableState, ReadError> {
         Ok(state)
     };
     read().map_err(|fault| fault.read_error())
+}
+
+/// The limits of the last run on the store at `path`: they are always in its
+/// file, or in the write-ahead log that SQLite has beside it. The file is read
+/// as [`inspect`] reads it, without the lock of the writer; a commit cut by the
+/// end of a run is an error, which the next opening undoes.
+pub fn last_limits(path: &Path) -> Result<Limits, OpenError> {
+    let (conn, _) = version_of(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(read_meta(&conn)?.limits)
 }
 
 /// Every table of the file, decoded, as one `DurableState`. The caller

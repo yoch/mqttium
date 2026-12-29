@@ -53,7 +53,7 @@ pub use snapshot::{
     save_state_atomic, sync_parent_dir,
 };
 pub use stored_rows::StoredRows;
-pub use stored_state::{StoredState, inspect};
+pub use stored_state::{StoredState, inspect, last_limits};
 
 /// Has SQLite write its temporary files in the directory of `database`, for
 /// every connection of this process.
