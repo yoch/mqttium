@@ -200,8 +200,8 @@ This broker's own, before the file's lines:
   --max-connections N
   --max-queued-messages N            default 1000, as Mosquitto; 0: no bound
   --stored-messages-limit PERCENT%|SIZE
-                                     default 25% of the memory, or of the file
-                                     system of a durable store
+                                     default 19% of the memory; 25% of the file system
+                                     for a durable store
   --io-threads N                     0: one thread for the network and the
                                      broker, plain TCP,
                                      where it is the default; otherwise 2 to 4
