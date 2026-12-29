@@ -1,6 +1,6 @@
 //! Exclusive SQLite worker. A closed socket never cancels an accepted command.
 use crate::capacities::Capacities;
-use crate::events::{Events, UndecidedCause, operation};
+use crate::events::{CommandKind, Events, UndecidedCause, operation};
 use crate::service_manager::ServiceManager;
 use crate::session_time::{
     BrokerClock, CivilClock, ClockStart, SessionClock, SystemClock, start_reading,
@@ -817,98 +817,6 @@ pub const fn run_limits(stored_bytes: u64, capacities: &Capacities) -> Limits {
 pub const fn limits(stored_bytes: u64) -> Limits {
     run_limits(stored_bytes, &Capacities::DEFAULT)
 }
-/// The kind of a command, as the event records name it: a finite set.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum CommandKind {
-    WillAdmission,
-    SessionOpen,
-    WillEnd,
-    SessionDetach,
-    SessionExpire,
-    SessionClose,
-    Admission,
-    RetainedQos0,
-    Subscriptions,
-    DeliveryPubrelReady,
-    MessageExpire,
-    Release,
-    Claim,
-    Finish,
-    Consume,
-    /// A `ResolveAndFence` of an operation, which carries no recipe.
-    Resolve,
-}
-
-impl CommandKind {
-    /// The kind of `recipe`.
-    #[must_use]
-    pub fn of(recipe: &Recipe) -> Self {
-        match recipe {
-            Recipe::AnnotatedPublication(_)
-            | Recipe::WithClaims(_)
-            | Recipe::WithIdentifiers(_) => Self::of(recipe.inner_publication()),
-            Recipe::WillPublication(_) | Recipe::WideWill(_) => Self::WillAdmission,
-            Recipe::SessionLifecycle(change) => match change.action {
-                SessionAction::Open { .. }
-                | SessionAction::OpenAt { .. }
-                | SessionAction::OpenWillAt { .. } => Self::SessionOpen,
-                SessionAction::EndWill { .. } => Self::WillEnd,
-                SessionAction::Detach { .. } => Self::SessionDetach,
-                SessionAction::Expire { .. } => Self::SessionExpire,
-                SessionAction::Close { .. } => Self::SessionClose,
-            },
-            Recipe::ExpiringPublication(value) => match value.admission {
-                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_)
-                | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(_) => {
-                    Self::Admission
-                }
-                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_)
-                | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(_) => {
-                    Self::RetainedQos0
-                }
-            },
-            Recipe::PreparePubrel(_) => Self::DeliveryPubrelReady,
-            Recipe::ExpireDelivery(_) => Self::MessageExpire,
-            Recipe::RetainedPublication(_)
-            | Recipe::AdmitPublication(_)
-            | Recipe::ClaimedPublication(_)
-            | Recipe::MultiClaimedPublication(_)
-            | Recipe::WideAdmit(_) => Self::Admission,
-            Recipe::RetainedQos0(_) | Recipe::WideRetainedQos0(_) => Self::RetainedQos0,
-            Recipe::ReplayPage(_) => Self::Subscriptions,
-            Recipe::ReleaseInbound(_) => Self::Release,
-            Recipe::ChangeSubscriptions(_) => Self::Subscriptions,
-            Recipe::ClaimDelivery(_) => Self::Claim,
-            Recipe::FinishDelivery(_) => Self::Finish,
-            Recipe::ConsumeDelivery(_) => Self::Consume,
-            Recipe::UpdateSubscriptions(_) => Self::Subscriptions,
-        }
-    }
-
-    /// The name the event records give the kind.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::WillAdmission => "WillAdmission",
-            Self::SessionOpen => "SessionOpen",
-            Self::WillEnd => "WillEnd",
-            Self::SessionDetach => "SessionDetach",
-            Self::SessionExpire => "SessionExpire",
-            Self::SessionClose => "SessionClose",
-            Self::Admission => "Admission",
-            Self::RetainedQos0 => "RetainedQoS0",
-            Self::Subscriptions => "Subscriptions",
-            Self::DeliveryPubrelReady => "DeliveryPubrelReady",
-            Self::MessageExpire => "MessageExpire",
-            Self::Release => "Release",
-            Self::Claim => "Claim",
-            Self::Finish => "Finish",
-            Self::Consume => "Consume",
-            Self::Resolve => "Resolve",
-        }
-    }
-}
-
 pub fn recipe_kind(recipe: &Recipe) -> &'static str {
     CommandKind::of(recipe).name()
 }
@@ -4822,6 +4730,10 @@ fn control_answer_for_test(reply: &ControlResponse) -> Option<EffectId> {
 /// takes these paths.
 #[cfg(feature = "model-trace")]
 const GROUP_COMMIT: &str = "group-commit";
+/// The family of the records of a policy reload (MPolicyReload): the
+/// coordinator's are in `runtime/reload/trace.rs`.
+#[cfg(feature = "model-trace")]
+pub(crate) const POLICY_RELOAD: &str = "policy-reload";
 
 /// A store answer as the group-commit records name it.
 #[cfg(feature = "model-trace")]
@@ -4952,39 +4864,62 @@ fn trace_releases(
             .map(|response| trace_release(lane, response))
             .collect();
     }
-    if !crate::model_trace::recording(crate::runtime::reload::trace::FAMILY) {
+    if !crate::model_trace::recording(POLICY_RELOAD) {
         return Vec::new();
     }
     pending
         .iter()
         .map(|response| match response {
-            Response::PolicyReconcileDone { generation, .. } => {
-                crate::runtime::reload::trace::deliver(*generation)
-            }
+            Response::PolicyReconcileDone { generation, .. } => Some(
+                crate::model_trace::Record::new(
+                    crate::model_trace::Actor::Writer,
+                    "Deliver",
+                    json!({ "g": generation }),
+                )
+                .family(POLICY_RELOAD)
+                .send(crate::model_trace::Cause::Counted("answer")),
+            ),
             _ => None,
         })
         .collect()
 }
 
-/// The writer's run of a page of a policy reconcile, with the store's
-/// claim fence after it (`Exec`).
+/// The writer's run of a page of a policy reconcile (`Exec`): the
+/// generation of its request, whether it resumes after a cursor, what the
+/// store answered (`deferred`, `more` or `done`), whether the page removed
+/// a copy, and the store's claim fence after it.
 #[cfg(feature = "model-trace")]
 fn trace_page_run(
     store: &StoreBackend,
     reconcile: &PolicyReconcile,
     result: Result<&PolicyPurgePage, &ReadError>,
 ) -> Option<crate::model_trace::Record> {
+    if !crate::model_trace::recording(POLICY_RELOAD) {
+        return None;
+    }
     let purging = match store {
         StoreBackend::Log(log) => Some(log.store().policy_purging()),
         StoreBackend::Volatile { .. } => None,
     };
-    crate::runtime::reload::trace::exec(
-        reconcile.generation,
-        reconcile.after.is_some(),
-        result
-            .map(|page| (page.more, page.removed.len()))
-            .map_err(drop),
-        purging,
+    let (outcome, removed) = match result {
+        Err(_) => ("deferred", false),
+        Ok(page) if page.more => ("more", !page.removed.is_empty()),
+        Ok(page) => ("done", !page.removed.is_empty()),
+    };
+    Some(
+        crate::model_trace::Record::new(
+            crate::model_trace::Actor::Writer,
+            "Exec",
+            json!({
+                "g": reconcile.generation,
+                "resumed": reconcile.after.is_some(),
+                "outcome": outcome,
+                "removed": removed,
+                "purging": purging,
+            }),
+        )
+        .family(POLICY_RELOAD)
+        .recv(crate::model_trace::Cause::Counted("page")),
     )
 }
 

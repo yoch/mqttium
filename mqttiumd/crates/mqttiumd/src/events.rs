@@ -1,8 +1,9 @@
 //! Bounded product observations, independent of fixture-based campaign verdicts.
 use crate::wake::Wake;
-use crate::writer::CommandKind;
-use mqttiumd_contract::ids::{OperationId, SessionId};
-use mqttiumd_contract::pubsub::{Qos0DropReason, Qos0Origin};
+use mqttiumd_contract::command::Recipe;
+use mqttiumd_contract::ids::{DeliveryId, OperationId, SessionId};
+use mqttiumd_contract::pubsub::{LiveOrigin, Qos0DropReason, Qos0Origin};
+use mqttiumd_contract::session::SessionAction;
 use mqttiumd_store_api::UnknownCause;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -70,6 +71,98 @@ impl Journal {
             vec![Target::Stderr]
         } else {
             self.sinks.clone()
+        }
+    }
+}
+
+/// The kind of a command, as the event records name it: a finite set.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum CommandKind {
+    WillAdmission,
+    SessionOpen,
+    WillEnd,
+    SessionDetach,
+    SessionExpire,
+    SessionClose,
+    Admission,
+    RetainedQos0,
+    Subscriptions,
+    DeliveryPubrelReady,
+    MessageExpire,
+    Release,
+    Claim,
+    Finish,
+    Consume,
+    /// A `ResolveAndFence` of an operation, which carries no recipe.
+    Resolve,
+}
+
+impl CommandKind {
+    /// The kind of `recipe`.
+    #[must_use]
+    pub fn of(recipe: &Recipe) -> Self {
+        match recipe {
+            Recipe::AnnotatedPublication(_)
+            | Recipe::WithClaims(_)
+            | Recipe::WithIdentifiers(_) => Self::of(recipe.inner_publication()),
+            Recipe::WillPublication(_) | Recipe::WideWill(_) => Self::WillAdmission,
+            Recipe::SessionLifecycle(change) => match change.action {
+                SessionAction::Open { .. }
+                | SessionAction::OpenAt { .. }
+                | SessionAction::OpenWillAt { .. } => Self::SessionOpen,
+                SessionAction::EndWill { .. } => Self::WillEnd,
+                SessionAction::Detach { .. } => Self::SessionDetach,
+                SessionAction::Expire { .. } => Self::SessionExpire,
+                SessionAction::Close { .. } => Self::SessionClose,
+            },
+            Recipe::ExpiringPublication(value) => match value.admission {
+                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_)
+                | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(_) => {
+                    Self::Admission
+                }
+                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_)
+                | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(_) => {
+                    Self::RetainedQos0
+                }
+            },
+            Recipe::PreparePubrel(_) => Self::DeliveryPubrelReady,
+            Recipe::ExpireDelivery(_) => Self::MessageExpire,
+            Recipe::RetainedPublication(_)
+            | Recipe::AdmitPublication(_)
+            | Recipe::ClaimedPublication(_)
+            | Recipe::MultiClaimedPublication(_)
+            | Recipe::WideAdmit(_) => Self::Admission,
+            Recipe::RetainedQos0(_) | Recipe::WideRetainedQos0(_) => Self::RetainedQos0,
+            Recipe::ReplayPage(_) => Self::Subscriptions,
+            Recipe::ReleaseInbound(_) => Self::Release,
+            Recipe::ChangeSubscriptions(_) => Self::Subscriptions,
+            Recipe::ClaimDelivery(_) => Self::Claim,
+            Recipe::FinishDelivery(_) => Self::Finish,
+            Recipe::ConsumeDelivery(_) => Self::Consume,
+            Recipe::UpdateSubscriptions(_) => Self::Subscriptions,
+        }
+    }
+
+    /// The name the event records give the kind.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WillAdmission => "WillAdmission",
+            Self::SessionOpen => "SessionOpen",
+            Self::WillEnd => "WillEnd",
+            Self::SessionDetach => "SessionDetach",
+            Self::SessionExpire => "SessionExpire",
+            Self::SessionClose => "SessionClose",
+            Self::Admission => "Admission",
+            Self::RetainedQos0 => "RetainedQoS0",
+            Self::Subscriptions => "Subscriptions",
+            Self::DeliveryPubrelReady => "DeliveryPubrelReady",
+            Self::MessageExpire => "MessageExpire",
+            Self::Release => "Release",
+            Self::Claim => "Claim",
+            Self::Finish => "Finish",
+            Self::Consume => "Consume",
+            Self::Resolve => "Resolve",
         }
     }
 }
@@ -1413,7 +1506,7 @@ impl Events {
         self.emit_with(KIND, || {
             json!({
                 "details": {
-                    "origin": crate::runtime::qos0_origin(origin),
+                    "origin": qos0_origin(origin),
                     "target": target.map(|target| target.get().to_string()).unwrap_or_default(),
                     "receivers": receivers,
                     "reason": reason.code(),
@@ -1925,6 +2018,51 @@ pub fn operation(id: OperationId) -> Value {
         "owner": id.owner().get().to_string(),
         "sequence": id.sequence().get().to_string(),
     })
+}
+/// An operation identity as one text.
+pub(crate) fn operation_text(id: OperationId) -> String {
+    format!(
+        "{}/{}/{}/{}",
+        id.incarnation().get(),
+        id.epoch().get(),
+        id.owner().get(),
+        id.sequence().get()
+    )
+}
+/// A delivery identity as one text.
+pub(crate) fn delivery_text(id: DeliveryId) -> String {
+    format!(
+        "{}/{}/{}/{}/{}",
+        id.publication.incarnation().get(),
+        id.publication.epoch().get(),
+        id.publication.owner().get(),
+        id.publication.sequence().get(),
+        id.index
+    )
+}
+/// The origin of a QoS 0 delivery as the journal names it.
+pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
+    match origin {
+        Qos0Origin::Live(LiveOrigin::Volatile { publication }) => format!(
+            "volatile/{}/{}/{}",
+            publication.source.session.get(),
+            publication.source.generation.get(),
+            publication.ingress_order
+        ),
+        Qos0Origin::Live(LiveOrigin::Will { will }) => format!("will/{}", operation_text(will)),
+        Qos0Origin::Live(LiveOrigin::Copy { consumed }) => {
+            format!("copy/{}", operation_text(consumed))
+        }
+        Qos0Origin::Live(LiveOrigin::Broker { .. }) => String::from("broker"),
+        Qos0Origin::Consumed {
+            delivery,
+            operation: id,
+        } => format!(
+            "consumed/{}/{}",
+            delivery_text(delivery),
+            operation_text(id)
+        ),
+    }
 }
 
 #[cfg(test)]

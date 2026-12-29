@@ -303,6 +303,16 @@ pub(crate) struct Kept {
     live: Option<LiveFrame>,
 }
 
+/// A refused frame gives back what it took.
+impl From<Write> for crate::emission::Taken {
+    fn from(frame: Write) -> Self {
+        Self {
+            payload: frame.payload,
+            live: frame.live,
+        }
+    }
+}
+
 impl From<Write> for Kept {
     #[inline]
     fn from(frame: Write) -> Self {

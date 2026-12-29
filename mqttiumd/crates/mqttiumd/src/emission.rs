@@ -24,16 +24,6 @@ pub(crate) struct Taken {
     pub(crate) live: Option<LiveFrame>,
 }
 
-/// A refused frame gives back what it took.
-impl From<crate::net::Write> for Taken {
-    fn from(frame: crate::net::Write) -> Self {
-        Self {
-            payload: frame.payload,
-            live: frame.live,
-        }
-    }
-}
-
 /// An `EmitQos0` or `EmitPublish` whose payload is on its way to the wire.
 pub(crate) struct Lent {
     id: EffectId,

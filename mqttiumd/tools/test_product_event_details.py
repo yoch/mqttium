@@ -251,8 +251,8 @@ def detail_keys(text: str, anchor: str) -> set[str]:
 
 
 def emitted_command_kinds() -> set[str]:
-    writer = source(RUNTIME / "writer.rs")
-    names = returned_names(writer, "impl CommandKind", "pub const fn name(self)")
+    events = source(RUNTIME / "events.rs")
+    names = returned_names(events, "impl CommandKind", "pub const fn name(self)")
     for path in runtime_sources():
         names |= set(re.findall(r'"command_kind"\s*:\s*"([A-Za-z0-9]+)"', source(path)))
     return names

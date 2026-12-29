@@ -22,8 +22,7 @@ use super::reconcile_schedules::BOB;
 use super::reload_revocation::{line, nothing, session_of, to_rest, world_set_up, write_config};
 use super::*;
 use crate::model_trace::{Actor, Record};
-use crate::runtime::reload::trace::FAMILY;
-use crate::writer::{WRITER_MUTANT, WriterMutant};
+use crate::writer::{POLICY_RELOAD, WRITER_MUTANT, WriterMutant};
 
 /// The runs of the family.
 #[derive(Clone, Copy, PartialEq)]
@@ -34,7 +33,7 @@ enum Run {
 
 /// A record of the replay, outside the broker.
 fn env(actor: Actor, action: &'static str) {
-    crate::model_trace::emit(|| Some(Record::new(actor, action, json!({})).family(FAMILY)));
+    crate::model_trace::emit(|| Some(Record::new(actor, action, json!({})).family(POLICY_RELOAD)));
 }
 
 /// Records `run` with `planted`, and returns the trace's lines; writes them
@@ -53,7 +52,7 @@ fn recorded(run: Run, planted: Option<WriterMutant>, name: &str) -> Vec<String> 
     };
     WRITER_MUTANT.with(|mutant| mutant.set(planted));
     write_config(&directory.0, &[BOB], Some("topic readwrite keep/#\n"));
-    crate::model_trace::begin_exclusive(FAMILY);
+    crate::model_trace::begin_exclusive(POLICY_RELOAD);
     // The model's coordinator starts about to make a pass.
     world.borrow().runtime.as_ref().unwrap().wake.wake();
     to_rest(&world, &actions, nothing);
@@ -117,7 +116,7 @@ fn recorded(run: Run, planted: Option<WriterMutant>, name: &str) -> Vec<String> 
     });
     let header = json!({
         "schema": crate::model_trace::SCHEMA,
-        "family": FAMILY,
+        "family": POLICY_RELOAD,
         "scope": scope,
     });
     let mut lines = vec![header.to_string()];

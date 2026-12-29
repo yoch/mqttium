@@ -3,8 +3,8 @@
 //! the store, the owner and the listener, the readiness report, the loop
 //! of the runtime, and the shutdown of the writer.
 
+use super::connection_limit::ConnectionLimit;
 use super::*;
-use crate::connection_limit::ConnectionLimit;
 use crate::service_manager::ServiceManager;
 use mqttiumd_store_api::progress::Progress;
 

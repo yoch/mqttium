@@ -1,5 +1,5 @@
 //! How many connections a run serves, and what bounds them.
-use crate::runtime::Limits;
+use super::Limits;
 
 /// What an idle connection takes of the memory, that of the kernel included:
 /// 5.4 KiB were measured, on the average of 2,000.

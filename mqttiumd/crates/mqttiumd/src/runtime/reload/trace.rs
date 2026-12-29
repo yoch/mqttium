@@ -14,9 +14,7 @@ use serde_json::{Value, json};
 use super::super::{PassEnd, Runnable, Runtime};
 use super::Event;
 use crate::model_trace::{Actor, Cause, Record};
-
-/// The family of these records.
-pub(crate) const FAMILY: &str = "policy-reload";
+use crate::writer::POLICY_RELOAD;
 
 thread_local! {
     /// The step sent a page of the reconcile request (`reload_send_page`).
@@ -37,52 +35,7 @@ pub(super) fn page_answered() {
 
 /// A record of this family.
 fn record(actor: Actor, action: &'static str, obs: Value) -> Record {
-    Record::new(actor, action, obs).family(FAMILY)
-}
-
-/// The writer's run of a page of `Request::PolicyReconcile` (`Exec`): the
-/// generation of its request, whether it resumes after a cursor, what the
-/// store answered (`deferred`, `more` or `done`), whether the page removed
-/// a copy, and the store's claim fence after it.
-pub(crate) fn exec(
-    generation: u64,
-    resumed: bool,
-    result: Result<(bool, usize), ()>,
-    purging: Option<bool>,
-) -> Option<Record> {
-    if !crate::model_trace::recording(FAMILY) {
-        return None;
-    }
-    let (outcome, removed) = match result {
-        Err(()) => ("deferred", false),
-        Ok((true, removed)) => ("more", removed != 0),
-        Ok((false, removed)) => ("done", removed != 0),
-    };
-    Some(
-        record(
-            Actor::Writer,
-            "Exec",
-            json!({
-                "g": generation,
-                "resumed": resumed,
-                "outcome": outcome,
-                "removed": removed,
-                "purging": purging,
-            }),
-        )
-        .recv(Cause::Counted("page")),
-    )
-}
-
-/// The writer handed the answer to a page of `generation` to the
-/// coordinator (`Deliver`).
-pub(crate) fn deliver(generation: u64) -> Option<Record> {
-    if !crate::model_trace::recording(FAMILY) {
-        return None;
-    }
-    Some(
-        record(Actor::Writer, "Deliver", json!({ "g": generation })).send(Cause::Counted("answer")),
-    )
+    Record::new(actor, action, obs).family(POLICY_RELOAD)
 }
 
 impl Runtime<'_> {
@@ -148,7 +101,7 @@ impl Runtime<'_> {
     /// if one came.
     pub(in crate::runtime) fn trace_head(&self) {
         crate::model_trace::emit(|| {
-            if !crate::model_trace::recording(FAMILY) {
+            if !crate::model_trace::recording(POLICY_RELOAD) {
                 return None;
             }
             let record = record(Actor::Coord, "Head", self.trace_state());
@@ -163,7 +116,7 @@ impl Runtime<'_> {
     /// The step of a pass is over (`Step`): it sent a page if one went.
     pub(in crate::runtime) fn trace_step(&self) {
         crate::model_trace::emit(|| {
-            if !crate::model_trace::recording(FAMILY) {
+            if !crate::model_trace::recording(POLICY_RELOAD) {
                 return None;
             }
             let record = record(Actor::Coord, "Step", self.trace_state());
@@ -183,7 +136,7 @@ impl Runtime<'_> {
     /// ends no later.
     pub(in crate::runtime) fn trace_drain(&self, now: Instant, end: Option<&PassEnd>) {
         crate::model_trace::emit(|| {
-            if !crate::model_trace::recording(FAMILY) {
+            if !crate::model_trace::recording(POLICY_RELOAD) {
                 return None;
             }
             let due = self.reload_due();

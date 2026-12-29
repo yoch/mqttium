@@ -5,7 +5,6 @@ pub mod auth;
 pub mod capacities;
 pub use mqttiumd_wire::codec;
 pub mod config;
-mod connection_limit;
 pub mod console;
 mod descriptors;
 pub(crate) mod emission;

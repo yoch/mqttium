@@ -3,7 +3,7 @@ use crate::capacities::Capacities;
 use crate::session_time::{BrokerClock, CivilClock, same_civil};
 use crate::{
     codec::{self, Bounds, Packet, Version},
-    events::{Events, operation},
+    events::{Events, delivery_text, operation, operation_text, qos0_origin},
     net,
     receiving::Terminal,
     security::{self, ListenerId, ListenerRuntime, Security, SecurityMode},
@@ -34,7 +34,7 @@ use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, Qos, SharedBytes};
 #[cfg(feature = "test-hooks")]
 use mqttiumd_contract::pubsub::WorkItem;
-use mqttiumd_contract::pubsub::{LiveOrigin, PubackTarget, Qos0DropReason, Qos0Origin};
+use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason, Qos0Origin};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply,
@@ -16563,16 +16563,6 @@ fn deferral_connection(input: &Input) -> Option<ConnectionGeneration> {
 fn hex_domain(domain: [u8; 32]) -> String {
     domain.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-fn delivery_text(id: mqttiumd_contract::ids::DeliveryId) -> String {
-    format!(
-        "{}/{}/{}/{}/{}",
-        id.publication.incarnation().get(),
-        id.publication.epoch().get(),
-        id.publication.owner().get(),
-        id.publication.sequence().get(),
-        id.index
-    )
-}
 fn expiry_json(expiry: SessionExpiry) -> serde_json::Value {
     match expiry {
         SessionExpiry::OnDisconnect => json!("OnDisconnect"),
@@ -16721,39 +16711,6 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
         _ => json!({}),
     }
 }
-/// The origin of a QoS 0 delivery as the journal names it.
-pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
-    match origin {
-        Qos0Origin::Live(LiveOrigin::Volatile { publication }) => format!(
-            "volatile/{}/{}/{}",
-            publication.source.session.get(),
-            publication.source.generation.get(),
-            publication.ingress_order
-        ),
-        Qos0Origin::Live(LiveOrigin::Will { will }) => format!("will/{}", operation_text(will)),
-        Qos0Origin::Live(LiveOrigin::Copy { consumed }) => {
-            format!("copy/{}", operation_text(consumed))
-        }
-        Qos0Origin::Live(LiveOrigin::Broker { .. }) => String::from("broker"),
-        Qos0Origin::Consumed {
-            delivery,
-            operation: id,
-        } => format!(
-            "consumed/{}/{}",
-            delivery_text(delivery),
-            operation_text(id)
-        ),
-    }
-}
-fn operation_text(id: OperationId) -> String {
-    format!(
-        "{}/{}/{}/{}",
-        id.incarnation().get(),
-        id.epoch().get(),
-        id.owner().get(),
-        id.sequence().get()
-    )
-}
 fn effect_text(id: EffectId) -> String {
     format!(
         "{}/{}/{}",
@@ -16772,6 +16729,7 @@ fn nz(v: u32) -> NonZeroU32 {
 mod arrived;
 mod behind;
 mod certificates;
+mod connection_limit;
 mod given;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
