@@ -7062,11 +7062,13 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
     ) -> impl Iterator<Item = (u16, Option<u64>, crate::receiving::Terminal)> + '_ {
         let peer = self.peers.get(&generation);
-        self.frames.values().filter_map(move |frame| {
+        let waiting = peer.map_or_else(Vec::new, |p| self.waiting_frames(generation, p.last_frame));
+        waiting.into_iter().filter_map(move |effect| {
+            let frame = self.frames.get(&effect)?;
             let (id, terminal) = frame.packet_id.zip(frame.terminal)?;
-            (frame.connection.generation == generation
-                && peer?.receiving_can_complete(id, frame.receive_serial, terminal))
-            .then_some((id, frame.receive_serial, terminal))
+            peer?
+                .receiving_can_complete(id, frame.receive_serial, terminal)
+                .then_some((id, frame.receive_serial, terminal))
         })
     }
 
