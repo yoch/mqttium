@@ -1727,9 +1727,11 @@ threshold, not a hard maximum: a new QoS 1/2 message skips a session that
 holds `max_queued_messages` plus twice its outgoing window QoS 1/2
 messages or more (`max_queued_messages` alone while it has no connection;
 every unfinished QoS 1/2 delivery of the session counts, in flight
-included); the publication goes on for its other receivers, its publisher
-is answered as usual, and a `session_queue_dropped` record is written. A
-SUBSCRIBE's retained replay is never truncated and may take a session past
+included); the publication goes on for its other receivers, and a
+`session_queue_dropped` record is written. Its publisher reads a success even
+if no receiver was left, and nothing tells it: the journal does. That answer may
+come late, while the broker waits for room; no client should count on having it
+at once. A SUBSCRIBE's retained replay is never truncated and may take a session past
 the threshold, a disconnection lowers it without removing what is already
 queued, and such a session takes no new message until it is below. The
 bound is read at start: a change applies at a restart, not at a reload.
