@@ -19,9 +19,10 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 unsafe_code = "forbid"
 unused_must_use = "deny"
+# `kani` is set by the proof tool alone (proofs/, ADR 0007).
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(kani)"] }
 
 [workspace.dependencies]
 mqttiumd-contract = { path = "crates/mqttiumd-contract" }

@@ -1,6 +1,6 @@
 [package]
 name = "mqttiumd-proof-lease-lighten"
-description = "Bounded Kani proof of LeaseTable::lighten on a restored live session lease."
+description = "Kani proof of one step of LeaseTable from every valid table of three slots"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

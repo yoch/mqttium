@@ -1,13 +1,114 @@
 # The harnesses that must be verified and the mutants that must be killed
 # (proofs/prove.py).
 source = "crates/mqttiumd-core/src/leases.rs"
+# The covers say that nothing is empty; Kani would otherwise ask the solver
+# again for each assertion.
+kani_flags = ["--no-assertion-reach-checks"]
 harnesses = [
-    "lighten_preserves_the_other_lease_and_accounts_for_both",
+    "a_new_table_makes_its_slots_when_they_are_taken",
+    "lighten_replaces_one_lease",
+    "release_gives_back_one_lease_once",
+    "reserve_does_what_check_says",
+    "restore_takes_an_empty_slot_once",
 ]
+
+# A new slot is made for the one before: the lease has no place.
+[[mutants]]
+name = "one-slot-too-few"
+find = "while self.slots.len() <= index {"
+replace = "while self.slots.len() < index {"
+harnesses = ["a_new_table_makes_its_slots_when_they_are_taken"]
+fails = ["index out of bounds: the length is less than or equal to the given index"]
+
+# The check compares with the limit, not with what it leaves free.
+[[mutants]]
+name = "check-ignores-what-is-used"
+find = "Self::shortfall(cost, self.free())"
+replace = "Self::shortfall(cost, self.account.limit())"
+harnesses = ["reserve_does_what_check_says"]
+fails = ["check and reserve say the same"]
+
+# A slot that was just taken stays among the free ones.
+[[mutants]]
+name = "taken-slot-stays-free"
+find = '''
+        self.free_slots.clear(index);
+        self.held_count += 1;
+        if spent {
+            self.exhausted_count += 1;
+        }
+        Ok(key)
+'''
+replace = '''
+        self.held_count += 1;
+        if spent {
+            self.exhausted_count += 1;
+        }
+        Ok(key)
+'''
+harnesses = ["reserve_does_what_check_says"]
+fails = ["the free slots and the counts are those of the slots"]
+
+# A slot whose generations are all used is given again.
+[[mutants]]
+name = "spent-slot-is-freed"
+find = '''
+            if entry.next_generation.is_some() {
+                self.free_slots.set(index);
+            }
+'''
+replace = '''
+            self.free_slots.set(index);
+'''
+harnesses = ["release_gives_back_one_lease_once"]
+fails = ["the free slots and the counts are those of the slots"]
+
+# A key is recognised by its slot alone: an old one frees another's lease.
+[[mutants]]
+name = "old-key-releases"
+find = '''
+        let Some(index) = self.locate(key) else {
+            return Ok(ReleaseOutcome::Stale);
+        };
+        let entry = &mut self.slots.as_mut_slice()[index];
+        let Some(record) = entry.record.as_mut() else {
+            return Ok(ReleaseOutcome::Stale);
+        };
+'''
+replace = '''
+        let index = key.slot as usize;
+        if index >= self.slots.len() {
+            return Ok(ReleaseOutcome::Stale);
+        }
+        let entry = &mut self.slots.as_mut_slice()[index];
+        let Some(record) = entry.record.as_mut() else {
+            return Ok(ReleaseOutcome::Stale);
+        };
+        let key = record.key();
+'''
+harnesses = ["release_gives_back_one_lease_once"]
+fails = ["only the key of a lease releases it"]
 
 # The restore charges the cost the lease held, not the lighter one.
 [[mutants]]
 name = "restore-charges-the-old-cost"
 find = "self.restore(lighter, cost).ok()?;"
 replace = "self.restore(lighter, held).ok()?;"
-fails = ["L1a total credits match the two live leases"]
+harnesses = ["lighten_replaces_one_lease"]
+fails = ["each slot holds what is expected"]
+
+# A lease grows in bytes when it shrinks in slots.
+[[mutants]]
+name = "lease-grows"
+find = "if cost == held || cost.bytes > held.bytes || cost.slots > held.slots {"
+replace = "if cost == held || cost.slots > held.slots {"
+harnesses = ["lighten_replaces_one_lease"]
+fails = ["a lease only gets lighter, under a new key"]
+
+# A spent slot accepts any generation.
+[[mutants]]
+name = "spent-slot-restored"
+find = ".is_none_or(|next| key.generation < next)"
+replace = ".is_some_and(|next| key.generation < next)"
+harnesses = ["restore_takes_an_empty_slot_once"]
+fails = ["no slot is given twice, nor a generation"]

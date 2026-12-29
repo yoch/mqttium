@@ -443,6 +443,110 @@ mod snapshot {
     }
 }
 
+/// For `proofs/lease-lighten`: a table made from what its slots hold, and the check
+/// that a table is such a one. What the slots do not say (the bitset, the
+/// two counts) is worked out from them, by one function for both.
+#[cfg(kani)]
+pub mod proof {
+    use super::*;
+    use crate::credits::LeaseState;
+
+    /// The slots of a table.
+    pub const SLOTS: usize = 3;
+
+    /// The generation of the next lease of a slot, `None` when it is spent,
+    /// and the generation and cost of the lease it holds.
+    pub type SlotState = (Option<u64>, Option<(u64, Credits)>);
+
+    /// Repeats a statement for each slot. Not a loop: the limit that the
+    /// harnesses set to loops is then that of the loops of the table alone.
+    #[macro_export]
+    macro_rules! each_slot {
+        ($index:ident => $body:expr) => {
+            $crate::each_slot!($index => $body; 0 1 2)
+        };
+        ($index:ident => $body:expr; $($value:literal)*) => {
+            $({ let $index: usize = $value; $body; })*
+        };
+    }
+
+    /// The word of the free slots, the leases held and the slots spent.
+    fn derived(slots: &[SlotState; SLOTS]) -> (u64, usize, usize) {
+        let (mut free, mut held, mut spent) = (0, 0, 0);
+        each_slot!(index => {
+            let (next, lease) = &slots[index];
+            free |= u64::from(next.is_some() && lease.is_none()) << index;
+            held += usize::from(lease.is_some());
+            spent += usize::from(next.is_none());
+        });
+        (free, held, spent)
+    }
+
+    impl LeaseTable {
+        /// The table that holds `slots`, each with its storage.
+        pub fn from_slots(account: Account, slots: &[SlotState; SLOTS]) -> Self {
+            let count = NonZeroU32::new(SLOTS as u32).unwrap();
+            let mut table = Self::new(account.id(), account.limit(), count).unwrap();
+            each_slot!(index => {
+                let (next, lease) = slots[index];
+                let record = lease.map(|(generation, cost)| {
+                    let key = LeaseKey {
+                        account: account.id(),
+                        slot: index as u32,
+                        generation: LeaseGeneration::new(generation),
+                    };
+                    LeaseRecord::from_parts(key, cost, LeaseState::Held)
+                });
+                let next_generation = next.map(LeaseGeneration::new);
+                let _ = table.slots.try_push(LeaseSlot { next_generation, record });
+            });
+            let (free, held, spent) = derived(slots);
+            table.free_slots.words[0] = free;
+            table.free_slots.summary[0] = u64::from(free != 0);
+            table.held_count = held;
+            table.exhausted_count = spent;
+            table.account = account;
+            table
+        }
+
+        /// Whether the slots hold `slots`, each lease under the name of its
+        /// slot. A slot without storage was never used.
+        pub fn slots_are(&self, slots: &[SlotState; SLOTS]) -> bool {
+            let mut same = self.slots.capacity() == SLOTS;
+            each_slot!(index => {
+                let (next, lease) = &slots[index];
+                same &= match self.slots.as_slice().get(index) {
+                    None => *next == Some(0) && lease.is_none(),
+                    Some(slot) => {
+                        slot.next_generation.map(LeaseGeneration::get) == *next
+                            && match (&slot.record, lease) {
+                                (Some(record), Some((generation, cost))) => {
+                                    let key = record.key();
+                                    key.account == self.account.id()
+                                        && key.slot as usize == index
+                                        && key.generation.get() == *generation
+                                        && record.cost() == *cost
+                                        && record.state() == LeaseState::Held
+                                }
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    }
+                };
+            });
+            same
+        }
+
+        /// Whether the bitset and the counts are those of `slots`.
+        pub fn summary_is_of(&self, slots: &[SlotState; SLOTS]) -> bool {
+            let (free, held, spent) = derived(slots);
+            self.free_slots.words[0] == free
+                && self.free_slots.summary[0] == u64::from(free != 0)
+                && (self.held_count, self.exhausted_count) == (held, spent)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
