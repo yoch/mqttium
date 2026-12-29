@@ -11374,7 +11374,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             runtime.writer.threaded_mut().receiver = writer;
             assert!(!runtime.inflight.contains_key(&committed_effect));
             assert_eq!(runtime.ordinary_room(), 0);
-            assert_eq!(runtime.writer_input_count(), 1);
+            assert_eq!(runtime.inputs.of_writer(), 1);
             until(runtime, |state| {
                 state
                     .awaited_acks()

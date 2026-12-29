@@ -503,7 +503,7 @@ fn a_due_deadline_without_an_ordinary_place_is_queued_once_room_returns() {
         arm(runtime, token.get(), now - Duration::from_millis(1));
         for scan in 1..=3 {
             runtime.due_deadlines_at(now).unwrap();
-            assert_eq!(runtime.ordinary_deadline_count(), DEADLINE_INPUTS);
+            assert_eq!(runtime.inputs.deadlines(), DEADLINE_INPUTS);
             assert!(
                 runtime.timers.contains_key(&token),
                 "scan {scan} queued the token with no room"
@@ -521,7 +521,7 @@ fn a_due_deadline_without_an_ordinary_place_is_queued_once_room_returns() {
         // One deadline input leaves the lane: the next scan queues the
         // token, once.
         let _ = runtime.inputs.pop_front();
-        assert_eq!(runtime.ordinary_deadline_count(), DEADLINE_INPUTS - 1);
+        assert_eq!(runtime.inputs.deadlines(), DEADLINE_INPUTS - 1);
         let queued = |runtime: &Runtime<'_>| {
             runtime
                 .inputs
@@ -536,7 +536,7 @@ fn a_due_deadline_without_an_ordinary_place_is_queued_once_room_returns() {
         }
         // The passes take the deadline inputs, none of them owed.
         let _ = pass(runtime, Instant::now());
-        assert_eq!(runtime.ordinary_deadline_count(), 0);
+        assert_eq!(runtime.inputs.deadlines(), 0);
     });
 }
 

@@ -27,7 +27,7 @@ use super::*;
 /// share holds every page queued or still read. Returns the
 /// answers queued (pages, others).
 fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
-    let queued = runtime.writer_input_count();
+    let queued = runtime.inputs.of_writer();
     let pages = runtime
         .inputs
         .all()
@@ -330,7 +330,7 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
         );
         assert!(runtime.will_reads.is_none() && runtime.work_reads.is_empty());
         assert_eq!(
-            runtime.writer_input_count() + runtime.inflight.len() + share,
+            runtime.inputs.of_writer() + runtime.inflight.len() + share,
             WRITER_INPUTS,
             "the budget is not filled exactly"
         );
@@ -339,15 +339,12 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
         for next in [Some(3u16), None] {
             forward(held_persists.pop_front().expect("the request in flight"));
             let deadline = Instant::now() + PATIENCE;
-            while runtime.writer_input_count() == 0 {
+            while runtime.inputs.of_writer() == 0 {
                 assert!(Instant::now() < deadline, "{}", runtime.rest_report());
                 runtime.writer_results().unwrap();
                 thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!(
-                (runtime.writer_input_count(), runtime.inflight.len()),
-                (1, 0)
-            );
+            assert_eq!((runtime.inputs.of_writer(), runtime.inflight.len()), (1, 0));
             runtime.dispatch().unwrap();
             collect(&mut held_persists);
             assert_eq!(
@@ -370,7 +367,7 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
             }
             assert_eq!(
                 (
-                    runtime.writer_input_count(),
+                    runtime.inputs.of_writer(),
                     runtime.inflight.len(),
                     persists(runtime),
                     held_persists.len()

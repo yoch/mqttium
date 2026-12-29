@@ -421,7 +421,7 @@ fn a_will_page_parked_aside_keeps_its_writer_charge_and_holds_shutdown() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         quiesce(runtime);
         let room = runtime.ordinary_room();
-        let writers = runtime.writer_input_count();
+        let writers = runtime.inputs.of_writer();
         let page = Input::WillPage {
             effect: EffectId {
                 epoch: RunEpoch::new(1),
@@ -440,7 +440,7 @@ fn a_will_page_parked_aside_keeps_its_writer_charge_and_holds_shutdown() {
         });
         runtime.inputs.park_aside(page, park);
         let room_parked = runtime.ordinary_room();
-        let writers_parked = runtime.writer_input_count();
+        let writers_parked = runtime.inputs.of_writer();
         let stopped = runtime.shutdown_within(Duration::from_millis(30));
         runtime.inputs.clear();
         assert_eq!(room_parked, room, "the parked page took ordinary room");

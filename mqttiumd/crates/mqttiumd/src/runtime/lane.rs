@@ -487,12 +487,55 @@ pub(super) struct Ordered {
     queue: VecDeque<Input>,
     parked: Option<(usize, Park)>,
     aside: Vec<(Input, Park)>,
-    /// The answers of the writer's business lane the lane holds, queued,
-    /// parked or aside (`is_reply`).
+    held: Counts,
+}
+
+/// The inputs an `Ordered` lane holds, queued, parked or aside, by what they
+/// are charged to: a room is asked for each input queued, and one message may
+/// have a hundred thousand of them wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    /// `is_reply`.
     replies: usize,
-    /// Those that take ordinary room, queued, parked or aside
-    /// (`takes_ordinary_room`).
+    /// `Runtime::writer_input`.
+    of_writer: usize,
+    deadlines: usize,
+    /// `takes_ordinary_room`.
     ordinary: usize,
+}
+
+impl Counts {
+    #[inline(always)]
+    fn of(input: &Input) -> Self {
+        Self {
+            replies: usize::from(is_reply(input)),
+            of_writer: usize::from(Runtime::writer_input(input)),
+            deadlines: usize::from(matches!(input, Input::Deadline { .. })),
+            ordinary: usize::from(takes_ordinary_room(input)),
+        }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, one: Self) {
+        self.replies += one.replies;
+        self.of_writer += one.of_writer;
+        self.deadlines += one.deadlines;
+        self.ordinary += one.ordinary;
+    }
+
+    #[inline(always)]
+    fn take(&mut self, one: Self) {
+        self.replies -= one.replies;
+        self.of_writer -= one.of_writer;
+        self.deadlines -= one.deadlines;
+        self.ordinary -= one.ordinary;
+    }
+
+    fn of_all<'a>(inputs: impl Iterator<Item = &'a Input>) -> Self {
+        let mut counts = Self::default();
+        inputs.for_each(|input| counts.add(Self::of(input)));
+        counts
+    }
 }
 
 /// An answer of the writer's business lane: a result of the store or the
@@ -516,15 +559,13 @@ impl Ordered {
     /// One more input held.
     #[inline(always)]
     fn enter(&mut self, input: &Input) {
-        self.replies += usize::from(is_reply(input));
-        self.ordinary += usize::from(takes_ordinary_room(input));
+        self.held.add(Counts::of(input));
     }
 
     /// One input less.
     #[inline(always)]
     fn leave(&mut self, input: &Input) {
-        self.replies -= usize::from(is_reply(input));
-        self.ordinary -= usize::from(takes_ordinary_room(input));
+        self.held.take(Counts::of(input));
     }
 
     #[inline]
@@ -543,17 +584,28 @@ impl Ordered {
         }
     }
 
-    /// The answers of the writer's business lane held, queued, parked or
-    /// aside: a counter, no walk.
+    /// The answers of the writer's business lane held.
     #[inline]
     pub(super) fn replies(&self) -> usize {
-        self.replies
+        self.held.replies
     }
 
-    /// The inputs held that take ordinary room: a counter too.
+    /// The answers and the pages of the writer held (`Runtime::writer_input`).
+    #[inline]
+    pub(super) fn of_writer(&self) -> usize {
+        self.held.of_writer
+    }
+
+    /// The deadlines held.
+    #[inline]
+    pub(super) fn deadlines(&self) -> usize {
+        self.held.deadlines
+    }
+
+    /// The inputs held that take ordinary room.
     #[inline]
     pub(super) fn ordinary(&self) -> usize {
-        self.ordinary
+        self.held.ordinary
     }
 
     /// The parked head, when it is the next input of the lane.
@@ -669,17 +721,12 @@ impl Ordered {
         self.queue.clear();
         self.parked = None;
         self.aside.clear();
-        self.replies = 0;
-        self.ordinary = 0;
+        self.held = Counts::default();
     }
 
-    /// Both counts made again after a removal by predicate.
+    /// The counts made again after a removal by predicate.
     fn recount(&mut self) {
-        self.replies = self.all().filter(|input| is_reply(input)).count();
-        self.ordinary = self
-            .all()
-            .filter(|input| takes_ordinary_room(input))
-            .count();
+        self.held = Counts::of_all(self.all());
     }
 
     /// Every queued input, out of the lane, in order. Tests.
@@ -689,9 +736,7 @@ impl Ordered {
         all: std::ops::RangeFull,
     ) -> std::collections::vec_deque::Drain<'_, Input> {
         self.parked = None;
-        let aside = || self.aside.iter().map(|(input, _)| input);
-        self.replies = aside().filter(|input| is_reply(input)).count();
-        self.ordinary = aside().filter(|input| takes_ordinary_room(input)).count();
+        self.held = Counts::of_all(self.aside.iter().map(|(input, _)| input));
         self.queue.drain(all)
     }
 
@@ -772,8 +817,11 @@ impl std::fmt::Debug for Ordered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mqttiumd_contract::capacity::WorkUnits;
-    use mqttiumd_contract::ids::{ConnectionGeneration, ContinuationId};
+    use mqttiumd_contract::capacity::{BoundedVec, WorkUnits};
+    use mqttiumd_contract::ids::{
+        ConnectionGeneration, ContinuationId, DeadlineToken, EffectId, EffectSeq, LogicalOwnerId,
+        LogicalTime, Revision, RunEpoch, SessionId,
+    };
 
     fn input(n: u64) -> Input {
         Input::ConnectionClosed {
@@ -908,15 +956,39 @@ mod tests {
         );
     }
 
-    /// Whatever comes in, waits, leaves or is dropped, the room taken is
-    /// what a scan of the queue and of the inputs aside counts.
+    /// Whatever comes in, waits, leaves or is dropped, each count is what a
+    /// scan of the queue and of the inputs aside finds.
     #[test]
-    fn the_ordinary_count_is_what_a_scan_finds() {
+    fn the_counts_are_what_a_scan_finds() {
         let roomless = || Input::Continue {
             continuation: ContinuationId::new(0),
             budget: WorkUnits::new(1),
         };
-        let takes_room = |held: &Input| *held != roomless();
+        let effect = || EffectId {
+            epoch: RunEpoch::new(0),
+            owner: LogicalOwnerId::new(0),
+            sequence: EffectSeq::new(0),
+        };
+        let page = || Input::WillPage {
+            effect: effect(),
+            items: BoundedVec::with_capacity(1).unwrap(),
+            next: None,
+            next_due: None,
+        };
+        let work = || Input::WorkPage {
+            effect: effect(),
+            session: SessionId::new(0),
+            items: BoundedVec::with_capacity(1).unwrap(),
+            next: None,
+            left_out: 0,
+            frontier: None,
+            read_rev: Revision::new(0),
+        };
+        let deadline = || Input::Deadline {
+            token: DeadlineToken::new(0),
+            now: LogicalTime::new(0),
+        };
+        let takes_room = |held: &Input| matches!(held, Input::ConnectionClosed { .. });
         let mut lane = Ordered::default();
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut waited = 0;
@@ -924,10 +996,12 @@ mod tests {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let next = if state >> 32 & 1 == 0 {
-                roomless()
-            } else {
-                input(n)
+            let next = match state >> 32 & 7 {
+                0 => roomless(),
+                1 => page(),
+                2 => work(),
+                3 => deadline(),
+                _ => input(n),
             };
             match state % 9 {
                 0..=2 => lane.push_back(next),
@@ -947,9 +1021,15 @@ mod tests {
                 8 if state >> 40 & 63 == 1 => lane.clear(),
                 _ => {}
             }
+            let scan = |of: &dyn Fn(&Input) -> bool| lane.all().filter(|held| of(held)).count();
             assert_eq!(
-                lane.ordinary(),
-                lane.all().filter(|held| takes_room(held)).count()
+                (lane.ordinary(), lane.deadlines()),
+                (scan(&takes_room), scan(&|held| *held == deadline()))
+            );
+            let (replies, works) = (scan(&|held| *held == page()), scan(&|held| *held == work()));
+            assert_eq!(
+                (lane.replies(), lane.of_writer()),
+                (replies, replies + works)
             );
             waited += usize::from(lane.aside().iter().any(|(held, _)| takes_room(held)));
         }

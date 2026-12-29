@@ -4815,7 +4815,7 @@ impl Runtime<'_> {
         if earliest > now {
             return Some(earliest);
         }
-        let ordinary_full = self.ordinary_deadline_count() >= DEADLINE_INPUTS;
+        let ordinary_full = self.inputs.deadlines() >= DEADLINE_INPUTS;
         let control_full = self.control_room() == 0;
         self.timers
             .iter()
@@ -5844,13 +5844,11 @@ impl Runtime<'_> {
             return Ok(());
         }
         if Self::writer_input(&input) {
-            if self.inputs.total() >= WRITER_INPUTS && self.writer_input_count() >= WRITER_INPUTS {
+            if self.inputs.of_writer() >= WRITER_INPUTS {
                 return Err(Failure::plain("writer_input_budget"));
             }
         } else if matches!(input, Input::Deadline { .. }) {
-            if self.inputs.total() >= DEADLINE_INPUTS
-                && self.ordinary_deadline_count() >= DEADLINE_INPUTS
-            {
+            if self.inputs.deadlines() >= DEADLINE_INPUTS {
                 return Err(Failure::plain("deadline_input_budget"));
             }
         } else if self.ordinary_room() == 0 {
@@ -6765,18 +6763,6 @@ impl Runtime<'_> {
             input,
             Input::StoreResult { .. } | Input::WorkPage { .. } | Input::WillPage { .. }
         )
-    }
-    fn writer_input_count(&self) -> usize {
-        self.inputs
-            .all()
-            .filter(|input| Self::writer_input(input))
-            .count()
-    }
-    fn ordinary_deadline_count(&self) -> usize {
-        self.inputs
-            .all()
-            .filter(|input| matches!(input, Input::Deadline { .. }))
-            .count()
     }
     fn terminal_input(input: &Input) -> bool {
         matches!(
@@ -9097,7 +9083,6 @@ impl Runtime<'_> {
                     // a step nested there finds them empty. Checked in every
                     // build: a nested step that met another dispatch's closes
                     // or notifications would apply them out of their order.
-                            incumbents: &self.incumbents,
                     if !(self.sink_close.is_empty()
                         && self.sink_mark_pending.is_empty()
                         && self.sink_work_targets.is_empty())
@@ -9112,6 +9097,7 @@ impl Runtime<'_> {
                             writer: &mut self.writer,
                             limits: &self.limits,
                             peers: &mut self.peers,
+                            incumbents: &self.incumbents,
                             events: self.events.counted(&self.local_tallies),
                             inflight: &mut self.inflight,
                             lifecycle_inflight: &mut self.lifecycle_inflight,
@@ -10791,7 +10777,7 @@ impl Runtime<'_> {
             let room = if self.maintenance_input(&input) {
                 self.control_room() != 0
             } else {
-                self.ordinary_deadline_count() < DEADLINE_INPUTS
+                self.inputs.deadlines() < DEADLINE_INPUTS
             };
             if !room {
                 continue;
@@ -10899,7 +10885,6 @@ impl Runtime<'_> {
             self.refresh_bindings();
             self.bindings_dirty = false;
         }
-            incumbents: &self.incumbents,
         self.owner
             .copy_lifecycle_ops(&mut self.scratch_lifecycle_ops);
         for pending in self.owner.outbox().pending() {
@@ -10914,6 +10899,7 @@ impl Runtime<'_> {
             writer: &mut self.writer,
             limits: &self.limits,
             peers: &mut self.peers,
+            incumbents: &self.incumbents,
             events: self.events.counted(&self.local_tallies),
             inflight: &mut self.inflight,
             lifecycle_inflight: &mut self.lifecycle_inflight,
@@ -11396,11 +11382,7 @@ impl Runtime<'_> {
         }
         #[cfg(test)]
         self.check_reply_permits("read");
-        let writer_budget = if self.inputs.total() == 0 {
-            WRITER_INPUTS
-        } else {
-            WRITER_INPUTS.saturating_sub(self.writer_input_count())
-        };
+        let writer_budget = WRITER_INPUTS.saturating_sub(self.inputs.of_writer());
         let mut responses = std::mem::take(&mut self.scratch_responses);
         responses.clear();
         let drain_res = self.writer.drain_responses(&mut responses, writer_budget);
@@ -16319,8 +16301,6 @@ struct StepFacts {
     /// A notification of stored work: its read
     /// takes its turn and a page permit first.
     reader: Option<SessionId>,
-    /// `Runtime::incumbents`.
-    incumbents: &'a SegmentedMap<SessionId, ConnectionGeneration>,
     answer_effect: Option<EffectId>,
     reply_input: bool,
     page: Option<(EffectId, SessionId, bool)>,
@@ -16339,6 +16319,8 @@ struct StepFacts {
 struct Sink<'a, 'b> {
     writer: &'a mut StoreHandle<'b>,
     peers: &'a mut PeerTable,
+    /// `Runtime::incumbents`.
+    incumbents: &'a SegmentedMap<SessionId, ConnectionGeneration>,
     events: crate::events::Counted<'a>,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
