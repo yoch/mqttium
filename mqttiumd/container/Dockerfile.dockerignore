@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!debian/copyright
+!debian/third-party-licences.py
+!container/docker-entrypoint.sh
+!container/mosquitto.conf
