@@ -1,0 +1,196 @@
+{
+  "module": "MWillDelay.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "MQTT 5.0 delayed Will with single due time observed_at + min(delay, session_remaining), one FIFO lane for Will reads and Open commands with Open raised to latest read instant, Will publication advancing store.session_clock, runtime open_blocked_again parking, single runtime wake set when command answers apply (including after lost answers resolved by ResolveAndFence) and cleared only at pass start, and restarts with intact or lost clocks.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "witnesses": {
+    "DueWillEventuallyPublishes": [
+      "MWillDelay-reach-online-and-will.cfg",
+      "MWillDelay-reach-empty-read-rearms.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MWillDelay-safety.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoEarlyWill",
+        "NoAfterResumeOrTwice",
+        "NoOlderWillReplacesRetained",
+        "DueTimeFixed",
+        "NoStoreWillRefusal"
+      ],
+      "disabled_actions": {
+        "InstallSecondWill": "AllowSecondWill = FALSE keeps safety focused on single-ClientID races; shared wake is checked in liveness and wake mutants",
+        "LoseEndAnswer": "MaxLost = 0 in safety; lost-answer resolution is checked under both safety invariants and liveness in MWillDelay-liveness.cfg",
+        "ResolveEndAnswer": "MaxLost = 0 in safety; lost-answer resolution is checked under both safety invariants and liveness in MWillDelay-liveness.cfg"
+      }
+    },
+    {
+      "config": "MWillDelay-liveness.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoEarlyWill",
+        "NoAfterResumeOrTwice",
+        "NoOlderWillReplacesRetained",
+        "DueTimeFixed",
+        "NoStoreWillRefusal"
+      ],
+      "property": "DueWillEventuallyPublishes",
+      "disabled_actions": {
+        "IssueCloseForCleanStart": "AllowReturn = FALSE models a client that stays away across stops",
+        "TakeoverBegin": "AllowReturn = FALSE models a client that stays away across stops",
+        "TakeoverAdvance": "AllowReturn = FALSE models a client that stays away across stops",
+        "PolicyRevoke": "AllowReturn = FALSE models a client that stays away across stops"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-read-no-time.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoEarlyWill",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-open-ignores-time.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoAfterResumeOrTwice",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-clean-start-removes.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoAfterResumeOrTwice",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-open-no-wait-due.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoOlderWillReplacesRetained",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-recompute-restart.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DueTimeFixed",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-no-wake-restart.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "DueWillEventuallyPublishes",
+      "allow_deadlock": "liveness mutant leaves a due Will permanently stranded at MaxTime; CHECK_DEADLOCK FALSE lets TLC report the temporal property violation",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-wake-at-issue.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "DueWillEventuallyPublishes",
+      "allow_deadlock": "liveness mutant leaves a due Will permanently stranded at MaxTime; CHECK_DEADLOCK FALSE lets TLC report the temporal property violation",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-wake-cleared-at-end.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "DueWillEventuallyPublishes",
+      "allow_deadlock": "liveness mutant leaves a due Will permanently stranded at MaxTime; CHECK_DEADLOCK FALSE lets TLC report the temporal property violation",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-no-latest.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoEarlyWill",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-mut-will-pub-no-clock.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoEarlyWill",
+      "pending": {
+        "date": "2026-12-29",
+        "reason": "proposed design (lot18/will-delay-and-properties.md); replay tests land with implementation"
+      }
+    },
+    {
+      "config": "MWillDelay-reach-open-raised-latest.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOpenRaisedToLatestWitness"
+    },
+    {
+      "config": "MWillDelay-reach-open-parked-again.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOpenParkedAgainWitness"
+    },
+    {
+      "config": "MWillDelay-reach-lost-clock-restart.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLostClockRestartWitness"
+    },
+    {
+      "config": "MWillDelay-reach-read-overtook-end.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadOvertookEndWitness"
+    },
+    {
+      "config": "MWillDelay-reach-empty-read-rearms.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEmptyReadRearmsWitness"
+    },
+    {
+      "config": "MWillDelay-reach-online-and-will.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOnlineAndWillWitness"
+    }
+  ]
+}
