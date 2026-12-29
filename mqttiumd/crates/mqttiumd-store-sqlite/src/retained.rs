@@ -43,7 +43,7 @@ pub(crate) fn each_kept(
 ) -> Written {
     each_row(conn, "r.ended_rev FROM kept r", "r.ended_rev", |row| {
         let (topic, value) = record(row)?;
-        let end = reader::borrow_blob(row, 16, 8).map_err(Fault::from)?;
+        let end = reader::borrow_blob(row, 16, 8)?;
         let end = blob_u64(end).map_err(Fault::from)?;
         if end <= value.stored_rev.get() || end > last {
             return Err(Fault::Corrupt.into());
