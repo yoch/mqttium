@@ -4,6 +4,8 @@ harnesses = [
     "projected_order",
     "retained_names",
     "resolution_step",
+    "consumed_prefix",
+    "collect_boundary",
 ]
 
 [[mutants]]
@@ -35,3 +37,19 @@ find = "if rank.is_power_of_two() {"
 replace = "if false {"
 harnesses = ["resolution_step"]
 fails = ["O5: presence tracks both writes"]
+
+[[mutants]]
+name = "cross-hole"
+source = "crates/mqttiumd-core/src/owner/receipts.rs"
+find = "while at(cursor) == Some(true)"
+replace = "while at(cursor) == Some(false)"
+harnesses = ["consumed_prefix"]
+fails = ["O7: stop at first unknown"]
+
+[[mutants]]
+name = "confirm-unknown"
+source = "crates/mqttiumd-core/src/owner/receipts.rs"
+find = "const MUTANT_CONFIRM_UNKNOWN: bool = false;"
+replace = "const MUTANT_CONFIRM_UNKNOWN: bool = true;"
+harnesses = ["collect_boundary"]
+fails = ["O9: last consumed and capped"]

@@ -50,3 +50,26 @@ claim about late replies follows from this lookup.
 **Assumed.** The owner issues unique effects and associates each update
 with its operation. The Kani-only probe packs and unpacks private fields.
 Allocation succeeds. At saturation another update reuses the same rank.
+
+## Receipt collection
+
+**Shown.** O7 checks the real prefix loop for every zero to eight entry
+suffix at any valid cursor in the 4,096-entry window. The answer is
+the number of leading ones plus the cursor. Covers include a hole
+before a consumed entry and an exact end at 4,096. O8–O10 check every
+window length and consumed prefix, both registration states, sweep and
+pressure. The selected index is exactly the last of at most 512 consumed
+entries. The collection copies its entire closure or the acknowledged
+one for an empty prefix. Covers distinguish registration, sweep, pressure
+with and without a prefix, the trigger on both sides and the full window.
+
+**Read, not proved.** Longer scans compose because a true entry advances
+only the cursor and the next iteration reads only that cursor. State
+passes Will unavailability or zero free room in any class as pressure.
+Maintenance also needs receipts enabled and no collection pending.
+The proof concerns selection, not subsequent scheduling or confirmation.
+
+**Assumed.** Earlier entries up to the initial cursor are consumed.
+The queue supplies the actual entry flags and closures in order. For
+selection the count is the contiguous prefix, excluding consumed
+entries beyond a hole. The acknowledged closure precedes the queue.

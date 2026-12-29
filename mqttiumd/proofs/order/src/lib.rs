@@ -184,4 +184,95 @@ mod harnesses {
         kani::cover!(accept && rank == 16 && bits & 4 != 0, "landmark eviction");
         kani::cover!(accept && old == u64::MAX, "saturated");
     }
+
+    use mqttiumd_core::{
+        contract::receipts::*,
+        owner::proof::{collection, prefix},
+    };
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn consumed_prefix() {
+        // Any eight consecutive entries after a known prefix. The first
+        // clear bit, or the end of this chunk, stops the extension.
+        let (start, n, bits): (usize, usize, u8) = kani::any();
+        kani::assume(start <= RECEIPT_WINDOW && n <= 8 && start + n <= RECEIPT_WINDOW);
+        let found = prefix(start, |i| {
+            (i < start + n).then(|| bits & (1 << (i - start)) != 0)
+        });
+        let expected = start + (bits.trailing_ones() as usize).min(n);
+        assert!(found == expected, "O7: stop at first unknown");
+        kani::cover!(
+            n == 8 && found == start + 8 && found == RECEIPT_WINDOW,
+            "end of window"
+        );
+        kani::cover!(n == 0, "empty");
+        kani::cover!(start > 0 && n == 3 && bits == 5, "interior hole");
+        kani::cover!(n > 1 && bits == 2, "first unknown");
+    }
+
+    fn closure() -> ReceiptClosure {
+        ReceiptClosure {
+            origin: ReceiptOrigin {
+                incarnation: StoreIncarnation::new(kani::any()),
+                epoch: RunEpoch::new(kani::any()),
+                owner: LogicalOwnerId::new(kani::any()),
+            },
+            through: OperationSeq::new(kani::any()),
+            publication_through: PublicationSeq::new(kani::any()),
+            payload_through: PayloadSeq::new(kani::any()),
+        }
+    }
+
+    #[kani::proof]
+    fn collect_boundary() {
+        let (registered, sweep, pressure): (bool, bool, bool) = kani::any();
+        let (len, count): (usize, usize) = kani::any();
+        kani::assume(count <= len && len <= RECEIPT_WINDOW);
+        let ack = closure();
+        let boundary = closure();
+        let mut selected = None;
+        let result = collection(registered, sweep, pressure, len, count, ack, |i| {
+            selected = Some(i);
+            boundary
+        });
+        let due =
+            !registered || sweep || count >= RECEIPT_COLLECTION_TRIGGER || (pressure && count != 0);
+        assert!(result.is_some() == due, "O8: exact trigger");
+        if let Some(batch) = result {
+            let last = if count == 0 {
+                None
+            } else if count > MAX_COLLECTION_ROWS as usize {
+                Some(MAX_COLLECTION_ROWS as usize - 1)
+            } else {
+                Some(count - 1)
+            };
+            assert!(selected == last, "O9: last consumed and capped");
+            assert!(batch.limit == MAX_COLLECTION_ROWS);
+            assert!(
+                batch.closure == if count == 0 { ack } else { boundary },
+                "O10: complete closure"
+            );
+        }
+        let normal = registered && !sweep;
+        kani::cover!(
+            normal && pressure && count == 1 && count < len && due,
+            "pressure"
+        );
+        kani::cover!(
+            normal && pressure && count == 0 && len > 0 && !due,
+            "no progress"
+        );
+        kani::cover!(
+            normal && !pressure && count + 1 == RECEIPT_COLLECTION_TRIGGER && !due,
+            "below trigger"
+        );
+        kani::cover!(
+            normal && !pressure && count == RECEIPT_COLLECTION_TRIGGER && due,
+            "trigger"
+        );
+        kani::cover!(normal && count == RECEIPT_WINDOW && due, "cap");
+        kani::cover!(!registered && !sweep && count == 0 && due, "registration");
+        kani::cover!(registered && sweep && count == 0 && due, "sweep");
+    }
 }

@@ -39,3 +39,5 @@ impl Probe {
         )
     }
 }
+
+pub use super::receipts::{collection, prefix};

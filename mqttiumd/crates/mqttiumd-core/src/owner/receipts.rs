@@ -9,6 +9,44 @@ use alloc::collections::VecDeque;
 /// Targeted reception mutant: closing a live unknown hole is never permitted.
 const MUTANT_CONFIRM_UNKNOWN: bool = false;
 
+/// Resume at a known consumed prefix. A missing entry also ends the scan.
+#[inline]
+pub fn prefix(mut cursor: usize, at: impl Fn(usize) -> Option<bool>) -> usize {
+    while at(cursor) == Some(true) {
+        cursor += 1;
+    }
+    cursor
+}
+
+/// Select a whole prefix and copy its last closure, including the payload
+/// and publication frontiers. Registration and sweeps may send an empty one.
+#[inline]
+pub fn collection(
+    registered: bool,
+    sweep: bool,
+    pressured: bool,
+    len: usize,
+    consumed: usize,
+    acknowledged: ReceiptClosure,
+    at: impl FnOnce(usize) -> ReceiptClosure,
+) -> Option<ReceiptCollection> {
+    let consumed = if MUTANT_CONFIRM_UNKNOWN {
+        len
+    } else {
+        consumed
+    };
+    let consumed = consumed.min(usize::from(MAX_COLLECTION_ROWS));
+    if registered && !sweep && consumed < RECEIPT_COLLECTION_TRIGGER && !(pressured && consumed > 0)
+    {
+        return None;
+    }
+    let closure = consumed.checked_sub(1).map_or(acknowledged, at);
+    Some(ReceiptCollection {
+        closure,
+        limit: MAX_COLLECTION_ROWS,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Entry {
     boundary: ReceiptClosure,
@@ -122,27 +160,17 @@ impl State {
     }
 
     fn next_collection(&self) -> Option<ReceiptCollection> {
-        let consumed = if MUTANT_CONFIRM_UNKNOWN {
-            self.entries.len()
-        } else {
-            self.consumed
-        };
-        let consumed = consumed.min(usize::from(MAX_COLLECTION_ROWS));
-        let last = consumed.checked_sub(1).map(|last| &self.entries[last]);
-        let closure = last.map_or(self.acknowledged, |entry| entry.boundary);
         let pressured =
             !self.will_available() || ReceiptClass::ALL.iter().any(|class| self.free(*class) == 0);
-        if self.registered
-            && !self.sweep
-            && consumed < RECEIPT_COLLECTION_TRIGGER
-            && !(pressured && consumed > 0)
-        {
-            return None;
-        }
-        Some(ReceiptCollection {
-            closure,
-            limit: MAX_COLLECTION_ROWS,
-        })
+        collection(
+            self.registered,
+            self.sweep,
+            pressured,
+            self.entries.len(),
+            self.consumed,
+            self.acknowledged,
+            |last| self.entries[last].boundary,
+        )
     }
 
     /// Whether a maintenance would start a collection.
@@ -168,11 +196,9 @@ impl State {
     }
 
     fn count_consumed(&mut self) {
-        while let Some(entry) = self.entries.get(self.consumed)
-            && entry.consumed
-        {
-            self.consumed += 1;
-        }
+        self.consumed = prefix(self.consumed, |index| {
+            self.entries.get(index).map(|e| e.consumed)
+        });
     }
 
     pub(super) fn consume(&mut self, operation: Option<OperationId>) -> Result<(), CoreFault> {
