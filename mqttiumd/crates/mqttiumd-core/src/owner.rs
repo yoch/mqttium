@@ -4644,9 +4644,11 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
         let held = &self.slots[slot];
+        let pubrel = draft.effects.pubrel.and_then(|plan| plan.origin);
         if held.in_memory {
             let (packet_id, reason) = (held.packet_id, AckReason::Success);
-            self.plan_answer(held, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
+            let frame = OutboundFrame::Pubcomp { packet_id, reason };
+            self.plan_answer_frame(held, pubrel.or(held.place_origin), frame, draft)?;
             return Ok(Change::EndGiven { slot });
         }
         let operation = self.operation(draft)?;
@@ -4656,7 +4658,6 @@ impl Owner {
             packet_id: held.packet_id,
             exchange: held.exchange,
         });
-        let pubrel = draft.effects.pubrel.and_then(|plan| plan.origin);
         let in_flight = self.plan_submission(operation, recipe, None, draft)?;
         Ok(Change::Release {
             resumed: matches!(
@@ -4732,18 +4733,8 @@ impl Owner {
         self.outbox.capacity().saturating_sub(kept)
     }
 
-    /// `plan_answer_frame`, for an answer whose write nothing waits for.
-    fn plan_answer(
-        &self,
-        slot: &Slot,
-        frame: OutboundFrame,
-        draft: &mut Draft,
-    ) -> Result<(), Stop> {
-        self.plan_answer_frame(slot, frame, draft).map(|_| ())
-    }
-
     /// The frame that answers an exchange goes to the connection of the packet
-    /// that it answers (`Slot::place_origin`), and to no other. If the client
+    /// that it answers, `asked`, and to no other. If the client
     /// has left it, nothing is emitted, and the commit is reconciled all the
     /// same (ADR 0001): the client sends that packet again (MQTT-4.4.0-1), and
     /// the copy gets the answer.
@@ -4755,11 +4746,12 @@ impl Owner {
     fn plan_answer_frame(
         &self,
         slot: &Slot,
+        asked: Option<(ConnectionGeneration, u64)>,
         frame: OutboundFrame,
         draft: &mut Draft,
     ) -> Result<Option<(EffectId, ConnectionKey)>, Stop> {
         let current = self.connection_of(slot.session);
-        let asked = slot.place_origin.map(|(origin, _)| origin);
+        let asked = asked.map(|(origin, _)| origin);
         let Some(generation) = current.filter(|_| current == asked) else {
             return Ok(None);
         };
@@ -4794,7 +4786,7 @@ impl Owner {
                 publish_origin: None,
             });
         }
-        let sent = self.plan_answer_frame(slot, frame, draft)?;
+        let sent = self.plan_answer_frame(slot, slot.place_origin, frame, draft)?;
         Ok(match Next::after(&frame, sent) {
             Next::Ack { effect, connection } => Change::AckReady {
                 slot: index,
@@ -4927,7 +4919,7 @@ impl Owner {
                     }
                     frame => {
                         if let Some(frame) = frame {
-                            self.plan_answer(slot, frame, draft)?;
+                            self.plan_answer_frame(slot, slot.place_origin, frame, draft)?;
                         }
                         Change::End {
                             slot: index,
@@ -5686,6 +5678,9 @@ impl Owner {
                 let held = self.slots.get(slot).ok_or(STALE)?;
                 if held.state == SlotState::ReleaseRequested {
                     self.release_continuation = None;
+                }
+                if matches!(input.as_ref(), Some(Input::FrameResult { .. })) {
+                    self.last_step_may_unblock_work = false;
                 }
                 self.apply_exchange(slot, Event::EndedInMemory)?;
             }

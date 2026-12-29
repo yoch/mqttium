@@ -5,6 +5,7 @@ use super::*;
 use crate::contract::access::AccessCheck;
 use crate::contract::live::{Held, LivePlace, RECEIVER_BYTES};
 use crate::contract::pubsub::DeliveryDiscardReason;
+use crate::owner::exchange::Event;
 use crate::owner::lines::AHEAD;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -133,6 +134,8 @@ fn a_message_for_sessions_in_memory_has_no_command() {
     let unmatched = puback(2, PubackReason::NoMatchingSubscribers);
     assert_eq!(flow.answers[1..], [unmatched]);
     assert_eq!(flow.world.owner.slots.len(), 0);
+    // Its PUBACK is written: no work became ready for that.
+    assert!(!flow.world.owner.last_step_may_unblock_work());
 }
 
 /// At QoS 2 a publisher that can come back needs the store for its exchange, and
@@ -143,6 +146,21 @@ fn the_exchange_of_a_publisher_in_memory_stays_there() {
     let pubrec = |packet| OutboundFrame::Pubrec {
         packet_id: packet_id(packet),
         reason: AckReason::Success,
+    };
+    let pubcomp = OutboundFrame::Pubcomp {
+        packet_id: packet_id(1),
+        reason: AckReason::Success,
+    };
+    let releases = |flow: &mut Flow| {
+        flow.order += 1;
+        let pubrel = Input::Packet {
+            connection: ConnectionGeneration::new(CONN),
+            ingress_order: flow.order,
+            packet: InboundPacket::Pubrel {
+                packet_id: packet_id(1),
+            },
+        };
+        assert!(flow.offer(pubrel, None));
     };
     let mut flow = readers(ROOM);
     assert!(flow.send(Qos::ExactlyOnce, false, TOPIC, b"kept"));
@@ -159,23 +177,22 @@ fn the_exchange_of_a_publisher_in_memory_stays_there() {
         assert!(flow.send(Qos::ExactlyOnce, false, TOPIC, b"light"));
     }
     assert_eq!(flow.answers, [pubrec(1), pubrec(1)]);
-    flow.order += 1;
-    let pubrel = Input::Packet {
-        connection: ConnectionGeneration::new(CONN),
-        ingress_order: flow.order,
-        packet: InboundPacket::Pubrel {
-            packet_id: packet_id(1),
-        },
-    };
-    assert!(flow.offer(pubrel, None));
-    let pubcomp = OutboundFrame::Pubcomp {
-        packet_id: packet_id(1),
-        reason: AckReason::Success,
-    };
+    releases(&mut flow);
     assert_eq!(flow.answers[2..], [pubcomp]);
     assert!(flow.lane.is_empty());
     assert_eq!(flow.world.owner.slots.len(), 0);
     assert_eq!(writes_all(&mut flow, 11), [b"light"]);
+
+    // The PUBCOMP goes where the PUBREL comes from, wherever the message came.
+    flow.packets = 0;
+    assert!(flow.send(Qos::ExactlyOnce, false, TOPIC, b"light"));
+    let elsewhere = Event::PublishAgain((ConnectionGeneration::new(CONN + 90), 1));
+    let slots = &mut flow.world.owner.slots;
+    let row = slots.find(SessionId::new(1), packet_id(1)).expect("open");
+    slots.apply(row, elsewhere).expect("a copy");
+    flow.answers.clear();
+    releases(&mut flow);
+    assert_eq!(flow.answers, [pubcomp]);
 }
 
 /// A message that needs the store is given after its commit, and the later ones
