@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-flat-map"
+description = "Kani proof of FlatMap against a plain list, on keys that share their places"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-contract.workspace = true
+
+[lints]
+workspace = true

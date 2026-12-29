@@ -637,6 +637,25 @@ impl<K: FlatKey, V> FlatMap<K, V> {
     }
 }
 
+/// For `proofs/flat-map`: a table made from its places, and its places.
+#[cfg(kani)]
+impl<K: FlatKey, V> FlatMap<K, V> {
+    /// The map of these places. The caller answers for the place of each key.
+    #[must_use]
+    pub fn from_places(slots: [Option<(K, V)>; MIN_CAPACITY], len: usize) -> Self {
+        Self {
+            slots: Vec::from(slots),
+            len,
+        }
+    }
+
+    /// What the place `at` holds.
+    #[must_use]
+    pub fn place_at(&self, at: usize) -> Option<&(K, V)> {
+        self.slots[at].as_ref()
+    }
+}
+
 impl<K: FlatKey + Ord, V: PartialEq> PartialEq<BTreeMap<K, V>> for FlatMap<K, V> {
     fn eq(&self, other: &BTreeMap<K, V>) -> bool {
         self.len == other.len() && self.iter().all(|(k, v)| other.get(k) == Some(v))

@@ -50,6 +50,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-flat-map"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
 name = "mqttiumd-proof-lease-lighten"
 version = "0.0.0"
 dependencies = [

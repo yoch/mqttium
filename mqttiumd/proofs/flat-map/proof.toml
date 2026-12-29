@@ -1,0 +1,41 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/flat_map.rs"
+kani_flags = ["--no-assertion-reach-checks"]
+harnesses = [
+    "a_new_map_takes_a_first_key",
+    "a_removal_loses_no_other_key",
+    "an_insertion_is_found",
+]
+
+# A removal leaves a hole: the entries behind it are not found.
+[[mutants]]
+name = "nothing-moves-back"
+find = "if self.slots[(idx + 1) & mask].is_some() {"
+replace = "if false {"
+harnesses = ["a_removal_loses_no_other_key"]
+fails = ["no key is behind an empty place"]
+
+# An entry goes back past its own place.
+[[mutants]]
+name = "every-entry-moves-back"
+find = "if dist_hole < dist_curr {"
+replace = "if dist_hole != dist_curr {"
+harnesses = ["a_removal_loses_no_other_key"]
+fails = ["no key is behind an empty place"]
+
+# A key put again does not take the new value.
+[[mutants]]
+name = "old-value-kept"
+find = "return Some(core::mem::replace(v, value));"
+replace = "return Some(value);"
+harnesses = ["an_insertion_is_found"]
+fails = ["an insertion gives the value it replaces"]
+
+# A map that never held anything is searched.
+[[mutants]]
+name = "empty-map-searched"
+find = "if cap == 0 || self.len == 0 {"
+replace = "if self.len == usize::MAX {"
+harnesses = ["a_new_map_takes_a_first_key"]
+fails = ["attempt to subtract with overflow"]
