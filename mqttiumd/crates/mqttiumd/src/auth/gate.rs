@@ -359,7 +359,7 @@ impl AuthState {
             claimed: true,
             table_generation: 0,
             pool: None,
-            sources: SourceCounts::new(pool::PER_SOURCE),
+            sources: SourceCounts::new(crate::settings::PER_SOURCE),
             in_pool: 0,
             waiting: HashMap::new(),
             room: Room::default(),

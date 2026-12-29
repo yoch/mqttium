@@ -1,6 +1,8 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
 use crate::capacities::{Capacities, MOST_READS};
 use crate::session_time::{BrokerClock, CivilClock, same_civil};
+#[cfg(test)]
+use crate::settings::{CAPACITY_WAIT, CONNECT_DEADLINE};
 use crate::{
     codec::{self, Bounds, Packet, Version},
     events::{Events, delivery_text, operation, operation_text, qos0_origin},
@@ -152,12 +154,6 @@ const LIFECYCLE_RESOLVE_IN_FLIGHT: usize = mqttiumd_core::owner::PROMPT_OPEN_RES
 // probe at the writer holds a permit until its answer is disposed of.
 const _: () = assert!(crate::writer::permits::Pool::Resolve.total() <= LIFECYCLE_RESOLVE_IN_FLIGHT);
 
-/// The CONNECT timeout: a connection's CONNECT must be received within it
-/// of the acceptance, and what the broker does for a CONNECT it has taken,
-/// up to the CONNACK, has the same budget from the take
-/// (`Peer::connect_since`). A connection still pending past it is closed,
-/// silently when no answer for its session open is known.
-pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// How long a deadline charged to the peer and deferred to read what the
 /// peer sent waits before it is judged again (`Peer::read_grace`): the
 /// coordinator's passes for one such deadline are bounded by one per step
@@ -181,7 +177,7 @@ pub(crate) const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
 /// medium with no room) waits before it is sent again.
 pub(crate) const MAINTENANCE_DEFERRED: Duration = Duration::from_millis(100);
 /// How long the owner waits for the answer to a session open before its
-/// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
+/// one prompt resolution (ADR 0071): a third of [`crate::settings::CONNECT_DEADLINE`], so a
 /// resolution answered at once still reaches the client in time.
 #[cfg(test)]
 pub(crate) const OPEN_RESOLUTION_DELAY: Duration =
@@ -200,7 +196,7 @@ pub(crate) const RESOLUTION_DELAY: LogicalDuration = LogicalDuration::new(10_000
 /// The delay before the one prompt resolution of a session open under a
 /// CONNECT deadline of `connect` (`mqttiumd_connect_timeout`): a third of
 /// it, so a resolution answered at once still reaches the client in time
-/// (one second under the default [`CONNECT_DEADLINE`]), and never longer
+/// (one second under the default [`crate::settings::CONNECT_DEADLINE`]), and never longer
 /// than [`RESOLUTION_DELAY`], so that the prompt resolution never comes
 /// after the fallback it precedes, whatever the CONNECT timeout.
 pub(crate) fn open_resolution_delay_for(connect: Duration) -> LogicalDuration {
@@ -340,11 +336,6 @@ pub(crate) enum Blocked {
     /// A message-expiry sweep the writer's control lane refused.
     WriterControlLane,
 }
-/// How long a packet may wait for a credit while the broker returns none
-/// and applies no answer of the store, before its connection is closed
-/// with `input_capacity` (the default of `mqttiumd_credit_timeout`,
-/// independent of the partial-packet timeout).
-pub(crate) const CAPACITY_WAIT: Duration = Duration::from_secs(5);
 /// A summary of the observations counted is written this long after the
 /// first pass that found one unwritten.
 const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
@@ -2470,7 +2461,7 @@ struct Runtime<'a> {
     /// store, and when the head of `deferred_inputs` last left. A connection
     /// that waits for a credit, or its end for what it has in that line
     /// (`EndWait`), is closed only when nothing of the kind happened for
-    /// [`CAPACITY_WAIT`]: a wait behind other work that progresses is
+    /// [`crate::settings::CAPACITY_WAIT`]: a wait behind other work that progresses is
     /// pressure, however long it lasts.
     progress_at: peer_deadlines::Progress,
     /// The store result a test makes the core refuse once for want of an
@@ -5618,9 +5609,11 @@ impl Runtime<'_> {
     }
 
     fn transport_limits(&self) -> net::TransportLimits {
+        let bounds = &self.limits.settings.bounds;
         net::TransportLimits {
+            partial_packet: bounds.partial_packet,
+            write: bounds.write,
             room: Some(self.input_room.clone()),
-            ..self.limits.settings.bounds.transport()
         }
     }
 
@@ -16764,7 +16757,6 @@ use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 use sessions::Sessions;
 pub use start::run;
-pub(crate) use start::{STARTUP_BOUND, STOP_BOUND};
 pub(crate) use stop::{Fewest, StopPhase, StopWait};
 use turns::{ReadLine, Turns};
 use waiting_frames::{FrameLink, waiting_frames};

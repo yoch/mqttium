@@ -1,4 +1,5 @@
 //! Bounded product observations, independent of fixture-based campaign verdicts.
+use crate::settings::{MAX_LOG, QUEUE_BYTES};
 use crate::wake::Wake;
 use mqttiumd_contract::command::Recipe;
 use mqttiumd_contract::ids::{DeliveryId, OperationId, SessionId};
@@ -23,7 +24,6 @@ mod shorten;
 pub mod sink;
 mod wall_time;
 pub(crate) use line::Line;
-pub(crate) use queue::QUEUE_BYTES;
 use queue::{Others, Queue, Writer, Writing};
 use segment::Segment;
 pub(crate) use shorten::insert_text;
@@ -192,9 +192,6 @@ const MAX_COUNTS: usize = MAX_RECORD - 256;
 /// The capacity the reusable line buffer keeps: a buffer grown past it by
 /// an oversized record is released.
 const LINE_CAPACITY: usize = 2 * MAX_TIMED_RECORD;
-/// The default size of the journal file before it rotates
-/// (`mqttiumd_events_max_bytes`).
-pub(crate) const MAX_LOG: usize = 16 * 1024 * 1024;
 /// What the event file records, and what the run owes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Level {

@@ -17,7 +17,7 @@ fn one_address_has_at_most_half_of_the_room() {
             assert!(bounds.per_source >= MIN_WAITING_PER_SOURCE, "{bounds:?}");
         }
     }
-    let default = Bounds::of(300, super::super::pool::PER_SOURCE);
+    let default = Bounds::of(300, crate::settings::PER_SOURCE);
     assert_eq!((default.total, default.per_source), (600, 64));
 }
 

@@ -52,14 +52,14 @@ fn a_retry_decided_without_a_hash_gives_back_its_sources_slot() {
         runtime.reload.request.raise();
         runtime.reload_if_asked().unwrap();
         turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
-        let checks: Vec<_> = (0..crate::auth::pool::PER_SOURCE)
+        let checks: Vec<_> = (0..crate::settings::PER_SOURCE)
             .map(|n| checked_from_source(runtime, format!("after-{n}").as_bytes()))
             .collect();
         for (n, (generation, _)) in checks.iter().enumerate() {
             assert!(
                 runtime.auth.in_pool(*generation),
                 "check {n} of {} from the source waits for a slot: the retry kept one",
-                crate::auth::pool::PER_SOURCE
+                crate::settings::PER_SOURCE
             );
         }
     });
@@ -232,7 +232,7 @@ fn the_fifth_connect_of_an_address_waits_for_a_slot_of_its_address() {
     use super::reconcile_schedules::journal_of;
     with_runtime(128, |runtime, directory| {
         configure(runtime, &write_config_of(directory, &[ALICE], None));
-        let bound = crate::auth::pool::PER_SOURCE;
+        let bound = crate::settings::PER_SOURCE;
         let checks: Vec<_> = (0..bound)
             .map(|n| checked_from_source(runtime, format!("bound-{n}").as_bytes()))
             .collect();

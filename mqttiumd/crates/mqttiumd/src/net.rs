@@ -33,6 +33,7 @@ use mqttiumd_contract::pubsub::LiveOrigin;
 use crate::codec::{self, ErrorKind};
 use crate::security::{Policy, Principal};
 use crate::session_time::{BrokerClock, SystemClock, TimeError};
+use crate::settings::{PARTIAL_PACKET_TIMEOUT, WRITE_TIMEOUT};
 use crate::wake::Wake;
 
 #[cfg(all(loom, test))]
@@ -109,13 +110,6 @@ const POLL: Duration = Duration::from_millis(20);
 /// core that a loaded machine keeps away for a while costs no client its
 /// connection. One that takes none for so long is a fault, and ends it.
 const RESULT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
-/// How long a packet in progress may wait without a byte arriving, unless
-/// `mqttiumd_partial_packet_timeout` says otherwise: each byte that arrives
-/// starts it again.
-pub(crate) const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a write may wait without the peer taking a byte, unless
-/// `mqttiumd_write_timeout` says otherwise: each byte taken starts it again.
-pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The time without a byte once the core has decided to close the
 /// connection, or the peer has ended its input, unless the general one is
 /// shorter. A socket takes bytes in lumps: a client that never stops reading

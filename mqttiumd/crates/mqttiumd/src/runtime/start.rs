@@ -357,7 +357,7 @@ fn prepare_listeners(
     file: Option<&crate::config::ParsedConfig>,
     auth: &[crate::auth::gate::ListenerAuth],
     access: bool,
-    client_chain: security::ClientChain,
+    client_chain: crate::settings::ClientChain,
     room: security::PolicyRoom,
 ) -> Result<Prepared, Failure> {
     use crate::config::BindTo;
@@ -460,7 +460,7 @@ fn prepare_listeners(
                 max_topic_alias: 0,
                 // As many as the settings say once the run has them.
                 open: 0,
-                places: crate::net::Places::new(security::MAX_UNAUTHENTICATED),
+                places: crate::net::Places::new(crate::settings::MAX_UNAUTHENTICATED),
                 arriving: 0,
             },
             bind: Bind {
@@ -1887,16 +1887,6 @@ pub(super) fn registration_pass(
     runtime.drain_inputs()?;
     runtime.dispatch()
 }
-
-/// How long the writer's boot (its store opened and its epoch written) may
-/// complete no step before the coordinator refuses the start-up with
-/// `startup_deadline`, and how long it waits for each answer after it (the
-/// default of `mqttiumd_startup_timeout`).
-pub(crate) const STARTUP_BOUND: Duration = Duration::from_secs(60);
-
-/// How long a phase of the stop may complete no step before it is reported
-/// incomplete (the default of `mqttiumd_stop_timeout`).
-pub(crate) const STOP_BOUND: Duration = Duration::from_secs(60);
 
 /// The bound of a test's stop: shorter than `STOP_BOUND`, for the tests
 /// that hold a thread past it.

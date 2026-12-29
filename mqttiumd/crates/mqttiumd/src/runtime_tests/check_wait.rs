@@ -10,7 +10,8 @@ use crate::auth::gate::{
     AuthState, STAGE_POOL_UNAVAILABLE, STAGE_QUEUE_WAIT_FULL, STAGE_SOURCE_WAIT_FULL,
 };
 use crate::auth::passwd::{MAX_ITERATIONS, pbkdf2_sha512};
-use crate::auth::pool::{PER_SOURCE, WORKERS};
+use crate::auth::pool::WORKERS;
+use crate::settings::PER_SOURCE;
 use std::net::{IpAddr, Ipv4Addr};
 
 const A: IpAddr = address(1);

@@ -48,9 +48,6 @@ use crate::wake::Wake;
 
 /// Two workers: a flood of costly CONNECTs takes two cores at most.
 pub const WORKERS: usize = 2;
-/// The most checks one source address may have queued or running, by default
-/// (`mqttiumd_auth_per_source`).
-pub const PER_SOURCE: u8 = 4;
 /// The queue is never deeper than this, whatever the calibration says.
 pub const MAX_DEPTH: usize = 4_096;
 

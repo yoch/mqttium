@@ -10831,7 +10831,7 @@ fn tls_test_client_on(
         min_version: rustls::ProtocolVersion::TLSv1_3,
         places: net::Places::new(1),
         websocket: None,
-        handshake_timeout: crate::security::HANDSHAKE_TIMEOUT,
+        handshake_timeout: crate::settings::HANDSHAKE_TIMEOUT,
         limits: crate::net::TransportLimits::DEFAULT,
         clock: runtime.clock.clone(),
         #[cfg(feature = "test-hooks")]

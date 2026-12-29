@@ -17,6 +17,53 @@ pub const DEFAULT_CLIENT_ID_BYTES: u16 = 1_024;
 /// The longest topic name and filter without `mqttiumd_max_topic_bytes`.
 pub const DEFAULT_TOPIC_BYTES: u16 = 1_024;
 
+/// The default size of the journal file before it rotates
+/// (`mqttiumd_events_max_bytes`).
+pub const MAX_LOG: usize = 16 * 1024 * 1024;
+/// The default room of the journal's queue, in bytes (`mqttiumd_events_queue_bytes`).
+pub const QUEUE_BYTES: usize = 1 << 20;
+/// The TLS handshakes in progress at once on a listener, by default
+/// (`mqttiumd_tls_max_handshakes`).
+pub const MAX_UNAUTHENTICATED: usize = 64;
+/// The most bytes of one certificate of a chain, by default
+/// (`mqttiumd_tls_certificate_bytes`).
+pub const CERT_BYTES: usize = 8 * 1024;
+/// The most certificates of a chain, by default
+/// (`mqttiumd_tls_chain_certificates`).
+pub const CHAIN_CERTS: usize = 4;
+/// The most checks one source address may have queued or running, by default
+/// (`mqttiumd_auth_per_source`).
+pub const PER_SOURCE: u8 = 4;
+/// How long the writer's boot (its store opened and its epoch written) may
+/// complete no step before the coordinator refuses the start-up with
+/// `startup_deadline`, and how long it waits for each answer after it (the
+/// default of `mqttiumd_startup_timeout`).
+pub(crate) const STARTUP_BOUND: Duration = Duration::from_secs(60);
+/// How long a phase of the stop may complete no step before it is reported
+/// incomplete (the default of `mqttiumd_stop_timeout`).
+pub(crate) const STOP_BOUND: Duration = Duration::from_secs(60);
+/// The CONNECT timeout: a connection's CONNECT must be received within it
+/// of the acceptance, and what the broker does for a CONNECT it has taken,
+/// up to the CONNACK, has the same budget from the take
+/// (`Peer::connect_since`). A connection still pending past it is closed,
+/// silently when no answer for its session open is known.
+pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
+/// How long a packet may wait for a credit while the broker returns none
+/// and applies no answer of the store, before its connection is closed
+/// with `input_capacity` (the default of `mqttiumd_credit_timeout`,
+/// independent of the partial-packet timeout).
+pub(crate) const CAPACITY_WAIT: Duration = Duration::from_secs(5);
+/// The default time of a TLS client for its first record, then for the end of
+/// its handshake (`mqttiumd_tls_handshake_timeout`).
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a packet in progress may wait without a byte arriving, unless
+/// `mqttiumd_partial_packet_timeout` says otherwise: each byte that arrives
+/// starts it again.
+pub(crate) const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a write may wait without the peer taking a byte, unless
+/// `mqttiumd_write_timeout` says otherwise: each byte taken starts it again.
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// What the run holds at most, as far as the configuration writes it.
@@ -75,7 +122,7 @@ pub struct Settings {
     pub tls_max_handshakes: usize,
     /// `mqttiumd_tls_chain_certificates` and
     /// `mqttiumd_tls_certificate_bytes`: the bounds of a client's chain.
-    pub client_chain: crate::security::ClientChain,
+    pub client_chain: ClientChain,
     /// `mqttiumd_auth_per_source`: password checks one source address has
     /// in the pool at once; its next CONNECTs wait.
     pub auth_per_source: u8,
@@ -131,17 +178,17 @@ impl Default for Settings {
             startup_warnings: StartupWarnings::default(),
             max_packet_size: None,
             check_retain_source: true,
-            events_max_bytes: crate::events::MAX_LOG as u64,
-            events_queue_bytes: crate::events::QUEUE_BYTES as u64,
+            events_max_bytes: MAX_LOG as u64,
+            events_queue_bytes: QUEUE_BYTES as u64,
             log_checkpoint_bytes: None,
             stored_messages_limit: None,
             clean_session_messages_limit: None,
             transit_messages_limit: None,
             max_connections: None,
             bounds: Bounds::DEFAULT,
-            tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
-            client_chain: crate::security::ClientChain::DEFAULT,
-            auth_per_source: crate::auth::pool::PER_SOURCE,
+            tls_max_handshakes: MAX_UNAUTHENTICATED,
+            client_chain: ClientChain::DEFAULT,
+            auth_per_source: PER_SOURCE,
             max_client_id_bytes: DEFAULT_CLIENT_ID_BYTES,
             max_topic_bytes: DEFAULT_TOPIC_BYTES,
             persistent_client_expiration: None,
@@ -182,6 +229,23 @@ impl Settings {
     }
 }
 
+/// The bounds of a client's certificate chain: at most `certificates`
+/// (the leaf included) of at most `certificate_bytes` each, and
+/// `security::CHAIN_BYTES` in all (`mqttiumd_tls_chain_certificates`,
+/// `mqttiumd_tls_certificate_bytes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientChain {
+    pub certificates: usize,
+    pub certificate_bytes: usize,
+}
+
+impl ClientChain {
+    pub const DEFAULT: Self = Self {
+        certificates: CHAIN_CERTS,
+        certificate_bytes: CERT_BYTES,
+    };
+}
+
 /// The time bounds of the run that native settings open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
@@ -215,24 +279,15 @@ pub struct Bounds {
 
 impl Bounds {
     pub const DEFAULT: Self = Self {
-        startup: crate::runtime::STARTUP_BOUND,
-        stop: crate::runtime::STOP_BOUND,
-        connect: crate::runtime::CONNECT_DEADLINE,
-        credit: crate::runtime::CAPACITY_WAIT,
-        tls_handshake: crate::security::HANDSHAKE_TIMEOUT,
-        partial_packet: crate::net::PARTIAL_PACKET_TIMEOUT,
-        write: crate::net::WRITE_TIMEOUT,
+        startup: STARTUP_BOUND,
+        stop: STOP_BOUND,
+        connect: CONNECT_DEADLINE,
+        credit: CAPACITY_WAIT,
+        tls_handshake: HANDSHAKE_TIMEOUT,
+        partial_packet: PARTIAL_PACKET_TIMEOUT,
+        write: WRITE_TIMEOUT,
         clock: crate::session_time::ClockStart::DEFAULT,
     };
-
-    /// The bounds that the transport of a connection keeps itself.
-    pub(crate) fn transport(&self) -> crate::net::TransportLimits {
-        crate::net::TransportLimits {
-            partial_packet: self.partial_packet,
-            write: self.write,
-            room: None,
-        }
-    }
 }
 
 impl Default for Bounds {
@@ -724,7 +779,7 @@ pub struct Applied {
     pub max_packet_size: Option<u32>,
     pub bounds: Bounds,
     pub tls_max_handshakes: usize,
-    pub client_chain: crate::security::ClientChain,
+    pub client_chain: ClientChain,
     pub auth_per_source: u8,
     pub max_client_id_bytes: u16,
     pub max_topic_bytes: u16,
@@ -746,9 +801,9 @@ impl Applied {
         connection_messages: true,
         max_packet_size: None,
         bounds: Bounds::DEFAULT,
-        tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
-        client_chain: crate::security::ClientChain::DEFAULT,
-        auth_per_source: crate::auth::pool::PER_SOURCE,
+        tls_max_handshakes: MAX_UNAUTHENTICATED,
+        client_chain: ClientChain::DEFAULT,
+        auth_per_source: PER_SOURCE,
         max_client_id_bytes: DEFAULT_CLIENT_ID_BYTES,
         max_topic_bytes: DEFAULT_TOPIC_BYTES,
         persistent_client_expiration: None,

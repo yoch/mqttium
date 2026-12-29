@@ -3,6 +3,7 @@
 use crate::capacities::Capacities;
 use crate::codec;
 use crate::config::{ListenerTransport, ParsedListener, TlsFloor};
+use crate::settings::{CERT_BYTES, CHAIN_CERTS, ClientChain, MAX_UNAUTHENTICATED};
 use mqttiumd_contract::packet::InboundPacket;
 use mqttiumd_contract::pubsub::{FilterList, SubscriptionFilter};
 use mqttiumd_contract::topic;
@@ -27,12 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const MAX_UNAUTHENTICATED: usize = 64;
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HANDSHAKE_BYTES: usize = 64 * 1024;
-pub const CERT_BYTES: usize = 8 * 1024;
 pub const CHAIN_BYTES: usize = 32 * 1024;
-pub const CHAIN_CERTS: usize = 4;
 pub const TLS_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const PEM_BYTES: usize = 48 * 1024;
 const KEY_BYTES: usize = 16 * 1024;
@@ -403,34 +400,6 @@ pub fn try_listeners(
         }
     }
     (refusals, warnings)
-}
-
-/// The bounds of a client's certificate chain: at most `certificates`
-/// (the leaf included) of at most `certificate_bytes` each, and
-/// [`CHAIN_BYTES`] in all (`mqttiumd_tls_chain_certificates`,
-/// `mqttiumd_tls_certificate_bytes`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClientChain {
-    pub certificates: usize,
-    pub certificate_bytes: usize,
-}
-
-impl ClientChain {
-    pub const DEFAULT: Self = Self {
-        certificates: CHAIN_CERTS,
-        certificate_bytes: CERT_BYTES,
-    };
-
-    /// Whether the chain of `leaf` and `rest` is within these bounds.
-    fn admits(self, leaf: &CertificateDer<'_>, rest: &[CertificateDer<'_>]) -> bool {
-        rest.len() < self.certificates
-            && !leaf.is_empty()
-            && leaf.len() <= self.certificate_bytes
-            && rest
-                .iter()
-                .all(|cert| !cert.is_empty() && cert.len() <= self.certificate_bytes)
-            && leaf.len() + rest.iter().map(|cert| cert.len()).sum::<usize>() <= CHAIN_BYTES
-    }
 }
 
 /// The listener a transport came through, an index into the listeners the
@@ -990,6 +959,17 @@ impl Policy {
     }
 }
 
+/// Whether the chain of `leaf` and `rest` is within the bounds of `chain`.
+fn admits(chain: ClientChain, leaf: &CertificateDer<'_>, rest: &[CertificateDer<'_>]) -> bool {
+    rest.len() < chain.certificates
+        && !leaf.is_empty()
+        && leaf.len() <= chain.certificate_bytes
+        && rest
+            .iter()
+            .all(|cert| !cert.is_empty() && cert.len() <= chain.certificate_bytes)
+        && leaf.len() + rest.iter().map(|cert| cert.len()).sum::<usize>() <= CHAIN_BYTES
+}
+
 fn chain_bounded(chain: &[CertificateDer<'_>]) -> bool {
     !chain.is_empty()
         && chain.len() <= CHAIN_CERTS
@@ -1048,7 +1028,7 @@ impl ClientCertVerifier for AllowedClients {
         rest: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        if !self.chain.admits(leaf, rest) {
+        if !admits(self.chain, leaf, rest) {
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::BadEncoding,
             ));

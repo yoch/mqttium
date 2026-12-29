@@ -3,7 +3,8 @@
 use super::arrival::Place;
 use super::intake::{Allowance, Behind, Reads};
 use super::*;
-use crate::security::{HANDSHAKE_BYTES, HANDSHAKE_TIMEOUT};
+use crate::security::HANDSHAKE_BYTES;
+use crate::settings::HANDSHAKE_TIMEOUT;
 use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
 use std::io::BufRead as _;
 use std::ops::Range;
@@ -1913,7 +1914,7 @@ pub(super) mod tests {
     use super::*;
     use crate::net::intake_tests::whole;
     use crate::net::room::{Holder, OWN, Verdict};
-    use crate::security::{HANDSHAKE_TIMEOUT, Security, TlsFiles};
+    use crate::security::{Security, TlsFiles};
     use crate::session_time::testing::{system, ticks_of};
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};

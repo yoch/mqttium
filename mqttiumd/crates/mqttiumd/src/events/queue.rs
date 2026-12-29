@@ -42,8 +42,6 @@ mod loom_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;
 
-/// The default room of the queue, in bytes (`mqttiumd_events_queue_bytes`).
-pub(crate) const QUEUE_BYTES: usize = 1 << 20;
 /// The shortest time between two tries of a file that refuses its lines.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// The capacity of a buffer of lines, from the start and once they are
