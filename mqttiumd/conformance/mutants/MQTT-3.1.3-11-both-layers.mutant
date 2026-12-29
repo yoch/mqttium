@@ -1,8 +1,7 @@
 diff --git a/mqttiumd/crates/mqttiumd-contract/src/will.rs b/mqttiumd/crates/mqttiumd-contract/src/will.rs
-index dcfcbd395..a37e0df79 100644
 --- a/mqttiumd/crates/mqttiumd-contract/src/will.rs
 +++ b/mqttiumd/crates/mqttiumd-contract/src/will.rs
-@@ -39,7 +39,12 @@ impl WillSpec {
+@@ -113,7 +113,12 @@ impl WillSpec {
      pub fn check(&self) -> Result<(), RecipeError> {
          if self.topic.is_empty()
              || self.topic.len() > MAX_WILL_TOPIC_BYTES
@@ -16,8 +15,8 @@ index dcfcbd395..a37e0df79 100644
          {
              return Err(RecipeError::InvalidField("will_topic"));
          }
-@@ -116,7 +121,12 @@ pub struct WillPublication {
- }
+@@ -301,7 +306,12 @@ impl WillHead {
+ 
  impl WillPublication {
      pub(crate) fn check(&self) -> Result<(), RecipeError> {
 -        if !crate::topic::valid_name(self.topic.as_slice())
@@ -31,10 +30,9 @@ index dcfcbd395..a37e0df79 100644
          {
              return Err(RecipeError::InvalidField("will_publication"));
 diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-index c5a698d01..bf505e0de 100644
 --- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 +++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-@@ -973,7 +973,8 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
+@@ -1016,7 +1016,8 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
      let mut will_separators = 0;
      let will_fields = if will {
          let will_properties = versioned_properties(version, &mut input, Context::Will)?;
