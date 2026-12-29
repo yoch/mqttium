@@ -31,9 +31,7 @@ jobs:
     name: contracts
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    # The normal and the instrumented suites of the stores and of the lab.
-    # Measured on the hosted runner when it also played the campaigns below:
-    # 43 minutes.
+    # Twelve minutes on the hosted runner.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -56,8 +54,51 @@ jobs:
         run: python -m pip install --disable-pip-version-check -r tests/oracle/requirements.txt
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The job `runtime` plays the tests of the product, in its two builds.
+      # The jobs `runtime` and `runtime-hooks` play the tests of the product.
       - run: cargo test --workspace --exclude mqttiumd --locked
+      - name: Validate the contracts and scenario P1-02
+        run: >-
+          cargo run --quiet --locked -p mqttiumd-lab -- validate
+          --contracts contracts/v1
+          --scenario tests/scenarios/p1/P1-02.json
+      # A second, unrelated JSON Schema implementation must read the schema
+      # files the same way. Versions are pinned in tools/requirements.txt.
+      - name: Derived contract files are up to date
+        run: python tools/build_corpus.py --check
+      # Installs nothing: fake tools on a private PATH.
+      - name: The installer recognises the pinned tools only
+        run: bash tools/test-install-tools.sh
+      - name: Second schema reader
+        run: |
+          python -m pip install --disable-pip-version-check -r tools/requirements.txt
+          python tools/check_schemas.py
+          cargo build -p mqttiumd --locked
+          python tools/test_product_event_details.py
+
+  # The stores and the bench in the builds that have points where a write fails
+  # or the process is killed. No product has them.
+  fault-points:
+    name: fault points
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    # Ten minutes when it was the second half of the job above.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          rustc --version --verbose
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - name: Install the oracle used by the Rust vertical tests
+        run: python -m pip install --disable-pip-version-check -r tests/oracle/requirements.txt
       # The kill points of the store exist in a build with their feature only
       # (`log-write-points`, which `kill-points` of the bench turns on), which
       # no manifest may turn on: a product build never carries them. The tests
@@ -87,24 +128,6 @@ jobs:
             dependency_feature_unification_cannot_silently_change_the_rebuilt_binary \
             2>&1 | tee "$RUNNER_TEMP/store-features.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/store-features.log"
-      - name: Validate the contracts and scenario P1-02
-        run: >-
-          cargo run --quiet --locked -p mqttiumd-lab -- validate
-          --contracts contracts/v1
-          --scenario tests/scenarios/p1/P1-02.json
-      # A second, unrelated JSON Schema implementation must read the schema
-      # files the same way. Versions are pinned in tools/requirements.txt.
-      - name: Derived contract files are up to date
-        run: python tools/build_corpus.py --check
-      # Installs nothing: fake tools on a private PATH.
-      - name: The installer recognises the pinned tools only
-        run: bash tools/test-install-tools.sh
-      - name: Second schema reader
-        run: |
-          python -m pip install --disable-pip-version-check -r tools/requirements.txt
-          python tools/check_schemas.py
-          cargo build -p mqttiumd --locked
-          python tools/test_product_event_details.py
 
   # The oracle, and the crash campaigns that it judges, beside the suites:
   # each says what it has to say though the other fails.
@@ -434,15 +457,14 @@ jobs:
               python3 proofs/prove.py {} > proofs/target/said/{} 2>&1; ended=$?
               cat proofs/target/said/{}; exit $ended'
 
-  # The product executable: its unit and white-box runtime tests in the
-  # normal and the instrumented (`test-hooks`) configurations.
+  # The product as it is: its unit and white-box runtime tests, and the
+  # executable in its two modes.
   runtime:
     name: runtime
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    # Measured on the hosted runner before the tests played twice were taken
-    # out: 33 minutes in all. The limit is about twice that.
-    timeout-minutes: 75
+    # Fourteen minutes on the hosted runner.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -468,6 +490,26 @@ jobs:
           MQTTIUMD_TEST_BROKER_ARGS: "--io-threads 2"
           RUST_TEST_THREADS: "12"
         run: cargo test -p mqttiumd --test '*' --locked
+
+  # The same with the test hooks, the recording build and the one distributed.
+  runtime-hooks:
+    name: runtime with hooks
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    # Eleven minutes when it was the second half of the job above.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          rustc --version --verbose
+      - name: Allow unprivileged user namespaces for time-namespace tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # The library, and the tests of the executable that say something else
       # with the hooks.
       - name: Product tests and lints, instrumented build
