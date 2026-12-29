@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-recipe-openings"
+description = "Kani proofs of the stored openings of a session, with their Will and owner, kind 8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-contract.workspace = true
+
+[lints]
+workspace = true

@@ -4,9 +4,7 @@
 //! A policy/binding change never changes the business revision carried by
 //! existing routes, inbound markers and recipient obligations (ADR 0029).
 
-use alloc::vec::Vec;
-
-use crate::command::RecipeError;
+use crate::command::{RecipeError, Sink, decode_whole, encode_header};
 use crate::ids::{OperationId, Revision, SessionId};
 use crate::packet::SharedBytes;
 
@@ -297,11 +295,40 @@ impl SessionLifecycle {
         Ok(())
     }
 
-    /// Body of canonical format1/kind8. Existing kinds keep their bytes.
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// Appends the canonical kind-8 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-8 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(bytes: &[u8]) -> Result<Self, RecipeError> {
+        decode_whole(bytes, |reader| Self::decode(&mut reader.bytes), Self::check)
+    }
+
+    /// Writes the recipe from its kind on.
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.push(8);
         out.extend_from_slice(&self.operation.to_be_bytes());
-        match &self.action {
-            SessionAction::OpenWillAt {
+        self.action.encode(out);
+    }
+
+    /// Reads what follows the kind in what [`Self::encode`] writes; the check is
+    /// yet to do.
+    pub fn decode(bytes: &mut &[u8]) -> Result<Self, RecipeError> {
+        let operation = read_operation(bytes)?;
+        let action = SessionAction::decode(bytes)?;
+        Ok(Self { operation, action })
+    }
+}
+
+impl SessionAction {
+    /// Writes it from its tag on. Existing tags keep their bytes.
+    pub fn encode(&self, out: &mut impl Sink) {
+        match self {
+            Self::OpenWillAt {
                 client_id,
                 expected,
                 clean_start,
@@ -310,49 +337,12 @@ impl SessionLifecycle {
                 will,
                 owner,
             } => {
-                let properties = will
-                    .as_ref()
-                    .is_some_and(|spec| spec.properties != Default::default());
-                let extended = properties
-                    || owner.is_some()
-                    || will
-                        .as_ref()
-                        .is_some_and(|spec| spec.qos != crate::packet::Qos::AtLeastOnce);
-                out.push(if properties {
-                    9
-                } else if extended {
-                    8
-                } else if will.as_ref().is_some_and(|spec| spec.retain) {
-                    7
-                } else {
-                    5
-                });
-                out.push(u8::from(*clean_start));
-                encode_expiry(out, *expiry);
-                out.push(u8::from(expected.is_some()));
-                if let Some(guard) = expected {
-                    encode_guard(out, *guard);
-                }
-                out.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
-                out.extend_from_slice(client_id.as_slice());
-                out.extend_from_slice(&now.to_be_bytes());
-                if extended {
-                    out.push(u8::from(owner.is_some()));
-                    if let Some(owner) = owner {
-                        out.extend_from_slice(&(owner.len() as u16).to_be_bytes());
-                        out.extend_from_slice(owner.as_slice());
-                    }
-                }
-                out.push(u8::from(will.is_some()));
-                if let Some(spec) = will {
-                    if extended {
-                        out.push(u8::from(spec.retain));
-                        out.push(spec.qos.to_wire());
-                    }
-                    spec.encode(out, properties);
-                }
+                let tag = armed_tag(will.as_ref(), owner.as_ref());
+                out.push(tag);
+                encode_opening(out, *clean_start, *expiry, *expected, client_id, *now);
+                encode_armed(out, tag, will.as_ref(), owner.as_ref());
             }
-            SessionAction::EndWill {
+            Self::EndWill {
                 guard,
                 expiry,
                 observed_at,
@@ -364,7 +354,7 @@ impl SessionLifecycle {
                 out.extend_from_slice(&observed_at.to_be_bytes());
                 out.push(u8::from(*publish));
             }
-            SessionAction::Open {
+            Self::Open {
                 client_id,
                 expected,
                 clean_start,
@@ -384,7 +374,7 @@ impl SessionLifecycle {
                 out.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
                 out.extend_from_slice(client_id.as_slice());
             }
-            SessionAction::OpenAt {
+            Self::OpenAt {
                 client_id,
                 expected,
                 clean_start,
@@ -392,17 +382,9 @@ impl SessionLifecycle {
                 now,
             } => {
                 out.push(2);
-                out.push(u8::from(*clean_start));
-                encode_expiry(out, *expiry);
-                out.push(u8::from(expected.is_some()));
-                if let Some(guard) = expected {
-                    encode_guard(out, *guard);
-                }
-                out.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
-                out.extend_from_slice(client_id.as_slice());
-                out.extend_from_slice(&now.to_be_bytes());
+                encode_opening(out, *clean_start, *expiry, *expected, client_id, *now);
             }
-            SessionAction::Detach {
+            Self::Detach {
                 guard,
                 expiry,
                 observed_at,
@@ -412,7 +394,7 @@ impl SessionLifecycle {
                 encode_expiry(out, *expiry);
                 out.extend_from_slice(&observed_at.to_be_bytes());
             }
-            SessionAction::Expire {
+            Self::Expire {
                 guard,
                 detached,
                 now,
@@ -426,7 +408,7 @@ impl SessionLifecycle {
                 }
                 out.extend_from_slice(&now.to_be_bytes());
             }
-            SessionAction::Close { guard, reason } => {
+            Self::Close { guard, reason } => {
                 out.push(1);
                 encode_guard(out, *guard);
                 out.push(match reason {
@@ -440,73 +422,13 @@ impl SessionLifecycle {
         }
     }
 
-    pub(crate) fn decode(bytes: &mut &[u8]) -> Result<Self, RecipeError> {
-        let operation = read_operation(bytes)?;
-        let action = match read_byte(bytes)? {
+    /// Reads what [`Self::encode`] writes.
+    pub fn decode(bytes: &mut &[u8]) -> Result<Self, RecipeError> {
+        Ok(match read_byte(bytes)? {
             tag @ (5 | 7 | 8 | 9) => {
-                let clean_start = read_bool(bytes)?;
-                let expiry = read_expiry(bytes)?;
-                let expected = if read_bool(bytes)? {
-                    Some(read_guard(bytes)?)
-                } else {
-                    None
-                };
-                let raw = take(bytes, 2)?;
-                let n = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
-                let client_id = SharedBytes::copy_from(take(bytes, n)?, MAX_SESSION_CLIENT_BYTES)
-                    .map_err(|_| RecipeError::AllocationFailed)?;
-                let now = read_u64(bytes)?;
-                let owner = if tag >= 8 && read_bool(bytes)? {
-                    let raw = take(bytes, 2)?;
-                    let n = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
-                    if n > MAX_SESSION_OWNER_BYTES {
-                        return Err(RecipeError::InvalidField("session_owner"));
-                    }
-                    Some(
-                        SharedBytes::copy_from(take(bytes, n)?, MAX_SESSION_OWNER_BYTES)
-                            .map_err(|_| RecipeError::AllocationFailed)?,
-                    )
-                } else {
-                    None
-                };
-                let will = if read_bool(bytes)? {
-                    let (retain, qos) = if tag >= 8 {
-                        let retain = read_bool(bytes)?;
-                        let qos = crate::packet::Qos::from_wire(read_byte(bytes)?)
-                            .ok_or(RecipeError::InvalidField("will_qos"))?;
-                        (retain, qos)
-                    } else {
-                        (tag == 7, crate::packet::Qos::AtLeastOnce)
-                    };
-                    let mut reader = crate::command::Reader { bytes };
-                    let mut value = crate::will::WillSpec::decode(&mut reader, retain, tag == 9)?;
-                    *bytes = reader.bytes;
-                    value.qos = qos;
-                    Some(value)
-                } else if tag == 7 {
-                    return Err(RecipeError::InvalidField("retained_will_required"));
-                } else {
-                    None
-                };
-                // Action9 is the only form of the properties of a Will, action8
-                // that of an owner or of a Will at another QoS than 1 without
-                // them. None is an alias of another.
-                if tag == 9
-                    && will
-                        .as_ref()
-                        .is_none_or(|spec| spec.properties == Default::default())
-                {
-                    return Err(RecipeError::InvalidField("noncanonical_open_will"));
-                }
-                if tag == 8
-                    && owner.is_none()
-                    && will
-                        .as_ref()
-                        .is_none_or(|spec| spec.qos == crate::packet::Qos::AtLeastOnce)
-                {
-                    return Err(RecipeError::InvalidField("noncanonical_open_will"));
-                }
-                SessionAction::OpenWillAt {
+                let (clean_start, expiry, expected, client_id, now) = read_opening(bytes)?;
+                let (will, owner) = read_armed(bytes, tag)?;
+                Self::OpenWillAt {
                     client_id,
                     expected,
                     clean_start,
@@ -516,7 +438,7 @@ impl SessionLifecycle {
                     owner,
                 }
             }
-            6 => SessionAction::EndWill {
+            6 => Self::EndWill {
                 guard: read_guard(bytes)?,
                 expiry: read_expiry(bytes)?,
                 observed_at: read_u64(bytes)?,
@@ -538,7 +460,7 @@ impl SessionLifecycle {
                 let len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
                 let client_id = SharedBytes::copy_from(take(bytes, len)?, MAX_SESSION_CLIENT_BYTES)
                     .map_err(|_| RecipeError::AllocationFailed)?;
-                SessionAction::Open {
+                Self::Open {
                     client_id,
                     expected,
                     clean_start,
@@ -555,22 +477,11 @@ impl SessionLifecycle {
                     4 => SessionEndReason::PolicyRevoked,
                     _ => return Err(RecipeError::InvalidField("session_end_reason")),
                 };
-                SessionAction::Close { guard, reason }
+                Self::Close { guard, reason }
             }
             2 => {
-                let clean_start = read_bool(bytes)?;
-                let expiry = read_expiry(bytes)?;
-                let expected = if read_bool(bytes)? {
-                    Some(read_guard(bytes)?)
-                } else {
-                    None
-                };
-                let raw = take(bytes, 2)?;
-                let len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
-                let client_id = SharedBytes::copy_from(take(bytes, len)?, MAX_SESSION_CLIENT_BYTES)
-                    .map_err(|_| RecipeError::AllocationFailed)?;
-                let now = read_u64(bytes)?;
-                SessionAction::OpenAt {
+                let (clean_start, expiry, expected, client_id, now) = read_opening(bytes)?;
+                Self::OpenAt {
                     client_id,
                     expected,
                     clean_start,
@@ -582,7 +493,7 @@ impl SessionLifecycle {
                 let guard = read_guard(bytes)?;
                 let expiry = read_expiry(bytes)?;
                 let observed_at = read_u64(bytes)?;
-                SessionAction::Detach {
+                Self::Detach {
                     guard,
                     expiry,
                     observed_at,
@@ -597,7 +508,7 @@ impl SessionLifecycle {
                     None
                 };
                 let now = read_u64(bytes)?;
-                SessionAction::Expire {
+                Self::Expire {
                     guard,
                     detached: SessionDetachment {
                         operation,
@@ -607,14 +518,166 @@ impl SessionLifecycle {
                 }
             }
             _ => return Err(RecipeError::InvalidField("session_action")),
-        };
-        let result = Self { operation, action };
-        result.check()?;
-        Ok(result)
+        })
     }
 }
 
-fn encode_expiry(out: &mut Vec<u8>, expiry: SessionExpiry) {
+/// What an opening is made of, before its Will: whether it starts clean, its
+/// expiry, the session that it expects, its client identifier and its instant.
+pub type Opening = (bool, SessionExpiry, Option<SessionGuard>, SharedBytes, u64);
+
+pub fn encode_opening(
+    out: &mut impl Sink,
+    clean_start: bool,
+    expiry: SessionExpiry,
+    expected: Option<SessionGuard>,
+    client_id: &SharedBytes,
+    now: u64,
+) {
+    out.push(u8::from(clean_start));
+    encode_expiry(out, expiry);
+    out.push(u8::from(expected.is_some()));
+    if let Some(guard) = expected {
+        encode_guard(out, guard);
+    }
+    out.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
+    out.extend_from_slice(client_id.as_slice());
+    out.extend_from_slice(&now.to_be_bytes());
+}
+
+pub fn read_opening(bytes: &mut &[u8]) -> Result<Opening, RecipeError> {
+    let clean_start = read_bool(bytes)?;
+    let expiry = read_expiry(bytes)?;
+    let expected = if read_bool(bytes)? {
+        Some(read_guard(bytes)?)
+    } else {
+        None
+    };
+    let raw = take(bytes, 2)?;
+    let len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+    let client_id = SharedBytes::copy_from(take(bytes, len)?, MAX_SESSION_CLIENT_BYTES)
+        .map_err(|_| RecipeError::AllocationFailed)?;
+    let now = read_u64(bytes)?;
+    Ok((clean_start, expiry, expected, client_id, now))
+}
+
+/// The one tag of an opening with this Will and this owner: 9 for the properties
+/// of a Will, 8 for an owner or for a Will at another QoS than 1 without them, 7
+/// for a Will with RETAIN, 5 for any other.
+#[must_use]
+pub fn armed_tag(will: Option<&crate::will::WillSpec>, owner: Option<&SharedBytes>) -> u8 {
+    if will.is_some_and(|spec| spec.properties != Default::default()) {
+        9
+    } else if owner.is_some()
+        || will.is_some_and(|spec| spec.qos != crate::packet::Qos::AtLeastOnce)
+    {
+        8
+    } else if will.is_some_and(|spec| spec.retain) {
+        7
+    } else {
+        5
+    }
+}
+
+/// Writes the owner of a session, or that it has none.
+pub fn encode_owner(out: &mut impl Sink, owner: Option<&SharedBytes>) {
+    out.push(u8::from(owner.is_some()));
+    if let Some(owner) = owner {
+        out.extend_from_slice(&(owner.len() as u16).to_be_bytes());
+        out.extend_from_slice(owner.as_slice());
+    }
+}
+
+/// Reads what [`encode_owner`] writes.
+pub fn read_owner(bytes: &mut &[u8]) -> Result<Option<SharedBytes>, RecipeError> {
+    Ok(if read_bool(bytes)? {
+        let raw = take(bytes, 2)?;
+        let n = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+        if n > MAX_SESSION_OWNER_BYTES {
+            return Err(RecipeError::InvalidField("session_owner"));
+        }
+        Some(
+            SharedBytes::copy_from(take(bytes, n)?, MAX_SESSION_OWNER_BYTES)
+                .map_err(|_| RecipeError::AllocationFailed)?,
+        )
+    } else {
+        None
+    })
+}
+
+/// Writes the owner and the Will of an opening of this tag.
+pub fn encode_armed(
+    out: &mut impl Sink,
+    tag: u8,
+    will: Option<&crate::will::WillSpec>,
+    owner: Option<&SharedBytes>,
+) {
+    if tag >= 8 {
+        encode_owner(out, owner);
+    }
+    out.push(u8::from(will.is_some()));
+    if let Some(spec) = will {
+        if tag >= 8 {
+            out.push(u8::from(spec.retain));
+            out.push(spec.qos.to_wire());
+        }
+        spec.encode(out, tag == 9);
+    }
+}
+
+/// Refuses the owner and the Will, read under this tag, that [`armed_tag`] gives
+/// another one.
+pub fn check_armed(
+    tag: u8,
+    will: Option<&crate::will::WillSpec>,
+    owner: Option<&SharedBytes>,
+) -> Result<(), RecipeError> {
+    // Action9 is the only form of the properties of a Will, action8
+    // that of an owner or of a Will at another QoS than 1 without
+    // them. None is an alias of another.
+    if tag == 9 && will.is_none_or(|spec| spec.properties == Default::default()) {
+        return Err(RecipeError::InvalidField("noncanonical_open_will"));
+    }
+    if tag == 8
+        && owner.is_none()
+        && will.is_none_or(|spec| spec.qos == crate::packet::Qos::AtLeastOnce)
+    {
+        return Err(RecipeError::InvalidField("noncanonical_open_will"));
+    }
+    Ok(())
+}
+
+/// Reads what [`encode_armed`] writes, and refuses what [`armed_tag`] gives
+/// another tag.
+pub fn read_armed(
+    bytes: &mut &[u8],
+    tag: u8,
+) -> Result<(Option<crate::will::WillSpec>, Option<SharedBytes>), RecipeError> {
+    let owner = if tag >= 8 { read_owner(bytes)? } else { None };
+    let will = if read_bool(bytes)? {
+        let (retain, qos) = if tag >= 8 {
+            let retain = read_bool(bytes)?;
+            let qos = crate::packet::Qos::from_wire(read_byte(bytes)?)
+                .ok_or(RecipeError::InvalidField("will_qos"))?;
+            (retain, qos)
+        } else {
+            (tag == 7, crate::packet::Qos::AtLeastOnce)
+        };
+        let mut reader = crate::command::Reader { bytes };
+        let mut value = crate::will::WillSpec::decode(&mut reader, retain, tag == 9)?;
+        *bytes = reader.bytes;
+        value.qos = qos;
+        Some(value)
+    } else if tag == 7 {
+        return Err(RecipeError::InvalidField("retained_will_required"));
+    } else {
+        None
+    };
+    check_armed(tag, will.as_ref(), owner.as_ref())?;
+    Ok((will, owner))
+}
+
+pub fn encode_expiry(out: &mut impl Sink, expiry: SessionExpiry) {
     match expiry {
         SessionExpiry::OnDisconnect => out.push(0),
         SessionExpiry::Never => out.push(1),
@@ -624,7 +687,7 @@ fn encode_expiry(out: &mut Vec<u8>, expiry: SessionExpiry) {
         }
     }
 }
-fn read_expiry(bytes: &mut &[u8]) -> Result<SessionExpiry, RecipeError> {
+pub fn read_expiry(bytes: &mut &[u8]) -> Result<SessionExpiry, RecipeError> {
     match read_byte(bytes)? {
         0 => Ok(SessionExpiry::OnDisconnect),
         1 => Ok(SessionExpiry::Never),
@@ -650,7 +713,7 @@ fn read_u64(bytes: &mut &[u8]) -> Result<u64, RecipeError> {
     ))
 }
 
-fn encode_guard(out: &mut Vec<u8>, guard: SessionGuard) {
+pub fn encode_guard(out: &mut impl Sink, guard: SessionGuard) {
     out.extend_from_slice(&guard.session.to_be_bytes());
     out.push(u8::from(guard.opened_by.is_some()));
     if let Some(operation) = guard.opened_by {
@@ -683,7 +746,7 @@ fn read_operation(bytes: &mut &[u8]) -> Result<OperationId, RecipeError> {
     OperationId::from_be_slice(take(bytes, 32)?).map_err(|_| RecipeError::Truncated)
 }
 
-fn read_guard(bytes: &mut &[u8]) -> Result<SessionGuard, RecipeError> {
+pub fn read_guard(bytes: &mut &[u8]) -> Result<SessionGuard, RecipeError> {
     let raw = take(bytes, 8)?;
     let session = SessionId::new(u64::from_be_bytes(
         raw.try_into().map_err(|_| RecipeError::Truncated)?,

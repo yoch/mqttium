@@ -33,16 +33,18 @@
 
 use alloc::vec::Vec;
 
-use crate::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
-use crate::command::{Costs, PayloadRef, Reader, RecipeError, Source};
+use crate::capacity::PayloadBytes;
+use crate::command::{
+    AdmitHead, Costs, PayloadRef, Reader, RecipeError, Sink, Source, decode_whole, encode_header,
+    encode_payload, encode_text,
+};
 use crate::ids::{
-    ConnectionGeneration, ExchangeGeneration, ExchangeId, OperationId, PayloadId, PublicationId,
-    RequestId, Revision, SessionId,
+    ConnectionGeneration, OperationId, PublicationId, RequestId, Revision, SessionId,
 };
 use crate::message_expiry::MessageTime;
 use crate::packet::{Qos, SharedBytes};
-use crate::retained::MAX_RETAIN_MASK_TARGETS;
-use crate::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES};
+use crate::retained::{MAX_RETAIN_MASK_TARGETS, RetainedQos0Head};
+use crate::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillHead};
 
 /// The fewest targets of a wide publication: one more than the most that the
 /// other kinds hold.
@@ -56,7 +58,8 @@ pub(crate) const KIND_WIDE_ADMIT: u8 = 26;
 pub(crate) const KIND_WIDE_RETAINED_QOS0: u8 = 27;
 pub(crate) const KIND_WIDE_WILL: u8 = 28;
 
-const TARGET_BYTES: usize = 17;
+/// The bytes of a target of a wide publication.
+pub const TARGET_BYTES: usize = 17;
 const FLAG_QOS: u8 = 0x03;
 const FLAG_RETAIN: u8 = 0x04;
 
@@ -72,7 +75,8 @@ pub struct WideTarget {
 }
 
 impl WideTarget {
-    fn pack(self) -> [u8; TARGET_BYTES] {
+    /// The bytes that it has in a list.
+    pub fn pack(self) -> [u8; TARGET_BYTES] {
         let mut entry = [0; TARGET_BYTES];
         entry[..8].copy_from_slice(&self.session.to_be_bytes());
         entry[8..16].copy_from_slice(&self.session_revision.to_be_bytes());
@@ -81,7 +85,7 @@ impl WideTarget {
     }
 
     /// Reads an entry whose flags were checked.
-    fn unpack(entry: &[u8; TARGET_BYTES]) -> Self {
+    pub fn unpack(entry: &[u8; TARGET_BYTES]) -> Self {
         let number = |bytes: &[u8]| {
             bytes
                 .iter()
@@ -136,7 +140,7 @@ impl WideTargets {
         })
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    fn encode(&self, out: &mut impl Sink) {
         out.extend_from_slice(&(self.len() as u32).to_be_bytes());
         out.extend_from_slice(self.as_bytes());
     }
@@ -197,7 +201,7 @@ pub(crate) fn check_count(count: usize, max_targets: usize) -> Result<(), Recipe
 
 /// Checks the flags and the order of a list; returns its highest QoS and
 /// whether a target has RETAIN.
-fn check_entries(entries: &[[u8; TARGET_BYTES]]) -> Result<(Qos, bool), RecipeError> {
+pub fn check_entries(entries: &[[u8; TARGET_BYTES]]) -> Result<(Qos, bool), RecipeError> {
     let mut highest_qos = Qos::AtMostOnce;
     let mut any_retain = false;
     let mut last = None;
@@ -254,15 +258,9 @@ impl WideMessage {
     }
 
     /// All but the targets.
-    fn encode_head(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(self.topic.len() as u16).to_be_bytes());
-        out.extend_from_slice(self.topic.as_slice());
-        out.extend_from_slice(&self.payload.id.to_be_bytes());
-        out.extend_from_slice(&self.payload.length.get().to_be_bytes());
-        out.extend_from_slice(&self.costs.payload_bytes.get().to_be_bytes());
-        out.extend_from_slice(&self.costs.references.get().to_be_bytes());
-        out.extend_from_slice(&self.costs.exchange_slots.get().to_be_bytes());
-        out.extend_from_slice(&self.costs.receipt_slots.get().to_be_bytes());
+    fn encode_head(&self, out: &mut impl Sink) {
+        encode_text(&self.topic, out);
+        encode_payload(&self.payload, &self.costs, out);
     }
 
     fn decode(
@@ -270,10 +268,8 @@ impl WideMessage {
         max_targets: usize,
         max_topic: usize,
     ) -> Result<Self, RecipeError> {
-        let topic_len = usize::from(r.u16()?);
-        let topic = SharedBytes::copy_from(r.take(topic_len)?, max_topic)
-            .map_err(|error| RecipeError::TopicTooLong(error.len))?;
-        let (payload, costs) = decode_payload(r)?;
+        let topic = r.text(max_topic)?;
+        let (payload, costs) = r.payload()?;
         Ok(Self {
             topic,
             payload,
@@ -303,20 +299,6 @@ pub(crate) fn check_payload(
         return Err(RecipeError::InvalidField("wide_costs"));
     }
     Ok(())
-}
-
-pub(crate) fn decode_payload(r: &mut Reader<'_>) -> Result<(PayloadRef, Costs), RecipeError> {
-    let payload = PayloadRef {
-        id: PayloadId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?,
-        length: PayloadBytes::new(r.u64()?),
-    };
-    let costs = Costs {
-        payload_bytes: PayloadBytes::new(r.u64()?),
-        references: References::new(r.u64()?),
-        exchange_slots: ExchangeSlots::new(r.u64()?),
-        receipt_slots: ReceiptSlots::new(r.u64()?),
-    };
-    Ok((payload, costs))
 }
 
 /// A publication of the kinds 26 to 28, whatever wraps it.
@@ -372,53 +354,62 @@ impl WideAdmit {
         self.message.check(self.qos, self.retain, exchanges)
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// Appends the canonical kind-26 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-26 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic: usize,
+    ) -> Result<Self, RecipeError> {
+        decode_whole(
+            bytes,
+            |r| Self::decode(r, max_targets, max_topic),
+            Self::check,
+        )
+    }
+
+    pub(crate) fn encode(&self, out: &mut impl Sink) {
         self.encode_head(out);
         self.message.targets.encode(out);
     }
 
     /// The recipe from its kind to its costs.
-    pub(crate) fn encode_head(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode_head(&self, out: &mut impl Sink) {
         out.push(KIND_WIDE_ADMIT);
-        out.extend_from_slice(&self.operation.to_be_bytes());
-        out.extend_from_slice(&self.request.to_be_bytes());
-        out.extend_from_slice(&self.publication.to_be_bytes());
-        out.extend_from_slice(&self.source.session.to_be_bytes());
-        out.extend_from_slice(&self.source.session_revision.to_be_bytes());
-        out.extend_from_slice(&self.source.packet_id.get().to_be_bytes());
-        out.extend_from_slice(&self.source.exchange.generation.to_be_bytes());
-        out.extend_from_slice(&self.route_revision.to_be_bytes());
-        out.push(self.qos.to_wire());
-        out.push(u8::from(self.retain));
+        let head = AdmitHead {
+            operation: self.operation,
+            request: self.request,
+            publication: self.publication,
+            source: self.source,
+            route_revision: self.route_revision,
+            qos: self.qos,
+            retain: self.retain,
+        };
+        head.encode(out);
         self.message.encode_head(out);
     }
 
-    pub(crate) fn decode(
+    fn decode(
         r: &mut Reader<'_>,
         max_targets: usize,
         max_topic: usize,
     ) -> Result<Self, RecipeError> {
-        let operation = r.operation()?;
-        let request = RequestId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?;
-        let publication =
-            PublicationId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?;
-        let session = SessionId::new(r.u64()?);
+        let head = AdmitHead::decode(r)?;
         Ok(Self {
-            operation,
-            request,
-            publication,
-            source: Source {
-                session,
-                session_revision: Revision::new(r.u64()?),
-                packet_id: r.packet_id()?,
-                exchange: ExchangeId {
-                    session,
-                    generation: ExchangeGeneration::new(r.u64()?),
-                },
-            },
-            route_revision: Revision::new(r.u64()?),
-            qos: r.qos()?,
-            retain: r.boolean("retain")?,
+            operation: head.operation,
+            request: head.request,
+            publication: head.publication,
+            source: head.source,
+            route_revision: head.route_revision,
+            qos: head.qos,
+            retain: head.retain,
             message: WideMessage::decode(r, max_targets, max_topic)?,
         })
     }
@@ -448,40 +439,64 @@ impl WideRetainedQos0 {
         self.message.check(Qos::AtMostOnce, true, 0)
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// Appends the canonical kind-27 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-27 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic: usize,
+    ) -> Result<Self, RecipeError> {
+        decode_whole(
+            bytes,
+            |r| Self::decode(r, max_targets, max_topic),
+            Self::check,
+        )
+    }
+
+    pub(crate) fn encode(&self, out: &mut impl Sink) {
         self.encode_head(out);
         self.message.targets.encode(out);
     }
 
     /// The recipe from its kind to its costs.
-    pub(crate) fn encode_head(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode_head(&self, out: &mut impl Sink) {
         out.push(KIND_WIDE_RETAINED_QOS0);
-        out.extend_from_slice(&self.operation.to_be_bytes());
-        out.extend_from_slice(&self.request.to_be_bytes());
-        out.extend_from_slice(&self.publication.to_be_bytes());
-        out.extend_from_slice(&self.session.to_be_bytes());
-        out.extend_from_slice(&self.session_revision.to_be_bytes());
-        out.extend_from_slice(&self.connection.to_be_bytes());
-        out.extend_from_slice(&self.ingress_order.to_be_bytes());
-        out.extend_from_slice(&self.route_revision.to_be_bytes());
+        let head = RetainedQos0Head {
+            operation: self.operation,
+            request: self.request,
+            publication: self.publication,
+            session: self.session,
+            session_revision: self.session_revision,
+            connection: self.connection,
+            ingress_order: self.ingress_order,
+            route_revision: self.route_revision,
+        };
+        head.encode(out);
         self.message.encode_head(out);
     }
 
-    pub(crate) fn decode(
+    fn decode(
         r: &mut Reader<'_>,
         max_targets: usize,
         max_topic: usize,
     ) -> Result<Self, RecipeError> {
+        let head = RetainedQos0Head::decode(r)?;
         Ok(Self {
-            operation: r.operation()?,
-            request: RequestId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?,
-            publication: PublicationId::from_be_slice(r.take(32)?)
-                .map_err(|_| RecipeError::Truncated)?,
-            session: SessionId::new(r.u64()?),
-            session_revision: Revision::new(r.u64()?),
-            connection: ConnectionGeneration::new(r.u64()?),
-            ingress_order: r.u64()?,
-            route_revision: Revision::new(r.u64()?),
+            operation: head.operation,
+            request: head.request,
+            publication: head.publication,
+            session: head.session,
+            session_revision: head.session_revision,
+            connection: head.connection,
+            ingress_order: head.ingress_order,
+            route_revision: head.route_revision,
             message: WideMessage::decode(r, max_targets, max_topic)?,
         })
     }
@@ -513,35 +528,59 @@ impl WideWill {
         self.message.check(Qos::ExactlyOnce, self.retain, 0)
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// Appends the canonical kind-28 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-28 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic: usize,
+    ) -> Result<Self, RecipeError> {
+        decode_whole(
+            bytes,
+            |r| Self::decode(r, max_targets, max_topic),
+            Self::check,
+        )
+    }
+
+    pub(crate) fn encode(&self, out: &mut impl Sink) {
         self.encode_head(out);
         self.message.targets.encode(out);
     }
 
     /// The recipe from its kind to its costs.
-    pub(crate) fn encode_head(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode_head(&self, out: &mut impl Sink) {
         out.push(KIND_WIDE_WILL);
-        out.extend_from_slice(&self.operation.to_be_bytes());
-        out.extend_from_slice(&self.will.to_be_bytes());
-        self.now.encode(out);
-        out.extend_from_slice(&self.publication.to_be_bytes());
-        out.extend_from_slice(&self.route_revision.to_be_bytes());
+        let head = WillHead {
+            operation: self.operation,
+            will: self.will,
+            now: self.now,
+            publication: self.publication,
+            route_revision: self.route_revision,
+        };
+        head.encode(out);
         out.push(u8::from(self.retain));
         self.message.encode_head(out);
     }
 
-    pub(crate) fn decode(
+    fn decode(
         r: &mut Reader<'_>,
         max_targets: usize,
         max_topic: usize,
     ) -> Result<Self, RecipeError> {
+        let head = WillHead::decode(r)?;
         Ok(Self {
-            operation: r.operation()?,
-            will: r.operation()?,
-            now: MessageTime::decode(r)?,
-            publication: PublicationId::from_be_slice(r.take(32)?)
-                .map_err(|_| RecipeError::Truncated)?,
-            route_revision: Revision::new(r.u64()?),
+            operation: head.operation,
+            will: head.will,
+            now: head.now,
+            publication: head.publication,
+            route_revision: head.route_revision,
             retain: r.boolean("retain")?,
             message: WideMessage::decode(r, max_targets, max_topic.min(MAX_WILL_TOPIC_BYTES))?,
         })

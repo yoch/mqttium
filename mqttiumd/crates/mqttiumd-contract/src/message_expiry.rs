@@ -4,9 +4,9 @@
 //! replay. The broker's time goes on across its stops, so that a stored message
 //! is always one of two things: fresh, or expired.
 
-use alloc::vec::Vec;
-
-use crate::command::{FinishDelivery, Reader, Recipe, RecipeError};
+use crate::command::{
+    FinishDelivery, Reader, Recipe, RecipeError, Sink, decode_whole, encode_delivery, encode_header,
+};
 use crate::ids::{DeliveryId, SessionId};
 use crate::retained::{RetainedPublication, RetainedQos0};
 use crate::wide::{KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, WideAdmit, WideRetainedQos0};
@@ -67,12 +67,12 @@ impl MessageExpiry {
             .saturating_add(self.interval as u64 * NANOS_PER_SECOND)
     }
 
-    pub(crate) fn encode(self, out: &mut Vec<u8>) {
+    pub fn encode(self, out: &mut impl Sink) {
         self.observed.encode(out);
         out.extend_from_slice(&self.interval.to_be_bytes());
     }
 
-    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecipeError> {
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self, RecipeError> {
         Ok(Self {
             observed: MessageTime::decode(reader)?,
             interval: reader.u32()?,
@@ -81,7 +81,7 @@ impl MessageExpiry {
 }
 
 impl MessageTime {
-    pub(crate) fn encode(self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(self, out: &mut impl Sink) {
         out.extend_from_slice(&self.logical.to_be_bytes());
     }
 
@@ -153,9 +153,8 @@ impl ExpiringPublication {
         }
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        out.push(13);
-        encode_nested(out, |out| {
+    pub(crate) fn encode(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        Self::encode_around(self.expiry, out, |out| {
             if let ExpiringAdmission::Qos12(value) = &self.admission
                 && !value.admission.retain
             {
@@ -169,21 +168,42 @@ impl ExpiringPublication {
                 ExpiringAdmission::WideQos0(value) => value.encode(out),
             }
             Ok(())
-        })?;
-        self.expiry.encode(out);
+        })
+    }
+
+    /// Writes a recipe of the kind 13, from its kind on: the recipe that
+    /// `inner` writes, then `expiry`.
+    pub fn encode_around<S: Sink>(
+        expiry: MessageExpiry,
+        out: &mut S,
+        inner: impl FnOnce(&mut S) -> Result<(), RecipeError>,
+    ) -> Result<(), RecipeError> {
+        out.push(13);
+        encode_nested(out, inner)?;
+        expiry.encode(out);
         Ok(())
     }
 
-    pub(crate) fn decode(
+    /// The bytes of the recipe within a canonical kind-13 body (the bytes
+    /// after the 7-byte recipe header), and the expiry that follows it.
+    pub fn split_canonical_body(bytes: &[u8]) -> Result<(&[u8], MessageExpiry), RecipeError> {
+        let mut reader = Reader { bytes };
+        let nested = reader.nested(
+            &[1, 10, 11, 20, 21, KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0],
+            "message_expiry_nested_kind",
+        )?;
+        let expiry = MessageExpiry::decode(&mut reader)?;
+        reader.end()?;
+        Ok((nested, expiry))
+    }
+
+    pub(crate) fn decode_canonical_body(
         last_kind: u8,
-        reader: &mut Reader<'_>,
+        bytes: &[u8],
         max_targets: usize,
         max_topic: usize,
     ) -> Result<Self, RecipeError> {
-        let nested = read_nested(
-            reader,
-            &[1, 10, 11, 20, 21, KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0],
-        )?;
+        let (nested, expiry) = Self::split_canonical_body(bytes)?;
         // No temporal extension can appear within a temporal wrapper. Existing
         // tag 10 retains its single legacy tag-1 envelope.
         let admission = match Recipe::decode_up_to(last_kind, nested, max_targets, max_topic)? {
@@ -199,10 +219,7 @@ impl ExpiringPublication {
             Recipe::WideRetainedQos0(value) => ExpiringAdmission::WideQos0(value),
             _ => return Err(RecipeError::InvalidField("message_expiry_nested_kind")),
         };
-        let value = Self {
-            admission,
-            expiry: MessageExpiry::decode(reader)?,
-        };
+        let value = Self { admission, expiry };
         value.check()?;
         Ok(value)
     }
@@ -215,30 +232,68 @@ impl ExpireDelivery {
             ExpiryState::Fresh { .. } => Err(RecipeError::InvalidField("message_still_fresh")),
         }
     }
+
+    /// Writes the recipe from its kind on.
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.push(16);
+        let finish = self.finish;
+        encode_delivery(
+            out,
+            finish.operation,
+            finish.delivery,
+            finish.target,
+            finish.target_revision,
+            finish.packet_id,
+        );
+        out.extend_from_slice(&finish.claim.to_be_bytes());
+        self.expiry.encode(out);
+        self.observed.encode(out);
+    }
+
+    /// Reads what follows the kind in what [`Self::encode`] writes; the check is
+    /// yet to do.
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self, RecipeError> {
+        let (operation, delivery, target, target_revision, packet_id) = reader.delivery()?;
+        Ok(Self {
+            finish: FinishDelivery {
+                operation,
+                delivery,
+                target,
+                target_revision,
+                packet_id,
+                claim: reader.operation()?,
+            },
+            expiry: MessageExpiry::decode(reader)?,
+            observed: MessageTime::decode(reader)?,
+        })
+    }
+
+    /// Appends the canonical kind-16 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-16 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(bytes: &[u8]) -> Result<Self, RecipeError> {
+        decode_whole(bytes, Self::decode, Self::check)
+    }
 }
 
 /// Appends the recipe `encode` appends, preceded by its length.
-pub(crate) fn encode_nested(
-    out: &mut Vec<u8>,
-    encode: impl FnOnce(&mut Vec<u8>) -> Result<(), RecipeError>,
+pub fn encode_nested<S: Sink>(
+    out: &mut S,
+    encode: impl FnOnce(&mut S) -> Result<(), RecipeError>,
 ) -> Result<(), RecipeError> {
-    let at = out.len();
+    let at = out.position();
     out.extend_from_slice(&[0; 4]);
     encode(out)?;
-    let len = u32::try_from(out.len() - at - 4)
+    let len = u32::try_from(out.position() - at - 4)
         .map_err(|_| RecipeError::InvalidField("nested_length"))?;
-    out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+    out.put_at(at, &len.to_be_bytes());
     Ok(())
-}
-
-fn read_nested<'a>(reader: &mut Reader<'a>, allowed: &[u8]) -> Result<&'a [u8], RecipeError> {
-    let len = usize::try_from(reader.u32()?)
-        .map_err(|_| RecipeError::InvalidField("message_expiry_nested_length"))?;
-    let nested = reader.take(len)?;
-    if nested.len() < 7 || !allowed.contains(&nested[6]) {
-        return Err(RecipeError::InvalidField("message_expiry_nested_kind"));
-    }
-    Ok(nested)
 }
 
 #[cfg(test)]

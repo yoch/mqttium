@@ -1,0 +1,178 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/command.rs"
+# No `unsafe` in the contract nor in the proofs: its checks have nothing to find.
+kani_flags = ["--no-memory-safety-checks", "--no-assertion-reach-checks"]
+harnesses = [
+    "annotated_is_canonical",
+    "annotated_round_trips",
+    "claims_are_bounded",
+    "claims_round_trip",
+    "no_target_is_canonical",
+    "one_claim_is_canonical",
+    "one_target_is_canonical",
+    "target_is_canonical",
+    "target_round_trips",
+    "the_number_of_targets_is_bounded",
+    "two_claims_are_canonical",
+    "two_targets_are_canonical",
+    "with_claims_is_canonical",
+]
+
+# A cause that no target has is read as the usual one.
+[[mutants]]
+name = "target-of-any-cause"
+harnesses = ["target_is_canonical"]
+find = '''
+                _ => return Err(RecipeError::InvalidField(cause)),
+'''
+replace = '''
+                _ => DeliveryCause::LiveExact,
+'''
+fails = ["what is accepted is written again to the same bytes"]
+
+# QoS 2 is written as QoS 1.
+[[mutants]]
+name = "target-loses-its-qos"
+harnesses = ["target_round_trips"]
+find = '''
+        out.push(self.effective_qos.to_wire());
+'''
+replace = '''
+        out.push(self.effective_qos.to_wire().min(1));
+'''
+fails = ["what is written is read back"]
+
+# The bound of the profile is ignored.
+[[mutants]]
+name = "targets-without-bound"
+harnesses = ["the_number_of_targets_is_bounded"]
+find = '''
+        if count > most {
+            return Err(RecipeError::TooManyTargets { count, max: most });
+        }
+'''
+replace = '''
+'''
+fails = ["as many targets as the bound and the bytes allow"]
+
+# The number of targets is written one too high.
+[[mutants]]
+name = "no-target-writes-one"
+harnesses = ["no_target_is_canonical"]
+find = '''
+    out.extend_from_slice(&(targets.len() as u16).to_be_bytes());
+'''
+replace = '''
+    out.extend_from_slice(&(targets.len() as u16 + 1).to_be_bytes());
+'''
+fails = ["targets are written again to the same bytes"]
+
+# The last target is not read.
+[[mutants]]
+name = "targets-lose-the-last"
+harnesses = ["one_target_is_canonical"]
+find = '''
+        for _ in 0..count {
+            if !keep('''
+replace = '''
+        for _ in 1..count {
+            if !keep('''
+fails = ["every target is read"]
+
+# The targets are written in reverse.
+[[mutants]]
+name = "targets-in-reverse"
+harnesses = ["two_targets_are_canonical"]
+find = '''
+    for target in targets {
+        target.encode(out);
+'''
+replace = '''
+    for target in targets.iter().rev() {
+        target.encode(out);
+'''
+fails = ["targets are written again to the same bytes"]
+
+# More claims than targets are read.
+[[mutants]]
+name = "claims-without-bound"
+harnesses = ["claims_are_bounded"]
+find = '''
+        if count > targets {
+            return Err(RecipeError::InvalidField("inline_claim_count"));
+        }
+'''
+replace = '''
+'''
+fails = ["no more claims than targets"]
+
+# The packet identifier 0 is read as 1.
+[[mutants]]
+name = "claim-of-any-identifier"
+harnesses = ["one_claim_is_canonical"]
+find = '''
+        let packet_id = OutboundPacketId::new(reader.u16()?)
+            .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
+        Ok(Self {
+'''
+replace = '''
+        let packet_id = OutboundPacketId::new(reader.u16()?.max(1))
+            .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
+        Ok(Self {
+'''
+fails = ["claims are written again to the same bytes"]
+
+# The claims are written in reverse.
+[[mutants]]
+name = "claims-in-reverse"
+harnesses = ["two_claims_are_canonical", "claims_round_trip"]
+find = '''
+    for claim in claims {
+        claim.encode(out);
+'''
+replace = '''
+    for claim in claims.iter().rev() {
+        claim.encode(out);
+'''
+fails = ["claims are written again to the same bytes", "claims are read back in their order"]
+
+# Bytes after the inner recipe of a kind 23 are ignored.
+[[mutants]]
+name = "annotated-with-a-tail"
+harnesses = ["annotated_is_canonical"]
+find = '''
+        let nested = reader.nested(&allowed, "annotated_publication_inner_kind")?;
+        reader.end()?;
+'''
+replace = '''
+        let nested = reader.nested(&allowed, "annotated_publication_inner_kind")?;
+'''
+fails = ["the parts are written again to the same bytes"]
+
+# The recipe is written before its properties.
+[[mutants]]
+name = "annotated-parts-swapped"
+harnesses = ["annotated_round_trips"]
+find = '''
+        encode_nested(out, properties)?;
+        encode_nested(out, inner)
+'''
+replace = '''
+        encode_nested(out, inner)?;
+        encode_nested(out, properties)
+'''
+fails = ["the two parts are read"]
+
+# Bytes after the inner recipe of a kind 30 are ignored.
+[[mutants]]
+name = "with-claims-with-a-tail"
+harnesses = ["with_claims_is_canonical"]
+find = '''
+"with_claims_inner_kind")?;
+        reader.end()?;
+'''
+replace = '''
+"with_claims_inner_kind")?;
+'''
+fails = ["a byte after the recipe is refused"]

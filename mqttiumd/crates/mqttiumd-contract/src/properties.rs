@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 
-use crate::command::{Reader, RecipeError};
+use crate::command::{Reader, RecipeError, Sink};
 use crate::ids::SessionId;
 use crate::packet::SharedBytes;
 use crate::subscription_id::{GroupCopy, ReceiverIds, SubscriptionIds};
@@ -365,8 +365,14 @@ impl PublishProperties {
     }
 
     /// Appends the unique canonical byte representation of these properties.
-    pub fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
         self.check()?;
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Writes them, checked or not.
+    pub fn encode(&self, out: &mut impl Sink) {
         let mut flags = 0u8;
         if self.payload_format_indicator.is_some() {
             flags |= FLAG_PAYLOAD_FORMAT;
@@ -404,12 +410,18 @@ impl PublishProperties {
             out.extend_from_slice(&(block.len() as u32).to_be_bytes());
             out.extend_from_slice(block);
         }
-        Ok(())
     }
 
     /// Decodes the unique canonical byte representation, refusing non-canonical
     /// flags, trailing bytes, or out-of-bounds values.
     pub fn decode_canonical(bytes: &[u8]) -> Result<Self, RecipeError> {
+        let props = Self::decode(bytes)?;
+        props.check()?;
+        Ok(props)
+    }
+
+    /// Reads what [`Self::encode`] writes; [`Self::check`] is yet to do.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecipeError> {
         let mut reader = Reader { bytes };
         let flags = reader.u8()?;
         if flags & !ALL_FLAGS != 0 {
@@ -466,16 +478,14 @@ impl PublishProperties {
         if !reader.bytes.is_empty() {
             return Err(RecipeError::TrailingBytes);
         }
-        let props = Self {
+        Ok(Self {
             payload_format_indicator,
             content_type,
             response_topic,
             correlation_data,
             user_properties,
             subscription_ids: None,
-        };
-        props.check()?;
-        Ok(props)
+        })
     }
 }
 

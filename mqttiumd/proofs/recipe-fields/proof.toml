@@ -1,0 +1,156 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/command.rs"
+# No `unsafe` in the contract nor in the proofs: its checks have nothing to find.
+kani_flags = ["--no-memory-safety-checks", "--no-assertion-reach-checks"]
+harnesses = [
+    "a_content_type_is_canonical",
+    "a_format_is_canonical",
+    "a_response_topic_is_canonical",
+    "all_properties_are_canonical",
+    "correlation_data_is_canonical",
+    "head_is_canonical",
+    "head_round_trips",
+    "payload_is_canonical",
+    "payload_round_trips",
+    "text_is_canonical",
+    "text_round_trips",
+    "user_properties_are_canonical",
+]
+
+# Any byte but 0 is a RETAIN.
+[[mutants]]
+name = "head-any-retain"
+harnesses = ["head_is_canonical"]
+find = '''
+        let retain = reader.boolean("retain")?;
+'''
+replace = '''
+        let retain = reader.u8()? != 0;
+'''
+fails = ["what is accepted is written again to the same bytes"]
+
+# The generation of the exchange is lost.
+[[mutants]]
+name = "head-writes-another-revision"
+harnesses = ["head_round_trips"]
+find = '''
+        out.extend_from_slice(&self.source.exchange.generation.to_be_bytes());
+'''
+replace = '''
+        out.extend_from_slice(&self.source.session_revision.to_be_bytes());
+'''
+fails = ["what is written is read back"]
+
+# Two costs are read in the wrong order.
+[[mutants]]
+name = "payload-costs-swapped"
+harnesses = ["payload_is_canonical"]
+find = '''
+            exchange_slots: ExchangeSlots::new(self.u64()?),
+            receipt_slots: ReceiptSlots::new(self.u64()?),
+'''
+replace = '''
+            receipt_slots: ReceiptSlots::new(self.u64()?),
+            exchange_slots: ExchangeSlots::new(self.u64()?),
+'''
+fails = ["what is accepted is written again to the same bytes"]
+
+# The references are written twice.
+[[mutants]]
+name = "payload-writes-another-cost"
+harnesses = ["payload_round_trips"]
+find = '''
+    out.extend_from_slice(&costs.exchange_slots.get().to_be_bytes());
+'''
+replace = '''
+    out.extend_from_slice(&costs.references.get().to_be_bytes());
+'''
+fails = ["what is written is read back"]
+
+# One byte of a text at most is read.
+[[mutants]]
+name = "text-leaves-its-end"
+harnesses = ["text_is_canonical"]
+find = '''
+        SharedBytes::copy_from(self.take(len)?, most)'''
+replace = '''
+        SharedBytes::copy_from(self.take(len.min(1))?, most)'''
+fails = ["a text leaves what follows it"]
+
+# The length of a text is written the wrong way round.
+[[mutants]]
+name = "text-length-little-endian"
+harnesses = ["text_round_trips"]
+find = '''
+    out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+'''
+replace = '''
+    out.extend_from_slice(&(text.len() as u16).to_le_bytes());
+'''
+fails = ["a text is read"]
+
+# The format is written as 0.
+[[mutants]]
+name = "format-is-lost"
+source = "crates/mqttiumd-contract/src/properties.rs"
+harnesses = ["a_format_is_canonical"]
+find = '''
+            out.push(pfi);
+'''
+replace = '''
+            out.push(pfi & 0);
+'''
+fails = ["properties are written again to the same bytes"]
+
+# A content type is written under the flag of a response topic.
+[[mutants]]
+name = "content-type-takes-another-flag"
+source = "crates/mqttiumd-contract/src/properties.rs"
+harnesses = ["a_content_type_is_canonical"]
+find = '''
+            flags |= FLAG_CONTENT_TYPE;
+'''
+replace = '''
+            flags |= FLAG_RESPONSE_TOPIC;
+'''
+fails = ["properties are written again to the same bytes"]
+
+# A response topic is written under the flag of a content type.
+[[mutants]]
+name = "response-topic-takes-another-flag"
+source = "crates/mqttiumd-contract/src/properties.rs"
+harnesses = ["a_response_topic_is_canonical"]
+find = '''
+            flags |= FLAG_RESPONSE_TOPIC;
+'''
+replace = '''
+            flags |= FLAG_CONTENT_TYPE;
+'''
+fails = ["properties are written again to the same bytes"]
+
+# Correlation data are written under the flag of a content type.
+[[mutants]]
+name = "correlation-data-takes-another-flag"
+source = "crates/mqttiumd-contract/src/properties.rs"
+harnesses = ["correlation_data_is_canonical"]
+find = '''
+            flags |= FLAG_CORRELATION_DATA;
+'''
+replace = '''
+            flags |= FLAG_CONTENT_TYPE;
+'''
+fails = ["properties are written again to the same bytes"]
+
+# The length of the user properties counts itself.
+[[mutants]]
+name = "user-properties-length"
+source = "crates/mqttiumd-contract/src/properties.rs"
+harnesses = ["user_properties_are_canonical", "all_properties_are_canonical"]
+find = '''
+            out.extend_from_slice(&(block.len() as u32).to_be_bytes());
+'''
+replace = '''
+            out.extend_from_slice(&(block.len() as u32 + 4).to_be_bytes());
+'''
+fails = ["properties are written again to the same bytes"]

@@ -118,6 +118,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-recipe-fields"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
+name = "mqttiumd-proof-recipe-lists"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
+name = "mqttiumd-proof-recipe-openings"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
+name = "mqttiumd-proof-recipe-publications"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
+name = "mqttiumd-proof-recipe-session"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
+name = "mqttiumd-proof-recipe-subscriptions"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
 name = "mqttiumd-proof-slab"
 version = "0.0.0"
 dependencies = [

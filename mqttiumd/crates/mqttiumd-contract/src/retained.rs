@@ -1,8 +1,11 @@
 //! Bounded retained values and transactional subscription replay (ADR 0032).
 use crate::capacity::BoundedVec;
-use crate::command::{AdmitPublication, Costs, PayloadRef, Recipe, RecipeError, Target};
+use crate::command::{
+    AdmitPublication, Costs, PayloadRef, Reader, Recipe, RecipeError, Sink, Target, decode_whole,
+    encode_header, encode_payload, encode_text,
+};
 use crate::ids::{
-    ConnectionGeneration, OperationId, PayloadId, PublicationId, RequestId, Revision, SessionId,
+    ConnectionGeneration, OperationId, PublicationId, RequestId, Revision, SessionId,
 };
 use crate::packet::SharedBytes;
 use alloc::sync::Arc;
@@ -163,7 +166,7 @@ impl RetainMask {
         Ok(())
     }
 
-    pub(crate) fn encode_wide(&self, target_count: usize, out: &mut Vec<u8>) {
+    pub fn encode_wide(&self, target_count: usize, out: &mut impl Sink) {
         let byte_len = target_count.div_ceil(8);
         out.extend_from_slice(&(byte_len as u16).to_be_bytes());
         match self {
@@ -172,20 +175,20 @@ impl RetainMask {
                 let copy = byte_len.min(8);
                 out.extend_from_slice(&raw[..copy]);
                 if byte_len > copy {
-                    out.resize(out.len() + (byte_len - copy), 0);
+                    (copy..byte_len).for_each(|_| out.push(0));
                 }
             }
             Self::Wide(bytes) => {
                 let copy = byte_len.min(bytes.len());
                 out.extend_from_slice(&bytes[..copy]);
                 if byte_len > copy {
-                    out.resize(out.len() + (byte_len - copy), 0);
+                    (copy..byte_len).for_each(|_| out.push(0));
                 }
             }
         }
     }
 
-    pub(crate) fn decode_wide(
+    pub fn decode_wide(
         r: &mut crate::command::Reader<'_>,
         target_count: usize,
         field: &'static str,
@@ -231,48 +234,82 @@ pub struct RetainedQos0 {
     pub retain_targets: RetainMask,
 }
 
-pub(crate) fn decode(
-    (kind, last_kind): (u8, u8),
-    bytes: &mut &[u8],
-    max_targets: usize,
-    max_topic: usize,
-) -> Result<Recipe, RecipeError> {
-    use crate::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
-    use crate::command::{DeliveryCause, Reader};
-    use crate::ids::DeliveryId;
-    let mut r = Reader { bytes };
-    let recipe = if matches!(kind, 10 | 20) {
-        let len = r.u32()? as usize;
-        let nested = r.take(len)?;
+impl RetainedPublication {
+    /// Appends the canonical kind-10 or kind-20 recipe bytes (including the
+    /// 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check_retained()?;
+        encode_header(out);
+        self.encode_retained(out)
+    }
+
+    /// Decodes a canonical body (the bytes after the 7-byte recipe header) of
+    /// the `kind` 10 or 20.
+    pub fn decode_canonical_body(
+        kind: u8,
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic: usize,
+    ) -> Result<Self, RecipeError> {
+        let decode = |r: &mut Reader<'_>| Self::decode(kind, r, max_targets, max_topic);
+        decode_whole(bytes, decode, Self::check_retained)
+    }
+
+    fn decode(
+        kind: u8,
+        r: &mut Reader<'_>,
+        max_targets: usize,
+        max_topic: usize,
+    ) -> Result<Self, RecipeError> {
         // Reject nested extensions before decoding: depth is exactly one.
-        if nested.len() < 7 || nested[6] != 1 {
-            return Err(RecipeError::InvalidField("retained_nested_kind"));
-        }
-        match Recipe::decode_up_to(last_kind, nested, max_targets, max_topic)? {
-            Recipe::AdmitPublication(admission) if kind == 10 => {
-                if admission.targets.len() > LEGACY_MAX_TARGETS {
-                    return Err(RecipeError::InvalidField("retain_targets"));
-                }
-                Recipe::RetainedPublication(RetainedPublication {
-                    admission,
-                    retain_targets: RetainMask::from_u16(r.u16()?),
-                })
+        let nested = r.nested(&[1], "retained_nested_kind")?;
+        let (_, body) = Recipe::check_header(1, nested)?;
+        let admission = AdmitPublication::decode_canonical_body(body, max_targets, max_topic)?;
+        let count = admission.targets.len();
+        let retain_targets = if kind == 20 {
+            if count <= LEGACY_MAX_TARGETS {
+                return Err(RecipeError::InvalidField("noncanonical_wide_targets"));
             }
-            Recipe::AdmitPublication(admission) if kind == 20 => {
-                if admission.targets.len() <= LEGACY_MAX_TARGETS {
-                    return Err(RecipeError::InvalidField("noncanonical_wide_targets"));
-                }
-                let retain_targets =
-                    RetainMask::decode_wide(&mut r, admission.targets.len(), "retain_targets")?;
-                Recipe::RetainedPublication(RetainedPublication {
-                    admission,
-                    retain_targets,
-                })
+            RetainMask::decode_wide(r, count, "retain_targets")?
+        } else {
+            if count > LEGACY_MAX_TARGETS {
+                return Err(RecipeError::InvalidField("retain_targets"));
             }
-            _ => return Err(RecipeError::InvalidField("retained_nested_kind")),
-        }
-    } else if matches!(kind, 11 | 21) {
-        let wide = kind == 21;
+            RetainMask::from_u16(r.u16()?)
+        };
+        Ok(Self {
+            admission,
+            retain_targets,
+        })
+    }
+}
+
+/// What a retained publication at QoS 0 has before its topic (kinds 11, 21 and 27).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RetainedQos0Head {
+    pub operation: OperationId,
+    pub request: RequestId,
+    pub publication: PublicationId,
+    pub session: SessionId,
+    pub session_revision: Revision,
+    pub connection: ConnectionGeneration,
+    pub ingress_order: u64,
+    pub route_revision: Revision,
+}
+
+impl RetainedQos0Head {
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.extend_from_slice(&self.operation.to_be_bytes());
+        out.extend_from_slice(&self.request.to_be_bytes());
+        out.extend_from_slice(&self.publication.to_be_bytes());
+        out.extend_from_slice(&self.session.to_be_bytes());
+        out.extend_from_slice(&self.session_revision.to_be_bytes());
+        out.extend_from_slice(&self.connection.to_be_bytes());
+        out.extend_from_slice(&self.ingress_order.to_be_bytes());
+        out.extend_from_slice(&self.route_revision.to_be_bytes());
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, RecipeError> {
         let operation = r.operation()?;
         let request = RequestId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?;
         let publication =
@@ -282,22 +319,50 @@ pub(crate) fn decode(
         let connection = ConnectionGeneration::new(r.u64()?);
         let ingress_order = r.u64()?;
         let route_revision = Revision::new(r.u64()?);
-        let len = usize::from(r.u16()?);
-        if len > max_topic {
-            return Err(RecipeError::TopicTooLong(len));
-        }
-        let topic = SharedBytes::copy_from(r.take(len)?, max_topic)
-            .map_err(|_| RecipeError::AllocationFailed)?;
-        let payload = PayloadRef {
-            id: PayloadId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?,
-            length: PayloadBytes::new(r.u64()?),
-        };
-        let costs = Costs {
-            payload_bytes: PayloadBytes::new(r.u64()?),
-            references: References::new(r.u64()?),
-            exchange_slots: ExchangeSlots::new(r.u64()?),
-            receipt_slots: ReceiptSlots::new(r.u64()?),
-        };
+        Ok(Self {
+            operation,
+            request,
+            publication,
+            session,
+            session_revision,
+            connection,
+            ingress_order,
+            route_revision,
+        })
+    }
+}
+
+impl RetainedQos0 {
+    /// Appends the canonical kind-11 or kind-21 recipe bytes (including the
+    /// 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check_retained()?;
+        encode_header(out);
+        self.encode_retained(out)
+    }
+
+    /// Decodes a canonical body (the bytes after the 7-byte recipe header) of
+    /// the `kind` 11 or 21.
+    pub fn decode_canonical_body(
+        kind: u8,
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic: usize,
+    ) -> Result<Self, RecipeError> {
+        let decode = |r: &mut Reader<'_>| Self::decode(kind, r, max_targets, max_topic);
+        decode_whole(bytes, decode, Self::check_retained)
+    }
+
+    fn decode(
+        kind: u8,
+        r: &mut Reader<'_>,
+        max_targets: usize,
+        max_topic: usize,
+    ) -> Result<Self, RecipeError> {
+        let wide = kind == 21;
+        let head = RetainedQos0Head::decode(r)?;
+        let topic = r.text(max_topic)?;
+        let (payload, costs) = r.payload()?;
         let count = if wide {
             usize::from(r.u16()?)
         } else {
@@ -321,49 +386,32 @@ pub(crate) fn decode(
         r.require_items(count, 22)?;
         let mut targets =
             BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
-        for _ in 0..count {
-            let target = Target {
-                session: SessionId::new(r.u64()?),
-                session_revision: Revision::new(r.u64()?),
-                delivery: DeliveryId {
-                    publication,
-                    index: r.u32()?,
-                },
-                effective_qos: r.qos()?,
-                cause: match r.u8()? {
-                    1 => DeliveryCause::LiveExact,
-                    _ => return Err(RecipeError::InvalidField("cause")),
-                },
-            };
-            targets
-                .try_push(target)
-                .map_err(|_| RecipeError::AllocationFailed)?;
-        }
+        r.each(
+            count,
+            |r| r.target(head.publication, "cause"),
+            |target| targets.try_push(target).is_ok(),
+        )?;
         let retain_targets = if wide {
-            RetainMask::decode_wide(&mut r, count, "retain_targets")?
+            RetainMask::decode_wide(r, count, "retain_targets")?
         } else {
             RetainMask::from_u16(r.u16()?)
         };
-        Recipe::RetainedQos0(RetainedQos0 {
-            operation,
-            request,
-            publication,
-            session,
-            session_revision,
-            connection,
-            ingress_order,
-            route_revision,
+        Ok(Self {
+            operation: head.operation,
+            request: head.request,
+            publication: head.publication,
+            session: head.session,
+            session_revision: head.session_revision,
+            connection: head.connection,
+            ingress_order: head.ingress_order,
+            route_revision: head.route_revision,
             topic,
             payload,
             costs,
             targets,
             retain_targets,
         })
-    } else {
-        return Err(RecipeError::UnknownKind(kind));
-    };
-    *bytes = r.bytes;
-    Ok(recipe)
+    }
 }
 
 impl PartialEq for RetainedQos0 {
@@ -445,13 +493,10 @@ pub(crate) fn check_identity_range(
 }
 
 impl RetainedPublication {
-    pub(crate) fn encode_retained(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
+    pub(crate) fn encode_retained(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
         let wide = self.admission.targets.len() > LEGACY_MAX_TARGETS;
         out.push(if wide { 20 } else { 10 });
-        let mut nested = Vec::new();
-        self.admission.encode_retained(&mut nested)?;
-        out.extend_from_slice(&(nested.len() as u32).to_be_bytes());
-        out.extend_from_slice(&nested);
+        crate::message_expiry::encode_nested(out, |out| self.admission.encode_retained(out))?;
         if wide {
             self.retain_targets
                 .encode_wide(self.admission.targets.len(), out);
@@ -468,40 +513,29 @@ impl RetainedPublication {
 }
 
 impl RetainedQos0 {
-    pub(crate) fn encode_retained(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
+    pub(crate) fn encode_retained(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
         let wide = self.targets.len() > LEGACY_MAX_TARGETS;
         out.push(if wide { 21 } else { 11 });
-        out.extend_from_slice(&self.operation.to_be_bytes());
-        out.extend_from_slice(&self.request.to_be_bytes());
-        out.extend_from_slice(&self.publication.to_be_bytes());
-        out.extend_from_slice(&self.session.to_be_bytes());
-        out.extend_from_slice(&self.session_revision.to_be_bytes());
-        out.extend_from_slice(&self.connection.to_be_bytes());
-        out.extend_from_slice(&self.ingress_order.to_be_bytes());
-        out.extend_from_slice(&self.route_revision.to_be_bytes());
-        out.extend_from_slice(&(self.topic.len() as u16).to_be_bytes());
-        out.extend_from_slice(self.topic.as_slice());
-        out.extend_from_slice(&self.payload.id.to_be_bytes());
-        out.extend_from_slice(&self.payload.length.get().to_be_bytes());
-        for n in [
-            self.costs.payload_bytes.get(),
-            self.costs.references.get(),
-            self.costs.exchange_slots.get(),
-            self.costs.receipt_slots.get(),
-        ] {
-            out.extend_from_slice(&n.to_be_bytes());
-        }
+        let head = RetainedQos0Head {
+            operation: self.operation,
+            request: self.request,
+            publication: self.publication,
+            session: self.session,
+            session_revision: self.session_revision,
+            connection: self.connection,
+            ingress_order: self.ingress_order,
+            route_revision: self.route_revision,
+        };
+        head.encode(out);
+        encode_text(&self.topic, out);
+        encode_payload(&self.payload, &self.costs, out);
         if wide {
             out.extend_from_slice(&(self.targets.len() as u16).to_be_bytes());
         } else {
             out.push(self.targets.len() as u8);
         }
         for target in self.targets.as_slice() {
-            out.extend_from_slice(&target.session.to_be_bytes());
-            out.extend_from_slice(&target.session_revision.to_be_bytes());
-            out.extend_from_slice(&target.delivery.index.to_be_bytes());
-            out.push(target.effective_qos.to_wire());
-            out.push(target.cause as u8);
+            target.encode(out);
         }
         if wide {
             self.retain_targets.encode_wide(self.targets.len(), out);

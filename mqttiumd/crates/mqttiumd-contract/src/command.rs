@@ -65,6 +65,7 @@ use crate::ids::{
     PayloadId, PublicationId, RequestId, Revision, SessionId,
 };
 use crate::message_digest::MessageDigest;
+use crate::message_expiry::encode_nested;
 pub use crate::message_expiry::{ExpireDelivery, ExpiringAdmission, ExpiringPublication};
 use crate::packet::{Qos, SharedBytes};
 use crate::pubsub::{GrantedSubscriptionChange, MAX_FILTERS, SubscriptionChange};
@@ -132,6 +133,17 @@ pub struct Target {
     pub delivery: DeliveryId,
     pub effective_qos: Qos,
     pub cause: DeliveryCause,
+}
+
+impl Target {
+    /// Writes it as in the list of a recipe, which names its publication.
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.extend_from_slice(&self.session.to_be_bytes());
+        out.extend_from_slice(&self.session_revision.to_be_bytes());
+        out.extend_from_slice(&self.delivery.index.to_be_bytes());
+        out.push(self.effective_qos.to_wire());
+        out.push(self.cause as u8);
+    }
 }
 
 #[derive(Debug)]
@@ -321,6 +333,65 @@ pub struct AdmitPublication {
     pub targets: TargetVec,
 }
 
+/// What an admission has before its topic (kinds 1, 24, 25 and 26).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AdmitHead {
+    pub operation: OperationId,
+    pub request: RequestId,
+    pub publication: PublicationId,
+    pub source: Source,
+    pub route_revision: Revision,
+    pub qos: Qos,
+    pub retain: bool,
+}
+
+impl AdmitHead {
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.extend_from_slice(&self.operation.to_be_bytes());
+        out.extend_from_slice(&self.request.to_be_bytes());
+        out.extend_from_slice(&self.publication.to_be_bytes());
+        out.extend_from_slice(&self.source.session.to_be_bytes());
+        out.extend_from_slice(&self.source.session_revision.to_be_bytes());
+        out.extend_from_slice(&self.source.packet_id.get().to_be_bytes());
+        out.extend_from_slice(&self.source.exchange.generation.to_be_bytes());
+        out.extend_from_slice(&self.route_revision.to_be_bytes());
+        out.push(self.qos.to_wire());
+        out.push(u8::from(self.retain));
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self, RecipeError> {
+        let operation = reader.operation()?;
+        let request =
+            RequestId::from_be_slice(reader.take(32)?).map_err(|_| RecipeError::Truncated)?;
+        let publication =
+            PublicationId::from_be_slice(reader.take(32)?).map_err(|_| RecipeError::Truncated)?;
+        let session = SessionId::new(reader.u64()?);
+        let session_revision = Revision::new(reader.u64()?);
+        let packet_id = reader.packet_id()?;
+        let exchange = ExchangeId {
+            session,
+            generation: ExchangeGeneration::new(reader.u64()?),
+        };
+        let route_revision = Revision::new(reader.u64()?);
+        let qos = reader.qos()?;
+        let retain = reader.boolean("retain")?;
+        Ok(Self {
+            operation,
+            request,
+            publication,
+            source: Source {
+                session,
+                session_revision,
+                packet_id,
+                exchange,
+            },
+            route_revision,
+            qos,
+            retain,
+        })
+    }
+}
+
 impl PartialEq for AdmitPublication {
     fn eq(&self, other: &Self) -> bool {
         // Destructured so that a new field cannot be left out silently.
@@ -371,6 +442,103 @@ pub struct ChangeSubscriptions {
     pub route_revision: Revision,
     pub changes: BoundedVec<SubscriptionChange>,
 }
+/// What a change of subscriptions has before its filters (kinds 3, 7, 9 and 32).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SubscriptionHead {
+    pub operation: OperationId,
+    pub session: SessionId,
+    pub session_revision: Revision,
+    pub route_revision: Revision,
+}
+
+impl SubscriptionHead {
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.extend_from_slice(&self.operation.to_be_bytes());
+        out.extend_from_slice(&self.session.to_be_bytes());
+        out.extend_from_slice(&self.session_revision.to_be_bytes());
+        out.extend_from_slice(&self.route_revision.to_be_bytes());
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self, RecipeError> {
+        let operation = reader.operation()?;
+        let session = SessionId::new(reader.u64()?);
+        let session_revision = Revision::new(reader.u64()?);
+        let route_revision = Revision::new(reader.u64()?);
+        Ok(Self {
+            operation,
+            session,
+            session_revision,
+            route_revision,
+        })
+    }
+}
+
+impl SubscriptionChange {
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.push(u8::from(self.subscribe));
+        encode_text(&self.topic, out);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>, max_topic_len: usize) -> Result<Self, RecipeError> {
+        let subscribe = reader.boolean("subscribe")?;
+        let topic = reader.text(max_topic_len)?;
+        Ok(Self { topic, subscribe })
+    }
+}
+
+impl GrantedSubscriptionChange {
+    /// Writes what a recipe of `kind` says of it.
+    pub fn encode(&self, kind: u8, out: &mut impl Sink) {
+        out.push(match self.granted {
+            None => 0,
+            Some(Qos::AtMostOnce) => 1,
+            Some(Qos::AtLeastOnce) => 2,
+            Some(Qos::ExactlyOnce) => 3,
+        });
+        if kind != KIND_UPDATE_SUBSCRIPTIONS {
+            out.push(self.options.bits());
+        }
+        if kind == KIND_IDENTIFIED_SUBSCRIPTIONS {
+            let number = subscription_id::to_number(self.identifier);
+            out.extend_from_slice(&number.to_be_bytes());
+        }
+        encode_text(&self.topic, out);
+    }
+
+    /// Reads one of a recipe of `kind`.
+    pub fn decode(
+        kind: u8,
+        reader: &mut Reader<'_>,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        let granted = match reader.u8()? {
+            0 => None,
+            1 => Some(Qos::AtMostOnce),
+            2 => Some(Qos::AtLeastOnce),
+            3 => Some(Qos::ExactlyOnce),
+            _ => return Err(RecipeError::InvalidField("granted_qos")),
+        };
+        let options = if kind != KIND_UPDATE_SUBSCRIPTIONS {
+            crate::pubsub::SubscriptionOptions::from_bits(reader.u8()?)
+                .ok_or(RecipeError::InvalidField("subscription_options"))?
+        } else {
+            crate::pubsub::SubscriptionOptions::DEFAULT
+        };
+        let identifier = if kind == KIND_IDENTIFIED_SUBSCRIPTIONS {
+            subscription_id::from_number(reader.u32()?)?
+        } else {
+            None
+        };
+        let topic = reader.text(max_topic_len)?;
+        Ok(Self {
+            topic,
+            granted,
+            options,
+            identifier,
+        })
+    }
+}
+
 impl PartialEq for ChangeSubscriptions {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -388,6 +556,80 @@ impl PartialEq for ChangeSubscriptions {
     }
 }
 impl Eq for ChangeSubscriptions {}
+
+impl ChangeSubscriptions {
+    fn check(&self) -> Result<(), RecipeError> {
+        if self.changes.is_empty() || self.changes.len() > MAX_FILTERS {
+            return Err(RecipeError::InvalidField("subscription_count"));
+        }
+        for entry in self.changes.as_slice() {
+            if entry.topic.is_empty()
+                || entry.topic.len() > usize::from(u16::MAX)
+                || entry
+                    .topic
+                    .as_slice()
+                    .iter()
+                    .any(|b| matches!(*b, 0 | b'+' | b'#'))
+                || core::str::from_utf8(entry.topic.as_slice()).is_err()
+            {
+                return Err(RecipeError::InvalidField("exact_filter"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the recipe from its kind on.
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.push(KIND_CHANGE_SUBSCRIPTIONS);
+        let head = SubscriptionHead {
+            operation: self.operation,
+            session: self.session,
+            session_revision: self.session_revision,
+            route_revision: self.route_revision,
+        };
+        head.encode(out);
+        out.push(self.changes.len() as u8);
+        for entry in self.changes.as_slice() {
+            entry.encode(out);
+        }
+    }
+
+    /// Appends the canonical kind-3 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-3 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(bytes: &[u8], max_topic_len: usize) -> Result<Self, RecipeError> {
+        decode_whole(
+            bytes,
+            |reader| Self::decode(reader, max_topic_len),
+            Self::check,
+        )
+    }
+
+    fn decode(reader: &mut Reader<'_>, max_topic_len: usize) -> Result<Self, RecipeError> {
+        let head = SubscriptionHead::decode(reader)?;
+        let count = reader.filter_count(4)?;
+        let mut changes =
+            BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
+        reader.each(
+            count,
+            |reader| SubscriptionChange::decode(reader, max_topic_len),
+            |change| changes.try_push(change).is_ok(),
+        )?;
+        Ok(Self {
+            operation: head.operation,
+            session: head.session,
+            session_revision: head.session_revision,
+            route_revision: head.route_revision,
+            changes,
+        })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ClaimDelivery {
@@ -447,6 +689,23 @@ pub struct InlineClaim {
     pub packet_id: OutboundPacketId,
 }
 
+impl InlineClaim {
+    fn encode(self, out: &mut impl Sink) {
+        out.extend_from_slice(&self.target_index.to_be_bytes());
+        out.extend_from_slice(&self.packet_id.get().to_be_bytes());
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, RecipeError> {
+        let target_index = reader.u16()?;
+        let packet_id = OutboundPacketId::new(reader.u16()?)
+            .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
+        Ok(Self {
+            target_index,
+            packet_id,
+        })
+    }
+}
+
 /// Commits an `AdmitPublication` and claims one of its QoS 1/2 targets in the
 /// same durable transaction (recipe kind 24).
 #[derive(PartialEq, Eq, Debug)]
@@ -473,6 +732,36 @@ impl ClaimedPublication {
             return Err(RecipeError::InvalidField("inline_claim_qos"));
         }
         Ok(())
+    }
+
+    /// Writes the recipe from its kind on.
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.push(KIND_CLAIMED_PUBLICATION);
+        self.admission.encode_body(out);
+        self.claim.encode(out);
+    }
+
+    /// Appends the canonical kind-24 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-24 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        let decode = |reader: &mut Reader<'_>| {
+            Ok(Self {
+                admission: AdmitPublication::decode_body(reader, max_targets, max_topic_len)?,
+                claim: InlineClaim::decode(reader)?,
+            })
+        };
+        decode_whole(bytes, decode, Self::check)
     }
 }
 
@@ -506,11 +795,40 @@ impl MultiClaimedPublication {
         }
         check_claims(self.claims.as_slice(), self.admission.targets.as_slice())
     }
+
+    /// Writes the recipe from its kind on.
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.push(KIND_MULTI_CLAIMED_PUBLICATION);
+        self.admission.encode_body(out);
+        encode_claims(self.claims.as_slice(), out);
+    }
+
+    /// Appends the canonical kind-25 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-25 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        let decode = |reader: &mut Reader<'_>| {
+            let admission = AdmitPublication::decode_body(reader, max_targets, max_topic_len)?;
+            let claims = reader.claims(admission.targets.len())?;
+            Ok(Self { admission, claims })
+        };
+        decode_whole(bytes, decode, Self::check)
+    }
 }
 
 /// Each of the `claims` is for one of the `targets` at QoS 1 or 2, in their
 /// order, and none for the same session as another.
-fn check_claims(claims: &[InlineClaim], targets: &[Target]) -> Result<(), RecipeError> {
+pub fn check_claims(claims: &[InlineClaim], targets: &[Target]) -> Result<(), RecipeError> {
     if claims.is_empty() || claims.len() > targets.len() {
         return Err(RecipeError::InvalidField("inline_claim_count"));
     }
@@ -546,11 +864,11 @@ fn check_claims(claims: &[InlineClaim], targets: &[Target]) -> Result<(), Recipe
     Ok(())
 }
 
-fn encode_claims(claims: &[InlineClaim], out: &mut Vec<u8>) {
+/// Writes the claims of a publication.
+pub fn encode_claims(claims: &[InlineClaim], out: &mut impl Sink) {
     out.extend_from_slice(&(claims.len() as u16).to_be_bytes());
     for claim in claims {
-        out.extend_from_slice(&claim.target_index.to_be_bytes());
-        out.extend_from_slice(&claim.packet_id.get().to_be_bytes());
+        claim.encode(out);
     }
 }
 
@@ -587,25 +905,43 @@ impl WithClaims {
         check_claims(self.claims.as_slice(), targets)
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        out.push(KIND_WITH_CLAIMS);
-        encode_claims(self.claims.as_slice(), out);
-        crate::message_expiry::encode_nested(out, |out| self.inner.encode_canonical(out))
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
+        let inner = |out: &mut Vec<u8>| self.inner.encode_canonical(out);
+        Self::encode_around(self.claims.as_slice(), out, inner)
     }
 
-    pub(crate) fn decode(
+    /// Writes a recipe of the kind 30, from its kind on: `claims`, then the
+    /// recipe that `inner` writes.
+    pub fn encode_around<S: Sink>(
+        claims: &[InlineClaim],
+        out: &mut S,
+        inner: impl FnOnce(&mut S) -> Result<(), RecipeError>,
+    ) -> Result<(), RecipeError> {
+        out.push(KIND_WITH_CLAIMS);
+        encode_claims(claims, out);
+        encode_nested(out, inner)
+    }
+
+    /// The claims of a canonical kind-30 body (the bytes after the 7-byte
+    /// recipe header) and the bytes of the recipe within it.
+    pub fn split_canonical_body(
+        bytes: &[u8],
+        max_targets: usize,
+    ) -> Result<(BoundedVec<InlineClaim>, &[u8]), RecipeError> {
+        let mut reader = Reader { bytes };
+        let claims = reader.claims(max_targets)?;
+        let nested = reader.nested(&[10, 13, 17, 18, 20, 22], "with_claims_inner_kind")?;
+        reader.end()?;
+        Ok((claims, nested))
+    }
+
+    fn decode_canonical_body(
         last_kind: u8,
-        reader: &mut Reader<'_>,
+        bytes: &[u8],
         max_targets: usize,
         max_topic_len: usize,
     ) -> Result<Self, RecipeError> {
-        let claims = reader.claims(max_targets)?;
-        let nested_len = usize::try_from(reader.u32()?)
-            .map_err(|_| RecipeError::InvalidField("with_claims_nested_length"))?;
-        let nested = reader.take(nested_len)?;
-        if nested.len() < 7 || !matches!(nested[6], 10 | 13 | 17 | 18 | 20 | 22) {
-            return Err(RecipeError::InvalidField("with_claims_inner_kind"));
-        }
+        let (claims, nested) = Self::split_canonical_body(bytes, max_targets)?;
         let inner = Recipe::decode_up_to(last_kind, nested, max_targets, max_topic_len)?;
         let value = Self {
             inner: Box::new(inner),
@@ -636,18 +972,35 @@ impl WithIdentifiers {
     }
 
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        out.push(KIND_WITH_IDENTIFIERS);
-        self.identifiers.encode(out);
-        crate::message_expiry::encode_nested(out, |out| self.inner.encode_canonical(out))
+        let inner = |out: &mut Vec<u8>| self.inner.encode_canonical(out);
+        Self::encode_around(&self.identifiers, out, inner)
     }
 
-    fn decode(
-        last_kind: u8,
-        reader: &mut Reader<'_>,
+    /// Writes a recipe of the kind 31, from its kind on: `identifiers`, then
+    /// the recipe that `inner` writes.
+    pub fn encode_around<S: Sink>(
+        identifiers: &ReceiverIds<u32>,
+        out: &mut S,
+        inner: impl FnOnce(&mut S) -> Result<(), RecipeError>,
+    ) -> Result<(), RecipeError> {
+        out.push(KIND_WITH_IDENTIFIERS);
+        identifiers.encode(out);
+        encode_nested(out, inner)
+    }
+
+    /// The identifiers of a canonical kind-31 body (the bytes after the 7-byte
+    /// recipe header) and the bytes of the recipe within it.
+    pub fn split_canonical_body(
+        bytes: &[u8],
         max_targets: usize,
-        max_topic_len: usize,
-    ) -> Result<Self, RecipeError> {
-        let identifiers = ReceiverIds::decode(reader, max_targets)?;
+    ) -> Result<(ReceiverIds<u32>, &[u8]), RecipeError> {
+        let mut reader = Reader { bytes };
+        let identifiers = ReceiverIds::decode(&mut reader, max_targets)?;
+        Ok((identifiers, Self::nested(&mut reader)?))
+    }
+
+    /// The bytes of the recipe within one of the kind 31, which end it.
+    pub fn nested<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], RecipeError> {
         let nested_len = usize::try_from(reader.u32()?)
             .map_err(|_| RecipeError::InvalidField("with_identifiers_nested_length"))?;
         let nested = reader.take(nested_len)?;
@@ -655,6 +1008,17 @@ impl WithIdentifiers {
         if nested.get(6) == Some(&KIND_WITH_IDENTIFIERS) {
             return Err(RecipeError::InvalidField("with_identifiers_inner_kind"));
         }
+        reader.end()?;
+        Ok(nested)
+    }
+
+    fn decode_canonical_body(
+        last_kind: u8,
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        let (identifiers, nested) = Self::split_canonical_body(bytes, max_targets)?;
         let inner = Recipe::decode_up_to(last_kind, nested, max_targets, max_topic_len)?;
         let value = Self {
             inner: Box::new(inner),
@@ -699,55 +1063,63 @@ impl AnnotatedPublication {
         }
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        let mut props = Vec::new();
-        self.properties.encode_canonical(&mut props)?;
-        let props_len = u32::try_from(props.len())
-            .map_err(|_| RecipeError::InvalidField("publish_properties_size"))?;
-        out.push(KIND_ANNOTATED_PUBLICATION);
-        out.extend_from_slice(&props_len.to_be_bytes());
-        out.extend_from_slice(&props);
-        crate::message_expiry::encode_nested(out, |out| self.inner.encode_canonical(out))
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
+        let inner = |out: &mut Vec<u8>| self.inner.encode_canonical(out);
+        let properties = |out: &mut Vec<u8>| self.properties.encode_canonical(out);
+        Self::encode_around(properties, out, inner)
     }
 
-    pub(crate) fn decode(
-        last_kind: u8,
-        reader: &mut Reader<'_>,
-        max_targets: usize,
-        max_topic_len: usize,
-    ) -> Result<Self, RecipeError> {
+    /// Writes a recipe of the kind 23, from its kind on: the properties that
+    /// `properties` writes, then the recipe that `inner` writes.
+    pub fn encode_around<S: Sink>(
+        properties: impl FnOnce(&mut S) -> Result<(), RecipeError>,
+        out: &mut S,
+        inner: impl FnOnce(&mut S) -> Result<(), RecipeError>,
+    ) -> Result<(), RecipeError> {
+        out.push(KIND_ANNOTATED_PUBLICATION);
+        encode_nested(out, properties)?;
+        encode_nested(out, inner)
+    }
+
+    /// The bytes of the properties of a canonical kind-23 body (the bytes
+    /// after the 7-byte recipe header) and those of the recipe within it.
+    pub fn split_canonical_body(bytes: &[u8]) -> Result<(&[u8], &[u8]), RecipeError> {
+        let mut reader = Reader { bytes };
         let props_len = usize::try_from(reader.u32()?)
             .map_err(|_| RecipeError::InvalidField("publish_properties_size"))?;
         // Bounded canonical properties size: logical bytes + fixed framing overhead.
         if props_len == 0 || props_len > crate::properties::MAX_CANONICAL_PROPERTY_BYTES {
             return Err(RecipeError::InvalidField("publish_properties_size"));
         }
-        let props_bytes = reader.take(props_len)?;
+        let properties = reader.take(props_len)?;
+        let allowed = [
+            1,
+            10,
+            11,
+            13,
+            20,
+            21,
+            24,
+            25,
+            KIND_WIDE_ADMIT,
+            KIND_WIDE_RETAINED_QOS0,
+            KIND_WITH_CLAIMS,
+        ];
+        let nested = reader.nested(&allowed, "annotated_publication_inner_kind")?;
+        reader.end()?;
+        Ok((properties, nested))
+    }
+
+    fn decode_canonical_body(
+        last_kind: u8,
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        let (properties, nested) = Self::split_canonical_body(bytes)?;
         let properties = Arc::new(crate::properties::PublishProperties::decode_canonical(
-            props_bytes,
+            properties,
         )?);
-        let nested_len = usize::try_from(reader.u32()?)
-            .map_err(|_| RecipeError::InvalidField("annotated_publication_nested_length"))?;
-        let nested = reader.take(nested_len)?;
-        if nested.len() < 7
-            || !matches!(
-                nested[6],
-                1 | 10
-                    | 11
-                    | 13
-                    | 20
-                    | 21
-                    | 24
-                    | 25
-                    | KIND_WIDE_ADMIT
-                    | KIND_WIDE_RETAINED_QOS0
-                    | KIND_WITH_CLAIMS
-            )
-        {
-            return Err(RecipeError::InvalidField(
-                "annotated_publication_inner_kind",
-            ));
-        }
         let inner = Box::new(Recipe::decode_up_to(
             last_kind,
             nested,
@@ -816,12 +1188,8 @@ pub enum RecipeError {
     AllocationFailed,
 }
 
-fn put_exchange_generation(out: &mut Vec<u8>, exchange: ExchangeId) {
-    out.extend_from_slice(&exchange.generation.to_be_bytes());
-}
-
-fn encode_delivery(
-    out: &mut Vec<u8>,
+pub(crate) fn encode_delivery(
+    out: &mut impl Sink,
     operation: OperationId,
     delivery: DeliveryId,
     target: SessionId,
@@ -1022,25 +1390,7 @@ impl Recipe {
             Self::RetainedQos0(value) => value.check_retained(),
             Self::SessionLifecycle(change) => change.check(),
             Self::UpdateSubscriptions(change) => change.check_retained(),
-            Self::ChangeSubscriptions(change) => {
-                if change.changes.is_empty() || change.changes.len() > MAX_FILTERS {
-                    return Err(RecipeError::InvalidField("subscription_count"));
-                }
-                for entry in change.changes.as_slice() {
-                    if entry.topic.is_empty()
-                        || entry.topic.len() > usize::from(u16::MAX)
-                        || entry
-                            .topic
-                            .as_slice()
-                            .iter()
-                            .any(|b| matches!(*b, 0 | b'+' | b'#'))
-                        || core::str::from_utf8(entry.topic.as_slice()).is_err()
-                    {
-                        return Err(RecipeError::InvalidField("exact_filter"));
-                    }
-                }
-                Ok(())
-            }
+            Self::ChangeSubscriptions(change) => change.check(),
             Self::ClaimDelivery(_)
             | Self::FinishDelivery(_)
             | Self::PreparePubrel(_)
@@ -1063,54 +1413,20 @@ impl Recipe {
     /// Two recipes are the same recipe exactly when these bytes are equal.
     pub fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
         self.check()?;
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&RECIPE_FORMAT.to_be_bytes());
+        encode_header(out);
         match self {
             Self::AnnotatedPublication(value) => value.encode(out)?,
             Self::WillPublication(value) => value.encode(out),
             Self::ExpiringPublication(value) => value.encode(out)?,
-            Self::ExpireDelivery(value) => {
-                out.push(16);
-                let finish = value.finish;
-                encode_delivery(
-                    out,
-                    finish.operation,
-                    finish.delivery,
-                    finish.target,
-                    finish.target_revision,
-                    finish.packet_id,
-                );
-                out.extend_from_slice(&finish.claim.to_be_bytes());
-                value.expiry.encode(out);
-                value.observed.encode(out);
-            }
+            Self::ExpireDelivery(value) => value.encode(out),
             Self::RetainedPublication(value) => value.encode_retained(out)?,
             Self::RetainedQos0(value) => value.encode_retained(out)?,
-            Self::SessionLifecycle(change) => {
-                out.push(8);
-                change.encode(out);
-            }
+            Self::SessionLifecycle(change) => change.encode(out),
             Self::ConsumeDelivery(consume) => {
                 out.extend_from_slice(&consume.encode_stack().as_slice()[6..]);
             }
-            Self::UpdateSubscriptions(change) => {
-                let mut nested = Vec::new();
-                change.encode_retained(&mut nested)?;
-                out.extend_from_slice(&nested[6..]);
-            }
-            Self::ChangeSubscriptions(change) => {
-                out.push(KIND_CHANGE_SUBSCRIPTIONS);
-                out.extend_from_slice(&change.operation.to_be_bytes());
-                out.extend_from_slice(&change.session.to_be_bytes());
-                out.extend_from_slice(&change.session_revision.to_be_bytes());
-                out.extend_from_slice(&change.route_revision.to_be_bytes());
-                out.push(change.changes.len() as u8);
-                for entry in change.changes.as_slice() {
-                    out.push(u8::from(entry.subscribe));
-                    out.extend_from_slice(&(entry.topic.len() as u16).to_be_bytes());
-                    out.extend_from_slice(entry.topic.as_slice());
-                }
-            }
+            Self::UpdateSubscriptions(change) => change.encode(out),
+            Self::ChangeSubscriptions(change) => change.encode(out),
             Self::ClaimDelivery(claim) => {
                 out.extend_from_slice(&claim.encode_stack().as_slice()[6..]);
             }
@@ -1118,21 +1434,9 @@ impl Recipe {
                 let buf = finish.encode_stack(matches!(self, Self::PreparePubrel(_)));
                 out.extend_from_slice(&buf.as_slice()[6..]);
             }
-            Self::AdmitPublication(admit) => {
-                out.push(KIND_ADMIT_PUBLICATION);
-                admit.encode_body(out);
-            }
-            Self::ClaimedPublication(claimed) => {
-                out.push(KIND_CLAIMED_PUBLICATION);
-                claimed.admission.encode_body(out);
-                out.extend_from_slice(&claimed.claim.target_index.to_be_bytes());
-                out.extend_from_slice(&claimed.claim.packet_id.get().to_be_bytes());
-            }
-            Self::MultiClaimedPublication(claimed) => {
-                out.push(KIND_MULTI_CLAIMED_PUBLICATION);
-                claimed.admission.encode_body(out);
-                encode_claims(claimed.claims.as_slice(), out);
-            }
+            Self::AdmitPublication(admit) => admit.encode(out),
+            Self::ClaimedPublication(claimed) => claimed.encode(out),
+            Self::MultiClaimedPublication(claimed) => claimed.encode(out),
             Self::ReleaseInbound(release) => {
                 out.extend_from_slice(&release.encode_stack().as_slice()[6..]);
             }
@@ -1303,240 +1607,118 @@ impl Recipe {
         max_topic_len: usize,
     ) -> Result<Self, RecipeError> {
         let (kind, body) = Self::check_header(last_kind, bytes)?;
-        let mut reader = Reader { bytes: body };
-        let recipe = match kind {
-            KIND_WITH_IDENTIFIERS => Self::WithIdentifiers(WithIdentifiers::decode(
+        match kind {
+            KIND_WITH_IDENTIFIERS => {
+                WithIdentifiers::decode_canonical_body(last_kind, body, max_targets, max_topic_len)
+                    .map(Self::WithIdentifiers)
+            }
+            KIND_WITH_CLAIMS => {
+                WithClaims::decode_canonical_body(last_kind, body, max_targets, max_topic_len)
+                    .map(Self::WithClaims)
+            }
+            KIND_ANNOTATED_PUBLICATION => AnnotatedPublication::decode_canonical_body(
                 last_kind,
-                &mut reader,
+                body,
                 max_targets,
                 max_topic_len,
-            )?),
-            KIND_WITH_CLAIMS => Self::WithClaims(WithClaims::decode(
-                last_kind,
-                &mut reader,
-                max_targets,
-                max_topic_len,
-            )?),
-            KIND_ANNOTATED_PUBLICATION => Self::AnnotatedPublication(AnnotatedPublication::decode(
-                last_kind,
-                &mut reader,
-                max_targets,
-                max_topic_len,
-            )?),
-            tag @ (17 | 18 | 22) => Self::WillPublication(crate::will::WillPublication::decode(
-                &mut reader,
-                max_targets,
-                max_topic_len,
+            )
+            .map(Self::AnnotatedPublication),
+            tag @ (17 | 18 | 22) => crate::will::WillPublication::decode_canonical_body(
                 tag,
-            )?),
-            13 => Self::ExpiringPublication(ExpiringPublication::decode(
-                last_kind,
-                &mut reader,
+                body,
                 max_targets,
                 max_topic_len,
-            )?),
-            16 => {
-                let (operation, delivery, target, target_revision, packet_id) =
-                    reader.delivery()?;
-                let finish = FinishDelivery {
-                    operation,
-                    delivery,
-                    target,
-                    target_revision,
-                    packet_id,
-                    claim: reader.operation()?,
-                };
-                Self::ExpireDelivery(ExpireDelivery {
-                    finish,
-                    expiry: crate::message_expiry::MessageExpiry::decode(&mut reader)?,
-                    observed: crate::message_expiry::MessageTime::decode(&mut reader)?,
-                })
-            }
-            kind @ (10..=12 | 20 | 21) => {
-                let kinds = (kind, last_kind);
-                crate::retained::decode(kinds, &mut reader.bytes, max_targets, max_topic_len)?
-            }
-            8 => {
-                Self::SessionLifecycle(crate::session::SessionLifecycle::decode(&mut reader.bytes)?)
-            }
+            )
+            .map(Self::WillPublication),
+            13 => ExpiringPublication::decode_canonical_body(
+                last_kind,
+                body,
+                max_targets,
+                max_topic_len,
+            )
+            .map(Self::ExpiringPublication),
+            16 => ExpireDelivery::decode_canonical_body(body).map(Self::ExpireDelivery),
+            kind @ (10 | 20) => crate::retained::RetainedPublication::decode_canonical_body(
+                kind,
+                body,
+                max_targets,
+                max_topic_len,
+            )
+            .map(Self::RetainedPublication),
+            kind @ (11 | 21) => crate::retained::RetainedQos0::decode_canonical_body(
+                kind,
+                body,
+                max_targets,
+                max_topic_len,
+            )
+            .map(Self::RetainedQos0),
+            8 => crate::session::SessionLifecycle::decode_canonical_body(body)
+                .map(Self::SessionLifecycle),
             KIND_CONSUME_DELIVERY => {
-                return ConsumeDelivery::decode_canonical_body(reader.bytes)
-                    .map(Self::ConsumeDelivery);
+                ConsumeDelivery::decode_canonical_body(body).map(Self::ConsumeDelivery)
             }
             kind @ (KIND_UPDATE_SUBSCRIPTIONS
             | KIND_SUBSCRIPTION_OPTIONS
             | KIND_IDENTIFIED_SUBSCRIPTIONS) => {
-                let operation = reader.operation()?;
-                let session = SessionId::new(reader.u64()?);
-                let session_revision = Revision::new(reader.u64()?);
-                let route_revision = Revision::new(reader.u64()?);
-                let count = usize::from(reader.u8()?);
-                if count == 0 || count > MAX_FILTERS {
-                    return Err(RecipeError::InvalidField("subscription_count"));
-                }
-                let min_entry = if kind == KIND_SUBSCRIPTION_OPTIONS {
-                    5
-                } else {
-                    4
-                };
-                reader.require_items(count, min_entry)?;
-                let mut changes =
-                    BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
-                for _ in 0..count {
-                    let granted = match reader.u8()? {
-                        0 => None,
-                        1 => Some(Qos::AtMostOnce),
-                        2 => Some(Qos::AtLeastOnce),
-                        3 => Some(Qos::ExactlyOnce),
-                        _ => return Err(RecipeError::InvalidField("granted_qos")),
-                    };
-                    let options = if kind != KIND_UPDATE_SUBSCRIPTIONS {
-                        crate::pubsub::SubscriptionOptions::from_bits(reader.u8()?)
-                            .ok_or(RecipeError::InvalidField("subscription_options"))?
-                    } else {
-                        crate::pubsub::SubscriptionOptions::DEFAULT
-                    };
-                    let identifier = if kind == KIND_IDENTIFIED_SUBSCRIPTIONS {
-                        subscription_id::from_number(reader.u32()?)?
-                    } else {
-                        None
-                    };
-                    let len = usize::from(reader.u16()?);
-                    if len > max_topic_len {
-                        return Err(RecipeError::TopicTooLong(len));
-                    }
-                    let topic = SharedBytes::copy_from(reader.take(len)?, max_topic_len)
-                        .map_err(|_| RecipeError::TopicTooLong(len))?;
-                    changes
-                        .try_push(GrantedSubscriptionChange {
-                            topic,
-                            granted,
-                            options,
-                            identifier,
-                        })
-                        .map_err(|_| RecipeError::AllocationFailed)?;
-                }
-                if kind == KIND_IDENTIFIED_SUBSCRIPTIONS
-                    && changes.as_slice().iter().all(|c| c.identifier.is_none())
-                {
-                    return Err(RecipeError::InvalidField(
-                        "noncanonical_subscription_identifiers",
-                    ));
-                }
-                if kind == KIND_SUBSCRIPTION_OPTIONS
-                    && changes
-                        .as_slice()
-                        .iter()
-                        .all(|c| c.options == crate::pubsub::SubscriptionOptions::DEFAULT)
-                {
-                    return Err(RecipeError::InvalidField(
-                        "noncanonical_subscription_options",
-                    ));
-                }
-                Self::UpdateSubscriptions(UpdateSubscriptions {
-                    operation,
-                    session,
-                    session_revision,
-                    route_revision,
-                    changes,
-                })
+                UpdateSubscriptions::decode_canonical_body(kind, body, max_topic_len)
+                    .map(Self::UpdateSubscriptions)
             }
             KIND_CHANGE_SUBSCRIPTIONS => {
-                let operation = reader.operation()?;
-                let session = SessionId::new(reader.u64()?);
-                let session_revision = Revision::new(reader.u64()?);
-                let route_revision = Revision::new(reader.u64()?);
-                let count = usize::from(reader.u8()?);
-                if count == 0 || count > MAX_FILTERS {
-                    return Err(RecipeError::InvalidField("subscription_count"));
-                }
-                reader.require_items(count, 4)?;
-                let mut changes =
-                    BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
-                for _ in 0..count {
-                    let subscribe = reader.boolean("subscribe")?;
-                    let len = usize::from(reader.u16()?);
-                    if len > max_topic_len {
-                        return Err(RecipeError::TopicTooLong(len));
-                    }
-                    let topic = SharedBytes::copy_from(reader.take(len)?, max_topic_len)
-                        .map_err(|_| RecipeError::TopicTooLong(len))?;
-                    changes
-                        .try_push(SubscriptionChange { topic, subscribe })
-                        .map_err(|_| RecipeError::AllocationFailed)?;
-                }
-                Self::ChangeSubscriptions(ChangeSubscriptions {
-                    operation,
-                    session,
-                    session_revision,
-                    route_revision,
-                    changes,
-                })
+                ChangeSubscriptions::decode_canonical_body(body, max_topic_len)
+                    .map(Self::ChangeSubscriptions)
             }
             KIND_CLAIM_DELIVERY => {
-                return ClaimDelivery::decode_canonical_body(reader.bytes).map(Self::ClaimDelivery);
+                ClaimDelivery::decode_canonical_body(body).map(Self::ClaimDelivery)
             }
             KIND_FINISH_DELIVERY => {
-                return FinishDelivery::decode_canonical_body(reader.bytes)
-                    .map(Self::FinishDelivery);
+                FinishDelivery::decode_canonical_body(body).map(Self::FinishDelivery)
             }
-            19 => {
-                return FinishDelivery::decode_canonical_body(reader.bytes)
-                    .map(Self::PreparePubrel);
+            19 => FinishDelivery::decode_canonical_body(body).map(Self::PreparePubrel),
+            KIND_ADMIT_PUBLICATION => {
+                AdmitPublication::decode_canonical_body(body, max_targets, max_topic_len)
+                    .map(Self::AdmitPublication)
             }
-            KIND_ADMIT_PUBLICATION => Self::AdmitPublication(AdmitPublication::decode_body(
-                &mut reader,
-                max_targets,
-                max_topic_len,
-            )?),
             KIND_CLAIMED_PUBLICATION => {
-                let admission =
-                    AdmitPublication::decode_body(&mut reader, max_targets, max_topic_len)?;
-                let target_index = reader.u16()?;
-                let packet_id = OutboundPacketId::new(reader.u16()?)
-                    .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
-                Self::ClaimedPublication(ClaimedPublication {
-                    admission,
-                    claim: InlineClaim {
-                        target_index,
-                        packet_id,
-                    },
-                })
+                ClaimedPublication::decode_canonical_body(body, max_targets, max_topic_len)
+                    .map(Self::ClaimedPublication)
             }
             KIND_MULTI_CLAIMED_PUBLICATION => {
-                let admission =
-                    AdmitPublication::decode_body(&mut reader, max_targets, max_topic_len)?;
-                let claims = reader.claims(admission.targets.len())?;
-                Self::MultiClaimedPublication(MultiClaimedPublication { admission, claims })
+                MultiClaimedPublication::decode_canonical_body(body, max_targets, max_topic_len)
+                    .map(Self::MultiClaimedPublication)
             }
             KIND_RELEASE_INBOUND => {
-                return ReleaseInbound::decode_canonical_body(reader.bytes)
-                    .map(Self::ReleaseInbound);
+                ReleaseInbound::decode_canonical_body(body).map(Self::ReleaseInbound)
             }
-            KIND_WIDE_ADMIT => {
-                Self::WideAdmit(WideAdmit::decode(&mut reader, max_targets, max_topic_len)?)
+            KIND_WIDE_ADMIT => WideAdmit::decode_canonical_body(body, max_targets, max_topic_len)
+                .map(Self::WideAdmit),
+            KIND_WIDE_RETAINED_QOS0 => {
+                WideRetainedQos0::decode_canonical_body(body, max_targets, max_topic_len)
+                    .map(Self::WideRetainedQos0)
             }
-            KIND_WIDE_RETAINED_QOS0 => Self::WideRetainedQos0(WideRetainedQos0::decode(
-                &mut reader,
-                max_targets,
-                max_topic_len,
-            )?),
-            KIND_WIDE_WILL => {
-                Self::WideWill(WideWill::decode(&mut reader, max_targets, max_topic_len)?)
-            }
-            KIND_REPLAY_PAGE => Self::ReplayPage(ReplayPage::decode(&mut reader)?),
-            kind => return Err(RecipeError::UnknownKind(kind)),
-        };
-        if !reader.bytes.is_empty() {
-            return Err(RecipeError::TrailingBytes);
+            KIND_WIDE_WILL => WideWill::decode_canonical_body(body, max_targets, max_topic_len)
+                .map(Self::WideWill),
+            KIND_REPLAY_PAGE => ReplayPage::decode_canonical_body(body).map(Self::ReplayPage),
+            kind => Err(RecipeError::UnknownKind(kind)),
         }
-        recipe.check()?;
-        Ok(recipe)
     }
 }
 
-pub(crate) struct Reader<'a> {
-    pub(crate) bytes: &'a [u8],
+/// Reads a whole body with `decode`, then has it checked.
+pub(crate) fn decode_whole<'a, T>(
+    bytes: &'a [u8],
+    decode: impl FnOnce(&mut Reader<'a>) -> Result<T, RecipeError>,
+    check: impl FnOnce(&T) -> Result<(), RecipeError>,
+) -> Result<T, RecipeError> {
+    let mut reader = Reader { bytes };
+    let value = decode(&mut reader)?;
+    reader.end()?;
+    check(&value)?;
+    Ok(value)
+}
+
+/// What is left to read of a recipe.
+pub struct Reader<'a> {
+    pub bytes: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
@@ -1573,7 +1755,7 @@ impl<'a> Reader<'a> {
         Ok((operation, delivery, target, revision, packet))
     }
     /// The claims of a publication to `targets` targets at most.
-    fn claims(&mut self, targets: usize) -> Result<BoundedVec<InlineClaim>, RecipeError> {
+    pub fn claims(&mut self, targets: usize) -> Result<BoundedVec<InlineClaim>, RecipeError> {
         let count = usize::from(self.u16()?);
         if count > targets {
             return Err(RecipeError::InvalidField("inline_claim_count"));
@@ -1581,19 +1763,110 @@ impl<'a> Reader<'a> {
         self.require_items(count, 4)?;
         let mut claims =
             BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
-        for _ in 0..count {
-            let target_index = self.u16()?;
-            let packet_id = OutboundPacketId::new(self.u16()?)
-                .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
-            claims
-                .try_push(InlineClaim {
-                    target_index,
-                    packet_id,
-                })
-                .map_err(|_| RecipeError::AllocationFailed)?;
-        }
+        self.each(count, InlineClaim::decode, |claim| {
+            claims.try_push(claim).is_ok()
+        })?;
         Ok(claims)
     }
+    /// The text that follows its length, `most` bytes at most.
+    pub fn text(&mut self, most: usize) -> Result<SharedBytes, RecipeError> {
+        let len = usize::from(self.u16()?);
+        if len > most {
+            return Err(RecipeError::TopicTooLong(len));
+        }
+        SharedBytes::copy_from(self.take(len)?, most).map_err(|_| RecipeError::TopicTooLong(len))
+    }
+
+    /// The payload of a publication, and what it costs.
+    pub fn payload(&mut self) -> Result<(PayloadRef, Costs), RecipeError> {
+        let payload = PayloadRef {
+            id: PayloadId::from_be_slice(self.take(32)?).map_err(|_| RecipeError::Truncated)?,
+            length: PayloadBytes::new(self.u64()?),
+        };
+        let costs = Costs {
+            payload_bytes: PayloadBytes::new(self.u64()?),
+            references: References::new(self.u64()?),
+            exchange_slots: ExchangeSlots::new(self.u64()?),
+            receipt_slots: ReceiptSlots::new(self.u64()?),
+        };
+        Ok((payload, costs))
+    }
+
+    /// A target of `publication`. `cause` names what is refused for its cause.
+    pub fn target(
+        &mut self,
+        publication: PublicationId,
+        cause: &'static str,
+    ) -> Result<Target, RecipeError> {
+        Ok(Target {
+            session: SessionId::new(self.u64()?),
+            session_revision: Revision::new(self.u64()?),
+            delivery: DeliveryId {
+                publication,
+                index: self.u32()?,
+            },
+            effective_qos: self.qos()?,
+            cause: match self.u8()? {
+                1 => DeliveryCause::LiveExact,
+                _ => return Err(RecipeError::InvalidField(cause)),
+            },
+        })
+    }
+
+    /// The targets of an admission of `publication`, `most` at most.
+    pub fn targets(
+        &mut self,
+        publication: PublicationId,
+        most: usize,
+    ) -> Result<TargetVec, RecipeError> {
+        let count = self.target_count(most)?;
+        let mut targets =
+            TargetVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
+        self.each(
+            count,
+            |r| r.target(publication, "cause"),
+            |target| targets.try_push(target).is_ok(),
+        )?;
+        Ok(targets)
+    }
+
+    /// How many filters follow, one at least, and no more than there are bytes
+    /// for if each has `least` of them.
+    pub fn filter_count(&mut self, least: usize) -> Result<usize, RecipeError> {
+        let count = usize::from(self.u8()?);
+        if count == 0 || count > MAX_FILTERS {
+            return Err(RecipeError::InvalidField("subscription_count"));
+        }
+        self.require_items(count, least)?;
+        Ok(count)
+    }
+
+    /// How many targets follow, `most` at most, and no more than there are bytes for.
+    pub fn target_count(&mut self, most: usize) -> Result<usize, RecipeError> {
+        let count = usize::from(self.u16()?);
+        if count > most {
+            return Err(RecipeError::TooManyTargets { count, max: most });
+        }
+        self.require_items(count, 22)?;
+        Ok(count)
+    }
+
+    /// Gives each of the `count` items that `read` reads to `keep`, which says
+    /// that it had room for it.
+    pub fn each<T>(
+        &mut self,
+        count: usize,
+        mut read: impl FnMut(&mut Self) -> Result<T, RecipeError>,
+        mut keep: impl FnMut(T) -> bool,
+    ) -> Result<(), RecipeError> {
+        for _ in 0..count {
+            if !keep(read(self)?) {
+                return Err(RecipeError::AllocationFailed);
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses to allocate for `count` items of at least `item_bytes` each
     /// when fewer bytes remain in the input.
     pub(crate) fn require_items(&self, count: usize, item_bytes: usize) -> Result<(), RecipeError> {
@@ -1602,6 +1875,29 @@ impl<'a> Reader<'a> {
             .ok_or(RecipeError::Truncated)?;
         if self.bytes.len() < needed {
             return Err(RecipeError::Truncated);
+        }
+        Ok(())
+    }
+
+    /// The bytes of a recipe within another one, of one of the kinds `allowed`.
+    /// `field` names what is refused.
+    pub(crate) fn nested(
+        &mut self,
+        allowed: &[u8],
+        field: &'static str,
+    ) -> Result<&'a [u8], RecipeError> {
+        let len = usize::try_from(self.u32()?).map_err(|_| RecipeError::InvalidField(field))?;
+        let nested = self.take(len)?;
+        if nested.len() < 7 || !allowed.contains(&nested[6]) {
+            return Err(RecipeError::InvalidField(field));
+        }
+        Ok(nested)
+    }
+
+    /// Refuses bytes that no field has taken.
+    pub(crate) fn end(&self) -> Result<(), RecipeError> {
+        if !self.bytes.is_empty() {
+            return Err(RecipeError::TrailingBytes);
         }
         Ok(())
     }
@@ -1676,6 +1972,90 @@ impl PartialEq for FrozenRecipe {
 }
 
 impl Eq for FrozenRecipe {}
+
+/// Where a recipe is written: its vector, or the stack before one copy.
+pub trait Sink {
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    /// How many bytes it has.
+    fn position(&self) -> usize;
+    /// Writes `bytes` over as many that it has, the first of them at `at`.
+    fn put_at(&mut self, at: usize, bytes: &[u8]);
+}
+
+impl Sink for Vec<u8> {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        Self::push(self, byte);
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Self::extend_from_slice(self, bytes);
+    }
+
+    #[inline]
+    fn position(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn put_at(&mut self, at: usize, bytes: &[u8]) {
+        self[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+impl<const N: usize> Sink for StackBuf<N> {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.extend(bytes);
+    }
+
+    #[inline]
+    fn position(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn put_at(&mut self, at: usize, bytes: &[u8]) {
+        self.buf[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+/// Writes a text, of at most 65,535 bytes, after its length.
+pub fn encode_text(text: &SharedBytes, out: &mut impl Sink) {
+    out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+    out.extend_from_slice(text.as_slice());
+}
+
+/// Writes the payload of a publication, and what it costs.
+pub fn encode_payload(payload: &PayloadRef, costs: &Costs, out: &mut impl Sink) {
+    out.extend_from_slice(&payload.id.to_be_bytes());
+    out.extend_from_slice(&payload.length.get().to_be_bytes());
+    out.extend_from_slice(&costs.payload_bytes.get().to_be_bytes());
+    out.extend_from_slice(&costs.references.get().to_be_bytes());
+    out.extend_from_slice(&costs.exchange_slots.get().to_be_bytes());
+    out.extend_from_slice(&costs.receipt_slots.get().to_be_bytes());
+}
+
+/// Writes the targets of an admission, of which there are at most 65,535.
+pub fn encode_targets(targets: &[Target], out: &mut impl Sink) {
+    out.extend_from_slice(&(targets.len() as u16).to_be_bytes());
+    for target in targets {
+        target.encode(out);
+    }
+}
+
+/// What every recipe begins with, before its kind.
+pub(crate) fn encode_header(out: &mut impl Sink) {
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&RECIPE_FORMAT.to_be_bytes());
+}
 
 struct StackBuf<const N: usize> {
     buf: [u8; N],
@@ -1764,7 +2144,7 @@ impl ReleaseInbound {
     }
 
     /// Appends the canonical kind-2 recipe bytes (including the 7-byte header) to `out`.
-    pub fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
         self.check()?;
         out.extend_from_slice(self.encode_stack().as_slice());
         Ok(())
@@ -1805,7 +2185,7 @@ impl ClaimDelivery {
     }
 
     /// Appends the canonical kind-4 recipe bytes (including the 7-byte header) to `out`.
-    pub fn encode_canonical(&self, out: &mut Vec<u8>) {
+    pub fn encode_canonical(&self, out: &mut impl Sink) {
         out.extend_from_slice(self.encode_stack().as_slice());
     }
 }
@@ -1852,7 +2232,7 @@ impl FinishDelivery {
 
     /// Appends the canonical kind-5 (`prepare_pubrel == false`) or kind-19
     /// (`prepare_pubrel == true`) recipe bytes (including the 7-byte header) to `out`.
-    pub fn encode_canonical(&self, prepare_pubrel: bool, out: &mut Vec<u8>) {
+    pub fn encode_canonical(&self, prepare_pubrel: bool, out: &mut impl Sink) {
         out.extend_from_slice(self.encode_stack(prepare_pubrel).as_slice());
     }
 }
@@ -1887,37 +2267,8 @@ impl ConsumeDelivery {
     }
 
     /// Appends the canonical kind-6 recipe bytes (including the 7-byte header) to `out`.
-    pub fn encode_canonical(&self, out: &mut Vec<u8>) {
+    pub fn encode_canonical(&self, out: &mut impl Sink) {
         out.extend_from_slice(self.encode_stack().as_slice());
-    }
-}
-
-fn encode_admit_body_stack<const N: usize>(out: &mut StackBuf<N>, admit: &AdmitPublication) {
-    out.extend(&admit.operation.to_be_bytes());
-    out.extend(&admit.request.to_be_bytes());
-    out.extend(&admit.publication.to_be_bytes());
-    out.extend(&admit.source.session.to_be_bytes());
-    out.extend(&admit.source.session_revision.to_be_bytes());
-    out.extend(&admit.source.packet_id.get().to_be_bytes());
-    out.extend(&admit.source.exchange.generation.to_be_bytes());
-    out.extend(&admit.route_revision.to_be_bytes());
-    out.push(admit.qos.to_wire());
-    out.push(u8::from(admit.retain));
-    out.extend(&(admit.topic.len() as u16).to_be_bytes());
-    out.extend(admit.topic.as_slice());
-    out.extend(&admit.payload.id.to_be_bytes());
-    out.extend(&admit.payload.length.get().to_be_bytes());
-    out.extend(&admit.costs.payload_bytes.get().to_be_bytes());
-    out.extend(&admit.costs.references.get().to_be_bytes());
-    out.extend(&admit.costs.exchange_slots.get().to_be_bytes());
-    out.extend(&admit.costs.receipt_slots.get().to_be_bytes());
-    out.extend(&(admit.targets.len() as u16).to_be_bytes());
-    for target in admit.targets.as_slice() {
-        out.extend(&target.session.to_be_bytes());
-        out.extend(&target.session_revision.to_be_bytes());
-        out.extend(&target.delivery.index.to_be_bytes());
-        out.push(target.effective_qos.to_wire());
-        out.push(target.cause as u8);
     }
 }
 
@@ -2019,10 +2370,8 @@ fn encode_checked_into(recipe: &Recipe, out: &mut Vec<u8>) {
                 .saturating_add(admit.targets.len().saturating_mul(TARGET_BYTES));
             if needed <= STACK_CAP {
                 let mut buf = StackBuf::<STACK_CAP>::new();
-                buf.extend(MAGIC);
-                buf.extend(&RECIPE_FORMAT.to_be_bytes());
-                buf.push(KIND_ADMIT_PUBLICATION);
-                encode_admit_body_stack(&mut buf, admit);
+                encode_header(&mut buf);
+                admit.encode(&mut buf);
                 out.extend_from_slice(buf.as_slice());
                 return;
             }
@@ -2034,12 +2383,8 @@ fn encode_checked_into(recipe: &Recipe, out: &mut Vec<u8>) {
                 .saturating_add(claimed.admission.targets.len().saturating_mul(TARGET_BYTES));
             if needed <= STACK_CAP {
                 let mut buf = StackBuf::<STACK_CAP>::new();
-                buf.extend(MAGIC);
-                buf.extend(&RECIPE_FORMAT.to_be_bytes());
-                buf.push(KIND_CLAIMED_PUBLICATION);
-                encode_admit_body_stack(&mut buf, &claimed.admission);
-                buf.extend(&claimed.claim.target_index.to_be_bytes());
-                buf.extend(&claimed.claim.packet_id.get().to_be_bytes());
+                encode_header(&mut buf);
+                claimed.encode(&mut buf);
                 out.extend_from_slice(buf.as_slice());
                 return;
             }
@@ -2052,15 +2397,8 @@ fn encode_checked_into(recipe: &Recipe, out: &mut Vec<u8>) {
                 .saturating_add(claimed.claims.len().saturating_mul(4));
             if needed <= STACK_CAP {
                 let mut buf = StackBuf::<STACK_CAP>::new();
-                buf.extend(MAGIC);
-                buf.extend(&RECIPE_FORMAT.to_be_bytes());
-                buf.push(KIND_MULTI_CLAIMED_PUBLICATION);
-                encode_admit_body_stack(&mut buf, &claimed.admission);
-                buf.extend(&(claimed.claims.len() as u16).to_be_bytes());
-                for claim in claimed.claims.as_slice() {
-                    buf.extend(&claim.target_index.to_be_bytes());
-                    buf.extend(&claim.packet_id.get().to_be_bytes());
-                }
+                encode_header(&mut buf);
+                claimed.encode(&mut buf);
                 out.extend_from_slice(buf.as_slice());
                 return;
             }
@@ -2095,10 +2433,8 @@ fn encode_checked_arc(recipe: &Recipe) -> Arc<[u8]> {
                 .saturating_add(admit.targets.len().saturating_mul(TARGET_BYTES));
             if needed <= STACK_CAP {
                 let mut out = StackBuf::<STACK_CAP>::new();
-                out.extend(MAGIC);
-                out.extend(&RECIPE_FORMAT.to_be_bytes());
-                out.push(KIND_ADMIT_PUBLICATION);
-                encode_admit_body_stack(&mut out, admit);
+                encode_header(&mut out);
+                admit.encode(&mut out);
                 return Arc::from(out.as_slice());
             }
         }
@@ -2109,12 +2445,8 @@ fn encode_checked_arc(recipe: &Recipe) -> Arc<[u8]> {
                 .saturating_add(claimed.admission.targets.len().saturating_mul(TARGET_BYTES));
             if needed <= STACK_CAP {
                 let mut out = StackBuf::<STACK_CAP>::new();
-                out.extend(MAGIC);
-                out.extend(&RECIPE_FORMAT.to_be_bytes());
-                out.push(KIND_CLAIMED_PUBLICATION);
-                encode_admit_body_stack(&mut out, &claimed.admission);
-                out.extend(&claimed.claim.target_index.to_be_bytes());
-                out.extend(&claimed.claim.packet_id.get().to_be_bytes());
+                encode_header(&mut out);
+                claimed.encode(&mut out);
                 return Arc::from(out.as_slice());
             }
         }
@@ -2126,15 +2458,8 @@ fn encode_checked_arc(recipe: &Recipe) -> Arc<[u8]> {
                 .saturating_add(claimed.claims.len().saturating_mul(4));
             if needed <= STACK_CAP {
                 let mut out = StackBuf::<STACK_CAP>::new();
-                out.extend(MAGIC);
-                out.extend(&RECIPE_FORMAT.to_be_bytes());
-                out.push(KIND_MULTI_CLAIMED_PUBLICATION);
-                encode_admit_body_stack(&mut out, &claimed.admission);
-                out.extend(&(claimed.claims.len() as u16).to_be_bytes());
-                for claim in claimed.claims.as_slice() {
-                    out.extend(&claim.target_index.to_be_bytes());
-                    out.extend(&claim.packet_id.get().to_be_bytes());
-                }
+                encode_header(&mut out);
+                claimed.encode(&mut out);
                 return Arc::from(out.as_slice());
             }
         }
@@ -2201,41 +2526,51 @@ impl AdmitPublication {
     }
 }
 impl AdmitPublication {
-    pub(crate) fn encode_body(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.operation.to_be_bytes());
-        out.extend_from_slice(&self.request.to_be_bytes());
-        out.extend_from_slice(&self.publication.to_be_bytes());
-        out.extend_from_slice(&self.source.session.to_be_bytes());
-        out.extend_from_slice(&self.source.session_revision.to_be_bytes());
-        out.extend_from_slice(&self.source.packet_id.get().to_be_bytes());
-        put_exchange_generation(out, self.source.exchange);
-        out.extend_from_slice(&self.route_revision.to_be_bytes());
-        out.push(self.qos.to_wire());
-        out.push(u8::from(self.retain));
+    fn encode_body(&self, out: &mut impl Sink) {
+        let head = AdmitHead {
+            operation: self.operation,
+            request: self.request,
+            publication: self.publication,
+            source: self.source,
+            route_revision: self.route_revision,
+            qos: self.qos,
+            retain: self.retain,
+        };
+        head.encode(out);
         // Both lengths were bounded by `check` above.
-        out.extend_from_slice(&(self.topic.len() as u16).to_be_bytes());
-        out.extend_from_slice(self.topic.as_slice());
-        out.extend_from_slice(&self.payload.id.to_be_bytes());
-        out.extend_from_slice(&self.payload.length.get().to_be_bytes());
-        out.extend_from_slice(&self.costs.payload_bytes.get().to_be_bytes());
-        out.extend_from_slice(&self.costs.references.get().to_be_bytes());
-        out.extend_from_slice(&self.costs.exchange_slots.get().to_be_bytes());
-        out.extend_from_slice(&self.costs.receipt_slots.get().to_be_bytes());
-        out.extend_from_slice(&(self.targets.len() as u16).to_be_bytes());
-        for target in self.targets.as_slice() {
-            out.extend_from_slice(&target.session.to_be_bytes());
-            out.extend_from_slice(&target.session_revision.to_be_bytes());
-            out.extend_from_slice(&target.delivery.index.to_be_bytes());
-            out.push(target.effective_qos.to_wire());
-            out.push(target.cause as u8);
-        }
+        encode_text(&self.topic, out);
+        encode_payload(&self.payload, &self.costs, out);
+        encode_targets(self.targets.as_slice(), out);
     }
 
-    pub(crate) fn encode_retained(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&RECIPE_FORMAT.to_be_bytes());
+    /// Writes the recipe from its kind on.
+    pub fn encode(&self, out: &mut impl Sink) {
         out.push(KIND_ADMIT_PUBLICATION);
         self.encode_body(out);
+    }
+
+    /// Appends the canonical kind-1 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check_retained()?;
+        self.encode_retained(out)
+    }
+
+    /// Decodes a canonical kind-1 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        decode_whole(
+            bytes,
+            |reader| Self::decode_body(reader, max_targets, max_topic_len),
+            Self::check_retained,
+        )
+    }
+
+    pub(crate) fn encode_retained(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        encode_header(out);
+        self.encode(out);
         Ok(())
     }
 
@@ -2244,78 +2579,18 @@ impl AdmitPublication {
         max_targets: usize,
         max_topic_len: usize,
     ) -> Result<Self, RecipeError> {
-        let operation = reader.operation()?;
-        let request =
-            RequestId::from_be_slice(reader.take(32)?).map_err(|_| RecipeError::Truncated)?;
-        let publication =
-            PublicationId::from_be_slice(reader.take(32)?).map_err(|_| RecipeError::Truncated)?;
-        let session = SessionId::new(reader.u64()?);
-        let session_revision = Revision::new(reader.u64()?);
-        let packet_id = reader.packet_id()?;
-        let exchange = ExchangeId {
-            session,
-            generation: ExchangeGeneration::new(reader.u64()?),
-        };
-        let route_revision = Revision::new(reader.u64()?);
-        let qos = reader.qos()?;
-        let retain = reader.boolean("retain")?;
-        let topic_len = usize::from(reader.u16()?);
-        if topic_len > max_topic_len {
-            return Err(RecipeError::TopicTooLong(topic_len));
-        }
-        let topic = SharedBytes::copy_from(reader.take(topic_len)?, max_topic_len)
-            .map_err(|error| RecipeError::TopicTooLong(error.len))?;
-        let payload = PayloadRef {
-            id: PayloadId::from_be_slice(reader.take(32)?).map_err(|_| RecipeError::Truncated)?,
-            length: PayloadBytes::new(reader.u64()?),
-        };
-        let costs = Costs {
-            payload_bytes: PayloadBytes::new(reader.u64()?),
-            references: References::new(reader.u64()?),
-            exchange_slots: ExchangeSlots::new(reader.u64()?),
-            receipt_slots: ReceiptSlots::new(reader.u64()?),
-        };
-        let count = usize::from(reader.u16()?);
-        if count > max_targets {
-            return Err(RecipeError::TooManyTargets {
-                count,
-                max: max_targets,
-            });
-        }
-        reader.require_items(count, 22)?;
-        let mut targets =
-            TargetVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
-        for _ in 0..count {
-            let target = Target {
-                session: SessionId::new(reader.u64()?),
-                session_revision: Revision::new(reader.u64()?),
-                delivery: DeliveryId {
-                    publication,
-                    index: reader.u32()?,
-                },
-                effective_qos: reader.qos()?,
-                cause: match reader.u8()? {
-                    1 => DeliveryCause::LiveExact,
-                    _ => return Err(RecipeError::InvalidField("cause")),
-                },
-            };
-            targets
-                .try_push(target)
-                .map_err(|_| RecipeError::AllocationFailed)?;
-        }
+        let head = AdmitHead::decode(reader)?;
+        let topic = reader.text(max_topic_len)?;
+        let (payload, costs) = reader.payload()?;
+        let targets = reader.targets(head.publication, max_targets)?;
         Ok(Self {
-            operation,
-            request,
-            publication,
-            source: Source {
-                session,
-                session_revision,
-                packet_id,
-                exchange,
-            },
-            route_revision,
-            qos,
-            retain,
+            operation: head.operation,
+            request: head.request,
+            publication: head.publication,
+            source: head.source,
+            route_revision: head.route_revision,
+            qos: head.qos,
+            retain: head.retain,
             topic,
             payload,
             costs,
@@ -2345,45 +2620,109 @@ impl UpdateSubscriptions {
     }
 }
 impl UpdateSubscriptions {
-    pub(crate) fn encode_retained(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&RECIPE_FORMAT.to_be_bytes());
-        let changes = self.changes.as_slice();
-        let with_identifiers = changes.iter().any(|c| c.identifier.is_some());
-        let with_options = with_identifiers
-            || changes
-                .iter()
-                .any(|c| c.options != crate::pubsub::SubscriptionOptions::DEFAULT);
-        out.push(if with_identifiers {
+    /// The one kind that says `changes`: 32 for an identifier, 9 for options, 7
+    /// without any.
+    #[must_use]
+    pub fn kind_of(changes: &[GrantedSubscriptionChange]) -> u8 {
+        if changes.iter().any(|c| c.identifier.is_some()) {
             KIND_IDENTIFIED_SUBSCRIPTIONS
-        } else if with_options {
+        } else if changes
+            .iter()
+            .any(|c| c.options != crate::pubsub::SubscriptionOptions::DEFAULT)
+        {
             KIND_SUBSCRIPTION_OPTIONS
         } else {
             KIND_UPDATE_SUBSCRIPTIONS
-        });
-        out.extend_from_slice(&self.operation.to_be_bytes());
-        out.extend_from_slice(&self.session.to_be_bytes());
-        out.extend_from_slice(&self.session_revision.to_be_bytes());
-        out.extend_from_slice(&self.route_revision.to_be_bytes());
-        out.push(self.changes.len() as u8);
-        for entry in changes {
-            out.push(match entry.granted {
-                None => 0,
-                Some(Qos::AtMostOnce) => 1,
-                Some(Qos::AtLeastOnce) => 2,
-                Some(Qos::ExactlyOnce) => 3,
-            });
-            if with_options {
-                out.push(entry.options.bits());
-            }
-            if with_identifiers {
-                let number = subscription_id::to_number(entry.identifier);
-                out.extend_from_slice(&number.to_be_bytes());
-            }
-            out.extend_from_slice(&(entry.topic.len() as u16).to_be_bytes());
-            out.extend_from_slice(entry.topic.as_slice());
+        }
+    }
+
+    /// Refuses `changes`, read from a recipe of `kind`, if another kind says them.
+    pub fn check_kind(kind: u8, changes: &[GrantedSubscriptionChange]) -> Result<(), RecipeError> {
+        if kind == KIND_IDENTIFIED_SUBSCRIPTIONS && changes.iter().all(|c| c.identifier.is_none()) {
+            return Err(RecipeError::InvalidField(
+                "noncanonical_subscription_identifiers",
+            ));
+        }
+        if kind == KIND_SUBSCRIPTION_OPTIONS
+            && changes
+                .iter()
+                .all(|c| c.options == crate::pubsub::SubscriptionOptions::DEFAULT)
+        {
+            return Err(RecipeError::InvalidField(
+                "noncanonical_subscription_options",
+            ));
         }
         Ok(())
+    }
+
+    /// Writes the recipe from its kind on.
+    pub fn encode(&self, out: &mut impl Sink) {
+        let changes = self.changes.as_slice();
+        let kind = Self::kind_of(changes);
+        out.push(kind);
+        let head = SubscriptionHead {
+            operation: self.operation,
+            session: self.session,
+            session_revision: self.session_revision,
+            route_revision: self.route_revision,
+        };
+        head.encode(out);
+        out.push(self.changes.len() as u8);
+        for entry in changes {
+            entry.encode(kind, out);
+        }
+    }
+
+    /// Appends the canonical bytes of a recipe of the kind 7, 9 or 32
+    /// (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check_retained()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical body (the bytes after the 7-byte recipe header) of
+    /// the `kind` 7, 9 or 32.
+    pub fn decode_canonical_body(
+        kind: u8,
+        bytes: &[u8],
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        decode_whole(
+            bytes,
+            |reader| Self::decode(kind, reader, max_topic_len),
+            Self::check_retained,
+        )
+    }
+
+    fn decode(
+        kind: u8,
+        reader: &mut Reader<'_>,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        let head = SubscriptionHead::decode(reader)?;
+        let min_entry = if kind == KIND_SUBSCRIPTION_OPTIONS {
+            5
+        } else {
+            4
+        };
+        let count = reader.filter_count(min_entry)?;
+        let mut changes =
+            BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
+        reader.each(
+            count,
+            |reader| GrantedSubscriptionChange::decode(kind, reader, max_topic_len),
+            |change| changes.try_push(change).is_ok(),
+        )?;
+        Self::check_kind(kind, changes.as_slice())?;
+        Ok(Self {
+            operation: head.operation,
+            session: head.session,
+            session_revision: head.session_revision,
+            route_revision: head.route_revision,
+            changes,
+        })
     }
 }
 

@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-recipe-fields"
+description = "Kani proofs of the fields that the stored recipes share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-contract.workspace = true
+
+[lints]
+workspace = true

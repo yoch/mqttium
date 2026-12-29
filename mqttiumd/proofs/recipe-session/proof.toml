@@ -1,0 +1,169 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/session.rs"
+# No `unsafe` in the contract nor in the proofs: its checks have nothing to find.
+kani_flags = ["--no-memory-safety-checks", "--no-assertion-reach-checks"]
+harnesses = [
+    "change_is_an_operation_and_an_action",
+    "close_is_canonical",
+    "close_round_trips",
+    "detach_is_canonical",
+    "detach_round_trips",
+    "end_with_a_will_is_canonical",
+    "end_with_a_will_round_trips",
+    "expire_is_canonical",
+    "expire_round_trips",
+    "expire_without_a_deadline_is_canonical",
+    "expiry_and_guard_round_trip",
+    "expiry_is_canonical",
+    "guard_is_canonical",
+    "open_is_canonical",
+]
+
+# A session that never expires is written as one that ends with its connection.
+[[mutants]]
+name = "expiry-never-written-as-none"
+harnesses = ["expiry_is_canonical"]
+find = '''
+        SessionExpiry::Never => out.push(1),
+'''
+replace = '''
+        SessionExpiry::Never => out.push(0),
+'''
+fails = ["an expiry is written again to the same bytes"]
+
+# A guard always says that it has an operation.
+[[mutants]]
+name = "guard-always-opened"
+harnesses = ["guard_is_canonical"]
+find = '''
+    out.push(u8::from(guard.opened_by.is_some()));
+'''
+replace = '''
+    out.push(1);
+'''
+fails = ["a guard is written again to the same bytes"]
+
+# The operation is written after the action.
+[[mutants]]
+name = "operation-after-the-action"
+harnesses = ["change_is_an_operation_and_an_action"]
+find = '''
+        out.extend_from_slice(&self.operation.to_be_bytes());
+        self.action.encode(out);
+'''
+replace = '''
+        self.action.encode(out);
+        out.extend_from_slice(&self.operation.to_be_bytes());
+'''
+fails = ["a change is written again to the same bytes"]
+
+# A session replaced is written as another end.
+[[mutants]]
+name = "close-another-reason"
+harnesses = ["close_is_canonical"]
+find = '''
+                    SessionEndReason::Replaced => 2,
+'''
+replace = '''
+                    SessionEndReason::Replaced => 3,
+'''
+fails = ["an action is written again to the same bytes"]
+
+# The instant of a detachment is written the wrong way round.
+[[mutants]]
+name = "detach-little-endian"
+harnesses = ["detach_is_canonical"]
+find = '''
+                out.extend_from_slice(&observed_at.to_be_bytes());
+            }
+'''
+replace = '''
+                out.extend_from_slice(&observed_at.to_le_bytes());
+            }
+'''
+fails = ["an action is written again to the same bytes"]
+
+# That the Will is to publish is lost.
+[[mutants]]
+name = "end-forgets-the-will"
+harnesses = ["end_with_a_will_is_canonical"]
+find = '''
+                out.push(u8::from(*publish));
+'''
+replace = '''
+                out.push(0);
+'''
+fails = ["an action is written again to the same bytes"]
+
+# An expiry always says that it has a deadline.
+[[mutants]]
+name = "expire-always-with-a-deadline"
+harnesses = ["expire_without_a_deadline_is_canonical"]
+find = '''
+                out.push(u8::from(detached.deadline.is_some()));
+'''
+replace = '''
+                out.push(1);
+'''
+fails = ["an action is written again to the same bytes"]
+
+# The instant of an expiry is written for its deadline.
+[[mutants]]
+name = "expire-writes-another-instant"
+harnesses = ["expire_is_canonical"]
+find = '''
+                    out.extend_from_slice(&deadline.to_be_bytes());
+'''
+replace = '''
+                    out.extend_from_slice(&now.to_be_bytes());
+'''
+fails = ["an action is written again to the same bytes"]
+
+# The first form of opening loses its expiry.
+[[mutants]]
+name = "open-without-its-expiry"
+harnesses = ["open_is_canonical"]
+find = '''
+                    SessionExpiry::Never => 1,
+'''
+replace = '''
+                    SessionExpiry::Never => 0,
+'''
+fails = ["an action is written again to the same bytes"]
+
+# A guard is read without its operation.
+[[mutants]]
+name = "guard-read-without-its-operation"
+harnesses = ["expiry_and_guard_round_trip"]
+find = '''
+    let opened_by = if read_bool(bytes)? {
+'''
+replace = '''
+    let opened_by = if !read_bool(bytes)? {
+'''
+fails = ["a guard is read back"]
+
+# A session ended by a policy is read as lost.
+[[mutants]]
+name = "close-reads-another-reason"
+harnesses = ["close_round_trips"]
+find = '''
+                    4 => SessionEndReason::PolicyRevoked,
+'''
+replace = '''
+                    4 => SessionEndReason::TransportLost,
+'''
+fails = ["an action is read back"]
+
+# The instants are read the wrong way round.
+[[mutants]]
+name = "detach-reads-little-endian"
+harnesses = ["detach_round_trips", "end_with_a_will_round_trips", "expire_round_trips"]
+find = '''
+    Ok(u64::from_be_bytes(
+'''
+replace = '''
+    Ok(u64::from_le_bytes(
+'''
+fails = ["an action is read back"]
