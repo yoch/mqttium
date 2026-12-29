@@ -122,7 +122,7 @@ impl Runtime<'_> {
                 self.lifecycle
                     .holds(&mqttiumd_contract::effects::Input::EndAbsentSession {
                         guard: *guard,
-                        reason: SessionEndReason::PolicyRevoked,
+                        reason: mqttiumd_contract::session::SessionEndReason::PolicyRevoked,
                     })
             })
             .count();
