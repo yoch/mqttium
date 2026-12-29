@@ -136,14 +136,15 @@ impl CopyProperties {
                 .as_ref()
                 .map_or(0, |ids| ids.len_of(receiver)),
         };
-        self.message_len() + ids
+        self.message_len().saturating_add(ids)
     }
 
     /// What those of any copy count, no less than their bytes in the packet.
     #[must_use]
     pub fn most(&self) -> usize {
         let ids = self.identifiers.as_ref();
-        self.message_len() + ids.map_or(0, ReceiverIds::most_of_one).max(self.of_groups)
+        self.message_len()
+            .saturating_add(ids.map_or(0, ReceiverIds::most_of_one).max(self.of_groups))
     }
 
     fn message_len(&self) -> usize {
@@ -240,6 +241,15 @@ pub struct PublishProperties {
     pub subscription_ids: Option<SubscriptionIds>,
 }
 
+// Unvalidated fields may count one shared allocation more than once.
+fn property_bytes(base: usize, a: usize, b: usize, c: usize, users: usize) -> usize {
+    // Each individual slice and its short prefix fit (isize::MAX + 4).
+    base.saturating_add(a)
+        .saturating_add(b)
+        .saturating_add(c)
+        .saturating_add(users)
+}
+
 impl PublishProperties {
     /// Those of the copy of a receiver that gets `ids`, of a message with `shared`:
     /// `shared` itself without any.
@@ -265,46 +275,43 @@ impl PublishProperties {
             && self.subscription_ids.is_none()
     }
 
-    /// Exact MQTT 5 wire length of these properties inside the PUBLISH
+    /// Exact MQTT 5 wire length of validated properties inside the PUBLISH
     /// Properties section (excluding the Property Length varint and excluding
     /// Message Expiry Interval `0x02`).
     #[must_use]
     pub fn wire_len(&self) -> usize {
         let ids = self.subscription_ids.as_ref();
-        self.application_len() + ids.map_or(0, |ids| ids.as_block().len())
+        self.application_len()
+            .saturating_add(ids.map_or(0, |ids| ids.as_block().len()))
     }
 
-    /// That of the application properties, [`MAX_PROPERTY_BYTES`] at most.
+    /// The application bytes. Validation rejects totals above [`MAX_PROPERTY_BYTES`].
     fn application_len(&self) -> usize {
-        let mut total = 0usize;
-        if self.payload_format_indicator.is_some() {
-            total += 2; // 0x01 + u8
-        }
-        if let Some(value) = &self.content_type {
-            total += 1 + 2 + value.len(); // 0x03 + u16 + bytes
-        }
-        if let Some(value) = &self.response_topic {
-            total += 1 + 2 + value.len(); // 0x08 + u16 + bytes
-        }
-        if let Some(value) = &self.correlation_data {
-            total += 1 + 2 + value.len(); // 0x09 + u16 + bytes
-        }
-        total + self.user_properties.as_block().len()
+        let field = |v: &Option<SharedBytes>| v.as_ref().map_or(0, |v| 3 + v.len());
+        property_bytes(
+            2 * usize::from(self.payload_format_indicator.is_some()),
+            field(&self.content_type),
+            field(&self.response_topic),
+            field(&self.correlation_data),
+            self.user_properties.as_block().len(),
+        )
     }
 
     /// The length of what [`encode_canonical`](Self::encode_canonical) writes.
     #[must_use]
     pub fn canonical_len(&self) -> usize {
-        let text = |value: &Option<SharedBytes>| value.as_ref().map_or(0, |v| 2 + v.len());
-        let mut total = 1
-            + usize::from(self.payload_format_indicator.is_some())
-            + text(&self.content_type)
-            + text(&self.response_topic)
-            + text(&self.correlation_data);
-        if !self.user_properties.is_empty() {
-            total += 4 + self.user_properties.as_block().len();
-        }
-        total
+        let text = |v: &Option<SharedBytes>| v.as_ref().map_or(0, |v| 2 + v.len());
+        property_bytes(
+            1 + usize::from(self.payload_format_indicator.is_some()),
+            text(&self.content_type),
+            text(&self.response_topic),
+            text(&self.correlation_data),
+            if self.user_properties.is_empty() {
+                0
+            } else {
+                4 + self.user_properties.as_block().len()
+            },
+        )
     }
 
     /// Validates the properties of a message that is received or stored: it has
@@ -475,6 +482,25 @@ impl PublishProperties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_shared_fields_must_not_wrap() {
+        let n = usize::MAX / 3 + 1;
+        assert_eq!(property_bytes(1, n, n, n, 0), usize::MAX);
+    }
+
+    #[test]
+    fn group_allowance_must_not_wrap() {
+        let copies = CopyProperties {
+            message: Some(Arc::new(PublishProperties {
+                payload_format_indicator: Some(1),
+                ..Default::default()
+            })),
+            of_groups: usize::MAX,
+            ..Default::default()
+        };
+        assert_eq!(copies.most(), usize::MAX);
+    }
 
     fn sb(s: &[u8]) -> SharedBytes {
         SharedBytes::copy_from(s, MAX_PROPERTY_BYTES).unwrap()

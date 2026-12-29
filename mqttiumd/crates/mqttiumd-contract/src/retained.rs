@@ -36,6 +36,23 @@ impl From<u16> for RetainMask {
     }
 }
 
+// The caller has established a nonempty slice and a nonzero last byte.
+fn wide_fits(len: usize, last: u8, targets: usize) -> bool {
+    if len > targets.div_ceil(8) {
+        return false;
+    }
+    let highest = (len - 1) * 8 + (7 - last.leading_zeros() as usize);
+    highest < targets
+}
+
+#[test]
+fn wide_bit_index_must_not_wrap() {
+    assert!(wide_fits(128, 128, 1024));
+    assert!(!wide_fits(128, 128, 1023));
+    // 2^29 + 1 bytes on i686. Exercise the length without allocating them.
+    assert!(!wide_fits(usize::MAX / 8 + 2, 1, 65));
+}
+
 impl RetainMask {
     pub const EMPTY: Self = Self::Inline(0);
 
@@ -138,8 +155,7 @@ impl RetainMask {
                 if last == 0 {
                     return Err(RecipeError::InvalidField(field));
                 }
-                let highest_bit = (bytes.len() - 1) * 8 + (7 - last.leading_zeros() as usize);
-                if highest_bit >= target_count {
+                if !wide_fits(bytes.len(), last, target_count) {
                     return Err(RecipeError::InvalidField(field));
                 }
             }

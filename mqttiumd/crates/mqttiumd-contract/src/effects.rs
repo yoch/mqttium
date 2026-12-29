@@ -1073,20 +1073,20 @@ pub struct DispatchReport {
 /// Exact O(1) counters for priority control effects currently held in an [`Outbox`].
 #[derive(Clone, Copy, Default, Debug)]
 struct ControlCounts {
-    receipt: u32,
-    session: u32,
+    receipt: usize,
+    session: usize,
     /// The lifecycle `Persist`s, counted above too.
-    persist: u32,
+    persist: usize,
     /// The other `Persist`s: the store commands of the ordinary lane.
-    business_persists: u32,
+    business_persists: usize,
     /// The effects whose answer the business lane of the store adapter
     /// keeps: the other `Persist`s, the Will reads, and the resolutions
     /// (a lifecycle resolution counted with them).
-    replies: u32,
+    replies: usize,
     /// The resolutions, of any operation.
-    resolutions: u32,
+    resolutions: usize,
     /// What may leave while the store has no place ([`Effect::passes_the_store`]).
-    passing: u32,
+    passing: usize,
 }
 
 impl ControlCounts {
@@ -1111,24 +1111,24 @@ impl ControlCounts {
 
     fn add(&mut self, effect: &Effect) {
         let (r, s, p, b) = Self::classify(effect);
-        self.receipt += u32::from(r);
-        self.session += u32::from(s);
-        self.persist += u32::from(p);
-        self.business_persists += u32::from(!p && matches!(effect, Effect::Persist { .. }));
-        self.replies += u32::from(b);
-        self.resolutions += u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
-        self.passing += u32::from(effect.passes_the_store());
+        self.receipt += usize::from(r);
+        self.session += usize::from(s);
+        self.persist += usize::from(p);
+        self.business_persists += usize::from(!p && matches!(effect, Effect::Persist { .. }));
+        self.replies += usize::from(b);
+        self.resolutions += usize::from(matches!(effect, Effect::ResolveAndFence { .. }));
+        self.passing += usize::from(effect.passes_the_store());
     }
 
     fn sub(&mut self, effect: &Effect) {
         let (r, s, p, b) = Self::classify(effect);
-        self.receipt -= u32::from(r);
-        self.session -= u32::from(s);
-        self.persist -= u32::from(p);
-        self.business_persists -= u32::from(!p && matches!(effect, Effect::Persist { .. }));
-        self.replies -= u32::from(b);
-        self.resolutions -= u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
-        self.passing -= u32::from(effect.passes_the_store());
+        self.receipt -= usize::from(r);
+        self.session -= usize::from(s);
+        self.persist -= usize::from(p);
+        self.business_persists -= usize::from(!p && matches!(effect, Effect::Persist { .. }));
+        self.replies -= usize::from(b);
+        self.resolutions -= usize::from(matches!(effect, Effect::ResolveAndFence { .. }));
+        self.passing -= usize::from(effect.passes_the_store());
     }
 }
 
@@ -1202,7 +1202,7 @@ impl Outbox {
     /// adapter.
     #[must_use]
     pub fn control_persists(&self) -> usize {
-        self.controls.persist as usize
+        self.controls.persist
     }
 
     /// The `Persist`s the box holds, not yet accepted by an adapter, that
@@ -1210,7 +1210,7 @@ impl Outbox {
     /// `Persist`s. Frames are not counted.
     #[must_use]
     pub fn business_persists(&self) -> usize {
-        self.controls.business_persists as usize
+        self.controls.business_persists
     }
 
     /// The effects the box holds, not yet accepted by an adapter, whose
@@ -1219,13 +1219,13 @@ impl Outbox {
     /// included.
     #[must_use]
     pub fn business_replies(&self) -> usize {
-        self.controls.replies as usize
+        self.controls.replies
     }
 
     /// The resolutions the box holds, not yet accepted by an adapter.
     #[must_use]
     pub fn resolutions(&self) -> usize {
-        self.controls.resolutions as usize
+        self.controls.resolutions
     }
 
     fn pop_front_tracked(&mut self) -> Option<OwnedEffect> {
@@ -1722,7 +1722,7 @@ impl Outbox {
         let mut unvisited = self.queue.len();
         while unvisited != 0 {
             if store_waits {
-                if self.controls.passing as usize == held_writes {
+                if self.controls.passing == held_writes {
                     break;
                 }
                 if known != 0 {
@@ -2916,6 +2916,19 @@ mod tests {
         fn waits_for_the_store(self) -> bool {
             matches!(self, Self::Command | Self::Deadline)
         }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_control_tally_must_not_wrap() {
+        let mut counts = ControlCounts {
+            session: u32::MAX as usize,
+            ..Default::default()
+        };
+        counts.add(&Kind::Close.effect());
+        assert_eq!(counts.session as u64, 1u64 << 32);
+        counts.sub(&Kind::Close.effect());
+        assert_eq!(counts.session as u64, u64::from(u32::MAX));
     }
 
     /// A sink with little room, and every offer made to it.
