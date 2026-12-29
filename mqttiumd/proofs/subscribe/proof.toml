@@ -1,0 +1,128 @@
+# Harnesses and planted defects for `mqttiumd-proof-subscribe` (proofs/prove.py).
+source = "crates/mqttiumd-wire/src/codec.rs"
+kani_flags = ["-Z", "stubbing"]
+harnesses = [
+    "filter_read_short_grammar_and_options_exact",
+    "filter_read_shared_and_no_local_exact",
+    "subscribe_empty_list_zero_id_and_invalid_filter_rejected",
+    "filter_requests_long_subscribe_chunking_exact",
+    "filter_requests_long_unsubscribe_chunking_exact",
+    "filter_requests_interleaved_unstorable_exact",
+    "filter_requests_next_request_packaging_exact",
+]
+
+[[mutants]]
+name = "filter-v5-reserved-option-bits-accepted"
+harnesses = ["filter_read_short_grammar_and_options_exact"]
+find = '''
+        let reserved = if version == Version::V311 {
+            options & !3
+        } else {
+            options & 0xc0
+        };
+'''
+replace = '''
+        let reserved = if version == Version::V311 {
+            options & !3
+        } else {
+            0
+        };
+'''
+fails = ["S1d: reserved option bits rejected as Malformed (MQTT-3.8.3-5)"]
+
+[[mutants]]
+name = "filter-retain-handling-3-accepted"
+harnesses = ["filter_read_short_grammar_and_options_exact"]
+find = '''
+        if options & 3 == 3 || (options >> 4) & 3 == 3 || shared_no_local {
+            return Err(protocol("InvalidSubscriptionOptions"));
+        }
+        Ok(Self {
+            text,
+            separators,
+            qos: Qos::from_wire(options & 3).ok_or_else(|| protocol("InvalidSubscriptionQos"))?,
+            options: SubscriptionOptions::from_bits(options & !3)
+                .ok_or_else(|| protocol("InvalidSubscriptionOptions"))?,
+        })
+'''
+replace = '''
+        if options & 3 == 3 || shared_no_local {
+            return Err(protocol("InvalidSubscriptionOptions"));
+        }
+        Ok(Self {
+            text,
+            separators,
+            qos: Qos::from_wire(options & 3).ok_or_else(|| protocol("InvalidSubscriptionQos"))?,
+            options: SubscriptionOptions::from_bits(options & !3)
+                .unwrap_or(SubscriptionOptions::DEFAULT),
+        })
+'''
+fails = ["S1c: invalid subscription options (reserved, QoS 3, RH 3) rejected"]
+
+[[mutants]]
+name = "filter-shared-no-local-accepted"
+harnesses = ["filter_read_shared_and_no_local_exact"]
+find = "let shared_no_local = shared && options & 4 != 0;"
+replace = "let shared_no_local = false;"
+fails = ["S1h: invalid options or $share with No Local (MQTT-3.8.3-4) rejected"]
+
+[[mutants]]
+name = "subscribe-empty-list-accepted"
+harnesses = ["subscribe_empty_list_zero_id_and_invalid_filter_rejected"]
+find = "if input.is_empty() && !empty_accepted {"
+replace = "if false && input.is_empty() && !empty_accepted {"
+fails = ["S2a: subscribe acceptance matches MQTT §3.8 / §3.10"]
+
+[[mutants]]
+name = "answer-len-drops-v5-properties-byte"
+harnesses = ["filter_requests_long_subscribe_chunking_exact"]
+find = "Version::V5 => 1 + self.filters,"
+replace = "Version::V5 => self.filters,"
+fails = ["S3f: FilterRequests::answer_len matches MQTT wire length"]
+
+[[mutants]]
+name = "next-unit-exceeds-max-filters"
+harnesses = ["filter_requests_long_subscribe_chunking_exact"]
+find = "while count < MAX_FILTERS && !input.is_empty() {"
+replace = "while count <= MAX_FILTERS && !input.is_empty() {"
+fails = ["S3b: chunk never exceeds MAX_FILTERS"]
+
+[[mutants]]
+name = "answer-len-counts-v311-unsub-codes"
+harnesses = ["filter_requests_long_unsubscribe_chunking_exact"]
+find = "Version::V311 if self.unsubscribe => 0,"
+replace = "Version::V311 if self.unsubscribe => self.filters,"
+fails = ["S3f: FilterRequests::answer_len matches MQTT wire length"]
+
+[[mutants]]
+name = "next-unit-advances-past-unstorable-on-break"
+harnesses = ["filter_requests_interleaved_unstorable_exact"]
+find = '''
+            } else {
+                // Read again after the codes of this request.
+                break;
+            }
+'''
+replace = '''
+            } else {
+                // Planted defect: advance past the unstorable filter before breaking, losing it.
+                self.at = input.at;
+                break;
+            }
+'''
+fails = ["S3j: all 3 V5 ordered", "S3j: all 3 V3.1.1 ordered"]
+
+[[mutants]]
+name = "unit-request-drops-bridge-options"
+harnesses = ["filter_requests_next_request_packaging_exact"]
+find = '''
+            options: if bridge {
+                BRIDGE_OPTIONS
+            } else {
+                filter.options
+            },
+'''
+replace = '''
+            options: filter.options,
+'''
+fails = ["S4b: chunk 1 options (incl. bridge)"]

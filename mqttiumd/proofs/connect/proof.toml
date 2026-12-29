@@ -1,0 +1,91 @@
+# Harnesses and planted defects for `mqttiumd-proof-connect` (proofs/prove.py).
+source = "crates/mqttiumd-wire/src/codec.rs"
+kani_flags = ["-Z", "stubbing"]
+harnesses = [
+    "connect_arbitrary_bytes_exact",
+    "connect_v311_will_credentials_and_flags_exact",
+    "connect_v5_will_credentials_and_flags_exact",
+    "connect_credentials_by_version_exact",
+    "client_connect_packages_owned_fields_exact",
+]
+
+[[mutants]]
+name = "connect-wrong-protocol-name-accepted"
+harnesses = ["connect_arbitrary_bytes_exact"]
+find = '    if input.string()? != b"MQTT" {'
+replace = '    if false && input.string()? != b"MQTT" {'
+fails = ["C1a: valid_connect accepted input forbidden by §3.1"]
+
+[[mutants]]
+name = "connect-reserved-flag-accepted"
+harnesses = ["connect_v311_will_credentials_and_flags_exact"]
+find = '''
+    if flags & 1 != 0 {
+        return Err(malformed("ReservedConnectFlag"));
+    }
+'''
+replace = '''
+    if false && flags & 1 != 0 {
+        return Err(malformed("ReservedConnectFlag"));
+    }
+'''
+fails = ["C2c: reserved Connect Flag bit 0 is rejected as Malformed (MQTT-3.1.2-3)"]
+
+[[mutants]]
+name = "connect-trailing-bytes-accepted"
+harnesses = ["connect_v311_will_credentials_and_flags_exact"]
+find = '''
+    if !trailing_accepted {
+        input.end()?;
+    }
+'''
+replace = '''
+    if false && !trailing_accepted {
+        input.end()?;
+    }
+'''
+fails = ["C2a: V3.1.1 CONNECT acceptance matches §3.1"]
+
+[[mutants]]
+name = "connect-will-qos3-accepted"
+harnesses = ["connect_v5_will_credentials_and_flags_exact"]
+find = '''
+    if (flags >> 3) & 3 == 3 {
+        return Err(malformed("ReservedWillQos"));
+    }
+'''
+replace = '''
+    if false && (flags >> 3) & 3 == 3 {
+        return Err(malformed("ReservedWillQos"));
+    }
+'''
+fails = ["C3a: V5.0 CONNECT acceptance matches §3.1"]
+
+[[mutants]]
+name = "connect-v311-password-without-user"
+harnesses = ["connect_credentials_by_version_exact"]
+find = "if version == Version::V311 && flags & 0xc0 == 0x40 && !password_alone_accepted {"
+replace = "if false && version == Version::V311 && flags & 0xc0 == 0x40 && !password_alone_accepted {"
+fails = ["C4a: credential-flag acceptance by version matches §3.1"]
+
+[[mutants]]
+name = "connect-will-bits-without-flag"
+harnesses = ["connect_credentials_by_version_exact"]
+find = '''
+    if !will && will_bits != 0 {
+        return Err(protocol("InvalidWillFlags"));
+    }
+'''
+replace = '''
+    if false && !will && will_bits != 0 {
+        return Err(protocol("InvalidWillFlags"));
+    }
+'''
+fails = ["C4a: credential-flag acceptance by version matches §3.1"]
+
+[[mutants]]
+name = "check-client-id-allows-v311-persistent-empty"
+harnesses = ["client_connect_packages_owned_fields_exact"]
+find = "if allowed && (version == Version::V5 || clean_start) {"
+replace = "if allowed {"
+fails = ["C5c: check_client_id enforces MQTT-3.1.3-7 and MQTT-3.1.3-8"]

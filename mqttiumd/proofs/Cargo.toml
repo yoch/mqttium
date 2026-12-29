@@ -8,7 +8,7 @@
 # product.
 [workspace]
 resolver = "3"
-members = ["access-rule", "changes", "checksum", "command", "credits", "durable-ack", "exchange-in", "flat-map", "lease-lighten", "log-frame", "order", "outbox", "preflight", "publish", "recipe", "recipe-fields", "recipe-lists", "recipe-openings", "recipe-publications", "recipe-session", "recipe-subscriptions", "slab", "times", "topics", "window", "wire"]
+members = ["access-rule", "changes", "checksum", "command", "connect", "credits", "durable-ack", "exchange-in", "flat-map", "lease-lighten", "log-frame", "order", "outbox", "preflight", "properties", "publish", "recipe", "recipe-fields", "recipe-lists", "recipe-openings", "recipe-publications", "recipe-session", "recipe-subscriptions", "slab", "subscribe", "times", "topics", "window", "wire"]
 
 [workspace.package]
 version = "0.0.0"

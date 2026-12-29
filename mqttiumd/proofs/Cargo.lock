@@ -47,6 +47,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-connect"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+ "mqttiumd-wire",
+ "zeroize",
+]
+
+[[package]]
 name = "mqttiumd-proof-credits"
 version = "0.0.0"
 dependencies = [
@@ -111,6 +120,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-properties"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+ "mqttiumd-wire",
+]
+
+[[package]]
 name = "mqttiumd-proof-publish"
 version = "0.0.0"
 dependencies = [
@@ -172,6 +189,14 @@ name = "mqttiumd-proof-slab"
 version = "0.0.0"
 dependencies = [
  "mqttiumd-core",
+]
+
+[[package]]
+name = "mqttiumd-proof-subscribe"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+ "mqttiumd-wire",
 ]
 
 [[package]]

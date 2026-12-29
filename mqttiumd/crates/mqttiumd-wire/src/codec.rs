@@ -255,9 +255,40 @@ impl FilterRequests {
             Version::V311 if self.unsubscribe => 0,
             Version::V311 => self.filters,
         };
-        let remaining = 2 + codes;
-        let more = [128, 16_384, 2_097_152].iter().filter(|&&n| remaining >= n);
-        2 + more.count() + remaining
+        wire_size(2 + codes)
+    }
+
+    /// The next unit of storable filters, of `MAX_FILTERS` filters at most,
+    /// none after the last. Calls `on_item(Ok(filter))` for each filter in the
+    /// unit and `on_item(Err(code))` for preceding filters that the core is not
+    /// given; returns the number of filters in the unit (`0` when exhausted).
+    pub fn next_unit_with<'a>(
+        &mut self,
+        body: &'a [u8],
+        mut on_item: impl FnMut(Result<Filter<'a>, u8>),
+    ) -> Result<usize, Error> {
+        let mut input = Cursor {
+            bytes: body,
+            at: self.at,
+        };
+        let mut count = 0usize;
+        while count < MAX_FILTERS && !input.is_empty() {
+            let filter = Filter::read(self.version, self.unsubscribe, &mut input)?;
+            if self.to_core > 0 && filter.storable(self.longest) {
+                self.to_core -= 1;
+                on_item(Ok(filter));
+                count += 1;
+            } else if count == 0 {
+                // One behind as many as a client may have is answered as one
+                // that no store keeps.
+                on_item(Err(unstorable(self.version, self.unsubscribe)));
+            } else {
+                // Read again after the codes of this request.
+                break;
+            }
+            self.at = input.at;
+        }
+        Ok(count)
     }
 
     /// The next unit request, of `MAX_FILTERS` filters at most, none after
@@ -268,34 +299,19 @@ impl FilterRequests {
         body: &[u8],
         codes: &mut Vec<u8>,
     ) -> Result<Option<InboundPacket>, Error> {
-        let mut input = Cursor {
-            bytes: body,
-            at: self.at,
-        };
-        let mut unit = Vec::with_capacity(MAX_FILTERS);
-        while unit.len() < MAX_FILTERS && !input.is_empty() {
-            let filter = Filter::read(self.version, self.unsubscribe, &mut input)?;
-            if self.to_core > 0 && filter.storable(self.longest) {
-                self.to_core -= 1;
-                unit.push(filter);
-            } else if unit.is_empty() {
-                // One behind as many as a client may have is answered as one
-                // that no store keeps.
-                codes.push(unstorable(self.version, self.unsubscribe));
-            } else {
-                // Read again after the codes of this request.
-                break;
-            }
-            self.at = input.at;
-        }
-        if unit.is_empty() {
+        let mut unit = FilterUnit::new();
+        let count = self.next_unit_with(body, |item| match item {
+            Ok(f) => unit.push(f),
+            Err(code) => codes.push(code),
+        })?;
+        if count == 0 {
             return Ok(None);
         }
         unit_request(
             self.version,
             self.packet_id,
             self.unsubscribe,
-            &unit,
+            unit.as_slice(),
             self.identifier,
             self.longest,
             self.bridge,
@@ -479,7 +495,13 @@ impl<'a> Cursor<'a> {
         Ok(result)
     }
     fn byte(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
+        if self.at < self.bytes.len() {
+            let byte = self.bytes[self.at];
+            self.at += 1;
+            Ok(byte)
+        } else {
+            Err(malformed("TruncatedField"))
+        }
     }
     fn u16(&mut self) -> Result<u16, Error> {
         let b = self.take(2)?;
@@ -615,8 +637,9 @@ fn filter(version: Version, bytes: &[u8]) -> Result<(bool, usize), Error> {
     Ok((shared, separators))
 }
 
+/// The MQTT 5.0 inbound packet role governing which properties are allowed.
 #[derive(Clone, Copy)]
-enum Context {
+pub enum Context {
     Connect,
     Will,
     Publish,
@@ -628,7 +651,9 @@ enum Context {
 }
 
 impl Context {
-    fn allows(self, id: u32) -> bool {
+    /// Whether MQTT 5.0 permits property identifier `id` in this inbound role.
+    #[must_use]
+    pub fn allows(self, id: u32) -> bool {
         match self {
             Self::Connect => matches!(
                 id,
@@ -645,13 +670,23 @@ impl Context {
     }
 }
 
-enum Property<'a> {
+/// One decoded MQTT 5.0 property value borrowing from its packet body.
+pub enum Property<'a> {
     Byte(u8),
     Two(u16),
     Four(u32),
     Text(&'a [u8]),
     Binary(&'a [u8]),
     Other,
+}
+
+/// Reads one MQTT 5.0 property value of identifier `id` from the start of
+/// `body`, returning the decoded [`Property`] and the number of bytes consumed.
+#[inline]
+pub fn read_property<'a>(id: u32, body: &'a [u8]) -> Result<(Property<'a>, usize), Error> {
+    let mut input = Cursor::new(body);
+    let value = property(id, &mut input)?;
+    Ok((value, input.at))
 }
 
 fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> {
@@ -722,27 +757,40 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
     Ok(value)
 }
 
+/// Decoded MQTT 5.0 property section borrowing slices from its packet body.
 #[derive(Default)]
-struct Properties<'a> {
+pub struct Properties<'a> {
     expiry: Option<u32>,
     message_expiry: Option<u32>,
     will_delay: Option<u32>,
     max_packet: Option<u32>,
     receive_maximum: Option<u16>,
-    alias_maximum: Option<u16>,
+    pub alias_maximum: Option<u16>,
     topic_alias: Option<NonZeroU16>,
     subscription_id: Option<SubscriptionId>,
-    problem_information: Option<bool>,
+    pub problem_information: Option<bool>,
     payload_format_indicator: Option<u8>,
     content_type: Option<&'a [u8]>,
     response_topic: Option<&'a [u8]>,
     correlation_data: Option<&'a [u8]>,
     /// Encoded as in the packet, where they are nearly always side by side:
     /// a part of it.
-    user_properties: Cow<'a, [u8]>,
-    unsupported: bool,
+    pub user_properties: Cow<'a, [u8]>,
+    pub unsupported: bool,
     /// An Authentication Method was given: no method is supported.
-    authentication: bool,
+    pub authentication: bool,
+}
+
+/// Reads an MQTT 5.0 property section from the start of `body` in `context`,
+/// returning the decoded [`Properties`] and the number of bytes consumed
+/// (the Variable Byte Integer length prefix plus the property bytes).
+pub fn read_properties<'a>(
+    body: &'a [u8],
+    context: Context,
+) -> Result<(Properties<'a>, usize), Error> {
+    let mut input = Cursor::new(body);
+    let props = properties(&mut input, context)?;
+    Ok((props, input.at))
 }
 
 /// The payload is not UTF-8, and its Payload Format Indicator says that it is.
@@ -760,13 +808,10 @@ impl Properties<'_> {
 
     /// The bytes in the packet of those that a message keeps.
     fn message_len(&self) -> usize {
-        let texts = [
-            self.content_type,
-            self.response_topic,
-            self.correlation_data,
-        ];
-        let texts: usize = texts.iter().flatten().map(|text| 3 + text.len()).sum();
-        texts
+        let text = |bytes: Option<&[u8]>| bytes.map_or(0, |bytes| 3 + bytes.len());
+        text(self.content_type)
+            + text(self.response_topic)
+            + text(self.correlation_data)
             + self.user_properties.len()
             + 2 * usize::from(self.payload_format_indicator.is_some())
     }
@@ -810,7 +855,8 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
     while !cursor.is_empty() {
         let start = cursor.at;
         let id = cursor.variable()?;
-        let value = property(id, &mut cursor)?;
+        let (value, used) = read_property(id, &cursor.bytes[cursor.at..])?;
+        cursor.at += used;
         if !context.allows(id) {
             return Err(protocol("PropertyNotAllowed"));
         }
@@ -952,7 +998,40 @@ fn connect_password<'a>(
     input.binary().map(Some)
 }
 
-fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
+/// A validated CONNECT whose fields still borrow from its packet body.
+/// `valid_connect` checks every MQTT 3.1.1 / 5.0 §3.1 rule and field size
+/// bound; `client_connect` then copies the slices into `SharedBytes` (which
+/// checks its copy limit on `client_id`, Will topic, and Will payload) and
+/// packages `WillProperties` and `Credentials`.
+pub struct ValidConnect<'a> {
+    pub version: Version,
+    pub will: Option<ValidWill<'a>>,
+    pub client_id: &'a [u8],
+    pub clean_start: bool,
+    pub expiry: SessionExpiry,
+    pub keep_alive: u16,
+    pub max_packet_size: u32,
+    pub receive_maximum: u16,
+    pub topic_alias_maximum: u16,
+    pub request_problem_information: bool,
+    pub user_name: Option<&'a [u8]>,
+    pub password: Option<&'a [u8]>,
+    max_client_id: usize,
+    peer_maximum: Option<u32>,
+}
+
+/// The validated Will of a [`ValidConnect`], borrowing topic and payload bytes.
+pub struct ValidWill<'a> {
+    pub retain: bool,
+    pub qos: mqttiumd_contract::packet::Qos,
+    pub topic: &'a [u8],
+    pub payload: &'a [u8],
+    pub delay: u32,
+    pub expiry: Option<u32>,
+    properties: Properties<'a>,
+}
+
+pub fn valid_connect<'a>(body: &'a [u8], bounds: Bounds) -> Result<ValidConnect<'a>, Error> {
     let mut input = Cursor::new(body);
     if input.string()? != b"MQTT" {
         #[cfg(feature = "mutants")]
@@ -1145,47 +1224,32 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     let max_client_id = crate::mutant::client_id_limit(version, client_id, bounds.max_client_id);
     #[cfg(not(feature = "mutants"))]
     let max_client_id = bounds.max_client_id;
-    let client_id = SharedBytes::copy_from(client_id, max_client_id).map_err(|_| {
+    if client_id.len() > max_client_id {
         #[cfg(feature = "mutants")]
         let reason = crate::mutant::client_id_reason(version, false, 0x85);
         #[cfg(not(feature = "mutants"))]
         let reason = 0x85;
-        Error {
+        return Err(Error {
             peer_maximum,
             reason,
             ..oversized("ClientIdTooLarge")
+        });
+    }
+    let will = will_fields.map(|(topic, payload, properties)| {
+        #[cfg(feature = "mutants")]
+        let retain = crate::mutant::will_retain(version, flags & 0x20 != 0);
+        #[cfg(not(feature = "mutants"))]
+        let retain = flags & 0x20 != 0;
+        ValidWill {
+            retain,
+            qos: check_will(flags),
+            topic,
+            payload,
+            delay: properties.will_delay.unwrap_or(0),
+            expiry: properties.message_expiry,
+            properties,
         }
-    })?;
-    let will = will_fields
-        .map(|(topic, payload, properties)| {
-            #[cfg(feature = "mutants")]
-            let retain = crate::mutant::will_retain(version, flags & 0x20 != 0);
-            #[cfg(not(feature = "mutants"))]
-            let retain = flags & 0x20 != 0;
-            Ok(WillSpec {
-                retain,
-                qos: check_will(flags),
-                topic: SharedBytes::copy_from(topic, bounds.max_topic.min(MAX_WILL_TOPIC_BYTES))
-                    .map_err(|_| Error {
-                        peer_maximum,
-                        ..topic_refused("WillTopicTooLarge")
-                    })?,
-                payload: SharedBytes::copy_from(
-                    payload,
-                    bounds.max_payload.min(MAX_WILL_PAYLOAD_BYTES),
-                )
-                .map_err(|_| Error {
-                    peer_maximum,
-                    ..oversized("WillPayloadTooLarge")
-                })?,
-                properties: WillProperties {
-                    delay: properties.will_delay.unwrap_or(0),
-                    expiry: properties.message_expiry,
-                    message: properties.of_message()?,
-                },
-            })
-        })
-        .transpose()?;
+    });
     #[cfg(feature = "mutants")]
     let will = if will.is_some()
         && version == Version::V5
@@ -1200,19 +1264,19 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         && version == Version::V311
         && crate::mutant::active(crate::mutant::Mutant::LegacyWillWithoutFlag)
     {
-        Some(WillSpec {
+        Some(ValidWill {
             retain: false,
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
-            topic: SharedBytes::copy_from(b"w/t", MAX_WILL_TOPIC_BYTES)
-                .map_err(|_| oversized("WillTopicTooLarge"))?,
-            payload: SharedBytes::copy_from(b"gone", MAX_WILL_PAYLOAD_BYTES)
-                .map_err(|_| oversized("WillPayloadTooLarge"))?,
-            properties: Default::default(),
+            topic: b"w/t",
+            payload: b"gone",
+            delay: 0,
+            expiry: None,
+            properties: Properties::default(),
         })
     } else {
         will
     };
-    Ok(Packet::Connect(Connect {
+    Ok(ValidConnect {
         version,
         will,
         client_id,
@@ -1223,8 +1287,65 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         receive_maximum: props.receive_maximum.unwrap_or(u16::MAX),
         topic_alias_maximum: props.alias_maximum.unwrap_or(0),
         request_problem_information: props.problem_information.unwrap_or(true),
-        credentials: Credentials::read(user_name, password),
-    }))
+        user_name,
+        password,
+        max_client_id,
+        peer_maximum,
+    })
+}
+
+pub fn client_connect(body: &[u8], bounds: Bounds) -> Result<Connect, Error> {
+    let valid = valid_connect(body, bounds)?;
+    let peer_maximum = valid.peer_maximum;
+    let client_id =
+        SharedBytes::copy_from(valid.client_id, valid.max_client_id).map_err(|_| Error {
+            peer_maximum,
+            reason: 0x85,
+            ..oversized("ClientIdTooLarge")
+        })?;
+    let will = valid
+        .will
+        .map(|will| {
+            Ok(WillSpec {
+                retain: will.retain,
+                qos: will.qos,
+                topic: SharedBytes::copy_from(
+                    will.topic,
+                    bounds.max_topic.min(MAX_WILL_TOPIC_BYTES),
+                )
+                .map_err(|_| Error {
+                    peer_maximum,
+                    ..topic_refused("WillTopicTooLarge")
+                })?,
+                payload: SharedBytes::copy_from(
+                    will.payload,
+                    bounds.max_payload.min(MAX_WILL_PAYLOAD_BYTES),
+                )
+                .map_err(|_| Error {
+                    peer_maximum,
+                    ..oversized("WillPayloadTooLarge")
+                })?,
+                properties: WillProperties {
+                    delay: will.delay,
+                    expiry: will.expiry,
+                    message: will.properties.of_message()?,
+                },
+            })
+        })
+        .transpose()?;
+    Ok(Connect {
+        version: valid.version,
+        will,
+        client_id,
+        clean_start: valid.clean_start,
+        expiry: valid.expiry,
+        keep_alive: valid.keep_alive,
+        max_packet_size: valid.max_packet_size,
+        receive_maximum: valid.receive_maximum,
+        topic_alias_maximum: valid.topic_alias_maximum,
+        request_problem_information: valid.request_problem_information,
+        credentials: Credentials::read(valid.user_name, valid.password),
+    })
 }
 
 /// The QoS of the Will a CONNECT carries, from its flags: 0, 1 and 2 are
@@ -1925,11 +2046,58 @@ pub fn disconnect_reason(reason: u8) -> Vec<u8> {
 }
 
 /// A filter of a SUBSCRIBE or UNSUBSCRIBE, as its packet carries it.
-struct Filter<'a> {
-    text: &'a [u8],
-    separators: usize,
-    qos: Qos,
-    options: SubscriptionOptions,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Filter<'a> {
+    pub text: &'a [u8],
+    pub separators: usize,
+    pub qos: Qos,
+    pub options: SubscriptionOptions,
+}
+
+impl<'a> Filter<'a> {
+    const EMPTY: Self = Self {
+        text: &[],
+        separators: 0,
+        qos: Qos::AtMostOnce,
+        options: SubscriptionOptions::DEFAULT,
+    };
+}
+
+/// Up to [`MAX_FILTERS`] borrowed filters in one core request unit, stored on
+/// the stack without allocating.
+struct FilterUnit<'a> {
+    items: [Filter<'a>; MAX_FILTERS],
+    len: usize,
+}
+
+impl<'a> FilterUnit<'a> {
+    const fn new() -> Self {
+        Self {
+            items: [Filter::EMPTY; MAX_FILTERS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, filter: Filter<'a>) {
+        self.items[self.len] = filter;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[Filter<'a>] {
+        &self.items[..self.len]
+    }
+}
+
+/// Reads one SUBSCRIBE or UNSUBSCRIBE filter entry from the start of `body`,
+/// returning the validated [`Filter`] and the number of bytes consumed.
+pub fn read_filter<'a>(
+    version: Version,
+    unsubscribe: bool,
+    body: &'a [u8],
+) -> Result<(Filter<'a>, usize), Error> {
+    let mut input = Cursor::new(body);
+    let filter = Filter::read(version, unsubscribe, &mut input)?;
+    Ok((filter, input.at))
 }
 
 impl<'a> Filter<'a> {
@@ -2077,12 +2245,16 @@ fn unit_request(
     })
 }
 
-fn subscribe(
+/// Validates a SUBSCRIBE or UNSUBSCRIBE body without copying filter bytes into
+/// `SharedBytes`, passing up to `MAX_FILTERS` leading storable filters to
+/// `on_unit` and returning its [`FilterRequests`] cursor and leading count.
+pub fn valid_subscribe_with<'a>(
     version: Version,
-    body: &[u8],
+    body: &'a [u8],
     unsubscribe: bool,
     bounds: Bounds,
-) -> Result<Packet, Error> {
+    mut on_unit: impl FnMut(Filter<'a>),
+) -> Result<(FilterRequests, usize), Error> {
     let mut input = Cursor::new(body);
     let packet_id = identifier(&mut input)?;
     let props = versioned_properties(
@@ -2124,30 +2296,43 @@ fn subscribe(
         to_core,
         at: input.at,
     };
-    let mut unit = Vec::with_capacity(MAX_FILTERS);
+    let mut unit_len = 0usize;
     while !input.is_empty() {
         let filter = Filter::read(version, unsubscribe, &mut input)?;
         requests.filters += 1;
-        if unit.len() < MAX_FILTERS.min(to_core) && filter.storable(longest) {
-            unit.push(filter);
+        if unit_len < MAX_FILTERS.min(to_core) && filter.storable(longest) {
+            on_unit(filter);
+            unit_len += 1;
         }
     }
     if outside {
         return Err(unsupported("SubscriptionOptionsOutsideProfile"));
     }
+    Ok((requests, unit_len))
+}
+
+fn subscribe(
+    version: Version,
+    body: &[u8],
+    unsubscribe: bool,
+    bounds: Bounds,
+) -> Result<Packet, Error> {
+    let mut unit = FilterUnit::new();
+    let (requests, unit_len) =
+        valid_subscribe_with(version, body, unsubscribe, bounds, |f| unit.push(f))?;
     // An empty list, read by a mutant alone, is answered with no code.
-    if unit.is_empty() || unit.len() < requests.filters {
+    if unit_len == 0 || unit_len < requests.filters {
         return Ok(Packet::Requests(requests));
     }
     // The ordinary case: one request the core takes as it is.
     unit_request(
-        version,
-        packet_id,
-        unsubscribe,
-        &unit,
-        props.subscription_id,
-        longest,
-        bounds.bridge,
+        requests.version,
+        requests.packet_id,
+        requests.unsubscribe,
+        unit.as_slice(),
+        requests.identifier,
+        requests.longest,
+        requests.bridge,
     )
     .map(Packet::Core)
 }
@@ -2340,7 +2525,7 @@ pub fn decode_for_with(
 ) -> Result<Packet, Error> {
     frame_admitted(first, body.len(), bounds)?;
     match first >> 4 {
-        1 => client_connect(body, bounds),
+        1 => client_connect(body, bounds).map(Packet::Connect),
         3 => publish(version, first, body, bounds, topic_cache, aliases),
         4 => puback(version, body),
         5 => qos2_ack(version, Qos2Ack::Pubrec, body),
