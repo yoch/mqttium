@@ -182,10 +182,7 @@ fn a_page_in_a_group_comes_back_as_it_was_served() {
             let Recipe::ReplayPage(page) = page.recipe.get() else {
                 panic!("a page");
             };
-            command(Recipe::ReplayPage(ReplayPage {
-                limit: 1,
-                ..page.clone()
-            }))
+            command(Recipe::ReplayPage(ReplayPage { limit: 1, ..*page }))
         };
         let ends = |twin: &Twin, sequence| {
             command(Recipe::UpdateSubscriptions(UpdateSubscriptions {

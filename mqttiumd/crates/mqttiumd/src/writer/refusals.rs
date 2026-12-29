@@ -166,7 +166,7 @@ struct Overtaken {
 
 impl Overtaken {
     /// Of these `total` values, those to tell `now`.
-    fn to_tell(&mut self, total: u64, now: Instant) -> Option<u64> {
+    fn untold(&mut self, total: u64, now: Instant) -> Option<u64> {
         if total == self.told || self.next.is_some_and(|next| now < next) {
             return None;
         }
@@ -177,7 +177,7 @@ impl Overtaken {
 
     fn look(&mut self, store: &StoreBackend, events: &Events, cancel: &AtomicBool, now: Instant) {
         let total = store.values_given_up();
-        if let Some(values) = self.to_tell(total, now) {
+        if let Some(values) = self.untold(total, now) {
             let details = json!({"values": values.to_string(), "total": total.to_string()});
             emit("replay_overtaken", details, events, cancel);
         }
@@ -563,23 +563,20 @@ mod tests {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut overtaken = Overtaken::default();
-        assert_eq!(
-            (overtaken.due(0), overtaken.to_tell(0, start)),
-            (None, None)
-        );
+        assert_eq!((overtaken.due(0), overtaken.untold(0, start)), (None, None));
         assert!(overtaken.due(3).is_some_and(|due| due >= start), "at once");
-        assert_eq!(overtaken.to_tell(3, start), Some(3));
+        assert_eq!(overtaken.untold(3, start), Some(3));
         assert_eq!(overtaken.due(3), None, "nothing more to tell");
-        assert_eq!(overtaken.to_tell(3, at(10)), None);
+        assert_eq!(overtaken.untold(3, at(10)), None);
         for (total, seconds) in [(4, 11), (9, 29)] {
             assert_eq!(overtaken.due(total), Some(at(30)));
-            assert_eq!(overtaken.to_tell(total, at(seconds)), None);
+            assert_eq!(overtaken.untold(total, at(seconds)), None);
         }
         assert_eq!(
-            (overtaken.to_tell(9, at(30)), overtaken.due(9)),
+            (overtaken.untold(9, at(30)), overtaken.due(9)),
             (Some(6), None)
         );
-        assert_eq!(overtaken.to_tell(10, at(90)), Some(1), "at once again");
+        assert_eq!(overtaken.untold(10, at(90)), Some(1), "at once again");
     }
 
     /// The message of a Will is one, with claims in its commit or without.

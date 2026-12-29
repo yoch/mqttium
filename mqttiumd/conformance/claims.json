@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test is unchanged, and the planted defect does the same thing where the decision is now taken, in the last arm of a refused result, which only a refused QoS 2 admission reaches; the file of the test names one more file of tests, which it does not call. An exchange keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message; one without a digest takes any other message for a copy. Neither weakens the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. A message can wait for a place at the store, or for a change of subscriptions or of a session: the test sets no bound and has no such change under way, so its second PUBLISH waits for neither."
+        "note": "Re-read at the stated commit: the body of the test is unchanged. A helper of its file that many tests share has lost arms that this test does not reach. The second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. A message can wait for a place at the store, or for a change of subscriptions or of a session: the test sets no bound and has no such change under way, so its second PUBLISH waits for neither."
       },
       "reviewed": {
-        "by": "independent review, the messages of a session that ends with its connection",
-        "at": "86c58e059f02b9e3cf4143fd8662468f7718fdde",
-        "witness": "b0beb58f256ee20d2550fed00dfab4b77f5a3392a41d39fe4a739bf6d7e428ac",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
+        "witness": "d0373401f0356ebe5ed3f1988c0fd28c9ba74569b009bd7b57e7060c9727c127",
         "mutant": "bd6832482e5a52df92218dcd3e618faf5e45bb4157791afafcc03b590fa0d9ee"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -2865,13 +2865,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "The one retained message comes in a single page, read from the store after the SUBSCRIBE; a replay of several pages is not covered. The planted defect was written again where a page makes its copies; the test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, the planted defects written for the lighter rows",
-        "at": "e7eef5a533bed09b83b1d6557a9bd6ea4843a35f",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
         "witness": "7911f77ebc8c36ba0086dac3e7f0e0563a8a87b26e93eb10c5f291215b4d0e04",
-        "mutant": "54d46a17adf86c4b6e292a318b2bf39b341d4b9a111419fb1025b31c44339205"
+        "mutant": "0b669b6ea6aaf86949e6782045aa4e4ad11d16cb894800e87d17d853013dffb3"
       },
       "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases."
     },
@@ -2958,13 +2958,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the planted defect is unchanged. The fence of the replays is at QoS 0, as they are."
+        "note": "Both messages come in one page, read from the store after the SUBSCRIBE; a repeated subscription whose replay takes several pages is not covered. The planted defect was written again: it opens the replay of a filter already held on its first retained topic alone. The fence of the replays is at QoS 0, as they are."
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
         "witness": "ae23728a14304e31946ea678dc7f1babb9bf0da857af3f5bd77287a1aa4f6c32",
-        "mutant": "80a7c7b8ee58c13c5c63262cb0f10d967e86f0cd2006a4f2a222d0d22f384f08"
+        "mutant": "3fa864d0a6043da1641a9c4405972fd4abb011d39ea6bccc547ccdfcaa6be925"
       },
       "excludes": "Excludes omitting either matching retained publication or replaying it at the old QoS 1 grant after the identical wildcard filter is replaced at QoS 0."
     },
@@ -5724,9 +5724,9 @@
       },
       "excludes": "Excludes sending a reason outside the PUBACK set on either the no-subscriber acknowledgment or the refusal of a new retained topic after inventory fills.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
-        "witness": "9f01afda1b91ecac8f15ba7b21c971f2f73b8d82ed13452954ee2c0aa631b60f",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
+        "witness": "97deb10801809ddd951020b10384259564a7e25df7037b3ba08493d8472a2335",
         "mutant": "323e7cae4b834cd9d4567146633375e7ef0d349c35adf62da2ee86d3e1fc36d0"
       }
     },
@@ -6711,13 +6711,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the planted defect is unchanged. The fence of the replays is at QoS 0, as they are."
+        "note": "Both messages come in one page, read from the store after the SUBSCRIBE; a repeated subscription whose replay takes several pages is not covered. The planted defect was written again: it opens the replay of a filter already held on its first retained topic alone. The fence of the replays is at QoS 0, as they are."
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
         "witness": "fda5c3b97f2dd57bbc43793c264538cac6ba3a29afc197e4ed1e3e608526d6c0",
-        "mutant": "9679e2f1413cdf4a36e840888489ba958fd5c5e8aa43516cc3e52c11be95d83c"
+        "mutant": "967de04712e255b8193d838d6278fa463af75517c18050ebdc7bc81342a4fc1a"
       },
       "excludes": "Excludes omitting either retained topic and payload when the identical wildcard filter is subscribed again with Retain Handling 0 and QoS 0."
     },
@@ -7024,13 +7024,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
-        "note": "Re-read at the stated commit: the test and its helpers are unchanged. The planted defect follows the store, where a content has a number and a retained value is read with the length of that content: the three places it changes are the same, the check of a kept value now on one line. An empty retained message still gets a content, a publication and a retained row, and the reader of the store refuses none of them, so the row is found where the test asks for none."
+        "note": "The test and its helpers are unchanged. The planted defect gives an empty retained message a content, a publication and a retained row, and lifts the two checks of the store in memory that refuse one, so the row is found where the test asks for none. The reader of the image would still refuse it, but no image is written during the test."
       },
       "reviewed": {
-        "by": "independent review, the planted defects written for the lighter rows",
-        "at": "e7eef5a533bed09b83b1d6557a9bd6ea4843a35f",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
         "witness": "b6654875fbf32d9eca8e232bb77d3ff6d83d4818ae30f9a6bccaf0c5d5635b7f",
-        "mutant": "b13e30017ec6fe128c8907d5f515d3cb32acfe011d00b20848bcf79bc722247e"
+        "mutant": "2fd9c4b92221745437bbda387cc2fc91ada1f7d71f84904e3938ac002a0d3e29"
       },
       "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
@@ -7053,13 +7053,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
-        "note": "Re-read at the stated commit: the test and its helpers are unchanged. The planted defect follows the store, where a content has a number and a retained value is read with the length of that content: the three places it changes are the same, the check of a kept value now on one line. An empty retained message still gets a content, a publication and a retained row, and the reader of the store refuses none of them, so the row is found where the test asks for none."
+        "note": "The test and its helpers are unchanged. The planted defect gives an empty retained message a content, a publication and a retained row, and lifts the two checks of the store in memory that refuse one, so the row is found where the test asks for none. The reader of the image would still refuse it, but no image is written during the test."
       },
       "reviewed": {
-        "by": "independent review, the planted defects written for the lighter rows",
-        "at": "e7eef5a533bed09b83b1d6557a9bd6ea4843a35f",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
         "witness": "464029534a6af54a2d81b76d63663aec77a249382cf083a7c284f982cc279d06",
-        "mutant": "05a31c73d2af91d76e0851f58911343713750c1ba009cf55ef122fa268fdb108"
+        "mutant": "bd26f3c0b270831b64d1bc8af6d8093e6607354fecfff7c3aeebbe111c671d9b"
       },
       "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
@@ -7110,14 +7110,15 @@
       "mutant_does": "A published Will is not deleted from the store",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "The planted defect is seen by the Will still in the store after its publication. It is not published twice: the store refuses the second attempt, and the resuming CONNECT is closed at its deadline."
       },
       "excludes": "Excludes retaining the published Will in session state before resumption or publishing it a second time across resumption and loss.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
         "witness": "483b26686dae8594597b85206e0183a689bce261b9b7c3cf3edc04f3293ce640",
-        "mutant": "72854f840acdda2de29ab4664c0b3cf0b2d365167cf5432e74396556d5743ac2"
+        "mutant": "b0f0dbf22e1570480236e95212acd7b2784ddd633710a8e9a5222d7e8d1e53d7"
       }
     },
     {
@@ -8625,14 +8626,15 @@
       "mutant_does": "A published Will is not deleted from the store",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "The planted defect is seen by the Will still in the store after its publication. It is not published twice: the store refuses the second attempt, and the resuming CONNECT is closed at its deadline."
       },
       "excludes": "Excludes retaining the published Will in the persistent 3.1.1 session before resumption or publishing it again after resumption and loss.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the retained messages served in pages",
+        "at": "7507379dfb319cb2544e200a58e39a9d82b12cab",
         "witness": "29462b0babaffe4f785af0dae55df0df7416a9b4625716c224e851e9b7e0555c",
-        "mutant": "11e06acfac24a88e324e6ee8b746e26d8163e15dee86581a9ca4d22ecc730bb2"
+        "mutant": "54128bafc430a6fe723df9bf4e8d20958b7966744a052fbe019e01779eea9135"
       }
     },
     {

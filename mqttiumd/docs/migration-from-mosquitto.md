@@ -92,6 +92,29 @@ Under systemd, with the unit
 Without systemd, `kill -HUP` with the process number that `pid_file` holds sends
 the same signal.
 
+### In a container
+
+[`container/Dockerfile`](../container/Dockerfile) makes an image that takes the
+place of `eclipse-mosquitto`: the folders `/mosquitto/config`, `/mosquitto/data`
+and `/mosquitto/log`, the account `mosquitto` (1883), `PUID` and `PGID`, the file
+`/mosquitto-no-auth.conf`, a command that begins with `mosquitto`, and the clients
+`mosquitto_pub`, `mosquitto_sub` and `mosquitto_rr` for a health check. No image is
+published yet. From the folder `mqttiumd`:
+
+```bash
+docker build -f container/Dockerfile -t mqttiumd .
+docker run -p 1883:1883 -v "$PWD/config:/mosquitto/config" -v mqtt-data:/mosquitto/data mqttiumd
+```
+
+- Without a configuration of yours, the image serves port 1883 to all without a
+  password, as Mosquitto's does since 2.1. It has no web page on port 9883.
+- `mosquitto_passwd` is not in it: write the password file with Mosquitto's image.
+- Docker kills a container 10 s after it asked it to stop. Give a longer time
+  (`stop_grace_period`) where [the stop](product-tcp.md#stopping-the-broker) has
+  much to write; with `persistence true`, a broker that is killed loses nothing that
+  it acknowledged, and its next start is longer.
+- The broker counts the memory limit of the container, not that of the machine.
+
 ## Stated differences
 
 Each row is a behaviour of this broker that differs from Mosquitto 2.1.4,

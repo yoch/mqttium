@@ -1,13 +1,13 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
-@@ -3101,7 +3101,8 @@
+@@ -2871,7 +2871,8 @@ impl VolatileStore {
                  if let Some(publish) = will_publish {
                      let will_id = guard.opened_by.expect("checked");
                      if !publish {
 -                        self.remove_will(will_id);
 +                        // MUTANT MQTT-3.1.2-10 (normal disconnect): the Will of a session
 +                        // ended by a normal DISCONNECT is neither published nor deleted.
-                     } else {
-                         self.wills.change(&will_id).set_pending(will_id);
-                     }
+                     } else if let Some(intent) = self.wills.get(will_id) {
+                         let at = intent.spec.due(*observed_at, *expiry);
+                         let wills = self.wills.change(&will_id);
