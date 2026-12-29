@@ -2106,6 +2106,126 @@ impl OwnerAuthority {
     }
 }
 
+/// For `proofs/outbox`: a box made from what its reservation table holds, and
+/// the check that a box is such a one.
+#[cfg(kani)]
+pub mod proof {
+    use super::*;
+
+    /// The places of the box, and the entries of its table.
+    pub const PLACES: usize = 3;
+    pub const ENTRIES: usize = 3;
+
+    /// What an entry of the table holds.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Entry {
+        /// Nothing: its next reservation takes this generation.
+        Free(u64),
+        /// A reservation of this generation, for this many places, not zero.
+        Held(u64, usize),
+        /// Nothing, for ever: the last generation was used.
+        Spent,
+    }
+
+    impl Entry {
+        fn record(self) -> ReservationRecord {
+            let (generation, remaining) = match self {
+                Self::Free(generation) => (generation, 0),
+                Self::Held(generation, remaining) => (generation, remaining),
+                Self::Spent => (u64::MAX, 0),
+            };
+            ReservationRecord {
+                generation,
+                remaining,
+                held: matches!(self, Self::Held(..)),
+                spent: self == Self::Spent,
+            }
+        }
+
+        fn is(self, found: &ReservationRecord) -> bool {
+            let expected = self.record();
+            (expected.generation, expected.remaining) == (found.generation, found.remaining)
+                && (expected.held, expected.spent) == (found.held, found.spent)
+        }
+
+        /// The places it holds.
+        #[must_use]
+        pub fn places(self) -> usize {
+            self.record().remaining
+        }
+    }
+
+    /// The places that the entries hold.
+    #[must_use]
+    pub fn reserved(entries: &[Entry; ENTRIES]) -> usize {
+        entries[0].places() + entries[1].places() + entries[2].places()
+    }
+
+    impl EffectReservation {
+        /// A key as no caller can make one: of any box, entry and
+        /// generation.
+        #[must_use]
+        pub fn from_parts(outbox: OutboxId, slot: u32, generation: u64) -> Self {
+            Self {
+                outbox,
+                slot,
+                generation,
+            }
+        }
+    }
+
+    impl Outbox {
+        /// The box of `id`, empty, whose table holds `entries`.
+        #[must_use]
+        pub fn from_entries(id: OutboxId, entries: &[Entry; ENTRIES]) -> Self {
+            let mut records = BoundedVec::with_capacity(ENTRIES).unwrap();
+            let _ = records.try_push(entries[0].record());
+            let _ = records.try_push(entries[1].record());
+            let _ = records.try_push(entries[2].record());
+            Self {
+                id,
+                queue: BoundedQueue::with_capacity(PLACES).unwrap(),
+                records,
+                reserved: reserved(entries),
+                controls: ControlCounts::default(),
+                waiting: 0,
+            }
+        }
+
+        /// Puts `effect` in the box, as [`Outbox::publish`] does.
+        pub fn hold(&mut self, effect: OwnedEffect) {
+            let done = self.push_back_tracked(effect);
+            assert!(done.is_ok());
+            core::mem::forget(done);
+        }
+
+        /// Whether the table holds `entries`, and the count of the places
+        /// reserved is theirs.
+        #[must_use]
+        pub fn entries_are(&self, entries: &[Entry; ENTRIES]) -> bool {
+            let found = self.records.as_slice();
+            found.len() == ENTRIES
+                && entries[0].is(&found[0])
+                && entries[1].is(&found[1])
+                && entries[2].is(&found[2])
+                && self.reserved == reserved(entries)
+        }
+    }
+
+    impl OutboxId {
+        /// The box `serial` of one authority and one owner.
+        #[must_use]
+        pub fn of_serial(serial: u64) -> Self {
+            Self {
+                incarnation: StoreIncarnation::new(0),
+                epoch: RunEpoch::new(0),
+                owner: LogicalOwnerId::new(0),
+                serial: OutboxSerial::new(serial),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,130 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-contract/src/effects.rs"
+kani_flags = ["--no-assertion-reach-checks"]
+harnesses = [
+    "publish_fills_the_first_place",
+    "publish_fills_the_last_place",
+    "publish_fills_the_second_place",
+    "release_gives_back_what_was_not_filled",
+    "reserve_does_what_check_says",
+    "the_queue_gives_first_what_entered_first",
+]
+
+# The check forgets what is reserved: it says yes to what is then refused.
+[[mutants]]
+name = "check-forgets-the-reservations"
+find = '''
+        let free = self.free_slots();
+        if slots > free {
+            let missing = slots - free;
+            let wake = if self.reserved == 0 {
+'''
+replace = '''
+        let free = self.queue.capacity() - self.queue.len();
+        if slots > free {
+            let missing = slots - free;
+            let wake = if self.reserved == 0 {
+'''
+harnesses = ["reserve_does_what_check_says"]
+fails = ["check and reserve say the same"]
+
+# The places reserved are not counted.
+[[mutants]]
+name = "reserved-places-not-counted"
+find = "self.reserved += slots;"
+replace = "self.reserved += 1;"
+harnesses = ["reserve_does_what_check_says"]
+fails = ["each entry holds what is expected, and the count is theirs"]
+
+# A key that ended still ends the reservation that follows.
+[[mutants]]
+name = "generation-ignored"
+find = "if !record.held || record.generation != key.generation {"
+replace = "if !record.held {"
+harnesses = ["release_gives_back_what_was_not_filled"]
+fails = ["only the key of a reservation ends it"]
+
+# A release forgets to give the places back.
+[[mutants]]
+name = "places-lost"
+find = "self.reserved -= returned;"
+replace = "let _ = returned;"
+harnesses = ["release_gives_back_what_was_not_filled"]
+fails = ["each entry holds what is expected, and the count is theirs"]
+
+# A place that was filled stays reserved.
+[[mutants]]
+name = "place-counted-twice"
+find = '''
+        self.reserved -= 1;
+        let record = &mut self.records.as_mut_slice()[index];
+'''
+replace = '''
+        let record = &mut self.records.as_mut_slice()[index];
+'''
+harnesses = ["publish_fills_the_second_place"]
+fails = ["each entry holds what is expected, and the count is theirs"]
+
+# The reservation outlives its last place, and could fill one of another.
+[[mutants]]
+name = "reservation-never-ends"
+find = '''
+        if remaining == 0 {
+            self.retire(index);
+        }
+'''
+replace = '''
+        if remaining == usize::MAX {
+            self.retire(index);
+        }
+'''
+harnesses = ["publish_fills_the_last_place"]
+fails = ["each entry holds what is expected, and the count is theirs"]
+
+# A new effect goes in front of those that wait.
+[[mutants]]
+name = "published-in-front"
+find = '''
+            self.controls.sub(effect.effect());
+            return Err(effect);
+        }
+        Ok(())
+'''
+replace = '''
+            self.controls.sub(effect.effect());
+            return Err(effect);
+        }
+        self.queue.rotate_right(1);
+        Ok(())
+'''
+harnesses = ["publish_fills_the_second_place"]
+fails = ["the effects wait in the order in which they entered"]
+
+# The queue gives the last that entered.
+[[mutants]]
+name = "queue-gives-the-last"
+source = "crates/mqttiumd-contract/src/capacity.rs"
+find = "self.items.pop_front()"
+replace = "self.items.pop_back()"
+harnesses = ["the_queue_gives_first_what_entered_first"]
+fails = ["the first that entered leaves first"]
+
+# The queue takes one more than its bound.
+[[mutants]]
+name = "queue-passes-its-bound"
+source = "crates/mqttiumd-contract/src/capacity.rs"
+find = '''
+        if self.items.len() >= self.capacity {
+            return Err(item);
+        }
+        self.items.push_back(item);
+'''
+replace = '''
+        if self.items.len() > self.capacity {
+            return Err(item);
+        }
+        self.items.push_back(item);
+'''
+harnesses = ["the_queue_gives_first_what_entered_first"]
+fails = ["the queue refuses only when it is full"]
