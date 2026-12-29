@@ -75,6 +75,7 @@ mod filter_tree;
 mod groups;
 mod identified;
 mod lines;
+pub mod order;
 mod pubsub;
 mod qos0_queue;
 mod queue_bound;
@@ -1030,6 +1031,13 @@ struct Slot {
 }
 
 impl Slot {
+    fn unanswered(&self) -> bool {
+        matches!(
+            self.state,
+            SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
+        )
+    }
+
     /// Whether the Packet Identifier leads to this exchange (`slot_by_key`). It
     /// is free again once its PUBACK is on its way.
     const fn holds_identifier(&self) -> bool {
@@ -5363,10 +5371,21 @@ impl Owner {
     /// data, or whose PUBLISH came on a connection since replaced, has no
     /// place: it neither waits nor makes another wait (record 0050).
     fn place(&self, slot: &Slot) -> Option<u64> {
-        let generation = self.connection_of(slot.session)?;
-        slot.place_origin
-            .filter(|(origin, _)| *origin == generation)
-            .map(|(_, order)| order)
+        order::place(self.connection_of(slot.session)?, slot.place_origin)
+    }
+
+    fn answer_rows(
+        &self,
+        session: SessionId,
+    ) -> Option<(usize, impl Iterator<Item = order::Row> + '_)> {
+        let indices = self.slots_by_session.get(&session)?;
+        Some((
+            indices.len(),
+            indices.iter().map(|index| {
+                let slot = &self.slots[index];
+                (index, slot.unanswered(), slot.place_origin)
+            }),
+        ))
     }
 
     /// Whether an answer at `order` on the connection of `session` would
@@ -5375,48 +5394,24 @@ impl Owner {
     /// or its own answer held. `seen` replaces what the state says of the
     /// one slot the transition being planned changes.
     fn preceded(&self, session: SessionId, order: u64, seen: Option<Seen>) -> bool {
-        if seen.is_none() && self.unanswered_slots == 0 {
-            return false;
-        }
-        let Some(indices) = self.slots_by_session.get(&session) else {
-            return false;
-        };
-        if seen.is_none() && indices.len() <= 1 {
-            return false;
-        }
-        let Some(generation) = self.connection_of(session) else {
-            return false;
-        };
-        indices.iter().any(|index| {
-            let slot = &self.slots[index];
-            let unanswered = match seen {
-                Some(seen) if seen.slot == index => seen.order,
-                _ if matches!(
-                    slot.state,
-                    SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
-                ) =>
-                {
-                    slot.place_origin
-                        .filter(|(origin, _)| *origin == generation)
-                        .map(|(_, order)| order)
-                }
-                _ => None,
-            };
-            unanswered.is_some_and(|earlier| earlier < order)
-        })
+        order::preceded(
+            self.unanswered_slots,
+            order,
+            seen.map(|s| (s.slot, s.order)),
+            || self.answer_rows(session),
+            || self.connection_of(session),
+        )
     }
 
     /// Whether the answer of `slot` must wait its turn.
     fn must_wait(&self, slot: &Slot) -> bool {
-        let self_unanswered = matches!(
-            slot.state,
-            SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
-        );
-        if self.unanswered_slots <= usize::from(self_unanswered) {
-            return false;
-        }
-        self.place(slot)
-            .is_some_and(|order| self.preceded(slot.session, order, None))
+        order::must_wait(
+            self.unanswered_slots,
+            slot.unanswered(),
+            slot.place_origin,
+            || self.answer_rows(slot.session),
+            || self.connection_of(slot.session),
+        )
     }
 
     /// Makes the oldest held answer of `session` eligible when nothing

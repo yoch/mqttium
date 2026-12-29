@@ -1,0 +1,19 @@
+source = "crates/mqttiumd-core/src/owner/order.rs"
+harnesses = [
+    "same_connection",
+    "projected_order",
+]
+
+[[mutants]]
+name = "equal-is-earlier"
+find = "earlier < order"
+replace = "earlier <= order"
+harnesses = ["same_connection"]
+fails = ["O1: wait exactly for a prior unanswered row"]
+
+[[mutants]]
+name = "ignore-plan"
+find = "if changed == index"
+replace = "if changed != index"
+harnesses = ["projected_order"]
+fails = ["O2: planned row supersedes the old place"]
