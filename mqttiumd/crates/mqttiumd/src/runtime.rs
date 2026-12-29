@@ -11364,6 +11364,22 @@ impl Runtime<'_> {
                     )
                     .map_err(event_failure)?;
             }
+            ControlResponse::Wills { effect, result } => {
+                let taken = self.will_reads.take();
+                self.writer_pending -= usize::from(taken.is_some());
+                if taken != Some(effect) {
+                    return Err(Failure::plain("will_read_correlation"));
+                }
+                let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
+                let page =
+                    Arc::try_unwrap(page).map_err(|_| Failure::plain("will_page_is_shared"))?;
+                self.queue(Input::WillPage {
+                    effect,
+                    items: page.items,
+                    next: page.next,
+                    next_due: page.next_due,
+                })?;
+            }
             ControlResponse::Barrier => {
                 self.control_barriers_answered = self.control_barriers_answered.saturating_add(1);
             }
@@ -11436,20 +11452,6 @@ impl Runtime<'_> {
             for response in responses.drain(..) {
                 self.progress = self.progress.wrapping_add(1);
                 match response {
-                    Response::Wills { effect, result } => {
-                        let taken = self.will_reads.take();
-                        self.writer_pending -= usize::from(taken.is_some());
-                        if taken != Some(effect) {
-                            return Err(Failure::plain("will_read_correlation"));
-                        }
-                        let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
-                        self.queue(Input::WillPage {
-                            effect,
-                            items: page.items,
-                            next: page.next,
-                            next_due: page.next_due,
-                        })?;
-                    }
                     Response::Store {
                         effect,
                         operation,

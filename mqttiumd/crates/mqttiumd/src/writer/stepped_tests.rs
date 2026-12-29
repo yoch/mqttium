@@ -1595,6 +1595,103 @@ fn a_question_about_a_will_does_not_divide_the_commit_of_the_session_commands() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A client whose Will waits is back at 0 s, one second before it is due, and
+/// the owner then asks at 1 s for the Wills that are due. Its Open stands behind
+/// a commit's share of others, and the read behind it: the read never passes it,
+/// and finds that the client has taken its Will back.
+#[test]
+fn a_read_of_the_wills_stays_behind_the_opens_before_it() {
+    let dir = directory("wills-behind-opens");
+    let (writer, mut writer_loop, boot) = booted(&dir);
+    let share = u64::try_from(writer_loop.group / 2).unwrap();
+    let will = WillSpec {
+        retain: false,
+        qos: Qos::AtLeastOnce,
+        topic: SharedBytes::copy_from(b"status", MAX_TOPIC).unwrap(),
+        payload: SharedBytes::copy_from(b"gone", MAX_PAYLOAD).unwrap(),
+        properties: mqttiumd_contract::will::WillProperties {
+            delay: 1,
+            ..Default::default()
+        },
+    };
+    let opens = |expected: Option<SessionGuard>, will| SessionAction::OpenWillAt {
+        owner: None,
+        client_id: SharedBytes::copy_from(b"with-will", MAX_CLIENT).unwrap(),
+        clean_start: expected.is_none(),
+        expected,
+        expiry: SessionExpiry::After(600),
+        now: 0,
+        will,
+    };
+    let read = |seq, now| ControlRequest::Wills {
+        effect: EffectId {
+            epoch: boot.grant.epoch(),
+            owner: LogicalOwnerId::new(0),
+            sequence: EffectSeq::new(seq),
+        },
+        after: None,
+        limit: 8,
+        now,
+    };
+    let send = |request| assert!(writer.control_sender.try_send(request).is_ok());
+    let opened = |answer: ControlResponse| match answer {
+        ControlResponse::Lifecycle {
+            operation,
+            reply:
+                StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+                    SessionChange::Opened {
+                        session,
+                        session_present,
+                        ..
+                    },
+                ))),
+            ..
+        } => {
+            let opened_by = Some(operation);
+            (SessionGuard { session, opened_by }, session_present)
+        }
+        _ => panic!("an open that is not committed"),
+    };
+    let page = |answer: ControlResponse| match answer {
+        ControlResponse::Wills {
+            result: Ok(page), ..
+        } => (page.items.len(), page.next_due),
+        _ => panic!("no page of the Wills"),
+    };
+    let answer = || writer.control_receiver.try_recv().unwrap();
+
+    send(lifecycle(&boot, 1, opens(None, Some(will))));
+    let _ = until_wait(&mut writer_loop);
+    let (guard, _) = opened(answer());
+    let lost = SessionAction::EndWill {
+        guard,
+        expiry: SessionExpiry::After(600),
+        observed_at: 0,
+        publish: true,
+    };
+    send(lifecycle(&boot, 2, lost));
+    send(read(3, 0));
+    let _ = until_wait(&mut writer_loop);
+    assert!(matches!(answer(), ControlResponse::Lifecycle { .. }));
+    assert_eq!(page(answer()), (0, Some(1_000_000_000)), "the Will waits");
+
+    for other in 0..share {
+        let client = format!("other-{other}");
+        send(lifecycle_open(&boot, 10 + other, client.as_bytes()));
+    }
+    send(lifecycle(&boot, 10 + share, opens(Some(guard), None)));
+    send(read(11 + share, 1_000_000_000));
+    let _ = until_wait(&mut writer_loop);
+    for _ in 0..share {
+        opened(answer());
+    }
+    let (back, session_present) = opened(answer());
+    assert_eq!((back.session, session_present), (guard.session, true));
+    assert_eq!(page(answer()), (0, None), "a Will that was taken back");
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The number of commands of each commit, from the events of the writer.
 fn groups(dir: &Path) -> Vec<u64> {
     std::fs::read_to_string(dir.join("events.jsonl"))

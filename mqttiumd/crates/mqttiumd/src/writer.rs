@@ -1129,6 +1129,15 @@ pub enum ControlRequest {
     /// A lifecycle command or resolution, with the permit
     /// reserved for its answer, which the answer carries.
     Lifecycle(OwnedEffect, ReplyPermit),
+    /// A read of the Wills that are due ([`Effect::LoadWills`]). It keeps its
+    /// place among the session commands: an Open sent before it, at an
+    /// earlier instant, takes its Will back before the read finds it due.
+    Wills {
+        effect: EffectId,
+        after: Option<OperationId>,
+        limit: u32,
+        now: u64,
+    },
     /// Answered in the order of the control lane and touching no store:
     /// its answer follows every answer to a request queued before it.
     Barrier,
@@ -1182,6 +1191,10 @@ pub enum ControlResponse {
         /// The request's permit: a copy of the answer carries none.
         permit: ReplyPermit,
     },
+    Wills {
+        effect: EffectId,
+        result: Result<Arc<WillPage>, ReadError>,
+    },
     Failed(Failure),
     Barrier,
     Collected {
@@ -1197,10 +1210,6 @@ pub enum ControlResponse {
     },
 }
 pub enum Response {
-    Wills {
-        effect: EffectId,
-        result: Result<WillPage, ReadError>,
-    },
     Recovery(Result<RecoveryPage, RecoveryRefused>),
     QueuedCounts(Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError>),
     Session {
@@ -4790,9 +4799,7 @@ fn trace_answer(operation: OperationId, reply: &StoreReply) -> crate::model_trac
 #[cfg(test)]
 fn answer_for_test(response: &Response) -> Option<EffectId> {
     match response {
-        Response::Wills { effect, .. }
-        | Response::Store { effect, .. }
-        | Response::Work { effect, .. } => Some(*effect),
+        Response::Store { effect, .. } | Response::Work { effect, .. } => Some(*effect),
         Response::Recovery(_)
         | Response::QueuedCounts(_)
         | Response::Session { .. }
@@ -5250,10 +5257,6 @@ fn effect_response(
                 targets: Vec::new(),
             }
         }
-        Effect::LoadWills { after, limit, now } => Response::Wills {
-            effect,
-            result: store.read_wills(after, now, limit as usize, ReadBudget::WILLS),
-        },
         Effect::LoadWork {
             session,
             after,
@@ -5889,6 +5892,17 @@ fn control_response(
                 }
             }
         }
+        ControlRequest::Wills {
+            effect,
+            after,
+            limit,
+            now,
+        } => ControlResponse::Wills {
+            effect,
+            result: store
+                .read_wills(after, now, limit as usize, ReadBudget::WILLS)
+                .map(Arc::new),
+        },
         ControlRequest::Barrier => ControlResponse::Barrier,
         ControlRequest::Closed(collection) => {
             #[cfg(test)]
@@ -7338,22 +7352,20 @@ mod tests {
             &cancel,
             &mut state,
         );
-        let pending = business_response(
+        let pending = control_response(
             &mut store,
-            Request::Effect(OwnedEffect::new(
-                effect(5),
-                Effect::LoadWills {
-                    after: None,
-                    limit: 1,
-                    now: 1,
-                },
-            )),
+            ControlRequest::Wills {
+                effect: effect(5),
+                after: None,
+                limit: 1,
+                now: 1,
+            },
             &events,
             &hooks,
             &cancel,
             &mut state,
         );
-        let Response::Wills {
+        let ControlResponse::Wills {
             effect: read,
             result: Ok(page),
         } = pending

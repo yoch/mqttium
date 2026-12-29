@@ -452,13 +452,19 @@ fn a_retained_will_goes_behind_the_retained_message_before_it() {
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut first).0, 0x20);
         let (publisher, _publishing) = connected(runtime, b"again-publisher");
-        // The business lane is the test's: a Persist stays there,
-        // unanswered; any other request (a Will read) goes to the writer
-        // and is counted.
+        // The lanes of the writer are the test's: a Persist of the business
+        // lane stays there, unanswered; any other request goes to the writer,
+        // and the Will reads are counted.
         let requests = crate::wake::Wake::new();
-        let ((held, lane), _control) =
-            crate::writer::owner_request_lanes(8, 1, &requests, &runtime.wake);
+        let ((held, lane), (controls, control_lane)) = crate::writer::owner_request_lanes(
+            8,
+            crate::writer::CONTROL_QUEUE,
+            &requests,
+            &runtime.wake,
+        );
         let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
+        let original_controls =
+            std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, controls);
         let forward = |request| {
             let mut request = Some(request);
             while let Some(sent) = request.take() {
@@ -479,14 +485,12 @@ fn a_retained_will_goes_behind_the_retained_message_before_it() {
                     {
                         held_persists.push(request);
                     }
-                    crate::writer::Request::Effect(effect)
-                        if matches!(effect.effect(), Effect::LoadWills { .. }) =>
-                    {
-                        *reads += 1;
-                        forward(request);
-                    }
                     _ => forward(request),
                 }
+            }
+            while let Ok(request) = control_lane.try_recv() {
+                *reads += usize::from(matches!(request, ControlRequest::Wills { .. }));
+                assert!(original_controls.try_send(request).is_ok(), "a full lane");
             }
             held_persists.len()
         };
@@ -539,6 +543,7 @@ fn a_retained_will_goes_behind_the_retained_message_before_it() {
         }
         drop(frozen);
         runtime.writer.threaded_mut().sender = original.clone();
+        runtime.writer.threaded_mut().control_sender = original_controls.clone();
         let state = format!(
             "{:?}, owed {}; {}",
             runtime.owner.will_status(),

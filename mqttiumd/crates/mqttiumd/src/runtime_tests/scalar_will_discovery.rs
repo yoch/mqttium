@@ -54,24 +54,24 @@ fn an_owed_will_discovery_ends_the_wait_at_its_throttle() {
     ADMISSION_TARGETS.with(|targets| targets.set(None));
 }
 
-/// The writer's business lane, replaced by one the test reads between
+/// The writer's control lane, replaced by one the test reads between
 /// passes: every request goes on to the writer, except the Will inventory
 /// reads while they are held.
 struct WillReads {
-    writer: crate::wake::Signalled<Request>,
-    rx: crate::wake::LaneReceiver<Request>,
-    held: Vec<Request>,
+    writer: crate::wake::Signalled<ControlRequest>,
+    rx: crate::wake::LaneReceiver<ControlRequest>,
+    held: Vec<ControlRequest>,
     sent: usize,
 }
 
 impl WillReads {
     fn on(runtime: &mut Runtime<'_>) -> Self {
         let (tx, rx) = crate::wake::signalled_with_space(
-            crate::writer::QUEUE,
+            crate::writer::CONTROL_QUEUE,
             &crate::wake::Wake::new(),
             &runtime.wake,
         );
-        let writer = std::mem::replace(&mut runtime.writer.threaded_mut().sender, tx);
+        let writer = std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, tx);
         Self {
             writer,
             rx,
@@ -84,9 +84,7 @@ impl WillReads {
     /// `hold`, and lets the held ones go otherwise.
     fn forward(&mut self, hold: bool) {
         while let Ok(request) = self.rx.try_recv() {
-            if matches!(&request, Request::Effect(effect)
-                if matches!(effect.effect(), Effect::LoadWills { .. }))
-            {
+            if matches!(&request, ControlRequest::Wills { .. }) {
                 self.sent += 1;
                 if hold {
                     self.held.push(request);
@@ -103,7 +101,7 @@ impl WillReads {
     }
 
     fn release(self, runtime: &mut Runtime<'_>) {
-        runtime.writer.threaded_mut().sender = self.writer;
+        runtime.writer.threaded_mut().control_sender = self.writer;
     }
 }
 

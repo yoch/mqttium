@@ -347,7 +347,10 @@ fn opens_after_a_member_that_installs_a_will_commit_in_the_same_group() {
         assert_eq!(committed_now(&replies), [true; 4]);
         assert_eq!(wrote(&replies), [true; 4]);
         for client in [b"will-first".as_slice(), b"will-second"] {
-            assert!(matches!(twin.grouped.store.read_will_of(client), Ok(Some(_))));
+            assert!(matches!(
+                twin.grouped.store.read_will_of(client),
+                Ok(Some(_))
+            ));
         }
         // A client that still has a Will is refused in a group as outside it,
         // and by its Will alone: each reopening names the exact session it

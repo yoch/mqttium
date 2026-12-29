@@ -265,7 +265,10 @@ pub(crate) fn snapshot<P: ReadPayload>(
                 (4, mqttiumd_contract::will::MAX_WILL_TOPIC_BYTES),
                 (5, mqttiumd_contract::will::MAX_WILL_PAYLOAD_BYTES),
                 (6, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
-                (7, mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES),
+                (
+                    7,
+                    mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
+                ),
             ],
         ),
         (

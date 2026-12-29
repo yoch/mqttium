@@ -1161,7 +1161,12 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
             .map(|will| {
                 let owner = will.owner.as_ref().map_or(0, SharedBytes::len);
                 let client = will.client_id.len() + owner;
-                count(will.spec.payload.len() + will.spec.topic.len() + client)
+                let mut properties = Vec::new();
+                if let Some(some) = &will.spec.properties.message {
+                    some.encode_canonical(&mut properties).expect("well formed");
+                }
+                let content = will.spec.payload.len() + will.spec.topic.len();
+                count(content + properties.len() + client)
             })
             .sum(),
         retained: count(state.retained.len()),

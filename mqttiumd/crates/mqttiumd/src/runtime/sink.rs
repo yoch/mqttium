@@ -1595,23 +1595,31 @@ impl Sink<'_, '_> {
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
-            Effect::LoadWills { .. } => {
+            // It follows the session commands sent before it, in their lane
+            // ([`ControlRequest::Wills`]); its page takes the room of an
+            // ordinary answer.
+            Effect::LoadWills { after, limit, now } => {
                 if self.will_reads.is_some() || !self.writer_reply_room() {
                     return refused(effect, SubmitBlock::InFlightLimit);
                 }
-                match self.writer.try_send(Request::Effect(effect)) {
+                let request = ControlRequest::Wills {
+                    effect: id,
+                    after: *after,
+                    limit: *limit,
+                    now: *now,
+                };
+                match self.writer.try_send_control(request) {
                     Ok(()) => {
                         *self.will_reads = Some(id);
                         *self.writer_pending += 1;
+                        let _ = effect.into_parts();
                         SubmitResult::Accepted
                     }
-                    Err(TrySendError::Full(Request::Effect(effect))) => {
-                        refused(effect, SubmitBlock::QueueFull)
-                    }
-                    Err(TrySendError::Disconnected(Request::Effect(effect))) => {
+                    Err(TrySendError::Full(_)) => refused(effect, SubmitBlock::QueueFull),
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.error = Some(Failure::plain("writer_control_disconnected"));
                         refused(effect, SubmitBlock::Closed)
                     }
-                    _ => unreachable!(),
                 }
             }
             Effect::LoadWork { session, .. } => {

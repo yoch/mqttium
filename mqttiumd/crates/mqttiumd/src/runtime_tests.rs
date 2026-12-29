@@ -7442,7 +7442,7 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
                     }
                 );
                 // The page of the Wills that are due is read every 100 ms.
-                let read = matches!(&response, Response::Work { .. } | Response::Wills { .. });
+                let read = matches!(&response, Response::Work { .. });
                 assert!(admission || read, "{:?}", std::mem::discriminant(&response));
                 if let Response::Store {
                     effect, operation, ..
