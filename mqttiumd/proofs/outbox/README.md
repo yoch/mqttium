@@ -34,7 +34,8 @@ full, and gives first what entered first.
 - `dispatch` and the other calls that empty the box: which effects they offer
   to the adapter, and that those it refuses keep their places. They move
   effects by value, and the solver does not end on all that an effect can own.
-  The tests of `effects.rs` play them.
+  A test plays every box of five effects at most before every adapter, scanned
+  twice: `an_effect_stays_in_the_box_only_for_a_reason`, in `effects.rs`.
 - More than three places or three entries.
 - What an effect holds: the kind used owns no memory.
 - That a new box is valid: it is empty, and its entries are free at zero.
