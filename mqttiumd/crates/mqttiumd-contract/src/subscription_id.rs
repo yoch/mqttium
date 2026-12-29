@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
-use crate::command::{Reader, RecipeError};
+use crate::command::{Reader, RecipeError, Sink};
 use crate::properties::varint_len;
 
 /// The greatest value of an identifier.
@@ -56,7 +56,8 @@ impl SubscriptionId {
         1 + varint_len(self.get() as usize)
     }
 
-    fn encode(self, out: &mut Vec<u8>) {
+    /// Writes it as in a packet.
+    pub fn encode(self, out: &mut impl Sink) {
         out.push(SUBSCRIPTION_IDENTIFIER);
         let mut left = self.get();
         while left > 0x7f {
@@ -67,7 +68,7 @@ impl SubscriptionId {
     }
 
     /// Takes the first one of a block.
-    fn take(block: &mut &[u8]) -> Option<Self> {
+    pub fn take(block: &mut &[u8]) -> Option<Self> {
         let mut rest = block.strip_prefix(&[SUBSCRIPTION_IDENTIFIER])?;
         let (mut value, mut shift) = (0, 0);
         loop {
@@ -281,16 +282,16 @@ impl ReceiverIds<u32> {
         }
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut impl Sink) {
         let count = self.by_receiver().count();
         out.extend_from_slice(&(count as u32).to_be_bytes());
         for ids in self.by_receiver() {
             out.extend_from_slice(&ids[0].0.to_be_bytes());
-            let length = out.len();
+            let length = out.position();
             out.extend_from_slice(&[0; 2]);
             ids.iter().for_each(|(_, id)| id.encode(out));
-            let block = (out.len() - length - 2) as u16;
-            out[length..length + 2].copy_from_slice(&block.to_be_bytes());
+            let block = (out.position() - length - 2) as u16;
+            out.put_at(length, &block.to_be_bytes());
         }
     }
 

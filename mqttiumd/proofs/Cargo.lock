@@ -71,6 +71,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-recipe-fields"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
+name = "mqttiumd-proof-recipe-lists"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+]
+
+[[package]]
 name = "mqttiumd-proof-window"
 version = "0.0.0"
 dependencies = [

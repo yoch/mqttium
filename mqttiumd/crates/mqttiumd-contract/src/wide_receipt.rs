@@ -27,7 +27,6 @@ use crate::packet::Qos;
 use crate::properties::{MAX_CANONICAL_PROPERTY_BYTES, PublishProperties};
 use crate::wide::{
     KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, KIND_WIDE_WILL, Wide, check_count, check_payload,
-    decode_payload,
 };
 
 const MAGIC: &[u8; 4] = b"MQDD";
@@ -198,7 +197,7 @@ impl WideReceipt {
         if !crate::topic::valid_name(r.take(topic_len)?) {
             return Err(RecipeError::InvalidField("topic_name"));
         }
-        let (payload, costs) = decode_payload(&mut r)?;
+        let (payload, costs) = r.payload()?;
         let count = r.u32()? as usize;
         check_count(count, usize::MAX)?;
         check_payload(payload, &costs, count, retain, exchanges)?;

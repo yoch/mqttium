@@ -1,15 +1,17 @@
 //! Durable Will intentions (QoS 0, 1 or 2), independent of their source session.
 //! The installing Open OperationId is the never-reused occurrence identity.
 use crate::capacity::BoundedVec;
-use crate::command::{Costs, DeliveryCause, PayloadRef, Reader, RecipeError, Target};
-use crate::ids::{DeliveryId, OperationId, PayloadId, PublicationId, Revision, SessionId};
+use crate::command::{
+    Costs, DeliveryCause, PayloadRef, Reader, RecipeError, Sink, Target, decode_whole,
+    encode_header, encode_payload, encode_text,
+};
+use crate::ids::{DeliveryId, OperationId, PublicationId, Revision, SessionId};
 use crate::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECOND};
 use crate::packet::{Qos, SharedBytes};
 use crate::properties::PublishProperties;
 use crate::retained::{LEGACY_MAX_TARGETS, MAX_RETAIN_MASK_TARGETS, RetainMask};
 use crate::session::SessionExpiry;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt;
 
 pub const MAX_WILL_TOPIC_BYTES: usize = crate::topic::MAX_TOPIC_BYTES;
@@ -48,7 +50,7 @@ impl WillProperties {
         (self.message.as_ref()).map_or(0, |message| message.canonical_len())
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    pub fn encode(&self, out: &mut impl Sink) {
         out.extend_from_slice(&self.delay.to_be_bytes());
         out.push(u8::from(self.expiry.is_some()));
         out.extend_from_slice(&self.expiry.unwrap_or(0).to_be_bytes());
@@ -60,7 +62,7 @@ impl WillProperties {
         }
     }
 
-    fn decode(r: &mut Reader<'_>) -> Result<Self, RecipeError> {
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, RecipeError> {
         let delay = r.u32()?;
         let expires = r.boolean("will_expiry")?;
         let expiry = r.u32()?;
@@ -137,7 +139,7 @@ impl WillSpec {
     pub fn due(&self, observed_at: u64, expiry: SessionExpiry) -> u64 {
         due(self.properties.delay, observed_at, expiry)
     }
-    pub(crate) fn encode(&self, out: &mut Vec<u8>, properties: bool) {
+    pub fn encode(&self, out: &mut impl Sink, properties: bool) {
         out.extend_from_slice(&(self.topic.len() as u16).to_be_bytes());
         out.extend_from_slice(self.topic.as_slice());
         out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
@@ -148,11 +150,7 @@ impl WillSpec {
     }
     /// The topic, the payload and the `properties`, if the form has them; the QoS
     /// is the caller's (QoS 1 until the caller says otherwise).
-    pub(crate) fn decode(
-        r: &mut Reader<'_>,
-        retain: bool,
-        properties: bool,
-    ) -> Result<Self, RecipeError> {
+    pub fn decode(r: &mut Reader<'_>, retain: bool, properties: bool) -> Result<Self, RecipeError> {
         let n = usize::from(r.u16()?);
         if n > MAX_WILL_TOPIC_BYTES {
             return Err(RecipeError::InvalidField("will_topic"));
@@ -265,6 +263,42 @@ pub struct WillPublication {
     /// Present for a retained Will. Bit i preserves RETAIN on live target i.
     pub live_retain: Option<RetainMask>,
 }
+/// What the publication of a Will has before its topic (kinds 17, 18, 22 and 28).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WillHead {
+    pub operation: OperationId,
+    pub will: OperationId,
+    pub now: MessageTime,
+    pub publication: PublicationId,
+    pub route_revision: Revision,
+}
+
+impl WillHead {
+    pub fn encode(&self, out: &mut impl Sink) {
+        out.extend_from_slice(&self.operation.to_be_bytes());
+        out.extend_from_slice(&self.will.to_be_bytes());
+        self.now.encode(out);
+        out.extend_from_slice(&self.publication.to_be_bytes());
+        out.extend_from_slice(&self.route_revision.to_be_bytes());
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, RecipeError> {
+        let operation = r.operation()?;
+        let will = r.operation()?;
+        let now = MessageTime::decode(r)?;
+        let publication =
+            PublicationId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?;
+        let route_revision = Revision::new(r.u64()?);
+        Ok(Self {
+            operation,
+            will,
+            now,
+            publication,
+            route_revision,
+        })
+    }
+}
+
 impl WillPublication {
     pub(crate) fn check(&self) -> Result<(), RecipeError> {
         if !crate::topic::valid_name(self.topic.as_slice())
@@ -294,7 +328,30 @@ impl WillPublication {
         }
         Ok(())
     }
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// Appends the canonical kind-17, 18 or 22 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical body (the bytes after the 7-byte recipe header) of
+    /// the kind `tag`: 17, 18 or 22.
+    pub fn decode_canonical_body(
+        tag: u8,
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic: usize,
+    ) -> Result<Self, RecipeError> {
+        decode_whole(
+            bytes,
+            |r| Self::decode(r, max_targets, max_topic, tag),
+            Self::check,
+        )
+    }
+
+    pub(crate) fn encode(&self, out: &mut impl Sink) {
         let wide = self.targets.len() > LEGACY_MAX_TARGETS;
         out.push(if wide {
             22
@@ -303,34 +360,23 @@ impl WillPublication {
         } else {
             17
         });
-        out.extend_from_slice(&self.operation.to_be_bytes());
-        out.extend_from_slice(&self.will.to_be_bytes());
-        self.now.encode(out);
-        out.extend_from_slice(&self.publication.to_be_bytes());
-        out.extend_from_slice(&self.route_revision.to_be_bytes());
-        out.extend_from_slice(&(self.topic.len() as u16).to_be_bytes());
-        out.extend_from_slice(self.topic.as_slice());
-        out.extend_from_slice(&self.payload.id.to_be_bytes());
-        out.extend_from_slice(&self.payload.length.get().to_be_bytes());
-        for n in [
-            self.costs.payload_bytes.get(),
-            self.costs.references.get(),
-            self.costs.exchange_slots.get(),
-            self.costs.receipt_slots.get(),
-        ] {
-            out.extend_from_slice(&n.to_be_bytes());
-        }
+        let head = WillHead {
+            operation: self.operation,
+            will: self.will,
+            now: self.now,
+            publication: self.publication,
+            route_revision: self.route_revision,
+        };
+        head.encode(out);
+        encode_text(&self.topic, out);
+        encode_payload(&self.payload, &self.costs, out);
         if wide {
             out.extend_from_slice(&(self.targets.len() as u16).to_be_bytes());
         } else {
             out.push(self.targets.len() as u8);
         }
         for target in self.targets.as_slice() {
-            out.extend_from_slice(&target.session.to_be_bytes());
-            out.extend_from_slice(&target.session_revision.to_be_bytes());
-            out.extend_from_slice(&target.delivery.index.to_be_bytes());
-            out.push(target.effective_qos.to_wire());
-            out.push(target.cause as u8);
+            target.encode(out);
         }
         if wide {
             out.push(u8::from(self.live_retain.is_some()));
@@ -342,36 +388,16 @@ impl WillPublication {
             out.extend_from_slice(&bits.to_be_bytes());
         }
     }
-    pub(crate) fn decode(
+    fn decode(
         r: &mut Reader<'_>,
         max_targets: usize,
         max_topic: usize,
         tag: u8,
     ) -> Result<Self, RecipeError> {
-        use crate::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
         let wide = tag == 22;
-        let operation = r.operation()?;
-        let will = r.operation()?;
-        let now = MessageTime::decode(r)?;
-        let publication =
-            PublicationId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?;
-        let route_revision = Revision::new(r.u64()?);
-        let n = usize::from(r.u16()?);
-        if n > max_topic.min(MAX_WILL_TOPIC_BYTES) {
-            return Err(RecipeError::TopicTooLong(n));
-        }
-        let topic = SharedBytes::copy_from(r.take(n)?, max_topic)
-            .map_err(|_| RecipeError::AllocationFailed)?;
-        let payload = PayloadRef {
-            id: PayloadId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?,
-            length: PayloadBytes::new(r.u64()?),
-        };
-        let costs = Costs {
-            payload_bytes: PayloadBytes::new(r.u64()?),
-            references: References::new(r.u64()?),
-            exchange_slots: ExchangeSlots::new(r.u64()?),
-            receipt_slots: ReceiptSlots::new(r.u64()?),
-        };
+        let head = WillHead::decode(r)?;
+        let topic = r.text(max_topic.min(MAX_WILL_TOPIC_BYTES))?;
+        let (payload, costs) = r.payload()?;
         let count = if wide {
             usize::from(r.u16()?)
         } else {
@@ -394,24 +420,11 @@ impl WillPublication {
         r.require_items(count, 22)?;
         let mut targets =
             BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
-        for _ in 0..count {
-            let target = Target {
-                session: SessionId::new(r.u64()?),
-                session_revision: Revision::new(r.u64()?),
-                delivery: DeliveryId {
-                    publication,
-                    index: r.u32()?,
-                },
-                effective_qos: r.qos()?,
-                cause: match r.u8()? {
-                    1 => DeliveryCause::LiveExact,
-                    _ => return Err(RecipeError::InvalidField("will_cause")),
-                },
-            };
-            targets
-                .try_push(target)
-                .map_err(|_| RecipeError::AllocationFailed)?;
-        }
+        r.each(
+            count,
+            |r| r.target(head.publication, "will_cause"),
+            |target| targets.try_push(target).is_ok(),
+        )?;
         let live_retain = if wide {
             if r.boolean("will_live_retain")? {
                 Some(RetainMask::decode_wide(r, count, "will_live_retain")?)
@@ -424,11 +437,11 @@ impl WillPublication {
             None
         };
         Ok(Self {
-            operation,
-            will,
-            now,
-            publication,
-            route_revision,
+            operation: head.operation,
+            will: head.will,
+            now: head.now,
+            publication: head.publication,
+            route_revision: head.route_revision,
             topic,
             payload,
             costs,

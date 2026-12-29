@@ -51,20 +51,10 @@ What is shown:
 
 What is not proved, and why:
 
-- **Kind 16 (`ExpireDelivery`)**: exceeded 60 s per harness after two
-  attempts because `MessageExpiry::state` computes 64-bit integer division
-  `elapsed / 1_000_000_000` inside SAT.
-- **Kinds 3, 7, 9 (subscriptions), kind 8 (`SessionLifecycle`), admissions
-  (kinds 1, 24, 25), and wrapper/wide kinds (10..=14, 17, 18, 20..=23,
-  26..=30)**: exceeded 60 s per harness after two attempts due to heap
-  allocations of `Arc<[u8]>` (`SharedBytes`) inside `BoundedVec`, stdlib
-  UTF-8 validation inside CBMC, 64-bit deadline arithmetic on >80-byte
-  buffers (`SessionLifecycle`), or non-field-sensitive arrays above CBMC's
-  64-byte cutoff (208+ fixed body bytes for `AdmitPublication`). Note also
-  that `AdmitPublication::check` relies on topics having been validated at
-  MQTT packet decode (proved in `mqttiumd-proof-wire`) so `freeze` does not
-  re-walk topic bytes on every stored PUBLISH; `AdmitPublication::decode_body`
-  checks `topic::valid_name` when reading stored bytes back.
+- **The other kinds** are in `recipe-lists`, whose README has the table of all of
+  them, `recipe-fields`, `recipe-subscriptions`, `recipe-session`,
+  `recipe-openings` and `recipe-publications`: they have texts and lists, and are
+  proved part by part.
 - **`Recipe::decode_up_to` top-level `match kind` table**: covered by unit
   and round-trip tests in `mqttiumd-contract` rather than linked into each
   per-kind CBMC goto-program.

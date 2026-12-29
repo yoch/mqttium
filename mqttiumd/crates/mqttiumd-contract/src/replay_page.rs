@@ -18,7 +18,7 @@
 
 use alloc::vec::Vec;
 
-use crate::command::{Reader, RecipeError};
+use crate::command::{Reader, RecipeError, Sink, decode_whole, encode_header};
 use crate::ids::{OperationId, PublicationId, Revision, SessionId};
 use crate::message_expiry::MessageTime;
 use crate::packet::{Qos, SharedBytes};
@@ -165,7 +165,20 @@ impl ReplayPage {
         )
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// Appends the canonical kind-29 recipe bytes (including the 7-byte header) to `out`.
+    pub fn encode_canonical(&self, out: &mut impl Sink) -> Result<(), RecipeError> {
+        self.check()?;
+        encode_header(out);
+        self.encode(out);
+        Ok(())
+    }
+
+    /// Decodes a canonical kind-29 body (the bytes after the 7-byte recipe header).
+    pub fn decode_canonical_body(bytes: &[u8]) -> Result<Self, RecipeError> {
+        decode_whole(bytes, Self::decode, Self::check)
+    }
+
+    pub fn encode(&self, out: &mut impl Sink) {
         out.push(KIND_REPLAY_PAGE);
         out.extend_from_slice(&self.operation.to_be_bytes());
         out.extend_from_slice(&self.session.to_be_bytes());
@@ -177,7 +190,7 @@ impl ReplayPage {
         self.observed.encode(out);
     }
 
-    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, RecipeError> {
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, RecipeError> {
         Ok(Self {
             operation: r.operation()?,
             session: SessionId::new(r.u64()?),
