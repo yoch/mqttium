@@ -434,17 +434,17 @@ fn no_property_is_sent_to_a_client_that_refused_problem_information() {
         client.write_all(&packet(first, &body)).unwrap();
         assert_eq!(until_close(&mut client), [0xe0, 2, reason, 0], "{name}");
     }
-    // CONNACK of a refused CONNECT (a Will Delay Interval the profile does
-    // not offer: 0x83).
+    // CONNACK of a refused CONNECT (a Will that is not the text it says:
+    // 0x99).
     let mut stream = socket(broker.addr);
     let mut body = Vec::new();
     text("MQTT", &mut body);
     body.extend_from_slice(&[5, 0x0e, 0, 60, 2]);
     body.extend_from_slice(REFUSED);
     text("information-3", &mut body);
-    body.extend_from_slice(&[5, 0x18, 0, 0, 0, 10]);
+    body.extend_from_slice(&[2, 0x01, 1]);
     text("classes/will", &mut body);
-    text("gone", &mut body);
+    body.extend_from_slice(&[0, 1, 0xff]);
     stream.write_all(&packet(0x10, &body)).unwrap();
-    assert_eq!(until_close(&mut stream), [0x20, 3, 0, 0x83, 0]);
+    assert_eq!(until_close(&mut stream), [0x20, 3, 0, 0x99, 0]);
 }

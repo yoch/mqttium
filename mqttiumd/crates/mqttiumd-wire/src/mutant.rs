@@ -464,8 +464,8 @@ mutants! {
         "An MQTT 5 QoS 1 PUBLISH sent again on a resumed session has DUP 0 (MQTT-3.3.1-1).";
     DisconnectSessionExpiry => "disconnect-session-expiry",
         "A DISCONNECT the broker sends carries a Session Expiry Interval (MQTT-3.14.2-2).";
-    WillQosRefusalKeptOpen => "will-qos-refusal-kept-open",
-        "An MQTT 5 CONNECT refused for its Will Delay Interval (CONNACK 0x83) is not closed by the refusal (MQTT-4.13.2-1).";
+    WillRefusalKeptOpen => "will-refusal-kept-open",
+        "An MQTT 5 CONNECT refused for its Will (CONNACK 0x99) is not closed by the refusal (MQTT-4.13.2-1).";
     DisconnectFollowedByPingresp => "disconnect-followed-by-pingresp",
         "A DISCONNECT the broker sends is followed by a PINGRESP on the same connection (MQTT-3.14.4-1).";
     OutgoingIdentifierZero => "outgoing-identifier-zero",
@@ -1238,8 +1238,8 @@ pub fn refusal_kept_open(version: Version, code: &str) -> bool {
         active(Mutant::ClientIdRefusalKeptOpen)
     } else if code == "AuthenticationMethodNotSupported" && version == Version::V5 {
         active(Mutant::AuthMethodRefusalKeptOpen)
-    } else if code == "WillQosNotSupported" && version == Version::V5 {
-        active(Mutant::WillQosRefusalKeptOpen)
+    } else if code == "WillPayloadFormatInvalid" && version == Version::V5 {
+        active(Mutant::WillRefusalKeptOpen)
     } else if code == "ConnectOutsideProfile" && version == Version::V5 {
         active(Mutant::ConnectOutsideProfileKeptOpen)
     } else {

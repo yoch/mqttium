@@ -766,7 +766,9 @@ impl Properties<'_> {
             self.correlation_data,
         ];
         let texts: usize = texts.iter().flatten().map(|text| 3 + text.len()).sum();
-        texts + self.user_properties.len() + 2 * usize::from(self.payload_format_indicator.is_some())
+        texts
+            + self.user_properties.len()
+            + 2 * usize::from(self.payload_format_indicator.is_some())
     }
 
     /// Those that a message keeps, of a PUBLISH or of a Will: None if it has
@@ -4001,9 +4003,7 @@ mod tests {
     }
 
     #[test]
-    fn will_profile_refusals_do_not_accept_ignored_properties() {
-        // Will QoS 0 and 2, with or without Will Retain, are accepted and
-        // keep their QoS.
+    fn a_will_keeps_its_qos_and_its_properties() {
         for (flags, qos) in [
             (0x04, mqttiumd_contract::packet::Qos::AtMostOnce),
             (0x14, mqttiumd_contract::packet::Qos::ExactlyOnce),
@@ -4024,24 +4024,56 @@ mod tests {
             assert_eq!(will.qos, qos);
             assert_eq!(will.retain, flags & 0x20 != 0);
         }
-        for properties in [
-            &[0x18, 0, 0, 0, 1][..],             // nonzero delay
-            &[0x02, 0, 0, 0, 1][..], // Message Expiry is explicitly out of this Will profile
-            &[0x01, 0][..],          // Payload Format Indicator
-            &[0x03, 0, 1, b'x'][..], // Content Type
-            &[0x08, 0, 1, b'x'][..], // Response Topic
-            &[0x09, 0, 1, b'x'][..], // Correlation Data
-            &[0x26, 0, 1, b'k', 0, 1, b'v'][..], // User Property
-        ] {
-            let error = decode(
-                0x10,
-                &will_connect(EXPIRY, properties, 0x0c, b"a/b", b"offline"),
-                BOUNDS,
-            )
-            .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Unsupported);
-            assert_eq!(error.peer_maximum(), Some(u32::MAX));
-        }
+        let of = |properties: &[u8]| {
+            let body = will_connect(EXPIRY, properties, 0x0c, b"a/b", b"offline");
+            let Ok(Packet::Connect(connect)) = decode(0x10, &body, BOUNDS) else {
+                panic!("refused: {properties:02x?}");
+            };
+            connect.will.unwrap().properties
+        };
+        assert!(of(&[]) == WillProperties::default());
+        assert_eq!(of(&[0x18, 0, 0, 1, 2]).delay, 258);
+        assert_eq!(of(&[0x02, 0, 0, 0, 0]).expiry, Some(0));
+        // Those of its message are read as in a PUBLISH.
+        let message = [
+            &[0x01, 1][..],
+            &[0x26, 0, 1, b'k', 0, 1, b'v'],
+            &[0x03, 0, 1, b'x'],
+            &[0x26, 0, 1, b'a', 0, 0],
+            &[0x08, 0, 1, b'y'],
+            &[0x09, 0, 1, 0xff],
+        ]
+        .concat();
+        let mut publish = vec![0, 1, b't', message.len() as u8];
+        publish.extend(&message);
+        let Ok(Packet::Core(InboundPacket::Publish { properties, .. })) =
+            decode(0x30, &publish, BOUNDS)
+        else {
+            panic!("PUBLISH");
+        };
+        assert!(properties.is_some());
+        let all = [&[0x18, 0, 0, 0, 9][..], &message, &[0x02, 0, 0, 0, 7]].concat();
+        let expected = WillProperties {
+            delay: 9,
+            expiry: Some(7),
+            message: properties,
+        };
+        assert!(of(&all) == expected);
+    }
+
+    #[test]
+    fn a_will_that_is_not_the_text_it_says_is_refused() {
+        let of = |format, payload: &[u8]| {
+            let body = will_connect(EXPIRY, &[0x01, format], 0x0c, b"a/b", payload);
+            decode(0x10, &body, BOUNDS).map(|_| ())
+        };
+        assert_eq!((of(1, b"\xc3\xa9"), of(0, b"\xff")), (Ok(()), Ok(())));
+        let error = of(1, b"\xff").unwrap_err();
+        assert_eq!(
+            (error.code(), error.reason_code()),
+            ("WillPayloadFormatInvalid", 0x99)
+        );
+        assert_eq!(error.peer_maximum(), Some(u32::MAX));
     }
 
     #[test]
@@ -5121,7 +5153,7 @@ mod tests {
     }
 
     #[test]
-    fn utf8_bom_is_preserved_and_unsupported_tails_are_validated() {
+    fn utf8_bom_is_preserved_and_tails_are_validated() {
         let id = b"\xef\xbb\xbfclient";
         let Packet::Connect(c) = decode(0x10, &connect(EXPIRY, id), BOUNDS).unwrap() else {
             panic!("CONNECT")
@@ -5130,10 +5162,10 @@ mod tests {
         let mut will = connect(EXPIRY, b"will-client");
         will[7] = 4;
         kind(decode(0x10, &will, BOUNDS), ErrorKind::Malformed);
-        // A Will QoS 0 is accepted since Will QoS 0 and 2 are: the tail is
-        // unsupported by its Will Delay Interval.
-        will.extend_from_slice(&[5, 0x18, 0, 0, 0, 1, 0, 3, b'a', b'/', b'b', 0, 0]);
-        kind(decode(0x10, &will, BOUNDS), ErrorKind::Unsupported);
+        will.extend_from_slice(&[5, 0x18, 0, 0, 0, 1, 0, 3, b'a', b'/', b'b', 0]);
+        kind(decode(0x10, &will, BOUNDS), ErrorKind::Malformed);
+        will.push(0);
+        assert!(decode(0x10, &will, BOUNDS).is_ok());
     }
 
     #[test]

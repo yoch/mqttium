@@ -846,15 +846,15 @@ fn a_refusing_connack_is_followed_by_the_close() {
     let broker = Broker::start();
     // Four refusals the broker answers with four reason codes of 0x80 or
     // more: a User Name outside the profile (0x83), an empty ClientID
-    // (0x85), an Authentication Method (0x8C), a Will Delay Interval
-    // (0x83); then 0x97, for a session that cannot be opened with the Will
+    // (0x85), an Authentication Method (0x8C), a Will that is not the text
+    // it says (0x99); then 0x97, for a session that cannot be opened with the Will
     // table full.
     let mut user = Vec::new();
     bytes_field(b"user", &mut user);
-    // Will Properties: Will Delay Interval 10 s.
-    let mut will = vec![5, 0x18, 0, 0, 0, 10];
+    // Will Properties: Payload Format Indicator 1.
+    let mut will = vec![2, 0x01, 1];
     bytes_field(b"will/t", &mut will);
-    bytes_field(b"gone", &mut will);
+    bytes_field(b"\xff", &mut will);
     let mut auth = Vec::new();
     bytes_field(b"MQTT", &mut auth);
     auth.extend_from_slice(&[V5, 0x02, 0, 60]);
@@ -871,10 +871,10 @@ fn a_refusing_connack_is_followed_by_the_close() {
         (0x85, packet(0x10, &connect_body(V5, 0x02, b"", &[]))),
         (0x8c, packet(0x10, &auth)),
         (
-            0x83,
+            0x99,
             packet(
                 0x10,
-                &connect_body(V5, 0x02 | 0x04 | 0x08, b"will-delay", &will),
+                &connect_body(V5, 0x02 | 0x04 | 0x08, b"will-text", &will),
             ),
         ),
     ];
@@ -1274,11 +1274,11 @@ fn a_second_connect_closes_the_connection_without_a_second_connack() {
 #[test]
 fn data_after_a_refused_connect_is_not_processed() {
     let broker = Broker::start();
-    // Refused for its Will Delay Interval (outside the profile; a Will QoS
-    // 2, the refusal used before, is accepted since Will QoS 0 and 2 are).
-    let mut tail = vec![5, 0x18, 0, 0, 0, 10];
+    // Refused for its Will, which is not the text it says (Payload Format
+    // Indicator 1).
+    let mut tail = vec![2, 0x01, 1];
     bytes_field(b"will/t", &mut tail);
-    bytes_field(b"gone", &mut tail);
+    bytes_field(b"\xff", &mut tail);
     let refused = packet(
         0x10,
         &connect_body(V5, 0x02 | 0x04 | 0x08, b"refused", &tail),
@@ -1785,8 +1785,8 @@ fn refusal_at_session_open() -> Read1 {
 #[test]
 fn a_refusal_connack_has_session_present_0() {
     // A refused CONNECT of a ClientID whose session is stored (Clean Start
-    // 0; level 5: a Will with a Will Delay Interval, level 4: a User Name,
-    // both outside the profile).
+    // 0; level 5: a Will that is not the text it says, level 4: a User Name,
+    // outside the profile).
     let refused_on_a_stored_session = |level: u8| -> Read1 {
         let broker = Broker::start();
         let stored = lasting_connect(level, 0x00, b"stored", &[]);
@@ -1801,9 +1801,10 @@ fn a_refusal_connack_has_session_present_0() {
         );
         let mut refused = Client::open(&broker);
         if level == V5 {
-            let mut will = vec![5, 0x18, 0, 0, 0, 10];
+            // A Will that is not the text it says.
+            let mut will = vec![2, 0x01, 1];
             bytes_field(b"will/t", &mut will);
-            bytes_field(b"gone", &mut will);
+            bytes_field(b"\xff", &mut will);
             refused.send(&lasting_connect(level, 0x04 | 0x08, b"stored", &will));
         } else {
             let mut user = Vec::new();

@@ -838,8 +838,8 @@ fn a_refusal_pipelined_behind_connect_comes_after_the_connack() {
 }
 
 /// MQTT-3.14.0-1, the refused CONNECT: a CONNECT with the reserved flag
-/// set, and a CONNECT with Will QoS 2, are each answered by a refusing
-/// CONNACK or a bare close, never by a DISCONNECT, since no CONNACK below
+/// set, and a CONNECT whose Will is not the text that it says, are each
+/// answered by a refusing CONNACK or a bare close, never by a DISCONNECT, since no CONNACK below
 /// 0x80 was sent.
 #[test]
 fn a_refused_connect_is_answered_by_no_disconnect() {
@@ -847,13 +847,9 @@ fn a_refused_connect_is_answered_by_no_disconnect() {
     for flags in [0x03u8, 0x02 | 0x04 | 0x08] {
         let broker = Broker::start();
         let mut client = Client::open(&broker);
-        // A Will with a Will Delay Interval (outside the profile) replaces
-        // the Will QoS 2 of the doc comment, accepted since Will QoS 0 and
-        // 2 are; the doc comment is part of the review digests of this
-        // file's claims and is corrected at the next review pass. Will
-        // Properties: Will Delay Interval 10 s; Will Topic, Payload.
+        // Will Properties: Payload Format Indicator 1; Will Topic, Payload.
         let tail: &[u8] = if flags & 0x04 != 0 {
-            &[5, 0x18, 0, 0, 0, 10, 0, 3, b'w', b'/', b't', 0, 1, b'x']
+            &[2, 0x01, 1, 0, 3, b'w', b'/', b't', 0, 1, 0xff]
         } else {
             &[]
         };
@@ -1760,8 +1756,7 @@ fn a_redelivered_publish_has_dup_1() {
     );
 }
 
-/// A CONNECT with Will Flag 1 and Will QoS 2 (beyond the profile), with the
-/// property bytes `properties`.
+/// A CONNECT with Will Flag 1 and Will QoS 2, with the property bytes `properties`.
 fn will_qos_2_connect(properties: &[u8]) -> Vec<u8> {
     let mut body = connect_v5(0x02 | 0x04 | 0x10, properties, b"will-qos-2")[2..].to_vec();
     body.push(0);
@@ -1771,8 +1766,8 @@ fn will_qos_2_connect(properties: &[u8]) -> Vec<u8> {
 }
 
 /// MQTT-4.13.2-1, each refusal by a reason of 0x80 or more that a client can
-/// cause: a CONNACK 0x83 (a Will Delay Interval, outside the profile), the
-/// same refusal with no room for its five bytes (Maximum Packet Size 4), a
+/// cause: a CONNACK 0x99 (a Will that is not the text it says), the same
+/// refusal with no room for its five bytes (Maximum Packet Size 4), a
 /// DISCONNECT 0x81 and 0x82 to a connected client, and a CONNACK 0x97 (a
 /// session that cannot be opened with the Will table full), written and
 /// suppressed the same way. Every server DISCONNECT has
@@ -1859,14 +1854,13 @@ fn a_connack_refusal_closes_the_connection() {
             .collect()
     }
 
-    // A Will QoS 2 is accepted, as Will QoS 0 and 2 are; a Will Delay
-    // Interval (outside the profile) is the refusal. A CONNECT whose Will
-    // has a Will Delay Interval, with the property bytes `properties`.
-    let will_delay_connect = |properties: &[u8]| {
-        let mut body = connect_v5(0x02 | 0x04 | 0x08, properties, b"will-delay")[2..].to_vec();
-        body.extend_from_slice(&[5, 0x18, 0, 0, 0, 10]);
+    // A CONNECT whose Will is not the text it says (Payload Format Indicator
+    // 1), with the property bytes `properties`.
+    let broken_will_connect = |properties: &[u8]| {
+        let mut body = connect_v5(0x02 | 0x04 | 0x08, properties, b"will-text")[2..].to_vec();
+        body.extend_from_slice(&[2, 0x01, 1]);
         bytes_field(b"w/t", &mut body);
-        bytes_field(b"gone", &mut body);
+        bytes_field(b"\xff", &mut body);
         packet(0x10, &body)
     };
     // The control: a Will QoS 2 CONNECT is no refusal (MQTT-3.1.2-12).
@@ -1879,8 +1873,8 @@ fn a_connack_refusal_closes_the_connection() {
     );
     let connect = connect_v5(0x02, &[], b"refused-after-connack");
     for (stimulus, refused, expected) in [
-        (will_delay_connect(&[]), None, Some((0x20, 0x83))),
-        (will_delay_connect(&[0x27, 0, 0, 0, 4]), None, None),
+        (broken_will_connect(&[]), None, Some((0x20, 0x99))),
+        (broken_will_connect(&[0x27, 0, 0, 0, 4]), None, None),
         (
             connect.clone(),
             Some(subscribe_request(V5, 1, b"e/t", 0xc0)),
