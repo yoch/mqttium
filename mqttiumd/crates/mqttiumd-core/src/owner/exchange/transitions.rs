@@ -58,6 +58,7 @@ fn an_event_changes_only_an_exchange_in_a_state_that_has_it() {
     let reason = AckReason::Success;
     let frame = OutboundFrame::Pubrec { packet_id, reason };
     let deadline = DeadlineToken::new(1_000);
+    let last = result.clone();
     let results = [result.clone(), result.clone(), result];
 
     let [committed, acked, held] = results;
@@ -150,8 +151,29 @@ fn an_event_changes_only_an_exchange_in_a_state_that_has_it() {
             }
         }
     }
-    // Its session has ended: the refused release is owed no more.
-    let mut refused = rows[1].clone();
-    assert_eq!(refused.on(Event::SessionEnded), Ok(After::Stays));
-    assert_eq!(refused.on(Event::Ended), Ok(After::Ends));
+    // Its session has ended: nothing is answered, and only the end of its command
+    // ends it. A refused release is owed no more.
+    for row in [&rows[1], &rows[8], &rows[14]] {
+        let mut retired = row.clone();
+        assert_eq!(retired.on(Event::SessionEnded), Ok(After::Stays));
+        let events = [
+            Event::Committed(last.clone()),
+            Event::AckReady {
+                result: last.clone(),
+                effect,
+                connection,
+            },
+            Event::AnswerHeld {
+                result: last.clone(),
+                frame,
+            },
+            Event::ReleaseDeferred(Box::new(last.clone())),
+        ];
+        for event in events {
+            let before = retired.clone();
+            assert_eq!(retired.on(event), Err(CoreFault::StalePlan));
+            assert_eq!(retired, before, "nothing is written");
+        }
+        assert_eq!(retired.on(Event::Ended), Ok(After::Ends));
+    }
 }

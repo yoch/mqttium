@@ -593,6 +593,8 @@ impl Slot {
     /// state where the event has no meaning, it is a fault and changes nothing.
     pub(super) fn on(&mut self, event: Event) -> Result<After, CoreFault> {
         let admitting = matches!(self.state, SlotState::AdmissionPending(..));
+        // Once its session has ended, no answer leaves for the message.
+        let answers = admitting && !self.retired;
         let held = matches!(self.state, SlotState::AnswerHeld { .. });
         let written = matches!(self.state, SlotState::AckPending { .. });
         let requested = matches!(self.state, SlotState::ReleaseRequested);
@@ -617,7 +619,7 @@ impl Slot {
                 let resent = true;
                 self.state = SlotState::AnswerHeld { frame, resent };
             }
-            Event::Committed(result) if admitting && twice => {
+            Event::Committed(result) if answers && twice => {
                 self.admission = Some(result);
                 self.state = SlotState::AwaitPubrel;
                 return Ok(After::Lighter);
@@ -626,12 +628,12 @@ impl Slot {
                 result,
                 effect,
                 connection,
-            } if admitting && !twice => {
+            } if answers && !twice => {
                 self.admission = Some(result);
                 self.state = SlotState::AckPending { effect, connection };
                 return Ok(After::Lighter);
             }
-            Event::AnswerHeld { result, frame } if admitting => {
+            Event::AnswerHeld { result, frame } if answers => {
                 self.admission = Some(result);
                 let resent = false;
                 self.state = SlotState::AnswerHeld { frame, resent };
@@ -671,7 +673,7 @@ impl Slot {
                 }
                 _ => return Err(CoreFault::StalePlan),
             },
-            Event::ReleaseDeferred(result) if refused => {
+            Event::ReleaseDeferred(result) if refused && !self.retired => {
                 self.state = SlotState::ReleaseRetry(result);
             }
             // A refused release is owed for as long as the session is there.
