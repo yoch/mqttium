@@ -541,6 +541,11 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   must be committed before `--locked` verification and conformance receipts
   regenerated against that revision.
 - `unsafe_code = "forbid"` remains enforced across the entire workspace
-  (`loom` is an external test-only crate).
+  (`loom` is an external test-only crate). Amended 29 December 2026, by the
+  project owner: `mqttiumd-checksum` alone denies `unsafe` in place of
+  forbidding it, and allows it on one line, the call of the processor's
+  instruction for CRC-32C. The line comes after the processor answered that it
+  has the instruction, which is all that the call asks; the function takes and
+  gives values and a slice, and no pointer.
 - Slice 3 (`InlineClaimLease` and shard stop/receive Loom harnesses) can land
   immediately without reopening `Cargo.lock` policy or pure-crate boundaries.

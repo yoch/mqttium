@@ -124,7 +124,7 @@ fn a_refusal_applied_with_the_peers_end_is_written_before_the_close() {
             operation,
             permit,
             ..
-        } = next_control_reply(runtime)
+        } = next_lifecycle_reply(runtime)
         else {
             panic!("set-up: the store's answer to the Open")
         };
@@ -177,7 +177,7 @@ fn a_refusal_written_before_its_flush_is_armed_keeps_the_ends_close_code() {
             operation,
             permit,
             ..
-        } = next_control_reply(runtime)
+        } = next_lifecycle_reply(runtime)
         else {
             panic!("set-up: the store's answer to the Open")
         };

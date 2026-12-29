@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+mqttiumd-checksum = { path = "../mqttiumd-checksum" }
 mqttiumd-contract.workspace = true
 
 [lints]

@@ -918,6 +918,25 @@ fn next_control_reply(runtime: &mut Runtime<'_>) -> ControlResponse {
     }
 }
 
+/// The next answer about a session. The coordinator may have a request of its
+/// own under way, whose answer comes first: it is applied.
+fn next_lifecycle_reply(runtime: &mut Runtime<'_>) -> ControlResponse {
+    loop {
+        let reply = next_control_reply(runtime);
+        match &reply {
+            ControlResponse::Lifecycle { .. } => return reply,
+            ControlResponse::ClockCheckpoint { .. }
+            | ControlResponse::ClockCheckpointDeferred { .. }
+            | ControlResponse::MessageExpiry { .. }
+            | ControlResponse::MessageExpiryDeferred { .. }
+            | ControlResponse::Wills { .. } => {
+                runtime.apply_control_response(reply).unwrap();
+            }
+            _ => panic!("an answer that nothing here asked for"),
+        }
+    }
+}
+
 /// The core is given the connections of the CONNECTs just taken, and nothing
 /// else: a test that reads the answers of the store without a pass has their
 /// sessions opened by those answers. As in a pass, a connection that is gone
@@ -8184,7 +8203,7 @@ fn disconnect_zero_applies_open_already_relayed_during_its_own_drain() {
             .connect(generation, connect_packet(b"draining-end"))
             .unwrap();
         runtime.drain_inputs().unwrap();
-        let response = next_control_reply(runtime);
+        let response = next_lifecycle_reply(runtime);
         assert!(
             matches!(
                 &response,
@@ -8235,7 +8254,7 @@ fn disconnect_zero_before_connack_ends_the_exact_committed_infinite_open() {
             .connect(generation, connect_packet(b"early-end"))
             .unwrap();
         runtime.drain_inputs().unwrap();
-        let response = next_control_reply(runtime);
+        let response = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation,
             reply:
@@ -8447,7 +8466,7 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
         });
         runtime.close(confirmed[0], "test_hold_close").unwrap();
         runtime.drain_inputs().unwrap();
-        let committed = next_control_reply(runtime);
+        let committed = next_lifecycle_reply(runtime);
         assert!(
             matches!(
                 committed,
@@ -8550,7 +8569,7 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
         });
         runtime.close(confirmed[0], "test_hold_close").unwrap();
         runtime.drain_inputs().unwrap();
-        let committed = next_control_reply(runtime);
+        let committed = next_lifecycle_reply(runtime);
         assert!(
             matches!(
                 committed,
@@ -8657,7 +8676,7 @@ fn a_departed_peer_keeps_its_close_credit_until_its_late_open_commit() {
         connect.expiry = SessionExpiry::OnDisconnect;
         runtime.connect(departed, connect).unwrap();
         runtime.drain_inputs().unwrap();
-        let opened = next_control_reply(runtime);
+        let opened = next_lifecycle_reply(runtime);
         assert!(
             matches!(
                 opened,
@@ -8915,7 +8934,7 @@ fn bounded_shutdown_reports_an_authentic_unknown_open_without_fabricating_reject
             .connect(generation, connect_packet(b"shutdown-unknown"))
             .unwrap();
         runtime.drain_inputs().unwrap();
-        let actual = next_control_reply(runtime);
+        let actual = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation,
             reply:
@@ -9244,7 +9263,7 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
         held_connect.clean_start = true;
         held_connect.expiry = SessionExpiry::Never;
         runtime.connect(held_gen, held_connect).unwrap();
-        let held_reply = next_control_reply(runtime);
+        let held_reply = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation: held_op, ..
         } = &held_reply
@@ -9265,7 +9284,7 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
             pkt.clean_start = true;
             pkt.expiry = SessionExpiry::Never;
             runtime.connect(gen_i, pkt).unwrap();
-            let reply = next_control_reply(runtime);
+            let reply = next_lifecycle_reply(runtime);
             let ControlResponse::Lifecycle {
                 operation: op_i,
                 reply: ref store_reply,
@@ -9399,7 +9418,7 @@ fn out_of_order_undispatched_session_changes_are_both_applied_not_marked_stale()
         // without feeding any Lifecycle reply into the owner yet.
         let mut replies = BTreeMap::new();
         while replies.len() < 3 {
-            let resp = next_control_reply(runtime);
+            let resp = next_lifecycle_reply(runtime);
             if let ControlResponse::Lifecycle {
                 effect,
                 operation,
@@ -9768,7 +9787,7 @@ fn normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention(
                 will_connect(b"will-early-normal", SessionExpiry::Never),
             )
             .unwrap();
-        let actual = next_control_reply(runtime);
+        let actual = next_lifecycle_reply(runtime);
         assert!(matches!(
             actual,
             ControlResponse::Lifecycle {
@@ -9840,7 +9859,7 @@ fn disconnect_four_before_real_open_reply_survives_source_cleanup_and_admits_onc
                 will_connect(b"will-early-publish", SessionExpiry::OnDisconnect),
             )
             .unwrap();
-        let actual = next_control_reply(runtime);
+        let actual = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation: opening, ..
         } = actual

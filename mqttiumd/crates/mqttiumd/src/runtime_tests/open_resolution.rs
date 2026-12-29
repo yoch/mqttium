@@ -119,7 +119,7 @@ fn a_lost_open_answer_is_resolved_to_a_connack_before_the_connect_deadline() {
         runtime
             .connect(generation, connect_packet(b"lost-answer"))
             .unwrap();
-        let lost = next_control_reply(runtime);
+        let lost = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
@@ -479,7 +479,7 @@ fn a_will_open_committed_before_its_connect_deadline_publishes_its_will_once() {
         runtime
             .connect(old, will_connect(b"will-racer", SessionExpiry::Never))
             .unwrap();
-        let lost = next_control_reply(runtime);
+        let lost = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation: opening,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
@@ -498,7 +498,7 @@ fn a_will_open_committed_before_its_connect_deadline_publishes_its_will_once() {
             runtime.drain_inputs().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        let resolved = next_control_reply(runtime);
+        let resolved = next_lifecycle_reply(runtime);
         assert!(matches!(
             &resolved,
             ControlResponse::Lifecycle {
@@ -1209,7 +1209,7 @@ fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_
         runtime
             .connect(old, will_connect(b"will-racer", SessionExpiry::Never))
             .unwrap();
-        let lost = next_control_reply(runtime);
+        let lost = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation: opening,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
@@ -1227,7 +1227,7 @@ fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_
             runtime.dispatch().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        let resolved = next_control_reply(runtime);
+        let resolved = next_lifecycle_reply(runtime);
         assert!(matches!(
             &resolved,
             ControlResponse::Lifecycle {
@@ -1412,7 +1412,7 @@ fn an_open_whose_resolutions_are_answered_two_late_is_still_resolved() {
         runtime
             .connect(generation, connect_packet(b"two-late"))
             .unwrap();
-        let lost = next_control_reply(runtime);
+        let lost = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
@@ -1479,7 +1479,7 @@ fn a_late_resolution_contradicting_a_committed_open_stops_the_owner() {
         runtime
             .connect(generation, connect_packet(b"contradicted"))
             .unwrap();
-        let answer = next_control_reply(runtime);
+        let answer = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
@@ -1543,7 +1543,7 @@ fn identical_late_answers_of_a_committed_open_change_nothing() {
         runtime
             .connect(generation, connect_packet(b"duplicated"))
             .unwrap();
-        let answer = next_control_reply(runtime);
+        let answer = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
@@ -1632,7 +1632,7 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
         runtime
             .connect(opening, connect_packet(b"stale-ranks"))
             .unwrap();
-        let lost = next_control_reply(runtime);
+        let lost = next_lifecycle_reply(runtime);
         let ControlResponse::Lifecycle {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),

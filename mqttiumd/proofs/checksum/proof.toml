@@ -1,0 +1,32 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-checksum/src/lib.rs"
+harnesses = [
+    "a_byte_alone_among_eight_gives_the_definition",
+    "one_bit_of_the_definition_is_additive",
+    "one_byte_gives_the_definition",
+]
+
+# The tables are made with another polynomial.
+[[mutants]]
+name = "another-polynomial"
+harnesses = ["one_byte_gives_the_definition"]
+find = "crc = (crc >> 1) ^ 0x82F6_3B78;"
+replace = "crc = (crc >> 1) ^ 0x82F6_3B79;"
+fails = ["K2: a byte gives what the definition says, from any state"]
+
+# The fifth of eight bytes takes the table of the sixth.
+[[mutants]]
+name = "a-byte-takes-the-table-of-the-next"
+harnesses = ["a_byte_alone_among_eight_gives_the_definition"]
+find = "TABLES[3][(hi & 0xff) as usize]"
+replace = "TABLES[2][(hi & 0xff) as usize]"
+fails = ["K3: a byte alone among eight gives what the definition says"]
+
+# The state does not enter the upper half of the first four bytes.
+[[mutants]]
+name = "the-state-is-cut"
+harnesses = ["a_byte_alone_among_eight_gives_the_definition"]
+find = "chunk[3]]) ^ crc;"
+replace = "chunk[3]]) ^ (crc & 0xffff);"
+fails = ["K3: a byte alone among eight gives what the definition says"]

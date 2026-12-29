@@ -2470,8 +2470,10 @@ fn the_steps_of_an_image_reach_whoever_watches_the_thread_that_waits_for_it() {
         Arc::new(move || {
             for _ in 0..3 {
                 let (before, asked) = (ending.steps(), Instant::now());
-                assert!(advance());
+                // More than one: the wait tells of the steps since it began,
+                // and the image may begin before it.
                 while ending.steps() == before && asked.elapsed() < Duration::from_secs(20) {
+                    assert!(advance());
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 seen.fetch_add(u64::from(ending.steps() > before), Ordering::SeqCst);

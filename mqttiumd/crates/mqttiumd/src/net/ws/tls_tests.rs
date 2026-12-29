@@ -298,6 +298,9 @@ fn a_ping_behind_the_last_packet_of_a_turn_is_answered_over_tls() {
             let pong = told(&driver, &answer, || {
                 connection.drain_incoming(&mut incoming, INPUT_SLOTS);
             });
+            // The packets are queued before the answer, the last one maybe after
+            // the last look.
+            connection.drain_incoming(&mut incoming, INPUT_SLOTS);
             assert_eq!(frames(&pong), [(PONG, b"ping".to_vec())], "{case}");
             let given = |item: &Incoming| matches!(item, Incoming::Packet { first: 0xc0, .. });
             assert_eq!(incoming.iter().filter(|i| given(i)).count(), packets);
