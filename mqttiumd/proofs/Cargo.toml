@@ -8,7 +8,7 @@
 # product.
 [workspace]
 resolver = "3"
-members = ["changes", "command", "credits", "durable-ack", "lease-lighten", "log-frame", "preflight", "recipe", "window", "wire"]
+members = ["changes", "checksum", "command", "credits", "durable-ack", "lease-lighten", "log-frame", "preflight", "recipe", "window", "wire"]
 
 [workspace.package]
 version = "0.0.0"
@@ -17,6 +17,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+mqttiumd-checksum = { path = "../crates/mqttiumd-checksum" }
 mqttiumd-contract = { path = "../crates/mqttiumd-contract" }
 mqttiumd-core = { path = "../crates/mqttiumd-core" }
 mqttiumd-store-api = { path = "../crates/mqttiumd-store-api" }
