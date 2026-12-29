@@ -520,6 +520,7 @@ fn with_runtime_at(
         input_room: Arc::new(net::InputRoom::new(usize::MAX, net::PACKET_ROOM)),
         admitted_of: Vec::new(),
         ready_raw: Vec::new(),
+        ended: Default::default(),
         pending_peers: PendingPeers::new(connections),
         capacity_waiters: 0,
         retiring: Retiring::default(),
@@ -11635,6 +11636,7 @@ fn direct_runtime<'a>(
         input_room: Arc::new(net::InputRoom::new(usize::MAX, net::PACKET_ROOM)),
         admitted_of: Vec::new(),
         ready_raw: Vec::new(),
+        ended: Default::default(),
         pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
         retiring: Retiring::default(),
@@ -12200,6 +12202,8 @@ mod closing_record;
 mod combined_charging;
 #[path = "runtime_tests/contenders.rs"]
 mod contenders;
+#[path = "runtime_tests/crowd_that_ends.rs"]
+mod crowd_that_ends;
 #[path = "runtime_tests/deferred_route_retry.rs"]
 mod deferred_route_retry;
 #[path = "runtime_tests/disconnect_behind_deferred.rs"]

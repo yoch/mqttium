@@ -2303,6 +2303,9 @@ struct Runtime<'a> {
     /// told (`arrived`).
     admitted_of: Vec<ConnectionGeneration>,
     ready_raw: Vec<u64>,
+    /// The connections that have ended, in a crowd, and that no pass has
+    /// visited since.
+    ended: ended::Ended,
     pending_peers: PendingPeers,
     capacity_waiters: usize,
     retiring: Retiring,
@@ -3364,7 +3367,11 @@ impl Runtime<'_> {
     /// without the wait's bound, which only a pass that waits needs.
     #[inline]
     pub(super) fn pass_runnable(&self, idle: bool, accepts_drained: bool) -> Option<Runnable> {
-        if self.message_scan_left || self.session_scan_left || self.reload_immediate_work() {
+        if self.message_scan_left
+            || self.session_scan_left
+            || self.reload_immediate_work()
+            || !self.ended.is_empty()
+        {
             return Some(Runnable::ScanLeft);
         }
         if !idle && !(accepts_drained && self.settled()) {
@@ -14389,6 +14396,12 @@ impl Runtime<'_> {
         keys.clear();
         let now_ns = self.elapsed_ns(now);
         self.ready_peers.drain_into(&mut self.ready_raw);
+        let peers = &self.peers;
+        self.ended
+            .share(&mut self.ready_raw, self.stopping, |connection| {
+                (peers.get(&ConnectionGeneration::new(connection)))
+                    .is_none_or(|peer| peer.io.client_left())
+            });
         keys.extend(self.pending_peers.iter().copied());
         keys.extend(self.ready_raw.drain(..).map(ConnectionGeneration::new));
         #[cfg(test)]
@@ -16718,6 +16731,7 @@ mod arrived;
 mod behind;
 mod certificates;
 mod connection_limit;
+mod ended;
 mod given;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the

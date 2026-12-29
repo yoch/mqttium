@@ -2529,6 +2529,7 @@ fn serve_single_owner(
             || runtime.owner.publishers_are_woken()
             || runtime.message_scan_left
             || runtime.session_scan_left
+            || !runtime.ended.is_empty()
             || crate::net::inline_has_work();
     }
     Ok(())
@@ -3304,6 +3305,7 @@ pub(super) fn runtime_on_boot<'a>(
         ),
         admitted_of: Vec::new(),
         ready_raw: Vec::new(),
+        ended: Default::default(),
         pending_peers: PendingPeers::new(sessions),
         capacity_waiters: 0,
         retiring: Retiring::default(),

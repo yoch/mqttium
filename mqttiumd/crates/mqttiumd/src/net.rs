@@ -4484,6 +4484,13 @@ impl Connection {
         self.is_finished()
     }
 
+    /// Whether the client has closed its side, or the transport is done: only
+    /// what it sent before may still be read. The reactor says so before it
+    /// lists the connection as ready, under the lock of the list.
+    pub(crate) fn client_left(&self) -> bool {
+        self.core.input_closed.load(Ordering::Relaxed) || self.is_finished()
+    }
+
     /// Whether the peer ended its input while the transport still writes:
     /// what it sent is all in the lane towards the core.
     pub fn input_ended(&self) -> bool {
