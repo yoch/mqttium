@@ -42,10 +42,12 @@ user name, or none, and any ClientID: any bytes, 2 at most, or empty.
 
 ## What is read, not proved
 
-- How the lines are put together: a refusal before a grant, the section of the
-  user before the patterns, no pattern for an identity that holds a wildcard, and
-  the parsing of the file. This is `AclRules`, in the broker, looked at by its
-  tests.
+- How the lines are put together: a refusal before a grant, and the section of the
+  user before the patterns. This is `AclRules::verdict`, in the broker: one rule
+  for a topic and for a filter, that a test plays for every way in which one line
+  of each kind can be about two topics.
+- No pattern for an identity that holds a wildcard, and the parsing of the file:
+  looked at by the tests of the broker.
 - That `covers` and `disjoint` say true when they could. Were they to say false
   more often, the broker would do more work and give the same answers.
 - `contains` looks for a `/` in a value by `core::slice::memchr`, which reads a word
