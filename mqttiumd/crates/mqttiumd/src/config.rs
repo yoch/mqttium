@@ -2305,7 +2305,7 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "mqttiumd_event_level expects `ops` or `audit`",
             ),
         },
-        "connection" | "address" | "topic" | "bridge_protocol_version" | "bridge_cafile" => {
+        _ if is_of_a_bridge(directive) => {
             acc.record(
                 path,
                 line_no,
@@ -2317,6 +2317,39 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Whether `directive` is a line of a bridge: this broker opens none.
+fn is_of_a_bridge(directive: &str) -> bool {
+    directive.starts_with("bridge_")
+        || matches!(
+            directive,
+            "connection"
+                | "address"
+                | "addresses"
+                | "cleansession"
+                | "clientid"
+                | "idle_timeout"
+                | "keepalive_interval"
+                | "local_cleansession"
+                | "local_clientid"
+                | "local_password"
+                | "local_username"
+                | "notification_topic"
+                | "notifications"
+                | "notifications_local_only"
+                | "password"
+                | "remote_clientid"
+                | "remote_password"
+                | "remote_username"
+                | "restart_timeout"
+                | "round_robin"
+                | "start_type"
+                | "threshold"
+                | "topic"
+                | "try_private"
+                | "username"
+        )
 }
 
 /// Persistence and storage directives. Whether `directive` belongs to this family.
@@ -3556,6 +3589,18 @@ mqttiumd_io_threads 4
         assert!(rep.reports.iter().any(|r| {
             r.directive == "mqttiumd_delivery_shards" && r.status == DirectiveStatus::Blocking
         }));
+
+        // Every line of a bridge is said to be one, not only its first.
+        let bridge = dir.join("bridge.conf");
+        let lines = "connection up\naddress 192.0.2.1\ntopic # both 0\nremote_username u\nremote_password p\ncleansession true\ntry_private true\nbridge_attempt_unsubscribe false\n";
+        fs::write(&bridge, lines).unwrap();
+        let (rep, _) = check_file(&bridge).unwrap();
+        let said: Vec<_> = rep.reports.iter().map(|r| r.reason.as_str()).collect();
+        assert_eq!(said.len(), lines.lines().count());
+        assert!(
+            said.iter().all(|reason| reason.contains("bridging")),
+            "{said:?}"
+        );
 
         // 2. A password file that cannot be read refuses the configuration;
         // several listeners are not refused.
