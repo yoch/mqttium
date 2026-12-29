@@ -1,4 +1,8 @@
-# MQTT preview for private networks
+# Reference of the broker
+
+To install the broker, configure it, back it up and read its journal, begin with
+the [guide](guide.md). This page is its reference: the settings and their bounds,
+what it accepts of MQTT, what it promises, and how it keeps its store.
 
 A broker started from a `mosquitto.conf` serves its listeners: plain TCP on
 any interface, TLS 1.2 and 1.3 without client certificate, either of them with
@@ -10,7 +14,7 @@ or a `--storage-mode`, it serves one anonymous plain TCP listener (`--listen`,
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
 ClientID ownership and static topic grants; see
 [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
-schema 27 and a database separate from the schema 26 of the other listeners.
+schema 29 and a database separate from the schema 28 of the other listeners.
 The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
 effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
@@ -69,7 +73,7 @@ output. The limit is on the receivers: a retained message at QoS 0 dropped for
 all of them still replaces the retained value of its topic. It is the limit of
 the subscribers of one filter too, and the total subscription limit
 (`mqttiumd_max_subscriptions`) remains in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
-the decision and versioned canonical options; current schema 26 and schema 27 (pinned certificates) refuse older formats
+the decision and versioned canonical options; current schema 28 and schema 29 (pinned certificates) refuse older formats
 without modification or implicit migration.
 
 ## Launch and external clients
@@ -154,8 +158,11 @@ in its `restart_required` record.
 | `mqttiumd_max_receivers` | Receivers of one message, where a client counts once for its own subscriptions and once for each group that chose it, and subscribers of one filter. A message for more is delivered to none: at QoS 1 or 2 the connection of its publisher is closed (DISCONNECT 0x97 in MQTT 5), at QoS 0 there is one `qos0_dropped` record. A SUBSCRIBE of one more client to the same filter is refused (0x97, or 0x80 in MQTT 3.1.1) | `mqttiumd_max_subscriptions`, 1,000,000 at most: up to that number no message has too many | 1 to 1,000,000 | Lowering bounds what one publication may cost |
 
 These nine settings bound what the broker holds.
-`global_max_clients 100000` alone is enough to serve so many clients: the
-subscriptions, the stored messages and the Wills left out follow it. A
+`global_max_clients 100000` alone is enough to hold so many clients: the
+subscriptions, the stored messages and the Wills left out follow it. Their
+connections need as many open files too: look at `connections` in the line below,
+or write `global_max_connections`, and the start warns when they do not all have a
+place. A
 setting left out whose default would pass one that is written is lowered to
 it: `mqttiumd_max_stored_messages 800` leaves 100 places for the Wills. Two
 settings written that contradict each other refuse the configuration, and the
@@ -1815,7 +1822,7 @@ their bytes and meanings; kind 3 remains implicit QoS 1 rather than silently
 being reinterpreted. [ADR 0026](decisions/0026-qos0-volatile-and-consumed.md)
 specifies the layouts and separate volatile/consumed cycles.
 
-The SQLite schema, 26, and 27 for the pinned-certificate listener,
+The SQLite schema, 28, and 29 for the pinned-certificate listener,
 stores among the rest compact receipt guards, retention/attachment, durable
 detachment/deadline and one temporal anchor. A file of any other schema
 version, older or newer, is refused with a typed schema-version error before
@@ -2574,7 +2581,7 @@ is unlimited, zero expires at reception and every positive value including
 The interval and the instant of reception, in the broker's time, are frozen at
 TCP frame completion before the reader channel, pending CONNECT or core input
 deferral and copied unchanged through retained replay and old owed versions.
-Tags13..16 preserve all historical tags1..12. Current SQLite schema 26/27 refuses older formats before modification.
+Tags13..16 preserve all historical tags1..12. Current SQLite schema 28/29 refuses older formats before modification.
 
 A stored message is fresh or has expired, whatever stopped in between: the time
 that the broker is stopped counts, as [the broker's
@@ -2712,6 +2719,6 @@ or more bytes than the value it replaces), a Will for more receivers than
 `mqttiumd_max_receivers`, and a Will whose answer was lost, for the ten seconds
 until its receipt is asked for. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
-Existing and unrelated connections keep progressing. SQLite schemas 26 and
-27 refuse older formats before modification. The [decision](decisions/0037-retained-will.md)
+Existing and unrelated connections keep progressing. SQLite schemas 28 and
+29 refuse older formats before modification. The [decision](decisions/0037-retained-will.md)
 describes the ordering and the bounded deferral.

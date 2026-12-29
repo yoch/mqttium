@@ -19,6 +19,17 @@ override_dh_auto_clean:
 # Debug information goes to the package of its own (dh_strip) as it is.
 override_dh_dwz:
 
+# The pages speak of files that the package does not have.
+sources = https://github.com/yoch/mqttium/blob/main/mqttiumd
+override_dh_installdocs:
+	dh_installdocs
+	sed -i -E -e 's#\]\(\.\./#]($(sources)/#g' -e 's#\]\((decisions|reception|reports)/#]($(sources)/docs/\1/#g' \
+		debian/mqttiumd/usr/share/doc/mqttiumd/*.md
+
+# They speak of each other too, by their names.
+override_dh_compress:
+	dh_compress -X.md
+
 # An installation starts nothing: the port may be another broker's. An upgrade
 # starts again a broker that was running.
 override_dh_installsystemd:

@@ -15,9 +15,12 @@ results. What it accepts and refuses is in the
 [the open conditions](docs/reception/open-conditions.md). It makes no claim of
 complete MQTT conformance or of performance.
 
-## Quick start
+## Install and run
 
-From this directory, with the toolchain `rust-toolchain.toml` pins:
+The [guide](docs/guide.md) installs the broker (Debian package, container, or the
+program alone), configures it, chooses where the messages are kept, backs them up,
+and reads the journal. To try it on the configuration of a Mosquitto, from this
+directory, with the toolchain `rust-toolchain.toml` pins:
 
 ```bash
 cargo build -p mqttiumd --profile dist --locked
@@ -30,30 +33,6 @@ What the broker reads of the file, how it differs from Mosquitto 2.1.4 and
 what it refuses are in the [migration guide](docs/migration-from-mosquitto.md);
 the protocol profile, the command-line options and the bounds are in the
 [product guide](docs/product-tcp.md).
-
-## Runtime since record 0044
-
-The product executable no longer sleeps a millisecond in every loop. Each connection is one
-non-blocking task on a small pool of `mio` reactor threads, the core and
-the store worker wait for a signal (three 100 ms rescans remain: pending
-work, Wills, message expiry), and the store commits the commands
-waiting in its lane as one write of its log
-([0044](docs/decisions/0044-reactor-runtime-and-evidence-tiers.md),
-[0045](docs/decisions/0045-group-commit.md),
-[0046](docs/decisions/0046-input-backpressure.md)). The connection limit
-is an option (`--max-connections`), and input pressure slows a
-peer instead of disconnecting it. The first measurements on that runtime
-are in [report 0027](docs/reports/0027-reactor-runtime-load.md); the
-storage engine has changed since.
-[Report 0028](docs/reports/0028-input-pressure-reconciliation.md) accounts
-for every publication offered beyond what the store commits (submitted,
-refused, acknowledged, delivered) and for the return to a nominal load.
-
-What the broker accepts of MQTT is still the bounded profile described in
-[the product guide](docs/product-tcp.md). The gap to the pinned Mosquitto
-is listed scenario by scenario in `tests/compat/` and statement by
-statement in `conformance/`. The receptions of the first preview are in the
-history ([report 0026](docs/reports/0026-frozen-receptions.md)).
 
 ## What exists
 

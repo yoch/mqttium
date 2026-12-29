@@ -5,5 +5,12 @@ instance, listener.conf:
 listener 1883
 password_file /etc/mqttiumd/passwords
 
+The password file is written by mosquitto_passwd, which Debian has in the package
+mosquitto, the broker itself (disable its service: it uses the same port):
+
+mosquitto_passwd -c /etc/mqttiumd/passwords NAME
+chown mqttiumd: /etc/mqttiumd/passwords
+chmod 600 /etc/mqttiumd/passwords
+
 `mqttiumd check-config /etc/mqttiumd/mqttiumd.conf` says what is wrong, and
 `systemctl reload mqttiumd` applies what can change while the broker serves.
