@@ -539,3 +539,40 @@ fn a_release_that_waits_for_its_retry_goes_with_its_session() {
     };
     assert!(applied(&mut owner, late).is_empty());
 }
+
+/// A client that sends a message again while the answer to it is held, and
+/// nothing precedes that answer any more: the copy makes it leave.
+#[test]
+fn a_copy_of_a_message_whose_answer_was_held_gets_that_answer() {
+    for (once, frame) in [(true, "frame"), (false, "PUBREC")] {
+        for refused in [false, true] {
+            let mut owner = connected(0);
+            let message = |raw, order| {
+                if once {
+                    at_least_once(raw, order, true)
+                } else {
+                    publish(raw, order)
+                }
+            };
+            let sent = [1, 2, 3].map(|raw| applied(&mut owner, message(raw, u64::from(raw))));
+            let last = if refused {
+                said(&mut owner, &sent[2], FENCED)
+            } else {
+                stored(&mut owner, &sent[2])
+            };
+            assert!(last.is_empty());
+            assert!(stored(&mut owner, &sent[1]).is_empty());
+            // The first answer, and the second with it. The third waits for the
+            // receipt of a frame.
+            assert_eq!(kinds(&stored(&mut owner, &sent[0])), [frame, frame]);
+            assert_eq!(states(&owner)[2], (3, "held"));
+            assert_eq!(kinds(&applied(&mut owner, message(3, 4))), [frame]);
+            let left = match (once, refused) {
+                (true, _) => Some(&(3, "PUBACK")),
+                (false, false) => Some(&(3, "awaits PUBREL")),
+                (false, true) => None,
+            };
+            assert_eq!(states(&owner).get(2), left);
+        }
+    }
+}

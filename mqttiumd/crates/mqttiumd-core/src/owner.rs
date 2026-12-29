@@ -5518,8 +5518,10 @@ impl Owner {
         // change may remove a slot and move the last one. One that removes
         // its slot is applied after the change, unless the change removes
         // a slot of a smaller index: the larger index is removed first, so
-        // that neither removal moves the slot of the other.
+        // that neither removal moves the slot of the other. An answer that the
+        // copy of its own message lets go leaves after that copy.
         let after = match (draft.released, &*change) {
+            (Some(_), Change::Replay { .. }) => true,
             (
                 Some(Released {
                     slot,
