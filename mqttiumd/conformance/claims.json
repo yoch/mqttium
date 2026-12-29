@@ -1569,9 +1569,9 @@
       },
       "excludes": "Excludes leaving the connection open after refusing a CONNECT of level 3 or of level 6, in either the MQTT 5 or the 3.1.1 layout.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "a756bc51ffe7b3cf5aae010764abd152b2f4b0a457ec0aaf1ee0433792a1e63a",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "489ee4c3087778cce585b509f12d34173aecfb751ecfe51bbb9da84b59ee90e8",
         "mutant": "6cf08c71bce94d9799ca939f4dfd17298eb364d71b57b17408bc844ac8f8bd33"
       },
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
@@ -1603,9 +1603,9 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "98affa62f7d0657cb0031705ff90ce8b85e91066fe5e76b69d12978b8ee8cb5a",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "5de986bbcd0e0fcd2ea690b70c290c1e8e2eda5d1cee28cefc8a35758fc7c103",
         "mutant": "7c27a5bf7f85f6bf9c6c3423065683f720f5894c7a962b3207ae0dc508daabac"
       },
       "excludes": "Excludes accepting a SUBSCRIBE User Property containing the UTF-8 encoding of U+D800, U+DBFF, U+DC00, or U+DFFF, with U+D7FF and U+E000 accepted as controls."
@@ -1632,9 +1632,9 @@
       },
       "excludes": "Excludes accepting a CONNECT with a trailing byte after its last field or leaving that connection open.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "35c22806eea3d0874bee217027e33e21fb57e163ba3fedc5275ee8e9f842b20b",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "9e616a20cf38cf34e1aff115c49ce48991935883df014e9218825634c92eefa4",
         "mutant": "8ea1bba6956d08b926020403e0e736a5a0d894b212e8437cc626389b8a5f57a7"
       }
     },
@@ -1659,9 +1659,9 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "6214a21627f8393e4751cee233ed99dbea17a3078d0eaf93ab6e9aca49d7b053",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "64fbe5e0bed53a0a3a6b5988d3281992fb0cae2812dccd922848846961efd693",
         "mutant": "9c3bf7069d7ecf35c5a1fc604b9fc4c80b1b0452960bb01109759a7c3b2ca29f"
       },
       "excludes": "Excludes accepting a Will-Flag CONNECT that ends before any required Will field or omits only the Will Properties length byte, while accepting a present zero-length Will Payload."
@@ -1688,9 +1688,9 @@
       },
       "excludes": "Excludes refusing unsupported protocol levels 3 or 6 without sending CONNACK 0x01 followed by connection closure.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "5482838d641d237cb24e05aab14f306f6bf99879c3a00e9d736c565551acaa5b",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "64b3b4751855d86948aac94036bab245661c58bcdc4edfd8c05724cd9e3d335c",
         "mutant": "635e457449e0616d7d56a1a71abac0dd4b1b86b79d100e8b68e01f927d4d41c3"
       }
     },
@@ -1802,9 +1802,9 @@
       },
       "excludes": "Excludes rejecting a 1,025-byte ClientId without sending CONNACK 0x02 followed by connection closure.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "74ff1377736fd8fb109c1ac389a6380a011e0c17391b2aa00d6f4a1fda72f35c",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "6bf6392407975308a4a535c822f59afc4d22ed3ebb4c70281e2c46af51a043d0",
         "mutant": "8151be835fcd00ded1deee7e26198f4819cf1cde9f6aae2a5860c35a70defefe"
       },
       "reference": {
@@ -1837,9 +1837,9 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK with return code 0x01 or 0x02.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "7c3e1a50e371dd4a5687825bc12b7d490380683e04bc89b565f5e010199e552b",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "69d56593cc25ee5f94f4a8fcb23b39b0b5a16bf966edf3c55c497d16fc2aa983",
         "mutant": "63a803b7bd39006ead821e7cbdcdcbb3b532021e227c384dc2328a0e95939a91"
       },
       "reference": {
@@ -1871,9 +1871,9 @@
       },
       "excludes": "Excludes returning a nonzero code for the accepted CONNECT by checking the exact success CONNACK and then receiving PINGRESP on the same connection.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "ecb8bff4db0d3a794879b52e950904ec45aeeb68a67d94aa1de7d11ff327596d",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "cf3f2bee8582267ad29b0866fa89df8e37e62400f6f404640b8098525c4f7a8f",
         "mutant": "2b0885026d1216263d4f67c7df3005061c66a46e5ffa13d88cff2d68959c3efa"
       }
     },
@@ -1899,9 +1899,9 @@
       },
       "excludes": "Excludes refusing valid alphanumeric MQTT 3.1.1 ClientIds at the permitted length boundaries of 1 and 23 bytes.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "7f05fcac902c784401deb6306f9a0eed3094f0d30c89ee6e1d97ef7eb3ec690f",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "9073473b9e9ef7b787c4836f10ddc02894a9995a876f686dca0150542126fe56",
         "mutant": "930f2b0a53cb68927e34ae40166d7d5b2446d80b2a1660998418e13026e3957c"
       }
     },
@@ -1926,9 +1926,9 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "2218f737ad21a6ea42059457693ce13e54a0110f13680e8ed1ff2ede8667de82",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "16b46e62e170a8aab3e9d29b4127645ea410a4ddeb195275aac052ca1a5144b8",
         "mutant": "ae419d238491d3bbb5b9aaa435eb3272894e951d2432c7e9e7ddf334be7f98be"
       },
       "excludes": "Excludes accepting or answering CONNECT when the Will Flag is clear and the Will QoS bits encode 1, 2, or 3."
@@ -1955,9 +1955,9 @@
       },
       "excludes": "Excludes ignoring Will Retain when Will Flag is clear by setting only the offending Will bit and requiring closure without CONNACK.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "9734f8594da1ad7357ec0cb9bf4681091c56dfe657744be32ba245ae713a2473",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "d65fd4999641524b1a5ca215b99c5da5dddd8740a3bd38fb2ba39ec8fe5134ea",
         "mutant": "4ee2933b6c9cc9ea08692644c216cfb2572a9829789e1b6a0fbe65e0ca01fefa"
       }
     },
@@ -1982,9 +1982,9 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "c82f1b9e6694ea8d3423fc749e3879abf05df353f6df013b51d3fa1f6bd6116f",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "b66a911fa1c5503a87a7cf7e032b0eddd736bcf3f1efedd6e721776d35c2b670",
         "mutant": "2bacdb67e27ea7d669d655352235d0931026dca03257873e31a36071647f4f60"
       },
       "excludes": "Excludes accepting or answering CONNECT with the Will Flag clear when Will QoS is 1, 2, or 3, Will Retain is set, or the payload contains a Will Topic alone or followed by a Will Message."
@@ -2011,9 +2011,9 @@
       },
       "excludes": "Excludes sending CONNACK or keeping the connection open after a CONNECT with the reserved flag set, a truncated User Name field, or trailing payload bytes.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "2e52d1a66006545399a5d145c8f019bbef7437db03457765528475037c29118e",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "1ae3faa102c43735a3663cc2f037b154d0828c2effb0d8c3e713d801d7f214e9",
         "mutant": "d6eb7f2ff9f71a3ff32d82771ff0f35a2a7f821b78f7d532e60663f06bb5dec9"
       }
     },
@@ -2039,9 +2039,9 @@
       },
       "excludes": "Excludes continuing to process an MQTT 3.1.1 CONNECT whose User Name contains an overlong UTF-8 encoding or an encoded surrogate.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "3066af6aca0c7bf88a536ce22b58c3906d951ab095d12e2b444c04eb92609cec",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "4e84505142e55d3e09dce228ff39f1ae24eed0e523618f312dd6f2d96bcda979",
         "mutant": "272fd31f364ea60fc7ea637f13086b25a00a2a047603a0e0fb5fd422d7d31ef0"
       },
       "reference": {
@@ -2073,9 +2073,9 @@
       },
       "excludes": "Excludes continuing to process an MQTT 3.1.1 CONNECT whose User Name contains U+0000.",
       "reviewed": {
-        "by": "independent review, l17-r4, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "8ff4745141dbb6a4cf5a4f3a27a3391ee5cdaf581c21d5de86bceabf6e6541bb",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "4a910b249a76f2fdee6821969bdb799bf1448f3b948bda2eb37d4fc9ea2943ba",
         "mutant": "0552c4df5debc5b00993dcd98e107c9ca6698bee024861a37c8d5afaf969f98c"
       }
     },
@@ -3272,9 +3272,9 @@
       },
       "excludes": "Excludes accepting the protocol name MQIsdp, mqtt or MQTTx as MQTT 5, or leaving the connection open after refusing it.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "c8faf1165db38c8310f6c68deb4c6cebea6063f9d3b7541cc94db47f50d277b7",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "08891ac4fc68a2b6ffb9139b255b3ac2549ad6af9871c144dafcb549c9d762d8",
         "mutant": "408a7e69c19fd5db37ed4e963797ae8bf6170530bab7f21b7ec08a9d62450568"
       }
     },
@@ -3300,9 +3300,9 @@
       },
       "excludes": "Excludes accepting an otherwise valid CONNECT with its reserved Connect Flags bit set to one.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "5f8753c58e077c625587a1822e7170b3470e9a256ec914296ee8f5813b4457e2",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "89622a066ccbaad30eea7eb0b3791fd8ad1664c2f1f302087cba71f6d204177e",
         "mutant": "a97ee38e16e83261dbca63c6ba808ce1b041d4fb35bdc804dbb275bf833c57e5"
       }
     },
@@ -3328,9 +3328,9 @@
       },
       "excludes": "Excludes accepting the trailing User Name with its flag clear or returning the credential refusal observed when the same field is correctly flagged.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "bfd695712c75e42995a25803411166373f962d7be2f1670b70001342432e0a05",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "c5d7bb43726b81dfcf2c8696ef0de00df9259f585f9da1ded13b7b3395f06631",
         "mutant": "9d0bc811293341fed7e21cc73ffeda5b61f3018c39ebe65a5a7a074a32e4ca60"
       }
     },
@@ -3356,9 +3356,9 @@
       },
       "excludes": "Excludes accepting an unflagged text or binary Password or returning a credential refusal for it instead of closing immediately or after a malformed-packet refusal.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "c3a5cc33ca6c7626725c729cbcc246fd0acc050952a4bab795eb8db98bbf15c0",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "6ae11334baed4c022cad95febc65a1e10604fac4c3e9855894d0d9b4683a0ecf",
         "mutant": "7e1312986b15ed9151bf94d64a1ae025582a83c039a7ffd6bffb647ede5106ef"
       }
     },
@@ -3384,9 +3384,9 @@
       },
       "excludes": "Excludes continuing an established connection after a second CONNECT or reporting a different DISCONNECT reason before closure.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "f77c54dac9eee0591e63af9d088d2d9c6b0814aab7d4de131ba21e601a5c4ec8",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "45068f1f9b7387b2b8cd56f3b3415f0fb8174e944c688c92681c04fd4eafd3f7",
         "mutant": "2070b43c09221b00ddf6798f97b27ab59991a4c64367d6a412fa5f40567a969e"
       }
     },
@@ -3412,9 +3412,9 @@
       },
       "excludes": "Excludes sending another CONNACK in response to a second CONNECT on the established socket, including before an error DISCONNECT or close.",
       "reviewed": {
-        "by": "independent review, reports of QoS 0 messages",
-        "at": "100bd7cf6",
-        "witness": "aaf0896f1821845638f622ef0c46591cd0574442440b63af9ebc48dedb035309",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "8f01e5cb199fbdc20795cf2aa3da21d7ccf4ae1ac839ae8beb22d88c595dd147",
         "mutant": "97226fec5bd88d61cee93650bff0f5919c379f06725b074097494719bf452548"
       }
     },
@@ -3440,9 +3440,9 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "769303265e9b21ee2cca90cee99939b1ced39791aaa0755ccc5311cae8ffabfc",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "fe8bfa68d134c222f39cabb18b105726399a9bd271c3fa0713a737d831a2c66e",
         "mutant": "113bb5abf534f0b2ea4c35b0043dc7fe20a70edfddc7befd8dfcab2251f1597f"
       },
       "reference": {
@@ -3474,9 +3474,9 @@
       },
       "excludes": "Excludes sending CONNACK 0x85 for the rejected empty ClientID and leaving the connection open.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "0361a7673c5b665b4ccebf9f86fa399aa9e1ed0ba74b66b917de191fd2480474",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "150741bc1463fb03958733b20b775d7544d0abae9712d89fbe6fe985d7ea9d4e",
         "mutant": "078ec6e812022e4c0bada2e9e69e90977c67d913616c0863f4124e9334d21466"
       },
       "reference": {
@@ -3508,9 +3508,9 @@
       },
       "excludes": "Excludes processing MQIsdp, mqtt, or MQTTx as a valid MQTT 3.1.1 protocol name on the broker\u2019s disconnect path.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "885f6cc66893de73a989dd4681837bd62353393893f941a355592766c7e29cb1",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "46a1249f49f92355c0c1ff097a102153839d2eba430a5fac9f25d2a834993aaf",
         "mutant": "c2dc025f0295251e00df44b01f623b8137eaf1dee1a78cab141f2cddb4db1f2d"
       }
     },
@@ -3536,9 +3536,9 @@
       },
       "excludes": "Excludes continuing the connection after receiving a CONNECT with its reserved flag set.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "2b96068d0d23204e0d10b3a98cf47975ceafdbcd20a0107c69ca24b5cbc500de",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "e8e21600db2c816902c6b7fb855f4303a92efb1eaeae719237c886980038e6c2",
         "mutant": "38d760d390be1b261fe80627f1a6c49f1c49bf28d3f268bdb9e1ecf5ef6096b2"
       }
     },
@@ -3563,9 +3563,9 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "c28897104c328a28391a89a48e6e97c6128ae615fcee502cce34fb0137341586",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "c6a9977113213df0971d39b3a87a34934f08de7d76f1bd079702a91c0b07ecc4",
         "mutant": "f8e8f59e6446b792ee1899e788db0afa6051519cf3ced3718b2c2ae1c2f7583e"
       },
       "excludes": "Excludes accepting a Will-Flag CONNECT that ends before the Will Topic or before the Will Message, while accepting a present zero-length Will Message."
@@ -3592,9 +3592,9 @@
       },
       "excludes": "A broker that consumes the trailing User Name with its flag clear and accepts the otherwise valid level-4 CONNECT would fail this.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "c4919c3c652e0f4ba10d98e66d0c1dc2d5123f4a021e777545a82c0394917059",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "9c246ceeaa3d8633cd0e6eff90b812aef8a04802380ebf3c7cfd565e2723c4ba",
         "mutant": "cad819563bb754456f7f5d3ae00411b8a90b80e4e631328f8c6fc816d487aa01"
       }
     },
@@ -3620,9 +3620,9 @@
       },
       "excludes": "Excludes accepting trailing length-prefixed binary data as a password in an MQTT 3.1.1 CONNECT with the Password Flag clear.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "658402fbf7dd6a0c680585c483559b04093633c0b8f253a865b1b2d24cfc483e",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "fab312b9af81d3a811828491572fde2d2c82a72c159b74375cdadcf71a6e03ed",
         "mutant": "75c4eef665ce47bfcc79b24091f01143f32086d156439c2709a801c36632615b"
       }
     },
@@ -3648,9 +3648,9 @@
       },
       "excludes": "Excludes accepting a 3.1.1 CONNECT with Password Flag set and User Name Flag clear, or sending a CONNACK before closing it.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "c76e7a69002621e29201b564d63cbe55cb99f11f8acd0f538a28e95018465ec3",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "9b8e1c5f467ea2ab749bda4665329c814c56a918ddd02c6a28f1e68f3aecdef7",
         "mutant": "8c83089c45198c9a7db89f23ac924476c7fc848ecd18fe31579e10f1d97cecbe"
       }
     },
@@ -3676,9 +3676,9 @@
       },
       "excludes": "Excludes leaving an established MQTT 3.1.1 connection open after a second CONNECT arrives on it.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "fb2140d333af0cf78912b47e7851c65f5154959f981a74906183512fa07859fc",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "503f98f0f3e2380634d5bbd25daf78d9650bf27716d06bae20d0b0d83e1bea11",
         "mutant": "1c2afec2b898b93e3c897f170a3b5904d49d0d15dc8aa6bcd4c4c441f010f55f"
       }
     },
@@ -3704,9 +3704,9 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "ed9e43a4194d27fbaf70bad40d3e8c2405b585b35ce60a168184444727b6557a",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "0a4453739d87ef6154337480bccf6e17963a89e4605b2fa84eb118787196cacc",
         "mutant": "39119bc70b37163304784256328d03e016686dfda4848f1f9f896f56e5fed08e"
       }
     },
@@ -4925,9 +4925,9 @@
       },
       "excludes": "Excludes leaving the connection open after refusing the unsupported SCRAM-SHA-1 authentication method.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "f19f5ed2919e637e426d43c3944057ef5ad71c5846163c3a60b90231d4ef6f89",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "ff0c4130de591de081375a1dd14861f73420fb924b67c9f25400222f797fc068",
         "mutant": "1b0a5c7f3c0fa70f453c668f4c30c1f9e5d6ec14e1143bcade2c1e0b3d01e48a"
       }
     },
@@ -4953,9 +4953,9 @@
       },
       "excludes": "Excludes leaving the old MQTT 3.1.1 connection open when a new connection takes over its ClientId.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "bd344c8300a9e96a61f4d3fbc8fe69a326b990c990507e3ac15f9a099034f0cd",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "f937ce5ceec65f3333a71386579c05f8ee81aa8f22fccdd84df60d1f24d75070",
         "mutant": "bc7cd4e0af811ce2b30b3996702e031548910237e1817c61300577a9a52710e9"
       }
     },
@@ -5037,9 +5037,9 @@
       },
       "excludes": "Excludes a broker that, when it supplies no Server Keep Alive, closes silent connections after equal wire-visible silence intervals at client Keep Alive values of one and two seconds, or waits three Keep Alive intervals before closing.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "d308c0486abb0a7ad05048f2ddf0b2e42129bc6cdb82d6c783143ecc1fe6942e",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "ff33cc6f6709b01054466260eeedfea093d7bb532c0a0496e0ae8be913412f02",
         "mutant": "3243daa9d183ec251bc9d4f43dd5bee22fcbfa0bdef73afaad569d7bb42f5d58"
       },
       "reference": {
@@ -5225,9 +5225,9 @@
         "note": "Read again at the stated commit. The test is unchanged, and the planted defect makes the same replacements in code that was split in parts. The Will Topic is checked as UTF-8 when the CONNECT is read and when the command is made or read back; the defect removes both, and no other check stands before the CONNACK. The first ill-formed topic is then accepted, which the test refuses. The defect still refuses U+0000, which the test covers by its own assertion."
       },
       "reviewed": {
-        "by": "independent review, the exchange as one module, the stored commands in parts",
-        "at": "c8aef4ed8d6ce8f73365fd8fa88100cc55f8d40c",
-        "witness": "8e909bb9645f40c1035ce336e9f5a1acceb5b691cf600038da5291f8957175dc",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "4ec3f491e1e1eaca48c31610b59e43335957c32adfed2a3c7e4213c6f74d9996",
         "mutant": "a2729819c5b4382c353b739a0eaa4d834e3cad36ef4984e416b9f250b9957b1b"
       },
       "excludes": "Excludes accepting a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000, with passive closure required for each and a valid topic accepted."
@@ -5254,9 +5254,9 @@
         "note": "Read again at the stated commit. The test is unchanged, and the planted defect makes the same replacements in code that was split in parts. The Will Topic is checked as UTF-8 when the CONNECT is read and when the command is made or read back; the defect removes both, and no other check stands before the CONNACK. The first ill-formed topic then gets a CONNACK, where the test requires a close without any packet. The defect still refuses U+0000, which the test covers by its own assertion."
       },
       "reviewed": {
-        "by": "independent review, the exchange as one module, the stored commands in parts",
-        "at": "c8aef4ed8d6ce8f73365fd8fa88100cc55f8d40c",
-        "witness": "3c5a265534df3a7cb6e299c1ef33092c96b0ad1647204b289471fbcf83c9f064",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "d1f790b0951eeb343a4f562836e5574db5d23a96b5f2835bf602df880ccc0261",
         "mutant": "49f609c0dd7fe0b4d46f3a3520709f82fc1b62cb102c831b3b1f56f20754e132"
       },
       "excludes": "Excludes accepting or sending CONNACK for a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000."
@@ -5808,9 +5808,9 @@
       },
       "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "aba451cf7a880b6e44bd13ee942378d5439f245e9234a7a0c8c999b29959549d",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "aab002f3d76eceac81d847b54ef71efee1d2487b77a2fbe7091771bb094a429d",
         "mutant": "44fe02b209e2f92597544d5ac77b8d9297cf80ed1e30588e4234c5802a869e69"
       }
     },
@@ -5837,9 +5837,9 @@
       },
       "excludes": "Excludes setting Session Present on the CONNACK 0x97 of a session that cannot be opened for the quota of sessions.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "9129e07537318945d6d564cfaaf64e7e64314835f9726eb6cdec9c77d2572586",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "d47cffd4b83811a19edf37bef75aa1f94a50378324c25e5eb53c509ac36daa47",
         "mutant": "1093189364ae5481499a937f4407532aedcb12dd928c842e6e892f79f7db1240"
       }
     },
@@ -5865,9 +5865,9 @@
       },
       "excludes": "Excludes setting Session Present in a refusal CONNACK of return code 4 or 3 for a ClientId independently shown to have a resumable session.",
       "reviewed": {
-        "by": "independent review, wills corrections, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "b8de839c3eea3cc86dc12adf86db303f0d23e46dcf5ecaabc8af05f9ffb6633a",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "89760d9dbd1f4d9ff4e44e98835e3922aab6be9ab9b3793c6956856da0d3110c",
         "mutant": "60ad0088121ace305110b9202fa780bde0c6d927c0bfeeeb7c2b8569a2b8241c"
       },
       "reference": {
@@ -8366,9 +8366,9 @@
       },
       "excludes": "A broker that accepts and acknowledges a SUBSCRIBE whose UTF-8 User Property value contains U+0000 would fail this.",
       "reviewed": {
-        "by": "independent review, limits as settings, then extraction of mqttiumd-wire",
-        "at": "6f28eb4c96fb7d008cd2f444fb4ccf1dddbc07db",
-        "witness": "cf74f4c81ea8120eee6df37a0c11f96bb4a42270bd404feaacd5c625e22cf30f",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "21490e26fed09906e1992baaf37055a364b734d334ad17f53842f42307b952a5",
         "mutant": "17bd6cacf6c0bceabfda71f665aa28095a3c16bee837a68824a83cee2fba8cbe"
       }
     },
@@ -8849,9 +8849,9 @@
       },
       "excludes": "Excludes refusing the tested MQTT 5 ClientIDs at the 1-byte and 23-byte boundaries or on account of any character in the required alphanumeric alphabet.",
       "reviewed": {
-        "by": "independent review, the decoding of CONNECT, SUBSCRIBE and UNSUBSCRIBE in functions of their own",
-        "at": "736c8f3097cd60f645fef9582f4c5b4c60f8035f",
-        "witness": "116ae59ae7ac07065b60dea5d65541e2950595731f64b83176e6db685302ee34",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "e5e19ae5c4777724bd722b4f5d400c8ec69af87381a96f344d6ed36d717f465a",
         "mutant": "384a81bcd4d8aa159e6be8d6351b85c48ec2076fdddb86815829f10355c9f320"
       }
     },
@@ -8877,9 +8877,9 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83 (a User Name outside the profile), 0x99 (a Will that is not the text it says), 0x85 or 0x8C.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "7d452ff14127ef34aa802ed13f80ea6f1aa5734c5ce1df024e8e462bf4e772bf",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "86a275a42d8e5bcd530adeec75a8e1d0216d4b208dc949dc87eff2491d004368",
         "mutant": "76c93bc84929e5779557742d8323c2544de33b027a42f56067cab203635e53b2"
       }
     },
@@ -8905,9 +8905,9 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK of a session that cannot be opened with the Will table full (0x97).",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
-        "witness": "063037a74a7b113c606ed0209c3f1e097b167a970af0fdb511ead7c62d492727",
+        "by": "independent review, the number of clients of a patient broker",
+        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "witness": "4e3eaaf26fdd5513ba46891473bc0c877550159cf53558f7d4d633dcce2e8315",
         "mutant": "f7217bdd673eb932d15bdcf362f70cef8d4b1a6fc6b5b779fe6dc663e402605a"
       }
     },
