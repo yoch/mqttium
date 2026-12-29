@@ -1,7 +1,7 @@
 //! A client that comes back on another connection may have lost its state, and
 //! give the Packet Identifiers of its open exchanges to other messages. Taken
 //! for a copy, such a message would be acknowledged and lost (record 0001,
-//! `Owner::belongs_to`).
+//! `Slot::owns`).
 
 use super::*;
 

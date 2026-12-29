@@ -138,6 +138,7 @@ impl World {
                     if self.checked {
                         self.owner.pubsub.assert_indices_kept();
                     }
+                    self.owner.assert_exchange_indexes();
                     self.take();
                     return true;
                 }

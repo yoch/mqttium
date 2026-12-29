@@ -23,7 +23,7 @@ fn persisted(effects: &[(EffectId, Effect)]) -> Option<Asked> {
     })
 }
 
-fn revoke() -> Input {
+pub(super) fn revoke() -> Input {
     let guard = SessionGuard {
         session: SESSION,
         opened_by: None,
@@ -59,7 +59,7 @@ fn answer((effect, operation): Asked, outcome: StoreOutcome) -> Input {
 const REFUSED: StoreOutcome = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
 
 /// The session has ended.
-fn ended() -> StoreOutcome {
+pub(super) fn ended() -> StoreOutcome {
     StoreOutcome::Committed(CommitFacts::SessionLifecycle(SessionChange::Closed {
         session: SESSION,
         route_revision: Revision::new(1),

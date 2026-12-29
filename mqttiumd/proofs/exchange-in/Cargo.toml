@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-exchange-in"
+description = "Kani proof of the transitions of one inbound exchange, and of what its answers wait for."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-core.workspace = true
+
+[lints]
+workspace = true

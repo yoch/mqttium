@@ -165,11 +165,13 @@ impl State {
 }
 
 impl Owner {
-    /// Steps the owner and verifies that every incremental pub/sub index
-    /// and counter matches a clean rebuild from the rows, on every outcome.
+    /// Steps the owner and verifies that every incremental index and counter,
+    /// of pub/sub and of the exchanges, says what the rows say, on every
+    /// outcome.
     pub(in crate::owner) fn step_checked(&mut self, input: Input, grant: TurnGrant) -> StepOutcome {
         let outcome = self.step(input, grant);
         self.pubsub.assert_indices_kept();
+        self.assert_exchange_indexes();
         outcome
     }
 }
@@ -1688,7 +1690,7 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
     assert_eq!(value.costs.exchange_slots, ExchangeSlots::ZERO);
     assert_eq!(value.costs.references, References::new(1));
     assert!(owner.slots.is_empty());
-    assert_eq!(owner.leases.held(), 0);
+    assert_eq!(owner.slots.leases.held(), 0);
     assert!(
         apply(
             &mut owner,
@@ -1783,7 +1785,7 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
     assert!(owner.pubsub.retained.is_empty());
     assert_eq!(owner.pubsub.retired_flights(), 0);
     assert!(owner.slots.is_empty());
-    assert_eq!(owner.leases.held(), 0);
+    assert_eq!(owner.slots.leases.held(), 0);
     apply(
         &mut owner,
         Input::Packet {
@@ -1866,7 +1868,7 @@ fn retained_qos0_certain_capacity_refusal_is_an_explicit_drop_without_mqtt_credi
     );
     assert!(owner.pubsub.retained.is_empty());
     assert!(owner.slots.is_empty());
-    assert_eq!(owner.leases.held(), 0);
+    assert_eq!(owner.slots.leases.held(), 0);
     apply(&mut owner, retained_zero(2));
     assert!(!owner.pubsub.retained.is_empty());
 }
@@ -3733,7 +3735,7 @@ fn message_expiry_sweep_retires_exact_unclaimed_metadata_and_unknown_claim_recei
     queued(&mut owner, 0);
     let (claim_effect, claim) =
         message_command(apply(&mut owner, Input::WorkAvailable { session: TARGET }));
-    let before = owner.leases.account().used();
+    let before = owner.slots.leases.account().used();
     let expired = crate::contract::message_expiry::ExpiredDelivery {
         payload_len: 0,
         qos: crate::contract::packet::Qos::AtLeastOnce,
@@ -3771,7 +3773,7 @@ fn message_expiry_sweep_retires_exact_unclaimed_metadata_and_unknown_claim_recei
         );
     }
     assert_eq!(
-        owner.leases.account().used(),
+        owner.slots.leases.account().used(),
         before,
         "sweep_fabricated_credit_release"
     );
@@ -3819,7 +3821,7 @@ fn message_expiry_lost_sweep_reply_cannot_pin_cached_expired_unclaimed_work_or_r
     message_clock(&mut owner, 10);
     queued(&mut owner, 0);
     owner.pubsub.deliveries.row_mut(0).expiry = Some(Box::new(message_expiry()));
-    let before = owner.leases.account().used();
+    let before = owner.slots.leases.account().used();
     // The store's sweep may already have committed, with its removed-key
     // notification lost. Evict only the obsolete cache, not a claim.
     message_clock(&mut owner, 12);
@@ -3864,7 +3866,7 @@ fn message_expiry_lost_sweep_reply_cannot_pin_cached_expired_unclaimed_work_or_r
         owner.pubsub.deliveries.is_empty(),
         "stale_page_reloaded_expired_cache"
     );
-    assert_eq!(owner.leases.account().used(), before);
+    assert_eq!(owner.slots.leases.account().used(), before);
 }
 
 #[test]
@@ -4411,7 +4413,7 @@ fn message_expiry_volatile_qos0_drops_expired_work_without_durable_identity_or_m
         })
         .unwrap();
     let counters = owner.counters;
-    let credits = owner.leases.account().used();
+    let credits = owner.slots.leases.account().used();
     let effects = apply(
         &mut owner,
         Input::Packet {
@@ -4460,7 +4462,7 @@ fn message_expiry_volatile_qos0_drops_expired_work_without_durable_identity_or_m
     assert_eq!(owner.counters.operation, counters.operation);
     assert_eq!(owner.counters.publication, counters.publication);
     assert_eq!(owner.counters.payload, counters.payload);
-    assert_eq!(owner.leases.account().used(), credits);
+    assert_eq!(owner.slots.leases.account().used(), credits);
 }
 
 #[test]
@@ -4534,7 +4536,10 @@ fn message_expiry_retained_qos0_unknown_result_survives_source_retirement_and_re
     );
     assert!(owner.pubsub.retained.is_empty());
     assert!(owner.pubsub.deliveries.is_empty());
-    assert_eq!(owner.leases.account().used().slots, ExchangeSlots::ZERO);
+    assert_eq!(
+        owner.slots.leases.account().used().slots,
+        ExchangeSlots::ZERO
+    );
 }
 
 #[test]

@@ -71,6 +71,7 @@ mod broker_topics;
 mod changes;
 mod connections;
 mod deliveries;
+mod exchange;
 mod filter_tree;
 mod groups;
 mod identified;
@@ -91,6 +92,9 @@ mod will;
 pub use broker_topics::{Population, TopicOutcome};
 pub use changes::{ChangesInFlight, MAX_CHANGES_TOGETHER};
 pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
+use exchange::{
+    Due, Event, Exchanges, Next, OnPublish, OnPubrel, Opening, Released, Seen, Slot, SlotState,
+};
 pub use pubsub::{
     Freed, LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
     publish_packet_size,
@@ -415,13 +419,6 @@ struct Session {
     /// The delay of its Will, if it was opened with one, until it ends or loses
     /// its connection.
     will_delay: Option<u32>,
-    /// The exchanges of this session whose PUBACK awaits its write on
-    /// `connection`, the connection bound to it, in slot order: those its
-    /// close ends besides the ones `Owner::slots_by_closing` lists under
-    /// it. Entered and left where the exchange enters and leaves
-    /// `AckPending` (`Owner::index_closing`), and moved to or from that
-    /// index when the binding changes.
-    acks: SmallIndexSet,
     /// The user the session belongs to; None is the shared anonymous
     /// principal. Compared before a takeover of the session.
     owner: Option<SharedBytes>,
@@ -431,16 +428,6 @@ struct Session {
     /// It ends with its connection, and nothing was resumed: its messages at
     /// QoS 1 and 2 stay in memory (`lines`).
     in_memory: bool,
-}
-
-/// Where an exchange is listed for the close that ends it
-/// (`Owner::closing_place`).
-#[derive(Clone, Copy)]
-enum ClosingPlace {
-    /// Under the generation, in `Owner::slots_by_closing`.
-    Listed(ConnectionGeneration),
-    /// In the `acks` of the session at this row of the table.
-    Session(usize),
 }
 
 impl Session {
@@ -909,233 +896,6 @@ impl Finished {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum SlotState {
-    /// With its topic: a message at QoS 0 waits for it (`Owner::commands_ahead`).
-    AdmissionPending(InFlight, SharedBytes),
-    AwaitPubrel,
-    /// The client sent its PUBREL: the broker owes the durable termination,
-    /// which could not be submitted when the PUBREL was applied: no room for
-    /// the answer of its `Persist` (`ReplyRoom`), no effect slots or no
-    /// receipts, alone or together (rule
-    /// `inbound_qos2.await_pubrel.pubrel.request`). Nothing was issued for
-    /// it: no operation, no receipt, no deadline, no PUBCOMP. A wake submits it with the
-    /// ordinary release (`Owner::plan_continue`); until then the exchange is
-    /// no longer owed by the client (record 0061) and a repeated PUBREL is
-    /// absorbed. Not durable: after a restart the exchange awaits PUBREL.
-    ReleaseRequested,
-    ReleasePending(InFlight),
-    /// A known fenced termination awaits room for a fresh preparation.
-    ReleaseRetry(alloc::boxed::Box<Finished>),
-    /// The admission ended, but its own PUBACK frame is still outstanding.
-    /// A later PUBLISH may reuse the Packet Identifier before this frame's
-    /// write receipt is processed. Only effect + generation identifies it.
-    AckPending {
-        effect: EffectId,
-        connection: ConnectionKey,
-    },
-    /// The result of the admission is known and consumed, and `frame`
-    /// answers it, but an earlier publication of the same connection has
-    /// no answer yet: the frame waits its turn (record 0050). `resent`
-    /// says the frame repeats a PUBREC, for a PUBLISH received again while
-    /// the exchange awaited its PUBREL: the client may then send PUBREL.
-    AnswerHeld {
-        frame: OutboundFrame,
-        resent: bool,
-    },
-}
-
-/// A held answer the plan of a transition releases beside its change.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Released {
-    slot: usize,
-    next: Next,
-}
-
-/// What an exchange becomes when its held answer leaves.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Next {
-    /// A PUBACK waits for its write receipt.
-    Ack {
-        effect: EffectId,
-        connection: ConnectionKey,
-    },
-    /// A PUBREC that accepts: the exchange awaits its PUBREL.
-    AwaitPubrel,
-    /// A PUBREC that refuses: the exchange is over.
-    End,
-}
-
-/// One slot seen as the transition being planned leaves it: unanswered at
-/// `order` in the order of its connection, or answered (`None`). `serial`
-/// is the PUBLISH occurrence its answer is correlated to when the
-/// transition receives that PUBLISH again; `None` keeps the slot's own.
-#[derive(Clone, Copy)]
-struct Seen {
-    slot: usize,
-    order: Option<u64>,
-    serial: Option<u64>,
-}
-
-/// One bounded inbound occurrence, using the shared admission path.
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct Slot {
-    session: SessionId,
-    packet_id: InboundPacketId,
-    exchange: ExchangeId,
-    publication: PublicationId,
-    qos: Qos,
-    /// The latest PUBLISH of this active occurrence: the receipt serial
-    /// its answer is correlated to. Recovery supplies no invented network
-    /// ingress order.
-    publish_origin: Option<(ConnectionGeneration, u64)>,
-    /// The packet that the next answer of this exchange answers: only its
-    /// connection gets that answer (`Owner::plan_answer_frame`).
-    ///
-    /// Until the PUBREL, it is the PUBLISH that places the answer in the
-    /// order of its connection: the first one received on that connection. A
-    /// copy received again on the same connection refreshes `publish_origin`
-    /// and keeps this place; one received on another connection takes a
-    /// place there; a PUBREC sent again is placed after its copy (record
-    /// 0050). Then it is the PUBREL, the first one received on its connection.
-    place_origin: Option<(ConnectionGeneration, u64)>,
-    /// The admission of this exchange named no target: its PUBACK says
-    /// that no subscription matched (record 0049). `false` for an exchange
-    /// read from durable data, whose targets this owner never selected.
-    unmatched: bool,
-    /// A retained publication: its commit clears or replaces a retained
-    /// value. `false` for an exchange read from durable data.
-    retain: bool,
-    /// The lease of the exchange in the account of the owner, held until
-    /// the exchange ends.
-    lease: LeaseKey,
-    /// The admission of the exchange once it is known committed and its
-    /// PUBREC was published: a consumed command. `None` for an exchange
-    /// read from durable data, whose admission belongs to an older epoch.
-    admission: Option<Finished>,
-    /// The durable terminations of the exchange prepared so far. No bound
-    /// applies: a fenced one is issued again after its delay (ADR 0071).
-    release_preparations: u32,
-    state: SlotState,
-    /// A known durable lifecycle cut cancelled this session's own exchange.
-    /// Unknown command knowledge remains here until its receipt is consumed.
-    retired: bool,
-    /// What the message says, to tell a copy of it from another message under
-    /// the same Packet Identifier (`Owner::belongs_to`). At QoS 2 only.
-    digest: Option<MessageDigest>,
-    /// Another message has taken the Packet Identifier, at QoS 1: the exchange
-    /// is in `slot_by_key` no more, and only waits for the answer of the store,
-    /// which it tells nobody.
-    replaced: bool,
-    /// The store has nothing of it (`Owner::plan_given`): its end needs no
-    /// command either.
-    in_memory: bool,
-}
-
-impl Slot {
-    fn unanswered(&self) -> bool {
-        matches!(
-            self.state,
-            SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
-        )
-    }
-
-    /// Whether the Packet Identifier leads to this exchange (`slot_by_key`). It
-    /// is free again once its PUBACK is on its way.
-    const fn holds_identifier(&self) -> bool {
-        !self.replaced && !matches!(self.state, SlotState::AckPending { .. })
-    }
-
-    /// Whether `connection` carried the last packet of this exchange. Its client
-    /// knows the exchange there; on another connection it may have forgotten it.
-    fn carried_by(&self, connection: ConnectionGeneration) -> bool {
-        self.place_origin
-            .is_some_and(|(origin, _)| origin == connection)
-    }
-
-    /// Whether the client asked for the end of this exchange (PUBREL), or
-    /// another message did (`Input::ReplaceExchange`).
-    const fn ends(&self) -> bool {
-        matches!(
-            self.state,
-            SlotState::ReleaseRequested | SlotState::ReleasePending(_) | SlotState::ReleaseRetry(_)
-        )
-    }
-
-    /// Lifecycle stage of this exchange for durable inbound acknowledgement
-    /// decisions (`durable_ack`).
-    const fn inbound_stage(&self) -> crate::durable_ack::InboundStage {
-        match self.state {
-            SlotState::AdmissionPending(..) => crate::durable_ack::InboundStage::AdmissionPending,
-            SlotState::AnswerHeld { resent, .. } => {
-                crate::durable_ack::InboundStage::AnswerHeld { resent }
-            }
-            SlotState::AwaitPubrel => crate::durable_ack::InboundStage::AwaitPubrel,
-            SlotState::ReleaseRequested
-            | SlotState::ReleasePending(_)
-            | SlotState::ReleaseRetry(_) => crate::durable_ack::InboundStage::ReleaseInProgress,
-            SlotState::AckPending { .. } => crate::durable_ack::InboundStage::AckPending,
-        }
-    }
-
-    /// Durable command kind and identity of this slot while it waits for a
-    /// store answer (`AdmissionPending` or `ReleasePending`).
-    const fn durable_exchange(&self, session_ending: bool) -> Option<crate::durable_ack::Exchange> {
-        let kind = match self.state {
-            SlotState::AdmissionPending(..) => {
-                let Some(qos) = crate::durable_ack::InboundQos::from_qos(self.qos) else {
-                    return None;
-                };
-                crate::durable_ack::ExchangeKind::Admit {
-                    qos,
-                    unmatched: self.unmatched,
-                    publication: self.publication,
-                }
-            }
-            SlotState::ReleasePending(..) => crate::durable_ack::ExchangeKind::Release,
-            _ => return None,
-        };
-        Some(crate::durable_ack::Exchange {
-            kind,
-            packet_id: self.packet_id,
-            exchange: self.exchange,
-            retired: self.retired,
-            session_ending,
-        })
-    }
-
-    /// The connection whose close ends this exchange: the one its PUBACK
-    /// awaits a write on, or the one whose PUBLISH its held answer follows.
-    fn closed_by(&self) -> Option<ConnectionGeneration> {
-        match self.state {
-            SlotState::AckPending { connection, .. } => Some(connection.generation),
-            SlotState::AnswerHeld { .. } => self.publish_origin.map(|(origin, _)| origin),
-            _ => None,
-        }
-    }
-
-    /// The generation of the PUBACK this exchange awaits a write on.
-    fn ack_pending_on(&self) -> Option<ConnectionGeneration> {
-        match self.state {
-            SlotState::AckPending { connection, .. } => Some(connection.generation),
-            _ => None,
-        }
-    }
-
-    fn in_flight(&self) -> Option<&InFlight> {
-        match &self.state {
-            SlotState::AdmissionPending(in_flight, _) | SlotState::ReleasePending(in_flight) => {
-                Some(in_flight)
-            }
-            SlotState::AwaitPubrel
-            | SlotState::ReleaseRequested
-            | SlotState::ReleaseRetry(_)
-            | SlotState::AckPending { .. }
-            | SlotState::AnswerHeld { .. } => None,
-        }
-    }
-}
-
 /// Why a plan was not computed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stop {
@@ -1374,14 +1134,7 @@ enum Change {
     },
     /// A new exchange, its admission submitted.
     Admit {
-        session: SessionId,
-        packet_id: InboundPacketId,
-        exchange: ExchangeId,
-        publication: PublicationId,
-        qos: Qos,
-        publish_origin: (ConnectionGeneration, u64),
-        unmatched: bool,
-        retain: bool,
+        opening: Opening,
         cost: Credits,
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
@@ -1800,28 +1553,9 @@ pub struct Owner {
     /// The subscriptions owed the values of the broker's topics since they were
     /// last taken (`broker_topics`); `None` where nobody publishes them.
     new_broker_readers: Option<alloc::vec::Vec<(SessionId, SharedBytes)>>,
-    slots: BoundedSlab<Slot>,
-    slot_by_key: SegmentedMap<(SessionId, InboundPacketId), usize>,
-    slot_by_op: ScopedSeqMap<OperationId, usize>,
-    slot_by_deadline: SeqMap<DeadlineToken, usize>,
-    slot_by_effect: ScopedSeqMap<EffectId, usize>,
-    slots_by_session: SegmentedMap<SessionId, UnorderedIndexSet>,
-    /// The exchanges the close of a connection generation ends that its
-    /// session's own exchanges do not list: those whose answer is held
-    /// after a PUBLISH it received, and those whose PUBACK awaits its write
-    /// on a generation no longer bound to their session. A PUBACK awaited
-    /// on the generation bound to its session is kept in that session's
-    /// `acks` (`closing_slots`): a healthy QoS 1 exchange enters and
-    /// leaves no map here. In slot order, the order a close ends them.
-    slots_by_closing: SegmentedMap<ConnectionGeneration, SmallIndexSet>,
+    slots: Exchanges,
     /// Told the work of some transitions; nothing reads it back.
     work: alloc::boxed::Box<dyn crate::work::WorkObserver>,
-    held_answers: usize,
-    /// Total slots currently in `AdmissionPending` or `AnswerHeld`.
-    unanswered_slots: usize,
-    /// The slots in `AdmissionPending` of whose command the store has said
-    /// nothing yet: it names the routes.
-    unanswered_admissions: usize,
     /// How many messages may be with the store at once
     /// (`Owner::set_messages_in_flight`).
     messages_most: usize,
@@ -1847,16 +1581,6 @@ pub struct Owner {
     last_inline_ready_extra: alloc::vec::Vec<SessionId>,
     /// See `OwnerConfig::session_qos2_exchanges`.
     session_qos2_exchanges: usize,
-    release_retry_slots: BTreeSet<usize>,
-    /// The exchanges in `SlotState::ReleaseRequested`, and the slot after
-    /// the last one a wake submitted: the next wake serves the first one
-    /// from there, in turn (`Owner::requested_release`).
-    release_requested_slots: BTreeSet<usize>,
-    release_cursor: usize,
-    /// The exchanges of sessions that ended while their command was in
-    /// flight (`Slot::retired`).
-    retired_slots: BTreeSet<usize>,
-    leases: LeaseTable,
     /// The latest operations that ended; see `OwnerConfig`.
     finished: BoundedQueue<Finished>,
     /// Optional lookup index used only when `retained_operations > 256`; for
@@ -2168,17 +1892,8 @@ impl Owner {
             session_by_conn: SegmentedMap::with_limit(max_sessions),
             rebound: None,
             new_broker_readers: None,
-            slots,
-            slot_by_key: SegmentedMap::with_limit(max_exchanges),
-            slot_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
-            slot_by_deadline: SeqMap::with_limit(max_exchanges),
-            slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner()), max_exchanges),
-            slots_by_session: SegmentedMap::with_limit(max_sessions),
-            slots_by_closing: SegmentedMap::with_limit(max_exchanges),
+            slots: Exchanges::new((slots, leases), operations, max_sessions, max_exchanges),
             work: alloc::boxed::Box::new(crate::work::Unobserved),
-            held_answers: 0,
-            unanswered_slots: 0,
-            unanswered_admissions: 0,
             messages_most: usize::MAX,
             message_held: None,
             last_observed_puback_ignored: false,
@@ -2188,11 +1903,6 @@ impl Owner {
             last_inline_ready_extra: alloc::vec::Vec::new(),
             session_qos2_exchanges: usize::try_from(config.session_qos2_exchanges.get())
                 .unwrap_or(usize::MAX),
-            release_retry_slots: BTreeSet::new(),
-            release_requested_slots: BTreeSet::new(),
-            release_cursor: 0,
-            retired_slots: BTreeSet::new(),
-            leases,
             finished,
             finished_by_op: (config.retained_operations.get() > 256)
                 .then(|| ScopedSeqMap::with_scope(operations, entries(config.retained_operations))),
@@ -2547,7 +2257,6 @@ impl Owner {
         if let Some(conn) = session.connection {
             self.session_by_conn.insert(conn, index);
             self.note_rebound(session_id, conn);
-            self.bind_acks(index, conn);
         }
     }
 
@@ -2559,7 +2268,6 @@ impl Owner {
         if let Some(conn) = session.connection {
             self.session_by_conn.remove(&conn);
             self.note_rebound(session_id, conn);
-            self.unbind_acks(index, conn);
         }
     }
 
@@ -2573,8 +2281,10 @@ impl Owner {
     }
 
     fn replace_session(&mut self, index: usize, session: Session) -> Result<(), CoreFault> {
-        if index >= self.sessions.len() {
-            return Err(CoreFault::StalePlan);
+        let held = (self.sessions.as_slice().get(index)).ok_or(CoreFault::StalePlan)?;
+        let (id, old) = (held.id, held.connection);
+        if let Some(old) = old.filter(|_| old != session.connection) {
+            self.end_answers(id, old)?;
         }
         self.unindex_session(index);
         self.sessions.as_mut_slice()[index] = session;
@@ -2587,21 +2297,18 @@ impl Owner {
         index: usize,
         connection: Option<ConnectionGeneration>,
     ) -> Result<(), CoreFault> {
-        let held = self
-            .sessions
-            .as_mut_slice()
-            .get_mut(index)
-            .ok_or(CoreFault::StalePlan)?;
-        let session = held.id;
-        let replaced = held.connection.filter(|old| Some(*old) != connection);
-        let unbound = held.connection;
+        let held = (self.sessions.as_slice().get(index)).ok_or(CoreFault::StalePlan)?;
+        let (session, unbound) = (held.id, held.connection);
+        let replaced = unbound.filter(|old| Some(*old) != connection);
+        if let Some(old) = replaced {
+            self.end_answers(session, old)?;
+        }
         if let Some(old) = unbound {
             self.session_by_conn.remove(&old);
         }
-        held.connection = connection;
+        self.sessions.as_mut_slice()[index].connection = connection;
         if let Some(old) = unbound {
             self.note_rebound(session, old);
-            self.unbind_acks(index, old);
         }
         if let Some(old) = replaced {
             self.keep_discovery_of(session, old);
@@ -2612,7 +2319,6 @@ impl Owner {
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
             self.note_rebound(session, new);
-            self.bind_acks(index, new);
             self.hand_discovery_owed(session);
         }
         Ok(())
@@ -2642,18 +2348,6 @@ impl Owner {
         Ok(removed)
     }
 
-    /// `session` has ended, or ends: its set of exchanges goes with the last of
-    /// them.
-    fn forget_empty_set(&mut self, session: SessionId) {
-        if self
-            .slots_by_session
-            .get(&session)
-            .is_some_and(UnorderedIndexSet::is_empty)
-        {
-            self.slots_by_session.remove(&session);
-        }
-    }
-
     /// The session now at `index` was moved there from another row of the
     /// table: its indexes name its new row. Its binding does not change,
     /// and neither does anything indexed under it.
@@ -2671,7 +2365,7 @@ impl Owner {
     /// Whether the store has said nothing yet of a command that names the
     /// routes: a message, a Will. Or a subscription change has no last answer.
     fn has_pending_route_admissions(&self) -> bool {
-        self.unanswered_admissions > 0
+        self.slots.awaits_first_answer()
             || self.pubsub.retained.any_unanswered()
             || !self.pubsub.changes.is_empty()
             || self.wills.awaits_first_answer()
@@ -2681,13 +2375,11 @@ impl Owner {
     /// published. Its command names the session.
     fn messages_unanswered(&self, session: SessionId) -> bool {
         self.pubsub.retained.any_unanswered_of(session)
-            || self.slots_by_session.get(&session).is_some_and(|slots| {
-                slots.iter().any(|index| {
-                    matches!(
-                        &self.slots[index].state,
-                        SlotState::AdmissionPending(in_flight, _) if !in_flight.store_answered
-                    )
-                })
+            || self.slots.of_session(session).any(|(_, slot)| {
+                matches!(
+                    &slot.state,
+                    SlotState::AdmissionPending(in_flight, _) if !in_flight.store_answered
+                )
             })
     }
 
@@ -2696,251 +2388,6 @@ impl Owner {
     #[must_use]
     pub fn lifecycle_mutates_routes(&self) -> bool {
         self.lifecycle.iter().any(|flight| flight.mutates_routes)
-    }
-
-    /// Where the slot at `index` is listed for the close that ends it:
-    /// in the `acks` of its own session when it is a PUBACK awaited on the
-    /// generation bound to that session, under the generation in
-    /// `slots_by_closing` otherwise. `None` when no close ends it.
-    #[inline]
-    fn closing_place(&self, index: usize) -> Option<ClosingPlace> {
-        let slot = self.slots.get(index)?;
-        let generation = slot.closed_by()?;
-        if slot.ack_pending_on().is_some()
-            && let Some(row) = self.session_of(generation)
-            && self.sessions.as_slice()[row].id == slot.session
-        {
-            return Some(ClosingPlace::Session(row));
-        }
-        Some(ClosingPlace::Listed(generation))
-    }
-
-    /// Enters the slot at `index` where the close that ends it finds it.
-    fn index_closing(&mut self, index: usize) {
-        match self.closing_place(index) {
-            Some(ClosingPlace::Session(row)) => {
-                self.sessions.as_mut_slice()[row].acks.insert(index);
-            }
-            Some(ClosingPlace::Listed(generation)) => {
-                self.slots_by_closing
-                    .get_or_insert_default(generation)
-                    .insert(index);
-            }
-            None => {}
-        }
-    }
-
-    fn unindex_closing(&mut self, index: usize) {
-        match self.closing_place(index) {
-            Some(ClosingPlace::Session(row)) => {
-                self.sessions.as_mut_slice()[row].acks.remove(&index);
-            }
-            Some(ClosingPlace::Listed(generation)) => {
-                if let Some(set) = self.slots_by_closing.get_mut(&generation) {
-                    set.remove(&index);
-                    if set.is_empty() {
-                        self.slots_by_closing.remove(&generation);
-                    }
-                }
-            }
-            None => {}
-        }
-    }
-
-    /// `generation` is now bound to the session at `row`: that session's
-    /// PUBACKs awaited on it leave `slots_by_closing` for its `acks`. Only
-    /// the slots listed under the generation are examined.
-    fn bind_acks(&mut self, row: usize, generation: ConnectionGeneration) {
-        let Some(listed) = self.slots_by_closing.get_mut(&generation) else {
-            return;
-        };
-        self.work
-            .note(crate::work::Work::BindingSlotExamined, listed.len());
-        let id = self.sessions.as_slice()[row].id;
-        let slots = &self.slots;
-        let adopted = listed.take_where(|index| {
-            slots
-                .get(index)
-                .is_some_and(|slot| slot.session == id && slot.ack_pending_on() == Some(generation))
-        });
-        if adopted.is_empty() {
-            return;
-        }
-        if listed.is_empty() {
-            self.slots_by_closing.remove(&generation);
-        }
-        // The adopted ones were counted where they were listed.
-        let adopted_count = adopted.len();
-        let visited = self.sessions.as_mut_slice()[row].acks.merge(adopted);
-        self.work.note(
-            crate::work::Work::BindingSlotExamined,
-            visited - adopted_count,
-        );
-    }
-
-    /// `generation` is no longer bound to the session at `row`: the
-    /// PUBACKs that session awaited on it go to `slots_by_closing`.
-    fn unbind_acks(&mut self, row: usize, generation: ConnectionGeneration) {
-        let acks = core::mem::take(&mut self.sessions.as_mut_slice()[row].acks);
-        if acks.is_empty() {
-            return;
-        }
-        let visited = self
-            .slots_by_closing
-            .get_or_insert_default(generation)
-            .merge(acks);
-        self.work
-            .note(crate::work::Work::BindingSlotExamined, visited);
-    }
-
-    /// The exchanges the close of `connection` ends, in slot order, taken
-    /// from where they are listed: under the generation in
-    /// `slots_by_closing`, and in the `acks` of the session it is bound
-    /// to. No other exchange is examined. `None` when there is none.
-    fn closing_slots(&mut self, connection: ConnectionGeneration) -> Option<SmallIndexSet> {
-        let mut candidates = self.slots_by_closing.remove(&connection);
-        let mut examined = candidates.as_ref().map_or(0, SmallIndexSet::len);
-        if let Some(row) = self.session_of(connection) {
-            let acks = core::mem::take(&mut self.sessions.as_mut_slice()[row].acks);
-            examined += acks.len();
-            match candidates.as_mut() {
-                _ if acks.is_empty() => {}
-                None => candidates = Some(acks),
-                Some(listed) => {
-                    listed.merge(acks);
-                }
-            }
-        }
-        self.work.note(crate::work::Work::ClosedSlot, examined);
-        candidates
-    }
-
-    fn index_slot_state(&mut self, index: usize) {
-        self.index_closing(index);
-        let slot = &self.slots[index];
-        if slot.holds_identifier() {
-            self.slot_by_key
-                .insert((slot.session, slot.packet_id), index);
-        }
-        match &slot.state {
-            SlotState::AckPending { effect, .. } => {
-                self.slot_by_effect.insert(*effect, index);
-            }
-            SlotState::AdmissionPending(f, _) => {
-                let op = f.operation;
-                let dl = f.deadline();
-                self.slot_by_op.insert(op, index);
-                if let Some(dl) = dl {
-                    self.slot_by_deadline.insert(dl, index);
-                }
-                self.unanswered_slots += 1;
-                self.unanswered_admissions += usize::from(!f.store_answered);
-            }
-            SlotState::ReleasePending(f) => {
-                let op = f.operation;
-                let dl = f.deadline();
-                self.slot_by_op.insert(op, index);
-                if let Some(dl) = dl {
-                    self.slot_by_deadline.insert(dl, index);
-                }
-            }
-            SlotState::ReleaseRetry(_) => {
-                self.release_retry_slots.insert(index);
-            }
-            SlotState::ReleaseRequested => {
-                self.release_requested_slots.insert(index);
-            }
-            SlotState::AnswerHeld { .. } => {
-                self.held_answers += 1;
-                self.unanswered_slots += 1;
-            }
-            SlotState::AwaitPubrel => {}
-        }
-    }
-
-    fn unindex_slot_state(&mut self, index: usize) {
-        self.unindex_closing(index);
-        let slot = &self.slots[index];
-        if slot.holds_identifier() {
-            self.slot_by_key.remove(&(slot.session, slot.packet_id));
-        }
-        match &slot.state {
-            SlotState::AckPending { effect, .. } => {
-                let effect = *effect;
-                self.slot_by_effect.remove(&effect);
-            }
-            SlotState::AdmissionPending(f, _) => {
-                let op = f.operation;
-                let dl = f.deadline();
-                self.slot_by_op.remove(&op);
-                if let Some(dl) = dl {
-                    self.slot_by_deadline.remove(&dl);
-                }
-                self.unanswered_slots = self.unanswered_slots.saturating_sub(1);
-                self.unanswered_admissions -= usize::from(!f.store_answered);
-            }
-            SlotState::ReleasePending(f) => {
-                let op = f.operation;
-                let dl = f.deadline();
-                self.slot_by_op.remove(&op);
-                if let Some(dl) = dl {
-                    self.slot_by_deadline.remove(&dl);
-                }
-            }
-            SlotState::ReleaseRetry(_) => {
-                self.release_retry_slots.remove(&index);
-            }
-            SlotState::ReleaseRequested => {
-                self.release_requested_slots.remove(&index);
-            }
-            SlotState::AnswerHeld { .. } => {
-                self.held_answers = self.held_answers.saturating_sub(1);
-                self.unanswered_slots = self.unanswered_slots.saturating_sub(1);
-            }
-            SlotState::AwaitPubrel => {}
-        }
-    }
-
-    fn index_slot(&mut self, index: usize) {
-        let session = self.slots[index].session;
-        self.slots_by_session
-            .get_or_insert_default(session)
-            .insert(index);
-        self.index_slot_state(index);
-    }
-
-    fn unindex_slot(&mut self, index: usize) {
-        let session = self.slots[index].session;
-        if let Some(set) = self.slots_by_session.get_mut(&session) {
-            set.remove(&index);
-        }
-        if self.slots[index].retired {
-            self.retired_slots.remove(&index);
-            self.forget_empty_set(session);
-        }
-        self.unindex_slot_state(index);
-    }
-
-    /// Adds the slot `make` builds, in its place of the table.
-    fn push_slot(&mut self, make: impl FnOnce() -> Slot) -> Result<(), CoreFault> {
-        let index = self
-            .slots
-            .insert_with(make)
-            .map_err(|_| CoreFault::StalePlan)?;
-        self.index_slot(index);
-        Ok(())
-    }
-
-    /// Removes the slot at `index` and returns its admission, the one field
-    /// its callers keep; the rest of the row is dropped in place.
-    fn remove_slot_at(&mut self, index: usize) -> Result<Option<Finished>, CoreFault> {
-        if self.slots.get(index).is_none() {
-            return Err(CoreFault::StalePlan);
-        }
-        self.unindex_slot(index);
-        let admission = self.slots[index].admission.take();
-        self.slots.discard(index);
-        Ok(admission)
     }
 
     /// The exchange the session holds under this Packet Identifier, and
@@ -3022,12 +2469,7 @@ impl Owner {
     pub fn awaits_release(&self, session: SessionId, packet_id: InboundPacketId) -> bool {
         self.slot_of(session, packet_id)
             .and_then(|slot| self.slots.get(slot))
-            .is_some_and(|slot| {
-                matches!(
-                    slot.state,
-                    SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. }
-                )
-            })
+            .is_some_and(Slot::awaits_release)
     }
 
     /// Whether a release of an exchange of `session` is unresolved: its
@@ -3041,16 +2483,7 @@ impl Owner {
     /// (`ended_release_kept_until`).
     #[must_use]
     pub fn releases_unresolved(&self, session: SessionId) -> bool {
-        self.slots_by_session.get(&session).is_some_and(|indices| {
-            indices.iter().any(|index| {
-                matches!(
-                    self.slots[index].state,
-                    SlotState::ReleaseRequested
-                        | SlotState::ReleasePending(_)
-                        | SlotState::ReleaseRetry(_)
-                )
-            })
-        })
+        self.slots.of_session(session).any(|(_, slot)| slot.ends())
     }
 
     /// Whether `token` is the deadline of a release that is kept and whose
@@ -3058,7 +2491,7 @@ impl Owner {
     /// the place of the exchange, and no answer of the store says so.
     #[must_use]
     pub fn ended_release_kept_until(&self, token: DeadlineToken) -> bool {
-        self.slot_by_deadline.get(&token).is_some_and(|&index| {
+        self.slots.by_deadline(token).is_some_and(|index| {
             let slot = &self.slots[index];
             slot.retired
                 && slot.in_flight().is_some_and(|held| {
@@ -3071,7 +2504,7 @@ impl Owner {
     /// submitted (`ExchangePhase::ReleaseRequested`).
     #[must_use]
     pub fn releases_requested(&self) -> usize {
-        self.release_requested_slots.len()
+        self.slots.requested()
     }
 
     /// Whether a requested release needs a wake: one waits and no wake is
@@ -3080,44 +2513,14 @@ impl Owner {
     /// back.
     #[must_use]
     pub fn release_wake_owed(&self) -> bool {
-        !self.release_requested_slots.is_empty() && self.release_continuation.is_none()
-    }
-
-    /// The requested release a wake serves: the first from the slot after
-    /// the last one served, in turn, so that each is served within one round.
-    fn requested_release(&self) -> Option<usize> {
-        self.release_requested_slots
-            .range(self.release_cursor..)
-            .next()
-            .or_else(|| self.release_requested_slots.first())
-            .copied()
-    }
-
-    /// The invariants of requested releases, checked in test builds after
-    /// each transition that records or submits one: the index holds exactly
-    /// the exchanges in `ReleaseRequested`, each one a known QoS 2 exchange
-    /// with no operation in flight (none was issued before its submission).
-    fn requested_releases_consistent(&self) -> bool {
-        self.release_requested_slots.iter().all(|&index| {
-            self.slots.get(index).is_some_and(|slot| {
-                slot.state == SlotState::ReleaseRequested
-                    && slot.qos == Qos::ExactlyOnce
-                    && slot.in_flight().is_none()
-                    && self.slot_by_key.get(&(slot.session, slot.packet_id)) == Some(&index)
-            })
-        }) && self
-            .slots
-            .values()
-            .filter(|slot| slot.state == SlotState::ReleaseRequested)
-            .count()
-            == self.release_requested_slots.len()
+        self.slots.requested() > 0 && self.release_continuation.is_none()
     }
 
     /// Whether any inbound exchange currently has an answer held behind an
     /// earlier unanswered PUBLISH on the same connection.
     #[must_use]
     pub fn has_held_answers(&self) -> bool {
-        self.held_answers != 0
+        self.slots.held_answers() != 0
     }
 
     /// Whether the last applied transition could have unblocked outbound
@@ -4003,45 +3406,7 @@ impl Owner {
     }
 
     fn slot_of(&self, session: SessionId, packet_id: InboundPacketId) -> Option<usize> {
-        self.slot_by_key.get(&(session, packet_id)).copied()
-    }
-
-    /// Whether a PUBLISH, received on `connection`, belongs to the exchange
-    /// `held` that has its Packet Identifier, or is another message (record
-    /// 0001).
-    ///
-    /// On the connection that carried the exchange it belongs to it, and the
-    /// state says what is done. On another one the client may have lost its
-    /// state, and counts its identifiers from the start again. The content tells
-    /// then, not DUP, which does not prove that an earlier copy was received
-    /// (MQTT 5.0, 3.3.1.1): taken for a copy, another message would be
-    /// acknowledged and lost.
-    ///
-    /// - At QoS 2 the same content is a copy: a message must not be delivered
-    ///   twice. The store keeps what tells it, for the runs that follow. An
-    ///   exchange that does not know what its message says takes any other for a
-    ///   copy. Once it ends, there is no copy any more (MQTT-4.3.3-6).
-    /// - At QoS 1 nothing is a copy: a message delivered twice is allowed.
-    fn belongs_to(held: &Slot, connection: ConnectionGeneration, packet: &InboundPacket) -> bool {
-        let InboundPacket::Publish {
-            qos,
-            topic,
-            payload,
-            retain,
-            properties,
-            ..
-        } = packet
-        else {
-            return false;
-        };
-        held.carried_by(connection)
-            || (*qos == Qos::ExactlyOnce
-                && held.qos == *qos
-                && !held.ends()
-                && held.digest.is_none_or(|digest| {
-                    let (topic, payload) = (topic.as_slice(), payload.as_slice());
-                    digest == MessageDigest::new(topic, payload, *retain, properties.as_deref())
-                }))
+        self.slots.find(session, packet_id)
     }
 
     /// What the adapter gives the owner before it tries again a packet that the
@@ -4070,19 +3435,15 @@ impl Owner {
             })
     }
 
-    /// The exchange at QoS 2 that a new message on `connection` can end: it was
-    /// carried by an earlier connection, and waits for a PUBREL that its client
-    /// has forgotten. One that is still being stored is waited for.
+    /// The exchange that a new message on `connection` can end
+    /// (`Exchanges::replaceable`).
     fn replaceable(
         &self,
         connection: ConnectionGeneration,
         packet_id: InboundPacketId,
     ) -> Option<usize> {
         let session = self.sessions.as_slice()[self.session_of(connection)?].id;
-        self.slot_of(session, packet_id).filter(|&slot| {
-            let held = &self.slots[slot];
-            held.state == SlotState::AwaitPubrel && !held.carried_by(connection)
-        })
+        (self.slots).replaceable((session, packet_id), connection)
     }
 
     /// The release of an exchange for the new message that has its Packet
@@ -4196,7 +3557,6 @@ impl Owner {
                 detached: None,
                 will_managed: false,
                 will_delay: None,
-                acks: SmallIndexSet::default(),
             }),
         })
     }
@@ -4313,6 +3673,7 @@ impl Owner {
                 packet_id,
                 topic,
                 payload,
+                properties,
                 ..
             } => {
                 if *retain && !self.lifecycle_enabled {
@@ -4321,12 +3682,19 @@ impl Owner {
                 // A PUBLISH its client may not make is refused before any
                 // admission; a copy of an exchange already open follows
                 // its exchange.
-                let found = packet_id.and_then(|id| self.slot_of(session.id, id));
-                let open =
-                    found.filter(|&slot| Self::belongs_to(&self.slots[slot], connection, packet));
-                if open.is_none()
-                    && let Some(reason) =
-                        self.publish_refusal(session, topic.as_slice(), payload.len())
+                let publish_origin = (connection, ingress_order);
+                let open = packet_id.and_then(|id| {
+                    let says = || {
+                        let (topic, payload) = (topic.as_slice(), payload.as_slice());
+                        MessageDigest::new(topic, payload, *retain, properties.as_deref())
+                    };
+                    (self.slots).on_publish((session.id, id), publish_origin, *qos, says)
+                });
+                if matches!(
+                    open,
+                    None | Some((_, OnPublish::Beside | OnPublish::Blocked))
+                ) && let Some(reason) =
+                    self.publish_refusal(session, topic.as_slice(), payload.len())
                 {
                     return self.plan_refused_publish(
                         index,
@@ -4352,40 +3720,25 @@ impl Owner {
                         draft,
                     );
                 }
-                let Some(packet_id) = *packet_id else {
+                if packet_id.is_none() {
                     return Err(IMPOSSIBLE);
-                };
-                let Some(slot) = open else {
-                    // Another message under the identifier of an exchange at
-                    // QoS 2: the store has one row for both, so the exchange
-                    // ends first (`replaced_by`). One at QoS 1 has no row, and
-                    // ends on its own beside the new one.
-                    if found.is_some_and(|slot| self.slots[slot].qos == Qos::ExactlyOnce) {
-                        return Err(Stop::Need(CapacityNeed {
-                            resource: Resource::ExchangeSlots,
-                            amount: 1,
-                            wake: WakeCondition::ResourceReleased,
-                        }));
-                    }
-                    return self.plan_admission(index, (connection, ingress_order), packet, draft);
-                };
-                let held = &self.slots[slot];
-                if held.qos != *qos {
-                    return protocol_error(draft);
                 }
-                let publish_origin = (connection, ingress_order);
-                match crate::durable_ack::on_duplicate_publish(held.inbound_stage(), packet_id) {
+                match open {
+                    None | Some((_, OnPublish::Beside)) => {
+                        self.plan_admission(index, publish_origin, packet, draft)
+                    }
+                    Some((_, OnPublish::Blocked)) => Err(Stop::Need(CapacityNeed {
+                        resource: Resource::ExchangeSlots,
+                        amount: 1,
+                        wake: WakeCondition::ResourceReleased,
+                    })),
                     // The exchange owns its admission: the replay creates
                     // no command and no acknowledgement (ADR 0001). Its
                     // answer is correlated to this copy, whose receipt
                     // serial it refreshes without a new receive slot, and
                     // keeps the place of its first reception on this
                     // connection: an answer it preceded still waits.
-                    crate::durable_ack::DuplicatePublishDecision::Absorb => {
-                        let place = held
-                            .place_origin
-                            .filter(|(origin, _)| *origin == connection)
-                            .map_or(ingress_order, |(_, order)| order);
+                    Some((slot, OnPublish::Copy { place })) => {
                         let seen = Seen {
                             slot,
                             order: Some(place),
@@ -4397,7 +3750,7 @@ impl Owner {
                             publish_origin,
                         })
                     }
-                    crate::durable_ack::DuplicatePublishDecision::Resend(frame) => {
+                    Some((slot, OnPublish::Again(frame))) => {
                         // The PUBREC sent again waits for the answers of
                         // the publications received before this copy.
                         if self.preceded(session.id, ingress_order, None) {
@@ -4415,79 +3768,47 @@ impl Owner {
                             publish_origin,
                         })
                     }
-                    // After its PUBREL a client may only resend PUBREL.
-                    crate::durable_ack::DuplicatePublishDecision::ProtocolError => {
-                        protocol_error(draft)
-                    }
-                    crate::durable_ack::DuplicatePublishDecision::Impossible => Err(IMPOSSIBLE),
+                    Some((_, OnPublish::ProtocolError)) => protocol_error(draft),
+                    Some((_, OnPublish::Impossible)) => Err(IMPOSSIBLE),
                 }
             }
             InboundPacket::Pubrel { packet_id } => {
-                // On another connection, the exchange of a message that is being
-                // stored is not that of the PUBREL: its client has no PUBREC of
-                // it. The PUBREL ends one that was refused since.
-                let open = self.slot_of(session.id, *packet_id).filter(|&slot| {
-                    let held = &self.slots[slot];
-                    held.carried_by(connection)
-                        || (held.qos == Qos::ExactlyOnce
-                            && !matches!(held.state, SlotState::AdmissionPending(..)))
-                });
-                let Some(slot) = open else {
-                    let frame = OutboundFrame::Pubcomp {
-                        packet_id: *packet_id,
-                        reason: AckReason::PacketIdentifierNotFound,
-                    };
-                    draft.frame(key, frame)?;
-                    return Ok(Change::Nothing);
-                };
-                let held = &self.slots[slot];
-                let origin = Some((connection, ingress_order));
-                if held.qos != Qos::ExactlyOnce {
-                    return protocol_error(draft);
-                }
-                match crate::durable_ack::on_pubrel(held.inbound_stage()) {
-                    // No PUBREC of this exchange was ever made eligible.
-                    crate::durable_ack::PubrelDecision::ProtocolError => protocol_error(draft),
-                    // The held frame repeats a PUBREC the client may hold:
-                    // its PUBREL is served and the repetition never leaves.
-                    // An answer this exchange preceded may leave.
+                let pubrel = (connection, ingress_order);
+                match (self.slots).on_pubrel((session.id, *packet_id), connection) {
+                    None | Some((_, OnPubrel::Unknown)) => {
+                        let frame = OutboundFrame::Pubcomp {
+                            packet_id: *packet_id,
+                            reason: AckReason::PacketIdentifierNotFound,
+                        };
+                        draft.frame(key, frame)?;
+                        Ok(Change::Nothing)
+                    }
+                    Some((_, OnPubrel::ProtocolError)) => protocol_error(draft),
                     // Short of the room for the answer of its `Persist`, of
                     // effect slots or of receipts, the exchange records the
                     // request instead (`ReleaseRequested`,
                     // `Owner::records_release`).
-                    crate::durable_ack::PubrelDecision::Release { clear_held: true } => {
-                        let change = match self.plan_pubrel(slot, origin, draft)? {
+                    Some((slot, OnPubrel::Release { clear_held })) => {
+                        let change = match self.plan_pubrel(slot, Some(pubrel), draft)? {
                             Ok(change) => change,
                             Err(requested) => return Ok(requested),
                         };
-                        let seen = Seen {
-                            slot,
-                            order: None,
-                            serial: None,
-                        };
-                        self.plan_held_release(session.id, Some(seen), draft)?;
+                        // The held frame repeats a PUBREC the client may hold:
+                        // its PUBREL is served and the repetition never leaves.
+                        // An answer this exchange preceded may leave.
+                        if clear_held {
+                            let seen = Seen {
+                                slot,
+                                order: None,
+                                serial: None,
+                            };
+                            self.plan_held_release(session.id, Some(seen), draft)?;
+                        }
                         Ok(change)
                     }
-                    crate::durable_ack::PubrelDecision::Release { clear_held: false } => {
-                        match self.plan_pubrel(slot, origin, draft)? {
-                            Ok(change) | Err(change) => Ok(change),
-                        }
-                    }
-                    // No second release, and no PUBCOMP before the commit:
-                    // it goes to the connection of this copy.
-                    crate::durable_ack::PubrelDecision::AlreadyReleasing => {
-                        if held
-                            .place_origin
-                            .is_some_and(|(asked, _)| asked == connection)
-                        {
-                            return Ok(Change::Nothing);
-                        }
-                        Ok(Change::PubrelAgain {
-                            slot,
-                            pubrel: (connection, ingress_order),
-                        })
-                    }
-                    crate::durable_ack::PubrelDecision::Impossible => Err(IMPOSSIBLE),
+                    Some((slot, OnPubrel::Again)) => Ok(Change::PubrelAgain { slot, pubrel }),
+                    Some((_, OnPubrel::Absorbed)) => Ok(Change::Nothing),
+                    Some((_, OnPubrel::Impossible)) => Err(IMPOSSIBLE),
                 }
             }
         }
@@ -4710,7 +4031,7 @@ impl Owner {
             return never(draft);
         }
         let cost = if given {
-            lines::GIVEN_COST
+            exchange::KEPT
         } else {
             let carried = pubsub::carried_bytes(topic, payload, properties.as_deref());
             Credits::new(PayloadBytes::new(carried), ExchangeSlots::new(1))
@@ -4730,22 +4051,14 @@ impl Owner {
         // exchanges the publication waits for it. When every one awaits a
         // PUBREL a wait would be the client's to end: its connection is
         // closed.
-        if qos == Qos::ExactlyOnce
-            && let Some(held) = self.slots_by_session.get(&source.id)
-        {
+        if qos == Qos::ExactlyOnce {
             let exchanges = || {
-                held.iter()
-                    .map(|index| &self.slots[index])
+                (self.slots.of_session(source.id))
+                    .map(|(_, slot)| slot)
                     .filter(|slot| slot.qos == Qos::ExactlyOnce)
             };
             if exchanges().count() >= self.session_qos2_exchanges {
-                let owed = |slot: &Slot| {
-                    matches!(
-                        slot.state,
-                        SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. }
-                    )
-                };
-                if exchanges().all(owed) {
+                if exchanges().all(Slot::awaits_release) {
                     return never(draft);
                 }
                 return Err(lacking(Resource::ExchangeSlots, 1));
@@ -4754,7 +4067,7 @@ impl Owner {
         // The lease table has one slot per entry of the exchange table and
         // every exchange holds a lease: an account that grants the lease
         // leaves room for the exchange.
-        match self.leases.check(cost) {
+        match self.slots.room_for(cost) {
             Ok(()) => {}
             Err(LeaseRefused::LargerThanAccount(_)) => return never(draft),
             Err(LeaseRefused::TableExhausted) => {
@@ -4921,14 +4234,15 @@ impl Owner {
             );
         }
         Ok(Change::Admit {
-            session: source.id,
-            packet_id,
-            exchange,
-            publication,
-            qos,
-            publish_origin,
-            unmatched: matched == 0,
-            retain: *retain,
+            opening: Opening {
+                packet_id,
+                exchange,
+                publication,
+                qos,
+                publish_origin,
+                unmatched: matched == 0,
+                retain: *retain,
+            },
             cost,
             in_flight,
             inline_claims,
@@ -5162,8 +4476,8 @@ impl Owner {
     /// Whether the command `operation`, of a PUBLISH or of a Will, has no answer
     /// and its deadline has not passed.
     fn is_submitted(&self, operation: OperationId) -> bool {
-        match self.slot_by_op.get(&operation) {
-            Some(&slot) => matches!(
+        match self.slots.by_operation(operation) {
+            Some(slot) => matches!(
                 &self.slots[slot].state,
                 SlotState::AdmissionPending(f, _) if f.phase == CommandPhase::Submitted
             ),
@@ -5274,10 +4588,8 @@ impl Owner {
         if self.release_continuation.is_some() {
             return Ok(None);
         }
-        let fenced = self.receipts.enabled
-            && self.receipts.control_available()
-            && (!self.release_retry_slots.is_empty() || self.has_control_work());
-        if !fenced && self.release_requested_slots.is_empty() {
+        let control = self.receipts.enabled && self.receipts.control_available();
+        if self.slots.release_due(control).is_none() && !(control && self.has_control_work()) {
             return Ok(None);
         }
         let continuation = draw(
@@ -5295,22 +4607,13 @@ impl Owner {
     ) -> Result<Change, Stop> {
         if self.release_continuation == Some(continuation) {
             let control = self.receipts.control_available();
-            if control
-                && let Some((slot, refused)) =
-                    self.release_retry_slots.first().copied().and_then(|slot| {
-                        match &self.slots[slot].state {
-                            SlotState::ReleaseRetry(refused) => Some((slot, (**refused).clone())),
-                            _ => None,
-                        }
-                    })
-            {
-                return self.plan_release(slot, Some(refused), draft);
-            }
             // A requested release is submitted as a PUBREL with room would
             // have been. Refused, this wake waits for what it lacks.
-            if let Some(slot) = self.requested_release() {
-                let change = self.plan_release(slot, None, draft)?;
-                self.plan_held_release(self.slots[slot].session, None, draft)?;
+            if let Some((slot, refused)) = self.slots.release_due(control) {
+                let change = self.plan_release(slot, refused.cloned(), draft)?;
+                if refused.is_none() {
+                    self.plan_held_release(self.slots[slot].session, None, draft)?;
+                }
                 return Ok(change);
             }
             // Another control may have used the available room since the
@@ -5367,53 +4670,15 @@ impl Owner {
         })
     }
 
-    /// The place of an exchange in the order of the connection that is
-    /// current for its session: the ingress order of its PUBLISH, when
-    /// that PUBLISH came on this connection. An exchange read from durable
-    /// data, or whose PUBLISH came on a connection since replaced, has no
-    /// place: it neither waits nor makes another wait (record 0050).
-    fn place(&self, slot: &Slot) -> Option<u64> {
-        order::place(self.connection_of(slot.session)?, slot.place_origin)
-    }
-
-    fn answer_rows(
-        &self,
-        session: SessionId,
-    ) -> Option<(usize, impl Iterator<Item = order::Row> + '_)> {
-        let indices = self.slots_by_session.get(&session)?;
-        Some((
-            indices.len(),
-            indices.iter().map(|index| {
-                let slot = &self.slots[index];
-                (index, slot.unanswered(), slot.place_origin)
-            }),
-        ))
-    }
-
     /// Whether an answer at `order` on the connection of `session` would
-    /// overtake: another exchange of the session whose PUBLISH came
-    /// earlier on that connection has no answer yet, its admission pending
-    /// or its own answer held. `seen` replaces what the state says of the
-    /// one slot the transition being planned changes.
+    /// overtake (`Exchanges::preceded`).
     fn preceded(&self, session: SessionId, order: u64, seen: Option<Seen>) -> bool {
-        order::preceded(
-            self.unanswered_slots,
-            order,
-            seen.map(|s| (s.slot, s.order)),
-            || self.answer_rows(session),
-            || self.connection_of(session),
-        )
+        (self.slots).preceded(session, order, seen, || self.connection_of(session))
     }
 
     /// Whether the answer of `slot` must wait its turn.
     fn must_wait(&self, slot: &Slot) -> bool {
-        order::must_wait(
-            self.unanswered_slots,
-            slot.unanswered(),
-            slot.place_origin,
-            || self.answer_rows(slot.session),
-            || self.connection_of(slot.session),
-        )
+        (self.slots).must_wait(slot, || self.connection_of(slot.session))
     }
 
     /// Makes the oldest held answer of `session` eligible when nothing
@@ -5421,15 +4686,16 @@ impl Owner {
     /// and only while the plan has room for its frame and the box could
     /// ever hold the plan with it. The receipt of the frame, or a later
     /// result of the session, is an input of its own, which releases the
-    /// next (record 0050). The end of a connection ends the answers held for
-    /// it (`finish_closed_ack`), so all of them are for the current one.
+    /// next (record 0050). A session that loses its connection loses the
+    /// answers held for it (`end_answers`): all of them are for the current
+    /// one.
     fn plan_held_release(
         &self,
         session: SessionId,
         seen: Option<Seen>,
         draft: &mut Draft,
     ) -> Result<(), Stop> {
-        if self.held_answers == 0
+        if self.slots.held_answers() == 0
             || draft.released.is_some()
             || draft.effects.count >= MAX_TRANSITION_EFFECTS
             || draft.effects.count.saturating_add(1) > self.usable_effect_slots()
@@ -5439,58 +4705,21 @@ impl Owner {
         let Some(generation) = self.connection_of(session) else {
             return Ok(());
         };
-        let Some(indices) = self.slots_by_session.get(&session) else {
+        let Some(Due {
+            slot,
+            frame,
+            serial,
+        }) = self.slots.next_held(session, seen, generation)
+        else {
             return Ok(());
         };
-        let place = |index: usize, slot: &Slot| match seen {
-            Some(seen) if seen.slot == index => seen.order,
-            _ => self.place(slot),
-        };
-        let oldest = indices
-            .iter()
-            // A slot the transition answers itself holds nothing to release.
-            .filter(|index| !seen.is_some_and(|seen| seen.slot == *index && seen.order.is_none()))
-            .filter_map(|index| {
-                let slot = &self.slots[index];
-                match slot.state {
-                    SlotState::AnswerHeld { frame, .. } => Some((place(index, slot), index, frame)),
-                    _ => None,
-                }
-            })
-            .min_by_key(|(order, index, _)| (*order, *index));
-        let Some((order, index, frame)) = oldest else {
-            return Ok(());
-        };
-        if order.is_some_and(|order| self.preceded(session, order, seen)) {
-            return Ok(());
-        }
         let connection = ConnectionKey {
             session,
             generation,
         };
-        // The frame carries the serial of the latest reception, not the
-        // place of the first.
-        let serial = match seen {
-            Some(Seen {
-                slot,
-                serial: Some(serial),
-                ..
-            }) if slot == index => Some(serial),
-            _ => self.slots[index]
-                .publish_origin
-                .filter(|(origin, _)| *origin == generation)
-                .map(|(_, order)| order),
-        };
         let effect = draft.publish_frame(connection, frame, serial)?;
-        let next = match frame {
-            OutboundFrame::Puback { .. } => Next::Ack { effect, connection },
-            OutboundFrame::Pubrec {
-                reason: AckReason::Success,
-                ..
-            } => Next::AwaitPubrel,
-            _ => Next::End,
-        };
-        draft.released = Some(Released { slot: index, next });
+        let next = Next::after(&frame, Some((effect, connection)));
+        draft.released = Some(Released { slot, next });
         Ok(())
     }
 
@@ -5546,7 +4775,9 @@ impl Owner {
         Ok(Some((effect, connection)))
     }
 
-    fn plan_puback(
+    /// The answer to the message of the exchange at `index`, whose admission is
+    /// `finished`: it leaves, or waits for its turn.
+    fn plan_first_answer(
         &self,
         index: usize,
         finished: Finished,
@@ -5563,18 +4794,23 @@ impl Owner {
                 publish_origin: None,
             });
         }
-        match self.plan_answer_frame(slot, frame, draft)? {
-            Some((effect, connection)) => Ok(Change::AckReady {
+        let sent = self.plan_answer_frame(slot, frame, draft)?;
+        Ok(match Next::after(&frame, sent) {
+            Next::Ack { effect, connection } => Change::AckReady {
                 slot: index,
                 admission: finished,
                 effect,
                 connection,
-            }),
-            None => Ok(Change::End {
+            },
+            Next::AwaitPubrel => Change::Committed {
+                slot: index,
+                admission: finished,
+            },
+            Next::End => Change::End {
                 slot: index,
                 finished,
-            }),
-        }
+            },
+        })
     }
 
     /// Applies the result of a command, then lets the oldest held answer
@@ -5589,7 +4825,7 @@ impl Owner {
     ) -> Result<Change, Stop> {
         // Without a held answer the result plan is the plan: its change is
         // written straight into the place of this one's.
-        if self.held_answers == 0 {
+        if self.slots.held_answers() == 0 {
             return self.plan_result_change(effect, operation, reply, draft);
         }
         let planned = self.plan_result_change(effect, operation, reply, draft);
@@ -5643,7 +4879,7 @@ impl Owner {
         if let Some(change) = self.plan_pubsub_result(effect, operation, reply, draft)? {
             return Ok(change);
         }
-        let waiting = self.slot_by_op.get(&operation).copied();
+        let waiting = self.slots.by_operation(operation);
         let Some(index) = waiting else {
             return self.plan_late_result(effect, operation, reply);
         };
@@ -5679,43 +4915,20 @@ impl Owner {
         let finished =
             |phase, facts| Finished::new(operation, in_flight.answers.clone(), phase, facts);
         match crate::durable_ack::on_store_result(exchange, in_flight.phase, *reply) {
-            crate::durable_ack::ResultDecision::Committed {
-                facts,
-                frame,
-                await_pubrel,
-            } => {
+            crate::durable_ack::ResultDecision::Committed { facts, frame, .. } => {
                 draft.receipt_consumed = Some(operation);
                 // The owner publishes what depends on the commit in this
                 // transition: the command is consumed.
                 let finished = finished(CommandPhase::Consumed, Some(facts));
                 let change = match frame {
-                    None => Change::End {
-                        slot: index,
-                        finished,
-                    },
-                    Some(frame @ OutboundFrame::Puback { .. }) => {
-                        self.plan_puback(index, finished, frame, draft)?
+                    // The answer becomes eligible here and nowhere earlier.
+                    Some(frame) if admission => {
+                        self.plan_first_answer(index, finished, frame, draft)?
                     }
-                    Some(frame) if await_pubrel => {
-                        // PUBREC becomes eligible here and nowhere earlier.
-                        if self.must_wait(slot) {
-                            Change::Hold {
-                                slot: index,
-                                admission: Some(finished),
-                                frame,
-                                resent: false,
-                                publish_origin: None,
-                            }
-                        } else {
+                    frame => {
+                        if let Some(frame) = frame {
                             self.plan_answer(slot, frame, draft)?;
-                            Change::Committed {
-                                slot: index,
-                                admission: finished,
-                            }
                         }
-                    }
-                    Some(frame) => {
-                        self.plan_answer(slot, frame, draft)?;
                         Change::End {
                             slot: index,
                             finished,
@@ -5758,27 +4971,9 @@ impl Owner {
                         slot: index,
                         finished,
                     }),
-                    Some(frame @ OutboundFrame::Puback { .. }) => {
-                        self.plan_puback(index, finished, frame, draft)
-                    }
-                    Some(frame) => {
-                        // Nothing was admitted: the exchange ends and the
-                        // client is told, as the protocol says.
-                        if self.must_wait(slot) {
-                            return Ok(Change::Hold {
-                                slot: index,
-                                admission: Some(finished),
-                                frame,
-                                resent: false,
-                                publish_origin: None,
-                            });
-                        }
-                        self.plan_answer(slot, frame, draft)?;
-                        Ok(Change::End {
-                            slot: index,
-                            finished,
-                        })
-                    }
+                    // Nothing was admitted, and the client is told, as the
+                    // protocol says.
+                    Some(frame) => self.plan_first_answer(index, finished, frame, draft),
                 }
             }
             crate::durable_ack::ResultDecision::Await { phase } => Ok(Change::Await {
@@ -5827,18 +5022,7 @@ impl Owner {
             of_a_delivery = self.pubsub.known(operation);
             known = of_a_delivery.as_ref();
         }
-        let known = known.or_else(|| {
-            self.slots
-                .values()
-                .filter_map(|slot| slot.admission.as_ref())
-                .chain(self.release_retry_slots.iter().filter_map(|&idx| {
-                    match &self.slots[idx].state {
-                        SlotState::ReleaseRetry(finished) => Some(finished.as_ref()),
-                        _ => None,
-                    }
-                }))
-                .find(|finished| finished.operation == operation)
-        });
+        let known = known.or_else(|| self.slots.finished(operation));
         let Some(known) = known else {
             return Ok(Change::Nothing);
         };
@@ -5896,14 +5080,10 @@ impl Owner {
         if let Some(change) = self.plan_pubsub_deadline(token, draft)? {
             return Ok(change);
         }
-        let waiting = self
-            .slot_by_deadline
-            .get(&token)
-            .copied()
-            .and_then(|index| {
-                let held = self.slots[index].in_flight()?;
-                (held.deadline() == Some(token)).then_some((index, held))
-            });
+        let waiting = self.slots.by_deadline(token).and_then(|index| {
+            let held = self.slots[index].in_flight()?;
+            (held.deadline() == Some(token)).then_some((index, held))
+        });
         // A deadline of an operation that is resolved, or that a later
         // deadline replaced, is stale.
         let Some((slot, in_flight)) = waiting else {
@@ -5980,7 +5160,7 @@ impl Owner {
             progress,
             FrameProgress::Written { confirmed, total } if total > 0 && confirmed == total
         );
-        let ended = self.slot_by_effect.get(&effect).copied().and_then(|index| {
+        let ended = self.slots.by_frame(effect).and_then(|index| {
             let slot = &self.slots[index];
             let SlotState::AckPending {
                 effect: held,
@@ -6117,9 +5297,7 @@ impl Owner {
                         && (self.session_by_id.contains_key(&exchange.session)
                             || page.session_ids.contains(&exchange.session))
                         && !held.exchanges.contains(exchange)
-                        && !self
-                            .slot_by_key
-                            .contains_key(&(exchange.session, *packet_id))
+                        && self.slot_of(exchange.session, *packet_id).is_none()
                         && !page.exchange_ids.contains(exchange)
                         && !page.exchange_keys.contains(&(exchange.session, *packet_id))
                         && older
@@ -6184,29 +5362,16 @@ impl Owner {
             }
         }
 
-        // A release that leaves its slot in place is applied first: the
-        // change may remove a slot and move the last one. One that removes
-        // its slot is applied after the change, unless the change removes
-        // a slot of a smaller index: the larger index is removed first, so
-        // that neither removal moves the slot of the other.
-        let after = match (draft.released, &*change) {
-            (
-                Some(Released {
-                    slot,
-                    next: Next::End,
-                }),
-                Change::End { slot: ended, .. },
-            ) => slot < *ended,
-            (
-                Some(Released {
-                    next: Next::End, ..
-                }),
-                _,
-            ) => true,
-            _ => false,
+        let ended = match &*change {
+            Change::End { slot, .. } => Some(*slot),
+            _ => None,
         };
-        if !after && let Some(released) = draft.released {
-            self.apply_release(released)?;
+        let (first, after) = match draft.released {
+            Some(released) if released.first(ended) => (Some(released), None),
+            released => (None, released),
+        };
+        if let Some(released) = first {
+            self.apply_exchange(released.slot, Event::AnswerLeaves(released.next))?;
         }
         let lent = match &*change {
             Change::Pubsub(pubsub::Change::Qos0Direct {
@@ -6239,8 +5404,10 @@ impl Owner {
         };
         // Of the command and of the slot.
         let digest = match &*change {
-            Change::Admit { qos, .. } if *qos == Qos::ExactlyOnce => Self::digest_of(input),
-            Change::Given(given) if given.qos == Qos::ExactlyOnce => Self::digest_of(input),
+            Change::Admit { opening, .. } if opening.qos == Qos::ExactlyOnce => {
+                Self::digest_of(input)
+            }
+            Change::Given(given) if given.opening.qos == Qos::ExactlyOnce => Self::digest_of(input),
             _ => None,
         };
         if let Some((persist, false)) = admitted {
@@ -6332,8 +5499,8 @@ impl Owner {
                 self.kept_answered(operation, publication, keep, committed);
             }
         }
-        if after && let Some(released) = draft.released {
-            self.apply_release(released)?;
+        if let Some(released) = after {
+            self.apply_exchange(released.slot, Event::AnswerLeaves(released.next))?;
         }
         if let Some((operation, committed)) = draft.queue_resolved {
             self.settle_queue(operation, committed);
@@ -6356,9 +5523,9 @@ impl Owner {
             // Closing a generation is terminal for its queued/emitting
             // ACKs, even if the adapter never accepted their Outbox effect.
             // Uncertain admissions are deliberately kept for reconciliation.
-            self.finish_closed_acks(connection)?;
             if let Some(index) = self.session_of(connection) {
                 let session = self.sessions.as_slice()[index].id;
+                self.end_answers(session, connection)?;
                 self.keep_discovery_of(session, connection);
             }
             for (_, _, done) in self.pubsub.close(connection, &*self.work) {
@@ -6444,22 +5611,14 @@ impl Owner {
                 self.set_session_connection(session, None)?;
             }
             Change::Admit {
-                session,
-                packet_id,
-                exchange,
-                publication,
-                qos,
-                publish_origin,
-                unmatched,
-                retain,
+                opening,
                 cost,
                 in_flight,
                 inline_claims,
                 unclaimed,
             } => {
-                self.replaces(session, packet_id);
-                // The plan checked the account and the table.
-                let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
+                let (session, publication) = (opening.exchange.session, opening.publication);
+                self.slots.replaces(session, opening.packet_id)?;
                 let op = in_flight.operation;
                 let Some(Input::Packet {
                     packet: InboundPacket::Publish { topic, .. },
@@ -6470,29 +5629,14 @@ impl Owner {
                 };
                 let topic = topic.clone();
                 // Committed, it ends the older ones of its topic.
-                if retain {
+                if opening.retain {
                     self.pubsub.retained.admitted_behind(&in_flight, &topic);
                 } else {
                     self.pubsub.retained.awaits_later(session, &topic, op);
                 }
-                self.push_slot(|| Slot {
-                    session,
-                    packet_id,
-                    exchange,
-                    publication,
-                    qos,
-                    publish_origin: Some(publish_origin),
-                    place_origin: Some(publish_origin),
-                    unmatched,
-                    retain,
-                    lease,
-                    admission: None,
-                    release_preparations: 0,
-                    state: SlotState::AdmissionPending(in_flight, topic),
-                    retired: false,
-                    digest,
-                    replaced: false,
-                    in_memory: false,
+                // The plan checked the account and the table.
+                self.slots.open(cost, |lease| {
+                    Slot::admitted(opening, (in_flight, topic), digest, lease)
                 })?;
                 let Unclaimed { read, kept } =
                     unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
@@ -6539,36 +5683,23 @@ impl Owner {
             }
             Change::Given(given) => self.apply_given(*given, digest)?,
             Change::EndGiven { slot } => {
-                if self.slots.get(slot).ok_or(STALE)?.state == SlotState::ReleaseRequested {
-                    self.release_cursor = slot.saturating_add(1);
+                let held = self.slots.get(slot).ok_or(STALE)?;
+                if held.state == SlotState::ReleaseRequested {
                     self.release_continuation = None;
                 }
-                self.end_slot(slot)?;
+                self.apply_exchange(slot, Event::EndedInMemory)?;
             }
             Change::Lines => {}
             Change::Committed { slot, admission } => {
-                if !matches!(
-                    self.slots.get(slot).map(|h| &h.state),
-                    Some(SlotState::AdmissionPending(..))
-                ) {
-                    return Err(STALE);
-                }
                 self.store_returned(slot, &admission);
-                self.slots[slot].admission = Some(admission);
-                self.await_pubrel(slot)?;
+                self.apply_exchange(slot, Event::Committed(admission))?;
             }
             Change::Replay {
                 slot,
                 publish_origin,
             } => {
                 // A held answer follows the PUBLISH received last.
-                self.unindex_closing(slot);
-                let held = self.slots.get_mut(slot).ok_or(STALE)?;
-                held.publish_origin = Some(publish_origin);
-                if held.place_origin.map(|(origin, _)| origin) != Some(publish_origin.0) {
-                    held.place_origin = Some(publish_origin);
-                }
-                self.index_closing(slot);
+                self.apply_exchange(slot, Event::PublishAgain(publish_origin))?;
             }
             Change::AckReady {
                 slot,
@@ -6576,21 +5707,13 @@ impl Owner {
                 effect,
                 connection,
             } => {
-                let Some(current) = self.slots.get(slot) else {
-                    return Err(STALE);
-                };
-                if !matches!(current.state, SlotState::AdmissionPending(..))
-                    || current.qos != Qos::AtLeastOnce
-                {
-                    return Err(STALE);
-                }
                 self.store_returned(slot, &admission);
-                self.return_payload(slot)?;
-                self.unindex_slot_state(slot);
-                let held = &mut self.slots[slot];
-                held.admission = Some(admission);
-                held.state = SlotState::AckPending { effect, connection };
-                self.index_slot_state(slot);
+                let event = Event::AckReady {
+                    result: admission,
+                    effect,
+                    connection,
+                };
+                self.apply_exchange(slot, event)?;
             }
             Change::Hold {
                 slot,
@@ -6599,45 +5722,24 @@ impl Owner {
                 resent,
                 publish_origin,
             } => {
-                let Some(current) = self.slots.get(slot) else {
-                    return Err(STALE);
-                };
                 // A first answer is held with the result that produced it;
-                // a PUBREC sent again, for an exchange that awaits PUBREL.
-                let expected = match (resent, &current.state) {
-                    (false, SlotState::AdmissionPending(..)) => admission.is_some(),
-                    (true, SlotState::AwaitPubrel) => admission.is_none(),
-                    _ => false,
+                // a PUBREC sent again, with the PUBLISH that asks for it.
+                let event = match (resent, admission, publish_origin) {
+                    (false, Some(result), None) => {
+                        self.store_returned(slot, &result);
+                        Event::AnswerHeld { result, frame }
+                    }
+                    (true, None, Some(origin)) => Event::RepeatHeld { frame, origin },
+                    _ => return Err(STALE),
                 };
-                if !expected {
-                    return Err(STALE);
-                }
-                if let Some(admission) = &admission {
-                    self.store_returned(slot, admission);
-                    self.return_payload(slot)?;
-                }
-                self.unindex_slot_state(slot);
-                let held = &mut self.slots[slot];
-                if admission.is_some() {
-                    held.admission = admission;
-                }
-                if publish_origin.is_some() {
-                    held.publish_origin = publish_origin;
-                    held.place_origin = publish_origin;
-                }
-                held.state = SlotState::AnswerHeld { frame, resent };
-                self.index_slot_state(slot);
+                self.apply_exchange(slot, event)?;
             }
             Change::End { slot, finished } => {
                 if matches!(input.as_ref(), Some(Input::FrameResult { .. })) {
                     self.last_step_may_unblock_work = false;
                 }
-                let lease = self.slots.get(slot).ok_or(STALE)?.lease;
-                if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
-                    return Err(STALE);
-                }
                 self.store_returned(slot, &finished);
-                let admission = self.remove_slot_at(slot)?;
+                let admission = self.slots.apply(slot, Event::Ended)?;
                 // The operations of the exchange stay visible, the latest
                 // last.
                 if let Some(admission) = admission
@@ -6653,47 +5755,23 @@ impl Owner {
                 resolution,
                 armed,
             } => {
-                if !matches!(
-                    self.slots.get(slot).map(|h| &h.state),
-                    Some(SlotState::AdmissionPending(..) | SlotState::ReleasePending(_))
-                ) {
-                    return Err(STALE);
-                }
-                self.unindex_slot_state(slot);
-                let held = &mut self.slots[slot];
-                let (SlotState::AdmissionPending(in_flight, _)
-                | SlotState::ReleasePending(in_flight)) = &mut held.state
-                else {
-                    return Err(STALE);
+                let event = Event::StillUnknown {
+                    phase,
+                    resolution,
+                    armed,
                 };
-                in_flight.still_unknown(phase, resolution, armed);
-                self.index_slot_state(slot);
+                self.apply_exchange(slot, event)?;
             }
             Change::ReleaseDeferred { slot, refused } => {
-                if self.slots.get(slot).is_none() {
-                    return Err(STALE);
-                }
-                self.unindex_slot_state(slot);
-                self.slots[slot].state = SlotState::ReleaseRetry(alloc::boxed::Box::new(refused));
-                self.index_slot_state(slot);
+                let refused = alloc::boxed::Box::new(refused);
+                self.apply_exchange(slot, Event::ReleaseDeferred(refused))?;
             }
             Change::ReleaseKept {
                 slot,
                 finished,
                 deadline,
             } => {
-                if !matches!(
-                    self.slots.get(slot).map(|h| &h.state),
-                    Some(SlotState::ReleasePending(_))
-                ) {
-                    return Err(STALE);
-                }
-                self.unindex_slot_state(slot);
-                if let SlotState::ReleasePending(in_flight) = &mut self.slots[slot].state {
-                    in_flight.phase = CommandPhase::RejectedCertain;
-                    in_flight.deadline = deadline;
-                }
-                self.index_slot_state(slot);
+                self.apply_exchange(slot, Event::ReleaseKept(deadline))?;
                 self.remember_finished(finished)?;
             }
             Change::ReleaseWake { continuation } => {
@@ -6702,19 +5780,8 @@ impl Owner {
             }
             Change::ReleaseYield => self.release_continuation = None,
             Change::ReleaseRequested { slot, pubrel } => {
-                if !matches!(
-                    self.slots.get(slot).map(|h| &h.state),
-                    Some(SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. })
-                ) {
-                    return Err(STALE);
-                }
-                self.unindex_slot_state(slot);
-                self.slots[slot].state = SlotState::ReleaseRequested;
-                if pubrel.is_some() {
-                    self.slots[slot].place_origin = pubrel;
-                }
-                self.index_slot_state(slot);
-                debug_assert!(self.requested_releases_consistent());
+                self.apply_exchange(slot, Event::ReleaseRequested { pubrel })?;
+                debug_assert!(self.slots.requested_consistent());
             }
             Change::Release {
                 resumed,
@@ -6723,30 +5790,17 @@ impl Owner {
                 refused,
                 pubrel,
             } => {
-                if self.slots.get(slot).is_none() {
-                    return Err(STALE);
-                }
-                if self.slots[slot].state == SlotState::ReleaseRequested {
-                    self.release_cursor = slot.saturating_add(1);
-                }
-                self.unindex_slot_state(slot);
-                let held = &mut self.slots[slot];
-                held.state = SlotState::ReleasePending(in_flight);
-                if pubrel.is_some() {
-                    held.place_origin = pubrel;
-                }
+                self.apply_exchange(slot, Event::ReleaseSubmitted { in_flight, pubrel })?;
                 if resumed {
                     self.release_continuation = None;
                 }
-                held.release_preparations = held.release_preparations.saturating_add(1);
-                self.index_slot_state(slot);
-                debug_assert!(!resumed || self.requested_releases_consistent());
+                debug_assert!(!resumed || self.slots.requested_consistent());
                 if let Some(refused) = refused {
                     self.remember_finished(*refused)?;
                 }
             }
             Change::PubrelAgain { slot, pubrel } => {
-                self.slots.get_mut(slot).ok_or(STALE)?.place_origin = Some(pubrel);
+                self.apply_exchange(slot, Event::PubrelAgain(pubrel))?;
             }
         }
         Ok(())
@@ -6761,7 +5815,9 @@ impl Owner {
         if self.will_waits_for_stored()
             && committed.phase == CommandPhase::Consumed
             && match committed.facts {
-                Some(CompactFacts::PublicationAdmitted { .. }) => self.slots[slot].retain,
+                Some(CompactFacts::PublicationAdmitted { .. }) => {
+                    self.slots.get(slot).is_some_and(|held| held.retain)
+                }
                 Some(CompactFacts::InboundReleased { .. }) => true,
                 _ => false,
             }
@@ -6770,141 +5826,32 @@ impl Owner {
         }
     }
 
-    /// A held answer left: its exchange goes where the answer takes it.
-    fn apply_release(&mut self, released: Released) -> Result<(), CoreFault> {
-        const STALE: CoreFault = CoreFault::StalePlan;
-        let Some(current) = self.slots.get(released.slot) else {
-            return Err(STALE);
-        };
-        if !matches!(current.state, SlotState::AnswerHeld { .. }) {
-            return Err(STALE);
-        }
-        match released.next {
-            Next::Ack { effect, connection } => {
-                self.unindex_slot_state(released.slot);
-                self.slots[released.slot].state = SlotState::AckPending { effect, connection };
-                self.index_slot_state(released.slot);
-            }
-            Next::AwaitPubrel => self.await_pubrel(released.slot)?,
-            Next::End => self.end_slot(released.slot)?,
-        }
-        Ok(())
-    }
-
-    /// The exchange at `index` now awaits the PUBREL of its client.
-    fn await_pubrel(&mut self, index: usize) -> Result<(), CoreFault> {
-        self.return_payload(index)?;
-        self.unindex_slot_state(index);
-        self.slots[index].state = SlotState::AwaitPubrel;
-        self.index_slot_state(index);
-        Ok(())
-    }
-
-    /// The store answered the publication of the exchange at `index`, which is
-    /// no longer in this process. The lease keeps the exchange and returns all
-    /// its bytes, as the lease of an exchange recovered from the store
-    /// holds none (record 0061): the answer may wait for a client that reads
-    /// nothing, and the publications of the others need the room meanwhile.
-    fn return_payload(&mut self, index: usize) -> Result<(), CoreFault> {
-        let kept = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
-        let held = &mut self.slots[index];
-        held.lease = (self.leases)
-            .lighten(held.lease, kept)
-            .ok_or(CoreFault::StalePlan)?;
-        Ok(())
-    }
-
-    /// Ends an exchange that is answered: its lease returns, and the operation
-    /// its result ended, if it had one, stays visible to a late result.
-    fn end_slot(&mut self, index: usize) -> Result<(), CoreFault> {
-        const STALE: CoreFault = CoreFault::StalePlan;
-        let held = self.slots.get(index).ok_or(STALE)?;
-        if held.admission.is_none() && !held.in_memory {
-            return Err(STALE);
-        }
-        if self.leases.release(held.lease) != Ok(ReleaseOutcome::Released) {
-            return Err(STALE);
-        }
-        match self.remove_slot_at(index)? {
+    /// `event` happens to the exchange at `slot`. If it ends, the operation of
+    /// its admission, if it had one, stays visible to a late result.
+    fn apply_exchange(&mut self, slot: usize, event: Event) -> Result<(), CoreFault> {
+        match self.slots.apply(slot, event)? {
             Some(finished) => self.remember_finished(finished),
             None => Ok(()),
         }
     }
 
-    /// Another message takes this Packet Identifier. An exchange at QoS 1 that
-    /// its client has forgotten had it (`belongs_to`): its command goes on, for
-    /// its receivers.
-    fn replaces(&mut self, session: SessionId, packet_id: InboundPacketId) {
-        if let Some(old) = self.slot_by_key.remove(&(session, packet_id)) {
-            debug_assert_eq!(self.slots[old].qos, Qos::AtLeastOnce);
-            self.slots[old].replaced = true;
-        }
-    }
-
-    /// Ends the exchanges the close of `connection` ends, in slot order:
-    /// a held answer goes where it would have taken the exchange, and a
-    /// PUBACK not yet written is dropped. Only the slots listed for the
-    /// generation are examined (`closing_slots`); none is examined, and
-    /// nothing allocated, for a connection that has none.
-    fn finish_closed_acks(&mut self, connection: ConnectionGeneration) -> Result<(), CoreFault> {
-        let Some(candidates) = self.closing_slots(connection) else {
-            return Ok(());
-        };
-        // A bound connection ends the exchanges of its own session only.
-        let session = self
-            .session_of(connection)
-            .map(|index| self.sessions.as_slice()[index].id);
-        for (done, index) in candidates.iter().enumerate() {
-            if let Err(fault) = self.finish_closed_ack(connection, session, index) {
-                // The exchanges not reached stay indexed as they are.
-                for later in candidates.iter().skip(done) {
-                    self.index_closing(later);
-                }
-                return Err(fault);
-            }
+    /// The exchanges that `ending` reaches: the operations of the admissions of
+    /// those that are over stay visible to a late result.
+    fn end_exchanges(&mut self, mut ending: exchange::Ending) -> Result<(), CoreFault> {
+        while let Some(admission) = self.slots.next_ended(&mut ending)? {
+            self.remember_finished(admission)?;
         }
         Ok(())
     }
 
-    fn finish_closed_ack(
+    /// `session` loses `connection`, and with it what waits to be written there.
+    fn end_answers(
         &mut self,
+        session: SessionId,
         connection: ConnectionGeneration,
-        session: Option<SessionId>,
-        index: usize,
     ) -> Result<(), CoreFault> {
-        let Some(held) = self.slots.get(index) else {
-            return Ok(());
-        };
-        if session.is_some_and(|session| held.session != session) {
-            self.index_closing(index);
-            return Ok(());
-        }
-        match held.state {
-            SlotState::AnswerHeld { frame, .. }
-                if held
-                    .publish_origin
-                    .is_some_and(|(origin, _)| origin == connection) =>
-            {
-                if matches!(
-                    frame,
-                    OutboundFrame::Pubrec {
-                        reason: AckReason::Success,
-                        ..
-                    }
-                ) {
-                    self.await_pubrel(index)?;
-                } else {
-                    self.end_slot(index)?;
-                }
-            }
-            SlotState::AckPending {
-                connection: key, ..
-            } if key.generation == connection => {
-                self.end_slot(index)?;
-            }
-            _ => {}
-        }
-        Ok(())
+        let ending = self.slots.close(session, connection, &*self.work);
+        self.end_exchanges(ending)
     }
 
     /// Adds one fact of a page the plan accepted.
@@ -6987,7 +5934,6 @@ impl Owner {
                     detached: detached.map(alloc::boxed::Box::new),
                     will_managed: false,
                     will_delay: None,
-                    acks: SmallIndexSet::default(),
                 };
                 self.push_session(session)?;
             }
@@ -7005,33 +5951,8 @@ impl Owner {
                 phase: _,
                 digest,
             } => {
-                // One lease per durable row, in the slot of its rank. The
-                // payload of the exchange never entered this process.
-                let lease = LeaseKey {
-                    account: self.leases.account().id(),
-                    slot: u32::try_from(self.slots.len()).map_err(|_| STALE)?,
-                    generation: LeaseGeneration::new(0),
-                };
-                let cost = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
-                self.leases.restore(lease, cost).map_err(|_| STALE)?;
-                self.push_slot(|| Slot {
-                    session: exchange.session,
-                    packet_id: *packet_id,
-                    exchange: *exchange,
-                    publication: *publication,
-                    qos: Qos::ExactlyOnce,
-                    publish_origin: None,
-                    place_origin: None,
-                    unmatched: false,
-                    retain: false,
-                    lease,
-                    admission: None,
-                    release_preparations: 0,
-                    state: SlotState::AwaitPubrel,
-                    retired: false,
-                    digest: Some(*digest),
-                    replaced: false,
-                    in_memory: false,
+                self.slots.recover(|lease| {
+                    Slot::recovered(*exchange, *packet_id, *publication, *digest, lease)
                 })?;
             }
             // What an older epoch established about its operations
@@ -7055,6 +5976,8 @@ mod copied_identifiers;
 mod grant_pins;
 #[cfg(test)]
 mod held_repeat;
+#[cfg(test)]
+mod lost_bindings;
 #[cfg(test)]
 mod ready_work;
 #[cfg(test)]

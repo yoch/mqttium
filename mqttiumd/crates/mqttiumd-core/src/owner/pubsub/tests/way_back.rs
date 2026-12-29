@@ -826,7 +826,7 @@ fn long_messages(window: u16, length: usize) -> (World, u64) {
     limits.max_payload_bytes = PayloadBytes::new(length as u64);
     let publishers = Credits::new(PayloadBytes::new(1 << 20), ExchangeSlots::new(64));
     let account = AccountId::new(1);
-    world.owner.leases = LeaseTable::new(account, publishers, nonzero(64)).unwrap();
+    world.owner.slots.leases = LeaseTable::new(account, publishers, nonzero(64)).unwrap();
     let one = carried_bytes(&bytes(b"t/order"), &world.payload(1), None);
     (world, one)
 }

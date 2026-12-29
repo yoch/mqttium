@@ -61,6 +61,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-exchange-in"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-core",
+]
+
+[[package]]
 name = "mqttiumd-proof-flat-map"
 version = "0.0.0"
 dependencies = [

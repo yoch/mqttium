@@ -8,11 +8,8 @@
 /// A unit of work an observer is told about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Work {
-    /// A slot examined because a connection closed.
+    /// A slot examined because its session lost its connection.
     ClosedSlot,
-    /// A slot examined because a connection was bound to its session or
-    /// unbound from it.
-    BindingSlotExamined,
     /// A route read to be removed.
     RouteInspected,
     /// A route moved to the place of a removed one.

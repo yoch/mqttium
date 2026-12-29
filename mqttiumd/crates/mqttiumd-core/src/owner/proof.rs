@@ -40,4 +40,5 @@ impl Probe {
     }
 }
 
+pub use super::exchange::proof as exchange;
 pub use super::receipts::{collection, prefix};

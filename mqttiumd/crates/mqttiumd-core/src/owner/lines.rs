@@ -259,13 +259,7 @@ pub(super) struct Step {
 /// A PUBLISH whose exchange stays in this process.
 #[derive(Debug)]
 pub(super) struct Given {
-    session: SessionId,
-    packet_id: InboundPacketId,
-    exchange: ExchangeId,
-    publication: PublicationId,
-    pub(super) qos: Qos,
-    publish_origin: (ConnectionGeneration, u64),
-    unmatched: bool,
+    pub(super) opening: Opening,
     /// Its answer left in this step, or waits for its turn.
     state: SlotState,
     /// Those who get it at QoS 0, or its place in a queue for all.
@@ -743,14 +737,7 @@ impl Owner {
             }
         } else {
             let effect = draft.publish_frame(publisher, frame, Some(ingress_order))?;
-            if *qos == Qos::AtLeastOnce {
-                SlotState::AckPending {
-                    effect,
-                    connection: publisher,
-                }
-            } else {
-                SlotState::AwaitPubrel
-            }
+            (Next::after(&frame, Some((effect, publisher))).state()).ok_or(IMPOSSIBLE)?
         };
         let message = LiveMessage {
             access_revision: self.access_revision(),
@@ -780,13 +767,15 @@ impl Owner {
             self.plan_live(message, connected.into_iter(), count, draft)?
         };
         Ok(Change::Given(alloc::boxed::Box::new(Given {
-            session: source.id,
-            packet_id,
-            exchange,
-            publication,
-            qos: *qos,
-            publish_origin,
-            unmatched,
+            opening: Opening {
+                packet_id,
+                exchange,
+                publication,
+                qos: *qos,
+                publish_origin,
+                unmatched,
+                retain: false,
+            },
             state,
             live,
             bytes,
@@ -798,27 +787,11 @@ impl Owner {
         given: Given,
         digest: Option<MessageDigest>,
     ) -> Result<(), CoreFault> {
-        let (session, packet_id) = (given.session, given.packet_id);
-        self.replaces(session, packet_id);
-        let lease = (self.leases.reserve(GIVEN_COST)).map_err(|_| CoreFault::StalePlan)?;
-        self.push_slot(|| Slot {
-            session,
-            packet_id,
-            exchange: given.exchange,
-            publication: given.publication,
-            qos: given.qos,
-            publish_origin: Some(given.publish_origin),
-            place_origin: Some(given.publish_origin),
-            unmatched: given.unmatched,
-            retain: false,
-            lease,
-            admission: None,
-            release_preparations: 0,
-            state: given.state,
-            retired: false,
-            digest,
-            replaced: false,
-            in_memory: true,
+        let opening = given.opening;
+        self.slots
+            .replaces(opening.exchange.session, opening.packet_id)?;
+        self.slots.open(exchange::KEPT, |lease| {
+            Slot::given(opening, given.state, digest, lease)
         })?;
         self.lines.enters(given.bytes);
         self.apply_live(given.live)?;
@@ -942,10 +915,6 @@ impl Owner {
         None
     }
 }
-
-/// What an exchange that stays in this process takes of the account of the
-/// owner: the content of its message counts with its receivers.
-pub(super) const GIVEN_COST: Credits = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
 
 /// The commit before `revision`.
 fn before(revision: Revision) -> Revision {

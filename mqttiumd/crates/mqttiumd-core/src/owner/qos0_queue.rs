@@ -535,7 +535,7 @@ pub(super) struct Step {
 impl Owner {
     /// The room of the messages being accepted that no exchange holds.
     fn accepting_room(&self) -> u64 {
-        let account = self.leases.account();
+        let account = self.slots.account();
         (account.limit().bytes.get()).saturating_sub(account.used().bytes.get())
     }
 
@@ -650,11 +650,8 @@ impl Owner {
         session: SessionId,
         topic: &SharedBytes,
     ) -> Vec<OperationId> {
-        let Some(slots) = self.slots_by_session.get(&session) else {
-            return Vec::new();
-        };
-        let mut ahead: Vec<_> = (slots.iter())
-            .filter_map(|index| match &self.slots[index].state {
+        let mut ahead: Vec<_> = (self.slots.of_session(session))
+            .filter_map(|(_, slot)| match &slot.state {
                 SlotState::AdmissionPending(command, on) if on == topic => Some(command.operation),
                 _ => None,
             })

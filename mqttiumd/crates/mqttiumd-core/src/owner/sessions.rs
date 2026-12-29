@@ -1080,16 +1080,16 @@ impl Owner {
                 .iter()
                 .filter(|(_, slot)| slot.retired)
                 .map(|(index, _)| index)
-                .eq(self.retired_slots.iter().copied()),
+                .eq(self.slots.retired()),
             "the index of retired exchanges drifted from its rows"
         );
         SessionStatus {
             sessions: self.sessions.len(),
             bindings: self.session_by_conn.len(),
             retired_flights: self
-                .retired_slots
-                .iter()
-                .filter(|&&index| self.slots[index].in_flight().is_some())
+                .slots
+                .retired()
+                .filter(|&index| self.slots[index].in_flight().is_some())
                 .count()
                 + self.pubsub.retired_flights()
                 + self.retired_replay_pages(),
@@ -2322,7 +2322,6 @@ impl Owner {
                                 } => Some(will.properties.delay),
                                 _ => None,
                             },
-                            acks: Default::default(),
                         };
                         let bound = value.connection.is_some();
                         if let Some(&index) = self.session_by_id.get(&session) {
@@ -2448,30 +2447,7 @@ impl Owner {
             let _ = self.remove_session_at(index)?;
         }
         self.remove_routes_of(session);
-        let mut slot_indices: alloc::vec::Vec<usize> = self
-            .slots_by_session
-            .get(&session)
-            .map(|set| set.iter().collect())
-            .unwrap_or_default();
-        // The index is unordered; slots are freed in index order, which
-        // decides the slots later exchanges take and the order of the
-        // finished ring (review D1).
-        slot_indices.sort_unstable();
-        for index in slot_indices {
-            if self.slots[index].in_flight().is_some() {
-                self.slots[index].retired = true;
-                self.retired_slots.insert(index);
-                continue;
-            }
-            let lease = self.slots[index].lease;
-            if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
-                return Err(CoreFault::StalePlan);
-            }
-            if let Some(done) = self.remove_slot_at(index)? {
-                self.remember_finished(done)?;
-            }
-        }
-        self.forget_empty_set(session);
+        self.end_exchanges(self.slots.retire(session))?;
         for (_, _, done) in self.pubsub.retire_session(session) {
             self.remember_finished(done)?;
         }
