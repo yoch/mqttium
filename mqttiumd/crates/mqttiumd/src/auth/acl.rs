@@ -421,21 +421,6 @@ pub fn shared_access_file<'a>(
     Ok(first)
 }
 
-/// The broker's one access policy from the `acl_file` of each listener's
-/// security scope ([`shared_access_file`]): no policy when no scope names
-/// one.
-///
-/// # Errors
-/// As [`shared_access_file`], or a file [`load`] refuses.
-pub fn broker_policy(
-    scopes: &[(&str, Option<&std::path::Path>)],
-) -> Result<Option<SharedAccess>, String> {
-    match shared_access_file(scopes)? {
-        None => Ok(None),
-        Some(path) => Ok(Some(std::sync::Arc::new(AclPolicy::new(load(path)?)))),
-    }
-}
-
 /// The access file of `listeners`: [`shared_access_file`] over their
 /// scopes, each named by its address.
 ///
@@ -456,19 +441,17 @@ pub fn listeners_access_file(
     shared_access_file(&scopes)
 }
 
-/// The access policy of the `listeners` of a configuration: the policy of
-/// [`listeners_access_file`]. The start-up and a reload both build the
-/// policy with it.
+/// The access rules of the `listeners` of a configuration, read from
+/// [`listeners_access_file`]: at the start and at each reload.
 ///
 /// # Errors
 /// As [`listeners_access_file`], or a file [`load`] refuses.
 pub fn policy_of(
     listeners: &[crate::security::ParsedListener],
-) -> Result<Option<SharedAccess>, String> {
-    match listeners_access_file(listeners)? {
-        None => Ok(None),
-        Some(path) => Ok(Some(std::sync::Arc::new(AclPolicy::new(load(path)?)))),
-    }
+) -> Result<Option<std::sync::Arc<AclPolicy>>, String> {
+    listeners_access_file(listeners)?
+        .map(|path| Ok(std::sync::Arc::new(AclPolicy::new(load(path)?))))
+        .transpose()
 }
 
 /// The policy the writer installs in its store, whose retained replay asks

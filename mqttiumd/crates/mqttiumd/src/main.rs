@@ -330,7 +330,7 @@ fn load_configuration(path: &Path) -> Result<Loaded, String> {
         return Err(format!("configuration refused: {}", details.join("; ")));
     };
     let access = mqttiumd::auth::acl::policy_of(&parsed.listeners)?;
-    Ok((parsed, access))
+    Ok((parsed, access.map(|rules| rules as _)))
 }
 
 /// The configuration from the command line `raw` over the file's
@@ -639,12 +639,8 @@ fn from_arguments(
     };
     // An existing store is opened only to be kept: the volatile store
     // without snapshots would read it and never save a change.
-    if require_existing_db
-        && storage_mode
-            == (StorageMode::Volatile {
-                snapshot_interval: None,
-            })
-    {
+    let needs_db = storage_mode.on_disk();
+    if require_existing_db && !needs_db {
         return Err(
             "an existing store (--existing-db, mqttiumd_existing_db) needs a store that saves it: the durable or log store, or the volatile store with snapshots (--snapshot-interval)"
                 .to_owned(),
@@ -658,14 +654,6 @@ fn from_arguments(
     {
         return Err("test control must be an existing directory".to_owned());
     }
-    let needs_db = matches!(
-        storage_mode,
-        StorageMode::Durable
-            | StorageMode::Log
-            | StorageMode::Volatile {
-                snapshot_interval: Some(_),
-            }
-    ) || require_existing_db;
     let db = if needs_db {
         db.ok_or_else(|| "--db or --existing-db is required".to_owned())?
     } else {

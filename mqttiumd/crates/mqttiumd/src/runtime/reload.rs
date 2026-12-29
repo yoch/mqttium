@@ -46,7 +46,7 @@ use mqttiumd_store_api::{PolicyPurgePage, PurgeScope, ReadError, ReadPhase};
 use serde_json::json;
 
 use super::{Failure, Request, Runtime, event_failure};
-use crate::auth::acl::{AclPolicy, AclRules};
+use crate::auth::acl::{AclPolicy, AclRules, policy_of};
 use crate::auth::gate::{ListenerAuth, ScopedPolicy};
 use crate::config::ParsedConfig;
 use crate::security::{ListenerTransport, WebSocket};
@@ -511,9 +511,8 @@ impl Runtime<'_> {
         // rules it was given. The scopes: those the run admits with (a
         // broker started from its command line has the native one).
         let rules = match &self.reload.source {
-            Some(source) => {
-                rules_of(&source.loaded).map_err(|_| Failure::plain("acl_file_unreadable"))?
-            }
+            Some(source) => policy_of(&source.loaded.listeners)
+                .map_err(|_| Failure::plain("acl_file_unreadable"))?,
             None => None,
         };
         let given = match (&rules, &self.reload.source) {
@@ -1165,7 +1164,7 @@ impl FileToRead {
         completed(&mut parsed, &self.ports);
         let parsed = for_running(&self.running, &self.runs, parsed).map_err(one)?;
         Ok(Box::new(Accepted {
-            rules: rules_of(&parsed).map_err(one)?,
+            rules: policy_of(&parsed.listeners).map_err(one)?,
             restart: restart_required(&self.running, &parsed),
             parsed,
         }))
@@ -1187,24 +1186,6 @@ impl Runtime<'_> {
             runs: self.auth.scopes().to_vec(),
         })
     }
-}
-
-/// The access rules of a configuration's `acl_file`, read once: every
-/// listener names the same file or none (`acl::policy_of` refuses the
-/// rest, and its message is the one given).
-fn rules_of(parsed: &ParsedConfig) -> Result<Option<Arc<AclPolicy>>, String> {
-    let mut files = parsed
-        .listeners
-        .iter()
-        .map(|l| l.security.acl_file.as_deref());
-    let first = files.next().flatten();
-    if files.any(|file| file != first) {
-        crate::auth::acl::policy_of(&parsed.listeners)?;
-        return Err("acl_file differs across listeners".to_owned());
-    }
-    first
-        .map(|path| crate::auth::acl::load(path).map(|rules| Arc::new(AclPolicy::new(rules))))
-        .transpose()
 }
 
 /// The snapshot the coordinator holds for `rules` and `scopes`, and the

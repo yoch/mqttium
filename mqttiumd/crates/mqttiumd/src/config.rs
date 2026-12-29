@@ -138,7 +138,7 @@ impl ConfigReport {
     }
 }
 
-/// Validated configuration, ready to be run (`runtime::Config::of`).
+/// Validated configuration, ready to be run.
 #[derive(Clone)]
 pub struct ParsedConfig {
     pub db: Option<PathBuf>,
@@ -205,19 +205,11 @@ pub const MAX_AUTO_ID_PREFIX: usize = 64;
 impl ParsedConfig {
     /// Disk storage or snapshotting needs a database path.
     pub(crate) fn needs_db(&self) -> bool {
-        matches!(
-            self.storage_mode,
-            StorageMode::Durable
-                | StorageMode::Log
-                | StorageMode::Volatile {
-                    snapshot_interval: Some(_),
-                }
-        ) || self.require_existing_db
+        self.storage_mode.on_disk() || self.require_existing_db
     }
 
     /// The options a launch must still be given, because this file names
-    /// neither the path they give. The same conditions as
-    /// `runtime::Config::of`, which refuses without them.
+    /// neither the path they give. The start refuses without them.
     #[must_use]
     pub fn launch_requires(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
@@ -3454,8 +3446,7 @@ fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{Config, Limits};
-    use crate::writer::Hooks;
+    use crate::runtime::Limits;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3655,13 +3646,6 @@ log_dest file ./events.jsonl
         let parsed = parsed.unwrap();
         assert_eq!(
             parsed.storage_mode,
-            StorageMode::Volatile {
-                snapshot_interval: None
-            }
-        );
-        let runtime_cfg = Config::of(parsed, Hooks::default()).unwrap();
-        assert_eq!(
-            runtime_cfg.storage_mode,
             StorageMode::Volatile {
                 snapshot_interval: None
             }
@@ -4342,8 +4326,6 @@ log_dest file ./events.jsonl
         let parsed = parsed.unwrap();
         assert_eq!(parsed.journal_file(), None);
         assert!(parsed.sinks.is_empty());
-        let config = Config::of(parsed, Hooks::default()).unwrap();
-        assert_eq!(config.events, None);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -612,14 +612,7 @@ impl Config {
     /// Whether this run writes a store on the disk.
     #[must_use]
     pub fn stores_on_disk(&self) -> bool {
-        matches!(
-            self.storage_mode,
-            crate::stored_memory::StorageMode::Durable
-                | crate::stored_memory::StorageMode::Log
-                | crate::stored_memory::StorageMode::Volatile {
-                    snapshot_interval: Some(_),
-                }
-        ) || self.require_existing_db
+        self.storage_mode.on_disk()
     }
 }
 

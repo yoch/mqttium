@@ -900,11 +900,10 @@ fn the_writer_policy_honours_check_retain_source() {
 #[test]
 fn one_policy_for_the_broker_or_a_named_refusal() {
     use std::path::Path;
-    assert!(broker_policy(&[]).unwrap().is_none());
-    assert!(
-        broker_policy(&[("1883", None), ("8883", None)])
-            .unwrap()
-            .is_none()
+    assert_eq!(shared_access_file(&[]), Ok(None));
+    assert_eq!(
+        shared_access_file(&[("1883", None), ("8883", None)]),
+        Ok(None)
     );
     let a = Path::new("a.acl");
     let b = Path::new("b.acl");
@@ -922,14 +921,16 @@ fn one_policy_for_the_broker_or_a_named_refusal() {
             "listener 1883 has no acl_file and listener 8883 has acl_file a.acl",
         ),
     ] {
-        let error = broker_policy(&scopes).err().expect("refused");
+        let error = shared_access_file(&scopes).expect_err("refused");
         assert!(error.starts_with(says), "{error}");
         assert!(error.contains("the same acl_file"), "{error}");
     }
     let missing = Path::new("/nonexistent/acl/file");
-    let error = broker_policy(&[("1883", Some(missing)), ("8883", Some(missing))])
-        .err()
-        .expect("refused");
+    assert_eq!(
+        shared_access_file(&[("1883", Some(missing)), ("8883", Some(missing))]),
+        Ok(Some(missing))
+    );
+    let error = load(missing).err().expect("refused");
     assert!(
         error.starts_with("acl_file /nonexistent/acl/file: "),
         "{error}"

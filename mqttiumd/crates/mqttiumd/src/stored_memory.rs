@@ -42,6 +42,17 @@ impl StorageMode {
         }
     }
 
+    /// Whether a run in this mode writes a store on the disk.
+    #[must_use]
+    pub const fn on_disk(self) -> bool {
+        !matches!(
+            self,
+            Self::Volatile {
+                snapshot_interval: None
+            }
+        )
+    }
+
     #[must_use]
     pub const fn durability_guarantee(self) -> &'static str {
         match self {

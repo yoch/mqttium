@@ -720,41 +720,6 @@ pub struct Config {
     /// the default tells nobody.
     pub service_manager: crate::service_manager::ServiceManager,
 }
-impl Config {
-    /// The run of a configuration file, requiring `--db` when disk
-    /// storage or snapshotting is active.
-    pub fn of(parsed: crate::config::ParsedConfig, hooks: Hooks) -> Result<Self, String> {
-        let access = crate::auth::acl::policy_of(&parsed.listeners)?;
-        let events = parsed.journal_file();
-        let capacities = parsed.settings.capacities.capacities();
-        let limits = Limits::of(parsed.connections, &capacities);
-        let needs_db = parsed.needs_db();
-        let db = if needs_db {
-            parsed.db.ok_or_else(|| {
-                "database path missing (set persistence_location/mqttiumd_db or --db)".to_owned()
-            })?
-        } else {
-            parsed.db.unwrap_or_default()
-        };
-        Ok(Self {
-            db,
-            require_existing_db: parsed.require_existing_db,
-            storage_mode: parsed.storage_mode,
-            listeners: parsed.listeners,
-            user: parsed.user,
-            events,
-            sinks: parsed.sinks,
-            event_level: parsed.event_level,
-            limits,
-            hooks,
-            settings: parsed.settings,
-            auth: parsed.auth,
-            access,
-            reload: None,
-            service_manager: crate::service_manager::ServiceManager::default(),
-        })
-    }
-}
 /// The shortest time between two `session_queue_dropped` records of one
 /// session.
 pub(crate) const QUEUE_DROPPED_INTERVAL: Duration = Duration::from_secs(10);
