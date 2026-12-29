@@ -56,7 +56,7 @@ fn served_until(
 fn with_direct_runtime(test: impl FnOnce(&mut Runtime<'_>, &Path)) {
     with_settling_store_in(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Volatile {
+        crate::stored_memory::StorageMode::Volatile {
             snapshot_interval: None,
         },
         128,

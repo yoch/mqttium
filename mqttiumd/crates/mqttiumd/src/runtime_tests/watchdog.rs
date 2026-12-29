@@ -62,7 +62,7 @@ fn a_long_image_says_that_the_broker_is_alive() {
         Arc::default(),
         None,
         false,
-        crate::writer::StorageMode::Volatile {
+        crate::stored_memory::StorageMode::Volatile {
             snapshot_interval: Some(interval),
         },
         crate::writer::limits(crate::writer::STORED_BYTES).into(),

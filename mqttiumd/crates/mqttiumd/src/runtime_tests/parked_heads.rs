@@ -730,7 +730,7 @@ fn a_packet_refused_for_result_slots_while_the_registration_is_outstanding_asks_
  {
     with_settling_store(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         |runtime, _| {
             // The registration is the store's first operation: the
             // connection has no session yet, and its packet, queued as the
@@ -783,7 +783,7 @@ fn a_packet_refused_for_result_slots_while_the_registration_is_outstanding_asks_
 fn a_control_input_refused_while_its_collection_is_outstanding_lets_the_coordinator_wait() {
     with_settling_store(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         |runtime, _| {
             quiesce(runtime);
             hold_registration(runtime);
@@ -1061,7 +1061,7 @@ fn deferred_for_an_effect_slot(
 fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
     with_settling_store(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         |runtime, _| {
             let _uncapped = super::peer_deadlines::Uncapped::on();
             runtime.queue(Input::MaintainReceipts).unwrap();
@@ -1138,7 +1138,7 @@ fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
 fn a_deferred_head_runs_on_its_release_under_another_connections_receipt_pressure() {
     with_settling_store(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         |runtime, _| {
             let _uncapped = super::peer_deadlines::Uncapped::on();
             runtime.queue(Input::MaintainReceipts).unwrap();

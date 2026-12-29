@@ -890,7 +890,7 @@ impl EffectSink for Sink<'_, '_> {
                 let (window, packet) = (settings.window(), settings.announced_packet_bytes());
                 let aliases = peer.aliases.maximum();
                 let defaults = (
-                    crate::settings::DEFAULT_INFLIGHT,
+                    crate::capacities::DEFAULT_INFLIGHT,
                     codec::ANNOUNCED_PACKET_BYTES,
                     crate::topic_aliases::DEFAULT,
                 );

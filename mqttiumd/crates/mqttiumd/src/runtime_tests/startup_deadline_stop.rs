@@ -30,7 +30,7 @@ fn stepped(
     path: &Path,
     events: &Events,
     cancel: &Arc<AtomicBool>,
-    mode: crate::writer::StorageMode,
+    mode: crate::stored_memory::StorageMode,
 ) -> (Writer, crate::writer::WriterStart) {
     // A start-up here may reopen the store a writer just closed
     // (`crate::child_spawns`).
@@ -67,7 +67,7 @@ fn drive(mut writer_loop: crate::writer::WriterLoop, exit: &crate::writer::Stepp
 }
 
 fn start_up_past_its_bound_with_a_stop_past_its_budget(
-    mode: crate::writer::StorageMode,
+    mode: crate::stored_memory::StorageMode,
     held: Held,
 ) {
     let directory = Directory::new();
@@ -165,7 +165,7 @@ fn start_up_past_its_bound_with_a_stop_past_its_budget(
     );
     let on_disk = !matches!(
         mode,
-        crate::writer::StorageMode::Volatile {
+        crate::stored_memory::StorageMode::Volatile {
             snapshot_interval: None
         }
     );
@@ -195,7 +195,7 @@ fn start_up_past_its_bound_with_a_stop_past_its_budget(
 fn a_durable_start_up_past_its_bound_reports_it_although_the_stop_overruns() {
     for held in [Held::BeforeOpen, Held::AfterOpen] {
         start_up_past_its_bound_with_a_stop_past_its_budget(
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
             held,
         );
     }
@@ -204,7 +204,10 @@ fn a_durable_start_up_past_its_bound_reports_it_although_the_stop_overruns() {
 #[test]
 fn a_log_start_up_past_its_bound_reports_it_although_the_stop_overruns() {
     for held in [Held::BeforeOpen, Held::AfterOpen] {
-        start_up_past_its_bound_with_a_stop_past_its_budget(crate::writer::StorageMode::Log, held);
+        start_up_past_its_bound_with_a_stop_past_its_budget(
+            crate::stored_memory::StorageMode::Log,
+            held,
+        );
     }
 }
 
@@ -212,7 +215,7 @@ fn a_log_start_up_past_its_bound_reports_it_although_the_stop_overruns() {
 fn a_volatile_start_up_past_its_bound_reports_it_although_the_stop_overruns() {
     for held in [Held::BeforeOpen, Held::AfterOpen] {
         start_up_past_its_bound_with_a_stop_past_its_budget(
-            crate::writer::StorageMode::Volatile {
+            crate::stored_memory::StorageMode::Volatile {
                 snapshot_interval: None,
             },
             held,

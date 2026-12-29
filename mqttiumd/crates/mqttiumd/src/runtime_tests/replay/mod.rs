@@ -483,9 +483,9 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         .unwrap_or_default()
         .to_owned();
     let storage = if header.split_whitespace().any(|field| field == "store=log") {
-        crate::writer::StorageMode::Log
+        crate::stored_memory::StorageMode::Log
     } else {
-        crate::writer::StorageMode::Durable
+        crate::stored_memory::StorageMode::Durable
     };
     // A child another test spawned while the last run on `dir` had its
     // journal and store open holds their locks until its `exec` closes

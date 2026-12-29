@@ -7,7 +7,8 @@
 use std::path::Path;
 
 use mqttiumd::runtime::{Config, Limits, run};
-use mqttiumd::writer::{Hooks, StorageMode};
+use mqttiumd::stored_memory::StorageMode;
+use mqttiumd::writer::Hooks;
 
 fn config(dir: &Path, name: &str, storage_mode: StorageMode) -> Config {
     Config {

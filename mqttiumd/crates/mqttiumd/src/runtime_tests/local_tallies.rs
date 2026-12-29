@@ -21,7 +21,7 @@ fn a_coordinator_count_unwritten_when_the_run_stops_reaches_the_last_counters_re
         cancel.clone(),
         None,
         false,
-        crate::writer::StorageMode::Log,
+        crate::stored_memory::StorageMode::Log,
     )
     .unwrap();
     let (result, counted) = thread::scope(|scope| {

@@ -279,7 +279,7 @@ def closed_lists() -> dict[str, tuple[set[str], set[str], set[str]]]:
     document = schema()
     ready = document["$defs"]["ready_details"]["properties"]
     store = source(ROOT / "crates/mqttiumd-store-api/src/lib.rs")
-    writer = source(RUNTIME / "writer.rs")
+    stored_memory = source(RUNTIME / "stored_memory.rs")
     start = source(RUNTIME / "runtime/start.rs")
     will = {"will", "will_qos", "will_retain", "will_delay_interval", "will_message_expiry",
             "max_will_intents", "max_will_bytes", "max_will_receipt_bytes"}
@@ -290,10 +290,10 @@ def closed_lists() -> dict[str, tuple[set[str], set[str], set[str]]]:
                   set(document["properties"]["cause"]["enum"]), set()),
         "phase": (returned_names(store, "impl ReadPhase", "pub const fn code"),
                   set(document["properties"]["phase"]["enum"]), set()),
-        "ready.storage_mode": (returned_names(writer, "impl StorageMode", "pub const fn mode_name"),
+        "ready.storage_mode": (returned_names(stored_memory, "impl StorageMode", "pub const fn mode_name"),
                                set(ready["storage_mode"]["enum"]), set()),
         "ready.durability_guarantee": (
-            returned_names(writer, "impl StorageMode", "pub const fn durability_guarantee"),
+            returned_names(stored_memory, "impl StorageMode", "pub const fn durability_guarantee"),
             set(ready["durability_guarantee"]["enum"]),
             # What the mode `durable` had before it kept a log beside its file.
             {"per_commit_fsync_wal_full"}),

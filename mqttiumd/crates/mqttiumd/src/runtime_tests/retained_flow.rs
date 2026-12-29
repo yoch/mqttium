@@ -4,7 +4,7 @@
 //! reads. The rules are those of `models/retained-order`.
 use super::super::fenced_retained::{delays_end, refuse_retained, step_subscribe};
 use super::*;
-use crate::writer::StorageMode;
+use crate::stored_memory::StorageMode;
 
 const OTHER: u8 = b'u';
 

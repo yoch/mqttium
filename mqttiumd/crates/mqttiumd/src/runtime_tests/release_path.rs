@@ -12,7 +12,7 @@ fn with_inspected_store(mode: Mode, test: impl FnOnce(&mut Runtime<'_>, &Path)) 
     match mode {
         Mode::Direct => super::settled_wait::with_settling_store_in(
             Limits::BOUNDED,
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
             128,
             |runtime, _, directory| test(runtime, directory),
         ),

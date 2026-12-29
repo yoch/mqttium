@@ -35,7 +35,7 @@ pub(super) fn with_writers(
         Writers::Threaded => with_runtime(128, |runtime, _| test(runtime)),
         Writers::Direct => super::settled_wait::with_settling_store(
             Limits::BOUNDED,
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
             |runtime, _| test(runtime),
         ),
     }

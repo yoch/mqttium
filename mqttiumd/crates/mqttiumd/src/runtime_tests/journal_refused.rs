@@ -98,7 +98,7 @@ fn a_run(level: Level, clients: impl FnOnce(&Served<'_>) -> std::io::Result<()> 
         cancel.clone(),
         None,
         false,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap();
     let (result, served) = thread::scope(|scope| {

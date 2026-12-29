@@ -273,7 +273,7 @@ fn writer_gated(
     hooks: Hooks,
     cancel: Arc<AtomicBool>,
     gate: Arc<TurnGate>,
-    mode: crate::writer::StorageMode,
+    mode: crate::stored_memory::StorageMode,
 ) -> Result<Writer, Failure> {
     let told_to_stop = Arc::clone(&cancel);
     let (writer, start) = Writer::stepped(
@@ -378,7 +378,7 @@ fn with_runtime_at(
             cancel.clone(),
             None,
             false,
-            crate::writer::StorageMode::Log,
+            crate::stored_memory::StorageMode::Log,
         ),
         TestWriter::LogGated(gate) => writer_gated(
             path,
@@ -386,7 +386,7 @@ fn with_runtime_at(
             hooks.clone(),
             cancel.clone(),
             gate,
-            crate::writer::StorageMode::Log,
+            crate::stored_memory::StorageMode::Log,
         ),
         TestWriter::DurableGated(gate) => writer_gated(
             path,
@@ -394,7 +394,7 @@ fn with_runtime_at(
             hooks.clone(),
             cancel.clone(),
             gate,
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
         ),
         TestWriter::Retains(retained_messages) => {
             let capacities = Capacities {
@@ -408,10 +408,10 @@ fn with_runtime_at(
                 cancel.clone(),
                 None,
                 false,
-                crate::writer::StorageMode::Durable,
+                crate::stored_memory::StorageMode::Durable,
                 None,
                 mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
-                crate::writer::run_limits(crate::writer::STORED_BYTES, &capacities).into(),
+                crate::capacities::run_limits(crate::writer::STORED_BYTES, &capacities).into(),
                 crate::session_time::ClockStart::DEFAULT,
             )
         }
@@ -433,7 +433,7 @@ fn with_runtime_at(
             max_routes: nz(max_sessions.max(128)),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),
-            session_qos2_exchanges: nz(crate::settings::DEFAULT_INFLIGHT.into()),
+            session_qos2_exchanges: nz(crate::capacities::DEFAULT_INFLIGHT.into()),
             account: AccountId::new(1),
             outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
             payload_bytes: PayloadBytes::new(PAYLOAD_BYTES.with(std::cell::Cell::get)),
@@ -843,7 +843,7 @@ fn peer_with_budget(
             cold: None,
             connect_expiry: SessionExpiry::OnDisconnect,
             max_packet: 268_435_455,
-            receive_maximum: crate::settings::DEFAULT_INFLIGHT,
+            receive_maximum: crate::capacities::DEFAULT_INFLIGHT,
             window: runtime.limits.settings.window(),
             keep_alive: 0,
             version: None,
@@ -1063,7 +1063,7 @@ fn read_frame(client: &mut impl Read) -> (u8, Vec<u8>) {
 
 /// The identifiers of the last publication that has a place in the window of its
 /// connection, and of the one that finds none.
-const LAST: u16 = crate::settings::DEFAULT_INFLIGHT;
+const LAST: u16 = crate::capacities::DEFAULT_INFLIGHT;
 const OVER: u16 = LAST + 1;
 
 fn publish_body(packet_id: u16) -> Vec<u8> {
@@ -2758,7 +2758,7 @@ fn mqtt311_lookahead(case: LookaheadCase) {
         runtime.connect(source, persistent()).unwrap();
         assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
         let session = runtime.peers[&source].session.unwrap();
-        let window = crate::settings::DEFAULT_INFLIGHT;
+        let window = crate::capacities::DEFAULT_INFLIGHT;
         let publish = |runtime: &mut Runtime<'_>, source, id: u16| {
             let [high, low] = id.to_be_bytes();
             runtime
@@ -3079,7 +3079,7 @@ fn the_last_places_of_the_lane_are_kept_for_packets_that_release_capacity() {
 /// connection is still read.
 #[test]
 fn a_connection_keeps_at_most_its_window_of_business_packets_waiting() {
-    const WINDOW: usize = crate::settings::DEFAULT_INFLIGHT as usize;
+    const WINDOW: usize = crate::capacities::DEFAULT_INFLIGHT as usize;
     with_runtime(128, |runtime, _| {
         let (waiting, mut first) = connected(runtime, b"deferred-waiting");
         let (other, mut second) = connected(runtime, b"deferred-other");
@@ -6166,7 +6166,7 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
         cancel.clone(),
         None,
         false,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap();
     let (result, client) = thread::scope(|scope| {
@@ -6269,7 +6269,7 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
         Arc::new(crate::session_time::SystemClock::new().unwrap()),
         None,
         true,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap();
     drop(start.boot().expect("the store opens again"));
@@ -6369,7 +6369,7 @@ fn a_stopped_run_with_a_sink_after(
         cancel.clone(),
         None,
         false,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap();
     let result = thread::scope(|scope| {
@@ -6469,7 +6469,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
             cancel.clone(),
             None,
             false,
-            crate::writer::StorageMode::Volatile {
+            crate::stored_memory::StorageMode::Volatile {
                 snapshot_interval: None,
             },
             crate::writer::limits(crate::writer::STORED_BYTES).into(),
@@ -6569,7 +6569,7 @@ fn a_lost_store_result_record_fails_the_run_and_journals_no_clean_stop() {
         cancel.clone(),
         None,
         false,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap();
     let (result, (client, stopped_by_writer)) = thread::scope(|scope| {
@@ -6711,7 +6711,7 @@ fn a_stop_whose_clients_were_given_up_leaves_no_clean_stopped() {
             Arc::new(AtomicBool::new(false)),
             None,
             failure != Some("shutdown_incomplete"),
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
         )
         .unwrap();
         let mut stop = StopWait::for_test(&events, PATIENCE);
@@ -6764,7 +6764,7 @@ fn a_writer_that_answers_stop_at_its_deadline_has_its_answer_counted() {
         cancel.clone(),
         None,
         false,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap();
     let result = thread::scope(|scope| {
@@ -11536,7 +11536,7 @@ fn direct_runtime<'a>(
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),
-            session_qos2_exchanges: nz(crate::settings::DEFAULT_INFLIGHT.into()),
+            session_qos2_exchanges: nz(crate::capacities::DEFAULT_INFLIGHT.into()),
             account: AccountId::new(1),
             outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
             payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
@@ -11806,7 +11806,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         cancel.clone(),
         None,
         false,
-        crate::writer::StorageMode::Volatile {
+        crate::stored_memory::StorageMode::Volatile {
             snapshot_interval: Some(Duration::from_secs(60)),
         },
         crate::writer::limits(crate::writer::STORED_BYTES).into(),
@@ -11992,7 +11992,7 @@ fn a_pubrel_judges_what_came_behind_since_the_last_one() {
             )
             .unwrap();
         assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
-        for id in 1..=crate::settings::DEFAULT_INFLIGHT as u8 + 1 {
+        for id in 1..=crate::capacities::DEFAULT_INFLIGHT as u8 + 1 {
             runtime
                 .packet(generation, 0x34, vec![0, 1, b't', 0, id, b'v'])
                 .unwrap();

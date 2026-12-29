@@ -31,7 +31,7 @@ pub(super) fn with_exchanges(mode: Mode, max_exchanges: u32, test: impl FnOnce(&
     match mode {
         Mode::Direct => with_settling_store_exchanges(
             Limits::BOUNDED,
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
             max_exchanges,
             |runtime, _| test(runtime),
         ),
@@ -320,7 +320,7 @@ fn every_connections_window_awaits_its_acknowledgements() {
     let window = usize::from(MAX_OUTGOING_WINDOW);
     with_settling_store_exchanges(
         Limits::new(3),
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         4 * MAX_OUTGOING_WINDOW as u32,
         |runtime, _| {
             let mut clients = Vec::new();
@@ -725,7 +725,7 @@ fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(
 fn direct_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication() {
     with_settling_store_exchanges(
         Limits::new(1),
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         4 * u32::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW),
         |runtime, _| {
             a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime)

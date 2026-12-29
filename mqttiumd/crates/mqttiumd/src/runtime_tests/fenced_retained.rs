@@ -486,7 +486,7 @@ fn a_fenced_retained_message_an_ending_session_and_an_unsubscribe_are_all_served
 #[test]
 fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
     use mqttiumd_contract::receipts::{RECEIPT_DATA_WINDOW, RECEIPT_OPEN_PART};
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     for behind in [0, 1] {

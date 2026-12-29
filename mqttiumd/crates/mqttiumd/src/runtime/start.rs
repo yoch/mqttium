@@ -614,9 +614,9 @@ impl Config {
     pub fn stores_on_disk(&self) -> bool {
         matches!(
             self.storage_mode,
-            crate::writer::StorageMode::Durable
-                | crate::writer::StorageMode::Log
-                | crate::writer::StorageMode::Volatile {
+            crate::stored_memory::StorageMode::Durable
+                | crate::stored_memory::StorageMode::Log
+                | crate::stored_memory::StorageMode::Volatile {
                     snapshot_interval: Some(_),
                 }
         ) || self.require_existing_db
@@ -801,7 +801,7 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
         config.storage_mode,
         &config.db,
     )
-    .map_err(|failure| refused(&events, failure))?;
+    .map_err(|cause| unmeasured(&events, "stored_messages_limit_unmeasured", cause))?;
     events
         .emit(
             "stored_messages_limit",
@@ -819,7 +819,9 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
     store_limits.calculated_count = config.settings.capacities.lowered().is_some();
     let clean =
         crate::stored_memory::CleanSessions::at_start(config.settings.clean_session_messages_limit)
-            .map_err(|failure| refused(&events, failure))?;
+            .map_err(|cause| {
+                unmeasured(&events, "clean_session_messages_limit_unmeasured", cause)
+            })?;
     limits.settings.clean_session_bytes = clean.bytes;
     events
         .emit(
@@ -843,8 +845,9 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
         line = format!("{line}; {short}");
     }
     crate::console::err(format_args!("mqttiumd: limits: {line}"));
-    let transit = crate::stored_memory::Transit::at_start(config.settings.transit_messages_limit)
-        .map_err(|failure| refused(&events, failure))?;
+    let transit =
+        crate::stored_memory::Transit::at_start(config.settings.transit_messages_limit)
+            .map_err(|cause| unmeasured(&events, "transit_messages_limit_unmeasured", cause))?;
     limits.settings.outgoing_bytes = transit.outgoing();
     limits.settings.arriving_bytes = transit.arriving();
     limits.settings.accepting_bytes = transit.accepting();
@@ -856,7 +859,7 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
         .map_err(event_failure)?;
     let use_direct = matches!(
         config.storage_mode,
-        crate::writer::StorageMode::Volatile { .. }
+        crate::stored_memory::StorageMode::Volatile { .. }
     );
     // The writer's store serves its retained replay under the policy, with
     // `check_retain_source` (record 0081).
@@ -1448,6 +1451,16 @@ fn topic_alias_maxima(
 fn refused(events: &Events, failure: Failure) -> Failure {
     let _ = events.emit("startup_or_runtime_refused", failure.fields());
     failure
+}
+
+/// The refusal of a setting that is a percentage of a size the system does not
+/// tell.
+fn unmeasured(events: &Events, code: &'static str, cause: ReadError) -> Failure {
+    let failure = Failure {
+        read: Some((cause, ReadPhase::Open)),
+        ..Failure::plain(code)
+    };
+    refused(events, failure)
 }
 
 /// The end of a run on the direct store: the run's refusal, if any, then
@@ -2789,7 +2802,7 @@ pub(super) fn run_inner_with(
                 "writer_slots": crate::writer::QUEUE,
                 "commands_in_flight": limits.in_flight,
                 "max_timers": limits.timers,
-                "receipt_slots": crate::writer::MAX_RECEIPTS,
+                "receipt_slots": crate::capacities::MAX_RECEIPTS,
                 "partial_packet_ms": limits.settings.bounds.partial_packet.as_millis() as u64,
                 "connect_ms": limits.settings.bounds.connect.as_millis() as u64,
                 "write_ms": limits.settings.bounds.write.as_millis() as u64,
@@ -2947,16 +2960,16 @@ pub(super) fn run_inner_with(
         let reason = crate::net::io_mode_reason();
         let io = format!(", io={mode} ({reason})");
         match storage_mode {
-            crate::writer::StorageMode::Durable => {
+            crate::stored_memory::StorageMode::Durable => {
                 crate::console::out(format_args!("mqttiumd ready {address} ({profile}{io})"));
             }
-            crate::writer::StorageMode::Log => {
+            crate::stored_memory::StorageMode::Log => {
                 crate::console::out(format_args!(
                     "mqttiumd ready {address} ({profile}, storage=log, durability={}{io})",
                     storage_mode.durability_guarantee()
                 ));
             }
-            crate::writer::StorageMode::Volatile { .. } => {
+            crate::stored_memory::StorageMode::Volatile { .. } => {
                 crate::console::out(format_args!(
                     "mqttiumd ready {address} ({profile}, storage=volatile, durability={}{io})",
                     storage_mode.durability_guarantee()

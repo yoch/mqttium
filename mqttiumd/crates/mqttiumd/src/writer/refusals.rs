@@ -335,7 +335,8 @@ fn emit(kind: &str, details: serde_json::Value, events: &Events, cancel: &Atomic
 mod tests {
     use super::*;
     use crate::mono::Frozen;
-    use crate::writer::{DirectWriter, Hooks, StorageMode};
+    use crate::stored_memory::StorageMode;
+    use crate::writer::{DirectWriter, Hooks};
     use mqttiumd_contract::capacity::{
         BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
     };

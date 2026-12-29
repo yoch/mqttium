@@ -72,7 +72,7 @@ fn frame(bytes: Vec<u8>) -> net::Write {
 }
 
 /// The exchanges that a client may have open, and one more.
-const LAST: u8 = crate::settings::DEFAULT_INFLIGHT as u8;
+const LAST: u8 = crate::capacities::DEFAULT_INFLIGHT as u8;
 const OVER: u8 = LAST + 1;
 
 /// `UNREAD` messages for a client that does not read them. They are more than

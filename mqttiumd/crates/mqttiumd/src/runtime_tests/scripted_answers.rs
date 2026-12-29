@@ -243,7 +243,7 @@ fn with_world(config: Config, test: impl FnOnce(&mut World<'_>)) {
         Arc::new(AtomicBool::new(false)),
         None,
         false,
-        crate::writer::StorageMode::Volatile {
+        crate::stored_memory::StorageMode::Volatile {
             snapshot_interval: None,
         },
         crate::writer::limits(crate::writer::STORED_BYTES).into(),

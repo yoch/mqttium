@@ -55,7 +55,7 @@ fn answered(
 fn an_end_that_passes_a_page_keeps_its_message_ended() {
     let _uncapped = super::peer_deadlines::Uncapped::on();
     OUTGOING_BYTES.with(|bytes| bytes.set(Some(16 << 10)));
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     super::settled_wait::with_settling_store_exchanges(

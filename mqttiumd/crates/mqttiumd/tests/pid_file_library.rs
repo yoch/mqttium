@@ -11,7 +11,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use mqttiumd::runtime::{Config, Limits, run};
-use mqttiumd::writer::{Hooks, StorageMode};
+use mqttiumd::stored_memory::StorageMode;
+use mqttiumd::writer::Hooks;
 
 fn config(dir: &Path, name: &str, pid_file: PathBuf) -> Config {
     Config {

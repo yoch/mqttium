@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use mqttiumd::config::{BindTo, ListenerTransport, ParsedListener, SecurityScope};
 use mqttiumd::runtime::{Config, Limits, run};
 use mqttiumd::security::TlsFiles;
-use mqttiumd::writer::{Hooks, StorageMode};
+use mqttiumd::stored_memory::StorageMode;
+use mqttiumd::writer::Hooks;
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(

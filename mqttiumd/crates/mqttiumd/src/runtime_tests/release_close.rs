@@ -30,7 +30,7 @@ pub(super) fn with_store(
     match mode {
         Mode::Direct => super::settled_wait::with_settling_store_in(
             Limits::BOUNDED,
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
             max_exchanges,
             |runtime, _, directory| test(runtime, directory),
         ),

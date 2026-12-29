@@ -32,7 +32,7 @@ fn a_writer_that_refused_its_store_at_start_up_ends_the_journal_with_stopped() {
         cancel.clone(),
         None,
         true,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap();
     let result = run_inner(
@@ -102,7 +102,7 @@ fn a_serving_writer_that_ends_without_answering_its_stop_is_incomplete() {
         Arc::new(crate::session_time::SystemClock::new().unwrap()),
         None,
         false,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap();
     // The writer opened its store and entered its loop; it is never turned,

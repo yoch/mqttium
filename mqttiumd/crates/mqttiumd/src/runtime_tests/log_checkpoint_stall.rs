@@ -28,7 +28,7 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
         Arc::new(crate::session_time::SystemClock::new().unwrap()),
         None,
         false,
-        crate::writer::StorageMode::Log,
+        crate::stored_memory::StorageMode::Log,
     )
     .unwrap();
     let mut writer_loop = start.boot().expect("the store opens");

@@ -1091,7 +1091,7 @@ const ONE_THREAD: Client = Client {
     ..FAST
 };
 /// The exchanges that a connection may have open.
-const PLACES: usize = crate::settings::DEFAULT_INFLIGHT as usize;
+const PLACES: usize = crate::capacities::DEFAULT_INFLIGHT as usize;
 
 /// One of them.
 #[derive(Clone, Copy, PartialEq, Eq)]

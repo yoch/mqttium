@@ -205,7 +205,7 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
 fn a_sweep_the_durable_store_refuses_unwritten_is_sent_again_until_it_writes() {
     with_settling_store_in(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         128,
         |runtime, session_clock, directory| {
             let clock = crate::mono::Frozen::at(Instant::now());

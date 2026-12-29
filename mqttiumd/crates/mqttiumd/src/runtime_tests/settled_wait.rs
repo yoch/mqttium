@@ -36,7 +36,7 @@ pub(super) fn with_settling_runtime(
 ) {
     with_settling_store(
         limits,
-        crate::writer::StorageMode::Volatile {
+        crate::stored_memory::StorageMode::Volatile {
             snapshot_interval: None,
         },
         test,
@@ -47,7 +47,7 @@ pub(super) fn with_settling_runtime(
 /// window is not registered: a test queues `MaintainReceipts` for that.
 pub(super) fn with_settling_store(
     limits: Limits,
-    mode: crate::writer::StorageMode,
+    mode: crate::stored_memory::StorageMode,
     test: impl FnOnce(&mut Runtime<'_>, &FakeClock),
 ) {
     with_settling_store_exchanges(limits, mode, 128, test);
@@ -56,7 +56,7 @@ pub(super) fn with_settling_store(
 /// `with_settling_store` whose owner has `max_exchanges` exchange slots.
 pub(super) fn with_settling_store_exchanges(
     limits: Limits,
-    mode: crate::writer::StorageMode,
+    mode: crate::stored_memory::StorageMode,
     max_exchanges: u32,
     test: impl FnOnce(&mut Runtime<'_>, &FakeClock),
 ) {
@@ -70,7 +70,7 @@ pub(super) fn with_settling_store_exchanges(
 /// inspected while the runtime runs, as with the threaded writer.
 pub(super) fn with_settling_store_in(
     limits: Limits,
-    mode: crate::writer::StorageMode,
+    mode: crate::stored_memory::StorageMode,
     max_exchanges: u32,
     test: impl FnOnce(&mut Runtime<'_>, &FakeClock, &Path),
 ) {

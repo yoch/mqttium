@@ -171,7 +171,7 @@ fn census_run() -> Tally {
         cancel.clone(),
         None,
         false,
-        crate::writer::StorageMode::Log,
+        crate::stored_memory::StorageMode::Log,
     )
     .unwrap();
     let settles = SETTLES_IN_TESTS.with(|s| s.replace(true));

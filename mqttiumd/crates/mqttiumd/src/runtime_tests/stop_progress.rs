@@ -90,7 +90,7 @@ fn a_store_that_refuses_every_end_holds_the_stop_for_its_bound() {
     const BOUND: Duration = Duration::from_millis(1_500);
     with_settling_store_in(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         128,
         |runtime, _, _| {
             let _client = open(runtime, "refused", HELD);
@@ -121,7 +121,7 @@ fn a_store_that_refuses_every_end_holds_the_stop_for_its_bound() {
 fn a_stop_commits_no_end_the_next_start_finds_by_itself() {
     with_settling_store_in(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         128,
         |runtime, _, directory| {
             let mut clients: Vec<_> = (0..14)
@@ -484,7 +484,7 @@ fn a_stop_gives_up_the_periodic_image_under_way() {
             Arc::clone(cancel),
             None,
             false,
-            crate::writer::StorageMode::Volatile {
+            crate::stored_memory::StorageMode::Volatile {
                 snapshot_interval: Some(interval),
             },
             crate::writer::limits(crate::writer::STORED_BYTES).into(),

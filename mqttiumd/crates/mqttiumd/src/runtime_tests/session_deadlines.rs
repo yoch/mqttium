@@ -805,7 +805,7 @@ const SET: SessionClockReading = SessionClockReading {
 fn with_a_clock_not_known(test: impl Fn(&mut Runtime<'_>, &FakeClock, &Path)) {
     super::settled_wait::with_settling_store_in(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         128,
         |runtime, clock, directory| {
             clock.set(SessionClockReading { civil: 0, ..SET });
@@ -917,7 +917,7 @@ fn a_checkpoint_the_durable_store_refuses_is_submitted_again() {
     use super::settled_wait::{START as STARTED, with_settling_store_in};
     with_settling_store_in(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
         128,
         |runtime, clock, directory| {
             detached(runtime, b"checkpoint-durable", 3600);

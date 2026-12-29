@@ -85,7 +85,7 @@ fn with_stored_room(mode: Mode, bytes: u64, test: impl FnOnce(&mut Runtime<'_>))
     match mode {
         Mode::Direct => super::settled_wait::with_settling_store(
             Limits::BOUNDED,
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
             |runtime, _| test(runtime),
         ),
         Mode::Threaded => with_runtime(128, |runtime, _| test(runtime)),

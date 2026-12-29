@@ -17,7 +17,7 @@ fn stepped(
         Arc::new(crate::session_time::SystemClock::new().unwrap()),
         None,
         false,
-        crate::writer::StorageMode::Durable,
+        crate::stored_memory::StorageMode::Durable,
     )
     .unwrap()
 }

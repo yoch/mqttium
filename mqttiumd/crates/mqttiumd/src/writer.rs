@@ -1,11 +1,11 @@
 //! Exclusive SQLite worker. A closed socket never cancels an accepted command.
-use crate::capacities::Capacities;
+use crate::capacities::{Capacities, run_limits};
 use crate::events::{CommandKind, Events, UndecidedCause, operation};
 use crate::service_manager::ServiceManager;
 use crate::session_time::{
     BrokerClock, CivilClock, ClockStart, SessionClock, SystemClock, start_reading,
 };
-use mqttiumd_contract::capacity::ExchangeSlots;
+use crate::stored_memory::{StorageMode, io_cause};
 use mqttiumd_contract::command::{InlineClaim, Recipe, StartupNonce, Target};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::{
@@ -24,10 +24,10 @@ use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry
 use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    Accounts, AdminCommand, AdminDone, Budget, DurableStore, ExpiryCursor, Limits, OpenReceipts,
-    OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError,
-    ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
-    SessionClockAnchor, SessionClockReading, SessionState, Shares, WillPage, WorkPage,
+    Accounts, AdminCommand, AdminDone, DurableStore, ExpiryCursor, Limits, OpenReceipts, OverLimit,
+    POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
+    RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
+    SessionClockReading, SessionState, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{OpenError, StateRows};
 use mqttiumd_store_volatile::{Contents, LogStore};
@@ -47,61 +47,6 @@ mod refusals;
 pub use permits::ReplyPermit;
 use permits::Stage;
 use refusals::{Adds, Refusals};
-
-/// Storage durability profile chosen explicitly by the operator (ADR 0052,
-/// ARC-020, DUR-001, DUR-002). Defaults to `Durable`; never degrades silently.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StorageMode {
-    /// Each group of changes is appended to a log (`.mlog`) and synced before
-    /// its reply. The rows are in memory; checkpoints bring what changed into
-    /// the SQLite file, where the contents of the messages are read from then
-    /// on.
-    #[default]
-    Durable,
-    /// As `Durable`, with the contents of the messages in memory too.
-    Log,
-    /// Indexed in-memory `VolatileStore` with optional periodic atomic SQLite
-    /// snapshots. Never implicitly substitutes for `Durable`.
-    Volatile {
-        /// Periodic atomic snapshot interval; `None` disables snapshots (pure RAM).
-        snapshot_interval: Option<Duration>,
-    },
-}
-
-impl StorageMode {
-    #[must_use]
-    pub const fn mode_name(self) -> &'static str {
-        match self {
-            Self::Durable => "durable",
-            Self::Log => "log",
-            Self::Volatile { .. } => "volatile",
-        }
-    }
-
-    #[must_use]
-    pub const fn durability_guarantee(self) -> &'static str {
-        match self {
-            Self::Durable | Self::Log => "per_commit_fdatasync_append_log",
-            Self::Volatile {
-                snapshot_interval: Some(_),
-            } => "periodic_atomic_snapshot",
-            Self::Volatile {
-                snapshot_interval: None,
-            } => "none_in_memory_only",
-        }
-    }
-
-    #[must_use]
-    pub const fn snapshot_interval_secs(self) -> u64 {
-        match self {
-            Self::Durable | Self::Log => 0,
-            Self::Volatile { snapshot_interval } => match snapshot_interval {
-                Some(duration) => duration.as_secs(),
-                None => 0,
-            },
-        }
-    }
-}
 
 #[allow(clippy::large_enum_variant)]
 enum StoreBackend {
@@ -788,30 +733,6 @@ pub fn message_expiry_details(now: MessageTime, after: Option<ExpiryCursor>) -> 
             }
         },
     })
-}
-/// The most receipts of a store.
-pub(crate) const MAX_RECEIPTS: u64 = 65_536;
-
-/// The limits of a run of these `capacities`, whose stored messages may take
-/// `stored_bytes`.
-pub const fn run_limits(stored_bytes: u64, capacities: &Capacities) -> Limits {
-    Limits {
-        budget: Budget::of(stored_bytes),
-        references: Shares::of(capacities.stored_messages as u64),
-        exchange_slots: ExchangeSlots::new(capacities.stored_exchange_slots()),
-        receipt_slots: ReceiptLimit::of(MAX_RECEIPTS),
-        max_targets_per_admission: capacities.receivers as usize,
-        max_topic_bytes: MAX_TOPIC,
-        max_payload_bytes: MAX_PAYLOAD,
-        max_sessions: capacities.sessions(),
-        max_subscriptions: capacities.subscriptions as usize,
-        max_subscriptions_per_session: capacities.subscriptions_per_client as usize,
-        // One more subscriber of a filter than a message has receivers
-        // would have every message for that filter refused.
-        max_route_targets: capacities.receivers as usize,
-        max_retained_topics: capacities.retained_messages as usize,
-        max_wills: capacities.wills as usize,
-    }
 }
 /// The limits of a run of the default capacities.
 pub const fn limits(stored_bytes: u64) -> Limits {
@@ -6555,21 +6476,10 @@ fn outcome_name(reply: StoreReply) -> &'static str {
     }
 }
 
-pub(crate) fn io_cause(kind: std::io::ErrorKind) -> ReadError {
-    use std::io::ErrorKind;
-    match kind {
-        ErrorKind::PermissionDenied | ErrorKind::WouldBlock | ErrorKind::NotFound => {
-            ReadError::Unavailable
-        }
-        ErrorKind::OutOfMemory => ReadError::AllocationFailed,
-        _ => ReadError::Io,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mqttiumd_contract::capacity::{PayloadBytes, ReceiptSlots, References};
+    use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
     use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId};
     use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
     use std::sync::atomic::AtomicU64;

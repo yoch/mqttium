@@ -153,7 +153,7 @@ fn the_next_reading_ends_a_wait_only_for_a_subscriber() {
 fn the_topics_of_the_broker_are_not_stored() {
     with_settling_store_in(
         Limits::BOUNDED,
-        crate::writer::StorageMode::Volatile {
+        crate::stored_memory::StorageMode::Volatile {
             snapshot_interval: None,
         },
         128,

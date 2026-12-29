@@ -806,7 +806,7 @@ fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
         // Fill cap-g0's session QoS 2 cap (`max_inflight_messages`), then reconnect so g0's
         // fresh receiving window admits one more QoS 2 PUBLISH to the core (CapacityExceeded).
         let (first, mut first_client) = connected(runtime, b"cap-g0");
-        for id in 1..=crate::settings::DEFAULT_INFLIGHT {
+        for id in 1..=crate::capacities::DEFAULT_INFLIGHT {
             runtime.packet(first, 0x34, publish_body(id)).unwrap();
             assert_eq!(served_frame(runtime, &mut first_client).0, 0x50);
         }
@@ -837,7 +837,7 @@ fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
 
         // Stage CloseConnection(g0, CapacityExceeded) + CloseConnection(g1, ProtocolError).
         runtime.hold_effects = true;
-        let one_more = crate::settings::DEFAULT_INFLIGHT + 1;
+        let one_more = crate::capacities::DEFAULT_INFLIGHT + 1;
         runtime.packet(g0, 0x34, publish_body(one_more)).unwrap();
         runtime.packet(g1, 0x32, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();

@@ -1,5 +1,5 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
-use crate::capacities::Capacities;
+use crate::capacities::{Capacities, MOST_READS};
 use crate::session_time::{BrokerClock, CivilClock, same_civil};
 use crate::{
     codec::{self, Bounds, Packet, Version},
@@ -79,10 +79,6 @@ const LIFECYCLE_LIMITS: lifecycle_queue::Limits = lifecycle_queue::Limits {
 const MESSAGE_EXPIRY_PAGE_SIZE: u32 = 4;
 // One FIFO with reserved capacity for accepted writer requests and due deadlines.
 const WRITER_INPUTS: usize = crate::writer::QUEUE;
-
-/// The most reads of stored work, and commands, under way at once on a core
-/// (`Limits::in_flight`).
-pub(crate) const MOST_READS: usize = 512;
 
 /// The reads of stored work admitted at once: one
 /// page permit each (`permits::Pool::Page`), inside the writer's reply
@@ -702,7 +698,7 @@ const MUTANT_REBIND_OBSERVED_PUBACK: bool = false;
 pub struct Config {
     pub db: PathBuf,
     pub require_existing_db: bool,
-    pub storage_mode: crate::writer::StorageMode,
+    pub storage_mode: crate::stored_memory::StorageMode,
     /// The listeners, in the order of the configuration.
     pub listeners: Vec<crate::config::ParsedListener>,
     /// `user`: the account the broker drops to when started as root.

@@ -1,6 +1,19 @@
 //! What a run holds at most: one value for each capacity, read by the store
 //! and the core.
-use mqttiumd_store_api::InventoryRows;
+use mqttiumd_contract::capacity::ExchangeSlots;
+use mqttiumd_store_api::{Budget, InventoryRows, Limits, ReceiptLimit, Shares};
+
+/// Mosquitto's default `max_inflight_messages`, and what the usual libraries of
+/// MQTT 3.1.1, which announces no maximum, have under way by default.
+pub const DEFAULT_INFLIGHT: u16 = mqttiumd_wire::DEFAULT_RECEIVE_MAXIMUM;
+/// The longest window of a connection, both ways (a v5 client's Receive Maximum
+/// above it is reduced to it).
+pub const MAX_WINDOW: u16 = mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
+/// The most reads of stored work, and commands, under way at once on a core
+/// (`Limits::in_flight`).
+pub(crate) const MOST_READS: usize = 512;
+/// The most receipts of a store.
+pub(crate) const MAX_RECEIPTS: u64 = 65_536;
 
 /// The capacities of a run. A table that serves two of them is sized from
 /// these alone: nothing else in the broker states one.
@@ -45,7 +58,7 @@ impl Capacities {
 
     pub const DEFAULT: Self = Self {
         sessions: 4_096,
-        exchanges: crate::settings::DEFAULT_INFLIGHT,
+        exchanges: DEFAULT_INFLIGHT,
         subscriptions: SUBSCRIPTIONS_PER_SESSION * 4_096,
         subscriptions_per_client: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32,
         // Room for as many retained messages, for the Wills, and for 57,500
@@ -95,14 +108,36 @@ impl Capacities {
     /// recovery.
     #[must_use]
     pub const fn delivery_table(&self) -> u32 {
-        self.stored_messages
-            + crate::runtime::MOST_READS as u32 * mqttiumd_contract::pubsub::WORK_PAGE_LIMIT
+        self.stored_messages + MOST_READS as u32 * mqttiumd_contract::pubsub::WORK_PAGE_LIMIT
     }
 
     /// The work the core may do for one input under these capacities.
     #[must_use]
     pub const fn turn_work(&self) -> mqttiumd_contract::capacity::WorkUnits {
         mqttiumd_core::owner::turn_work(self.sessions, self.subscriptions, self.receivers)
+    }
+}
+
+/// The limits of a run of these `capacities`, whose stored messages may take
+/// `stored_bytes`.
+#[must_use]
+pub const fn run_limits(stored_bytes: u64, capacities: &Capacities) -> Limits {
+    Limits {
+        budget: Budget::of(stored_bytes),
+        references: Shares::of(capacities.stored_messages as u64),
+        exchange_slots: ExchangeSlots::new(capacities.stored_exchange_slots()),
+        receipt_slots: ReceiptLimit::of(MAX_RECEIPTS),
+        max_targets_per_admission: capacities.receivers as usize,
+        max_topic_bytes: mqttiumd_contract::topic::MAX_TOPIC_BYTES,
+        max_payload_bytes: mqttiumd_wire::MAX_PAYLOAD,
+        max_sessions: capacities.sessions(),
+        max_subscriptions: capacities.subscriptions as usize,
+        max_subscriptions_per_session: capacities.subscriptions_per_client as usize,
+        // One more subscriber of a filter than a message has receivers
+        // would have every message for that filter refused.
+        max_route_targets: capacities.receivers as usize,
+        max_retained_topics: capacities.retained_messages as usize,
+        max_wills: capacities.wills as usize,
     }
 }
 
@@ -179,7 +214,7 @@ impl Written {
             Some(written) if stored == asked => written,
             asked => asked.unwrap_or(default).min(room),
         };
-        let most = crate::settings::MAX_WINDOW;
+        let most = MAX_WINDOW;
         Capacities {
             sessions,
             exchanges: match self.exchanges.unwrap_or(default.exchanges) {
@@ -354,7 +389,6 @@ pub fn directive(limit: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::Limits;
     use crate::settings::Applied;
 
     /// The tables of the core, of the coordinator and of the store follow the
@@ -371,13 +405,13 @@ mod tests {
             wills: 2,
             receivers: 4,
         };
-        let limits = Limits::BOUNDED.with_settings(Applied {
+        let limits = crate::runtime::Limits::BOUNDED.with_settings(Applied {
             capacities: small,
             ..Applied::DEFAULT
         });
         assert_eq!(limits.outgoing_bindings, 16);
         assert_eq!(limits.turn_work, mqttiumd_core::owner::turn_work(3, 5, 4));
-        let store = crate::writer::run_limits(1 << 20, &small);
+        let store = run_limits(1 << 20, &small);
         assert_eq!(
             (store.max_sessions, store.exchange_slots.get()),
             (3, 3 * 6 + 16)

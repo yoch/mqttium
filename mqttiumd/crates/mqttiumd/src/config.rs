@@ -19,14 +19,15 @@ use serde_json::{Value, json};
 use crate::codec::{ANNOUNCED_PACKET_BYTES, Versions};
 
 /// The largest payload this version carries (a fixed limit).
-const MAX_PAYLOAD_BYTES: u32 = crate::writer::MAX_PAYLOAD as u32;
+const MAX_PAYLOAD_BYTES: u32 = mqttiumd_wire::MAX_PAYLOAD as u32;
 use crate::capacities::Capacities;
 use crate::events::Level;
 use crate::events::sink::{FACILITY_DAEMON, FACILITY_LOCAL0, Target};
 use crate::runtime::{Config, Limits};
 use crate::security::TlsFiles;
 use crate::settings::Settings;
-use crate::writer::{Hooks, StorageMode};
+use crate::stored_memory::StorageMode;
+use crate::writer::Hooks;
 
 /// Maximum size of a single configuration file (256 KiB).
 pub const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
@@ -2045,7 +2046,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     DirectiveStatus::Translated,
                     format!(
                         "window of the messages at QoS 1 and 2 = {window} (as Mosquitto; at most {MAX_WINDOW}): those a client may send before their end, announced to MQTT 5 clients as the Receive Maximum, and those an MQTT 3.1.1 client is sent; an MQTT 5 client's own Receive Maximum is its outgoing window, at most {MAX_WINDOW}",
-                        MAX_WINDOW = crate::settings::MAX_WINDOW,
+                        MAX_WINDOW = crate::capacities::MAX_WINDOW,
                     ),
                 );
             }

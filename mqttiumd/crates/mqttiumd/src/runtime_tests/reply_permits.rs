@@ -34,7 +34,7 @@ fn with_mode(mode: Mode, test: impl FnOnce(&mut Runtime<'_>)) {
     match mode {
         Mode::Direct => with_settling_store(
             Limits::BOUNDED,
-            crate::writer::StorageMode::Durable,
+            crate::stored_memory::StorageMode::Durable,
             |runtime, _| test(runtime),
         ),
         Mode::Threaded => with_runtime(64, |runtime, _| test(runtime)),

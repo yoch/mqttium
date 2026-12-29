@@ -5,12 +5,67 @@
 //! holds it.
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
-use mqttiumd_store_api::{OverLimit, ReadError, ReadPhase, RunLimits};
+use mqttiumd_store_api::{OverLimit, ReadError, RunLimits};
 use serde_json::json;
 
 use crate::capacities::{Capacities, Written};
-use crate::writer::{Failure, StorageMode, io_cause};
+
+/// Storage durability profile chosen explicitly by the operator (ADR 0052,
+/// ARC-020, DUR-001, DUR-002). Defaults to `Durable`; never degrades silently.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StorageMode {
+    /// Each group of changes is appended to a log (`.mlog`) and synced before
+    /// its reply. The rows are in memory; checkpoints bring what changed into
+    /// the SQLite file, where the contents of the messages are read from then
+    /// on.
+    #[default]
+    Durable,
+    /// As `Durable`, with the contents of the messages in memory too.
+    Log,
+    /// Indexed in-memory `VolatileStore` with optional periodic atomic SQLite
+    /// snapshots. Never implicitly substitutes for `Durable`.
+    Volatile {
+        /// Periodic atomic snapshot interval; `None` disables snapshots (pure RAM).
+        snapshot_interval: Option<Duration>,
+    },
+}
+
+impl StorageMode {
+    #[must_use]
+    pub const fn mode_name(self) -> &'static str {
+        match self {
+            Self::Durable => "durable",
+            Self::Log => "log",
+            Self::Volatile { .. } => "volatile",
+        }
+    }
+
+    #[must_use]
+    pub const fn durability_guarantee(self) -> &'static str {
+        match self {
+            Self::Durable | Self::Log => "per_commit_fdatasync_append_log",
+            Self::Volatile {
+                snapshot_interval: Some(_),
+            } => "periodic_atomic_snapshot",
+            Self::Volatile {
+                snapshot_interval: None,
+            } => "none_in_memory_only",
+        }
+    }
+
+    #[must_use]
+    pub const fn snapshot_interval_secs(self) -> u64 {
+        match self {
+            Self::Durable | Self::Log => 0,
+            Self::Volatile { snapshot_interval } => match snapshot_interval {
+                Some(duration) => duration.as_secs(),
+                None => 0,
+            },
+        }
+    }
+}
 
 /// `mqttiumd_stored_messages_limit`, `mqttiumd_clean_session_messages_limit` and
 /// `mqttiumd_transit_messages_limit`: a percentage of what the machine has, or a
@@ -134,12 +189,13 @@ pub struct Sizing {
 }
 
 impl Sizing {
-    /// Sizes `setting`, if there is one, for a store at `db` of `mode`.
+    /// Sizes `setting`, if there is one, for a store at `db` of `mode`. An
+    /// error: a percentage was asked of a size the system does not tell.
     pub fn at_start(
         setting: Option<SizeSetting>,
         mode: StorageMode,
         db: &Path,
-    ) -> Result<Self, Failure> {
+    ) -> Result<Self, ReadError> {
         let memory = memory(Path::new("/"));
         let (medium, wills) = match mode {
             StorageMode::Durable => (file_system(db), memory.map(wills_in)),
@@ -147,11 +203,7 @@ impl Sizing {
                 (memory.ok_or(ReadError::Unavailable), None)
             }
         };
-        let sizing = Self::of(setting, Self::default_of(mode), medium);
-        let sizing = sizing.map_err(|cause| Failure {
-            read: Some((cause, ReadPhase::Open)),
-            ..Failure::plain("stored_messages_limit_unmeasured")
-        })?;
+        let sizing = Self::of(setting, Self::default_of(mode), medium)?;
         Ok(Self { wills, ..sizing })
     }
 
@@ -188,7 +240,7 @@ impl Sizing {
     /// to receive.
     #[must_use]
     pub fn limits(&self, capacities: &Capacities) -> RunLimits {
-        let mut limits = crate::writer::run_limits(self.bytes - self.bytes / 9, capacities);
+        let mut limits = crate::capacities::run_limits(self.bytes - self.bytes / 9, capacities);
         let wills = &mut limits.budget.wills;
         *wills = self.wills.map_or(*wills, |most| most.min(*wills));
         RunLimits {
@@ -323,11 +375,9 @@ impl CleanSessions {
     /// What they take where the system does not tell its memory.
     pub const NOT_TOLD: u64 = 128 << 20;
 
-    pub fn at_start(setting: Option<SizeSetting>) -> Result<Self, Failure> {
-        Self::of(setting, memory(Path::new("/"))).map_err(|cause| Failure {
-            read: Some((cause, ReadPhase::Open)),
-            ..Failure::plain("clean_session_messages_limit_unmeasured")
-        })
+    /// Sizes `setting`. An error is as for [`Sizing::at_start`].
+    pub fn at_start(setting: Option<SizeSetting>) -> Result<Self, ReadError> {
+        Self::of(setting, memory(Path::new("/")))
     }
 
     /// An error: a percentage was asked of a size the system does not tell.
@@ -393,11 +443,9 @@ impl Transit {
     /// What the messages being accepted may take at most.
     pub const MOST_ACCEPTING: u64 = 64 << 20;
 
-    pub fn at_start(setting: Option<SizeSetting>) -> Result<Self, Failure> {
-        Self::of(setting, memory(Path::new("/"))).map_err(|cause| Failure {
-            read: Some((cause, ReadPhase::Open)),
-            ..Failure::plain("transit_messages_limit_unmeasured")
-        })
+    /// Sizes `setting`. An error is as for [`Sizing::at_start`].
+    pub fn at_start(setting: Option<SizeSetting>) -> Result<Self, ReadError> {
+        Self::of(setting, memory(Path::new("/")))
     }
 
     /// An error: a percentage was asked of a size the system does not tell.
@@ -492,6 +540,17 @@ pub fn over_budget(over: &OverLimit) -> serde_json::Value {
         "held": over.held.to_string(),
         "allowed": over.allowed.to_string(),
     })
+}
+
+pub(crate) fn io_cause(kind: std::io::ErrorKind) -> ReadError {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::PermissionDenied | ErrorKind::WouldBlock | ErrorKind::NotFound => {
+            ReadError::Unavailable
+        }
+        ErrorKind::OutOfMemory => ReadError::AllocationFailed,
+        _ => ReadError::Io,
+    }
 }
 
 /// The file system of the store at `db`: that of the file a link leads to, or

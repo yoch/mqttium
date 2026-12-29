@@ -7,7 +7,7 @@ use super::reconcile_schedules::{narrowing_rules, queued_for_offline};
 use super::settled_wait::{START, connected, quiesce, with_settling_store_in};
 use super::*;
 
-const VOLATILE: crate::writer::StorageMode = crate::writer::StorageMode::Volatile {
+const VOLATILE: crate::stored_memory::StorageMode = crate::stored_memory::StorageMode::Volatile {
     snapshot_interval: None,
 };
 

@@ -103,7 +103,7 @@ fn messages_with_more_copies_than_a_page_visits_expire_in_two_pages() {
             Arc::new(AtomicBool::new(false)),
             None,
             false,
-            crate::writer::StorageMode::Volatile {
+            crate::stored_memory::StorageMode::Volatile {
                 snapshot_interval: Some(Duration::from_secs(3_600)),
             },
             limits.into(),

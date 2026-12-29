@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use mqttiumd::runtime::{Config, Limits, run};
 use mqttiumd::security::TlsFiles;
-use mqttiumd::writer::{Hooks, StorageMode};
+use mqttiumd::stored_memory::StorageMode;
+use mqttiumd::writer::Hooks;
 
 fn config(dir: &std::path::Path, name: &str) -> Config {
     Config {

@@ -1923,7 +1923,7 @@ fn reconcile_swaps_under_steady_publish_stream() {
             runtime.turn_at(Instant::now()).unwrap();
         };
         gate.close();
-        for id in 1..=crate::settings::DEFAULT_INFLIGHT as u8 {
+        for id in 1..=crate::capacities::DEFAULT_INFLIGHT as u8 {
             third
                 .write_all(&[0x33, 7, 0, 1, b'p', 0, id, 0, id])
                 .unwrap();

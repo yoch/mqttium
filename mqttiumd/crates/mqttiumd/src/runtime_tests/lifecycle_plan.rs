@@ -275,7 +275,7 @@ fn no_receipt_for_an_open(
 /// Eight ends are answered while no receipt is left for a publication.
 #[test]
 fn a_publication_that_waits_for_a_receipt_is_tried_when_one_comes_back() {
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
@@ -309,7 +309,7 @@ fn a_publication_that_waits_for_a_receipt_is_tried_when_one_comes_back() {
 /// operations, each of which was therefore tried once.
 #[test]
 fn opens_wait_for_a_receipt_without_being_tried_while_an_end_goes() {
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
@@ -369,7 +369,7 @@ fn opens_wait_for_a_receipt_without_being_tried_while_an_end_goes() {
 /// collection gives one back. A client that connects then is served.
 #[test]
 fn a_client_connects_while_the_deliveries_hold_every_receipt() {
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {

@@ -2,7 +2,7 @@
 //! acknowledgements do not wait behind a publication of its own.
 use super::*;
 
-const WINDOW: u16 = crate::settings::DEFAULT_INFLIGHT;
+const WINDOW: u16 = crate::capacities::DEFAULT_INFLIGHT;
 /// More than the client is sent before it acknowledges some.
 const MORE: u16 = 5;
 

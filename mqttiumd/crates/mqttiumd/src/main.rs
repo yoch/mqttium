@@ -4,8 +4,8 @@ use mqttiumd::{
     config,
     runtime::{Config, Limits, run},
     security::{Security, TlsFiles},
-    stored_memory::SizeSetting,
-    writer::{self, Hooks, StorageMode},
+    stored_memory::{SizeSetting, StorageMode},
+    writer::{self, Hooks},
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;

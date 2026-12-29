@@ -17,7 +17,7 @@ pub(super) fn with_snapshotting_runtime(test: impl FnOnce(&mut Runtime<'_>, &Pat
         Arc::new(AtomicBool::new(false)),
         None,
         false,
-        crate::writer::StorageMode::Volatile {
+        crate::stored_memory::StorageMode::Volatile {
             snapshot_interval: Some(Duration::from_secs(1)),
         },
         crate::writer::limits(crate::writer::STORED_BYTES).into(),

@@ -118,7 +118,7 @@ fn alice_has_or_opens_a_session(runtime: &Runtime<'_>) -> (bool, bool) {
 /// and no session of hers remains.
 #[test]
 fn an_open_of_a_removed_user_applied_after_the_events_step_ends_the_event() {
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     with_settling_store_in(Limits::BOUNDED, mode, 128, |runtime, _, directory| {
@@ -716,7 +716,7 @@ fn offline_session(runtime: &mut Runtime<'_>, user: &[u8], client: &str) {
 #[test]
 fn a_reload_revokes_many_sessions_of_a_removed_user_within_the_bound_of_a_pass() {
     const SESSIONS: usize = 2 * super::super::SESSION_EXPIRY_PER_TURN + 3;
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     with_settling_store_in(Limits::BOUNDED, mode, 128, |runtime, _, directory| {
@@ -791,7 +791,7 @@ fn a_reload_revokes_many_sessions_of_a_removed_user_within_the_bound_of_a_pass()
 fn a_step_of_a_reload_looks_at_the_sessions_it_ends_only() {
     const SESSIONS: usize = 1_000;
     DIRECT_SESSIONS.with(|sessions| sessions.set(SESSIONS as u32));
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     let looked = || super::super::reload::SESSIONS_LOOKED_AT.with(std::cell::Cell::get);
@@ -1036,7 +1036,7 @@ fn a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer
 /// no read fails, nothing stays pending, and its rules are in force.
 #[test]
 fn a_second_sighup_pending_at_the_first_events_end_completes_as_generation_two() {
-    let mode = crate::writer::StorageMode::Volatile {
+    let mode = crate::stored_memory::StorageMode::Volatile {
         snapshot_interval: None,
     };
     with_settling_store_in(Limits::BOUNDED, mode, 128, |runtime, _, directory| {

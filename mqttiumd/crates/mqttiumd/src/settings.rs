@@ -5,24 +5,17 @@ use std::time::Duration;
 
 use mqttiumd_contract::session::SessionExpiry;
 
-use crate::capacities::{Capacities, Written};
-use crate::stored_memory::SizeSetting;
-use crate::writer::StorageMode;
+use crate::capacities::{Capacities, MAX_WINDOW, Written};
+use crate::stored_memory::{SizeSetting, StorageMode};
 
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
 /// Mosquitto's default `sys_interval`, in seconds.
 pub const DEFAULT_SYS_INTERVAL: u16 = 10;
-/// Mosquitto's default `max_inflight_messages`, and what the usual libraries of
-/// MQTT 3.1.1, which announces no maximum, have under way by default.
-pub const DEFAULT_INFLIGHT: u16 = mqttiumd_wire::DEFAULT_RECEIVE_MAXIMUM;
 /// The longest ClientID without `mqttiumd_max_client_id_bytes`.
 pub const DEFAULT_CLIENT_ID_BYTES: u16 = 1_024;
 /// The longest topic name and filter without `mqttiumd_max_topic_bytes`.
 pub const DEFAULT_TOPIC_BYTES: u16 = 1_024;
-/// The longest window of a connection, both ways (a v5 client's Receive Maximum
-/// above it is reduced to it).
-pub const MAX_WINDOW: u16 = mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
