@@ -337,6 +337,99 @@ fn direct_a_retired_session_leaves_the_line_of_the_reads() {
     a_retired_session_leaves_the_line_of_the_reads(Writers::Direct);
 }
 
+/// A's delivery, which its connection has not written, leaves no room, and B
+/// waits to read a publication. A's connection ends: its delivery leaves the
+/// memory with it, and B reads at once.
+fn a_connection_that_ends_gives_its_room(writers: Writers) {
+    with_writers(writers, 16, 4, |runtime| {
+        let (a, a_client) = subscriber(runtime, b"gives-a", 8, SessionExpiry::Never, b'a');
+        let (_b, mut b_client) = subscriber(runtime, b"gives-b", 8, SessionExpiry::Never, b'b');
+        let mut publisher = Publisher::new(runtime, b"gives-publisher");
+        runtime.peers[&a].io.hold_output(true);
+        publisher.publish(runtime, b'a', b"012345678a");
+        publisher.publish(runtime, b'b', b"0123456789");
+        let (waits, end) = served(runtime, Duration::from_secs(2), |r| r.read_line.len() == 1);
+        assert!(waits, "B does not wait: {}", page_state(runtime, &end));
+        drop(a_client);
+        let mut frames = Vec::new();
+        let (delivered, end) = served(runtime, PATIENCE, |_| {
+            frames.extend(received(&mut b_client));
+            publications(&frames, b'9') == 1
+        });
+        assert!(
+            delivered,
+            "{writers:?}: B received {frames:x?}: {}",
+            page_state(runtime, &end)
+        );
+    });
+}
+
+#[test]
+fn threaded_a_connection_that_ends_gives_its_room() {
+    a_connection_that_ends_gives_its_room(Writers::Threaded);
+}
+
+#[test]
+fn direct_a_connection_that_ends_gives_its_room() {
+    a_connection_that_ends_gives_its_room(Writers::Direct);
+}
+
+/// A read takes the room of a whole page, 64 KiB, before it is asked for, and
+/// there is room for one. B and C wait behind A's long delivery; once it is
+/// written one of them reads. Its page has eleven bytes: the room it gives back
+/// is that of the other, which reads though nothing more is written.
+fn a_page_gives_back_the_room_it_did_not_need(writers: Writers) {
+    const PAGE: usize = 64 * 1024;
+    with_writers(writers, PAGE as u64 + 40, 4, |runtime| {
+        let (a, mut a_client) = subscriber(runtime, b"short-a", 8, SessionExpiry::Never, b'a');
+        let (b, mut b_client) = subscriber(runtime, b"short-b", 8, SessionExpiry::Never, b'b');
+        let (c, mut c_client) = subscriber(runtime, b"short-c", 8, SessionExpiry::Never, b'b');
+        let mut publisher = Publisher::new(runtime, b"short-publisher");
+        for held in [a, b, c] {
+            runtime.peers[&held].io.hold_output(true);
+        }
+        publisher.publish(runtime, b'a', &[b'a'; PAGE + 30]);
+        publisher.publish(runtime, b'b', b"0123456789");
+        let (waits, end) = served(runtime, Duration::from_secs(2), |r| r.read_line.len() == 2);
+        assert!(waits, "B and C do not wait: {}", page_state(runtime, &end));
+        runtime.peers[&a].io.hold_output(false);
+        let mut long = Vec::new();
+        let (read, end) = served(runtime, PATIENCE, |r| {
+            long.extend(received(&mut a_client));
+            r.read_line.is_empty() && r.work_reads.len() == 0
+        });
+        assert!(
+            read,
+            "{writers:?}: one of them still waits: {}",
+            page_state(runtime, &end)
+        );
+        for held in [b, c] {
+            runtime.peers[&held].io.hold_output(false);
+        }
+        let mut frames = [Vec::new(), Vec::new()];
+        let (delivered, end) = served(runtime, PATIENCE, |_| {
+            frames[0].extend(received(&mut b_client));
+            frames[1].extend(received(&mut c_client));
+            frames.iter().all(|frames| publications(frames, b'9') == 1)
+        });
+        assert!(
+            delivered,
+            "{writers:?}: B and C received {frames:x?}: {}",
+            page_state(runtime, &end)
+        );
+    });
+}
+
+#[test]
+fn threaded_a_page_gives_back_the_room_it_did_not_need() {
+    a_page_gives_back_the_room_it_did_not_need(Writers::Threaded);
+}
+
+#[test]
+fn direct_a_page_gives_back_the_room_it_did_not_need() {
+    a_page_gives_back_the_room_it_did_not_need(Writers::Direct);
+}
+
 /// A message longer than the whole room waits behind
 /// three short ones that their connections have not written, while short ones
 /// keep coming for other sessions. Those wait behind it: it leaves once half

@@ -139,18 +139,31 @@ fn named(message: &Command, publication: u64, payload: u64) -> Command {
 /// is left of the first but its receipt, then not even that.
 #[test]
 fn the_identity_of_a_content_is_used_once() {
+    an_identity_is_used_once(|sequence, old| (sequence, old));
+}
+
+/// So is the identity of a publication, whose content is new.
+#[test]
+fn the_identity_of_a_publication_is_used_once() {
+    an_identity_is_used_once(|sequence, old| (old, sequence));
+}
+
+/// `identities` are the publication and the content of a message, of its own
+/// number and of the one it takes from another.
+fn an_identity_is_used_once(identities: fn(u64, u64) -> (u64, u64)) {
     each_case(|case| {
         let mut twin = Twin::new(case, many());
         let epoch = twin.model.epoch;
-        let of = |sequence, payload| {
+        let of = |sequence, old| {
             let packet = sequence as u16 + 1;
             let message = twin.model.admission(sequence, packet, b"alone", &[]);
-            named(&message, sequence, payload)
+            let (publication, payload) = identities(sequence, old);
+            named(&message, publication, payload)
         };
-        let [first, group, receipt, restart, own] = [(1, 1), (2, 1), (3, 1), (4, 1), (5, 5)]
-            .map(|(sequence, payload)| of(sequence, payload));
+        let [first, group, receipt, restart, own] =
+            [(1, 1), (2, 1), (3, 1), (4, 1), (5, 5)].map(|(sequence, old)| of(sequence, old));
         let [collected, again, last] =
-            [(6, 1), (7, 1), (8, 8)].map(|(sequence, payload)| of(sequence, payload));
+            [(6, 1), (7, 1), (8, 8)].map(|(sequence, old)| of(sequence, old));
         let refused = rejected(RejectReason::PreconditionFailed);
         let both = twin.compare(&[first, group]);
         assert_eq!(committed_now(&both), [true, false]);

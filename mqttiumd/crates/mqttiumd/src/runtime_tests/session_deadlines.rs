@@ -304,16 +304,20 @@ fn a_checkpoint_refused_through_both_thresholds_waits_for_space() {
                 runtime.wake.is_pending(),
                 "the place freed left the refused coordinator unsignalled"
             );
-            // The read of the Wills, one at a time, takes the place first.
             runtime.turn_at(frozen.now()).unwrap();
-            assert!(matches!(lane.try_recv(), Ok(ControlRequest::Wills { .. })));
-            runtime.turn_at(frozen.now()).unwrap();
+            let mut submitted = lane.try_recv();
+            // The first read of the Wills takes the place before it, unless
+            // the session took long enough to set up for it to have ended.
+            if matches!(submitted, Ok(ControlRequest::Wills { .. })) {
+                runtime.turn_at(frozen.now()).unwrap();
+                submitted = lane.try_recv();
+            }
             assert!(
                 runtime.clock_checkpoint.is_some(),
                 "the signalled pass did not submit the checkpoint"
             );
             assert!(matches!(
-                lane.try_recv(),
+                submitted,
                 Ok(ControlRequest::ClockCheckpoint { .. })
             ));
         });

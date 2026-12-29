@@ -92,6 +92,51 @@ fn an_unrelated_open_joins_the_groups_of_queued_expiries() {
     });
 }
 
+/// `reach-mixed-group`: an expiry, the detachment of a client that is lost and
+/// the open of another go to the store in one group.
+#[test]
+fn an_expiry_a_detachment_and_an_open_go_together() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (leaver, mut leaving) = peer(runtime);
+        let connect = codec::Connect {
+            keep_alive: 0,
+            expiry: SessionExpiry::Never,
+            ..connect_packet(b"leaver")
+        };
+        runtime.connect(leaver, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut leaving).0, 0x20);
+        queue_due_expiries(runtime, &clock, 1);
+        let (newcomer, mut client) = peer(runtime);
+        runtime
+            .connect(newcomer, connect_packet(b"newcomer"))
+            .unwrap();
+        settings_applied(runtime);
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.will_connects.is_empty() && Instant::now() < deadline {
+            runtime.writer_results().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(runtime.will_connects.is_empty());
+        runtime.close(leaver, "test_lost").unwrap();
+        runtime.drain_inputs().unwrap();
+        let [opens, detaches] = [newcomer, leaver]
+            .map(|connection| runtime.owner.lifecycle_op_for_connection(connection));
+        assert!(opens.is_some(), "the open is not in the group");
+        assert!(detaches.is_some(), "the detachment is not in the group");
+        assert_eq!(runtime.owner.lifecycle_count(), 3, "with the expiry");
+        until(runtime, |r| {
+            r.session_requests.is_empty()
+                && r.lifecycle.expiries_waiting() == 0
+                && r.lifecycle_inflight.is_empty()
+                && !r.owner.session_status().lifecycle_pending
+        });
+        assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+        assert_eq!(runtime.sessions.len(), 2);
+    });
+}
+
 /// `progress-batched-publication-starved`: a PUBLISH that finds the
 /// lifecycle live is deferred; while it waits nothing joins the lifecycle,
 /// which drains, and the PUBLISH is admitted before the rest of the
