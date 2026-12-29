@@ -10,7 +10,7 @@
   {
     "id": "connect/connack-capabilities-v5",
     "class": "profile-refused",
-    "difference": "Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Maximum Packet Size 1 048 584.",
+    "difference": "Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability out, which says that it is available; mqttiumd announces Maximum Packet Size 1 048 584, and says that retained messages, wildcard and shared subscriptions and Subscription Identifiers are available.",
     "lot": "Maximum Packet Size of the runtime profile",
     "fingerprint": "79d5a57c9deeedb0"
   },
@@ -167,13 +167,6 @@
     "class": "unspecified",
     "difference": "Each broker sends its own name and version on `$SYS/broker/version`, with RETAIN 1.",
     "fingerprint": "8946f2e0abfbda77"
-  },
-  {
-    "id": "will/delay-interval-v5",
-    "class": "profile-refused",
-    "difference": "Mosquitto accepts Will Delay Interval 1 and publishes the Will after the delay; mqttiumd refuses the CONNECT with CONNACK 0x83 (Implementation specific error).",
-    "lot": "Will Delay Interval",
-    "fingerprint": "d099e2268f9c64c9"
   },
   {
     "id": "will/disconnect-implementation-error-expiry-zero-v5",

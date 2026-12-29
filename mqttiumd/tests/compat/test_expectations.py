@@ -248,14 +248,10 @@ def disconnect(reason):
     return wire.disconnect(level=5, reason=reason)
 
 
-V5 = {"shared": wire.connack(level=5, props={"shared_subscription_available": 0}),
-      "subid": wire.connack(level=5, props={"subscription_identifier_available": 0}),
-      "plain": wire.connack(level=5)}
+CONNACK_V5 = wire.connack(level=5)
 TWELVE = "subscribe/twelve-filters-v4#suback"
 SHARE_LITERAL = "subscribe/share-literal-filter-v4#suback"
 UNSUBSCRIBE_SHARE = "subscribe/unsubscribe-share-filter-v4#unsuback"
-SHARED = "subscribe/shared-subscription-v5#refusal"
-SUBSCRIPTION_IDENTIFIER = "subscribe/subscription-identifier-v5#refusal"
 RESERVED = "subscribe/reserved-option-bits-v5#closure"
 
 # For each expectation checked in: transcripts that conform, transcripts
@@ -278,25 +274,6 @@ CASES = {
                [record("answer", wire.suback(1, [0] * 8 + [0x80] * 4), level=4)]],
         FAIL: [[record("answer", end="eof", level=4)], [record("answer", wire.suback(1, [0] * 8), level=4)],
                [record("answer", wire.suback(1, [0x97] * 12), level=4)]],
-    },
-    SHARED: {
-        PASS: [[record("connack", V5["shared"]), record("answer", disconnect(0x9E)), closed_with("after", op="quiet")],
-               [record("connack", V5["shared"]), record("answer", end="eof"), closed_with("after", op="quiet", end="reset")]],
-        FAIL: [[record("connack", V5["shared"]), record("answer", wire.suback(1, [0x9E], level=5)),
-                record("after", op="quiet", end="quiet")],
-               [record("connack", V5["shared"]), record("answer", disconnect(0x83)), closed_with("after", op="quiet")],
-               [record("connack", V5["shared"]), record("answer", disconnect(0x9E)), record("after", op="quiet", end="quiet")]],
-        NOT_APPLICABLE: [[record("connack", V5["plain"]), record("answer", wire.suback(1, [1], level=5)),
-                          record("after", wire.publish("shared/t", "x", qos=1, packet_id=1, level=5), op="quiet", end="quiet")]],
-    },
-    SUBSCRIPTION_IDENTIFIER: {
-        PASS: [[record("connack", V5["subid"]), record("answer", disconnect(0xA1)), closed_with("after", op="quiet")],
-               [record("connack", V5["subid"]), record("answer", end="reset"), closed_with("after", op="quiet", end="reset")]],
-        FAIL: [[record("connack", V5["subid"]), record("answer", disconnect(0x83)), closed_with("after", op="quiet")],
-               [record("connack", V5["subid"]), record("answer", wire.suback(1, [0], level=5)),
-                record("after", op="quiet", end="quiet")]],
-        NOT_APPLICABLE: [[record("connack", V5["plain"]), record("answer", wire.suback(1, [0], level=5)),
-                          record("after", op="quiet", end="quiet")]],
     },
     RESERVED: {
         PASS: [[closed_with("closure", disconnect(0x81))], [closed_with("closure")], [closed_with("closure", end="reset")]],
@@ -462,7 +439,7 @@ CASES[LIMIT] = {
            [record("connack", ANNOUNCING), record("exact", wire.puback(1, level=5)), closed_with("over")],
            [record("connack", ANNOUNCING), record("exact", wire.puback(1, level=5)),
             closed_with("over", disconnect(0x83))]],
-    NOT_APPLICABLE: [[record("connack", V5["plain"]), record("exact", wire.puback(1, level=5)),
+    NOT_APPLICABLE: [[record("connack", CONNACK_V5), record("exact", wire.puback(1, level=5)),
                       closed_with("over", wire.puback(2, level=5), end="still-open")]],
 }
 
@@ -554,7 +531,7 @@ class Repository(unittest.TestCase):
     def test_each_expectation_has_its_cases(self):
         self.assertEqual(sorted(self.declared), sorted(CASES))
         cited = {SHARE_LITERAL: {"MQTT-3.8.4-1"}, UNSUBSCRIBE_SHARE: {"MQTT-3.10.4-5", "MQTT-3.10.4-4"},
-                 TWELVE: {"MQTT-3.8.4-5"}, SHARED: {"MQTT-4.13.1-1"}, SUBSCRIPTION_IDENTIFIER: {"MQTT-4.13.1-1"},
+                 TWELVE: {"MQTT-3.8.4-5"},
                  RESERVED: {"MQTT-3.8.3-5", "MQTT-4.13.1-1"},
                  STORE_AT_CAPACITY: {"MQTT-3.3.1-5", "MQTT-3.3.1-6", "MQTT-3.3.1-8"},
                  STORE_BEYOND: {"MQTT-3.3.1-5", "MQTT-3.3.1-6", "MQTT-3.3.1-8"},
