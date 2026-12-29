@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
 import re
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -185,6 +189,27 @@ def _stub_tlc(monkeypatch: pytest.MonkeyPatch, outcome: object) -> list[object]:
     monkeypatch.setattr(run_tlc, "tla2tools_jar", lambda: Path("tla2tools.jar"))
     monkeypatch.setattr(run_tlc, "run_check", run_check)
     return ran
+
+
+def test_first_uses_at_once_each_download_the_whole_jar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Several checks may start together where no jar was fetched yet."""
+    jar = b"the jar" * 100_000
+    together = threading.Barrier(4)
+
+    def download(_url: str, timeout: float) -> io.BytesIO:
+        together.wait(timeout)
+        return io.BytesIO(jar)
+
+    monkeypatch.delenv("MQTTIUM_TLA2TOOLS_JAR", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(run_tlc, "TLA2TOOLS_SHA256", hashlib.sha256(jar).hexdigest())
+    monkeypatch.setattr(run_tlc.urllib.request, "urlopen", download)
+    with ThreadPoolExecutor(4) as pool:
+        found = [use.result() for use in [pool.submit(run_tlc.tla2tools_jar) for _ in range(4)]]
+    assert {path.read_bytes() for path in found} == {jar}
+    assert list(found[0].parent.iterdir()) == [found[0]]
 
 
 def test_default_models_directory_is_the_client_one(capsys: pytest.CaptureFixture[str]) -> None:

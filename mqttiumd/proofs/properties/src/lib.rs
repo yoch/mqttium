@@ -4,35 +4,35 @@
 //! compiled without the `mutants` feature.
 //!
 //! Harnesses:
-//! 1. `context_allows_matches_mqtt5_table_2_4`: exhaustive over all 8 inbound
-//!    `Context` values, all `id: u8` (`0..=255`), and representative IDs
-//!    `> 255`.
-//! 2a. `property_scalar_and_varint_rules_exact`: `read_property` over all
-//!     scalar (Byte boolean, Two-Byte, Four-Byte), Variable Byte Integer
-//!     (`0x0b`), and unknown property IDs on arbitrary `0..=5`-byte inputs.
-//! 2b. `property_text_binary_and_user_rules_exact`: `read_property` over all
-//!     10 UTF-8 String (`0x03, 0x08, 0x12, 0x15, 0x1a, 0x1c, 0x1f`), Binary
-//!     Data (`0x09, 0x16`), and User Property (`0x26`) IDs on arbitrary
-//!     `0..=4`-byte inputs (including `0x08` Response Topic empty/wildcard
-//!     rejection with reason `0x90`).
-//! 3a. `properties_context_enforcement_exact`: `read_properties` over all 8
-//!     inbound contexts proving disallowed properties rejected as `Protocol`
-//!     and allowed properties consume the exact declared block.
-//! 3b. `properties_duplicate_rejection_exact`: `read_properties` proving
-//!     duplicate non-`0x26` properties in their legal contexts are rejected as
-//!     `Protocol`.
-//! 3c. `properties_declared_length_bounds_exact`: `read_properties` proving
-//!     declared Property Length cutting mid-property, truncated length, and
-//!     non-canonical length varint are rejected as `Malformed`, while valid
-//!     declared length stops consumption at the exact boundary leaving
-//!     arbitrary trailing bytes untouched.
-//! 4a. `properties_auth_and_non_message_user_props_exact`: `read_properties`
-//!     proving repeated `0x26` accepted in non-message contexts and `0x16`
-//!     Authentication Data without `0x15` Authentication Method rejected as
-//!     `Protocol` while both orderings with `0x15` are accepted.
-//! 4b. `properties_message_user_properties_exact`: `read_properties` in
-//!     `Publish` and `Will` proving adjacent repeated `0x26` User Properties
-//!     stay `Cow::Borrowed` and preserve exact wire bytes and order.
+//! - 1: `context_allows_matches_mqtt5_table_2_4`: exhaustive over all 8 inbound
+//!   `Context` values, all `id: u8` (`0..=255`), and representative IDs
+//!   `> 255`.
+//! - 2a: `property_scalar_and_varint_rules_exact`: `read_property` over all
+//!   scalar (Byte boolean, Two-Byte, Four-Byte), Variable Byte Integer
+//!   (`0x0b`), and unknown property IDs on arbitrary `0..=5`-byte inputs.
+//! - 2b: `property_text_binary_and_user_rules_exact`: `read_property` over all
+//!   10 UTF-8 String (`0x03, 0x08, 0x12, 0x15, 0x1a, 0x1c, 0x1f`), Binary
+//!   Data (`0x09, 0x16`), and User Property (`0x26`) IDs on arbitrary
+//!   `0..=4`-byte inputs (including `0x08` Response Topic empty/wildcard
+//!   rejection with reason `0x90`).
+//! - 3a: `properties_context_enforcement_exact`: `read_properties` over all 8
+//!   inbound contexts proving disallowed properties rejected as `Protocol`
+//!   and allowed properties consume the exact declared block.
+//! - 3b: `properties_duplicate_rejection_exact`: `read_properties` proving
+//!   duplicate non-`0x26` properties in their legal contexts are rejected as
+//!   `Protocol`.
+//! - 3c: `properties_declared_length_bounds_exact`: `read_properties` proving
+//!   declared Property Length cutting mid-property, truncated length, and
+//!   non-canonical length varint are rejected as `Malformed`, while valid
+//!   declared length stops consumption at the exact boundary leaving
+//!   arbitrary trailing bytes untouched.
+//! - 4a: `properties_auth_and_non_message_user_props_exact`: `read_properties`
+//!   proving repeated `0x26` accepted in non-message contexts and `0x16`
+//!   Authentication Data without `0x15` Authentication Method rejected as
+//!   `Protocol` while both orderings with `0x15` are accepted.
+//! - 4b: `properties_message_user_properties_exact`: `read_properties` in
+//!   `Publish` and `Will` proving adjacent repeated `0x26` User Properties
+//!   stay `Cow::Borrowed` and preserve exact wire bytes and order.
 
 #[cfg(kani)]
 mod harnesses {

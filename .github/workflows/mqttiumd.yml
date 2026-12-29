@@ -489,11 +489,13 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           mkdir -p proofs/target/said
-          ls -S proofs/*/proof.toml | cut -d/ -f2 | grep -vx credits |
+          find proofs -mindepth 2 -maxdepth 2 -name proof.toml -printf '%s %P\n' |
+            sort -rn | cut -d' ' -f2 | cut -d/ -f1 | grep -vx credits |
             awk -v part="$PART" 'NR % 2 == part' |
             xargs -P "$(nproc)" -I{} sh -c '
-              python3 proofs/prove.py {} > proofs/target/said/{} 2>&1; ended=$?
-              cat proofs/target/said/{}; exit $ended'
+              python3 proofs/prove.py {} > proofs/target/said/{} 2>&1 ||
+                { cat proofs/target/said/{}; exit 1; }
+              cat proofs/target/said/{}'
 
   # The product as it is: its unit and white-box runtime tests, and the
   # executable in its two modes.

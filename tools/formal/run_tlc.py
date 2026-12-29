@@ -242,11 +242,13 @@ def tla2tools_jar() -> Path:
         if override:
             raise SystemExit(f"MQTTIUM_TLA2TOOLS_JAR does not exist: {jar}")
         jar.parent.mkdir(parents=True, exist_ok=True)
-        partial = jar.with_suffix(".partial")
-        with urllib.request.urlopen(TLA2TOOLS_URL, timeout=120) as response:  # nosec B310
-            with partial.open("wb") as handle:
-                shutil.copyfileobj(response, handle)
-        partial.replace(jar)
+        # Each of several first uses at once has a file of its own.
+        with tempfile.TemporaryDirectory(dir=jar.parent) as directory:
+            partial = Path(directory) / jar.name
+            with urllib.request.urlopen(TLA2TOOLS_URL, timeout=120) as response:  # nosec B310
+                with partial.open("wb") as handle:
+                    shutil.copyfileobj(response, handle)
+            partial.replace(jar)
     actual = _sha256(jar)
     if actual != TLA2TOOLS_SHA256:
         raise SystemExit(

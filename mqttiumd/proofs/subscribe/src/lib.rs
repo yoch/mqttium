@@ -5,43 +5,43 @@
 //! §3.8 / §3.10 / §4.8.2, compiled without the `mutants` feature.
 //!
 //! Harnesses:
-//! 1. `filter_read_short_grammar_and_options_exact`: `Filter::read` (via
-//!    `read_filter`) over MQTT 3.1.1 and MQTT 5.0, SUBSCRIBE and UNSUBSCRIBE,
-//!    all 256 option bytes, and all symbolic `0..=3`-byte filters. Proves
-//!    reserved option bits rejected as `Malformed` (`MQTT-3.8.3-5`), QoS 3 and
-//!    Retain Handling 3 rejected as `Protocol`, empty filters, invalid UTF-8,
-//!    and misplaced wildcards rejected, plus exact decoded QoS, options, and
-//!    cursor advance.
-//! 2. `filter_read_shared_and_no_local_exact`: `Filter::read` over the
-//!    `$share/` family (`$share/g/a`, `$share/g/`, `$share//a`, `$share/+/a`,
-//!    `$share/#/a`) and all 256 option bytes in V3.1.1 and V5.0. Proves
-//!    malformed `$share/` rejected in V5 (`MQTT-4.8.2-1/-2`), allowed in V3.1.1
-//!    when valid 3.1.1 wildcard grammar, and `$share` with No Local rejected
-//!    (`MQTT-3.8.3-4`).
-//! 3. `subscribe_empty_list_zero_id_and_invalid_filter_rejected`:
-//!    `valid_subscribe_with` over MQTT 3.1.1 and MQTT 5.0, SUBSCRIBE and
-//!    UNSUBSCRIBE: zero Packet ID, empty filter list, invalid second filter
-//!    rejected whole-packet before returning, and valid 2-filter packets
-//!    decoded with exact fields.
-//! 4a. `filter_requests_long_subscribe_chunking_exact`: 9-filter
-//!    (> `MAX_FILTERS = 8`) MQTT 5.0 SUBSCRIBE split by
-//!    `FilterRequests::next_unit_with` into 8 + 1 chunks. Proves termination,
-//!    `count <= 8`, exact order and QoS with none lost and none twice,
-//!    `is_read`, and `answer_len()` equal to the MQTT 5.0 SUBACK wire size.
-//! 4b. `filter_requests_long_unsubscribe_chunking_exact`: 9-filter
-//!    (> `MAX_FILTERS = 8`) MQTT 3.1.1 UNSUBSCRIBE split by
-//!    `FilterRequests::next_unit_with` into 8 + 1 chunks. Proves termination,
-//!    exact order with none lost and none twice, `is_read`, and `answer_len()`
-//!    equal to the MQTT 3.1.1 UNSUBACK wire size (4 bytes, no reason codes).
-//! 5. `filter_requests_interleaved_unstorable_exact`: 3-filter SUBSCRIBE with
-//!    leading, middle (break-without-advance), and trailing unstorable filters
-//!    (V5 `max_topic = 1` -> `0x97`; V3.1.1 `to_core = 1` -> `0x80`). Proves no
-//!    filter is skipped or duplicated across the break-without-advance boundary.
-//! 6. `filter_requests_next_request_packaging_exact`: end-to-end
-//!    `valid_subscribe_with` -> `FilterRequests::next_request` ->
-//!    `InboundPacket` on a 2-filter unstorable/storable SUBSCRIBE in V3.1.1 and
-//!    V5.0 (with and without `bounds.bridge`), proving `SharedBytes` /
-//!    `FilterList` packaging, `BRIDGE_OPTIONS`, and exact code order.
+//! - 1: `filter_read_short_grammar_and_options_exact`: `Filter::read` (via
+//!   `read_filter`) over MQTT 3.1.1 and MQTT 5.0, SUBSCRIBE and UNSUBSCRIBE,
+//!   all 256 option bytes, and all symbolic `0..=3`-byte filters. Proves
+//!   reserved option bits rejected as `Malformed` (`MQTT-3.8.3-5`), QoS 3 and
+//!   Retain Handling 3 rejected as `Protocol`, empty filters, invalid UTF-8,
+//!   and misplaced wildcards rejected, plus exact decoded QoS, options, and
+//!   cursor advance.
+//! - 2: `filter_read_shared_and_no_local_exact`: `Filter::read` over the
+//!   `$share/` family (`$share/g/a`, `$share/g/`, `$share//a`, `$share/+/a`,
+//!   `$share/#/a`) and all 256 option bytes in V3.1.1 and V5.0. Proves
+//!   malformed `$share/` rejected in V5 (`MQTT-4.8.2-1/-2`), allowed in V3.1.1
+//!   when valid 3.1.1 wildcard grammar, and `$share` with No Local rejected
+//!   (`MQTT-3.8.3-4`).
+//! - 3: `subscribe_empty_list_zero_id_and_invalid_filter_rejected`:
+//!   `valid_subscribe_with` over MQTT 3.1.1 and MQTT 5.0, SUBSCRIBE and
+//!   UNSUBSCRIBE: zero Packet ID, empty filter list, invalid second filter
+//!   rejected whole-packet before returning, and valid 2-filter packets
+//!   decoded with exact fields.
+//! - 4a: `filter_requests_long_subscribe_chunking_exact`: 9-filter
+//!   (> `MAX_FILTERS = 8`) MQTT 5.0 SUBSCRIBE split by
+//!   `FilterRequests::next_unit_with` into 8 + 1 chunks. Proves termination,
+//!   `count <= 8`, exact order and QoS with none lost and none twice,
+//!   `is_read`, and `answer_len()` equal to the MQTT 5.0 SUBACK wire size.
+//! - 4b: `filter_requests_long_unsubscribe_chunking_exact`: 9-filter
+//!   (> `MAX_FILTERS = 8`) MQTT 3.1.1 UNSUBSCRIBE split by
+//!   `FilterRequests::next_unit_with` into 8 + 1 chunks. Proves termination,
+//!   exact order with none lost and none twice, `is_read`, and `answer_len()`
+//!   equal to the MQTT 3.1.1 UNSUBACK wire size (4 bytes, no reason codes).
+//! - 5: `filter_requests_interleaved_unstorable_exact`: 3-filter SUBSCRIBE with
+//!   leading, middle (break-without-advance), and trailing unstorable filters
+//!   (V5 `max_topic = 1` -> `0x97`; V3.1.1 `to_core = 1` -> `0x80`). Proves no
+//!   filter is skipped or duplicated across the break-without-advance boundary.
+//! - 6: `filter_requests_next_request_packaging_exact`: end-to-end
+//!   `valid_subscribe_with` -> `FilterRequests::next_request` ->
+//!   `InboundPacket` on a 2-filter unstorable/storable SUBSCRIBE in V3.1.1 and
+//!   V5.0 (with and without `bounds.bridge`), proving `SharedBytes` /
+//!   `FilterList` packaging, `BRIDGE_OPTIONS`, and exact code order.
 
 #[cfg(kani)]
 mod harnesses {
