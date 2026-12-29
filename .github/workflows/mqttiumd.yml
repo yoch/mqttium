@@ -379,7 +379,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crates: [changes command durable-ack lease-lighten log-frame window, recipe wire]
+        crates: [changes command durable-ack lease-lighten log-frame window, exchange-in, recipe wire]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

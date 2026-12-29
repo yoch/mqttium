@@ -6,10 +6,14 @@ use crate::credits::Account;
 
 #[cfg(test)]
 mod indexes;
+#[cfg(kani)]
+pub mod proof;
 #[cfg(test)]
 mod transitions;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+// Without a tag of its own the proof takes four times the memory.
+#[cfg_attr(kani, repr(u8))]
 pub(super) enum SlotState {
     /// With its topic: a message at QoS 0 waits for it (`Owner::commands_ahead`).
     AdmissionPending(InFlight, SharedBytes),
@@ -184,6 +188,8 @@ pub(super) struct Due {
 
 /// What happens to an exchange.
 #[derive(Debug)]
+// As `SlotState`.
+#[cfg_attr(kani, repr(u8))]
 pub(super) enum Event {
     /// Another message takes its Packet Identifier, at QoS 1: its client has
     /// forgotten it (`Slot::owns`), and its command goes on, for its

@@ -1,0 +1,117 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-core/src/owner/exchange.rs"
+kani_flags = ["--no-memory-safety-checks", "--no-assertion-reach-checks"]
+harnesses = [
+    "a_commit_is_answered_once",
+    "a_copy_opens_nothing_and_is_answered_once_stored",
+    "a_held_answer_leaves_or_is_lost",
+    "a_message_is_replaced_or_its_command_goes_on",
+    "a_puback_leaves_with_the_result",
+    "a_publish_comes_again",
+    "a_pubrel_asks_for_the_release",
+    "a_pubrel_is_answered_after_the_release",
+    "a_refusal_accepts_nothing",
+    "a_release_is_refused",
+    "a_release_is_submitted",
+    "a_result_is_known",
+    "a_session_ends",
+    "an_answer_that_leaves_was_owed",
+    "an_exchange_ends",
+    "an_exchange_opens_valid",
+    "an_unknown_result_answers_nothing",
+]
+
+# A PUBREL is taken in any state: a command with the store is lost.
+[[mutants]]
+name = "state-not-checked"
+find = "Event::ReleaseRequested { pubrel } if self.awaits_release() => {"
+replace = "Event::ReleaseRequested { pubrel } => {"
+harnesses = ["a_pubrel_asks_for_the_release"]
+fails = ["E1: the event is refused, or leaves what the table says"]
+
+# The bytes of a message that the store has are never given back.
+[[mutants]]
+name = "lighter-forgotten"
+find = '''
+                self.state = SlotState::AwaitPubrel;
+                return Ok(After::Lighter);
+'''
+replace = '''
+                self.state = SlotState::AwaitPubrel;
+'''
+harnesses = ["a_result_is_known"]
+fails = ["E1: the event is refused, or leaves what the table says"]
+
+# The command of a session that ended is not marked: its answer would leave.
+[[mutants]]
+name = "retired-forgotten"
+find = "Event::SessionEnded if admitting || releasing || refused => self.retired = true,"
+replace = "Event::SessionEnded if admitting || releasing || refused => {}"
+harnesses = ["a_session_ends"]
+fails = ["E7: a command outlives its session, and says so"]
+
+# An answer leaves for a session that ended, and the row never ends.
+[[mutants]]
+name = "answer-after-the-session"
+find = "let answers = admitting && !self.retired;"
+replace = "let answers = admitting;"
+harnesses = ["a_result_is_known"]
+fails = ["E1: the event is refused, or leaves what the table says"]
+
+# A refused release that is still owed is dropped.
+[[mutants]]
+name = "owed-release-dropped"
+find = "|| (refused && self.retired) =>"
+replace = "|| refused =>"
+harnesses = ["an_exchange_ends"]
+fails = ["E1: the event is refused, or leaves what the table says"]
+
+# The copy of a message that is being stored is refused by its row.
+[[mutants]]
+name = "copy-refused"
+find = "if self.unanswered() || self.awaits_release() => {"
+replace = "if self.awaits_release() => {"
+harnesses = ["a_copy_opens_nothing_and_is_answered_once_stored"]
+fails = ["T1: no planned event is refused"]
+
+# A copy gets a PUBREC while the message is being stored.
+[[mutants]]
+name = "pubrec-before-the-commit"
+find = "SlotState::AdmissionPending(..) => crate::durable_ack::InboundStage::AdmissionPending,"
+replace = "SlotState::AdmissionPending(..) => crate::durable_ack::InboundStage::AwaitPubrel,"
+harnesses = ["a_copy_opens_nothing_and_is_answered_once_stored"]
+fails = ["T4: no answer accepts a message that the store does not have"]
+
+# A copy that comes on another connection is taken for another message.
+[[mutants]]
+name = "copy-taken-for-another"
+find = "&& self.digest.is_none_or(|digest| digest == says()))"
+replace = "&& self.digest.is_none_or(|digest| digest != says()))"
+harnesses = ["a_copy_opens_nothing_and_is_answered_once_stored"]
+fails = ["T6: a copy waits only for an exchange that ends"]
+
+# A PUBREL ends at once, with its PUBCOMP, an exchange that the store has.
+[[mutants]]
+name = "ended-without-the-store"
+find = "if self.in_memory && (written || self.awaits_release() || requested) =>"
+replace = "if written || self.awaits_release() || requested =>"
+harnesses = ["an_exchange_ends"]
+fails = ["E1: the event is refused, or leaves what the table says"]
+
+# A refusal that leaves is taken for an acceptance.
+[[mutants]]
+name = "refusal-accepts"
+find = '''
+                OutboundFrame::Pubrec {
+                    reason: AckReason::Success,
+                    ..
+                },
+                _,
+            ) => Self::AwaitPubrel,'''
+replace = '''
+                OutboundFrame::Pubrec { .. },
+                _,
+            ) => Self::AwaitPubrel,'''
+harnesses = ["a_refusal_accepts_nothing"]
+fails = ["T3: the row says what the store has"]
