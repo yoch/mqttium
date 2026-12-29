@@ -14,6 +14,7 @@ use crate::contract::live::LiveMessage;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::CopyProperties;
 use crate::contract::pubsub::{GrantedSubscriptionChange, LiveOrigin};
+use crate::contract::subscription_id::ReceiverIds;
 
 /// Whether `filter` may match a topic of the broker: one that begins with a
 /// wildcard does not (MQTT-4.7.2-1).
@@ -110,23 +111,28 @@ impl Owner {
             .filter(|reader| self.connection_of(reader.session).is_some())
             .map(|reader| self.broker_target(reader.session, reader.rap))
             .collect();
-        Ok(self.broker_batch(topic, payload, false, targets))
+        let ids = selected.identifiers().cloned();
+        Ok(self.broker_batch((topic, payload, ids), false, targets))
     }
 
     /// `payload`, the present value of `topic`, for `session`, which has just
-    /// subscribed to it: with RETAIN 1. `None` if its client may not read the
-    /// topic, or has left.
+    /// subscribed to it by `filter`: with RETAIN 1, and the identifier of that
+    /// subscription alone. `None` if its client may not read the topic, or has
+    /// left.
     #[must_use]
     pub fn broker_message_to(
         &self,
-        session: SessionId,
+        (session, filter): (SessionId, &SharedBytes),
         topic: &SharedBytes,
         payload: &SharedBytes,
     ) -> Option<LiveQos0Batch> {
         self.connection_of(session)?;
         let allowed = self.may_read(session, topic.as_slice());
         let targets = allowed.then(|| self.broker_target(session, true));
-        self.broker_batch(topic, payload, true, targets.into_iter().collect())
+        let &route = self.route_by_key.get(&(session, filter.clone()))?;
+        let id = self.routes.as_slice()[route].identifier;
+        let ids = id.and_then(|id| ReceiverIds::new(alloc::vec![(session, id)]).ok()?);
+        self.broker_batch((topic, payload, ids), true, targets.into_iter().collect())
     }
 
     fn broker_target(&self, session: SessionId, retain: bool) -> LiveQos0Target {
@@ -139,8 +145,7 @@ impl Owner {
 
     fn broker_batch(
         &self,
-        topic: &SharedBytes,
-        payload: &SharedBytes,
+        (topic, payload, identifiers): (&SharedBytes, &SharedBytes, Option<ReceiverIds<SessionId>>),
         present: bool,
         targets: Vec<LiveQos0Target>,
     ) -> Option<LiveQos0Batch> {
@@ -150,7 +155,10 @@ impl Owner {
             topic: topic.clone(),
             payload: payload.clone(),
             expiry: None,
-            properties: CopyProperties::default(),
+            properties: CopyProperties {
+                message: None,
+                identifiers,
+            },
         };
         (!targets.is_empty()).then_some(LiveQos0Batch { message, targets })
     }

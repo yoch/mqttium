@@ -369,7 +369,8 @@ impl Runtime<'_> {
                 let (filter, name) = (reader.filter.as_slice(), topic.name.as_slice());
                 let present = mqttiumd_contract::topic::matches(filter, name)
                     .then(|| {
-                        (self.owner).broker_message_to(reader.session, &topic.name, &topic.text)
+                        let reader = (reader.session, &reader.filter);
+                        (self.owner).broker_message_to(reader, &topic.name, &topic.text)
                     })
                     .flatten();
                 if let Some(message) = present

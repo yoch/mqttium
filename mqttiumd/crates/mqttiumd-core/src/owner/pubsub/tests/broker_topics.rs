@@ -3,6 +3,7 @@ use super::replays::{change, subscribe, unsubscribe};
 use super::*;
 use crate::contract::access::AccessCheck;
 use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
+use crate::contract::subscription_id::SubscriptionId;
 
 const VERSION: &[u8] = b"$SYS/broker/version";
 const UPTIME: &[u8] = b"$SYS/broker/uptime";
@@ -87,35 +88,48 @@ fn a_wildcard_first_reads_no_topic_of_the_broker() {
 }
 
 /// A new value has RETAIN 0, or 1 where Retain As Published asks for it; the
-/// present one, after a SUBSCRIBE, has RETAIN 1. A client that has left is
-/// given neither.
+/// present one, after a SUBSCRIBE, has RETAIN 1. Each has the identifiers of the
+/// subscriptions that it is for: all those that match, or the new one. A client
+/// that has left is given neither.
 #[test]
 fn a_value_goes_to_the_connected_readers_of_its_topic() {
     for as_published in [false, true] {
         let mut owner = world();
         let options = SubscriptionOptions::from_bits(u8::from(as_published) << 3).unwrap();
-        let filter = SubscriptionFilter {
-            filter: bytes(VERSION),
-            qos: Qos::AtLeastOnce,
-            options,
-            identifier: None,
-        };
-        let packet = InboundPacket::Subscribe {
-            packet_id: InboundPacketId::new(1).unwrap(),
-            filters: FilterList::copy_from(&[filter]).unwrap(),
-            denied: 0,
-        };
-        change(&mut owner, packet, None);
+        for (filter, id) in [(VERSION, 200), (b"$SYS/#", 7)] {
+            let filter = SubscriptionFilter {
+                filter: bytes(filter),
+                qos: Qos::AtLeastOnce,
+                options,
+                identifier: SubscriptionId::new(id),
+            };
+            let packet = InboundPacket::Subscribe {
+                packet_id: InboundPacketId::new(1).unwrap(),
+                filters: FilterList::copy_from(&[filter]).unwrap(),
+                denied: 0,
+            };
+            change(&mut owner, packet, None);
+        }
         assert_eq!(given(&owner, VERSION), [(TARGET, as_published)]);
-        assert!(given(&owner, UPTIME).is_empty());
-        let present =
-            |owner: &Owner| owner.broker_message_to(TARGET, &bytes(VERSION), &bytes(b"v"));
+        assert_eq!(given(&owner, UPTIME), [(TARGET, as_published)]);
+        let present = |owner: &Owner| {
+            let reader = (TARGET, &bytes(VERSION));
+            owner.broker_message_to(reader, &bytes(VERSION), &bytes(b"v"))
+        };
+        let identifiers = |batch: &crate::owner::LiveQos0Batch| {
+            let own = batch.message.properties.of(TARGET);
+            let ids = own.and_then(|own| own.subscription_ids.clone());
+            let ids = ids.expect("it has some");
+            ids.iter().map(SubscriptionId::get).collect::<Vec<_>>()
+        };
         let origin = |batch: &crate::owner::LiveQos0Batch| {
             crate::contract::pubsub::Qos0Origin::Live(batch.message.origin).is_present_value()
         };
         assert!(present(&owner).as_ref().is_some_and(origin));
         let new = owner.broker_message(&bytes(VERSION), &bytes(b"v")).unwrap();
         assert!(!new.as_ref().is_some_and(origin));
+        assert_eq!(new.as_ref().map(identifiers), Some(vec![7, 200]));
+        assert_eq!(present(&owner).as_ref().map(identifiers), Some(vec![200]));
         assert_eq!(receivers(present(&owner)), [(TARGET, true)]);
         let _ = apply(
             &mut owner,
@@ -151,7 +165,8 @@ fn a_client_is_given_the_values_it_may_read() {
     owner.set_access(alloc::sync::Arc::new(NoUptime));
     for (topic, may) in [(VERSION, true), (UPTIME, false)] {
         assert_eq!(!given(&owner, topic).is_empty(), may);
-        let present = owner.broker_message_to(TARGET, &bytes(topic), &bytes(b"v"));
+        let reader = (TARGET, &bytes(b"$SYS/#"));
+        let present = owner.broker_message_to(reader, &bytes(topic), &bytes(b"v"));
         assert_eq!(present.is_some(), may);
     }
 }

@@ -814,7 +814,7 @@ impl Owner {
                 // of a PUBLISH do. Read after it, they could come behind what the
                 // client says next (`models/wills-together`).
                 let bytes = || super::pubsub::carried_bytes(topic, payload, None);
-                let (claims, unclaimed) = self.local_claims(&selected, (retain, false), bytes());
+                let (claims, unclaimed) = self.plan_claims(&selected, (retain, false), bytes());
                 (will, claims, unclaimed)
             };
         let submitted = Self::with_claims(will, &claims).and_then(|recipe| {
