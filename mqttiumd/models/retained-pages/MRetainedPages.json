@@ -1,0 +1,163 @@
+{
+  "module": "MRetainedPages.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Retained messages of a subscription served in pages with per-occurrence frozen grants, interval-kept old values owned by the greatest open cutoff, between-group hand-over reclamation and cap eviction without moving cutoffs, log frames naming both served messages and after_topic, same-session group splitting, and restart equivalence even when the restarted store holds a superset of old values.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/retained.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/group.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/src/log.rs"
+  ],
+  "mutant_actions": {
+    "GroupUnsubThenPage": "a group is cut before a page following a command of the same session; this action exists only for the Rule 6 mutant"
+  },
+  "witnesses": {
+    "ClosedAlwaysDrains": [
+      "MRetainedPages-reach-reclaim.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MRetainedPages-safety.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeliveredExact",
+        "NoDuplicate",
+        "NoNewerThanCutoff",
+        "ExpireKeepsNone",
+        "OwnerValid",
+        "CleanLeavesNoDead",
+        "RestartExact"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MRetainedPages-liveness.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OwnerValid",
+        "CleanLeavesNoDead",
+        "RestartExact"
+      ],
+      "property": "ClosedAlwaysDrains",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MRetainedPages-mut-r1-live-qos.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DeliveredExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_replays_in_pages"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedPages-mut-r2-keep-expired.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ExpireKeepsNone",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_replays_in_pages"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedPages-mut-r3-min-cutoff-only.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "CleanLeavesNoDead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/retained.rs",
+          "test": "a_large_replay_comes_in_pages"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedPages-mut-r4-move-cutoff.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoNewerThanCutoff",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "volatile_replays_in_pages"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedPages-mut-r5-no-after.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "RestartExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/src/log.rs",
+          "test": "the_record_of_a_page_says_what_it_served"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedPages-mut-r6-no-same-split.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "RestartExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/group.rs",
+          "test": "a_page_in_a_group_comes_back_as_it_was_served"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedPages-reach-old-served.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOldServedWitness"
+    },
+    {
+      "config": "MRetainedPages-reach-cap.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCapWitness"
+    },
+    {
+      "config": "MRetainedPages-reach-group-pub-page.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGroupPubPageWitness"
+    },
+    {
+      "config": "MRetainedPages-reach-group-fail-sub.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGroupFailSubWitness"
+    },
+    {
+      "config": "MRetainedPages-reach-restart-mid-replay.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRestartMidReplayWitness"
+    },
+    {
+      "config": "MRetainedPages-reach-reclaim.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReclaimWitness"
+    }
+  ]
+}
