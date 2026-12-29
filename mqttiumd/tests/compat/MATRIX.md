@@ -3,9 +3,9 @@
 Written by `tests/compat/run.py`: regenerate it with the command in
 `tests/compat/README.md` and copy `matrix.md` here; do not edit it by hand.
 
-- broker: `mqttiumd` built from commit `86886a3b88e3df19ad60231b31f75f943c521bbf`, with `--delivery-shards 0`
+- broker: `mqttiumd` built from commit `4e094e755b340138de0c87141f5a4123e9e0b164`
 - reference: Mosquitto 2.1.4, the version `tests/compat/build-reference.sh` builds
-- scenarios played: 137
+- scenarios played: 141
 
 `same` means equal normalized transcripts on the scenario played, nothing
 more. A difference is not a failure of mqttiumd by itself: Mosquitto is not
@@ -19,19 +19,19 @@ the oracle, the MQTT specification is. Each difference is classified in
 
 ## Summary
 
-137 scenarios: 108 `same`, 12 `profile-refused`, 7 `reference-nonconformant`, 10 `unspecified`.
+141 scenarios: 117 `same`, 6 `profile-refused`, 7 `reference-nonconformant`, 11 `unspecified`.
 
 | Area | same | profile-refused | reference-nonconformant | defect | unspecified | total |
 | - | -: | -: | -: | -: | -: | -: |
 | connect | 19 | 6 | 0 | 0 | 1 | 26 |
 | session | 9 | 0 | 4 | 0 | 1 | 14 |
-| subscribe | 18 | 4 | 0 | 0 | 4 | 26 |
-| publish | 22 | 0 | 1 | 0 | 3 | 26 |
+| subscribe | 21 | 0 | 0 | 0 | 5 | 26 |
+| publish | 23 | 0 | 1 | 0 | 3 | 27 |
 | retained | 14 | 0 | 0 | 0 | 0 | 14 |
-| properties | 8 | 1 | 0 | 0 | 0 | 9 |
-| will | 13 | 1 | 2 | 0 | 0 | 16 |
+| properties | 9 | 0 | 0 | 0 | 0 | 9 |
+| will | 17 | 0 | 2 | 0 | 0 | 19 |
 | errors | 5 | 0 | 0 | 0 | 1 | 6 |
-| **all** | 108 | 12 | 7 | 0 | 10 | 137 |
+| **all** | 117 | 6 | 7 | 0 | 11 | 141 |
 
 ## Expectations on mqttiumd's transcript
 
@@ -39,7 +39,7 @@ What a normative statement requires of the broker in a scenario, whatever Mosqui
 does there. A `fail` is listed in `expectations-open.json` or fails the run; the
 column of the reference is information.
 
-35 expectations: 34 `pass`, 0 `fail` (0 listed as open), 1 `not-applicable`.
+33 expectations: 32 `pass`, 0 `fail` (0 listed as open), 1 `not-applicable`.
 
 | Expectation | MQTT | Statement | Requires | mqttiumd | Observed on mqttiumd | Mosquitto |
 | - | - | - | - | - | - | - |
@@ -50,13 +50,13 @@ column of the reference is information.
 | `publish/over-maximum-packet-size-qos1-v5#not-redelivered` | 5.0 | MQTT-3.1.2-25, with MQTT-3.2.2-3 for Session Present | The resumed session (Session Present 1), which now accepts 1024 bytes, is sent nothing for the discarded message: the first PUBLISH it reads is a new message, with DUP 0 | pass | resumed: recv [CONNACK reason=0x00 session_present=true] ok; no-redelivery: quiet [] quiet; next: recv [PUBLISH packet_id=1 dup=false payload="next" topic="limit/t"] ok | pass |
 | `publish/over-maximum-packet-size-qos2-v5#discarded` | 5.0 | MQTT-3.1.2-25, with MQTT-3.1.2-24 for the size of what is sent | Nothing is sent for the message that would take 114 bytes and the connection stays open; the next message is delivered in a packet of at most 64 bytes, and nothing follows it | pass | large: quiet [] quiet; small: recv [PUBLISH packet_id=1 dup=false payload="small" topic="limit/t" wire_bytes=19] ok; after-small: quiet [] quiet | pass |
 | `publish/over-maximum-packet-size-qos2-v5#not-redelivered` | 5.0 | MQTT-3.1.2-25, with MQTT-3.2.2-3 for Session Present | The resumed session (Session Present 1), which now accepts 1024 bytes, is sent nothing for the discarded message: the first PUBLISH it reads is a new message, with DUP 0 | pass | resumed: recv [CONNACK reason=0x00 session_present=true] ok; no-redelivery: quiet [] quiet; next: recv [PUBLISH packet_id=1 dup=false payload="next" topic="limit/t"] ok | pass |
-| `publish/receive-maximum-inbound-v5#connection-receive-maximum` | 5.0 | MQTT-3.3.4-7, MQTT-4.13.1-1 | The ninth outstanding QoS 2 PUBLISH on one connection with Receive Maximum eight requires closure. | pass | connection: recv [CONNACK reason=0x00 receive_maximum=8] ok; accepted-1: recv [PUBREC packet_id=1 reason=0x00] ok; accepted-2: recv [PUBREC packet_id=2 reason=0x00] ok; accepted-3: recv [PUBREC packet_id=3 reason=0x00] ok; accepted-4: recv [PUBREC packet_id=4 reason=0x00] ok; accepted-5: recv [PUBREC packet_id=5 reason=0x00] ok; accepted-6: recv [PUBREC packet_id=6 reason=0x00] ok; accepted-7: recv [PUBREC packet_id=7 reason=0x00] ok; accepted-8: recv [PUBREC packet_id=8 reason=0x00] ok; ninth: until_close [DISCONNECT reason=0x93] eof | fail |
+| `publish/receive-maximum-inbound-v5#connection-receive-maximum` | 5.0 | MQTT-3.3.4-7, MQTT-4.13.1-1 | One more outstanding QoS 2 PUBLISH on one connection than its Receive Maximum requires closure. | pass | connection: recv [CONNACK reason=0x00 receive_maximum=20] ok; accepted-1: recv [PUBREC packet_id=1 reason=0x00] ok; accepted-2: recv [PUBREC packet_id=2 reason=0x00] ok; accepted-3: recv [PUBREC packet_id=3 reason=0x00] ok; accepted-4: recv [PUBREC packet_id=4 reason=0x00] ok; accepted-5: recv [PUBREC packet_id=5 reason=0x00] ok; accepted-6: recv [PUBREC packet_id=6 reason=0x00] ok; accepted-7: recv [PUBREC packet_id=7 reason=0x00] ok; accepted-8: recv [PUBREC packet_id=8 reason=0x00] ok; accepted-9: recv [PUBREC packet_id=9 reason=0x00] ok; accepted-10: recv [PUBREC packet_id=10 reason=0x00] ok; accepted-11: recv [PUBREC packet_id=11 reason=0x00] ok; accepted-12: recv [PUBREC packet_id=12 reason=0x00] ok; accepted-13: recv [PUBREC packet_id=13 reason=0x00] ok; accepted-14: recv [PUBREC packet_id=14 reason=0x00] ok; accepted-15: recv [PUBREC packet_id=15 reason=0x00] ok; accepted-16: recv [PUBREC packet_id=16 reason=0x00] ok; accepted-17: recv [PUBREC packet_id=17 reason=0x00] ok; accepted-18: recv [PUBREC packet_id=18 reason=0x00] ok; accepted-19: recv [PUBREC packet_id=19 reason=0x00] ok; accepted-20: recv [PUBREC packet_id=20 reason=0x00] ok; one-more: until_close [DISCONNECT reason=0x93] eof | fail |
 | `retained/forty-topics-qos1-v4#store` | 3.1.1 | MQTT-3.3.1-6, with MQTT-3.3.1-5 for the store and MQTT-3.3.1-8 for the RETAIN flag | The SUBACK and the 40 retained messages, one for each topic, with its payload and RETAIN 1, each once and in any order; then nothing | pass | retained: drain [41 packets: 1 SUBACK, 40 PUBLISH] ok; after: quiet [] quiet | pass |
 | `retained/thirty-two-topics-qos1-v4#store` | 3.1.1 | MQTT-3.3.1-6, with MQTT-3.3.1-5 for the store and MQTT-3.3.1-8 for the RETAIN flag | The SUBACK and the 32 retained messages, one for each topic, with its payload and RETAIN 1, each once and in any order; then nothing | pass | retained: drain [33 packets: 1 SUBACK, 32 PUBLISH] ok; after: quiet [] quiet | pass |
-| `session/ninth-exchange-after-reconnection-v4#resumed-exchanges` | 3.1.1 | MQTT-4.3.3-2, MQTT-4.5.0-1 | The session resumes and the QoS 1 subscriber receives all eight accepted messages. | pass | resume: recv [CONNACK reason=0x00 session_present=true] ok; subscription: recv [SUBACK packet_id=1 codes=0x01] ok; deliveries: drain [PUBLISH packet_id=1 payload="m1" qos=1 topic="ninth/t", PUBLISH packet_id=2 payload="m2" qos=1 topic="ninth/t", PUBLISH packet_id=3 payload="m3" qos=1 topic="ninth/t", PUBLISH packet_id=4 payload="m4" qos=1 topic="ninth/t", PUBLISH packet_id=5 payload="m5" qos=1 topic="ninth/t", PUBLISH packet_id=6 payload="m6" qos=1 topic="ninth/t", PUBLISH packet_id=7 payload="m7" qos=1 topic="ninth/t", PUBLISH packet_id=8 payload="m8" qos=1 topic="ninth/t"] idle | pass |
-| `session/ninth-exchange-after-reconnection-v4#accepted-ninth` | 3.1.1 | MQTT-4.3.3-2, MQTT-4.5.0-1 | An affirmative PUBREC for the ninth PUBLISH transfers ownership, including onward delivery. | not-applicable | ninth: until_close [] eof | fail |
-| `session/ninth-exchange-after-reconnection-v5#resumed-exchanges` | 5.0 | MQTT-4.3.3-8, MQTT-4.5.0-1 | The session resumes and the QoS 1 subscriber receives all eight accepted messages. | pass | resume: recv [CONNACK reason=0x00 session_present=true] ok; subscription: recv [SUBACK packet_id=1 codes=0x01] ok; deliveries: drain [PUBLISH packet_id=1 payload="m1" qos=1 topic="ninth/t", PUBLISH packet_id=2 payload="m2" qos=1 topic="ninth/t", PUBLISH packet_id=3 payload="m3" qos=1 topic="ninth/t", PUBLISH packet_id=4 payload="m4" qos=1 topic="ninth/t", PUBLISH packet_id=5 payload="m5" qos=1 topic="ninth/t", PUBLISH packet_id=6 payload="m6" qos=1 topic="ninth/t", PUBLISH packet_id=7 payload="m7" qos=1 topic="ninth/t", PUBLISH packet_id=8 payload="m8" qos=1 topic="ninth/t"] idle | pass |
-| `session/ninth-exchange-after-reconnection-v5#fresh-window` | 5.0 | MQTT-3.3.4-7, MQTT-4.9.0-1, MQTT-4.9.0-2 | The first QoS 2 PUBLISH on the new connection cannot exceed its Receive Maximum of eight. | pass | new-connection: recv [CONNACK reason=0x00 receive_maximum=8] ok; ninth: until_close [DISCONNECT reason=0x97] eof | pass |
+| `session/one-more-exchange-after-reconnection-v4#resumed-exchanges` | 3.1.1 | MQTT-4.3.3-2, MQTT-4.5.0-1 | The session resumes and the QoS 1 subscriber receives all the accepted messages. | pass | resume: recv [CONNACK reason=0x00 session_present=true] ok; subscription: recv [SUBACK packet_id=1 codes=0x01] ok; deliveries: drain [20 packets: 20 PUBLISH] idle | pass |
+| `session/one-more-exchange-after-reconnection-v4#accepted-one-more` | 3.1.1 | MQTT-4.3.3-2, MQTT-4.5.0-1 | An affirmative PUBREC for the PUBLISH over the window transfers ownership, including onward delivery. | not-applicable | one-more: until_close [] eof | fail |
+| `session/one-more-exchange-after-reconnection-v5#resumed-exchanges` | 5.0 | MQTT-4.3.3-8, MQTT-4.5.0-1 | The session resumes and the QoS 1 subscriber receives all the accepted messages. | pass | resume: recv [CONNACK reason=0x00 session_present=true] ok; subscription: recv [SUBACK packet_id=1 codes=0x01] ok; deliveries: drain [20 packets: 20 PUBLISH] idle | pass |
+| `session/one-more-exchange-after-reconnection-v5#fresh-window` | 5.0 | MQTT-3.3.4-7, MQTT-4.9.0-1, MQTT-4.9.0-2 | The first QoS 2 PUBLISH on the new connection cannot exceed its Receive Maximum. | pass | new-connection: recv [CONNACK reason=0x00 receive_maximum=20] ok; one-more: until_close [DISCONNECT reason=0x97] eof | pass |
 | `session/redelivery-pubrel-after-expiry-v5#resume-pubrel` | 5.0 | MQTT-4.4.0-1, MQTT-4.3.3-7, MQTT-4.3.3-13 | The resumed session resends the outstanding PUBREL with its original identifier. | pass | first-release: recv [PUBREL packet_id=1 reason=0x00] ok; resume: recv [CONNACK reason=0x00 session_present=true, PUBREL packet_id=1 reason=0x00] ok; completed: quiet [] quiet | fail |
 | `session/restart-3759-v5#persistent-delivery` | 5.0 | MQTT-3.1.2-23, MQTT-3.2.2-3, MQTT-4.5.0-1 | The subscriber resumes and receives its queued QoS 1 publication once after the restart. | pass | fresh: recv [CONNACK reason=0x00 session_present=false] ok; subscribed: recv [SUBACK packet_id=1 codes=0x01] ok; accepted: recv [PUBACK packet_id=1 reason=0x00] ok; resumed: recv [CONNACK reason=0x00 session_present=true] ok; delivery: recv [PUBLISH packet_id=1 payload="queued" qos=1 topic="restart/offline"] ok; complete: quiet [] quiet | fail |
 | `session/restart-3760-v5#persistent-delivery` | 5.0 | MQTT-3.1.2-8, MQTT-3.1.2-10, MQTT-3.1.2-23, MQTT-3.2.2-3 | The subscriber resumes and receives its queued QoS 1 publication once after the restart. | pass | fresh: recv [CONNACK reason=0x00 session_present=false] ok; subscribed: recv [SUBACK packet_id=1 codes=0x01] ok; owner: recv [CONNACK reason=0x00 session_present=false] ok; resumed: recv [CONNACK reason=0x00 session_present=true] ok; delivery: recv [PUBLISH packet_id=1 payload="shutdown" qos=1 topic="restart/will"] ok; complete: quiet [] quiet | fail |
@@ -65,9 +65,7 @@ column of the reference is information.
 | `subscribe/many-filters-effective-v5#granted` | 5.0 | MQTT-3.8.4-5: the responses of the sequence are combined into a single SUBACK | One SUBACK with twelve codes, each the grant of QoS 0 that a SUBSCRIBE of that filter alone receives | pass | answer: recv [SUBACK packet_id=1 codes=0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00] ok | pass |
 | `subscribe/many-filters-effective-v5#effective` | 5.0 | MQTT-3.8.4-5: every filter is handled as a SUBSCRIBE of its own | The twelfth filter is a subscription: the message published on it is delivered | pass | delivered: recv [PUBLISH payload="twelfth" topic="eff/11"] ok | pass |
 | `subscribe/reserved-option-bits-v5#closure` | 5.0 | MQTT-3.8.3-5, with MQTT-4.13.1-1 for the closure | The connection is closed, and a DISCONNECT sent before closing carries 0x81 (Malformed Packet) | pass | closure: until_close [DISCONNECT reason=0x81] eof | pass |
-| `subscribe/share-literal-filter-v4#suback` | 3.1.1 | MQTT-3.8.4-1, with MQTT-3.8.4-2 for the Packet Identifier and MQTT-3.8.4-5 for the return code | A SUBACK with the Packet Identifier of the SUBSCRIBE and one return code, a granted QoS or 0x80 (Failure) | pass | answer: recv [SUBACK packet_id=2561 codes=0x80] ok | pass |
-| `subscribe/shared-subscription-v5#refusal` | 5.0 | MQTT-4.13.1-1, with section 3.2.2.3.13: the Protocol Error has the Reason Code 0x9E | Where CONNACK announces Shared Subscription Available 0: the connection is closed, and a DISCONNECT sent before closing carries 0x9E | pass | connack: recv [CONNACK reason=0x00 shared_subscription_available=0] ok; answer: recv [DISCONNECT reason=0x9e] ok; after: quiet [] eof | not-applicable |
-| `subscribe/subscription-identifier-v5#refusal` | 5.0 | MQTT-4.13.1-1, with section 3.2.2.3.12: the Protocol Error has the Reason Code 0xA1 | Where CONNACK announces Subscription Identifier Available 0: the connection is closed, and a DISCONNECT sent before closing carries 0xA1 | pass | connack: recv [CONNACK reason=0x00 subscription_identifier_available=0] ok; answer: recv [DISCONNECT reason=0xa1] ok; after: quiet [] eof | not-applicable |
+| `subscribe/share-literal-filter-v4#suback` | 3.1.1 | MQTT-3.8.4-1, with MQTT-3.8.4-2 for the Packet Identifier and MQTT-3.8.4-5 for the return code | A SUBACK with the Packet Identifier of the SUBSCRIBE and one return code, a granted QoS or 0x80 (Failure) | pass | answer: recv [SUBACK packet_id=2561 codes=0x00] ok | pass |
 | `subscribe/twelve-filters-v4#suback` | 3.1.1 | MQTT-3.8.4-5 | A SUBACK with twelve return codes, each a granted QoS or 0x80 (Failure) | pass | answer: recv [SUBACK packet_id=1 codes=0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00] ok | pass |
 | `subscribe/unsubscribe-nine-filters-v4#acknowledged` | 3.1.1 | MQTT-3.10.4-6: one UNSUBACK for the sequence | One UNSUBACK for the nine filters | pass | answer: recv [UNSUBACK packet_id=3] ok | pass |
 | `subscribe/unsubscribe-nine-filters-v4#effective` | 3.1.1 | MQTT-3.10.4-6: every filter is handled as an UNSUBSCRIBE of its own | The ninth subscription is removed: the next message the subscriber reads is the one published on the filter it kept | pass | next: recv [PUBLISH payload="kept" topic="nine/9"] ok | pass |
@@ -90,6 +88,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | - | - | - | -: | -: | -: |
 | `publish/burst-qos0-v4` | sub | PUBLISH | 100 | 100 | 100 |
 | `publish/pipelined-qos1-v4` | pub | PUBACK | 20 | 20 | 20 |
+| `publish/pipelined-qos1-v5` | pub | PUBACK | 60 | 60 | 60 |
 | `retained/forty-topics-v4` | sub | PUBLISH | 40 | 40 | 40 |
 
 ## Scenarios
@@ -102,7 +101,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `connect/clean-start-discards-session-v4` | 3.1.1 | same | Clean Session 1 discards a kept session: Session Present 0, the old subscription no longer routes, and nothing is left for a later resume. |
 | `connect/clean-start-v4` | 3.1.1 | same | A first CONNECT with Clean Session/Clean Start 1 is accepted with Session Present 0. |
 | `connect/clean-start-v5` | 5.0 | same | A first CONNECT with Clean Session/Clean Start 1 is accepted with Session Present 0. |
-| `connect/connack-capabilities-v5` | 5.0 | profile-refused | Mosquitto announces Receive Maximum 20, Topic Alias Maximum 10 and Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Receive Maximum 8, Maximum Packet Size 1 048 584, Topic Alias Maximum 0, and shared subscriptions and Subscription Identifiers not available. |
+| `connect/connack-capabilities-v5` | 5.0 | profile-refused | Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability out, which says that it is available; mqttiumd announces Maximum Packet Size 1 048 584, and says that retained messages, wildcard and shared subscriptions and Subscription Identifiers are available. |
 | `connect/disconnect-v4` | 3.1.1 | same | After DISCONNECT the broker closes the network connection without sending anything. |
 | `connect/disconnect-v5` | 5.0 | same | After DISCONNECT the broker closes the network connection without sending anything. |
 | `connect/duplicate-connect-v4` | 3.1.1 | same | A second CONNECT on an established connection is a protocol violation: the connection is closed. |
@@ -135,7 +134,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `properties/message-expiry-forwarded-v5` | 5.0 | same | A PUBLISH with Message Expiry Interval 600 is forwarded at once with the property set to the remaining lifetime (compared as the interval 591..600). |
 | `properties/payload-format-indicator-v5` | 5.0 | same | Payload Format Indicator 1 on a UTF-8 payload is forwarded unaltered to the subscriber. |
 | `properties/response-topic-v5` | 5.0 | same | Response Topic and Correlation Data of a PUBLISH are forwarded unaltered to the subscriber. |
-| `properties/topic-alias-v5` | 5.0 | profile-refused | Mosquitto (Topic Alias Maximum 10) resolves the alias and delivers both messages; mqttiumd (Topic Alias Maximum 0) answers the first PUBLISH with DISCONNECT 0x94 (Topic Alias invalid) and closes. |
+| `properties/topic-alias-v5` | 5.0 | same | The client sets Topic Alias 1 on a PUBLISH and then publishes with the alias and a zero-length Topic Name: the subscriber receives both under the full topic. |
 | `properties/user-properties-v5` | 5.0 | same | User Properties of a PUBLISH are forwarded to the subscriber, repeated names included, in order. |
 | `publish/burst-qos0-v4` | 3.1.1 | same | A publisher writes 100 QoS 0 PUBLISH packets with payloads m0 through m99 in one write to exercise per-connection pacing (record 0063). The tally compares the subscriber's count with 100 (fewer, all or more). An ordered subsequence is as-sent, distinct expected payloads out of order are permuted, and repeated or unexpected payloads are other. The counts table reports each broker's exact total. |
 | `publish/cross-version-v5-to-v4` | 3.1.1 + 5.0 | same | A MQTT 5 publisher sets Message Expiry Interval and a MQTT 3.1.1 subscriber receives the message, without any property. |
@@ -149,6 +148,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `publish/over-maximum-packet-size-qos2-v5` | 5.0 | same | A subscriber with a kept session announces Maximum Packet Size 64 and subscribes at QoS 2. A message of 100 bytes published at QoS 2, which would take 114 bytes on the wire, is accepted from its publisher and not sent to the subscriber, whose connection stays open; the next message, which fits, is delivered and acknowledged. The session then resumes with Maximum Packet Size 1024: nothing is redelivered, and the first PUBLISH it reads is a new message. |
 | `publish/payload-40000-bytes-v5` | 5.0 | same | A QoS 1 PUBLISH with a 40 000-byte payload, below the Maximum Packet Size either broker announces, is acknowledged and delivered. |
 | `publish/pipelined-qos1-v4` | 3.1.1 | same | A MQTT 3.1.1 client writes twenty QoS 1 PUBLISH packets at once, before reading any PUBACK: MQTT 3.1.1 has no Receive Maximum, and all twenty are acknowledged, in the order of the PUBLISH packets (the transcript keeps whether all PUBACK came and whether their Packet Identifiers came as sent, not how many). |
+| `publish/pipelined-qos1-v5` | 5.0 | same | A MQTT 5 client writes sixty QoS 1 PUBLISH packets at once, three times the Receive Maximum of both brokers, before reading any PUBACK, as a library does that never reads the Receive Maximum: all sixty are acknowledged, in the order of the PUBLISH packets. |
 | `publish/pubrel-retransmit-v4` | 3.1.1 | same | PUBREL is sent again after the QoS 2 exchange completed: it is answered by PUBCOMP again and the message is not delivered a second time. |
 | `publish/pubrel-retransmit-v5` | 5.0 | unspecified | For a PUBREL whose Packet Identifier is no longer known, Mosquitto answers PUBCOMP 0x00 (Success) and mqttiumd PUBCOMP 0x92 (Packet Identifier not found). |
 | `publish/qos-downgrade-v4` | 3.1.1 | same | A subscription granted QoS 1 receives a QoS 0, a QoS 1 and a QoS 2 message: each is delivered at the lower of the two QoS, in publication order. |
@@ -159,7 +159,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `publish/qos1-v5` | 5.0 | same | QoS 1 in and out: PUBACK to the publisher, PUBLISH to the subscriber, its PUBACK, then silence. |
 | `publish/qos2-v4` | 3.1.1 | same | QoS 2 in and out: both four-packet exchanges played to their end, then silence. |
 | `publish/qos2-v5` | 5.0 | same | QoS 2 in and out: both four-packet exchanges played to their end, then silence. |
-| `publish/receive-maximum-inbound-v5` | 5.0 | reference-nonconformant | On a ninth QoS 2 PUBLISH while eight exchanges are open, Mosquitto answers PUBREC 0x97 (Quota exceeded) and keeps the connection open; mqttiumd sends DISCONNECT 0x93 (Receive Maximum exceeded) and closes. |
+| `publish/receive-maximum-inbound-v5` | 5.0 | reference-nonconformant | On one more QoS 2 PUBLISH while twenty exchanges are open, Mosquitto answers PUBREC 0x97 (Quota exceeded) and keeps the connection open; mqttiumd sends DISCONNECT 0x93 (Receive Maximum exceeded) and closes. |
 | `publish/receive-maximum-outbound-v5` | 5.0 | same | The client announces Receive Maximum 2 and acknowledges nothing: of four QoS 1 messages only two are sent to it; once it acknowledges them the next two follow. |
 | `publish/topic-with-wildcard-v4` | 3.1.1 | same | A PUBLISH whose Topic Name contains the wildcard `#`: the connection is closed. |
 | `publish/topic-with-wildcard-v5` | 5.0 | unspecified | Both close the connection on a Topic Name with a wildcard; Mosquitto with DISCONNECT 0x81 (Malformed Packet), mqttiumd with DISCONNECT 0x90 (Topic Name invalid). |
@@ -177,13 +177,13 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `retained/set-and-deliver-v5` | 5.0 | same | A retained message is sent, with RETAIN 1, to a subscription made afterwards. |
 | `retained/thirty-two-topics-qos1-v4` | 3.1.1 | same | The content of the retained store: thirty-two topics each keep a retained message (thirty-two is what the bounded profile of mqttiumd keeps), and a `thirty-two/#` subscription made afterwards at QoS 1 acknowledges every delivery. Each message is owed once, with RETAIN 1, in any order, and nothing after. |
 | `retained/wildcard-subscription-v4` | 3.1.1 | same | `tree/#` receives the retained messages of the parent and of every level below, and no other. |
-| `session/ninth-exchange-after-reconnection-v4` | 3.1.1 | reference-nonconformant | A 3.1.1 session owes the PUBREL of eight exchanges and publishes a ninth QoS 2 message. Mosquitto answers PUBREC, later answers its PUBREL with PUBCOMP, and the subscriber never receives the message (upstream ticket 3809); mqttiumd does not acknowledge the PUBLISH and closes the connection. On both, the connected QoS 1 subscriber acknowledges the first eight messages and receives no ninth before the idle deadline. |
-| `session/ninth-exchange-after-reconnection-v5` | 5.0 | unspecified | For the first PUBLISH on a resumed MQTT 5 connection, Mosquitto refuses the ninth session exchange with PUBREC 0x97 and stays open. mqttiumd sends DISCONNECT 0x97 for its session quota. Both deliver the eight earlier messages to the QoS 1 subscriber. |
 | `session/offline-qos0-v4` | 3.1.1 | same | A QoS 0 message published while a persistent session with a QoS 1 subscription is offline: whether it is kept for the reconnection. |
 | `session/offline-queue-qos1-v4` | 3.1.1 | same | Two QoS 1 messages published while a persistent session is offline are sent after CONNACK on reconnection, in order and with DUP 0; once acknowledged they are not sent again. |
 | `session/offline-queue-qos1-v5` | 5.0 | same | Two QoS 1 messages published while a persistent session is offline are sent after CONNACK on reconnection, in order and with DUP 0; once acknowledged they are not sent again. |
 | `session/offline-queue-qos2-v4` | 3.1.1 | same | A QoS 2 message published while a persistent session is offline is delivered on reconnection through the complete PUBLISH, PUBREC, PUBREL, PUBCOMP exchange. |
 | `session/offline-queue-qos2-v5` | 5.0 | same | A QoS 2 message published while a persistent session is offline is delivered on reconnection through the complete PUBLISH, PUBREC, PUBREL, PUBCOMP exchange. |
+| `session/one-more-exchange-after-reconnection-v4` | 3.1.1 | reference-nonconformant | A 3.1.1 session owes the PUBREL of twenty exchanges and publishes one more QoS 2 message. Mosquitto answers PUBREC, later answers its PUBREL with PUBCOMP, and the subscriber never receives the message (upstream ticket 3809); mqttiumd does not acknowledge the PUBLISH and closes the connection. On both, the connected QoS 1 subscriber acknowledges the first twenty messages and does not receive the last before the idle deadline. |
+| `session/one-more-exchange-after-reconnection-v5` | 5.0 | unspecified | For the first PUBLISH on a resumed MQTT 5 connection, Mosquitto refuses one more session exchange than twenty with PUBREC 0x97 and stays open. mqttiumd sends DISCONNECT 0x97 for its session quota. Both deliver the twenty earlier messages to the QoS 1 subscriber. |
 | `session/redelivery-pubrel-after-expiry-v5` | 5.0 | reference-nonconformant | A QoS 2 delivery with Message Expiry Interval 1 reached PUBREL and lost its connection before PUBCOMP. When the session comes back after the interval, Mosquitto sends nothing after CONNACK (upstream ticket 3744); mqttiumd sends the PUBREL again and completes on PUBCOMP. |
 | `session/redelivery-pubrel-v4` | 3.1.1 | same | The client answered a QoS 2 PUBLISH with PUBREC, received PUBREL and lost the connection before PUBCOMP: on reconnection the broker sends PUBREL again, not the PUBLISH. |
 | `session/redelivery-pubrel-v5` | 5.0 | same | The client answered a QoS 2 PUBLISH with PUBREC, received PUBREL and lost the connection before PUBCOMP: on reconnection the broker sends PUBREL again, not the PUBLISH. |
@@ -206,10 +206,10 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `subscribe/qos-grants-v4` | 3.1.1 | same | A SUBSCRIBE with three filters at QoS 0, 1 and 2: one granted QoS per filter, in order. |
 | `subscribe/qos-grants-v5` | 5.0 | same | A SUBSCRIBE with three filters at QoS 0, 1 and 2: one granted QoS per filter, in order. |
 | `subscribe/reserved-option-bits-v5` | 5.0 | same | A SUBSCRIBE whose Subscription Options byte has a reserved bit set (0x40) is a Malformed Packet: the connection is closed. |
-| `subscribe/share-literal-filter-v4` | 3.1.1 | profile-refused | Mosquitto, which offers shared subscriptions to MQTT 3.1.1 clients too, grants `$share/group/lit/t` at QoS 0; mqttiumd reads it as an ordinary Topic Filter of MQTT 3.1.1 and refuses to hold it: SUBACK with return code 0x80 (Failure), connection kept. |
-| `subscribe/shared-subscription-v5` | 5.0 | profile-refused | Mosquitto grants `$share/group/shared/t` and delivers to it; mqttiumd, whose CONNACK announces Shared Subscription Available 0, answers the SUBSCRIBE with DISCONNECT 0x9E (Shared Subscriptions not supported) and closes; the plain subscription of the other client is served by both. |
-| `subscribe/subscription-identifier-v5` | 5.0 | profile-refused | Mosquitto accepts the Subscription Identifier and returns it in the PUBLISH; mqttiumd, whose CONNACK announces Subscription Identifier Available 0, answers the SUBSCRIBE with DISCONNECT 0xA1 (Subscription Identifiers not supported) and closes. |
-| `subscribe/sys-explicit-filter-v4` | 3.1.1 | profile-refused | Mosquitto sends its retained `$SYS/broker/version` message; mqttiumd grants the subscription and publishes nothing under `$SYS`. |
+| `subscribe/share-literal-filter-v4` | 3.1.1 | same | MQTT 3.1.1 has no shared subscriptions: `$share/group/lit/t` is a Topic Filter like another, and its SUBSCRIBE is answered by a SUBACK. |
+| `subscribe/shared-subscription-v5` | 5.0 | same | A shared subscription `$share/group/shared/t` with one member receives the messages of `shared/t`, as does a plain subscription of another client. |
+| `subscribe/subscription-identifier-v5` | 5.0 | same | A Subscription Identifier given at SUBSCRIBE comes back in the matching PUBLISH. |
+| `subscribe/sys-explicit-filter-v4` | 3.1.1 | unspecified | Each broker sends its own name and version on `$SYS/broker/version`, with RETAIN 1. |
 | `subscribe/twelve-filters-v4` | 3.1.1 | same | One SUBSCRIBE packet with twelve Topic Filters is answered by a SUBACK with twelve granted QoS. |
 | `subscribe/unsubscribe-nine-filters-v4` | 3.1.1 | same | An UNSUBSCRIBE with nine Topic Filters is handled as nine UNSUBSCRIBE packets would be, with one UNSUBACK: the ninth subscription is removed like the first. Of two messages published afterwards, one on the ninth filter and one on a filter that was kept, the subscriber reads the second only. |
 | `subscribe/unsubscribe-nine-filters-v5` | 5.0 | same | An UNSUBSCRIBE with nine Topic Filters is handled as nine UNSUBSCRIBE packets would be, with one UNSUBACK: the ninth subscription is removed like the first. Of two messages published afterwards, one on the ninth filter and one on a filter that was kept, the subscriber reads the second only. |
@@ -222,7 +222,8 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `will/abrupt-close-qos1-v5` | 5.0 | same | A client with a QoS 1 Will closes its connection without DISCONNECT: the Will is published to a QoS 2 subscription at QoS 1. |
 | `will/abrupt-close-qos2-v4` | 3.1.1 | same | A client with a QoS 2 Will closes its connection without DISCONNECT: the Will is published to a QoS 2 subscription at QoS 2. |
 | `will/abrupt-close-qos2-v5` | 5.0 | same | A client with a QoS 2 Will closes its connection without DISCONNECT: the Will is published to a QoS 2 subscription at QoS 2. |
-| `will/delay-interval-v5` | 5.0 | profile-refused | Mosquitto accepts Will Delay Interval 1 and publishes the Will after the delay; mqttiumd refuses the CONNECT with CONNACK 0x83 (Implementation specific error). |
+| `will/delay-interval-v5` | 5.0 | same | A Will with Will Delay Interval 1 on a session that outlives the connection is published after an abrupt close (observed within 3 s, not timed). |
+| `will/delay-taken-back-v5` | 5.0 | same | A client whose Will waits two seconds comes back to its session at once: the Will is not published, neither then nor when its delay has passed. |
 | `will/disconnect-discards-will-v4` | 3.1.1 | same | A normal DISCONNECT discards the Will: the subscriber receives only a later marker message. |
 | `will/disconnect-discards-will-v5` | 5.0 | same | A normal DISCONNECT discards the Will: the subscriber receives only a later marker message. |
 | `will/disconnect-implementation-error-expiry-zero-v5` | 5.0 | reference-nonconformant | On DISCONNECT with Reason Code 0x83 (Implementation specific error) and Session Expiry Interval 0 from a client with a Will, Mosquitto ends the session and publishes no Will; mqttiumd ends the session and publishes the Will. |
@@ -230,14 +231,16 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `will/disconnect-unspecified-error-expiry-zero-v5` | 5.0 | reference-nonconformant | On DISCONNECT with Reason Code 0x80 (Unspecified error) and Session Expiry Interval 0 from a client with a Will, Mosquitto ends the session and publishes no Will; mqttiumd ends the session and publishes the Will. |
 | `will/disconnect-with-will-expiry-zero-v5` | 5.0 | same | A client with a Will and a session of sixty seconds sends DISCONNECT with Reason Code 0x04 and Session Expiry Interval 0. What is recorded: whether the Will is published, and whether the session is still there when the same ClientID comes back with Clean Start 0. |
 | `will/disconnect-with-will-v5` | 5.0 | same | DISCONNECT with Reason Code 0x04 (Disconnect with Will Message): the Will is published. |
+| `will/properties-v5` | 5.0 | same | The message of a Will has the properties that its CONNECT gave, its User Properties in their order. |
 | `will/retain-v4` | 3.1.1 | same | A QoS 1 Will with Will Retain 1 is published on abrupt close and kept as the retained message of its topic: a later subscriber receives it with RETAIN 1. |
 | `will/retain-v5` | 5.0 | same | A QoS 1 Will with Will Retain 1 is published on abrupt close and kept as the retained message of its topic: a later subscriber receives it with RETAIN 1. |
+| `will/session-end-before-delay-v5` | 5.0 | same | A Will with Will Delay Interval 60 on a session of one second is published when the session ends (observed within 5 s, not timed). |
 | `will/takeover-v5` | 5.0 | same | A client with a Will is taken over by a new connection with the same ClientID and Clean Start 1: the Will of the first connection is published. |
 
-## profile-refused (12)
+## profile-refused (6)
 
-- `connect/connack-capabilities-v5` (MQTT 5.0): Mosquitto announces Receive Maximum 20, Topic Alias Maximum 10 and Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Receive Maximum 8, Maximum Packet Size 1 048 584, Topic Alias Maximum 0, and shared subscriptions and Subscription Identifiers not available.
-  - Lot: The capabilities of the v0.1 profile: Topic Alias from client to server (Topic Alias Maximum above 0); Shared subscriptions (CMP-002); Subscription Identifiers; Receive Maximum and Maximum Packet Size of the runtime profile
+- `connect/connack-capabilities-v5` (MQTT 5.0): Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability out, which says that it is available; mqttiumd announces Maximum Packet Size 1 048 584, and says that retained messages, wildcard and shared subscriptions and Subscription Identifiers are available.
+  - Lot: Maximum Packet Size of the runtime profile
 - `connect/empty-clientid-v4` (MQTT 3.1.1): Mosquitto accepts a zero-length ClientID with Clean Session 1 (CONNACK 0); mqttiumd refuses it with return code 2 (Identifier rejected) and closes. The bench starts mqttiumd from its command line, whose listener refuses an empty ClientID; a listener of a configuration file assigns one as Mosquitto does (`allow_zero_length_clientid`, true by default).
   - Statement: MQTT-3.1.3-6 makes accepting it optional; MQTT-3.1.3-9 is how mqttiumd refuses
 - `connect/empty-clientid-v5` (MQTT 5.0): Mosquitto accepts a zero-length ClientID and returns an Assigned Client Identifier; mqttiumd refuses it with CONNACK 0x85 (Client Identifier not valid) and closes. The bench starts mqttiumd from its command line, whose listener refuses an empty ClientID; a listener of a configuration file assigns one as Mosquitto does (`allow_zero_length_clientid`, true by default).
@@ -246,33 +249,16 @@ this run and may differ in the next: where a broker may lawfully shed messages
   - Lot: MQTT 3.1 (MQIsdp): a separate extension, outside the v0.1 profile (chapter 1, section 3)
 - `connect/username-password-v4` (MQTT 3.1.1): Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with return code 4 (Bad user name or password) and closes. The bench starts mqttiumd from its command line, whose listener offers no credentials; a listener of a configuration file checks them against its `password_file`, or ignores them without one, as Mosquitto does.
 - `connect/username-password-v5` (MQTT 5.0): Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with CONNACK 0x83 (Implementation specific error) and closes. The bench starts mqttiumd from its command line, whose listener offers no credentials; a listener of a configuration file checks them against its `password_file`, or ignores them without one, as Mosquitto does.
-- `properties/topic-alias-v5` (MQTT 5.0): Mosquitto (Topic Alias Maximum 10) resolves the alias and delivers both messages; mqttiumd (Topic Alias Maximum 0) answers the first PUBLISH with DISCONNECT 0x94 (Topic Alias invalid) and closes.
-  - Statement: MQTT-3.2.2-18: with Topic Alias Maximum 0 the client is the one at fault
-  - Lot: Topic Alias from client to server (Topic Alias Maximum above 0)
-- `subscribe/share-literal-filter-v4` (MQTT 3.1.1): Mosquitto, which offers shared subscriptions to MQTT 3.1.1 clients too, grants `$share/group/lit/t` at QoS 0; mqttiumd reads it as an ordinary Topic Filter of MQTT 3.1.1 and refuses to hold it: SUBACK with return code 0x80 (Failure), connection kept.
-  - Statement: MQTT-3.8.4-5 allows a return code that says the subscription failed
-  - Lot: Shared subscriptions (CMP-002)
-  - Decision record: 0049
-- `subscribe/shared-subscription-v5` (MQTT 5.0): Mosquitto grants `$share/group/shared/t` and delivers to it; mqttiumd, whose CONNACK announces Shared Subscription Available 0, answers the SUBSCRIBE with DISCONNECT 0x9E (Shared Subscriptions not supported) and closes; the plain subscription of the other client is served by both.
-  - Statement: MQTT-4.13.1-1, with section 3.2.2.3.13: how a broker that announced the feature as not available refuses it
-  - Lot: Shared subscriptions (CMP-002)
-- `subscribe/subscription-identifier-v5` (MQTT 5.0): Mosquitto accepts the Subscription Identifier and returns it in the PUBLISH; mqttiumd, whose CONNACK announces Subscription Identifier Available 0, answers the SUBSCRIBE with DISCONNECT 0xA1 (Subscription Identifiers not supported) and closes.
-  - Statement: MQTT-4.13.1-1, with section 3.2.2.3.12: how a broker that announced the feature as not available refuses it
-  - Lot: Subscription Identifiers
-- `subscribe/sys-explicit-filter-v4` (MQTT 3.1.1): Mosquitto sends its retained `$SYS/broker/version` message; mqttiumd grants the subscription and publishes nothing under `$SYS`.
-  - Lot: Operations: metrics published under `$SYS` (chapter 1, section 3, row Exploitation)
-- `will/delay-interval-v5` (MQTT 5.0): Mosquitto accepts Will Delay Interval 1 and publishes the Will after the delay; mqttiumd refuses the CONNECT with CONNACK 0x83 (Implementation specific error).
-  - Lot: Will Delay Interval
 
 ## reference-nonconformant (7)
 
-- `publish/receive-maximum-inbound-v5` (MQTT 5.0): On a ninth QoS 2 PUBLISH while eight exchanges are open, Mosquitto answers PUBREC 0x97 (Quota exceeded) and keeps the connection open; mqttiumd sends DISCONNECT 0x93 (Receive Maximum exceeded) and closes.
+- `publish/receive-maximum-inbound-v5` (MQTT 5.0): On one more QoS 2 PUBLISH while twenty exchanges are open, Mosquitto answers PUBREC 0x97 (Quota exceeded) and keeps the connection open; mqttiumd sends DISCONNECT 0x93 (Receive Maximum exceeded) and closes.
   - Statement: MQTT-4.13.1-1, with section 3.3.4: a client that exceeds Receive Maximum (MQTT-3.3.4-7) makes a Protocol Error for which the Reason Code 0x93 is given, so the server must close the connection
   - mqttiumd: Sends DISCONNECT 0x93 (Receive Maximum exceeded) and closes the network connection.
   - Decision record: 0049
-- `session/ninth-exchange-after-reconnection-v4` (MQTT 3.1.1): A 3.1.1 session owes the PUBREL of eight exchanges and publishes a ninth QoS 2 message. Mosquitto answers PUBREC, later answers its PUBREL with PUBCOMP, and the subscriber never receives the message (upstream ticket 3809); mqttiumd does not acknowledge the PUBLISH and closes the connection. On both, the connected QoS 1 subscriber acknowledges the first eight messages and receives no ninth before the idle deadline.
+- `session/one-more-exchange-after-reconnection-v4` (MQTT 3.1.1): A 3.1.1 session owes the PUBREL of twenty exchanges and publishes one more QoS 2 message. Mosquitto answers PUBREC, later answers its PUBREL with PUBCOMP, and the subscriber never receives the message (upstream ticket 3809); mqttiumd does not acknowledge the PUBLISH and closes the connection. On both, the connected QoS 1 subscriber acknowledges the first twenty messages and does not receive the last before the idle deadline.
   - Statement: MQTT-4.3.3-2: a PUBREC says the receiver accepted ownership of the message, and MQTT-4.5.0-1 that a message it owns is added to the matching sessions
-  - mqttiumd: Does not acknowledge the ninth PUBLISH and closes the network connection: the message stays the client's. A PUBREL for its identifier is answered with PUBCOMP, as 3.1.1 answers any PUBREL.
+  - mqttiumd: Does not acknowledge the last PUBLISH and closes the network connection: the message stays the client's. A PUBREL for its identifier is answered with PUBCOMP, as 3.1.1 answers any PUBREL.
   - Decision record: 0061
 - `session/redelivery-pubrel-after-expiry-v5` (MQTT 5.0): A QoS 2 delivery with Message Expiry Interval 1 reached PUBREL and lost its connection before PUBCOMP. When the session comes back after the interval, Mosquitto sends nothing after CONNACK (upstream ticket 3744); mqttiumd sends the PUBREL again and completes on PUBCOMP.
   - Statement: MQTT-4.4.0-1: the PUBREL of an exchange in progress is resent on reconnection; the Message Expiry Interval of section 3.3.2.3.3 ends the delivery of a message that has not started, not an exchange that has
@@ -293,7 +279,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
   - mqttiumd: Publishes the Will and ends the session.
   - Decision record: 0058
 
-## unspecified (10)
+## unspecified (11)
 
 - `connect/bad-protocol-level-v4` (MQTT 3.1.1): For a CONNECT with protocol level 6, Mosquitto answers a CONNACK in the MQTT 5 layout with Reason Code 0x84 (Unsupported Protocol Version) and closes; mqttiumd answers the MQTT 3.1.1 CONNACK with return code 1 (unacceptable protocol version) and closes.
   - Statement: MQTT-3.1.2-2 asks for return code 0x01 and a close; MQTT 5.0 section 3.1.2.2 allows CONNACK 0x84 before the close. A level that is neither 4 nor 5 names neither layout
@@ -310,7 +296,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
 - `publish/topic-with-wildcard-v5` (MQTT 5.0): Both close the connection on a Topic Name with a wildcard; Mosquitto with DISCONNECT 0x81 (Malformed Packet), mqttiumd with DISCONNECT 0x90 (Topic Name invalid).
   - Statement: MQTT-3.3.2-2 is what the client violates; the Reason Code is not prescribed
   - Decision record: 0049
-- `session/ninth-exchange-after-reconnection-v5` (MQTT 5.0): For the first PUBLISH on a resumed MQTT 5 connection, Mosquitto refuses the ninth session exchange with PUBREC 0x97 and stays open. mqttiumd sends DISCONNECT 0x97 for its session quota. Both deliver the eight earlier messages to the QoS 1 subscriber.
+- `session/one-more-exchange-after-reconnection-v5` (MQTT 5.0): For the first PUBLISH on a resumed MQTT 5 connection, Mosquitto refuses one more session exchange than twenty with PUBREC 0x97 and stays open. mqttiumd sends DISCONNECT 0x97 for its session quota. Both deliver the twenty earlier messages to the QoS 1 subscriber.
   - Statement: MQTT-3.3.4-7 and MQTT-4.9.0-1 apply to one Network Connection. Sections 3.5.2.1 and 3.14.2.1 permit Quota exceeded (0x97) in PUBREC and DISCONNECT.
   - Decision record: 0061
 - `subscribe/invalid-empty-filter-v5` (MQTT 5.0): Both close the connection on the invalid Topic Filter; Mosquitto with DISCONNECT 0x81 (Malformed Packet), mqttiumd with DISCONNECT 0x82 (Protocol Error).
@@ -325,3 +311,4 @@ this run and may differ in the next: where a broker may lawfully shed messages
 - `subscribe/overlapping-subscriptions-v5` (MQTT 5.0): For one message matching two subscriptions of a MQTT 5 client, Mosquitto sends one copy per subscription (QoS 0 and QoS 1); mqttiumd sends one copy at the highest granted QoS.
   - Statement: MQTT-3.3.4-2 requires the copy at the highest QoS; section 3.3.4 allows further copies
   - Decision record: 0049
+- `subscribe/sys-explicit-filter-v4` (MQTT 3.1.1): Each broker sends its own name and version on `$SYS/broker/version`, with RETAIN 1.
