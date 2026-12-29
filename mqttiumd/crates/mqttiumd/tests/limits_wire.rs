@@ -35,14 +35,15 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 const SESSIONS: usize = 4_096;
 const REFERENCES: usize = 65_536;
 const RECEIPT_SLOTS: usize = 65_536;
-const RETAINED_TOPICS: usize = 4_096;
 /// The two limits above, for the tests that fill the store: by default it takes
 /// 180,000 messages, 100,000 of them retained.
 const SMALL_STORE: &str =
     "mqttiumd_max_stored_messages 65536\nmqttiumd_max_retained_messages 4096\n";
-/// The limit of receivers that the tests of it write; left out, it is the
-/// number of sessions.
+/// As many receivers as a command names one by one; left out, their limit is
+/// the number of sessions.
 const TARGETS: usize = 1_024;
+/// A limit that is a setting is reached as well when it is low.
+const FEW: usize = 128;
 const OUTPUT_SLOTS: usize = 256;
 const TLS_HANDSHAKES: usize = 64;
 /// `mqttiumd_tls_handshake_timeout`, the default.
@@ -106,10 +107,11 @@ impl Broker {
         Self::run(dir, all, 0)
     }
 
-    /// A broker whose messages have `TARGETS` receivers at most.
-    fn with_few_receivers() -> Self {
+    /// A broker whose messages have `receivers` receivers at most, and that
+    /// keeps `FEW` retained topics.
+    fn with_receivers(receivers: usize) -> Self {
         Self::configured(
-            &format!("mqttiumd_max_receivers {TARGETS}\n{SMALL_STORE}"),
+            &format!("mqttiumd_max_receivers {receivers}\nmqttiumd_max_retained_messages {FEW}\n"),
             &["--max-connections", &CONNECTIONS.to_string()],
         )
     }
@@ -2317,7 +2319,7 @@ fn session_expiry_with_the_session_store_full() {
 // -- 4. Retained topics under Message Expiry ------------------------------------
 
 /// Seconds a retained value of the fill lives.
-const RETAINED_TTL: u32 = 30;
+const RETAINED_TTL: u32 = 8;
 
 fn retained_items(prefix: &str, range: std::ops::Range<usize>) -> Vec<(String, Vec<u8>)> {
     range
@@ -2325,38 +2327,21 @@ fn retained_items(prefix: &str, range: std::ops::Range<usize>) -> Vec<(String, V
         .collect()
 }
 
-/// The retained inventory at its limit (4,096 topics), every value with a
-/// Message Expiry Interval: the 4,096th topic is accepted and replayed, a
-/// replacement of a held topic is accepted, a new topic is refused (PUBACK
-/// 0x97) and leaves nothing retained. Expiry, never before the interval,
-/// returns the slots: a new topic is accepted and replayed with RETAIN 1,
-/// and no expired value is served. Every slot coming back is
-/// `every_expired_retained_slot_comes_back` (on demand).
+/// The retained inventory at its limit, every value with a Message Expiry
+/// Interval: the last topic that fits is accepted and replayed, a replacement of
+/// a held topic is accepted, a new topic is refused (PUBACK 0x97) and leaves
+/// nothing retained. Expiry, never before the interval, returns the slots: a new
+/// topic is accepted and replayed with RETAIN 1, no expired value is served, and
+/// as many new topics fit as before, then none.
 #[test]
 fn retained_topics_at_their_limit_under_message_expiry() {
-    retained_under_message_expiry(false);
-}
-
-/// The same, then all 4,096 slots are usable again (no leak): 4,095 new
-/// topics fit as the store reclaims the expired values (about 90 s on the
-/// reference machine, paced by the maintenance lane), then none.
-#[test]
-#[ignore = "on demand: the reclamation of 4,096 expired values takes about 90 s more"]
-fn every_expired_retained_slot_comes_back() {
-    retained_under_message_expiry(true);
-}
-
-fn retained_under_message_expiry(every_slot: bool) {
-    let broker = Broker::configured(SMALL_STORE, &[]);
+    let lines = format!("mqttiumd_max_retained_messages {FEW}\n");
+    let broker = Broker::configured(&lines, &[]);
     let addr = broker.addr;
     let (mut source, _) = Client::session(addr, "retained-source", true, 0);
     let turn = fill_turn();
     let start = Instant::now();
-    let fill = source.publish1_each(
-        &retained_items("me/cap", 0..RETAINED_TOPICS),
-        true,
-        Some(RETAINED_TTL),
-    );
+    let fill = source.publish1_each(&retained_items("me/cap", 0..FEW), true, Some(RETAINED_TTL));
     drop(turn);
     assert!(
         fill.iter().all(|&r| r == 0),
@@ -2364,7 +2349,7 @@ fn retained_under_message_expiry(every_slot: bool) {
         fill.iter().position(|&r| r != 0)
     );
     let filled = start.elapsed();
-    elapsed(start, "4,096 retained topics");
+    elapsed(start, "the retained topics");
     assert_eq!(
         source.publish1("me/cap/0001", true, 1, Some(RETAINED_TTL), b"replaced"),
         0,
@@ -2373,7 +2358,7 @@ fn retained_under_message_expiry(every_slot: bool) {
     assert_eq!(
         source.publish1("me/over", true, 1, Some(RETAINED_TTL), b"no-room"),
         QUOTA_EXCEEDED,
-        "the 4,097th retained topic"
+        "one retained topic more"
     );
     // At the limit, not past an expiry: the refusal was answered before
     // the first value of the fill could expire, `RETAINED_TTL` after its
@@ -2385,7 +2370,7 @@ fn retained_under_message_expiry(every_slot: bool) {
     );
     // The last admitted topic is served; the refused one holds nothing.
     let (mut reader, _) = Client::session(addr, "retained-reader", true, 0);
-    reader.subscribe(1, &[("me/cap/4095", 1), ("me/cap/0001", 1), ("me/over", 1)]);
+    reader.subscribe(1, &[("me/cap/0127", 1), ("me/cap/0001", 1), ("me/over", 1)]);
     let mut got: Vec<(String, Vec<u8>, bool)> = (0..2)
         .map(|_| {
             let m = reader.next_message();
@@ -2397,7 +2382,7 @@ fn retained_under_message_expiry(every_slot: bool) {
         got,
         vec![
             ("me/cap/0001".into(), b"replaced".to_vec(), true),
-            ("me/cap/4095".into(), b"slot:4095".to_vec(), true),
+            ("me/cap/0127".into(), b"slot:127".to_vec(), true),
         ]
     );
     reader.silent_for(Duration::from_millis(200));
@@ -2443,14 +2428,11 @@ fn retained_under_message_expiry(every_slot: bool) {
     );
     reader.silent_for(Duration::from_millis(300));
     reader.disconnect();
-    if !every_slot {
-        return;
-    }
-    // Every slot comes back (no leak): 4,095 new topics fit, as the store
+    // Every slot comes back (no leak): all but one new topics fit, as the store
     // reclaims the expired values, then none. The reclamation is paced by
     // the maintenance lane: refused attempts are made again.
     let expired_at = Instant::now();
-    let mut waiting = retained_items("me/again", 0..RETAINED_TOPICS - 1);
+    let mut waiting = retained_items("me/again", 0..FEW - 1);
     while !waiting.is_empty() {
         let end = waiting.len().min(64);
         let reasons = source.publish1_each(&waiting[..end], true, None);
@@ -2467,14 +2449,14 @@ fn retained_under_message_expiry(every_slot: bool) {
         if reasons.contains(&QUOTA_EXCEEDED) {
             assert!(
                 expired_at.elapsed() < Duration::from_secs(300),
-                "{} of 4,095 expired slots still held after 300 s",
+                "{} expired slots still held after 300 s",
                 waiting.len()
             );
             std::thread::sleep(Duration::from_millis(500));
         }
     }
     eprintln!(
-        "4,095 expired slots usable {:.1} s after the expiry",
+        "the expired slots usable {:.1} s after the expiry",
         expired_at.elapsed().as_secs_f64()
     );
     assert_eq!(
@@ -2495,7 +2477,7 @@ fn drop_transport(client: Client) {
     let _ = client.writer.shutdown(std::net::Shutdown::Both);
 }
 
-/// The session store full (4,096) while a Will source is connected: a new
+/// The session store full while a Will source is connected: a new
 /// ClientID with a Will is refused (CONNACK 0x97) and evicts nothing; the
 /// source's own ClientID with Clean Start takes over its slot: the old
 /// Will is admitted before the new CONNACK, and the new Will is cancelled
@@ -2504,7 +2486,7 @@ fn drop_transport(client: Client) {
 /// and the next is refused.
 #[test]
 fn a_will_with_the_session_store_full() {
-    let broker = Broker::start(&[]);
+    let broker = Broker::configured(&format!("global_max_clients {FEW}\n"), &[]);
     let addr = broker.addr;
     let start = Instant::now();
     let old = Will {
@@ -2519,9 +2501,9 @@ fn a_will_with_the_session_store_full() {
     );
     let setup = Setup::begin(&broker);
     setup.offline_subscriber("full-witness", &[("will/full/#", 1)]);
-    fill_sessions(&setup, "full", 0..SESSIONS - 2, KEEP);
+    fill_sessions(&setup, "full", 0..FEW - 2, KEEP);
     setup.end();
-    elapsed(start, "4,096 sessions");
+    elapsed(start, "the sessions");
     settle(&broker);
     let unaccepted = Will {
         payload: b"unaccepted-will".to_vec(),
@@ -2695,18 +2677,18 @@ fn drain_one_each(
     setup.end();
 }
 
-/// A Will whose topic 1,025 sessions match is never truncated: it stays
+/// A Will whose topic one session more than the limit matches is never truncated: it stays
 /// pending (`will_deferred`, `fanout_capacity`, the intention preserved),
 /// nothing is delivered, and connections progress. When one destination
-/// unsubscribes, the same Will is admitted with exactly 1,024 targets and
+/// unsubscribes, the same Will is admitted with as many targets as the limit and
 /// each of them receives it once.
 #[test]
 fn a_will_at_the_destination_limit() {
-    let broker = Broker::with_few_receivers();
+    let broker = Broker::with_receivers(FEW);
     let addr = broker.addr;
     let start = Instant::now();
-    matching_sessions(&broker, "wt", TARGETS, "will/p/#", "will/p/+");
-    elapsed(start, "1,025 destinations");
+    matching_sessions(&broker, "wt", FEW, "will/p/#", "will/p/+");
+    elapsed(start, "the destinations");
     let will = Will {
         topic: "will/p/x".into(),
         payload: b"pending-will-survives-fanout-pressure".to_vec(),
@@ -2736,21 +2718,21 @@ fn a_will_at_the_destination_limit() {
         0,
         "a truncated Will was admitted"
     );
-    let (mut last, _) = Client::session(addr, &format!("wt-{TARGETS:04}"), false, KEEP);
+    let (mut last, _) = Client::session(addr, &format!("wt-{FEW:04}"), false, KEEP);
     assert_eq!(last.unsubscribe(2, &["will/p/+"]), vec![0]);
     let admitted = broker.wait_event("the Will's admission", Duration::from_secs(30), |e| {
         kind(e) == "will_admitted"
     });
     assert_eq!(
         number(detail(&admitted, "targets")),
-        Some(TARGETS as u64),
+        Some(FEW as u64),
         "{admitted}"
     );
     last.silent_for(Duration::from_millis(300));
     last.disconnect();
-    drain_one_each(&broker, "wt", 0..TARGETS, "will/p/x", &will.payload);
+    drain_one_each(&broker, "wt", 0..FEW, "will/p/x", &will.payload);
     assert_eq!(broker.count(|e| kind(e) == "will_admitted"), 1);
-    elapsed(start, "will at 1,024 destinations");
+    elapsed(start, "will at the limit of destinations");
 }
 
 // -- 6. Wildcard fan-out at the destination limit, output pressure ---------------
@@ -2792,7 +2774,7 @@ fn refused_publication(client: &mut Client, qos: u8, id: u16) -> u8 {
 /// which receives it once.
 #[test]
 fn wildcard_fanout_at_the_destination_limit() {
-    let broker = Broker::with_few_receivers();
+    let broker = Broker::with_receivers(TARGETS);
     let addr = broker.addr;
     let start = Instant::now();
     matching_sessions(&broker, "ft", TARGETS, "fan/#", "fan/+/value");
@@ -2850,7 +2832,7 @@ fn wildcard_fanout_at_the_destination_limit() {
 
 /// The subscribers of the filter `many/#`: a command names at most 1,024
 /// receivers one by one, and a message to more takes a command of its own.
-const MANY: usize = 1_500;
+const MANY: usize = 1_100;
 
 /// The next message, whose exchange is completed at any QoS.
 fn completed(client: &mut Client) -> Message {
@@ -2886,7 +2868,7 @@ fn every_subscriber_of_one_filter_gets_the_message() {
             })
             .collect();
         setup.end();
-        elapsed(start, "1,500 subscribers");
+        elapsed(start, "the subscribers");
         let mut everyone_reads = |payload: &[u8], qos: u8| {
             for reader in &mut readers {
                 let received = completed(reader);
@@ -2927,7 +2909,7 @@ fn every_subscriber_of_one_filter_gets_the_message() {
         // One more is behind nothing: nobody has a second copy.
         source.send(&publish("many/x", 0, false, 0, None, b"the last"));
         everyone_reads(b"the last", 0);
-        elapsed(start, "seven messages to 1,500 subscribers");
+        elapsed(start, "seven messages to the subscribers");
     }
 }
 
@@ -3097,7 +3079,7 @@ fn a_wide_message_is_whole_or_absent_after_a_kill() {
         let start = Instant::now();
         let mut broker = Broker::start(&["--storage-mode", mode]);
         matching_sessions(&broker, "many", MANY - 1, "many/#", "many/+");
-        elapsed(start, "1,500 subscribers");
+        elapsed(start, "the subscribers");
         let mut told = Vec::new();
         for (number, before) in [0, 1, 2, 4, 8, 16, 32, 200].into_iter().enumerate() {
             let payload = format!("message {number}").into_bytes();
@@ -3144,12 +3126,13 @@ fn a_wide_message_is_whole_or_absent_after_a_kill() {
 
 const PRESENCE: &str = "atelier/presence/status";
 
-/// The retained inventory full (4,096 topics): a retained Will that
+/// The retained inventory full: a retained Will that
 /// replaces a held topic is admitted; one for a new topic stays pending
-/// until a topic is cleared, then is admitted. With 1,025 destinations a
+/// until a topic is cleared, then is admitted. With one destination
+/// more than the limit a
 /// retained Will stays pending (`fanout_capacity`) and leaves the retained
 /// value as it was while other connections progress; when one destination
-/// unsubscribes, the Will is admitted with 1,024 targets and replaces the
+/// unsubscribes, the Will is admitted with as many targets as the limit and replaces the
 /// retained value, which the destinations receive.
 #[test]
 fn a_retained_will_at_the_retained_and_destination_limits() {
@@ -3162,18 +3145,17 @@ fn a_retained_will_at_the_retained_and_destination_limits() {
 /// clear or the unsubscription that releases the capacity, within the
 /// CONNECT deadline.
 #[test]
-#[ignore = "on demand: about 75 s (1 025 destinations); was a finding until a route removal made the deferred Will read again"]
 fn a_reconnect_waits_for_a_retained_will_at_the_retained_and_destination_limits() {
     retained_will_at_the_limits(true);
 }
 
 fn retained_will_at_the_limits(reconnect: bool) {
-    let broker = Broker::with_few_receivers();
+    let broker = Broker::with_receivers(FEW);
     let addr = broker.addr;
     let start = Instant::now();
     let (mut sensor, _) = Client::session(addr, "sensor", true, 0);
     let turn = fill_turn();
-    let fill = sensor.publish1_each(&retained_items("fill", 0..RETAINED_TOPICS - 1), true, None);
+    let fill = sensor.publish1_each(&retained_items("fill", 0..FEW - 1), true, None);
     drop(turn);
     assert!(fill.iter().all(|&r| r == 0));
     assert_eq!(sensor.publish1(PRESENCE, true, 1, None, b"online"), 0);
@@ -3182,7 +3164,7 @@ fn retained_will_at_the_limits(reconnect: bool) {
         QUOTA_EXCEEDED,
         "the inventory is full"
     );
-    elapsed(start, "4,096 retained topics");
+    elapsed(start, "the retained topics");
     let retained_will = |client: &str, topic: &str, payload: &[u8]| {
         let will = Will {
             topic: topic.into(),
@@ -3260,11 +3242,11 @@ fn retained_will_at_the_limits(reconnect: bool) {
         replay(&[("fill/new", 1)], 1),
         vec![("fill/new".into(), b"added".to_vec())]
     );
-    // 1,025 destinations of the presence topic, through three literals.
+    // Destinations of the presence topic, through three literals.
     let filters = [PRESENCE, "atelier/+/status", "atelier/#"];
     let setup = Setup::begin(&broker);
-    parallel(0..TARGETS + 1, MAKERS, |index| {
-        let filter = if index == TARGETS {
+    parallel(0..FEW + 1, MAKERS, |index| {
+        let filter = if index == FEW {
             "atelier/+/status"
         } else {
             filters[index % 3]
@@ -3273,7 +3255,7 @@ fn retained_will_at_the_limits(reconnect: bool) {
         setup.offline_subscriber(&format!("pt-{index:04}"), &[(filter, 0x21)]);
     });
     setup.end();
-    elapsed(start, "1,025 destinations");
+    elapsed(start, "the destinations");
     let mark = broker.mark();
     let presence = Will {
         topic: PRESENCE.into(),
@@ -3295,7 +3277,7 @@ fn retained_will_at_the_limits(reconnect: bool) {
         replay(&[(PRESENCE, 1)], 1),
         vec![(PRESENCE.into(), b"online".to_vec())]
     );
-    let (mut leaving, _) = Client::session(addr, &format!("pt-{TARGETS:04}"), false, KEEP);
+    let (mut leaving, _) = Client::session(addr, &format!("pt-{FEW:04}"), false, KEEP);
     let admitted = if reconnect {
         let unsubscribe = |_: &mut Client| {
             assert_eq!(leaving.unsubscribe(2, &["atelier/+/status"]), vec![0]);
@@ -3314,7 +3296,7 @@ fn retained_will_at_the_limits(reconnect: bool) {
     };
     assert_eq!(
         number(detail(&admitted, "targets")),
-        Some(TARGETS as u64),
+        Some(FEW as u64),
         "{admitted}"
     );
     assert_eq!(
@@ -4067,9 +4049,8 @@ fn a_message_with_a_lifetime_waits_for_a_slow_tls_client() {
     }
 }
 
-/// The connection limit on the TLS listener (4,096, the production
-/// default): 4,096 mTLS connections, each with a session of its own, are
-/// all served; the next TCP connection is refused (`connection_refused`,
+/// The connection limit on the TLS listener: as many mTLS connections, each
+/// with a session of its own, are all served; the next TCP connection is refused (`connection_refused`,
 /// `connection_limit`) while the held ones are served; when one ends, a
 /// new one is served, and the next is refused again.
 #[test]
@@ -4080,13 +4061,14 @@ fn the_tls_connection_limit() {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    // The policy holds at most 4,096 ClientIDs: the sensor's 4,094 and
-    // the dashboard's two.
-    let mut ids: Vec<String> = (0..CONNECTIONS - 2).map(|i| format!("t{i:04}")).collect();
+    // Two are the dashboard's, the others the sensor's.
+    let mut ids: Vec<String> = (0..FEW - 2).map(|i| format!("t{i:04}")).collect();
     let pki = tls::pki(&dir, &ids);
     ids.extend(["dashboard".to_owned(), "dashboard-check".to_owned()]);
     let args = tls::args(&pki);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let most = FEW.to_string();
+    args.extend(["--max-connections", &most]);
     let broker = Broker::start(&args);
     let addr = broker.addr;
     let start = Instant::now();
@@ -4096,10 +4078,10 @@ fn the_tls_connection_limit() {
             .map(|maker| {
                 let (pki, ids, setup) = (&pki, &ids, &setup);
                 scope.spawn(move || {
-                    (maker..CONNECTIONS)
+                    (maker..FEW)
                         .step_by(8)
                         .map(|index| {
-                            let config = if index >= CONNECTIONS - 2 {
+                            let config = if index >= FEW - 2 {
                                 &pki.dashboard
                             } else {
                                 &pki.config
@@ -4131,7 +4113,7 @@ fn the_tls_connection_limit() {
         all.into_iter().map(|(_, client)| client).collect()
     });
     setup.end();
-    elapsed(start, "4,096 mTLS connections");
+    elapsed(start, "the mTLS connections");
     let mut held = held;
     let refused = |broker: &Broker| {
         let mark = broker.mark();
@@ -4147,7 +4129,7 @@ fn the_tls_connection_limit() {
     };
     refused(&broker);
     held[0].ping();
-    held[CONNECTIONS - 1].ping();
+    held[FEW - 1].ping();
     // One ends: one fits again, then none.
     let mark = broker.mark();
     held.remove(0).disconnect();

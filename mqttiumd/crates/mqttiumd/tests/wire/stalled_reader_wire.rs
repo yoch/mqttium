@@ -149,26 +149,34 @@ fn client(broker: &Broker) -> TcpStream {
 
 /// A QoS 1 PUBLISH whose second part arrives while the broker is stopped,
 /// read only after the partial-packet bound has passed, is acknowledged:
-/// the peer completed it in time.
+/// the peer completed it in time. Wherever it is cut: one client for each.
 #[test]
 fn a_split_publish_completed_during_a_broker_stall_is_acknowledged() {
+    let mut body = Vec::new();
+    text(b"t", &mut body);
+    body.extend_from_slice(&[0, 7, 0]);
+    body.extend_from_slice(b"payload");
+    let publish = packet(0x32, &body);
     for mode in MODES {
-        for split in [1usize, 2, 5, 12] {
-            let broker = start_broker(mode);
+        let broker = start_broker(mode);
+        let mut clients = [1usize, 2, 5, 12].map(|split| {
             let mut stream = client(&broker);
-            stream.write_all(&connect(b"split", 30)).unwrap();
+            let name = format!("split-{split}");
+            stream.write_all(&connect(name.as_bytes(), 30)).unwrap();
             let (first, body) = read_packet(&mut stream).unwrap();
             assert!(first == 0x20 && body[1] == 0, "{mode:?}: CONNACK");
-            let mut body = Vec::new();
-            text(b"t", &mut body);
-            body.extend_from_slice(&[0, 7, 0]);
-            body.extend_from_slice(b"payload");
-            let publish = packet(0x32, &body);
             stream.write_all(&publish[..split]).unwrap();
-            // The first part is read before the stall.
-            thread::sleep(Duration::from_millis(300));
-            broker.stalled(|| stream.write_all(&publish[split..]).unwrap());
-            let answer = read_packet(&mut stream);
+            (split, stream)
+        });
+        // The first parts are read before the stall.
+        thread::sleep(Duration::from_millis(300));
+        broker.stalled(|| {
+            for (split, stream) in &mut clients {
+                stream.write_all(&publish[*split..]).unwrap();
+            }
+        });
+        for (split, stream) in &mut clients {
+            let answer = read_packet(stream);
             assert!(
                 matches!(&answer, Ok((0x40, body)) if body[..2] == [0, 7]),
                 "{mode:?} split {split}: {answer:?}, closes {:?}",
