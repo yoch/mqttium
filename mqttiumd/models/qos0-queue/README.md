@@ -218,7 +218,7 @@ Of `MQos0Room`:
 | - | - | - |
 | `Receive` | A PUBLISH at QoS 1 or 2 is tried: it is given to the store, or refused for want of room (`Owner::plan_queue_room`). | `a_message_refused_for_the_room_of_one_that_waits_goes_after_it` |
 | `TryAgain` | The runtime tries the deferred packets again, from the oldest to the first that cannot be served (`Runtime::retry_deferred`). | `a_message_waits_for_the_room_of_the_one_before_it` |
-| `AnswerIsApplied` | The coordinator applies the answer of the store (`Owner::queue_answered`): the lease returns its bytes (`Owner::return_payload`), and the queue counts them. | `a_committed_message_that_waits_counts_once` |
+| `AnswerIsApplied` | The coordinator applies the answer of the store (`Owner::queue_answered`): the lease returns its bytes (`Exchanges::settle_lease`), and the queue counts them. | `a_committed_message_that_waits_counts_once` |
 | `LeaveQueue` | A message leaves its queue in a step of the continuation (`Owner::plan_queue_leave`), which gives room back (`Owner::queued_qos0_leaves`). | `a_message_refused_for_the_room_of_one_that_waits_goes_after_it` |
 | `Done` | Every message was sent. | none |
 
