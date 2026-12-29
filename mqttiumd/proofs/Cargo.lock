@@ -70,6 +70,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-encode"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+ "mqttiumd-wire",
+]
+
+[[package]]
 name = "mqttiumd-proof-exchange-in"
 version = "0.0.0"
 dependencies = [

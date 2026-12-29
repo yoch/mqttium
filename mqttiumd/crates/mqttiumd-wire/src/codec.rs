@@ -2345,39 +2345,29 @@ pub fn acknowledgement(
     first: u8,
     body: &[u8],
 ) -> Option<(Acknowledgement, OutboundPacketId, u8)> {
-    let (said, packet) = match first {
-        0x40 => (Acknowledgement::Puback, puback(version, body)),
+    let (said, parsed) = match first {
+        0x40 => (Acknowledgement::Puback, puback_fields(version, body)),
         0x50 => (
             Acknowledgement::Pubrec,
-            qos2_ack(version, Qos2Ack::Pubrec, body),
+            qos2_ack_fields(version, Qos2Ack::Pubrec, body),
         ),
         0x70 => (
             Acknowledgement::Pubcomp,
-            qos2_ack(version, Qos2Ack::Pubcomp, body),
+            qos2_ack_fields(version, Qos2Ack::Pubcomp, body),
         ),
         _ => return None,
     };
-    match packet.ok()? {
-        Packet::Core(
-            InboundPacket::Puback { packet_id, reason }
-            | InboundPacket::Qos2Ack {
-                packet_id, reason, ..
-            },
-        ) => Some((said, packet_id, reason)),
-        _ => None,
-    }
+    let (packet_id, reason) = parsed.ok()?;
+    Some((said, packet_id, reason))
 }
 
-fn puback(version: Version, body: &[u8]) -> Result<Packet, Error> {
+fn puback_fields(version: Version, body: &[u8]) -> Result<(OutboundPacketId, u8), Error> {
     let mut input = Cursor::new(body);
     let packet_id =
         OutboundPacketId::new(input.u16()?).ok_or_else(|| protocol("ZeroPacketIdentifier"))?;
     if version == Version::V311 {
         input.end()?;
-        return Ok(Packet::Core(InboundPacket::Puback {
-            packet_id,
-            reason: 0,
-        }));
+        return Ok((packet_id, 0));
     }
     let reason = if input.is_empty() { 0 } else { input.byte()? };
     if !Acknowledgement::Puback.accepts(reason) {
@@ -2387,10 +2377,19 @@ fn puback(version: Version, body: &[u8]) -> Result<Packet, Error> {
         properties(&mut input, Context::Acknowledge)?;
     }
     input.end()?;
+    Ok((packet_id, reason))
+}
+
+fn puback(version: Version, body: &[u8]) -> Result<Packet, Error> {
+    let (packet_id, reason) = puback_fields(version, body)?;
     Ok(Packet::Core(InboundPacket::Puback { packet_id, reason }))
 }
 
-fn qos2_ack(version: Version, kind: Qos2Ack, body: &[u8]) -> Result<Packet, Error> {
+fn qos2_ack_fields(
+    version: Version,
+    kind: Qos2Ack,
+    body: &[u8],
+) -> Result<(OutboundPacketId, u8), Error> {
     let mut input = Cursor::new(body);
     let packet_id =
         OutboundPacketId::new(input.u16()?).ok_or_else(|| protocol("ZeroPacketIdentifier"))?;
@@ -2406,6 +2405,11 @@ fn qos2_ack(version: Version, kind: Qos2Ack, body: &[u8]) -> Result<Packet, Erro
         properties(&mut input, Context::Acknowledge)?;
     }
     input.end()?;
+    Ok((packet_id, reason))
+}
+
+fn qos2_ack(version: Version, kind: Qos2Ack, body: &[u8]) -> Result<Packet, Error> {
+    let (packet_id, reason) = qos2_ack_fields(version, kind, body)?;
     Ok(Packet::Core(InboundPacket::Qos2Ack {
         kind,
         packet_id,

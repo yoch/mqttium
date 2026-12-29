@@ -1,0 +1,129 @@
+# Harnesses and planted defects for `mqttiumd-proof-encode` (proofs/prove.py).
+source = "crates/mqttiumd-wire/src/codec.rs"
+kani_flags = ["-Z", "stubbing"]
+harnesses = [
+    "encode_connack_and_wire_size_exact",
+    "encode_connack_varint_boundaries_exact",
+    "connack_announcing_2byte_varint_exact",
+    "encode_control_acks_and_pingresp_exact",
+    "encode_filter_ack_short_exact",
+    "encode_filter_ack_varint_boundary_exact",
+    "encode_frame_bytes_suback_unsuback_exact",
+    "disconnect_and_refusals_exact",
+    "acknowledgement_decode_exact",
+]
+
+[[mutants]]
+name = "connack-wire-size-off-by-one"
+harnesses = ["encode_connack_and_wire_size_exact"]
+find = "encode_connack(version, info).map(|bytes| bytes.as_slice().len())"
+replace = "encode_connack(version, info).map(|bytes| bytes.as_slice().len() + 1)"
+fails = ["E1c: connack_wire_size equals actual encoded length"]
+
+[[mutants]]
+name = "connack-remaining-length-short"
+harnesses = ["encode_connack_varint_boundaries_exact"]
+find = "let remaining = 1 + wire_size(properties);"
+replace = "let remaining = wire_size(properties);"
+fails = ["E2d: independent CONNACK reader accepts varint boundary frame"]
+
+[[mutants]]
+name = "connack-announcing-misses-2byte-varint"
+harnesses = ["connack_announcing_2byte_varint_exact"]
+find = "let flags = 1 + leading_varint_bytes(bytes.get(1..)?)?;"
+replace = "let flags = 2;"
+fails = ["E2i: announcing handles 1-byte and 2-byte varint CONNACKs"]
+
+[[mutants]]
+name = "pubrel-wrong-fixed-flags"
+harnesses = ["encode_control_acks_and_pingresp_exact"]
+find = '''
+                #[cfg(not(feature = "mutants"))]
+                let first = 0x62;
+'''
+replace = '''
+                #[cfg(not(feature = "mutants"))]
+                let first = 0x60;
+'''
+fails = ["E3j: packet type and fixed-header flags exact (PUBREL 0x62)"]
+
+[[mutants]]
+name = "pubcomp-allows-quota-exceeded"
+harnesses = ["encode_control_acks_and_pingresp_exact"]
+find = '''
+        if (first == 0x70 && !matches!(reason, 0 | 0x92)) || (first == 0x50 && reason == 0x92) {
+            return Err(protocol("InvalidOutboundAckReason"));
+        }
+        #[cfg(feature = "mutants")]
+'''
+replace = '''
+        if (first == 0x70 && !matches!(reason, 0 | 0x92 | 0x97)) || (first == 0x50 && reason == 0x92) {
+            return Err(protocol("InvalidOutboundAckReason"));
+        }
+        #[cfg(feature = "mutants")]
+'''
+fails = ["E3a: invalid or unencodable outbound control reason rejected"]
+
+[[mutants]]
+name = "filter-ack-writes-v311-unsuback-codes"
+harnesses = ["encode_filter_ack_short_exact"]
+find = "let codes = if unsubscribe && version == Version::V311 {"
+replace = "let codes = if false && unsubscribe && version == Version::V311 {"
+fails = ["E4b: announced wire_size equals exact bytes written"]
+
+[[mutants]]
+name = "filter-ack-varint-missing-continuation-bit"
+harnesses = ["encode_filter_ack_varint_boundary_exact"]
+find = '''
+        if length > 0 {
+            byte |= 0x80;
+        }
+'''
+replace = '''
+        if false && length > 0 {
+            byte |= 0x80;
+        }
+'''
+fails = ["E4c: independent SUBACK/UNSUBACK reader accepts frame"]
+
+[[mutants]]
+name = "suback-v311-passes-v5-reason-code"
+harnesses = ["encode_frame_bytes_suback_unsuback_exact"]
+find = "bytes.push(if code <= 2 { code } else { 0x80 });"
+replace = "bytes.push(code);"
+fails = ["E5k: emitted reason code matches version rules (V3.1.1 maps >2 to 0x80)"]
+
+[[mutants]]
+name = "refusal-connack-sets-session-present"
+harnesses = ["disconnect_and_refusals_exact"]
+find = '''
+        let reason = if connect_reason { reason } else { 0x83 };
+        #[cfg(feature = "mutants")]
+        if crate::mutant::active(crate::mutant::Mutant::RefusalSessionPresent) {
+            return vec![0x20, 3, 1, reason, 0];
+        }
+        vec![0x20, 3, 0, reason, 0]
+'''
+replace = '''
+        let reason = if connect_reason { reason } else { 0x83 };
+        #[cfg(feature = "mutants")]
+        if crate::mutant::active(crate::mutant::Mutant::RefusalSessionPresent) {
+            return vec![0x20, 3, 1, reason, 0];
+        }
+        vec![0x20, 3, 1, reason, 0]
+'''
+fails = ["E6c: before-CONNACK V5 refusal is valid CONNACK with SP=0"]
+
+[[mutants]]
+name = "session-refusal-accepts-disconnect-code"
+harnesses = ["disconnect_and_refusals_exact"]
+find = "if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x88 | 0x89 | 0x97) {"
+replace = "if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x88 | 0x89 | 0x8b | 0x97) {"
+fails = ["E6m: session_refusal_for rejects disallowed reason codes"]
+
+[[mutants]]
+name = "acknowledgement-accepts-nonzero-flags"
+harnesses = ["acknowledgement_decode_exact"]
+find = "0x40 => (Acknowledgement::Puback, puback_fields(version, body)),"
+replace = "0x40 | 0x41 => (Acknowledgement::Puback, puback_fields(version, body)),"
+fails = ["E7b: invalid first byte, zero ID, bad reason, or trailing bytes rejected"]

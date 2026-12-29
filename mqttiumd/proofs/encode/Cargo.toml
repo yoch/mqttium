@@ -1,0 +1,12 @@
+[package]
+name = "mqttiumd-proof-encode"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mqttiumd-contract = { path = "../../crates/mqttiumd-contract" }
+mqttiumd-wire = { path = "../../crates/mqttiumd-wire" }
+
+[lints]
+workspace = true
