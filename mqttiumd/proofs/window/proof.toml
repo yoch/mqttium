@@ -13,6 +13,7 @@ harnesses = [
 # The window is not looked at.
 [[mutants]]
 name = "more-than-the-size"
+harnesses = ["take_gives_a_free_identifier"]
 find = "self.sent.first_free().filter(|id| id.get() <= self.size)?;"
 replace = "self.sent.first_free()?;"
 fails = ["T2: within the size"]
@@ -20,6 +21,7 @@ fails = ["T2: within the size"]
 # The identifier is not held.
 [[mutants]]
 name = "given-twice"
+harnesses = ["take_gives_a_free_identifier"]
 find = '''
 let id = self.sent.first_free().filter(|id| id.get() <= self.size)?;
         self.sent.set(id, true);'''
@@ -30,6 +32,7 @@ fails = ["T4: its exchange begins"]
 # A PUBACK ends an exchange at QoS 2.
 [[mutants]]
 name = "puback-ends-qos2"
+harnesses = ["an_acknowledgement_moves_its_own_exchange"]
 find = "Acknowledgement::Puback => !exact,"
 replace = "Acknowledgement::Puback => true,"
 fails = ["A4: by the packet that ends its exchange"]
@@ -37,6 +40,7 @@ fails = ["A4: by the packet that ends its exchange"]
 # A PUBCOMP ends an exchange without a PUBREC.
 [[mutants]]
 name = "pubcomp-before-pubrec"
+harnesses = ["an_acknowledgement_moves_its_own_exchange"]
 find = "Acknowledgement::Pubcomp => released,"
 replace = "Acknowledgement::Pubcomp => exact,"
 fails = ["A4: by the packet that ends its exchange"]
@@ -44,6 +48,7 @@ fails = ["A4: by the packet that ends its exchange"]
 # A PUBREC that refuses the message ends an exchange that was released.
 [[mutants]]
 name = "refused-after-a-pubrec"
+harnesses = ["an_acknowledgement_moves_its_own_exchange"]
 find = "exact && !(released && reason >= 0x80)"
 replace = "exact"
 fails = ["A4: by the packet that ends its exchange"]
@@ -51,6 +56,7 @@ fails = ["A4: by the packet that ends its exchange"]
 # A positive PUBREC frees the identifier before PUBCOMP arrives.
 [[mutants]]
 name = "pubrec-frees-identifier"
+harnesses = ["an_acknowledgement_moves_its_own_exchange"]
 find = '''
         } else if said == Acknowledgement::Pubrec && reason < 0x80 {
             self.released.set(id, true);
@@ -64,6 +70,7 @@ fails = ["A6: it is released"]
 # A new message overtakes those waiting in line when a slot is free.
 [[mutants]]
 name = "enter-overtakes-waiting"
+harnesses = ["window_keeps_fifo_order_loses_none_and_delivers_none_twice"]
 find = '''
         if self.line.is_empty()
             && let Some(id) = self.exchanges.take(exactly_once)
@@ -76,6 +83,7 @@ fails = ["W6: a new message waits behind those already in line"]
 # A message that finds no free slot is dropped instead of queued.
 [[mutants]]
 name = "enter-drops-when-full"
+harnesses = ["window_keeps_fifo_order_loses_none_and_delivers_none_twice"]
 find = '''
         self.line.push_back(Waiting {
             exactly_once,
@@ -87,6 +95,7 @@ fails = ["W3: no message is lost"]
 # Calling next_ready() while the window is full pops and loses the front waiting message.
 [[mutants]]
 name = "next-drops-when-full"
+harnesses = ["window_keeps_fifo_order_loses_none_and_delivers_none_twice"]
 find = '''
         let id = self.exchanges.take(self.line.front()?.exactly_once)?;
         self.line.pop_front().map(|first| (id, first.message))'''
@@ -99,6 +108,7 @@ fails = ["W3: no message is lost"]
 # A waiting QoS 2 message is sent as QoS 1 when leaving the line.
 [[mutants]]
 name = "next-uses-wrong-qos"
+harnesses = ["qos2_identifier_waits_for_both_sides_before_next_message_leaves"]
 find = "let id = self.exchanges.take(self.line.front()?.exactly_once)?;"
 replace = "let id = self.exchanges.take(self.line.front().map(|_| false)?)?;"
 fails = ["W5: a queued message keeps its QoS when leaving the line"]
@@ -106,6 +116,7 @@ fails = ["W5: a queued message keeps its QoS when leaving the line"]
 # drop_waiting drops kept messages instead of returning them to the line.
 [[mutants]]
 name = "drop-waiting-loses-kept"
+harnesses = ["drop_waiting_partitions_without_loss_or_reorder"]
 find = '''
             if keep(&waiting.message) {
                 self.line.push_back(waiting);'''

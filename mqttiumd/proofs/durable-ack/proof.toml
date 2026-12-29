@@ -11,6 +11,7 @@ harnesses = [
 # Submission skips Submitted and lands in Committed.
 [[mutants]]
 name = "submit-lands-committed"
+harnesses = ["submission_moves_only_from_prepared_to_submitted"]
 find = "Some(SubmitDecision { phase: next })"
 replace = "Some(SubmitDecision { phase: CommandPhase::Committed })"
 fails = ["D2: submission moves to submitted"]
@@ -18,6 +19,7 @@ fails = ["D2: submission moves to submitted"]
 # Acknowledge on PendingOrUnknown: emit a positive acknowledgement before the store decides.
 [[mutants]]
 name = "ack-on-unknown"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = '''
         (Verdict::Transition(CommandPhase::Indeterminate), _) => ResultDecision::Await {
             phase: CommandPhase::Indeterminate,
@@ -37,6 +39,7 @@ fails = [
 # Treat PendingOrUnknown as a certain rejection instead of staying indeterminate.
 [[mutants]]
 name = "unknown-as-rejection"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = '''
         (Verdict::Transition(CommandPhase::Indeterminate), _) => ResultDecision::Await {
             phase: CommandPhase::Indeterminate,
@@ -53,6 +56,7 @@ fails = ["D5: an unknown outcome emits no frame and stays indeterminate"]
 # Accept a commit whose durable facts belong to another publication or exchange.
 [[mutants]]
 name = "ack-on-wrong-facts"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = '''
             if facts != exchange.expected_facts() {
                 return ResultDecision::Fault(ResultFault::ContradictoryOutcome);
@@ -69,6 +73,7 @@ fails = [
 # Wrong frame type: emit PUBCOMP instead of PUBACK for a committed QoS 1 admission.
 [[mutants]]
 name = "qos1-commit-emits-pubcomp"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = '''
         } => OutboundFrame::Puback {
             packet_id,
@@ -95,6 +100,7 @@ fails = [
 # Send a positive acknowledgement when the store certainly rejected an admission.
 [[mutants]]
 name = "positive-ack-on-rejection"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = "frame: Some(refuse_frame(qos, exchange.packet_id, rejection)),"
 replace = "frame: Some(accept_frame(exchange.kind, exchange.packet_id)),"
 fails = [
@@ -104,6 +110,7 @@ fails = [
 # Emit a frame for a retired exchange after its session ended.
 [[mutants]]
 name = "ack-on-retired"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = '''
             let frame =
                 (!exchange.retired).then(|| accept_frame(exchange.kind, exchange.packet_id));
@@ -116,6 +123,7 @@ fails = ["D7: a retired exchange emits no frame"]
 # Emit PUBCOMP on a fenced or overtaken release instead of keeping it for reissue.
 [[mutants]]
 name = "pubcomp-on-fenced-release"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = '''
                         ResultDecision::Rejected {
                             frame: None,
@@ -135,6 +143,7 @@ fails = [
 # Keep PreconditionFailed release even when the session is not ending.
 [[mutants]]
 name = "overtaken-without-session-ending"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = "rejection == RejectReason::PreconditionFailed && exchange.session_ending;"
 replace = "rejection == RejectReason::PreconditionFailed;"
 fails = [
@@ -144,6 +153,7 @@ fails = [
 # Fault an overtaken release (PreconditionFailed while session_ending) instead of keeping it.
 [[mutants]]
 name = "overtaken-not-kept"
+harnesses = ["store_result_acknowledges_only_what_the_store_decided"]
 find = "if rejection == RejectReason::Fenced || overtaken {"
 replace = "if rejection == RejectReason::Fenced {"
 fails = [
@@ -153,6 +163,7 @@ fails = [
 # Timeout treats an open command as rejected instead of indeterminate.
 [[mutants]]
 name = "timeout-lands-rejected"
+harnesses = ["timeout_moves_only_open_commands_to_indeterminate"]
 find = "Some(TimeoutDecision { phase: next })"
 replace = "Some(TimeoutDecision { phase: CommandPhase::RejectedCertain })"
 fails = ["D12: only an open command times out into indeterminate"]
@@ -160,6 +171,7 @@ fails = ["D12: only an open command times out into indeterminate"]
 # Re-emit PUBREC on a duplicate PUBLISH while admission is still pending.
 [[mutants]]
 name = "pubrec-on-duplicate-while-pending"
+harnesses = ["duplicate_and_pubrel_never_anticipate_the_store"]
 find = '''
         InboundStage::AdmissionPending | InboundStage::AnswerHeld { .. } => {
             DuplicatePublishDecision::Absorb
@@ -177,6 +189,7 @@ fails = ["D14: a duplicate PUBLISH re-emits PUBREC only after admission committe
 # Allow PUBREL to submit a release while admission is still pending.
 [[mutants]]
 name = "pubrel-allowed-while-pending"
+harnesses = ["duplicate_and_pubrel_never_anticipate_the_store"]
 find = '''
         InboundStage::AdmissionPending | InboundStage::AnswerHeld { resent: false } => {
             PubrelDecision::ProtocolError

@@ -409,10 +409,6 @@ jobs:
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        crates: [changes command durable-ack lease-lighten log-frame window, recipe wire]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -426,9 +422,17 @@ jobs:
       - name: Install the pinned Kani
         run: tools/install-tools.sh kani
       - name: The runner refuses a proof or a mutant that shows nothing
-        if: startsWith(matrix.crates, 'recipe')
         run: python3 proofs/selftest.py
-      - run: for crate in ${{ matrix.crates }}; do python3 proofs/prove.py "$crate"; done
+      # The solver uses one processor: as many crates at a time as there are,
+      # those with the most to prove first. What one says is written when it
+      # ends. `credits` is in the job above.
+      - name: Every other proof, with its mutants
+        run: |
+          mkdir -p proofs/target/said
+          ls -S proofs/*/proof.toml | cut -d/ -f2 | grep -vx credits |
+            xargs -P "$(nproc)" -I{} sh -c '
+              python3 proofs/prove.py {} > proofs/target/said/{} 2>&1; ended=$?
+              cat proofs/target/said/{}; exit $ended'
 
   # The product executable: its unit and white-box runtime tests in the
   # normal and the instrumented (`test-hooks`) configurations.
