@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-topics"
+description = "Kani proofs of the grammar and the matching of topics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-contract.workspace = true
+
+[lints]
+workspace = true

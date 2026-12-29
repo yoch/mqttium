@@ -1,0 +1,87 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py). The memory checks are left out: the crate forbids
+# `unsafe`, so they would look again at the standard library alone. So are
+# the checks that each assertion is reached, which the covers show here.
+source = "crates/mqttiumd-contract/src/topic.rs"
+kani_flags = ["-Z", "stubbing", "--no-assertion-reach-checks", "--no-memory-safety-checks"]
+harnesses = [
+    "a_filter_is_valid_as_the_standard_says",
+    "a_name_is_valid_as_the_standard_says",
+    "a_shared_filter_is_cut_as_the_standard_says",
+    "a_shared_filter_is_valid_as_the_standard_says",
+    "a_topic_is_matched_as_the_standard_says",
+    "the_model_of_utf8_is_that_of_the_library",
+]
+
+# The model takes surrogates.
+[[mutants]]
+name = "utf8-with-surrogates"
+source = "proofs/topics/src/standard.rs"
+harnesses = ["the_model_of_utf8_is_that_of_the_library"]
+find = "0xed => (2, 0x80, 0x9f),"
+replace = "0xed => (2, 0x80, 0xbf),"
+fails = ["U1: the model accepts what the library accepts"]
+
+# A name is not a string of MQTT.
+[[mutants]]
+name = "name-without-utf8"
+harnesses = ["a_name_is_valid_as_the_standard_says"]
+find = "&& core::str::from_utf8(name).is_ok()"
+replace = ""
+fails = ["N1: a name is valid when 4.7 says so"]
+
+# `#` is not last.
+[[mutants]]
+name = "hash-then-more"
+harnesses = ["a_filter_is_valid_as_the_standard_says"]
+find = "(*b == b'#' && (!start || i + 1 != filter.len()))"
+replace = "(*b == b'#' && !start)"
+fails = ["F1: a filter is valid when 4.7 and 4.8.2 say so"]
+
+# `+` begins a level and does not fill it.
+[[mutants]]
+name = "plus-then-text"
+harnesses = ["a_filter_is_valid_as_the_standard_says"]
+find = "(!start || (i + 1 != filter.len() && filter[i + 1] != b'/'))"
+replace = "!start"
+fails = ["F1: a filter is valid when 4.7 and 4.8.2 say so"]
+
+# A shared subscription has an empty ShareName.
+[[mutants]]
+name = "share-without-a-name"
+harnesses = ["a_shared_filter_is_cut_as_the_standard_says"]
+find = "!name.is_empty() && !name.contains(&b'+')"
+replace = "!name.contains(&b'+')"
+fails = ["S2: it has a ShareName, then a filter"]
+
+# The topics of a shared subscription are matched with its whole text.
+[[mutants]]
+name = "share-matched-whole"
+harnesses = ["a_shared_filter_is_cut_as_the_standard_says"]
+find = "shared(filter).unwrap_or(filter)"
+replace = "shared(filter).map_or(filter, |_| filter)"
+fails = ["S3: topics are matched with the filter within"]
+
+# One that begins as a shared subscription and is none passes for ordinary.
+[[mutants]]
+name = "misnamed-share-is-ordinary"
+harnesses = ["a_shared_filter_is_valid_as_the_standard_says"]
+find = "|| (filter.len() == whole.len() && filter.starts_with(SHARED))"
+replace = ""
+fails = ["S4: a shared filter is valid when 4.8.2 says so"]
+
+# `+/x` matches `$SYS/x`.
+[[mutants]]
+name = "plus-matches-a-dollar-topic"
+harnesses = ["a_topic_is_matched_as_the_standard_says"]
+find = "matches!(filter.first(), Some(b'+' | b'#'))"
+replace = "matches!(filter.first(), Some(b'#'))"
+fails = ["M1: a filter matches the topics that 4.7.1 and 4.7.2 say"]
+
+# `a/#` does not match `a`.
+[[mutants]]
+name = "hash-without-its-parent"
+harnesses = ["a_topic_is_matched_as_the_standard_says"]
+find = '(Some(b"#"), _) => return true,'
+replace = '(Some(b"#"), Some(_)) => return true,'
+fails = ["M1: a filter matches the topics that 4.7.1 and 4.7.2 say"]
