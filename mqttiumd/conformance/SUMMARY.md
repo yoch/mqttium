@@ -21,15 +21,15 @@ are killed but one of whose claims lacks such a review is
 
 | Status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
-| `covered` | 199 | 121 |
-| of which `direct` | 187 | 108 |
-| `direct`, certified (killed mutant, claims reviewed against the clause) | 183 | 107 |
+| `covered` | 210 | 121 |
+| of which `direct` | 198 | 108 |
+| `direct`, certified (killed mutant, claims reviewed against the clause) | 194 | 107 |
 | `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 0 | 0 |
 | `direct`, pending certification | 4 | 1 |
 | of which `partial` | 10 | 12 |
 | not reviewed | 2 | 1 |
 | `implemented-untested` | 0 | 1 |
-| `profile-refused` | 18 | 0 |
+| `profile-refused` | 7 | 0 |
 | `open` | 0 | 0 |
 | `not-applicable` | 34 | 17 |
 | statements | 251 | 139 |
@@ -42,15 +42,15 @@ certified by an independent reader, or not.
 
 | Review status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
-| certified | 205 | 120 |
+| certified | 219 | 120 |
 | unreviewed | 0 | 0 |
-| claims | 205 | 120 |
+| claims | 219 | 120 |
 
 ## Open (0)
 
 Applies to a server, and either no implementation and no deliberate refusal was found, or the behaviour looks non-conformant. The note says which.
 
-## Refused by the profile (18)
+## Refused by the profile (7)
 
 The broker deliberately rejects or does not offer the feature today. The note says what a client observes.
 
@@ -65,34 +65,3 @@ The broker deliberately rejects or does not offer the feature today. The note sa
 | 5.0 | `MQTT-4.12.0-4` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for` | Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82. |
 | 5.0 | `MQTT-4.12.0-5` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for` | Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82. |
 | 5.0 | `MQTT-4.12.1-2` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:decode_for` | Not offered: the broker never sends AUTH, a CONNECT with an Authentication Method is refused with CONNACK 0x8C, and an AUTH packet from a client is answered with DISCONNECT 0x82. |
-
-### shared-subscriptions (4)
-
-| MQTT | Statement | Code | Note |
-| - | - | - | - |
-| 5.0 | `MQTT-4.8.2-3` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe`<br>`mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes` | Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists. |
-| 5.0 | `MQTT-4.8.2-4` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe`<br>`mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes` | Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists. |
-| 5.0 | `MQTT-4.8.2-5` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe`<br>`mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes` | Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists. |
-| 5.0 | `MQTT-4.8.2-6` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe`<br>`mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes` | Not offered: CONNACK announces Shared Subscription Available = 0 and a SUBSCRIBE with a `$share/` filter is a Protocol Error, answered with DISCONNECT 0x9E and closed (SUBACK 0x9E before 81acd13), so no shared subscription exists. |
-
-### subscription-identifiers (3)
-
-| MQTT | Statement | Code | Note |
-| - | - | - | - |
-| 5.0 | `MQTT-3.3.4-3` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe` | Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13). |
-| 5.0 | `MQTT-3.3.4-4` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe` | Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13). |
-| 5.0 | `MQTT-3.3.4-5` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe` | Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13). |
-
-### topic-alias (2)
-
-| MQTT | Statement | Code | Note |
-| - | - | - | - |
-| 5.0 | `MQTT-3.3.2-7` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:properties` | Not offered: Topic Alias Maximum is 0 and a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94, so no mapping exists to carry over. |
-| 5.0 | `MQTT-3.3.2-12` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:properties` | Not offered: the CONNACK announces Topic Alias Maximum 0, so there is no value to accept; a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94. |
-
-### will (2)
-
-| MQTT | Statement | Code | Note |
-| - | - | - | - |
-| 5.0 | `MQTT-3.1.3-9` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect` | A non-zero Will Delay Interval is refused with CONNACK 0x83 (`will_profile_refusals_do_not_accept_ignored_properties`), so no delayed Will exists to withhold. |
-| 5.0 | `MQTT-3.1.3-10` | `mqttiumd/crates/mqttiumd-wire/src/codec.rs:client_connect` | A Will carrying a User Property, or any property other than a zero Will Delay Interval, is refused with CONNACK 0x83. |

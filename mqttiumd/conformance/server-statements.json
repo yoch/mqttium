@@ -488,7 +488,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a Will that waits is that of 5.0 MQTT-3.1.3-9. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. With a Will Delay Interval, `crates/mqttiumd/tests/will_delay_wire.rs`: it is published within 5 s of the end of the delay or of the session, whichever comes first (`will-published-when-due`, diff mutant `MQTT-3.1.2-8-delay.mutant`), also after a restart, and not if its client comes back to the session before."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a Will that is taken back is that of 5.0 MQTT-3.1.3-9. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. With a Will Delay Interval, `crates/mqttiumd/tests/will_delay_wire.rs`: it is published within 5 s of the end of the delay or of the session, whichever comes first (`will-published-when-due`, diff mutant `MQTT-3.1.2-8-delay.mutant`), also after a restart, and not if its client comes back to the session before."
       },
       {
         "id": "MQTT-3.1.2-9",
@@ -2114,14 +2114,16 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/topic_alias_wire.rs",
-            "test": "an_alias_ends_with_its_connection"
+            "test": "an_alias_ends_with_its_connection",
+            "assertion": "alias-not-carried-forward"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-wire/src/topic_aliases.rs:TopicAliases"
         ],
-        "note": "The table is a field of the connection and ends with it. An alias in use on a connection names nothing on the next one of the same session, after a DISCONNECT and after a take-over, nor on that of another client: DISCONNECT 0x82, and nothing is delivered (`alias-not-carried-forward`). Runtime mutant `topic-aliases-survive`. The claim waits for an independent reading.",
-        "evidence_kind": "direct"
+        "note": "The table is a field of the connection and ends with it. An alias in use on a connection names nothing on the next one of the same session, after a DISCONNECT and after a take-over, nor on that of another client: DISCONNECT 0x82, and nothing is delivered (`alias-not-carried-forward`). Runtime mutant `topic-aliases-survive`."
       },
       {
         "id": "MQTT-3.3.2-8",
@@ -2185,14 +2187,16 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/topic_alias_wire.rs",
-            "test": "every_alias_up_to_the_maximum_announced_is_accepted"
+            "test": "every_alias_up_to_the_maximum_announced_is_accepted",
+            "assertion": "alias-accepted"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-wire/src/codec.rs:valid_publish"
         ],
-        "note": "Every alias from 1 to the maximum of the CONNACK (10 without `max_topic_alias`, and 300) is given a topic and then used without one, at each QoS: each publication is answered as accepted and delivered on that topic (`alias-accepted`). Runtime mutant `topic-alias-maximum-refused`. The claim waits for an independent reading.",
-        "evidence_kind": "direct"
+        "note": "Every alias from 1 to the maximum of the CONNACK (10 without `max_topic_alias`, and 300) is given a topic and then used without one, each at one QoS, the three in turn: each publication is answered as accepted and delivered on that topic (`alias-accepted`). Runtime mutant `topic-alias-maximum-refused`."
       },
       {
         "id": "MQTT-3.3.2-13",
@@ -2434,14 +2438,16 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
+            "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match",
+            "assertion": "identifiers-of-the-copy"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-contract/src/subscription_id.rs:SubscriptionIds"
         ],
-        "note": "A client with overlapping subscriptions, some of them with a Subscription Identifier, reads in each copy those of the ones that match, at QoS 0, 1 and 2, whether its session is stored or ends with its connection; a message that only a subscription without one matches has none, nor has the copy of another client (`identifiers-of-the-copy`). Runtime mutant `subscription-identifiers-left-out`. The claim waits for an independent reading.",
-        "evidence_kind": "direct"
+        "note": "A client with overlapping subscriptions, some of them with a Subscription Identifier, reads in each copy those of the ones that match, at QoS 0, 1 and 2, whether its session is stored or ends with its connection; a message that only a subscription without one matches has none, nor has the copy of another client (`identifiers-of-the-copy`). Runtime mutant `subscription-identifiers-left-out`."
       },
       {
         "id": "MQTT-3.3.4-4",
@@ -2451,14 +2457,16 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
+            "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match",
+            "assertion": "identifiers-of-the-copy"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-contract/src/subscription_id.rs:SubscriptionIds"
         ],
-        "note": "The broker sends a client one copy of a message. It has the identifier of each of its subscriptions that match, and the same number twice when two of them have it (`identifiers-of-the-copy`). Runtime mutants `first-subscription-identifier-only`, and `equal-subscription-identifiers-once`, which the same test sees. A SUBSCRIBE after which one copy could have more than 128 is refused for the filters that would do it (0x97), and never a message. The claim waits for an independent reading.",
-        "evidence_kind": "direct"
+        "note": "The broker sends a client one copy of a message. It has the identifier of each of its subscriptions that match, and the same number twice when two of them have it (`identifiers-of-the-copy`). Runtime mutants `first-subscription-identifier-only`, and `equal-subscription-identifiers-once`, which the same test sees. A SUBSCRIBE after which one copy could have more than 128 is refused for the filters that would do it (0x97), and never a message."
       },
       {
         "id": "MQTT-3.3.4-5",
@@ -2468,7 +2476,8 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "each_copy_of_a_client_has_its_own_identifiers"
+            "test": "each_copy_of_a_client_has_its_own_identifiers",
+            "assertion": "identifiers-of-each-copy"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
@@ -2479,12 +2488,13 @@
             "test": "a_retained_message_and_a_will_have_the_identifiers_too"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-contract/src/subscription_id.rs:SubscriptionIds",
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "A client gets several PUBLISH packets for one message when it subscribes for itself and is the member chosen in some groups, or when it asks for a retained message by several SUBSCRIBE packets. Each has the identifiers of its subscriptions alone (`identifiers-of-each-copy`), also once the broker was started again. Diff mutant `MQTT-3.3.4-5`: the copy of a group lacks its identifier. The claim waits for an independent reading.",
-        "evidence_kind": "direct"
+        "note": "A client gets several PUBLISH packets for one message when it subscribes for itself and is the member chosen in some groups, or when it asks for a retained message by several SUBSCRIBE packets. Each has the identifiers of its subscriptions alone (`identifiers-of-each-copy`), also once the broker was started again. Diff mutant `MQTT-3.3.4-5`: the copy of a group lacks its identifier."
       },
       {
         "id": "MQTT-3.3.4-6",
@@ -3548,7 +3558,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will that is not the text it says, CONNACK 0x99, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_refusal_pipelined_behind_connect_comes_after_the_connack`): a CONNECT and a malformed SUBSCRIBE (options 0xC0) in one write are answered with a CONNACK below 0x80, then a DISCONNECT >= 0x80 or a close. Observed, allowed: a SUBSCRIBE with fixed-header flags 0000 pipelined the same way closes the connection with no packet (header-level refusal; no DISCONNECT is sent) (`connack-before-disconnect`). Runtime mutant `disconnect-before-connack`. Previous note: A refusal of a packet pipelined behind CONNECT waits: the client reads CONNACK 0x00, then DISCONNECT. Regrade wave of lot 13: a refused CONNECT (reserved flag; Will QoS 2) is answered by a refusing CONNACK or a close, never a DISCONNECT (`pending_wire.rs::a_refused_connect_is_answered_by_no_disconnect`, `no-disconnect-before-connack`, runtime mutant `refused-connect-disconnect`)."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will that is not the text it says, CONNACK 0x99, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_refusal_pipelined_behind_connect_comes_after_the_connack`): a CONNECT and a malformed SUBSCRIBE (options 0xC0) in one write are answered with a CONNACK below 0x80, then a DISCONNECT >= 0x80 or a close. Observed, allowed: a SUBSCRIBE with fixed-header flags 0000 pipelined the same way closes the connection with no packet (header-level refusal; no DISCONNECT is sent) (`connack-before-disconnect`). Runtime mutant `disconnect-before-connack`. Previous note: A refusal of a packet pipelined behind CONNECT waits: the client reads CONNACK 0x00, then DISCONNECT. Regrade wave of lot 13: a refused CONNECT (reserved flag; a Will that is not the text it says) is answered by a refusing CONNACK or a close, never a DISCONNECT (`pending_wire.rs::a_refused_connect_is_answered_by_no_disconnect`, `no-disconnect-before-connack`, runtime mutant `refused-connect-disconnect`)."
       },
       {
         "id": "MQTT-3.14.1-1",
@@ -4631,7 +4641,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_share_name_with_a_wildcard_is_a_protocol_error`): the well-formed $share/g/t is granted (guard `shared-subscription-granted`); $share/g+/t and $share/#/t get DISCONNECT 0x82 or a close (`share-name-wildcard-refused`). Runtime mutant `share-name-wildcard-accepted`. Not exercised: a $share/ filter without a second /. Reattributed from MQTT-4.8.2-1 after the batch-2 review (the claims were swapped)."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_share_name_with_a_wildcard_is_a_protocol_error`): the well-formed $share/g/t is granted (guard `shared-subscription-granted`); $share/g+/t and $share/#/t get DISCONNECT 0x82 or a close (`share-name-wildcard-refused`). Runtime mutant `share-name-wildcard-accepted`. $share/g, $share/g/ and $share/g/a/#/b get the same answer, without a planted defect. Reattributed from MQTT-4.8.2-1 after the batch-2 review (the claims were swapped)."
       },
       {
         "id": "MQTT-4.8.2-3",
@@ -4641,18 +4651,20 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_member_gets_its_copies_at_its_granted_qos"
+            "test": "a_member_gets_its_copies_at_its_granted_qos",
+            "assertion": "granted-qos-of-the-member"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
             "test": "a_group_chooses_the_first_member_that_does_best"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "Three members of one group, granted QoS 0, 1 and 2, each read their copies of messages at QoS 0, 1 and 2 at the lower of the two (`granted-qos-of-the-member`). Diff mutant `MQTT-4.8.2-3`: the copy has the QoS of the message. The claim waits for an independent reading.",
-        "evidence_kind": "direct"
+        "note": "Three members of one group, granted QoS 0, 1 and 2, each read their copies of messages at QoS 0, 1 and 2 at the lower of the two (`granted-qos-of-the-member`). Diff mutant `MQTT-4.8.2-3`: the copy has the QoS of the message."
       },
       {
         "id": "MQTT-4.8.2-4",
@@ -4662,18 +4674,21 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_member_that_is_back_is_sent_its_qos2_message_again"
+            "test": "a_member_that_is_back_is_sent_its_qos2_message_again",
+            "assertion": "qos2-publish-sent-again"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_member_that_is_back_is_sent_its_pubrel_again"
+            "test": "a_member_that_is_back_is_sent_its_pubrel_again",
+            "assertion": "qos2-pubrel-sent-again"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "A member closes after the PUBLISH of a QoS 2 delivery, or after its PUBREL. The first packet that it gets when it is back is that PUBLISH again (`qos2-publish-sent-again`), or its PUBREL (`qos2-pubrel-sent-again`), with the same Packet Identifier and ahead of a message published since. It gets the message once, and the other member, connected all along, gets nothing. Diff mutant `MQTT-4.8.2-4`. The claim waits for an independent reading.",
-        "evidence_kind": "direct"
+        "note": "A member closes after the PUBLISH of a QoS 2 delivery, or after its PUBREL. The first packet that it gets when it is back is that PUBLISH again (`qos2-publish-sent-again`), or its PUBREL (`qos2-pubrel-sent-again`), with the same Packet Identifier and ahead of a message published since. It gets the message once, and the other member, connected all along, gets nothing. Diff mutant `MQTT-4.8.2-4`."
       },
       {
         "id": "MQTT-4.8.2-5",
@@ -4683,14 +4698,16 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_qos2_message_ends_with_the_session_of_its_member"
+            "test": "a_qos2_message_ends_with_the_session_of_its_member",
+            "assertion": "qos2-message-of-another-member"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "A member closes after the PUBLISH of a QoS 2 delivery, or after its PUBREL, and comes back with Clean Start 1: its session ends, and the other member, connected all along, does not get the message (`qos2-message-of-another-member`); so it is for a session that ends with its connection. Diff mutant `MQTT-4.8.2-5`, before the PUBREC: the case after the PUBREL is looked at without a planted defect. The claim waits for an independent reading. The messages of a session go with it, whatever their QoS: at QoS 1 the standard says that the message SHOULD go to another member then (section 4.8.2), and the broker does not send it.",
-        "evidence_kind": "direct"
+        "note": "A member closes after the PUBLISH of a QoS 2 delivery, or after its PUBREL, and comes back with Clean Start 1: its session ends, and the other member, connected all along, does not get the message (`qos2-message-of-another-member`); so it is for a session that ends with its connection. Diff mutant `MQTT-4.8.2-5`, before the PUBREC: the case after the PUBREL is looked at without a planted defect. The messages of a session go with it, whatever their QoS: at QoS 1 the standard says that the message SHOULD go to another member then (section 4.8.2), and the broker does not send it."
       },
       {
         "id": "MQTT-4.8.2-6",
@@ -4700,18 +4717,21 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_message_refused_by_a_puback_goes_to_nobody_else"
+            "test": "a_message_refused_by_a_puback_goes_to_nobody_else",
+            "assertion": "refused-by-puback-discarded"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_message_refused_by_a_pubrec_goes_to_nobody_else"
+            "test": "a_message_refused_by_a_pubrec_goes_to_nobody_else",
+            "assertion": "refused-by-pubrec-discarded"
           }
         ],
+        "evidence_kind": "direct",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "A member answers a PUBLISH with PUBACK or PUBREC 0x80, then 0x97: the other member, connected all along, gets nothing, nor does this one when it is back (`refused-by-puback-discarded`, `refused-by-pubrec-discarded`), whether their sessions are stored or end with their connection. Diff mutant `MQTT-4.8.2-6`: the message goes to another subscriber. One that stays with the member that refused it is the mutant of MQTT-4.4.0-2. The claim waits for an independent reading.",
-        "evidence_kind": "direct"
+        "note": "A member answers a PUBLISH with PUBACK or PUBREC 0x80, then 0x97: the other member, connected all along, gets nothing, nor does this one when it is back (`refused-by-puback-discarded`, `refused-by-pubrec-discarded`), whether their sessions are stored or end with their connection. Diff mutant `MQTT-4.8.2-6`: the message goes to another subscriber. One that stays with the member that refused it is the mutant of MQTT-4.4.0-2."
       },
       {
         "id": "MQTT-4.9.0-1",
