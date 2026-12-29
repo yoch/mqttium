@@ -274,7 +274,10 @@ impl Written {
             stored_messages: stored,
             retained_messages: or(
                 self.retained_messages,
-                default.retained_messages,
+                default.retained_messages.max(self.last(
+                    |last| last.max_retained_topics,
+                    Capacities::MOST_RETAINED_MESSAGES,
+                )),
                 stored - wills,
             ),
             wills: or(
@@ -635,9 +638,11 @@ mod tests {
             "{line}"
         );
 
-        // A store whose clients could hold 16,384 subscriptions each.
+        // A store whose clients could hold 16,384 subscriptions each, and with
+        // more retained messages than the default.
         let before = Capacities {
             subscriptions_per_client: 16_384,
+            retained_messages: 150_000,
             ..Capacities::DEFAULT
         };
         let first = Written {
@@ -646,8 +651,12 @@ mod tests {
         };
         let run = first.capacities();
         assert_eq!(
-            (run.sessions, run.subscriptions_per_client),
-            (100_000, 16_384)
+            (
+                run.sessions,
+                run.subscriptions_per_client,
+                run.retained_messages
+            ),
+            (100_000, 16_384, 150_000)
         );
         assert_eq!(first.kept_sessions(), None);
         let line = first.line();

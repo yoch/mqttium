@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use mqttiumd_store_api::DurableStore;
 use mqttiumd_store_api::progress::Progress;
+use mqttiumd_store_sqlite::last_limits;
 use mqttiumd_store_volatile::Contents;
 
 use super::{Files, start, states};
@@ -29,6 +30,28 @@ fn the_opening_of_a_file_counts_its_steps() {
     let after = opening.steps();
     assert_eq!(store.snapshot().expect("the state is read"), state);
     assert_eq!(opening.steps(), after);
+}
+
+/// A run killed while it wrote the file leaves a change half made and the
+/// journal that undoes it. The limits of that run are read all the same.
+#[test]
+fn the_limits_of_a_run_killed_in_a_change_are_read() {
+    let state = states::message(1);
+    let files = Files::of(&state);
+    let writer = rusqlite::Connection::open(files.path()).expect("the file");
+    // Its pages do not fit its memory: they are in the file before the commit.
+    let change = "PRAGMA journal_mode = DELETE; PRAGMA cache_size = 1; BEGIN IMMEDIATE;
+        CREATE TABLE more (content);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+        INSERT INTO more SELECT zeroblob(4000) FROM n;";
+    writer.execute_batch(change).expect("a change");
+    let killed = Files::new();
+    for end in ["", "-journal"] {
+        std::fs::copy(files.sidecar(end), killed.sidecar(end)).expect("a copy");
+    }
+    drop(writer);
+    let limits = last_limits(&killed.path()).expect("they are read");
+    assert_eq!(limits, state.limits);
 }
 
 /// What a start reads of the contents of the stored messages: each as the file

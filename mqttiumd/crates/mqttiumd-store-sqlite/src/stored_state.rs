@@ -237,11 +237,15 @@ pub fn inspect(path: &Path) -> Result<DurableState, ReadError> {
 
 /// The limits of the last run on the store at `path`: they are always in its
 /// file, or in the write-ahead log that SQLite has beside it. The file is read
-/// as [`inspect`] reads it, without the lock of the writer; a commit cut by the
-/// end of a run is an error, which the next opening undoes.
+/// as [`inspect`] reads it, without the lock of the writer. When a run was
+/// killed in a commit, it is opened to be written, so that SQLite undoes that
+/// commit first, as the next opening does.
 pub fn last_limits(path: &Path) -> Result<Limits, OpenError> {
-    let (conn, _) = version_of(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    Ok(read_meta(&conn)?.limits)
+    let read = |access| -> Result<Limits, OpenError> {
+        let (conn, _) = version_of(path, access)?;
+        Ok(read_meta(&conn)?.limits)
+    };
+    read(OpenFlags::SQLITE_OPEN_READ_ONLY).or_else(|_| read(OpenFlags::SQLITE_OPEN_READ_WRITE))
 }
 
 /// Every table of the file, decoded, as one `DurableState`. The caller

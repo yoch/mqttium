@@ -629,8 +629,9 @@ pub struct RunLimits {
     /// changed by anyone, so it refuses no store: one that holds more opens,
     /// and only goes down (`exceeds`).
     pub calculated: bool,
-    /// The same of the number of messages, those of the Wills and of the
-    /// retained messages included: it is what the memory has room for.
+    /// The same of the number of messages, those of the Wills, of the
+    /// retained messages and of the exchanges included: it is what the memory
+    /// has room for.
     pub calculated_count: bool,
 }
 
@@ -717,8 +718,11 @@ impl RunLimits {
                 last.receipt_slots.slots,
             ),
         ] {
-            let counts_messages =
-                matches!(limit, "references" | "max_wills" | "max_retained_topics");
+            // Each stored message may have an exchange.
+            let counts_messages = matches!(
+                limit,
+                "references" | "max_wills" | "max_retained_topics" | "exchange_slots"
+            );
             if allowed < last && held > allowed && !(counts_messages && *calculated_count) {
                 return Err(OverLimit {
                     limit,
@@ -2503,12 +2507,13 @@ mod tests {
                 })
             );
         }
-        // The same of the number of messages, whose limits are three.
+        // The same of the number of messages, on which four limits depend.
         let many = Held {
             sessions: 0,
             accounts: Accounts {
                 retained: 9,
                 wills: 9,
+                exchange_slots: ExchangeSlots::new(9),
                 ..Accounts::message(PayloadBytes::new(9), References::new(9))
             },
             ..held
@@ -2517,6 +2522,8 @@ mod tests {
             max_retained_topics: 8,
             max_wills: 8,
             references: Shares::of(8),
+            // Each of the messages may have one.
+            exchange_slots: ExchangeSlots::new(8),
             ..last
         };
         let refused = run(at_most_8, true).admit(&last, &many).unwrap_err();

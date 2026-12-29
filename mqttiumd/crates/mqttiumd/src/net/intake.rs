@@ -564,6 +564,8 @@ impl ConnCore {
         stalled: &mut Option<Box<StalledState>>,
         failure: &'static str,
     ) -> Result<bool, &'static str> {
+        // Before the end that the coordinator reads, or that of the transport.
+        self.ended_for_room.store(true, Ordering::Relaxed);
         if parser.input_ended() || self.held().waits_for_client() {
             return Err(ROOM_NEEDED);
         }

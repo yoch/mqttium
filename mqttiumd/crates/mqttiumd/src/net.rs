@@ -757,6 +757,8 @@ pub(super) struct ConnCore {
     closing: AtomicBool,
     /// Its client no longer reads, and the connection is to end.
     leaving: AtomicBool,
+    /// Its input ended because others need the room that it holds.
+    ended_for_room: AtomicBool,
     /// The coordinator offered a frame to the full output queue: the next
     /// take that leaves a place signals it (`mark_active`), whether or not
     /// the frames taken report their write.
@@ -1344,6 +1346,7 @@ impl ConnCore {
             cancelled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             leaving: AtomicBool::new(false),
+            ended_for_room: AtomicBool::new(false),
             coordinator_waiter: AtomicBool::new(false),
             activity: crate::sync::AtomicBool::new(initial_activity),
             grown: AtomicBool::new(false),
@@ -4489,6 +4492,17 @@ impl Connection {
     /// lists the connection as ready, under the lock of the list.
     pub(crate) fn client_left(&self) -> bool {
         self.core.input_closed.load(Ordering::Relaxed) || self.is_finished()
+    }
+
+    /// Whether the connection ends because others need the room that it holds.
+    pub(crate) fn ended_for_room(&self) -> bool {
+        self.core.ended_for_room.load(Ordering::Relaxed)
+    }
+
+    /// The transport ends the connection for its room (tests).
+    #[cfg(test)]
+    pub(crate) fn end_for_its_room(&self) {
+        self.core.ended_for_room.store(true, Ordering::Relaxed);
     }
 
     /// Whether the peer ended its input while the transport still writes:

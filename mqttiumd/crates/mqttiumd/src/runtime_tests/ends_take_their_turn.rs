@@ -408,39 +408,54 @@ fn leaves_behind(
     (generation, sender)
 }
 
-/// Others wait for the room of a connection that ends for them: its end waits
-/// for 5 seconds at most while nothing of its client is taken, where any other
-/// waits for as long as a publication does for a credit. The visit that ends
-/// it comes sooner, whatever was planned before the end was read.
+/// Others need the room of a connection whose end waits already: from then on
+/// it waits for 5 seconds at most while nothing of its client is taken, where
+/// any other end waits for as long as a publication does for a credit. The
+/// visit that ends it comes sooner than planned, whichever way the coordinator
+/// hears of this need: the end of the input, the end of the transport, or a
+/// visit that finds packets before that end.
 #[test]
 fn an_end_for_room_does_not_wait_for_as_long_as_the_others() {
-    with_held_store(|mut world| {
-        let (generation, _sender) = leaves_behind(&mut world, 4, false);
-        let runtime = &mut *world.runtime;
-        until(runtime, |r| {
-            end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
-        });
-        let visit = |runtime: &Runtime<'_>| {
-            let peer = &runtime.peers[&generation];
-            let since = end_wait(runtime, generation).unwrap().since.unwrap();
-            let line = runtime.progress_at.line.max(since);
-            let mut entries = runtime.peer_deadlines.entries(runtime.started);
-            let entry = entries
-                .find(|(_, of, kind)| *of == generation && *kind == PeerDeadline::CapacityWait);
-            assert_ne!(peer.armed & PeerDeadline::CapacityWait.bit(), 0);
-            entry.expect("a visit is planned").0 - line
-        };
-        assert!(visit(runtime) > Duration::from_secs(59));
+    type Hears = fn(&mut Runtime<'_>, ConnectionGeneration);
+    let input_ends: Hears = |runtime, generation| {
         let peer = runtime.peers.get_mut(&generation).unwrap();
         let wait = peer.cold_mut().end_wait.as_mut().unwrap();
-        let end = wait.input.take().unwrap();
-        let end = CloseFacts {
-            code: net::ROOM_NEEDED,
-            ..end
-        };
+        let mut end = wait.input.take().unwrap();
+        end.code = net::ROOM_NEEDED;
         assert!(runtime.end_waits(generation, Some(end)));
-        assert!(visit(runtime) <= Duration::from_secs(5) + Duration::from_nanos(1));
-    });
+    };
+    let transport_ends: Hears = |runtime, generation| {
+        let code = net::ROOM_NEEDED;
+        runtime.close_at_transport_end(generation, code).unwrap();
+    };
+    let is_visited: Hears = |runtime, generation| {
+        runtime.pending_peers.insert(generation);
+        runtime.connections().unwrap();
+    };
+    for (way, hears) in [input_ends, transport_ends, is_visited].iter().enumerate() {
+        with_held_store(|mut world| {
+            let (generation, _sender) = leaves_behind(&mut world, 4, false);
+            let runtime = &mut *world.runtime;
+            until(runtime, |r| {
+                end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
+            });
+            // How long after the last progress its next visit is planned.
+            let visit = |runtime: &Runtime<'_>| {
+                let since = end_wait(runtime, generation).unwrap().since.unwrap();
+                let mut entries = runtime.peer_deadlines.entries(runtime.started);
+                let entry = entries
+                    .find(|(_, of, kind)| *of == generation && *kind == PeerDeadline::CapacityWait);
+                entry.expect("a visit is planned").0 - since.max(runtime.progress_at.line)
+            };
+            assert!(visit(runtime) > Duration::from_secs(59));
+            runtime.peers[&generation].io.end_for_its_room();
+            hears(runtime, generation);
+            assert!(
+                visit(runtime) <= Duration::from_secs(5) + Duration::from_nanos(1),
+                "way {way}"
+            );
+        });
+    }
 }
 
 /// A message of the connection that is taken from the line is its progress

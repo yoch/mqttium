@@ -898,6 +898,23 @@ impl EndWait {
     }
 }
 
+/// Others need the room of `peer`, whose end waits: it waits for
+/// `ROOM_END_WAIT` at most, whether the end or this need came first.
+fn shorten_for_room(
+    deadlines: &mut PeerDeadlines,
+    generation: ConnectionGeneration,
+    peer: &mut Peer,
+    started: Instant,
+) {
+    if peer.io.ended_for_room()
+        && let Some(wait) = (peer.cold.as_deref_mut()).and_then(|cold| cold.end_wait.as_mut())
+        && wait.span > ROOM_END_WAIT
+    {
+        wait.span = ROOM_END_WAIT;
+        deadlines.comes_sooner(generation, PeerDeadline::CapacityWait, peer, started);
+    }
+}
+
 /// What an MQTT 5 success CONNACK tells the client of the values the
 /// broker uses in place of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -7519,15 +7536,7 @@ impl Runtime<'_> {
             taken,
         });
         wait.stands(in_line, progress.line);
-        if input.is_some_and(|end| end.code == net::ROOM_NEEDED) && wait.span > ROOM_END_WAIT {
-            wait.span = ROOM_END_WAIT;
-            self.peer_deadlines.comes_sooner(
-                generation,
-                PeerDeadline::CapacityWait,
-                peer,
-                self.started,
-            );
-        }
+        shorten_for_room(&mut self.peer_deadlines, generation, peer, self.started);
         let at_limit = self.end_at_limit(generation, now);
         if at_limit {
             self.give_up_before_end(generation);
@@ -7597,8 +7606,12 @@ impl Runtime<'_> {
         wait.stands(in_line, progress.line);
         // Nothing of the transport is left to read, or nothing can be.
         let read_on = wait.input.is_none() && !blocked;
-        if window_stuck && !read_on && cold.deferred_publish.is_some() {
+        let gives_up = window_stuck && !read_on && cold.deferred_publish.is_some();
+        if gives_up {
             cold.give_up_deferred();
+        }
+        shorten_for_room(&mut self.peer_deadlines, generation, peer, self.started);
+        if gives_up {
             self.visit_again(generation);
         } else if self.end_at_limit(generation, now) {
             self.give_up_before_end(generation);
