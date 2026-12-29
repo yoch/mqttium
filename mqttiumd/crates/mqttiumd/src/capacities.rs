@@ -258,7 +258,10 @@ impl Written {
         let most = MAX_WINDOW;
         Capacities {
             sessions,
-            exchanges: match self.exchanges.unwrap_or(default.exchanges) {
+            exchanges: match self
+                .exchanges
+                .unwrap_or_else(|| default.exchanges.max(self.last_window()))
+            {
                 0 => most,
                 written => written.min(most),
             },
@@ -313,6 +316,16 @@ impl Written {
 
     fn last_sessions(&self) -> u32 {
         self.last(|last| last.max_sessions, Capacities::MOST_SESSIONS)
+    }
+
+    /// The window of the last run: its slots of exchanges without those of its
+    /// messages, for each session (`Capacities::stored_exchange_slots`).
+    fn last_window(&self) -> u16 {
+        self.last.as_ref().map_or(0, |last| {
+            let windows = (last.exchange_slots.get()).saturating_sub(last.references.whole);
+            let window = windows / (last.max_sessions as u64).max(1);
+            u16::try_from(window).map_or(MAX_WINDOW, |window| window.min(MAX_WINDOW))
+        })
     }
 
     /// A limit of the last run, 0 without one, within what may be written.
@@ -639,8 +652,9 @@ mod tests {
         );
 
         // A store whose clients could hold 16,384 subscriptions each, and with
-        // more retained messages than the default.
+        // more retained messages and a wider window than the default.
         let before = Capacities {
+            exchanges: 256,
             subscriptions_per_client: 16_384,
             retained_messages: 150_000,
             ..Capacities::DEFAULT
@@ -653,10 +667,11 @@ mod tests {
         assert_eq!(
             (
                 run.sessions,
+                run.exchanges,
                 run.subscriptions_per_client,
                 run.retained_messages
             ),
-            (100_000, 16_384, 150_000)
+            (100_000, 256, 16_384, 150_000)
         );
         assert_eq!(first.kept_sessions(), None);
         let line = first.line();

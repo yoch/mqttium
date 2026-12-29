@@ -161,15 +161,12 @@ These nine settings bound what the broker holds.
 Without `global_max_clients`, the memory of the machine, or of its container
 when that is lower, gives the number of the clients: 12,500 with 512 MiB,
 25,000 with 1 GiB, 100,000 from 4 GiB on, and 4,096 where the system does not
-tell it. What is calculated refuses no store: of the clients, their
-subscriptions, those of one client, the stored messages and the Wills, each that
-is not written is no lower than in the last run on the store. So a store that
-moves to a smaller machine opens with the clients it had, and a warning says so:
-write a lower `global_max_clients` to lower it. A number that is written is taken
-as it is, and refuses a store that holds more. One start does not see the numbers
-of the last run: that which follows a run killed while SQLite replaced pages of
-the file, in the `log` mode for example. If it is refused for that, the next one
-opens.
+tell it. What is calculated refuses no store: of the clients, their window,
+their subscriptions, those of one client, the stored messages, the retained ones
+and the Wills, each that is not written is no lower than in the last run on the
+store. So a store that moves to a smaller machine opens with the clients it had,
+and a warning says so: write a lower `global_max_clients` to lower it. A number
+that is written is taken as it is, and refuses a store that holds more.
 
 `global_max_clients 100000` alone is enough to hold so many clients: the
 subscriptions, the stored messages and the Wills left out follow it. Their
