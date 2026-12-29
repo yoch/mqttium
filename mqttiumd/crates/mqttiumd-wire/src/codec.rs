@@ -1315,6 +1315,20 @@ fn publish_topic(version: Version, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+#[inline]
+fn no_properties(version: Version, input: &mut Cursor<'_>) -> bool {
+    // Fast path for the common case: MQTT 3.1.1 (no properties) or MQTT 5 with
+    // zero-length property section (`0x00`).
+    if version == Version::V311 {
+        true
+    } else if input.bytes.get(input.at) == Some(&0) {
+        input.at += 1;
+        true
+    } else {
+        false
+    }
+}
+
 fn valid_publish(
     version: Version,
     first: u8,
@@ -1356,17 +1370,7 @@ fn valid_publish(
         }
         other => other,
     };
-    // Fast path for the common case: MQTT 3.1.1 (no properties) or MQTT 5 with
-    // zero-length property section (`0x00`).
-    let no_properties = if version == Version::V311 {
-        true
-    } else if input.bytes.get(input.at) == Some(&0) {
-        input.at += 1;
-        true
-    } else {
-        false
-    };
-    if no_properties {
+    if no_properties(version, &mut input) {
         if topic_bytes.is_empty() {
             return Err(protocol("EmptyTopicName"));
         }

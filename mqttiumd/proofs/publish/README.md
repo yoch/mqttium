@@ -18,6 +18,13 @@ all legal flags and nonzero identifiers, zero to two arbitrary payload
 bytes, no properties. Suffix length distinguishes the payload offset even
 when all bytes coincide.
 
+P3 checks MQTT 5 with one arbitrary topic byte, every legal flag pattern,
+arbitrary identifier bytes when needed, zero property length and zero or
+one payload byte. Two harnesses use the same oracle. The fast harness
+fails on a call to the property parser. The other disables the shortcut
+and leaves the zero for that parser. Both check acceptance and all fields
+of the accepted packet.
+
 ## Assumed
 
 build.rs takes verbatim ranges of codec.rs, including frame_admitted,

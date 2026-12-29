@@ -3,6 +3,8 @@ kani_flags = ["-Z", "stubbing"]
 harnesses = [
     "short_publish",
     "fields",
+    "empty_fast",
+    "empty_general",
 ]
 
 [[mutants]]
@@ -18,3 +20,17 @@ find = "dup: self.dup,"
 replace = "dup: false,"
 harnesses = ["fields"]
 fails = ["P2: flags"]
+
+[[mutants]]
+name = "keep-zero"
+find = "payload_start: input.at,"
+replace = "payload_start: input.at - 1,"
+harnesses = ["empty_fast"]
+fails = ["P3: consume exactly the zero byte"]
+
+[[mutants]]
+name = "general-keeps-zero"
+find = "payload_start: body.len() - payload.len(),"
+replace = "payload_start: body.len() - payload.len() - 1,"
+harnesses = ["empty_general"]
+fails = ["P3: consume exactly the zero byte"]

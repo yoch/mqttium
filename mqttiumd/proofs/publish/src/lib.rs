@@ -182,4 +182,89 @@ mod harnesses {
             "neither id nor payload"
         );
     }
+
+    fn one_text(b: &[u8]) -> Result<(), Error> {
+        assert!(b.len() == 1);
+        if (32..127).contains(&b[0]) {
+            Ok(())
+        } else {
+            Err(malformed("InvalidUtf8"))
+        }
+    }
+    fn unexpected_properties(
+        _: Version,
+        _: &mut Cursor<'_>,
+        _: Context,
+    ) -> Result<Properties, Error> {
+        panic!("P3: bypassed fast path")
+    }
+    fn general(_: Version, _: &mut Cursor<'_>) -> bool {
+        false
+    }
+    // Same bytes and same oracle in both harnesses.
+    fn empty_property_case() {
+        let f: u8 = kani::any();
+        kani::assume(matches!(f,0x30..=0x35|0x3a..=0x3d));
+        let mut b: [u8; 7] = kani::any();
+        b[0] = 0;
+        b[1] = 1;
+        let at = if f & 6 == 0 { 3 } else { 5 };
+        b[at] = 0;
+        let len: usize = kani::any();
+        kani::assume(len <= 1);
+        let body = &b[..at + 1 + len];
+        let id = if at == 3 {
+            None
+        } else {
+            Some(256 * u16::from(b[3]) + u16::from(b[4]))
+        };
+        let valid = matches!(b[2], 32..=126) && b[2] != 35 && b[2] != 43 && id != Some(0);
+        let r = read(Version::V5, f, body, bounds(), None);
+        assert!(r.is_ok() == valid, "P3: empty property acceptance");
+        if valid {
+            let Ok(Packet::Core(InboundPacket::Publish {
+                topic,
+                qos,
+                retain,
+                dup,
+                packet_id,
+                properties,
+                expiry,
+                payload,
+            })) = r
+            else {
+                panic!("P3: packet kind")
+            };
+            assert!(same(topic.as_slice(), &b[2..3]) && properties.is_none() && expiry.is_none());
+            assert!(
+                qos as u8 == (f / 2) % 4
+                    && retain == (f % 2 != 0)
+                    && dup == (f & 8 != 0)
+                    && packet_id.map(|p| p.get()) == id
+            );
+            assert!(
+                same(payload.as_slice(), &body[at + 1..]),
+                "P3: consume exactly the zero byte"
+            );
+        }
+        kani::cover!(valid && len == 1 && f == 0x3d, "QoS2 one payload byte");
+        kani::cover!(valid && len == 0 && f == 0x30, "QoS0 empty");
+        kani::cover!(!valid && id == Some(0), "zero identifier");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    #[kani::stub(versioned_properties, unexpected_properties)]
+    #[kani::stub(utf8, one_text)]
+    fn empty_fast() {
+        empty_property_case()
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    #[kani::stub(no_properties, general)]
+    #[kani::stub(utf8, one_text)]
+    fn empty_general() {
+        empty_property_case()
+    }
 }
