@@ -12,6 +12,12 @@ is the entire suffix. A zero identifier is forbidden at QoS 1 and 2.
 At QoS 0 those same bytes may be data. The flags include the DUP
 prohibition at QoS 0.
 
+P2 checks the returned topic, QoS, RETAIN, DUP, identifier and exact
+payload on valid 3–8 byte layouts in both versions. One legal topic byte,
+all legal flags and nonzero identifiers, zero to two arbitrary payload
+bytes, no properties. Suffix length distinguishes the payload offset even
+when all bytes coincide.
+
 ## Assumed
 
 build.rs takes verbatim ranges of codec.rs, including frame_admitted,

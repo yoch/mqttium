@@ -120,4 +120,66 @@ mod harnesses {
         kani::cover!(f == 0x38 && start.is_none(), "DUP QoS0");
         kani::cover!(f == 0x36 && start.is_none(), "QoS3");
     }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn fields() {
+        let f: u8 = kani::any();
+        kani::assume(matches!(f,0x30..=0x35|0x3a..=0x3d));
+        let mut a: [u8; 8] = kani::any();
+        a[0] = 0;
+        a[1] = 1;
+        kani::assume((32..127).contains(&a[2]) && !matches!(a[2], 35 | 43));
+        let mut start = 3;
+        let id = if f & 6 == 0 {
+            None
+        } else {
+            let raw = u16::from(a[3]) * 256 + u16::from(a[4]);
+            kani::assume(raw != 0);
+            start += 2;
+            Some(raw)
+        };
+        let v = version();
+        if v == Version::V5 {
+            a[start] = 0;
+            start += 1;
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= 2);
+        let b = &a[..start + len];
+        let Ok(Packet::Core(InboundPacket::Publish {
+            topic,
+            qos,
+            retain,
+            dup,
+            packet_id,
+            payload,
+            ..
+        })) = read(v, f, b, bounds(), None)
+        else {
+            panic!("P2: accepted PUBLISH")
+        };
+        assert!(same(topic.as_slice(), &b[2..3]), "P2: topic bytes");
+        assert!(
+            qos as u8 == (f / 2) % 4 && retain == (f % 2 != 0) && dup == (f & 8 != 0),
+            "P2: flags"
+        );
+        assert!(packet_id.map(|p| p.get()) == id, "P2: identifier bytes");
+        assert!(
+            same(payload.as_slice(), &b[start..]),
+            "P2: exact payload start and bytes"
+        );
+        kani::cover!(
+            v == Version::V311 && f == 0x3b && id == Some(0x1234),
+            "asymmetric QoS1 id"
+        );
+        kani::cover!(
+            v == Version::V5 && id == Some(65535) && f == 0x3d && len == 2,
+            "largest id"
+        );
+        kani::cover!(
+            v == Version::V5 && f == 0x30 && len == 0,
+            "neither id nor payload"
+        );
+    }
 }
