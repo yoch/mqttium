@@ -5,9 +5,13 @@
 use super::*;
 use mqttiumd_contract::live::{Line, LiveContent, LiveFrame, LivePlace};
 use mqttiumd_contract::pubsub::LiveOrigin;
+use mqttiumd_contract::subscription_id::SubscriptionIds;
 
-/// The headers of the last message: they differ by the version, the QoS and
-/// RETAIN.
+/// The version, the QoS and RETAIN, and the Subscription Identifiers.
+type HeaderOf = (Version, Qos, bool, Option<SubscriptionIds>);
+
+/// The headers of the last message, by what they differ in. One at most has
+/// identifiers, the last made: receivers often have the same.
 ///
 /// It is known by its address, which no other message of the effect has. The
 /// content itself is not held: whoever drops it last says what it gives back,
@@ -15,7 +19,7 @@ use mqttiumd_contract::pubsub::LiveOrigin;
 #[derive(Default)]
 struct Headers {
     of: Option<*const LiveContent>,
-    made: Vec<((Version, Qos, bool), Option<codec::EncodedSegments>)>,
+    made: Vec<(HeaderOf, Option<codec::EncodedSegments>)>,
 }
 
 impl Headers {
@@ -27,10 +31,15 @@ impl Headers {
         let version = peer.version.unwrap_or_default();
         let copy = matches!(place.content.message().origin, LiveOrigin::Copy { .. });
         let retain = place.retain && peer.is_told_retain(copy);
-        let key = (version, place.qos, retain);
+        let message = place.content.message();
+        let ids = message.properties.identifiers.as_ref();
+        let ids = ids.and_then(|ids| ids.of(place.connection.session));
+        let key = (version, place.qos, retain, ids);
         let at = self.made.iter().position(|(made, _)| *made == key);
         let at = at.unwrap_or_else(|| {
-            let message = place.content.message();
+            if key.3.is_some() {
+                self.made.retain(|(made, _)| made.3.is_none());
+            }
             let encoded = codec::encode_live_segments(
                 version,
                 place.qos,
@@ -38,7 +47,7 @@ impl Headers {
                 &message.payload,
                 retain,
                 message.expiry.map(|expiry| expiry.interval),
-                message.properties.as_deref(),
+                (message.properties.of(place.connection.session)).as_deref(),
             );
             self.made.push((key, encoded.ok()));
             self.made.len() - 1

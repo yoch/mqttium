@@ -71,6 +71,7 @@
     "contracts/examples/v1/valid/trace-record-header-core-without-bytes.json",
     "contracts/examples/v1/valid/store-snapshot-after-commit.json",
     "contracts/examples/v1/valid/store-snapshot-legacy-session-defaults.json",
+    "contracts/examples/v1/valid/store-snapshot-subscription-identifiers.json",
     "contracts/examples/v1/valid/store-snapshot-outbound-claim.json",
     "contracts/examples/v1/valid/store-snapshot-subscription-receipt.json",
     "contracts/examples/v1/valid/store-snapshot-delivery-claim-receipt.json",
@@ -1297,6 +1298,12 @@
       "code": "u64-out-of-range",
       "pointer": "/payload/operation_id/sequence",
       "why": "Identity components are 64-bit."
+    },
+    {
+      "file": "contracts/examples/v1/invalid/store-snapshot-subscription-identifier-zero.json",
+      "code": "schema-violation",
+      "pointer": "/obligations/0/subscription_identifiers/0",
+      "why": "The Subscription Identifier 0 is a Protocol Error (MQTT 5.0, 3.8.2.1.2)."
     },
     {
       "file": "contracts/examples/v1/invalid/store-snapshot-outbound-duplicate.json",

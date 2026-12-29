@@ -16,7 +16,9 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 
 use crate::command::{Reader, RecipeError};
+use crate::ids::SessionId;
 use crate::packet::SharedBytes;
+use crate::subscription_id::{ReceiverIds, SubscriptionIds};
 
 /// The most bytes these properties take in a PUBLISH: those of the longest
 /// packet a broker receives, which is their only bound, and that of the number
@@ -80,6 +82,42 @@ pub fn valid_mqtt_utf8(bytes: &[u8]) -> bool {
 #[must_use]
 pub fn valid_response_topic(bytes: &[u8]) -> bool {
     !bytes.is_empty() && valid_mqtt_utf8(bytes) && !bytes.iter().any(|b| matches!(*b, b'+' | b'#'))
+}
+
+/// The properties of the copies of a message: those of the message, which all
+/// have, and the Subscription Identifiers of each receiver.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct CopyProperties {
+    pub message: Option<Arc<PublishProperties>>,
+    pub identifiers: Option<ReceiverIds<SessionId>>,
+}
+
+impl CopyProperties {
+    /// Those of the copy of `receiver`.
+    #[must_use]
+    pub fn of(&self, receiver: SessionId) -> Option<Arc<PublishProperties>> {
+        let ids = self.identifiers.as_ref().and_then(|ids| ids.of(receiver));
+        PublishProperties::of_copy(self.message.clone(), ids)
+    }
+
+    /// Their bytes in the packet (`PublishProperties::wire_len`).
+    #[must_use]
+    pub fn wire_len_of(&self, receiver: SessionId) -> usize {
+        let ids = self.identifiers.as_ref();
+        self.message_len() + ids.map_or(0, |ids| ids.len_of(receiver))
+    }
+
+    /// What those of any copy count, no less than their bytes in the packet.
+    #[must_use]
+    pub fn most(&self) -> usize {
+        let ids = self.identifiers.as_ref();
+        self.message_len() + ids.map_or(0, ReceiverIds::most_of_one)
+    }
+
+    fn message_len(&self) -> usize {
+        let message = self.message.as_deref();
+        message.map_or(0, PublishProperties::wire_len)
+    }
 }
 
 /// The User Properties of a message, in the order and as many times as they
@@ -157,6 +195,8 @@ impl UserProperties {
 ///
 /// All User Properties are forwarded unaltered (MQTT-3.3.2-17) and their order
 /// is preserved verbatim (MQTT-3.3.2-18).
+///
+/// The copy of one receiver has its Subscription Identifiers beside them.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct PublishProperties {
     pub payload_format_indicator: Option<u8>,
@@ -164,10 +204,25 @@ pub struct PublishProperties {
     pub response_topic: Option<SharedBytes>,
     pub correlation_data: Option<SharedBytes>,
     pub user_properties: UserProperties,
+    /// None in a message that is received or stored, for all its receivers.
+    pub subscription_ids: Option<SubscriptionIds>,
 }
 
 impl PublishProperties {
-    /// Whether no application property is present.
+    /// Those of the copy of a receiver that gets `ids`, of a message with `shared`:
+    /// `shared` itself without any.
+    #[must_use]
+    pub fn of_copy(shared: Option<Arc<Self>>, ids: Option<SubscriptionIds>) -> Option<Arc<Self>> {
+        if ids.is_none() {
+            return shared;
+        }
+        Some(Arc::new(Self {
+            subscription_ids: ids,
+            ..shared.map_or_else(Self::default, Arc::unwrap_or_clone)
+        }))
+    }
+
+    /// Whether no property is present.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.payload_format_indicator.is_none()
@@ -175,13 +230,20 @@ impl PublishProperties {
             && self.response_topic.is_none()
             && self.correlation_data.is_none()
             && self.user_properties.is_empty()
+            && self.subscription_ids.is_none()
     }
 
     /// Exact MQTT 5 wire length of these properties inside the PUBLISH
-    /// Properties section, [`MAX_PROPERTY_BYTES`] at most (excluding the Property Length varint and excluding
+    /// Properties section (excluding the Property Length varint and excluding
     /// Message Expiry Interval `0x02`).
     #[must_use]
     pub fn wire_len(&self) -> usize {
+        let ids = self.subscription_ids.as_ref();
+        self.application_len() + ids.map_or(0, |ids| ids.as_block().len())
+    }
+
+    /// That of the application properties, [`MAX_PROPERTY_BYTES`] at most.
+    fn application_len(&self) -> usize {
         let mut total = 0usize;
         if self.payload_format_indicator.is_some() {
             total += 2; // 0x01 + u8
@@ -213,8 +275,18 @@ impl PublishProperties {
         total
     }
 
-    /// Validates all field domains and profile bounds.
+    /// Validates the properties of a message that is received or stored: it has
+    /// no Subscription Identifier.
     pub fn check(&self) -> Result<(), RecipeError> {
+        if self.subscription_ids.is_some() {
+            return Err(RecipeError::InvalidField("subscription_identifier"));
+        }
+        self.check_copy()
+    }
+
+    /// Validates all field domains and profile bounds, for the copy of a
+    /// receiver.
+    pub fn check_copy(&self) -> Result<(), RecipeError> {
         if self.payload_format_indicator.is_some_and(|v| v > 1) {
             return Err(RecipeError::InvalidField("payload_format_indicator"));
         }
@@ -238,7 +310,7 @@ impl PublishProperties {
                 return Err(RecipeError::InvalidField("user_property"));
             }
         }
-        if self.wire_len() > MAX_PROPERTY_BYTES {
+        if self.application_len() > MAX_PROPERTY_BYTES {
             return Err(RecipeError::InvalidField("publish_properties_size"));
         }
         Ok(())
@@ -361,6 +433,7 @@ impl PublishProperties {
             response_topic,
             correlation_data,
             user_properties,
+            subscription_ids: None,
         };
         props.check()?;
         Ok(props)
@@ -388,6 +461,7 @@ mod tests {
                 (sb(b"env"), sb(b"arm64")),
             ])
             .unwrap(),
+            subscription_ids: None,
         };
         let mut encoded = Vec::new();
         props.encode_canonical(&mut encoded).unwrap();
@@ -408,6 +482,47 @@ mod tests {
             PublishProperties::decode_canonical(&trailing),
             Err(RecipeError::TrailingBytes)
         );
+    }
+
+    /// The copy of a receiver has the properties of the message and its own
+    /// identifiers, and the message stays as it was.
+    #[test]
+    fn a_copy_adds_its_identifiers_to_the_properties_of_the_message() {
+        use crate::subscription_id::SubscriptionId;
+        let one = || SubscriptionId::new(200).map(SubscriptionIds::one);
+        let message = Arc::new(PublishProperties {
+            content_type: Some(sb(b"text")),
+            user_properties: UserProperties::from_pairs([(sb(b"a"), sb(b"1"))]).unwrap(),
+            ..Default::default()
+        });
+        let copy = PublishProperties::of_copy(Some(message.clone()), one()).unwrap();
+        assert_eq!(copy.wire_len(), message.wire_len() + 3);
+        assert_eq!(copy.canonical_len(), message.canonical_len());
+        assert_eq!(copy.user_properties, message.user_properties);
+        assert_eq!(message.subscription_ids, None);
+        // It is never that of a message for all.
+        assert!(message.check().is_ok() && copy.check().is_err());
+        assert!(copy.check_copy().is_ok());
+        assert!(copy.encode_canonical(&mut Vec::new()).is_err());
+        let same = PublishProperties::of_copy(Some(message.clone()), None).unwrap();
+        assert!(Arc::ptr_eq(&same, &message));
+
+        let alone = PublishProperties::of_copy(None, one()).unwrap();
+        assert_eq!((alone.is_empty(), alone.wire_len()), (false, 3));
+        assert_eq!(PublishProperties::of_copy(None, None), None);
+
+        // Of the copies of this message, that of the receiver 2 alone has one.
+        let id = SubscriptionId::new(200).unwrap();
+        let copies = CopyProperties {
+            message: Some(message.clone()),
+            identifiers: ReceiverIds::new(alloc::vec![(SessionId::new(2), id)]).unwrap(),
+        };
+        let [first, second] = [1, 2].map(|of| copies.of(SessionId::new(of)).unwrap());
+        assert!(Arc::ptr_eq(&first, &message));
+        assert_eq!(second, copy);
+        let length = |of| copies.wire_len_of(SessionId::new(of));
+        assert_eq!([1, 2].map(length), [first.wire_len(), second.wire_len()]);
+        assert!(copies.most() > second.wire_len());
     }
 
     /// The pairs keep their order and their duplicates, empty names and

@@ -36,6 +36,7 @@ pub mod replay_page;
 pub mod session;
 pub mod siphash;
 pub mod step;
+pub mod subscription_id;
 pub mod wide;
 pub mod wide_receipt;
 pub mod will;

@@ -22,7 +22,8 @@ use mqttiumd_lab::store::conformance::{
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::ownership_conformance::{open_command, opened};
 use mqttiumd_lab::store::{
-    account_conformance, bounds_conformance, limits_conformance, retained_conformance,
+    account_conformance, bounds_conformance, identifiers_conformance, limits_conformance,
+    retained_conformance,
 };
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, Durability, DurableStore, Limits, ReceiptLimit, RunLimits,
@@ -2840,6 +2841,25 @@ fn the_account_is_the_sum_of_the_messages() {
             .expect("the log opens")
         },
         800,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_copy_has_its_identifiers_for_as_long_as_it_is_held() {
+    let dir = temp_dir("identifiers");
+    let path = RefCell::new(PathBuf::new());
+    identifiers_conformance::all(
+        &|incarnation, limits| {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            *path.borrow_mut() = dir.join(format!("{next}.sqlite"));
+            open_log(&path.borrow(), incarnation, limits, None, false).expect("a new store")
+        },
+        &|store| {
+            let (path, limits) = (path.borrow(), store.limits().expect("limits"));
+            drop(store);
+            open_log(&path, StoreIncarnation::new(999), limits, None, true).expect("the log opens")
+        },
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

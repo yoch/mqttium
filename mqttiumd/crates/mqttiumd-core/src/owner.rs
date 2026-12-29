@@ -54,8 +54,10 @@ use crate::contract::outcome::{
 use crate::contract::packet::{
     AckReason, InboundPacket, OutboundFrame, PubackReason, Qos, SharedBytes,
 };
+use crate::contract::properties::{CopyProperties, PublishProperties};
 use crate::contract::retained::{RetainMask, RetainedPublication};
 use crate::contract::step::{CoreFault, Exhaustion, Progress, StepOutcome, TurnGrant};
+use crate::contract::subscription_id::{ReceiverIds, SubscriptionId, SubscriptionIds};
 use crate::contract::wide::{MIN_WIDE_TARGETS, WideAdmit, WideMessage};
 use crate::credits::{Credits, ReleaseOutcome};
 use crate::filter_hash::FilterKey;
@@ -70,6 +72,7 @@ mod changes;
 mod connections;
 mod deliveries;
 mod filter_tree;
+mod identified;
 mod lines;
 mod pubsub;
 mod qos0_queue;
@@ -471,6 +474,7 @@ struct Route {
     target_revision: Revision,
     max_qos: Qos,
     options: crate::contract::pubsub::SubscriptionOptions,
+    identifier: Option<SubscriptionId>,
     /// The target may read every topic the filter matches: no read check
     /// per message (true under a policy that allows everything).
     fully_covered: bool,
@@ -1208,9 +1212,35 @@ enum InlineClaimPlans {
     None,
     One(InlineClaimPlan),
     Many(alloc::vec::Vec<InlineClaimPlan>),
+    /// Any number of them, even none beside messages that memory keeps, with the
+    /// identifiers of the receivers. Rare, it adds nothing to the size of the
+    /// others.
+    Identified(alloc::boxed::Box<(alloc::vec::Vec<InlineClaimPlan>, ReceiverIds<SessionId>)>),
 }
 
 impl InlineClaimPlans {
+    /// The same claims, whose receivers have `ids`; so have those for which memory
+    /// keeps the message, if there are any (`kept`).
+    fn with_identifiers(self, ids: Option<&ReceiverIds<SessionId>>, kept: bool) -> Self {
+        let Some(ids) = ids.filter(|_| kept || !self.is_empty()) else {
+            return self;
+        };
+        let plans = match self {
+            Self::None => alloc::vec::Vec::new(),
+            Self::One(plan) => alloc::vec![plan],
+            Self::Many(plans) => plans,
+            Self::Identified(of) => of.0,
+        };
+        Self::Identified(alloc::boxed::Box::new((plans, ids.clone())))
+    }
+
+    fn identifiers(&self) -> Option<&ReceiverIds<SessionId>> {
+        match self {
+            Self::Identified(of) => Some(&of.1),
+            _ => None,
+        }
+    }
+
     fn from_vec(plans: alloc::vec::Vec<InlineClaimPlan>) -> Self {
         match plans.len() {
             0 => Self::None,
@@ -1220,7 +1250,7 @@ impl InlineClaimPlans {
     }
 
     fn is_empty(&self) -> bool {
-        matches!(self, Self::None)
+        self.as_slice().is_empty()
     }
 
     fn as_slice(&self) -> &[InlineClaimPlan] {
@@ -1228,6 +1258,7 @@ impl InlineClaimPlans {
             Self::None => &[],
             Self::One(plan) => core::slice::from_ref(plan),
             Self::Many(plans) => plans,
+            Self::Identified(of) => &of.0,
         }
     }
 }
@@ -1733,6 +1764,7 @@ pub struct Owner {
     route_revision: Option<Revision>,
     routes: BoundedVec<Route>,
     route_index: routing::RouteIndex,
+    identified: identified::Identified,
     /// The place in `routes` of each route, those of a session together.
     route_by_key: BTreeMap<(SessionId, SharedBytes), usize>,
     sessions: BoundedVec<Session>,
@@ -2106,6 +2138,7 @@ impl Owner {
             route_revision: None,
             routes,
             route_index: routing::RouteIndex::new(config.filter_key, entries(config.max_routes)),
+            identified: identified::Identified::default(),
             route_by_key: BTreeMap::new(),
             sessions,
             session_by_id: SegmentedMap::with_limit(max_sessions),
@@ -3533,12 +3566,14 @@ impl Owner {
     }
 
     /// Writes the QoS 0 emission a committed plan reserved
-    /// (`plan_qos0_packet`): the bytes of the PUBLISH move into it.
+    /// (`plan_qos0_packet`): the bytes of the PUBLISH move into it, with the
+    /// identifiers `ids` of the receiver.
     fn emit_lent_qos0(
         draft: &mut Draft,
         effect: EffectId,
         connection: ConnectionKey,
         frame: LiveFrame,
+        ids: Option<SubscriptionIds>,
         input: &mut Option<Input>,
     ) -> Result<(), CoreFault> {
         let Some(Input::Packet {
@@ -3569,7 +3604,7 @@ impl Owner {
                 topic,
                 payload,
                 expiry: expiry.map(alloc::boxed::Box::new),
-                properties,
+                properties: PublishProperties::of_copy(properties, ids),
             },
         ));
         Ok(())
@@ -4633,7 +4668,8 @@ impl Owner {
         // a publication that matched receivers is not "unmatched", even
         // when the bound skipped every one of them.
         let matched = selected.len();
-        let message = (topic, payload, expiry.is_some(), properties.as_deref());
+        let copies = selected.copies(properties.clone());
+        let message = (topic, payload, expiry.is_some(), &copies);
         let mut in_memory = self.take_lines(&mut selected, *retain, message, draft);
         let queue = self.plan_queue(&mut selected);
         let connected = self.take_connected(&mut selected, *retain);
@@ -4707,7 +4743,7 @@ impl Owner {
         }
         self.find_line_room(Some(publish_origin.0), &mut in_memory, message, draft)?;
         if given {
-            let receivers = (in_memory, connected);
+            let receivers = (in_memory, connected, copies);
             return self.plan_given(session, publish_origin, packet, matched, receivers, draft);
         }
         if !self.qos0_queues.is_empty() {
@@ -4775,7 +4811,7 @@ impl Owner {
         } else {
             let bytes = || pubsub::carried_bytes(topic, payload, properties.as_deref());
             let kept = (*retain, expiry.is_some());
-            self.local_claims(&selected, kept, bytes())
+            self.plan_claims(&selected, kept, bytes())
         };
         // The command's payload is the PUBLISH's own, moved in once the step
         // is committed (`Owner::lend_admitted_payload`).
@@ -4828,6 +4864,8 @@ impl Owner {
                 }),
                 None => recipe,
             };
+            let ids = selected.identifiers();
+            let recipe = receivers::with_identifiers(recipe, selected.iter(), ids)?;
             self.plan_submission(operation, recipe, None, draft)
         });
         let in_flight = match submitted {
@@ -4848,7 +4886,7 @@ impl Owner {
                 topic: topic.clone(),
                 payload: payload.clone(),
                 expiry: *expiry,
-                properties: properties.clone(),
+                properties: copies,
             };
             Self::plan_queue_admission(
                 &source.client_id,
@@ -4895,18 +4933,16 @@ impl Owner {
         claims: &InlineClaimPlans,
     ) -> Result<Recipe, Stop> {
         if !admission.retain && expiry.is_none() {
-            return Ok(match claims {
-                InlineClaimPlans::None => Recipe::AdmitPublication(admission),
-                InlineClaimPlans::One(only) => Recipe::ClaimedPublication(ClaimedPublication {
+            return Ok(match claims.as_slice() {
+                [] => Recipe::AdmitPublication(admission),
+                [only] => Recipe::ClaimedPublication(ClaimedPublication {
                     admission,
                     claim: only.claim(),
                 }),
-                InlineClaimPlans::Many(plans) => {
-                    Recipe::MultiClaimedPublication(MultiClaimedPublication {
-                        admission,
-                        claims: Self::claims_of(plans)?,
-                    })
-                }
+                plans => Recipe::MultiClaimedPublication(MultiClaimedPublication {
+                    admission,
+                    claims: Self::claims_of(plans)?,
+                }),
             });
         }
         let retain_targets = if admission.retain {
@@ -4938,6 +4974,22 @@ impl Owner {
                 claims: Self::claims_of(claims.as_slice())?,
             })
         })
+    }
+
+    /// The claims that the commit of a message for `selected` makes, and the
+    /// receivers without one. The message has `retain` and expires or not, and
+    /// it counts for `bytes` beside the identifiers of a receiver.
+    fn plan_claims(
+        &self,
+        selected: &routing::Selection,
+        kept: (bool, bool),
+        bytes: u64,
+    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<Unclaimed>>) {
+        let ids = selected.identifiers();
+        let of_ids = ids.map_or(0, ReceiverIds::most_of_one) as u64;
+        let (claims, unclaimed) = self.local_claims(selected, kept, bytes + of_ids);
+        let in_memory = unclaimed.as_ref().is_some_and(|of| !of.kept.is_empty());
+        (claims.with_identifiers(ids, in_memory), unclaimed)
     }
 
     /// The inline claims the owner plans when it keeps its deliveries:
@@ -5033,10 +5085,14 @@ impl Owner {
             SharedBytes,
             SharedBytes,
             Option<MessageExpiry>,
-            Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
+            Option<alloc::sync::Arc<PublishProperties>>,
         ),
     ) -> Result<(), CoreFault> {
         let (topic, payload, expiry, properties) = message;
+        let properties = CopyProperties {
+            message: properties,
+            identifiers: claims.identifiers().cloned(),
+        };
         for &keep in kept {
             self.apply_keep(
                 operation,
@@ -5045,30 +5101,31 @@ impl Owner {
                 topic.clone(),
                 payload.clone(),
                 expiry,
-                properties.clone(),
+                properties.of(keep.target),
             )?;
             // Its claim does not wait for the answer.
             if !keep.behind {
                 self.push_inline_ready_target(keep.target);
             }
         }
-        match claims {
-            InlineClaimPlans::None => {}
-            InlineClaimPlans::One(plan) => {
-                let claim = plan.of(publication, operation);
-                self.apply_inline_claim_insert(claim, topic, payload, expiry, properties)?;
-            }
-            InlineClaimPlans::Many(plans) => {
-                for plan in plans {
-                    self.apply_inline_claim_insert(
-                        plan.of(publication, operation),
-                        topic.clone(),
-                        payload.clone(),
-                        expiry,
-                        properties.clone(),
-                    )?;
-                }
-            }
+        if let InlineClaimPlans::One(plan) = claims {
+            let claim = plan.of(publication, operation);
+            return self.apply_inline_claim_insert(
+                claim,
+                topic,
+                payload,
+                expiry,
+                properties.message,
+            );
+        }
+        for plan in claims.as_slice() {
+            self.apply_inline_claim_insert(
+                plan.of(publication, operation),
+                topic.clone(),
+                payload.clone(),
+                expiry,
+                properties.of(plan.target),
+            )?;
         }
         Ok(())
     }
@@ -6141,10 +6198,12 @@ impl Owner {
                 publication,
                 to,
                 bytes,
+                ids,
                 ..
             }) => {
                 let (publication, bytes) = (*publication, *bytes);
-                Some((*effect, *to, LiveFrame::Whole { publication, bytes }))
+                let frame = LiveFrame::Whole { publication, bytes };
+                Some((*effect, *to, frame, ids.clone()))
             }
             _ => None,
         };
@@ -6195,8 +6254,8 @@ impl Owner {
         if let Some(step) = draft.lines.take() {
             self.apply_lines(*step, draft)?;
         }
-        if let Some((effect, connection, frame)) = lent {
-            Self::emit_lent_qos0(draft, effect, connection, frame, input)?;
+        if let Some((effect, connection, frame, ids)) = lent {
+            Self::emit_lent_qos0(draft, effect, connection, frame, ids, input)?;
         }
         if let Some((persist, true)) = admitted {
             Self::lend_admitted_payload(draft, persist, input, digest, true)?;
@@ -6872,6 +6931,7 @@ impl Owner {
                 target_revision,
                 max_qos,
                 options,
+                identifier,
             } => {
                 let route = Route {
                     fully_covered: true,
@@ -6880,6 +6940,7 @@ impl Owner {
                     target_revision: *target_revision,
                     max_qos: *max_qos,
                     options: *options,
+                    identifier: *identifier,
                 };
                 self.push_route(route)?;
             }
@@ -6967,6 +7028,8 @@ mod changes_together;
 mod close_work;
 #[cfg(test)]
 mod collector_room;
+#[cfg(test)]
+mod copied_identifiers;
 #[cfg(test)]
 mod grant_pins;
 #[cfg(test)]

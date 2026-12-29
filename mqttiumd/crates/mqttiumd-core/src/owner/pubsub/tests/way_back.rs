@@ -791,6 +791,7 @@ fn the_subscribe_of_another_client_does_not_hold_the_way_back() {
         filter: bytes(b"another/topic"),
         qos: Qos::AtLeastOnce,
         options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+        identifier: None,
     };
     world.step(Input::ConnectionSettings {
         connection: PUBLISHER,

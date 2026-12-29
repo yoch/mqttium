@@ -2,7 +2,7 @@
 //! or the end of a copy leaves of them.
 use mqttiumd_contract::ids::{PayloadId, PayloadSeq};
 use mqttiumd_lab::store::conformance::admission_in;
-use mqttiumd_lab::store::replay_conformance;
+use mqttiumd_lab::store::{identifiers_conformance, replay_conformance};
 use std::cell::RefCell;
 
 use super::*;
@@ -275,6 +275,11 @@ fn a_large_replay_comes_in_pages() {
             replay_conformance::the_identities_of_a_page_are_closed_with_its_receipt(make);
         });
     });
+}
+
+#[test]
+fn a_copy_has_its_identifiers_for_as_long_as_it_is_held() {
+    each_case(|case| by_pages(case, identifiers_conformance::all));
 }
 
 /// Long histories, with the contents in the file: a test beside the store

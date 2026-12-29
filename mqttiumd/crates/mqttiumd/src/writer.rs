@@ -850,9 +850,9 @@ impl CommandKind {
     #[must_use]
     pub fn of(recipe: &Recipe) -> Self {
         match recipe {
-            Recipe::AnnotatedPublication(_) | Recipe::WithClaims(_) => {
-                Self::of(recipe.inner_publication())
-            }
+            Recipe::AnnotatedPublication(_)
+            | Recipe::WithClaims(_)
+            | Recipe::WithIdentifiers(_) => Self::of(recipe.inner_publication()),
             Recipe::WillPublication(_) | Recipe::WideWill(_) => Self::WillAdmission,
             Recipe::SessionLifecycle(change) => match change.action {
                 SessionAction::Open { .. }
@@ -7130,7 +7130,7 @@ mod tests {
             assert_eq!(refused.code, "store_format_unsupported");
             let names = [
                 ("format", format!("schema {version}")),
-                ("reads", "schema 24 or 25".to_owned()),
+                ("reads", "schema 26 or 27".to_owned()),
             ];
             assert_eq!(refused.names, names);
             assert_eq!(std::fs::read(&path).unwrap(), file, "schema {version}");

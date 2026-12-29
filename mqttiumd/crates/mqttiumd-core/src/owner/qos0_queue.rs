@@ -722,7 +722,7 @@ impl Owner {
             // message, which may give way before the answers come.
             let place = LiveMessage {
                 payload: source.topic.clone(),
-                properties: None,
+                properties: CopyProperties::default(),
                 ..entry.batch.message.clone()
             };
             for operation in ahead {

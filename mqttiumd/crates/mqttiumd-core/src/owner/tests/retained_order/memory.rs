@@ -423,6 +423,54 @@ fn a_message_longer_than_a_client_takes_is_not_sent_to_it() {
     assert_eq!(lost.into_iter().collect::<Vec<_>>(), [(long, 1)]);
 }
 
+/// Each reader has the identifier of its own subscription. It counts in the
+/// length of the PUBLISH, and the longest one in the memory of each copy.
+#[test]
+fn a_message_in_memory_has_the_identifier_of_each_reader() {
+    let mut flow = Flow::new();
+    flow.world.owner.set_memory_lines(ROOM);
+    asks_identified(&mut flow, 11, 200);
+    asks_identified(&mut flow, 12, 7);
+    // As above, and the identifier 200: its property and two bytes.
+    let longest = 2 + 2 + ASKED.len() + 2 + 1 + 3 + 10;
+    settles(&mut flow, 11, 8, u32::try_from(longest).unwrap());
+    in_memory(&mut flow, 2, 11);
+    in_memory(&mut flow, 3, 12);
+    let reads = |flow: &mut Flow, session| {
+        let places = flow
+            .world
+            .wire
+            .writes(key(session, session + 9), usize::MAX);
+        let read = |place: &LivePlace| {
+            let message = place.content.message();
+            let own = message.properties.of(SessionId::new(session));
+            let ids = own.and_then(|own| own.subscription_ids.clone());
+            let ids = numbers(&ids.expect("an identifier"));
+            (message.payload.as_slice().to_vec(), ids)
+        };
+        let read: Vec<_> = places.iter().map(read).collect();
+        flow.world.wire.frees(places);
+        flow.world.owner.live_freed(flow.world.wire.freed());
+        flow.take(None);
+        read
+    };
+    for qos in [Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        assert!(flow.send(qos, false, ASKED, &[1; 10]));
+        flow.commit_all();
+        let least = 2 * (RECEIVER_BYTES + ASKED.len() as u64 + 3) + 10;
+        assert!(taken(&flow) >= least, "{} of {least}", taken(&flow));
+        assert!(flow.send(qos, false, ASKED, &[2; 11]));
+        flow.commit_all();
+        assert_eq!(reads(&mut flow, 2), [(vec![1; 10], vec![200])]);
+        let both = [(vec![1; 10], vec![7]), (vec![2; 11], vec![7])];
+        assert_eq!(reads(&mut flow, 3), both);
+        assert_eq!(taken(&flow), 0);
+        let lost = flow.world.owner.take_lines_lost();
+        let long = (SessionId::new(2), DeliveryDiscardReason::PacketTooLarge);
+        assert_eq!(lost.into_iter().collect::<Vec<_>>(), [(long, 1)]);
+    }
+}
+
 /// What waits for a connection ends with it, and so does what waits for the store
 /// for it. The other reader gets all.
 #[test]

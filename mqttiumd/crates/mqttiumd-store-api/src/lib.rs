@@ -40,6 +40,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, RECEIPT_CONTROL_RESERVE, ReceiptClosure,
     ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::subscription_id::{ReceiverIds, SubscriptionId, SubscriptionIds};
 use mqttiumd_contract::will::{WillIntent, WillSpec};
 
 /// The longest ClientID. A session never holds a longer one, and a recovered
@@ -312,7 +313,7 @@ impl ReadBudget {
     /// finite budget rather than widening every page reader.
     pub const COLLECTION: Self = Self {
         max_rows: mqttiumd_contract::receipts::MAX_COLLECTION_ROWS as usize,
-        max_bytes: 24 * 1024 * 1024,
+        max_bytes: 32 * 1024 * 1024,
         max_field_bytes: 2 * 1024 * 1024,
     };
 
@@ -789,6 +790,22 @@ pub fn publication_bytes(topic: &[u8], properties: Option<&PublishProperties>) -
     (topic.len() + properties.map_or(0, PublishProperties::canonical_len)) as u64
 }
 
+/// What the Subscription Identifiers of one copy hold, until it ends: their
+/// `length` bytes, and 64 for the row that has them.
+#[inline]
+#[must_use]
+pub const fn identifiers_bytes(length: usize) -> u64 {
+    64 + length as u64
+}
+
+/// What those of all the copies of a message hold (`identifiers_bytes`).
+#[inline]
+#[must_use]
+pub fn all_identifiers_bytes(ids: Option<&ReceiverIds<u32>>) -> u64 {
+    let lengths = ids.into_iter().flat_map(ReceiverIds::lengths);
+    lengths.map(identifiers_bytes).sum()
+}
+
 /// What a Will and a retained message keep of the client they come from: its
 /// ClientID and its user.
 #[must_use]
@@ -889,7 +906,8 @@ pub struct Accounts {
     /// retained message sent again to a new subscriber has a publication of
     /// its own, on the payload it shares.
     /// With them, how far each replay has come
-    /// (`ReplayStreamRecord::own_bytes`).
+    /// (`ReplayStreamRecord::own_bytes`), and the Subscription Identifiers of
+    /// the copies (`identifiers_bytes`).
     pub publication_bytes: u64,
     /// Those who hold them: one for each recipient and for a retained value.
     pub references: References,
@@ -1190,6 +1208,7 @@ pub struct RouteTarget {
     pub session: SessionId,
     pub qos: Qos,
     pub options: SubscriptionOptions,
+    pub identifier: Option<SubscriptionId>,
 }
 
 /// The durable decision about one operation.
@@ -1394,6 +1413,7 @@ pub struct ReplayStreamRecord {
     /// What its SUBSCRIBE was granted: a later one changes nothing of it.
     pub qos: Qos,
     pub options: SubscriptionOptions,
+    pub identifier: Option<SubscriptionId>,
     /// The last place of the topic tree a page has visited; None before the
     /// first page.
     pub after_topic: Option<Vec<u8>>,
@@ -1456,6 +1476,8 @@ pub struct DurableState<P = PayloadRecord> {
     pub publications: BTreeMap<PublicationId, PublicationRecord>,
     pub payloads: BTreeMap<PayloadId, P>,
     pub obligations: BTreeMap<DeliveryId, ObligationRecord>,
+    /// The Subscription Identifiers of the obligations that have some.
+    pub identifiers: BTreeMap<DeliveryId, SubscriptionIds>,
     pub inbound: BTreeMap<(SessionId, InboundPacketId), InboundRecord>,
     pub outbound: BTreeMap<DeliveryId, OutboundRecord>,
 }

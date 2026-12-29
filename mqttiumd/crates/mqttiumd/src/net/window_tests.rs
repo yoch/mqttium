@@ -6,6 +6,7 @@ use super::*;
 use mqttiumd_contract::live::{Freed, Held, LiveContent, LiveMessage};
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECOND};
 use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::properties::CopyProperties;
 use mqttiumd_contract::window::MOST_SENT;
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -44,7 +45,7 @@ pub(super) fn message(number: u32, qos: Qos, topic: usize, expires: bool) -> Wri
                 topic,
                 payload: payload.clone(),
                 expiry: None,
-                properties: None,
+                properties: CopyProperties::default(),
             };
             LiveFrame::Shared(Arc::new(LiveContent::of_exchanges(message, false)))
         }

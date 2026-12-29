@@ -324,6 +324,7 @@ fn an_inline_claim_held_behind_an_earlier_one_rests() {
             filter: bytes(b"fast/topic"),
             qos: Qos::AtLeastOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         },
     ])
     .unwrap();

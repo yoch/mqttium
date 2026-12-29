@@ -192,7 +192,7 @@ impl Client {
 
 fn text(value: &str) -> Vec<u8> {
     let length = u16::try_from(value.len()).unwrap();
-    [&length.to_be_bytes(), value.as_bytes()].concat()
+    [&length.to_be_bytes()[..], value.as_bytes()].concat()
 }
 
 /// The Topic Alias Maximum of a CONNACK; none means 0.

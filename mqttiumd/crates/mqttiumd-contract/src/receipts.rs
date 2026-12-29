@@ -207,6 +207,7 @@ impl ReceiptClass {
     pub const fn of(recipe: &Recipe) -> Self {
         match recipe {
             Recipe::SessionLifecycle(change) => Self::of_lifecycle(change.action.opens()),
+            Recipe::WithIdentifiers(value) => Self::of(&value.inner),
             Recipe::WithClaims(value) => match *value.inner {
                 Recipe::WillPublication(_) => Self::Control,
                 _ => Self::Business,

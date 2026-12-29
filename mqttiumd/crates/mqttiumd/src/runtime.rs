@@ -7165,7 +7165,14 @@ impl Runtime<'_> {
                 }
                 None
             } else {
-                match codec::decode_for_with(version, first, body, bounds, None, Some(aliases)) {
+                match codec::decode_for_with(
+                    version,
+                    first,
+                    body,
+                    bounds,
+                    None,
+                    Some(&mut *aliases),
+                ) {
                     Err(_) => return refused("packet_refused"),
                     Ok(codec::Packet::Disconnect {
                         expiry,

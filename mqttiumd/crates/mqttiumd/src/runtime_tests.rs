@@ -3829,9 +3829,9 @@ fn closing_transport_reconciles_late_commit_without_acknowledging_after_disconne
                 .is_some_and(|(_, phase)| phase == ExchangePhase::AdmissionPending)
         );
 
-        // A valid Subscription Identifier is outside this profile. It queues a
+        // The Subscription Identifier 0 is a Protocol Error. It queues a
         // DISCONNECT while the admitted command's response is still withheld.
-        let subscription = vec![0, 9, 2, 0x0b, 1, 0, 1, b't', 1];
+        let subscription = vec![0, 9, 2, 0x0b, 0, 0, 1, b't', 1];
         assert_eq!(
             codec::decode(0x82, &subscription, BOUNDS)
                 .unwrap_err()
@@ -3840,7 +3840,7 @@ fn closing_transport_reconciles_late_commit_without_acknowledging_after_disconne
         );
         runtime.packet(generation, 0x82, subscription).unwrap();
         assert!(runtime.peers[&generation].closing().is_some());
-        assert_eq!(read_frame(&mut client), (0xe0, vec![0xa1, 0]));
+        assert_eq!(read_frame(&mut client), (0xe0, vec![0x82, 0]));
 
         // Reconcile the actual commit without collecting the refusal's socket
         // receipt: this establishes the precise closing-but-not-removed phase.
@@ -5164,8 +5164,8 @@ fn connect_then_subscribe(client_id: &[u8]) -> Vec<u8> {
     body.extend_from_slice(client_id);
     let mut packets = vec![0x10, u8::try_from(body.len()).unwrap()];
     packets.extend_from_slice(&body);
-    // Valid MQTT 5 Subscription Identifier, still outside this profile.
-    packets.extend_from_slice(&[0x82, 9, 0, 9, 2, 0x0b, 1, 0, 1, b't', 1]);
+    // The Subscription Identifier 0, a Protocol Error.
+    packets.extend_from_slice(&[0x82, 9, 0, 9, 2, 0x0b, 0, 0, 1, b't', 1]);
     packets
 }
 
@@ -5231,8 +5231,7 @@ fn concatenated_subscription_waits_for_connack(known: bool) {
         assert_eq!(kind, 0x20, "CONNACK must be the first server packet");
         assert_eq!(body[0], u8::from(known), "accurate Session Present");
         assert_eq!(body[1], 0);
-        // Subscription Identifiers were announced as unavailable (0xA1).
-        assert_eq!(read_frame(&mut client), (0xe0, vec![0xa1, 0]));
+        assert_eq!(read_frame(&mut client), (0xe0, vec![0x82, 0]));
     });
 }
 

@@ -57,6 +57,7 @@ fn change<S>(
             topic: SharedBytes::copy_from(filter.as_bytes(), 256).expect("fits"),
             granted: held.then_some(Qos::AtLeastOnce),
             options: SubscriptionOptions::DEFAULT,
+            identifier: None,
         })
         .collect();
     let recipe = Recipe::UpdateSubscriptions(UpdateSubscriptions {

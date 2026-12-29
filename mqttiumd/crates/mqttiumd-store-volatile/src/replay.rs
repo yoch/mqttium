@@ -14,8 +14,9 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, WorkCursor};
 use mqttiumd_contract::replay_page::{self, ReplayPage};
 use mqttiumd_contract::retained_trie::{Node, both};
+use mqttiumd_contract::subscription_id::SubscriptionIds;
 use mqttiumd_store_api::{
-    Accounts, Applied, ReadBudget, ReadError, ReplayStreamRecord, UnknownCause,
+    Accounts, Applied, ReadBudget, ReadError, ReplayStreamRecord, UnknownCause, identifiers_bytes,
 };
 
 use crate::messages::{Delivery, Message};
@@ -81,6 +82,8 @@ pub(crate) struct Page {
 struct Copies {
     /// The copy, the retained message it is of and its QoS.
     rows: Vec<(PublicationId, PublicationId, Qos)>,
+    /// That of the subscription, which each of them has.
+    ids: Option<SubscriptionIds>,
     costs: Accounts,
     above_qos0: u32,
 }
@@ -209,8 +212,18 @@ impl VolatileStore {
 
     /// The copies of `served`, whose identities follow `first`: each has a
     /// publication of its own, on the payload it shares.
-    fn copies(&self, served: &[PublicationId], first: PublicationId, most: Qos) -> Step<Copies> {
-        let mut copies = Copies::default();
+    fn copies(
+        &self,
+        served: &[PublicationId],
+        first: PublicationId,
+        stream: &ReplayStreamRecord,
+    ) -> Step<Copies> {
+        let mut copies = Copies {
+            ids: stream.identifier.map(SubscriptionIds::one),
+            ..Copies::default()
+        };
+        let of_ids = |ids: &SubscriptionIds| identifiers_bytes(ids.as_block().len());
+        let of_ids = copies.ids.as_ref().map_or(0, of_ids);
         copies.rows.reserve_exact(served.len());
         copies.costs.references = References::new(served.len() as u64);
         for (index, &version) in (0u64..).zip(served) {
@@ -235,8 +248,8 @@ impl VolatileStore {
                     .ok_or(FAILED)?;
             }
             let unread = UnknownCause::Read(ReadError::Unavailable);
-            let qos = source.rest().ok_or(unread)?.qos.min(most);
-            copies.costs.publication_bytes += source.own_bytes();
+            let qos = source.rest().ok_or(unread)?.qos.min(stream.qos);
+            copies.costs.publication_bytes += source.own_bytes() + of_ids;
             copies.above_qos0 += u32::from(qos != Qos::AtMostOnce);
             copies.rows.push((id, version, qos));
         }
@@ -266,6 +279,7 @@ impl VolatileStore {
                     retain: true,
                 },
             );
+            copy.set_identifiers(0, copies.ids.clone());
             let payload = copy.shared_payload(id).expect("a copy shares its content");
             let content = self.shared.get_mut(&payload);
             let content = content.expect("preflighted content");
@@ -365,6 +379,7 @@ impl VolatileStore {
                         filter: text_of(&self.routes, change.topic.as_slice()),
                         qos,
                         options: change.options,
+                        identifier: change.identifier,
                         after_topic: None,
                     };
                     let key = (session, cutoff, at);
@@ -393,9 +408,9 @@ impl VolatileStore {
     ) -> Step<CommitFacts> {
         let session = (command.session, command.session_revision);
         self.check_replay(session)?;
-        let most = self.stream_of(command)?.qos;
         let Page { served, after } = ruled.unwrap_or_else(|| self.page_of(command))?;
-        let copies = self.copies(&served, command.first_publication, most)?;
+        let stream = self.stream_of(command)?;
+        let copies = self.copies(&served, command.first_publication, stream)?;
         let mut left = self.accounts;
         left.publication_bytes -= self.streams.own_bytes(command.session);
         let mut costs = copies.costs;

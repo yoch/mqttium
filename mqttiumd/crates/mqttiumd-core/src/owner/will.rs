@@ -725,7 +725,8 @@ impl Owner {
         // A QoS 1/2 receiver at its queue bound is skipped, as for any
         // publication; the Will goes to the others.
         let topic = &intent.spec.topic;
-        let message = (topic, &intent.spec.payload, false, None);
+        let copies = selected.copies(None);
+        let message = (topic, &intent.spec.payload, false, &copies);
         let mut in_memory = self.take_lines(&mut selected, retain, message, draft);
         self.find_line_room(None, &mut in_memory, message, draft)?;
         let queue = self.plan_queue(&mut selected);
@@ -817,6 +818,8 @@ impl Owner {
                 (will, claims, unclaimed)
             };
         let submitted = Self::with_claims(will, &claims).and_then(|recipe| {
+            let ids = selected.identifiers();
+            let recipe = receivers::with_identifiers(recipe, selected.iter(), ids)?;
             self.plan_submission(operation, recipe, Some(payload.clone()), draft)
         });
         let in_flight = match submitted {
@@ -834,7 +837,7 @@ impl Owner {
                 topic: topic.clone(),
                 payload: payload.clone(),
                 expiry: None,
-                properties: None,
+                properties: copies,
             };
             let client_id = &intent.client_id;
             let receivers = (connected, in_memory);
@@ -1262,6 +1265,7 @@ mod tests {
                 } else {
                     SubscriptionOptions::DEFAULT
                 },
+                identifier: None,
             });
         }
         for (target, client_id) in [(1, b"dashboard".as_slice()), (2, b"capteur".as_slice())] {

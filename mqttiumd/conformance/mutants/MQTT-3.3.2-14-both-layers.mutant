@@ -1,5 +1,4 @@
 diff --git a/mqttiumd/crates/mqttiumd-contract/src/properties.rs b/mqttiumd/crates/mqttiumd-contract/src/properties.rs
-index 1cf62276b..6669b1cb2 100644
 --- a/mqttiumd/crates/mqttiumd-contract/src/properties.rs
 +++ b/mqttiumd/crates/mqttiumd-contract/src/properties.rs
 @@ -81,7 +81,8 @@ pub fn valid_mqtt_utf8(bytes: &[u8]) -> bool {
@@ -11,12 +10,11 @@ index 1cf62276b..6669b1cb2 100644
 +    !bytes.is_empty() && valid_mqtt_utf8(bytes)
  }
  
- /// The User Properties of a message, in the order and as many times as they
+ /// The properties of the copies of a message: those of the message, which all
 diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-index 1a20a275e..9cf3d1a7c 100644
 --- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 +++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-@@ -572,11 +572,8 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error>
+@@ -728,11 +728,8 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error>
          }
          _ => return Err(malformed("UnknownProperty")),
      };

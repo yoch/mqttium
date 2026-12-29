@@ -17,6 +17,7 @@ use crate::outcome::{CommitFacts, RejectReason};
 use crate::packet::{Qos, SharedBytes};
 use crate::properties::PublishProperties;
 use crate::retained::{RetainMask, RetainedQos0};
+use crate::subscription_id::{ReceiverIds, SubscriptionIds};
 use crate::wide::{Wide, WideAdmit, WideRetainedQos0, WideTargets, WideWill};
 use crate::will::{WillIntent, WillPublication, WillState};
 
@@ -42,6 +43,8 @@ pub struct Admission<'a> {
     pub payload: PayloadRef,
     pub costs: Costs,
     pub targets: Targets<'a>,
+    /// The Subscription Identifiers of the targets, by their index.
+    pub identifiers: Option<&'a ReceiverIds<u32>>,
     pub claims: &'a [InlineClaim],
     pub kept: Kept,
     /// `Command::digest`.
@@ -118,6 +121,10 @@ impl<'a> Admission<'a> {
     #[must_use]
     pub fn of(recipe: &'a Recipe) -> Option<Self> {
         Some(match recipe {
+            Recipe::WithIdentifiers(value) => Self {
+                identifiers: Some(&value.identifiers),
+                ..Self::of(&value.inner)?
+            },
             Recipe::AnnotatedPublication(value) => Self {
                 properties: Some(&value.properties),
                 ..Self::of(&value.inner)?
@@ -166,6 +173,12 @@ impl<'a> Admission<'a> {
         })
     }
 
+    /// The Subscription Identifiers of the copy of the target at `index`.
+    #[must_use]
+    pub fn ids(&self, index: u32) -> Option<SubscriptionIds> {
+        self.identifiers.and_then(|ids| ids.of(index))
+    }
+
     /// The same message, of which `kept` is kept: no copy unless it is whole.
     pub fn keeping(self, kept: Kept) -> Self {
         if kept == Kept::Whole {
@@ -174,6 +187,7 @@ impl<'a> Admission<'a> {
         let value = self.payload.length.get() > 0;
         Self {
             targets: Targets::Listed(&[], None),
+            identifiers: None,
             claims: &[],
             costs: Costs {
                 references: References::new(value.into()),
@@ -203,6 +217,7 @@ impl<'a> Admission<'a> {
             payload: value.payload,
             costs: value.costs,
             targets: Targets::Listed(value.targets.as_slice(), retained),
+            identifiers: None,
             claims: &[],
             kept: Kept::Whole,
             digest: None,
@@ -228,6 +243,7 @@ impl<'a> Admission<'a> {
             payload: value.payload,
             costs: value.costs,
             targets: Targets::Listed(value.targets.as_slice(), Some(&value.retain_targets)),
+            identifiers: None,
             claims: &[],
             kept: Kept::Whole,
             digest: None,
@@ -253,6 +269,7 @@ impl<'a> Admission<'a> {
             payload: value.message.payload,
             costs: value.message.costs,
             targets: Targets::Packed(&value.message.targets),
+            identifiers: None,
             claims: &[],
             kept: Kept::Whole,
             digest: None,
@@ -278,6 +295,7 @@ impl<'a> Admission<'a> {
             payload: value.message.payload,
             costs: value.message.costs,
             targets: Targets::Packed(&value.message.targets),
+            identifiers: None,
             claims: &[],
             kept: Kept::Whole,
             digest: None,
@@ -296,6 +314,7 @@ pub struct WillMessage<'a> {
     payload: PayloadRef,
     costs: Costs,
     targets: Targets<'a>,
+    identifiers: Option<&'a ReceiverIds<u32>>,
     claims: &'a [InlineClaim],
 }
 
@@ -311,6 +330,7 @@ impl<'a> From<&'a WillPublication> for WillMessage<'a> {
             payload: value.payload,
             costs: value.costs,
             targets: Targets::Listed(value.targets.as_slice(), value.live_retain.as_ref()),
+            identifiers: None,
             claims: &[],
         }
     }
@@ -328,6 +348,7 @@ impl<'a> From<&'a WideWill> for WillMessage<'a> {
             payload: value.message.payload,
             costs: value.message.costs,
             targets: Targets::Packed(&value.message.targets),
+            identifiers: None,
             claims: &[],
         }
     }
@@ -338,6 +359,10 @@ impl<'a> WillMessage<'a> {
     #[must_use]
     pub fn of(recipe: &'a Recipe) -> Option<Self> {
         Some(match recipe {
+            Recipe::WithIdentifiers(value) => Self {
+                identifiers: Some(&value.identifiers),
+                ..Self::of(&value.inner)?
+            },
             Recipe::WithClaims(value) => Self {
                 claims: value.claims.as_slice(),
                 ..Self::of(&value.inner)?
@@ -385,6 +410,7 @@ impl<'a> WillMessage<'a> {
             payload: self.payload,
             costs: self.costs,
             targets,
+            identifiers: self.identifiers,
             claims: self.claims,
             kept: Kept::Whole,
             digest: None,

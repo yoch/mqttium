@@ -458,6 +458,7 @@ fn replay(
             topic: SharedBytes::copy_from(filter, 256).expect("fits"),
             granted: Some(qos),
             options: SubscriptionOptions::DEFAULT,
+            identifier: None,
         })
         .collect();
     command(Recipe::UpdateSubscriptions(UpdateSubscriptions {

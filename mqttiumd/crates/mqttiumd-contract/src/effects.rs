@@ -83,6 +83,7 @@ pub enum RecoveredFact {
         target_revision: Revision,
         max_qos: Qos,
         options: crate::pubsub::SubscriptionOptions,
+        identifier: Option<crate::subscription_id::SubscriptionId>,
     },
     /// A persistent session.
     Session {
@@ -3930,6 +3931,7 @@ mod recovery_order_tests {
             target: SessionId::new(target),
             target_revision: Revision::new(1),
             max_qos: Qos::ExactlyOnce,
+            identifier: None,
         }
     }
 

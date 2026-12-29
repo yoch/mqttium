@@ -16,6 +16,7 @@ use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
 use mqttiumd_contract::retained_trie::RetainedTrie;
+use mqttiumd_contract::subscription_id::SubscriptionIds;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::changes::Taken;
 use mqttiumd_store_api::{
@@ -368,13 +369,14 @@ impl<S: Deref<Target = StateView>> StateRows for Rows<S> {
 
     fn obligations(
         &self,
-        mut write: impl FnMut(DeliveryId, &ObligationRecord) -> Written,
+        mut write: impl FnMut(DeliveryId, &ObligationRecord, Option<&SubscriptionIds>) -> Written,
     ) -> Written {
         let changes = self.changes().map(|changes| &changes.obligations);
         (self.deliveries(changes).into_iter()).try_for_each(|(id, message, delivery)| {
             let session = self.state.sessions.at(delivery.target);
             let session = session.ok_or(OpenError::Corrupt)?;
-            write(id, &message.obligation(delivery, session))
+            let ids = message.identifiers(id.index);
+            write(id, &message.obligation(delivery, session), ids)
         })
     }
 

@@ -462,6 +462,7 @@ pub(super) fn subscribe(raw: u16, order: u64) -> Input {
         filter: super::release_requested::bytes(b"p1/other"),
         qos: Qos::AtLeastOnce,
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
     }];
     Input::Packet {
         connection: ConnectionGeneration::new(super::release_requested::CONN),

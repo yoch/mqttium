@@ -513,6 +513,7 @@ impl World {
                     filter: bytes(CONTROL_FILTER),
                     qos: Qos::AtMostOnce,
                     options: SubscriptionOptions::DEFAULT,
+                    identifier: None,
                 }];
                 Some(Input::Packet {
                     connection: shadow.conn?,

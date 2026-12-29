@@ -269,6 +269,7 @@ fn qos0_grant_snapshot_matches_the_new_canonical_kind_without_changing_old_work(
             topic: SharedBytes::copy_from(b"p1/example", 256).unwrap(),
             granted: Some(Qos::AtMostOnce),
             options: mqttiumd_contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         }],
         1,
     )
@@ -1130,6 +1131,7 @@ fn route_options_survive_snapshot_and_recovery_serialization_without_default_noi
         target_revision: Revision::new(1),
         max_qos: Qos::AtLeastOnce,
         options,
+        identifier: None,
     };
     let explicit = recovered_fact(&route(options));
     assert_eq!(explicit["options"], 44);
@@ -1215,6 +1217,7 @@ fn retained_snapshot_preserves_current_ownership_frozen_versions_and_wire_flags(
         topic: SharedBytes::copy_from(b"p1/#", 256).unwrap(),
         granted: Some(Qos::AtLeastOnce),
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
     };
     let subscribe = frozen(Recipe::UpdateSubscriptions(UpdateSubscriptions {
         operation: operation_id(world.epoch, 2),

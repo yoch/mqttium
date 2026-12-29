@@ -18,6 +18,7 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::{MAX_CANONICAL_PROPERTY_BYTES, PublishProperties};
 use mqttiumd_contract::receipts::ReceiptClosure;
 use mqttiumd_contract::session::SessionExpiry;
+use mqttiumd_contract::subscription_id::SubscriptionIds;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     DurableState, InboundRecord, InventoryRows, KeptRecord, ObligationPhase, ObligationRecord,
@@ -186,6 +187,7 @@ impl<'c> StoredRows<'c> {
             publications: BTreeMap::new(),
             payloads: BTreeMap::new(),
             obligations: BTreeMap::new(),
+            identifiers: BTreeMap::new(),
             inbound: BTreeMap::new(),
             outbound: BTreeMap::new(),
         };
@@ -218,8 +220,9 @@ impl<'c> StoredRows<'c> {
             }
             Ok(())
         })?;
-        self.obligations(|id, row| {
+        self.obligations(|id, row, ids| {
             state.obligations.insert(id, *row);
+            state.identifiers.extend(ids.map(|ids| (id, ids.clone())));
             Ok(())
         })?;
         self.outbound(|id, row| {
@@ -285,7 +288,8 @@ impl StateRows for StoredRows<'_> {
     }
 
     fn routes(&self, mut write: impl FnMut(&[u8], usize, &RouteTarget) -> Written) -> Written {
-        let sql = "SELECT topic, session, qos, options FROM routes ORDER BY topic, position";
+        let sql = "SELECT topic, session, qos, options, sub_id FROM routes \
+                   ORDER BY topic, position";
         let (mut topic, mut at) = (Vec::<u8>::new(), 0);
         self.each(sql, |row| {
             let (filter, target) = route(row, self.budget)?;
@@ -350,16 +354,18 @@ impl StateRows for StoredRows<'_> {
 
     fn obligations(
         &self,
-        mut write: impl FnMut(DeliveryId, &ObligationRecord) -> Written,
+        mut write: impl FnMut(DeliveryId, &ObligationRecord, Option<&SubscriptionIds>) -> Written,
     ) -> Written {
         let sql = "SELECT o.publication, o.idx, o.target, o.target_revision, o.qos, o.cause, \
-                   o.phase, o.retain, o.order_rev, p.retain, p.retained_version, c.idx \
+                   o.phase, o.retain, o.order_rev, p.retain, p.retained_version, c.idx, \
+                   o.sub_ids \
                    FROM obligations o LEFT JOIN publications p ON p.id = o.publication \
                    LEFT JOIN outbound c ON c.publication = o.publication AND c.idx = o.idx \
                    ORDER BY o.publication, o.idx";
         self.each(sql, |row| {
             let (id, record) = obligation(row)?;
-            write(id, &record)
+            let ids = routes::identifiers(row, 12)?;
+            write(id, &record, ids.as_ref())
         })
     }
 
@@ -367,8 +373,8 @@ impl StateRows for StoredRows<'_> {
         &self,
         mut write: impl FnMut(SessionId, Revision, u8, &ReplayStreamRecord) -> Written,
     ) -> Written {
-        let sql = "SELECT session, cutoff_rev, change, qos, options, filter, after_topic \
-                   FROM replay_streams ORDER BY session, cutoff_rev, change";
+        let sql = "SELECT session, cutoff_rev, change, qos, options, sub_id, filter, \
+                   after_topic FROM replay_streams ORDER BY session, cutoff_rev, change";
         self.each(sql, |row| {
             let change = u8::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)?;
             let cutoff = Revision::new(number(row, 1)?);
@@ -473,6 +479,7 @@ fn route<'r>(row: &'r Row<'_>, budget: ReadBudget) -> Result<(&'r [u8], RouteTar
         session: session_id(row, 1)?,
         qos: code_qos(row.get(2)?)?,
         options: routes::route_options(row.get(3)?)?,
+        identifier: routes::route_identifier(row.get(4)?)?,
     };
     Ok((filter, target))
 }
@@ -601,12 +608,13 @@ fn inbound(row: &Row<'_>) -> Result<(SessionId, InboundPacketId, InboundRecord),
 }
 
 fn replay_stream(row: &Row<'_>) -> Result<ReplayStreamRecord, Fault> {
-    let filter = reader::borrow_blob(row, 5, STORED_TOPIC_BYTES)?;
+    let filter = reader::borrow_blob(row, 6, STORED_TOPIC_BYTES)?;
     routes::route_filter(filter)?;
     Ok(ReplayStreamRecord {
         filter: SharedBytes::copy_from(filter, STORED_TOPIC_BYTES).map_err(|_| Fault::Corrupt)?,
         qos: code_qos(row.get(3)?)?,
         options: routes::route_options(row.get(4)?)?,
-        after_topic: reader::optional_blob(row, 6, STORED_TOPIC_BYTES)?,
+        identifier: routes::route_identifier(row.get(5)?)?,
+        after_topic: reader::optional_blob(row, 7, STORED_TOPIC_BYTES)?,
     })
 }

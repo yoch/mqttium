@@ -175,7 +175,7 @@ impl Owner {
             return Ok(());
         }
         let Lines { room, waits, .. } = &self.lines;
-        let part = RECEIVER_BYTES + heading_bytes(topic, properties);
+        let part = RECEIVER_BYTES + (topic.len() + properties.most()) as u64;
         let bytes = payload.len() as u64 + targets.len() as u64 * part;
         let has_room = room.has_room(bytes);
         if let Some(publisher) = publisher {

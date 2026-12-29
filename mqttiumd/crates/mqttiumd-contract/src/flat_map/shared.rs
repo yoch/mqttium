@@ -144,6 +144,11 @@ impl<M> View<M> {
     pub fn map<N>(self, with: impl FnOnce(M) -> N) -> View<N> {
         View(with(self.0))
     }
+
+    /// Those of both.
+    pub fn zip<N>(self, other: View<N>) -> View<(M, N)> {
+        View((self.0, other.0))
+    }
 }
 
 impl<M> Deref for View<M> {

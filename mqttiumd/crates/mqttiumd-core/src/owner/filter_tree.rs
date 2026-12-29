@@ -85,6 +85,21 @@ impl FilterTree {
         }
     }
 
+    /// How many filters of the tree match one topic that `filter` matches too, for
+    /// the topic that has the most: never too few, and too many where they come
+    /// from ways that part again.
+    pub(super) fn most_beside(&self, filter: &[u8]) -> usize {
+        let (path, further) = without_multi_wildcard(filter);
+        let levels: Vec<&[u8]> = path
+            .into_iter()
+            .flat_map(|path| path.split(|&byte| byte == b'/'))
+            .collect();
+        self.root.most(Beside {
+            levels: &levels,
+            further,
+        })
+    }
+
     /// Calls `f` with the routes of each filter that matches the topic of
     /// `levels`.
     pub(super) fn visit<'a, F>(&'a self, levels: &[&[u8]], f: &mut F)
@@ -101,7 +116,65 @@ impl FilterTree {
     }
 }
 
+/// The topics that a filter matches, after some of its levels.
+#[derive(Clone, Copy)]
+struct Beside<'l, 't> {
+    /// The next levels of the filter, `+` among them.
+    levels: &'l [&'t [u8]],
+    /// Whether the topics may go on after these: a `#` ends the filter.
+    further: bool,
+}
+
+impl<'t> Beside<'_, 't> {
+    /// The name of the next level, `+` for any, and what follows it. None if the
+    /// topics end here.
+    fn next(self) -> Option<(&'t [u8], Self)> {
+        match self.levels.split_first() {
+            Some((&level, levels)) => Some((level, Self { levels, ..self })),
+            None => self.further.then_some((&b"+"[..], self)),
+        }
+    }
+
+    /// Those that go through `run`, after it.
+    fn pass(mut self, mut run: &[u8]) -> Option<Self> {
+        while let Some((_, names)) = run.split_first() {
+            let (name, left) = first_level(names);
+            let (level, after) = self.next()?;
+            if level != name && level != b"+" && name != b"+" {
+                return None;
+            }
+            (run, self) = (left, after);
+        }
+        Some(self)
+    }
+}
+
 impl Node {
+    /// `most_beside`, for the filters that go through this node and the topics
+    /// of `beside`, which begins after the level that names it.
+    fn most(&self, beside: Beside<'_, '_>) -> usize {
+        let Some(beside) = beside.pass(&self.run) else {
+            return 0;
+        };
+        let ends = if beside.levels.is_empty() {
+            usize::from(!self.terminal.is_empty())
+        } else {
+            0
+        };
+        let goes_on = beside.next().map_or(0, |(level, after)| {
+            let named = if level == b"+" {
+                let all = self.children.values().map(|child| child.most(after));
+                all.max().unwrap_or(0)
+            } else {
+                self.children
+                    .get(level)
+                    .map_or(0, |child| child.most(after))
+            };
+            named + self.plus.as_ref().map_or(0, |plus| plus.most(after))
+        });
+        usize::from(!self.multi_wildcard.is_empty()) + ends.max(goes_on)
+    }
+
     /// `visit`, for the filters that go through this node; `levels` are those
     /// after the one that names it.
     fn visit<'a, F>(&'a self, levels: &[&[u8]], f: &mut F)
@@ -382,6 +455,80 @@ mod tests {
             tree.remove(&filter, route);
         }
         assert_eq!(tree.listed(), FilterTree::default().listed());
+    }
+
+    /// Never fewer than match one topic together, and mostly no more: where some
+    /// filters have a name and others a `+`, the most of each are counted,
+    /// whether one topic has them all or not.
+    #[test]
+    fn the_most_beside_a_filter_is_never_too_few() {
+        let mut seed = 0x1234_5679_u32;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % below
+        };
+        let levels = ["", "a", "a", "b", "+", "+"];
+        let ends = ["", "a", "b", "+", "#", "#"];
+        // Every topic of one to four levels of these names.
+        let names = ["", "a", "b", "c"];
+        let mut topics: Vec<String> = names.map(String::from).to_vec();
+        for from in [0, 4, 20] {
+            let longer = topics[from..].iter();
+            let longer = longer.flat_map(|topic| names.map(|name| format!("{topic}/{name}")));
+            let longer: Vec<String> = longer.collect();
+            topics.extend(longer);
+        }
+        assert_eq!(topics.len(), 4 + 16 + 64 + 256);
+        let short = |next: &mut dyn FnMut(usize) -> usize| {
+            let mut path: Vec<&str> = (0..next(4)).map(|_| levels[next(levels.len())]).collect();
+            path.push(ends[next(ends.len())]);
+            path.join("/")
+        };
+        let (mut exact, mut met) = (0, 0);
+        for _ in 0..400 {
+            let mut filters: Vec<String> = (0..next(12)).map(|_| short(&mut next)).collect();
+            filters.sort_unstable();
+            filters.dedup();
+            let tree = FilterTree::of(&filters);
+            let filter = short(&mut next);
+            let matching = |topic: &&String| matches(filter.as_bytes(), topic.as_bytes());
+            let most = topics
+                .iter()
+                .filter(matching)
+                .map(|topic| tree.matching(topic).len())
+                .max()
+                .unwrap_or(0);
+            let said = tree.most_beside(filter.as_bytes());
+            assert!(
+                said >= most,
+                "{said} for {most}: {filter} beside {filters:?}"
+            );
+            exact += usize::from(said == most);
+            met += most;
+        }
+        assert!(exact > 350 && met > 400, "{exact} exact, {met} met");
+
+        let of = |filters: &[&str]| {
+            let filters: Vec<String> = filters.iter().copied().map(String::from).collect();
+            FilterTree::of(&filters)
+        };
+        // Those that part are not added up, those of one topic are.
+        let tree = of(&["a/+", "b/+", "c/#", "+/x", "#"]);
+        for (filter, most) in [
+            ("a/#", 3),
+            ("a/x", 3),
+            ("d/#", 2),
+            ("c", 2),
+            ("+/+/+/+", 2),
+            ("#", 3),
+            ("a/x/y", 1),
+        ] {
+            assert_eq!(tree.most_beside(filter.as_bytes()), most, "{filter}");
+        }
+        // No topic is that of both.
+        assert_eq!(of(&["+/a", "b/c"]).most_beside(b"b/+"), 2);
     }
 
     /// The tree is walked, changed and freed by recursion, one call for each

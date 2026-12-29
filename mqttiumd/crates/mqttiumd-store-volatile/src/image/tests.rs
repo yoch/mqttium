@@ -75,6 +75,7 @@ fn state(view: &StateView) -> DurableState {
         publications: BTreeMap::new(),
         payloads: BTreeMap::new(),
         obligations: BTreeMap::new(),
+        identifiers: BTreeMap::new(),
         replay_streams: BTreeMap::new(),
         inbound: BTreeMap::new(),
         outbound: BTreeMap::new(),
@@ -98,7 +99,10 @@ fn state(view: &StateView) -> DurableState {
             assert_eq!(s.payloads.insert(id, row.clone()), None);
             Ok(())
         }),
-        view.obligations(|id, row| note(&mut s.obligations, id, *row)),
+        view.obligations(|id, row, ids| {
+            s.identifiers.extend(ids.map(|ids| (id, ids.clone())));
+            note(&mut s.obligations, id, *row)
+        }),
         view.kept(|end, row| note(&mut s.kept, end, row.clone())),
         view.replay_streams(|session, cutoff, change, row| {
             let key = (session, cutoff, change);
@@ -512,6 +516,7 @@ fn replay_of(filter: &[u8], after: Option<&[u8]>) -> ReplayStreamRecord {
         filter: bytes(filter),
         qos: Qos::AtLeastOnce,
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
         after_topic: after.map(<[u8]>::to_vec),
     }
 }

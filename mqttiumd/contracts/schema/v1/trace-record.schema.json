@@ -1879,6 +1879,9 @@
               },
               "options": {
                 "$ref": "primitives.schema.json#/$defs/subscription_options"
+              },
+              "subscription_identifier": {
+                "$ref": "primitives.schema.json#/$defs/subscription_identifier"
               }
             }
           }

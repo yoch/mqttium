@@ -271,7 +271,7 @@ pub(crate) fn snapshot<P: ReadPayload>(
             &[(0, 32), (1, 8), (2, 8), (3, 8)],
         ),
         (
-            "SELECT topic, session, qos, options FROM routes",
+            "SELECT topic, session, qos, options, sub_id FROM routes",
             &[(0, STORED_TOPIC_BYTES), (1, 8)],
         ),
         (
@@ -333,8 +333,14 @@ pub(crate) fn snapshot<P: ReadPayload>(
         ),
         (
             "SELECT publication, idx, target, target_revision, qos, cause, phase, retain, \
-             order_rev FROM obligations",
-            &[(0, 32), (2, 8), (3, 8), (8, 8)],
+             order_rev, sub_ids FROM obligations",
+            &[
+                (0, 32),
+                (2, 8),
+                (3, 8),
+                (8, 8),
+                (9, mqttiumd_contract::subscription_id::MAX_IDS_BYTES),
+            ],
         ),
         (
             "SELECT publication,idx,target,target_revision,packet_id,claim FROM outbound",

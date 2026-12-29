@@ -19,7 +19,7 @@ fn message(order: u64, topic: usize, payload: usize) -> LiveMessage {
         topic: SharedBytes::copy_from(&vec![b't'; topic], topic).unwrap(),
         payload: SharedBytes::copy_from(&vec![b'p'; payload], payload).unwrap(),
         expiry: None,
-        properties: None,
+        properties: CopyProperties::default(),
     }
 }
 

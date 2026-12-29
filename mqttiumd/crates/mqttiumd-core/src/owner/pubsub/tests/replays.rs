@@ -74,6 +74,7 @@ pub(super) fn subscribe(filters: &[(&[u8], u8)]) -> InboundPacket {
             filter: bytes(filter),
             qos: Qos::AtLeastOnce,
             options: SubscriptionOptions::from_bits(handling << 4).unwrap(),
+            identifier: None,
         })
         .collect();
     InboundPacket::Subscribe {
@@ -184,6 +185,7 @@ fn the_text_of_a_filter_goes_with_its_replay_and_its_route() {
                 filter: filter.clone(),
                 qos: Qos::AtLeastOnce,
                 options: SubscriptionOptions::DEFAULT,
+                identifier: None,
             }])
             .unwrap(),
             denied: 0,
@@ -270,6 +272,7 @@ fn with_replays(routes: &[&[u8]], replays: &[(u64, &[u8])]) -> (Owner, Input) {
         target_revision: Revision::new(1),
         max_qos: Qos::AtLeastOnce,
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
     });
     let first_session = facts.len() - 2;
     facts.splice(first_session..first_session, routes);

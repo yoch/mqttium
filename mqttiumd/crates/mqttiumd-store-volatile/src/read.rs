@@ -21,6 +21,7 @@ use mqttiumd_contract::pubsub::{
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
 use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::session::{MAX_SESSION_OWNER_BYTES, SessionExpiry};
+use mqttiumd_contract::subscription_id::MAX_IDS_BYTES;
 use mqttiumd_contract::topic::valid_name;
 use mqttiumd_contract::will::{
     MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
@@ -553,6 +554,7 @@ fn check_message(
         if index != 0 {
             step()?;
         }
+        held.own_bytes += message.identifiers_bytes(index);
         let id = DeliveryId {
             publication: id,
             index,
@@ -728,12 +730,14 @@ pub(crate) fn work_page(
             let held = held.ok_or(ReadError::InvalidData)?;
             let rest = store.rest_of(id, message)?;
             let properties = rest.properties.as_ref().map_or(0, |p| p.wire_len());
+            let ids = message.identifiers(delivery.index);
             if rest.topic.len() > STORED_TOPIC_BYTES
                 || held.length as usize > STORED_PAYLOAD_BYTES
                 || properties > MAX_CANONICAL_PROPERTY_BYTES
             {
                 return Err(ReadError::LimitExceeded);
             }
+            let properties = properties + ids.map_or(0, |ids| ids.as_block().len());
             let (topic, payload_len) = (rest.topic.len(), held.length as usize);
             match mqttiumd_store_api::work_row(bytes, taken, topic, payload_len, properties) {
                 Ok(total) => taken = total,
@@ -755,7 +759,7 @@ pub(crate) fn work_page(
                     cause: message.cause(),
                     retain: row.retain,
                     expiry: message.expiry(),
-                    properties: rest.properties.clone(),
+                    properties: PublishProperties::of_copy(rest.properties.clone(), ids.cloned()),
                     topic: rest.topic.clone(),
                     payload: store.bytes_of(rest.payload(id), held)?,
                     claim,
@@ -840,6 +844,7 @@ impl FactRef<'_> {
                     target_revision: session.revision,
                     max_qos: target.qos,
                     options: target.options,
+                    identifier: target.identifier,
                 }
             }
             Self::Session(session, record) => {
@@ -1300,12 +1305,18 @@ pub(crate) fn build_snapshot(
         add_content(id, shared.held(), &mut meter)?;
     }
     let (mut obligations, mut outbound) = (BTreeMap::new(), BTreeMap::new());
+    let mut identifiers = BTreeMap::new();
     for (id, message, delivery) in deliveries(&store.messages, Walk::All) {
         meter.field(32, 32)?;
         meter.step(208)?;
         let session = store.sessions.at(delivery.target);
         let session = session.ok_or(ReadError::InvalidData)?;
         obligations.insert(id, message.obligation(delivery, session));
+        if let Some(ids) = message.identifiers(id.index) {
+            meter.field(ids.as_block().len(), MAX_IDS_BYTES)?;
+            meter.step(ids.as_block().len())?;
+            identifiers.insert(id, ids.clone());
+        }
         if let Some(claim) = message.claim(id, delivery, &store.claims, session) {
             meter.step(232)?;
             outbound.insert(id, claim);
@@ -1356,6 +1367,7 @@ pub(crate) fn build_snapshot(
         publications,
         payloads,
         obligations,
+        identifiers,
         inbound: store.inbound.to_btree(),
         outbound,
     })

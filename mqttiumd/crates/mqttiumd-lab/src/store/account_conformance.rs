@@ -15,6 +15,7 @@ use super::conformance::{
     fixture_limits, message_bytes, open, operation_id, publication_id,
 };
 use super::durable::*;
+use super::identifiers_conformance::{asking, held, identified, length_of};
 use super::ownership_conformance::{DenyTopic, claim_of, open_command, opened, purge_all};
 use super::replay_conformance::assert_same_after_a_restart;
 use super::retained_conformance::{admitted, expiry, subscribe};
@@ -37,6 +38,7 @@ use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
+use mqttiumd_contract::subscription_id::MAX_SUBSCRIPTION_ID;
 use mqttiumd_contract::will::{WillPublication, WillSpec, WillState};
 
 /// Room for some twenty small messages, and as many recipients: every history
@@ -76,12 +78,15 @@ pub fn taken(state: &DurableState, gone: &dyn Fn(Holder<'_>) -> bool) -> Taken {
         let publication = &state.publications[id];
         publication.topic.len() as u64 + encoded(publication.properties.as_deref())
     };
+    let mut identifiers = 0;
     for (delivery, record) in &state.obligations {
         if !gone(Holder::Recipient(record.target)) {
             *holders
                 .entry(state.publications[&delivery.publication].payload)
                 .or_default() += 1;
             publications.insert(delivery.publication);
+            let ids = state.identifiers.get(delivery);
+            identifiers += held(ids.map_or(0, |ids| ids.as_block().len() as u64));
         }
     }
     for ((session, _), record) in &state.inbound {
@@ -118,7 +123,7 @@ pub fn taken(state: &DurableState, gone: &dyn Fn(Holder<'_>) -> bool) -> Taken {
         .sum();
     let described: u64 = publications.iter().map(described).sum();
     Taken {
-        messages: messages + described + producers,
+        messages: messages + described + producers + identifiers,
         recipients: holders.values().sum(),
         retained,
         wills: wills.clone().count() as u64,
@@ -203,6 +208,8 @@ pub struct Met {
     pub discarded: u32,
     /// Pages served while the store kept values that their topics had.
     pub pages_with_values_kept: u32,
+    /// Copies that had Subscription Identifiers, and left.
+    pub identifiers_given_back: u32,
     pub restarts: u32,
 }
 
@@ -416,6 +423,21 @@ impl<S: DurableStore> Run<'_, S> {
         (command, bytes)
     }
 
+    /// `command`, the admission of a message for `targets` receivers, with
+    /// identifiers for some of them one time in two, and what those take.
+    fn identified(&mut self, command: Command, targets: usize) -> (Command, u64) {
+        let mut ids = Vec::new();
+        let mut bytes = 0;
+        for place in 0..targets * self.random.below(2) {
+            let numbers: Vec<_> = (0..self.random.below(4))
+                .map(|_| [1, 128, 65_536, MAX_SUBSCRIPTION_ID][self.random.below(4)])
+                .collect();
+            bytes += held(length_of(&numbers));
+            ids.extend(numbers.into_iter().map(|number| (place as u32, number)));
+        }
+        (identified(command, &ids), bytes)
+    }
+
     /// Applies `command` and compares its answer with the room it had:
     /// `adds` over what `before` holds without the holders it ends. `will`:
     /// it is the message of a Will.
@@ -496,6 +518,10 @@ impl<S: DurableStore> Run<'_, S> {
             );
         }
         let committed = applied.committed_now();
+        if let (true, None) = (committed, command.recipe.get().identifiers()) {
+            let left = (before.identifiers.len()).saturating_sub(self.state().identifiers.len());
+            self.met.identifiers_given_back += left as u32;
+        }
         self.answers.push((command.recipe.clone(), applied));
         self.met.committed += u32::from(committed);
         self.met.refused_for_the_messages += u32::from(messages);
@@ -550,9 +576,10 @@ impl<S: DurableStore> Run<'_, S> {
         let topic = admission.topic.len() as u64;
         let exchange = admission.qos == Qos::ExactlyOnce;
         let (command, properties) = self.annotated(command);
+        let (command, identifiers) = self.identified(command, holders as usize);
         let length = command.payload.as_ref().expect("a message").len();
         let adds = Taken {
-            messages: message(length, topic + properties, holders, exchange),
+            messages: message(length, topic + properties, holders, exchange) + identifiers,
             recipients: holders,
             ..Taken::default()
         };
@@ -616,9 +643,11 @@ impl<S: DurableStore> Run<'_, S> {
             command = expiry::claiming(command, &[(0, self.sequence as u16)]);
         }
         let (command, properties) = self.annotated(command);
+        let (command, identifiers) = self.identified(command, targets.len());
         let described = topic.len() as u64 + properties;
         let producer = self.producer(before);
-        let adds = kept(payload.len(), described, producer, targets.len(), qos);
+        let mut adds = kept(payload.len(), described, producer, targets.len(), qos);
+        adds.messages += identifiers;
         self.replace(before, topic, &command, &adds);
     }
 
@@ -660,6 +689,8 @@ impl<S: DurableStore> Run<'_, S> {
         } else {
             let filter: (&[u8], _, _) = (b"r/#", Qos::AtLeastOnce, 0);
             let command = subscribe(&self.w, self.sequence, session, &[filter]);
+            let id = [0, 1, 128, MAX_SUBSCRIPTION_ID][self.random.below(4)];
+            let command = asking(&command, &[id]);
             self.ends(before, &command);
             subscribed = self.next();
             &subscribed
@@ -671,6 +702,8 @@ impl<S: DurableStore> Run<'_, S> {
         if before.accounts.too_many_kept(&before.limits) {
             return;
         }
+        let id = before.replay_streams[&(session, cutoff, change)].identifier;
+        let identifier = id.map_or(0, |id| held(length_of(&[id.get()])));
         let now = expiry::at(self.seconds);
         let first = self.replays;
         self.replays += u64::from(PAGE_SIZE);
@@ -707,7 +740,9 @@ impl<S: DurableStore> Run<'_, S> {
                 } else {
                     MESSAGE_BYTES + before.payloads[&publication.payload].bytes.len() as u64
                 };
-                own + publication.topic.len() as u64 + encoded(publication.properties.as_deref())
+                own + identifier
+                    + publication.topic.len() as u64
+                    + encoded(publication.properties.as_deref())
             });
         let adds = Taken {
             messages: served.clone().sum(),
@@ -892,10 +927,13 @@ impl<S: DurableStore> Run<'_, S> {
         let owner = will.owner.as_ref().map(SharedBytes::as_slice);
         let producer = kept * named(will.client_id.as_slice(), owner);
         let command = will_message(before, self.w.epoch, self.sequence, id, targets);
+        let (command, identifiers) = self.identified(command, targets.len());
         let topic = spec.retain.then_some(spec.topic.as_slice());
         let described = spec.topic.len() as u64;
         let adds = Taken {
-            messages: message(spec.payload.len(), described, holders, false) + producer,
+            messages: message(spec.payload.len(), described, holders, false)
+                + producer
+                + identifiers,
             recipients: holders,
             retained: message(spec.payload.len(), described, kept, false) + producer,
             ..Taken::default()
@@ -1247,6 +1285,10 @@ pub fn all<S: DurableStore>(
             ),
             ("messages without their copies", met.without_its_copies),
             ("messages of which nothing is kept", met.discarded),
+            (
+                "ends of copies with identifiers",
+                met.identifiers_given_back,
+            ),
             ("restarts", met.restarts),
         ] {
             assert!(times > 0, "seed {seed} met no {what}: {met:?}");

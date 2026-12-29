@@ -36,6 +36,7 @@ fn subscribed(qos: Qos) -> Owner {
             filter: bytes(b"t/lent"),
             qos,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         },
     ])
     .unwrap();

@@ -281,6 +281,7 @@ fn publish_properties(value: &Value, payload: &[u8]) -> Result<Option<PublishPro
         response_topic,
         correlation_data,
         user_properties,
+        subscription_ids: None,
     };
     props
         .check()

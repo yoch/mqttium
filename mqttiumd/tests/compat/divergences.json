@@ -10,8 +10,8 @@
   {
     "id": "connect/connack-capabilities-v5",
     "class": "profile-refused",
-    "difference": "Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Maximum Packet Size 1 048 584, and shared subscriptions and Subscription Identifiers not available.",
-    "lot": "The capabilities of the v0.1 profile: Shared subscriptions (CMP-002); Subscription Identifiers; Maximum Packet Size of the runtime profile",
+    "difference": "Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Maximum Packet Size 1 048 584, and shared subscriptions not available.",
+    "lot": "The capabilities of the v0.1 profile: Shared subscriptions (CMP-002); Maximum Packet Size of the runtime profile",
     "fingerprint": "79d5a57c9deeedb0"
   },
   {
@@ -178,14 +178,6 @@
     "statement": "MQTT-4.13.1-1, with section 3.2.2.3.13: how a broker that announced the feature as not available refuses it",
     "lot": "Shared subscriptions (CMP-002)",
     "fingerprint": "123224fc7a862456"
-  },
-  {
-    "id": "subscribe/subscription-identifier-v5",
-    "class": "profile-refused",
-    "difference": "Mosquitto accepts the Subscription Identifier and returns it in the PUBLISH; mqttiumd, whose CONNACK announces Subscription Identifier Available 0, answers the SUBSCRIBE with DISCONNECT 0xA1 (Subscription Identifiers not supported) and closes.",
-    "statement": "MQTT-4.13.1-1, with section 3.2.2.3.12: how a broker that announced the feature as not available refuses it",
-    "lot": "Subscription Identifiers",
-    "fingerprint": "1f9b87b6eeac5463"
   },
   {
     "id": "subscribe/sys-explicit-filter-v4",

@@ -371,6 +371,7 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
                 target,
                 target_revision: revision_of(target.get()),
                 max_qos: Qos::AtLeastOnce,
+                identifier: None,
             }
         }
         FactRank::Session => {

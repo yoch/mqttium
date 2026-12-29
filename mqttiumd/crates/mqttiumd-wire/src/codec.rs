@@ -13,6 +13,7 @@ use mqttiumd_contract::properties::{
 };
 use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, SubscriptionOptions};
 use mqttiumd_contract::session::SessionExpiry;
+use mqttiumd_contract::subscription_id::SubscriptionId;
 use mqttiumd_contract::topic::{MAX_SEPARATORS, MAX_TOPIC_BYTES};
 use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
 use mqttiumd_contract::window::Acknowledgement;
@@ -226,6 +227,7 @@ pub struct FilterRequests {
     pub unsubscribe: bool,
     /// Its filters, and so the codes of its acknowledgement.
     pub filters: usize,
+    identifier: Option<SubscriptionId>,
     version: Version,
     bridge: bool,
     longest: usize,
@@ -292,6 +294,7 @@ impl FilterRequests {
             self.packet_id,
             self.unsubscribe,
             &unit,
+            self.identifier,
             self.longest,
             self.bridge,
         )
@@ -695,10 +698,11 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
             Property::Four(value)
         }
         0x0b => {
-            if input.variable()? == 0 {
+            let value = input.variable()?;
+            if value == 0 {
                 return Err(protocol("ZeroSubscriptionIdentifier"));
             }
-            Property::Other
+            Property::Four(value)
         }
         0x03 | 0x08 | 0x12 | 0x15 | 0x1a | 0x1c | 0x1f => Property::Text(input.string()?),
         0x09 | 0x16 => Property::Binary(input.binary()?),
@@ -741,6 +745,7 @@ struct Properties<'a> {
     receive_maximum: Option<u16>,
     alias_maximum: Option<u16>,
     topic_alias: Option<NonZeroU16>,
+    subscription_id: Option<SubscriptionId>,
     problem_information: Option<bool>,
     payload_format_indicator: Option<u8>,
     content_type: Option<&'a [u8]>,
@@ -841,12 +846,8 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
             }
             (Context::Will, 0x18, Property::Four(n)) => result.will_delay = Some(n),
             (Context::Publish, 0x23, Property::Two(n)) => result.topic_alias = NonZeroU16::new(n),
-            (Context::Subscribe, 0x0b, _) => {
-                // Subscription Identifiers Available 0 was announced.
-                return Err(Error {
-                    reason: 0xa1,
-                    ..protocol("SubscriptionIdentifiersNotSupported")
-                });
+            (Context::Subscribe, 0x0b, Property::Four(n)) => {
+                result.subscription_id = SubscriptionId::new(n);
             }
             (_, 0x15, _) => {
                 auth_method = true;
@@ -1419,6 +1420,7 @@ fn valid_publish(
             correlation_data,
             user_properties: UserProperties::from_block(&props.user_properties)
                 .map_err(|_| malformed("InvalidUserProperty"))?,
+            subscription_ids: None,
         }))
     } else {
         None
@@ -1747,8 +1749,8 @@ const CONNACK_PROPERTIES: usize = 20;
 
 /// The properties of an MQTT 5 success CONNACK, preceded by their length:
 /// Receive Maximum, Maximum Packet Size, Retain Available, Topic Alias
-/// Maximum, Wildcard Subscription Available, no Subscription Identifiers, no
-/// Shared Subscriptions.
+/// Maximum, Wildcard Subscription Available, Subscription Identifiers
+/// Available, no Shared Subscriptions.
 fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
     let _ = info;
     let [high, low] = crate::DEFAULT_RECEIVE_MAXIMUM.to_be_bytes();
@@ -1771,7 +1773,7 @@ fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
         0x28,
         1,
         0x29,
-        0,
+        1,
         0x2a,
         0,
     ]
@@ -2018,13 +2020,15 @@ const BRIDGE_OPTIONS: SubscriptionOptions = match SubscriptionOptions::from_bits
     None => SubscriptionOptions::DEFAULT,
 };
 
-/// The request of the core for the filters of `unit`, `MAX_FILTERS` at most.
+/// The request of the core for the filters of `unit`, `MAX_FILTERS` at most:
+/// each has the identifier of the packet.
 #[cfg_attr(not(feature = "mutants"), expect(unused_variables))]
 fn unit_request(
     version: Version,
     packet_id: InboundPacketId,
     unsubscribe: bool,
     unit: &[Filter<'_>],
+    identifier: Option<SubscriptionId>,
     longest: usize,
     bridge: bool,
 ) -> Result<InboundPacket, Error> {
@@ -2055,6 +2059,7 @@ fn unit_request(
             } else {
                 filter.options
             },
+            identifier,
         });
     }
     Ok(InboundPacket::Subscribe {
@@ -2104,6 +2109,7 @@ fn subscribe(
         packet_id,
         unsubscribe,
         filters: 0,
+        identifier: props.subscription_id,
         version,
         bridge: bounds.bridge,
         longest,
@@ -2131,6 +2137,7 @@ fn subscribe(
         packet_id,
         unsubscribe,
         &unit,
+        props.subscription_id,
         longest,
         bounds.bridge,
     )
@@ -3173,8 +3180,12 @@ fn encode_publication_segments(
     } else {
         None
     };
+    #[cfg(feature = "mutants")]
+    let changed_ids = props.and_then(crate::mutant::other_identifiers);
+    #[cfg(feature = "mutants")]
+    let props = changed_ids.as_ref().or(props);
     if let Some(p) = props {
-        p.check()
+        p.check_copy()
             .map_err(|_| protocol("InvalidOutgoingProperties"))?;
     }
     let prop_bytes = (if remaining.is_some() { 5usize } else { 0usize })
@@ -3310,6 +3321,9 @@ fn encode_publication_segments(
                     &mut header,
                     crate::mutant::Mutant::CorrelationDataAltered,
                 );
+            }
+            if let Some(ids) = &p.subscription_ids {
+                header.extend_from_slice(ids.as_block());
             }
             #[cfg(feature = "mutants")]
             let changed = crate::mutant::outgoing_user_properties(&p.user_properties);
@@ -3889,6 +3903,7 @@ mod tests {
     use super::*;
     use mqttiumd_contract::ids::InboundPacketId;
     use mqttiumd_contract::packet::{AckReason, PubackReason, Qos};
+    use mqttiumd_contract::subscription_id::SubscriptionIds;
 
     const BOUNDS: Bounds = Bounds {
         max_packet: 65_536,
@@ -4848,14 +4863,11 @@ mod tests {
 
     /// What the broker announced it does not support is refused with the
     /// reason the specification names, not with a generic one: a shared
-    /// subscription (0x9E), a Subscription Identifier (0xA1) and an
-    /// Authentication Method (0x8C).
+    /// subscription (0x9E) and an Authentication Method (0x8C).
     #[test]
     fn unsupported_features_are_refused_with_their_own_reason() {
         let shared = decode(0x82, b"\0\x01\0\0\x0a$share/g/t\0", BOUNDS).unwrap_err();
         assert_eq!(shared.reason, 0x9e, "{}", shared.code);
-        let identified = decode(0x82, b"\0\x01\x02\x0b\x05\0\x01t\0", BOUNDS).unwrap_err();
-        assert_eq!(identified.reason, 0xa1, "{}", identified.code);
         let authenticated = decode(
             0x10,
             b"\0\x04MQTT\x05\x02\0\x1e\x06\x15\0\x03abc\0\x03cid",
@@ -4863,6 +4875,82 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(authenticated.reason, 0x8c, "{}", authenticated.code);
+    }
+
+    /// The Subscription Identifier of a SUBSCRIBE is that of each of its filters,
+    /// however many requests they make, and it is given once, from 1
+    /// (3.8.2.1.2). No other packet of a client has one ([MQTT-3.3.4-6]).
+    #[test]
+    fn a_subscription_identifier_is_that_of_each_filter_of_its_packet() {
+        let ids = |packet: InboundPacket| {
+            let InboundPacket::Subscribe { filters, .. } = packet else {
+                panic!("subscribe");
+            };
+            let ids = filters.as_slice().iter().map(|filter| filter.identifier);
+            ids.map(|id| id.map(SubscriptionId::get))
+                .collect::<Vec<_>>()
+        };
+        let filters = |count: usize| b"\0\x01t\0".repeat(count);
+        let body =
+            |properties: &[u8], count| [&b"\0\x01"[..], properties, &filters(count)].concat();
+        for (properties, id) in [
+            (&b"\0"[..], None),
+            (b"\x02\x0b\x01", Some(1)),
+            (b"\x05\x0b\xff\xff\xff\x7f", Some(268_435_455)),
+        ] {
+            let Packet::Core(packet) = decode(0x82, &body(properties, 2), BOUNDS).unwrap() else {
+                panic!("one request");
+            };
+            assert_eq!(ids(packet), [id; 2]);
+            let body = body(properties, MAX_FILTERS + 1);
+            let Packet::Requests(mut requests) = decode(0x82, &body, BOUNDS).unwrap() else {
+                panic!("two requests");
+            };
+            for count in [MAX_FILTERS, 1] {
+                let request = requests.next_request(&body, &mut Vec::new()).unwrap();
+                assert_eq!(ids(request.unwrap()), vec![id; count]);
+            }
+        }
+        for wrong in [
+            &b"\x02\x0b\0"[..],
+            b"\x04\x0b\x01\x0b\x01",
+            b"\x04\x0b\x01\x0b\x02",
+        ] {
+            kind(decode(0x82, &body(wrong, 1), BOUNDS), ErrorKind::Protocol);
+        }
+        let removed = decode(0xa2, b"\0\x01\x02\x0b\x01\0\x01t", BOUNDS);
+        kind(removed, ErrorKind::Protocol);
+        let published = decode(0x30, b"\0\x01t\x02\x0b\x01", BOUNDS);
+        kind(published, ErrorKind::Protocol);
+    }
+
+    /// The copy of a receiver carries its identifiers, each in a property of its
+    /// own ([MQTT-3.3.4-3]), beside the properties of the message; a client of
+    /// MQTT 3.1.1 gets none.
+    #[test]
+    fn a_copy_carries_the_identifiers_of_its_receiver() {
+        let bytes = |text: &[u8]| SharedBytes::copy_from(text, 64).unwrap();
+        let message = Arc::new(PublishProperties {
+            content_type: Some(bytes(b"c")),
+            user_properties: UserProperties::from_block(b"\x26\0\x01k\0\x01v").unwrap(),
+            ..Default::default()
+        });
+        let ids = SubscriptionIds::from_block(&[0x0b, 5, 0x0b, 5, 0x0b, 0xc8, 1]).unwrap();
+        let copy = PublishProperties::of_copy(Some(message.clone()), Some(ids)).unwrap();
+        let encode = |version, properties| {
+            let (topic, payload) = (bytes(b"t"), bytes(b"p"));
+            encode_qos0_with_properties(version, &topic, &payload, false, None, Some(properties))
+                .map(|encoded| encoded.bytes)
+                .unwrap()
+        };
+        let expected = [
+            &b"\x30\x17\0\x01t\x12\x03\0\x01c"[..],
+            b"\x0b\x05\x0b\x05\x0b\xc8\x01",
+            b"\x26\0\x01k\0\x01vp",
+        ];
+        assert_eq!(encode(Version::V5, &copy), expected.concat());
+        let older = encode(Version::V311, &message);
+        assert_eq!(encode(Version::V311, &copy), older);
     }
 
     #[test]
@@ -4920,7 +5008,7 @@ mod tests {
                 0x28,
                 1,
                 0x29,
-                0,
+                1,
                 0x2a,
                 0
             ]

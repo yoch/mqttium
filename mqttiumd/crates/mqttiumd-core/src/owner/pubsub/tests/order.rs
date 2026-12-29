@@ -46,6 +46,7 @@ fn subscribe(
             filter: bytes(topic),
             qos,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         },
     ])
     .unwrap();

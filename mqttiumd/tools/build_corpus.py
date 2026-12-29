@@ -2367,6 +2367,17 @@ for row in legacy_session_snapshot["sessions"]:
 for row in legacy_session_snapshot["obligations"]:
     row.pop("order_rev")
 ok("store-snapshot-legacy-session-defaults.json", legacy_session_snapshot)
+identified_snapshot = copy.deepcopy(snapshot)
+identified_snapshot["route_table"]["routes"][0]["targets"][0]["subscription_identifier"] = 7
+identified_snapshot["obligations"][0]["subscription_identifiers"] = [7]
+# The payload, and the identifiers of one copy: 64 and their length.
+identified_snapshot["account"]["used"]["payload_bytes"] = "73"
+ok("store-snapshot-subscription-identifiers.json", identified_snapshot)
+bad("store-snapshot-subscription-identifier-zero.json", "schema-violation",
+    "/obligations/0/subscription_identifiers/0",
+    "The Subscription Identifier 0 is a Protocol Error (MQTT 5.0, 3.8.2.1.2).",
+    edited(identified_snapshot,
+           lambda v: v["obligations"][0].update(subscription_identifiers=[0])))
 OUTBOUND_SLOT = {
     "delivery_id": {"publication_id": PUBLICATION, "index": 0},
     "target_session": "2",
@@ -3923,7 +3934,7 @@ receipt_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="receipt_pol
  'control_reply_slots': 4,
  'control_request_slots': 4,
  'max_receipt_origins': 64,
- 'receipt_collection_bytes': 25165824,
+ 'receipt_collection_bytes': 33554432,
  'receipt_collection_field_bytes': 2097152,
  'receipt_collection_rows': 512,
  'receipt_collection_trigger': 512,

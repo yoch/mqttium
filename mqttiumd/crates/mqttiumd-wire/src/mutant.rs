@@ -565,6 +565,12 @@ mutants! {
         "A connection starts with the Topic Aliases that the last client to give one had given (MQTT-3.3.2-7).";
     TopicAliasMaximumRefused => "topic-alias-maximum-refused",
         "A Topic Alias equal to the announced maximum is refused as if it were above it (MQTT-3.3.2-12).";
+    SubscriptionIdentifiersLeftOut => "subscription-identifiers-left-out",
+        "An outgoing PUBLISH has none of its Subscription Identifiers (MQTT-3.3.4-3).";
+    FirstSubscriptionIdentifierOnly => "first-subscription-identifier-only",
+        "An outgoing PUBLISH has the first of its Subscription Identifiers only (MQTT-3.3.4-4).";
+    EqualSubscriptionIdentifiersOnce => "equal-subscription-identifiers-once",
+        "An outgoing PUBLISH has two equal Subscription Identifiers once (MQTT-3.3.4-4).";
 }
 
 impl Mutant {
@@ -704,7 +710,8 @@ pub fn insert_property(mutants: &[Mutant], frame: &mut Vec<u8>, properties: usiz
 use crate::codec::{EncodedSegments, Version};
 use crate::topic_aliases::TopicAliases;
 use mqttiumd_contract::packet::{OutboundFrame, SharedBytes};
-use mqttiumd_contract::properties::UserProperties;
+use mqttiumd_contract::properties::{PublishProperties, UserProperties};
+use mqttiumd_contract::subscription_id::ReceiverIds;
 use std::num::NonZeroU16;
 
 /// The CONNACK the selected mutant writes instead of the product's, for
@@ -958,6 +965,28 @@ pub fn qos0_first_bits(version: Version) -> u8 {
     } else {
         0
     }
+}
+
+/// The properties of an outgoing PUBLISH whose Subscription Identifiers a
+/// mutant changes, None if none does.
+pub fn other_identifiers(given: &PublishProperties) -> Option<PublishProperties> {
+    let ids = given.subscription_ids.as_ref()?;
+    let mut left: Vec<_> = ids.iter().collect();
+    if active(Mutant::SubscriptionIdentifiersLeftOut) {
+        left.clear();
+    } else if active(Mutant::FirstSubscriptionIdentifierOnly) {
+        left.truncate(1);
+    } else if active(Mutant::EqualSubscriptionIdentifiersOnce) {
+        left.dedup();
+    } else {
+        return None;
+    }
+    let left = ReceiverIds::new(left.into_iter().map(|id| ((), id)).collect());
+    let left = left.expect("fewer of them");
+    Some(PublishProperties {
+        subscription_ids: left.and_then(|ids| ids.of(())),
+        ..given.clone()
+    })
 }
 
 /// The User Properties of an outgoing PUBLISH: in the reverse order, or each

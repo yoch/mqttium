@@ -89,6 +89,7 @@ mod tests {
             response_topic: Some(shared(b"r")),
             correlation_data: Some(shared(b"c")),
             user_properties: UserProperties::from_pairs([(*b"k", *b"v")]).expect("short"),
+            subscription_ids: None,
         };
         let full = MessageDigest::new(b"a/b", b"payload", true, Some(&properties));
         assert_eq!(

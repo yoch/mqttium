@@ -167,6 +167,7 @@ pub(super) fn subscribe<S: DurableStore>(
             topic: bytes(topic),
             granted: Some(*qos),
             options: SubscriptionOptions::from_bits(*options).unwrap(),
+            identifier: None,
         })
         .collect();
     let update = UpdateSubscriptions {

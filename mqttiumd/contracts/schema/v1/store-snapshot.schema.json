@@ -190,6 +190,9 @@
                     },
                     "options": {
                       "$ref": "primitives.schema.json#/$defs/subscription_options"
+                    },
+                    "subscription_identifier": {
+                      "$ref": "primitives.schema.json#/$defs/subscription_identifier"
                     }
                   }
                 }
@@ -962,6 +965,15 @@
           "retain": {
             "description": "Frozen outgoing RETAIN flag; omitted means false in legacy evidence. Never reconstructed from current subscription options.",
             "type": "boolean"
+          },
+          "subscription_identifiers": {
+            "description": "Frozen Subscription Identifiers of the copy, one for each subscription that asked for it with one; omitted for a copy without any. Never reconstructed from the current subscriptions.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 128,
+            "items": {
+              "$ref": "primitives.schema.json#/$defs/subscription_identifier"
+            }
           },
           "order_rev": {
             "$ref": "primitives.schema.json#/$defs/u64",

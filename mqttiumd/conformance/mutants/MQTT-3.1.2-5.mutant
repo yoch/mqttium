@@ -1,8 +1,7 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-index c2f335943..03b089203 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-@@ -416,6 +416,11 @@ impl RouteIndex {
+@@ -456,6 +456,11 @@ impl RouteIndex {
                  if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
                      continue;
                  }
@@ -14,15 +13,15 @@ index c2f335943..03b089203 100644
                  // The read right, against the target's current rights; a
                  // fully covered route (every route under allow-all) pays
                  // this one branch.
-@@ -565,6 +570,11 @@ mod reference {
+@@ -606,6 +611,11 @@ mod reference {
              if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
                  continue;
              }
-+            // MUTANT MQTT-3.1.2-5: a session without a connection gets no
-+            // QoS 1 or QoS 2 message.
++            // MUTANT MQTT-3.1.2-5: a session without a connection gets
++            // no QoS 1 or QoS 2 message.
 +            if target_session.connection.is_none() && qos != Qos::AtMostOnce {
 +                continue;
 +            }
-             let effective = route.max_qos.min(qos);
-             let existing = if let Some(positions) = &wide_positions {
-                 positions.get(&route.target).copied()
+             if let Some(id) = route.identifier {
+                 identifiers.push((route.target, id));
+             }

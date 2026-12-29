@@ -172,6 +172,7 @@ fn owed(held: &[u8], changes: &[(&[u8], Option<Qos>, u8)]) -> Vec<Option<Qos>> {
             topic: SharedBytes::copy_from(filter, filter.len()).unwrap(),
             granted,
             options: SubscriptionOptions::from_bits(handling << 4).unwrap(),
+            identifier: None,
         })
         .collect();
     replay_page::replays(&changes, |filter| Ok::<_, ()>(filter.as_slice() == held)).unwrap()

@@ -198,6 +198,7 @@ fn a_page_in_a_group_comes_back_as_it_was_served() {
                         topic: SharedBytes::copy_from(filter, 256).expect("fits"),
                         granted: None,
                         options: SubscriptionOptions::DEFAULT,
+                        identifier: None,
                     }],
                     1,
                 )

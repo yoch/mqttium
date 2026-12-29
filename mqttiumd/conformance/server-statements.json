@@ -2411,34 +2411,52 @@
         "id": "MQTT-3.3.4-3",
         "feature": "subscription-identifiers",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+            "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
+          }
         ],
-        "note": "Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13)."
+        "code": [
+          "mqttiumd/crates/mqttiumd-contract/src/subscription_id.rs:SubscriptionIds"
+        ],
+        "note": "A client with overlapping subscriptions, some of them with a Subscription Identifier, reads in each copy those of the ones that match, at QoS 0, 1 and 2, whether its session is stored or ends with its connection; a message that only a subscription without one matches has none, nor has the copy of another client (`identifiers-of-the-copy`). Runtime mutant `subscription-identifiers-left-out`. The claim waits for an independent reading.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.3.4-4",
         "feature": "subscription-identifiers",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+            "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
+          }
         ],
-        "note": "Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13)."
+        "code": [
+          "mqttiumd/crates/mqttiumd-contract/src/subscription_id.rs:SubscriptionIds"
+        ],
+        "note": "The broker sends a client one copy of a message. It has the identifier of each of its subscriptions that match, and the same number twice when two of them have it (`identifiers-of-the-copy`). Runtime mutants `first-subscription-identifier-only`, and `equal-subscription-identifiers-once`, which the same test sees. A SUBSCRIBE after which one copy could have more than 128 is refused for the filters that would do it (0x97), and never a message. The claim waits for an independent reading.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.3.4-5",
         "feature": "subscription-identifiers",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+            "test": "a_retained_message_and_a_will_have_the_identifiers_too"
+          }
         ],
-        "note": "Not offered: CONNACK announces Subscription Identifiers Available = 0, and a SUBSCRIBE that carries one is answered with DISCONNECT 0xA1 and closed (0x83 before 81acd13)."
+        "code": [
+          "mqttiumd/crates/mqttiumd-contract/src/subscription_id.rs:SubscriptionIds"
+        ],
+        "note": "The broker sends one copy of a message to a client, whatever its subscriptions (MQTT-3.3.4-4): it has several PUBLISH packets for one message only when the client asks for a retained message by several SUBSCRIBE packets. Each has the identifier of that subscription alone. No claim.",
+        "evidence_kind": "partial"
       },
       {
         "id": "MQTT-3.3.4-6",

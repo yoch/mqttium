@@ -216,7 +216,7 @@ pub struct RetainedQos0 {
 }
 
 pub(crate) fn decode(
-    kind: u8,
+    (kind, last_kind): (u8, u8),
     bytes: &mut &[u8],
     max_targets: usize,
     max_topic: usize,
@@ -232,7 +232,7 @@ pub(crate) fn decode(
         if nested.len() < 7 || nested[6] != 1 {
             return Err(RecipeError::InvalidField("retained_nested_kind"));
         }
-        match Recipe::decode_canonical(nested, max_targets, max_topic)? {
+        match Recipe::decode_up_to(last_kind, nested, max_targets, max_topic)? {
             Recipe::AdmitPublication(admission) if kind == 10 => {
                 if admission.targets.len() > LEGACY_MAX_TARGETS {
                     return Err(RecipeError::InvalidField("retain_targets"));

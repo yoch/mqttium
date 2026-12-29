@@ -10,7 +10,7 @@ or a `--storage-mode`, it serves one anonymous plain TCP listener (`--listen`,
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
 ClientID ownership and static topic grants; see
 [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
-schema 25 and a database separate from the schema 24 of the other listeners.
+schema 27 and a database separate from the schema 26 of the other listeners.
 The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
 effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
@@ -66,7 +66,7 @@ output. The limit is on the receivers: a retained message at QoS 0 dropped for
 all of them still replaces the retained value of its topic. It is the limit of
 the subscribers of one filter too, and the total subscription limit
 (`mqttiumd_max_subscriptions`) remains in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
-the decision and versioned canonical options; current schema 24 and schema 25 (pinned certificates) refuse older formats
+the decision and versioned canonical options; current schema 26 and schema 27 (pinned certificates) refuse older formats
 without modification or implicit migration.
 
 ## Launch and external clients
@@ -796,14 +796,24 @@ through the core and produces PINGRESP.
 User Name and Password are checked against the `password_file` of a
 configuration file's listener (see the [migration guide](migration-from-mosquitto.md)); the command line's listener and
 the pinned-certificate listener do not offer them, and refuse a CONNECT that
-sets either (0x83 / return code 4). Enhanced Authentication, shared
-subscriptions and subscription identifiers are outside this
+sets either (0x83 / return code 4). Enhanced Authentication and shared
+subscriptions are outside this
 profile, and the broker sends no topic alias. No Local,
 Retain As Published and valid Retain
 Handling values are accepted and durably preserved per subscription. No Local
 removes only its own matching contribution before aggregation. RAP is combined across eligible live contributions; retained replay always sets
-RETAIN1. RH is evaluated per ordered filter occurrence as described below. A Subscription Identifier is refused with
-reason 0xA1, as the CONNACK announces.
+RETAIN1. RH is evaluated per ordered filter occurrence as described below.
+
+A client gets one copy of a message, with the Subscription Identifier of each
+of its subscriptions that matches it and has one, two equal ones both; a
+retained message sent for a SUBSCRIBE has that of its subscription alone. They
+are those of the time the message came: a message that waits for a client keeps
+them when the subscription is replaced or removed, and once the broker is
+started again. One copy has 128 at most. A SUBSCRIBE after which a copy could
+have more is refused for the filters that would do it, with 0x97 in the SUBACK,
+and the others are served: no message is refused, or loses an identifier, for
+that. The store counts 64 bytes and the identifiers for each copy that has some,
+until that copy ends.
 
 Information the protocol gives a server nothing to do with is validated and left unused: a User Property on CONNECT,
 SUBSCRIBE, UNSUBSCRIBE, an acknowledgement or DISCONNECT, the Reason String of an acknowledgement or of a DISCONNECT, and
@@ -828,7 +838,7 @@ local limit; QoS 0 neither consumes nor returns receive-window credit in either
 direction. Topic Alias Maximum and Request Problem Information are checked;
 no alias or diagnostic string is emitted. CONNACK advertises Receive Maximum 20 (or `max_inflight_messages`),
 Maximum Packet Size 1,048,584 (or `max_packet_size`), Topic Alias Maximum 10 (or
-`max_topic_alias`), wildcard and retained availability, and no subscription-identifier or shared-subscription
+`max_topic_alias`), wildcard, retained and subscription-identifier availability, and no shared-subscription
 support. The announced size follows the payload limit: no
 PUBLISH within it carries more than 1,048,576 bytes of payload, so none is refused
 for its size. The announcement is also a limit: an MQTT 5 packet larger than
@@ -1775,7 +1785,7 @@ their bytes and meanings; kind 3 remains implicit QoS 1 rather than silently
 being reinterpreted. [ADR 0026](decisions/0026-qos0-volatile-and-consumed.md)
 specifies the layouts and separate volatile/consumed cycles.
 
-The SQLite schema, 22, and 23 for the pinned-certificate listener,
+The SQLite schema, 26, and 27 for the pinned-certificate listener,
 stores among the rest compact receipt guards, retention/attachment, durable
 detachment/deadline and one temporal anchor. A file of any other schema
 version, older or newer, is refused with a typed schema-version error before
@@ -1965,8 +1975,8 @@ progress when ordinary result/input queues or network output are blocked.
 The owner closes only a contiguous consumed prefix, with the PublicationSeq
 and PayloadSeq issuance boundaries at that exact position. Each pass advances at most 512 new
 positions and collects at most 512 physical receipt or fence rows. Prefix
-validation allows 24 MiB of fields per read and 2 MiB per field: it reads the
-receipts of the present run only, which the bytes above keep under 24 MiB. The
+validation allows 32 MiB of fields per read and 2 MiB per field: it reads the
+receipts of the present run only, which the bytes above keep under 32 MiB. The
 separate ordinary work and recovery page budget allows 10 MiB per read
 and 2 MiB per field. The startup `receipt_policy` event reports the
 collection row, byte and field limits. A known absolute closure
@@ -2522,8 +2532,8 @@ is provided. New canonical tags10/11/12 preserve tags1–9 byte meanings. Reader
 validate bounded inventory, producer fields, QoS, causes, flags and version
 relationships; physical quick_check alone is insufficient.
 
-Enhanced Authentication, shared
-subscriptions and Subscription Identifiers remain outside the profile.
+Enhanced Authentication and shared
+subscriptions remain outside the profile.
 
 ## Message Expiry (record 0033)
 
@@ -2533,7 +2543,7 @@ is unlimited, zero expires at reception and every positive value including
 The interval and the instant of reception, in the broker's time, are frozen at
 TCP frame completion before the reader channel, pending CONNECT or core input
 deferral and copied unchanged through retained replay and old owed versions.
-Tags13..16 preserve all historical tags1..12. Current SQLite schema 24/25 refuses older formats before modification.
+Tags13..16 preserve all historical tags1..12. Current SQLite schema 26/27 refuses older formats before modification.
 
 A stored message is fresh or has expired, whatever stopped in between: the time
 that the broker is stopped counts, as [the broker's
@@ -2656,6 +2666,6 @@ or more bytes than the value it replaces), a Will for more receivers than
 `mqttiumd_max_receivers`, and a Will whose answer was lost, for the ten seconds
 until its receipt is asked for. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
-Existing and unrelated connections keep progressing. SQLite schemas 22 and
-23 refuse older formats before modification. The [decision](decisions/0037-retained-will.md)
+Existing and unrelated connections keep progressing. SQLite schemas 26 and
+27 refuse older formats before modification. The [decision](decisions/0037-retained-will.md)
 describes the ordering and the bounded deferral.

@@ -2824,6 +2824,7 @@ mod tests {
                 target_revision: Revision::new(1),
                 max_qos: Qos::AtLeastOnce,
                 options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+                identifier: None,
             })
             .unwrap();
         let resume = submit(&mut owner, 2, b"persistent", SessionExpiry::OnDisconnect);
@@ -3118,6 +3119,7 @@ mod tests {
             target_revision: Revision::new(1),
             max_qos: Qos::AtLeastOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         }
     }
     /// Retiring a session reads its own routes and moves one route for each

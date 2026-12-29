@@ -96,6 +96,7 @@ pub(super) fn subscribed(extra: &[u8]) -> Owner {
         target_revision: Revision::new(1),
         max_qos: Qos::AtLeastOnce,
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
     };
     let mut facts = alloc::vec![
         RecoveredFact::Epoch { incarnation, epoch },
@@ -256,6 +257,7 @@ fn subscribe(filter: &[u8]) -> InboundPacket {
             filter: bytes(filter),
             qos: Qos::AtLeastOnce,
             options: SubscriptionOptions::DEFAULT,
+            identifier: None,
         }])
         .expect("one"),
     }

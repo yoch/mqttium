@@ -5,7 +5,7 @@ use std::sync::Arc;
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::command::{
     AnnotatedPublication, Costs, ExpiringAdmission, ExpiringPublication, FrozenRecipe, LAST_KIND,
-    PayloadRef, Recipe, RecipeError, Source,
+    PayloadRef, Recipe, RecipeError, Source, WithIdentifiers,
 };
 use mqttiumd_contract::ids::{
     ConnectionGeneration, ExchangeGeneration, ExchangeId, InboundPacketId, LogicalOwnerId,
@@ -16,6 +16,7 @@ use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, PublishProperties, UserProperties};
 use mqttiumd_contract::receipts::ReceiptClass;
+use mqttiumd_contract::subscription_id::{ReceiverIds, SubscriptionId};
 use mqttiumd_contract::wide::{
     FORMAT_MAX_PAYLOAD_BYTES, FORMAT_MAX_TARGETS, MIN_WIDE_TARGETS, Wide, WideAdmit, WideMessage,
     WideRetainedQos0, WideTarget, WideTargets, WideWill,
@@ -781,6 +782,51 @@ fn a_receipt_holds_the_recipe_without_its_targets() {
     assert_eq!(narrow.wide_receipt(|_| unreachable!()), Ok(None));
 }
 
+/// The identifiers of the receivers are not in the receipt: its digest is that of
+/// the receivers with theirs.
+#[test]
+fn a_receipt_says_that_the_receivers_have_identifiers() {
+    let identified = |inner: Recipe, id: u32| {
+        let ids = vec![(1_024, SubscriptionId::new(id).unwrap())];
+        Recipe::WithIdentifiers(WithIdentifiers {
+            inner: Box::new(inner),
+            identifiers: ReceiverIds::new(ids).unwrap().unwrap(),
+        })
+    };
+    let forms: [(fn() -> Recipe, u8); 3] = [
+        (|| Recipe::WideAdmit(admit()), 4),
+        (|| Recipe::WideWill(will()), 4),
+        (
+            || annotated(expiring(ExpiringAdmission::WideQos0(qos0()))),
+            7,
+        ),
+    ];
+    for (inner, wrappers) in forms {
+        let recipe = identified(inner(), 5);
+        assert_eq!(decode(&encode(&recipe)).as_ref(), Ok(&recipe));
+        assert_eq!(ReceiptClass::of(&recipe), ReceiptClass::of(&inner()));
+        let hashed = std::cell::RefCell::new(Vec::new());
+        let receipt = |recipe: &Recipe| {
+            let sha256 = |parts: &[&[u8]]| {
+                *hashed.borrow_mut() = parts.concat();
+                [9; 32]
+            };
+            recipe.wide_receipt(sha256).unwrap().unwrap()
+        };
+        let alone = (receipt(&inner()), hashed.take());
+        let with = (receipt(&recipe), hashed.take());
+        let mut expected = alone.0.clone();
+        expected[6] = wrappers;
+        assert_eq!(with.0, expected);
+        assert!(with.0.len() <= recipe.receipt_most());
+        let ids = [0, 0, 0, 1, 0, 0, 4, 0, 0, 2, 0x0b, 5];
+        assert_eq!(with.1, [alone.1.as_slice(), &ids].concat());
+        let read = |bytes: &[u8]| WideReceipt::decode(bytes, MAX_TOPIC);
+        assert_eq!(read(&with.0), read(&alone.0));
+        assert!(read(&with.0).is_ok());
+    }
+}
+
 #[test]
 fn a_damaged_receipt_of_a_wide_publication_is_refused() {
     let field = RecipeError::InvalidField;
@@ -793,7 +839,7 @@ fn a_damaged_receipt_of_a_wide_publication_is_refused() {
     for (bytes, at, with, expected) in [
         (&admit, 3, b"R".as_slice(), RecipeError::BadMagic),
         (&admit, 5, &[2], RecipeError::UnknownFormat(2)),
-        (&admit, 6, &[4], field("wide_receipt_wrappers")),
+        (&admit, 6, &[8], field("wide_receipt_wrappers")),
         (&admit, kind, &[25], RecipeError::UnknownKind(25)),
         (&admit, kind, &[29], RecipeError::UnknownKind(29)),
         (&admit, ADMIT_MESSAGE + 1 - 2, &[0], field("wide_admit_qos")),

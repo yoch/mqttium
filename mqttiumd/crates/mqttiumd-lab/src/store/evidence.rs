@@ -27,6 +27,7 @@ use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::pubsub::SubscriptionOptions;
 use mqttiumd_contract::receipts::ReceiptClosure;
 use mqttiumd_contract::session::{SessionChange, SessionDetachment, SessionExpiry};
+use mqttiumd_contract::subscription_id::SubscriptionId;
 
 use super::adapter::{Answer, FaultId, FaultPoint, StoreEvent, Uncorrelated, WorkId, WorkKind};
 use super::durable::{Decision, DurableState, ObligationPhase, SessionState, without_kept};
@@ -366,6 +367,9 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
                     if target.options != SubscriptionOptions::DEFAULT {
                         row["options"] = json!(target.options.bits());
                     }
+                    if let Some(id) = target.identifier {
+                        row["subscription_identifier"] = json!(id.get());
+                    }
                     row
                 })
                 .collect();
@@ -444,6 +448,10 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
             });
             if record.retain {
                 row["retain"] = json!(true);
+            }
+            if let Some(ids) = state.identifiers.get(delivery) {
+                let ids = ids.iter().map(SubscriptionId::get);
+                row["subscription_identifiers"] = json!(ids.collect::<Vec<_>>());
             }
             row
         })
@@ -600,6 +608,7 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
             target_revision,
             max_qos,
             options,
+            identifier,
         } => {
             let mut row = json!({
                 "kind": "Route",
@@ -611,6 +620,9 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
             // Preserve exact legacy trace bytes; zero is the announced default.
             if *options != SubscriptionOptions::DEFAULT {
                 row["options"] = json!(options.bits());
+            }
+            if let Some(id) = identifier {
+                row["subscription_identifier"] = json!(id.get());
             }
             row
         }
@@ -997,6 +1009,7 @@ impl<'a> TraceWriter<'a> {
                     ),
                     WorkKind::AnnotatedPublication
                     | WorkKind::WithClaims
+                    | WorkKind::WithIdentifiers
                     | WorkKind::WillPublication
                     | WorkKind::ExpiringPublication
                     | WorkKind::ExpireDelivery

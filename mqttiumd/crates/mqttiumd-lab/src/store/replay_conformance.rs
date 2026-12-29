@@ -4,6 +4,7 @@ use super::conformance::{
     World, accounts_match_what_is_held, budget_for, operation_id, publication_id,
 };
 use super::durable::*;
+use super::identifiers_conformance::{asking, identified, read};
 use super::ownership_conformance::DenyTopic;
 use super::retained_conformance::expiry::{at, clock, expiring, lifetime, retained_value};
 use super::retained_conformance::{
@@ -25,6 +26,7 @@ use mqttiumd_contract::receipts::{
     ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
+use mqttiumd_contract::subscription_id::MAX_SUBSCRIPTION_ID;
 
 type Make<'a, S> = &'a dyn Fn(StoreIncarnation, Limits) -> S;
 
@@ -154,8 +156,18 @@ impl<S: DurableStore> Replays<S> {
 
     /// Subscribes, and gives the cut-off of the replays it opens.
     fn subscribe(&mut self, session: SessionId, filters: &[(&[u8], Qos, u8)]) -> Option<Revision> {
+        self.subscribe_with(session, filters, &[])
+    }
+
+    /// The same, the filters with the identifiers `ids`.
+    fn subscribe_with(
+        &mut self,
+        session: SessionId,
+        filters: &[(&[u8], Qos, u8)],
+        ids: &[u32],
+    ) -> Option<Revision> {
         let seq = self.next();
-        let command = subscribe(&self.w, seq, session, filters);
+        let command = asking(&subscribe(&self.w, seq, session, filters), ids);
         let facts = commit(&mut self.w.store, &command);
         let CommitFacts::SubscriptionsChanged {
             replays,
@@ -185,6 +197,7 @@ impl<S: DurableStore> Replays<S> {
             topic: bytes(filter),
             granted: None,
             options: SubscriptionOptions::DEFAULT,
+            identifier: None,
         };
         let update = Recipe::UpdateSubscriptions(UpdateSubscriptions {
             operation: operation_id(self.w.epoch, seq),
@@ -907,7 +920,7 @@ pub fn a_page_follows_what_holds_when_it_is_served<S: DurableStore>(make: Make<'
     let brief = retained_value(&r.w, seq, b"a/999", 5);
     commit(&mut r.w.store, &brief);
     let cutoff = r
-        .subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)])
+        .subscribe_with(b, &[(b"a/#", Qos::AtMostOnce, 0)], &[3])
         .expect("pages");
     let page = r.page(b, (cutoff, 0), 10);
     let served = |served, replayed, exhausted| {
@@ -918,12 +931,14 @@ pub fn a_page_follows_what_holds_when_it_is_served<S: DurableStore>(make: Make<'
         })
     };
     assert_eq!(r.serve(&page), served(10, 0, false));
+    assert_eq!(read(&r.w.store, b), vec![vec![3]; 10]);
     assert_eq!(r.send(b).len(), 10);
 
     let change = [(b"a/#".as_slice(), Qos::AtLeastOnce, NO_REPLAY)];
-    assert_eq!(r.subscribe(b, &change), None);
+    assert_eq!(r.subscribe_with(b, &change, &[4_000]), None);
     let page = r.page(b, (cutoff, 0), 10);
     assert_eq!(r.serve(&page), served(10, 0, false));
+    assert_eq!(read(&r.w.store, b), vec![vec![3]; 10]);
 
     r.w.store
         .set_access_policy(std::sync::Arc::new(DenyTopic(b"a/020")));
@@ -1012,11 +1027,12 @@ enum Step {
         seconds: Option<u32>,
         to: Vec<SessionId>,
     },
-    Subscribe(SessionId, Vec<(&'static [u8], Qos, u8)>),
+    /// The filters, and the identifier of each: 0 for none.
+    Subscribe(SessionId, Vec<(&'static [u8], Qos, u8)>, Vec<u32>),
     Unsubscribe(SessionId, &'static [u8]),
     Page(SessionId, Key, u16),
-    /// A message that is not retained.
-    Live(SessionId, usize),
+    /// A message that is not retained, with some identifiers or none.
+    Live(SessionId, usize, Vec<(u32, u32)>),
     /// Sends the first messages of a session, as many as said; it waits for
     /// the acknowledgement of those above QoS 0, or leaves them claimed.
     Send(SessionId, usize, bool),
@@ -1080,13 +1096,15 @@ impl<S: DurableStore> Replays<S> {
                     None => command,
                 }
             }
-            Step::Subscribe(session, filters) => {
+            Step::Subscribe(session, filters, ids) => {
                 let seq = self.next();
-                subscribe(&self.w, seq, *session, filters)
+                asking(&subscribe(&self.w, seq, *session, filters), ids)
             }
-            Step::Live(session, length) => {
+            Step::Live(session, length, ids) => {
                 let seq = self.next();
-                (self.w).admission(seq, seq as u16, &vec![b'l'; *length], &[*session])
+                let payload = vec![b'l'; *length];
+                let command = (self.w).admission(seq, seq as u16, &payload, &[*session]);
+                identified(command, ids)
             }
         };
         vec![self.apply(&command)]
@@ -1246,6 +1264,11 @@ impl<S: DurableStore> Compared<'_, S> {
         true
     }
 
+    /// That of a subscription, 0 for none.
+    fn identifier(&mut self) -> u32 {
+        [0, 0, 1, 128, MAX_SUBSCRIPTION_ID][self.random.below(5)]
+    }
+
     fn subscribe(&mut self, session: SessionId) {
         let count = 1 + self.random.below(3);
         let filters: Vec<_> = (0..count)
@@ -1257,7 +1280,8 @@ impl<S: DurableStore> Compared<'_, S> {
                 (filter, qos, options)
             })
             .collect();
-        let answers = self.take(&Step::Subscribe(session, filters));
+        let ids = filters.iter().map(|_| self.identifier()).collect();
+        let answers = self.take(&Step::Subscribe(session, filters, ids));
         if let [
             StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
                 replays: Some(_),
@@ -1314,7 +1338,9 @@ impl<S: DurableStore> Compared<'_, S> {
             }
             13..=18 => {
                 let length = 1 + self.random.below(400);
-                self.take(&Step::Live(session, length));
+                let ids = (0..self.random.below(3)).map(|_| self.identifier());
+                let ids = ids.filter(|id| *id > 0).map(|id| (0, id)).collect();
+                self.take(&Step::Live(session, length, ids));
             }
             19..=21 => {
                 let times = if self.random.below(4) == 0 { 30 } else { 1 };

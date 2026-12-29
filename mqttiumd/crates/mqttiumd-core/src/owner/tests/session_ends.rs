@@ -326,6 +326,7 @@ fn subscribe(raw: u16) -> Input {
         filter: bytes(b"p1/other"),
         qos: Qos::AtLeastOnce,
         options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+        identifier: None,
     };
     Input::Packet {
         connection: ConnectionGeneration::new(CONN),

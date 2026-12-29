@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use super::deliveries::Consumes;
 use super::pubsub::LiveMessage;
 use super::*;
-use crate::contract::live::{Held, LiveContent, LivePlace, OutputMark, heading_bytes};
+use crate::contract::live::{Held, LiveContent, LivePlace, OutputMark};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{DeliveryDiscardReason, LiveOrigin, WorkCursor};
 
@@ -41,13 +41,9 @@ const AHEAD_BYTES: u64 = 128 * 1024;
 
 mod shortage;
 
-/// The topic of a message, its payload, whether it expires, its properties.
-type Message<'a> = (
-    &'a SharedBytes,
-    &'a SharedBytes,
-    bool,
-    Option<&'a PublishProperties>,
-);
+/// The topic of a message, its payload, whether it expires, the properties of
+/// its copies.
+type Message<'a> = (&'a SharedBytes, &'a SharedBytes, bool, &'a CopyProperties);
 
 /// A receiver at QoS 1 or 2 whose connection runs the exchanges of its session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -498,10 +494,10 @@ impl Owner {
         draft: &mut Draft,
     ) -> Vec<LineTarget> {
         let mut targets = Vec::new();
-        let of_properties = properties.map_or(0, PublishProperties::wire_len);
-        let size =
-            pubsub::publish_packet_size(topic.len(), payload.len(), true, expires, of_properties);
-        let size = size.unwrap_or(usize::MAX);
+        let size = |to| {
+            let properties = properties.wire_len_of(to);
+            pubsub::publish_packet_size(topic.len(), payload.len(), true, expires, properties)
+        };
         selected.retain(|target| {
             let session = target.session;
             let row = self.session_by_id.get(&session);
@@ -513,7 +509,7 @@ impl Owner {
             let Some((generation, line)) = row.connection.and_then(line) else {
                 return false;
             };
-            if size > line.maximum_packet_size {
+            if size(session).is_none_or(|size| size > line.maximum_packet_size) {
                 let reason = DeliveryDiscardReason::PacketTooLarge;
                 lose(draft, session, LineLoss::Discarded(reason));
             } else if line.is_full() {
@@ -586,7 +582,11 @@ impl Owner {
             topic: topic.clone(),
             payload: payload.clone(),
             expiry: d.expiry(),
-            properties: d.properties.clone(),
+            // Its identifiers are among them.
+            properties: CopyProperties {
+                message: d.properties.clone(),
+                identifiers: None,
+            },
         };
         let target = LineTarget {
             connection,
@@ -663,7 +663,7 @@ impl Owner {
         publish_origin: (ConnectionGeneration, u64),
         packet: &InboundPacket,
         matched: usize,
-        (lines, connected): (Vec<LineTarget>, Vec<LiveQos0Target>),
+        (lines, connected, properties): (Vec<LineTarget>, Vec<LiveQos0Target>, CopyProperties),
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
         let InboundPacket::Publish {
@@ -672,7 +672,6 @@ impl Owner {
             packet_id: Some(packet_id),
             payload,
             expiry,
-            properties,
             ..
         } = packet
         else {
@@ -732,7 +731,7 @@ impl Owner {
             topic: topic.clone(),
             payload: payload.clone(),
             expiry: *expiry,
-            properties: properties.clone(),
+            properties,
         };
         let mut bytes = 0;
         let live = if lines.is_empty() && connected.is_empty() {

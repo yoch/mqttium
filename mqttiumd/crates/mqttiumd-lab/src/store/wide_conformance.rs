@@ -115,6 +115,15 @@ fn reaches_everyone(state: &DurableState, command: &Command) {
         );
         assert_eq!(copy.order_rev.get(), state.revision);
     }
+    let asked = command.recipe.get().identifiers();
+    let of_place = |place| asked.and_then(|ids| ids.of(place));
+    for (index, _) in copies {
+        let copy = DeliveryId {
+            publication: wide.publication(),
+            index,
+        };
+        assert_eq!(state.identifiers.get(&copy), of_place(index).as_ref());
+    }
     accounts_match_what_is_held(state).expect("every copy is charged");
     let receipt = &state.operations[&command.recipe.operation()].recipe;
     assert!(WideReceipt::begins(receipt));
@@ -140,6 +149,7 @@ pub fn a_refused_wide_publication_reaches_nobody<S: DurableStore>(open: Open<'_,
         let after = snapshot(&store);
         assert_eq!(after, snapshot(&reference));
         assert_eq!(after.obligations, state.obligations);
+        assert_eq!(after.identifiers, state.identifiers);
         assert_eq!(after.publications, state.publications);
         assert_eq!(after.wills, state.wills);
     };
@@ -194,6 +204,7 @@ pub fn a_wide_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(open
             let after = snapshot(&reference);
             accounts_match_what_is_held(&after).expect("the value is charged");
             assert_eq!(after.obligations, before.obligations);
+            assert_eq!(after.identifiers, before.identifiers);
             let kept = after.retained.get(TOPIC).map(|value| value.publication);
             assert_eq!(kept, value.then_some(publication));
 

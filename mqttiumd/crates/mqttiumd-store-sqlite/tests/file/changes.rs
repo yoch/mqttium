@@ -6,6 +6,7 @@ use mqttiumd_contract::ids::{
     InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
 use mqttiumd_contract::receipts::ReceiptClosure;
+use mqttiumd_contract::subscription_id::SubscriptionIds;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_lab::store::conformance::accounts_match_what_is_held;
 use mqttiumd_store_api::{
@@ -92,7 +93,10 @@ impl StateRows for Replaced<'_> {
     fn payloads(&self, write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written) -> Written {
         StateRows::payloads(self.after, write)
     }
-    fn obligations(&self, write: impl FnMut(DeliveryId, &ObligationRecord) -> Written) -> Written {
+    fn obligations(
+        &self,
+        write: impl FnMut(DeliveryId, &ObligationRecord, Option<&SubscriptionIds>) -> Written,
+    ) -> Written {
         StateRows::obligations(self.after, write)
     }
     fn replay_streams(

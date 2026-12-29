@@ -128,6 +128,7 @@ pub(super) fn recovered(
         target_revision: Revision::new(1),
         max_qos: Qos::AtLeastOnce,
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
     };
     let mut facts = alloc::vec![
         RecoveredFact::Epoch { incarnation, epoch },
@@ -227,6 +228,7 @@ pub(super) fn at(filter: SharedBytes, qos: Qos) -> SubscriptionFilter {
         filter,
         qos,
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
     }
 }
 
@@ -405,6 +407,7 @@ fn the_route_index_is_the_one_its_table_makes() {
                         options: [0, 4, 8, 12]
                             .map(|bits| SubscriptionOptions::from_bits(bits).expect("valid"))
                             [next(4)],
+                        identifier: None,
                     })
                     .collect();
                 subscribe(&filters, *order)

@@ -18,7 +18,7 @@ use mqttiumd_contract::command::{
     AdmitPublication, AnnotatedPublication, Command, Costs, DeliveryCause, EpochPhase,
     ExpiringAdmission, ExpiringPublication, FrozenRecipe, OpenEpoch, OpeningAttempt,
     OpeningRejection, OpeningTicket, PayloadRef, Recipe, ReleaseInbound, Source, StartupNonce,
-    Target,
+    Target, WithIdentifiers,
 };
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact, RecoveryOrder};
 use mqttiumd_contract::ids::{
@@ -35,6 +35,7 @@ use mqttiumd_contract::outcome::{
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::pubsub::{WorkCursor, WorkItem};
+use mqttiumd_contract::subscription_id::{MAX_SUBSCRIPTION_ID, ReceiverIds, SubscriptionId};
 use mqttiumd_contract::wide::{
     MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideRetainedQos0, WideTarget, WideTargets, WideWill,
 };
@@ -45,6 +46,7 @@ use super::durable::{
     ReadBudget, ReadError, ReceiptLimit, RecoveryRefused, Resolved, RetainedRecord, Shares,
     UnknownCause,
 };
+use super::identifiers_conformance::held;
 
 /// The incarnation every check creates its data set with.
 pub const INCARNATION: StoreIncarnation = StoreIncarnation::new(1);
@@ -1148,7 +1150,7 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
         let rows = state.payloads.iter();
         rows.filter(|(id, _)| held_payloads.contains(id))
     };
-    let held = Accounts {
+    let counted = Accounts {
         kept: count(state.kept.len()),
         kept_bytes: kept().map(content).sum(),
         payloads: count(payloads().count()),
@@ -1187,37 +1189,43 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
                     .values()
                     .map(|stream| count(stream.after_topic.as_ref().map_or(0, Vec::len))),
             )
+            .chain(
+                state
+                    .identifiers
+                    .values()
+                    .map(|ids| held(count(ids.as_block().len()))),
+            )
             .sum(),
         references: References::new(count(state.obligations.len() + state.retained.len())),
         exchange_slots: ExchangeSlots::new(count(state.inbound.len() + state.outbound.len())),
         receipt_slots: ReceiptSlots::new(count(state.operations.len() + state.fences.len())),
     };
     let accounts = state.accounts;
-    if accounts.payloads != held.payloads {
+    if accounts.payloads != counted.payloads {
         return Err("payloads");
     }
-    if accounts.payload_bytes != held.payload_bytes {
+    if accounts.payload_bytes != counted.payload_bytes {
         return Err("payload bytes");
     }
-    if accounts.publication_bytes != held.publication_bytes {
+    if accounts.publication_bytes != counted.publication_bytes {
         return Err("topics and properties");
     }
-    if (accounts.wills, accounts.will_bytes) != (held.wills, held.will_bytes) {
+    if (accounts.wills, accounts.will_bytes) != (counted.wills, counted.will_bytes) {
         return Err("Wills");
     }
-    if (accounts.retained, accounts.retained_bytes) != (held.retained, held.retained_bytes) {
+    if (accounts.retained, accounts.retained_bytes) != (counted.retained, counted.retained_bytes) {
         return Err("retained messages");
     }
-    if (accounts.kept, accounts.kept_bytes) != (held.kept, held.kept_bytes) {
+    if (accounts.kept, accounts.kept_bytes) != (counted.kept, counted.kept_bytes) {
         return Err("values kept for a replay");
     }
-    if accounts.references != held.references {
+    if accounts.references != counted.references {
         return Err("references");
     }
-    if accounts.exchange_slots != held.exchange_slots {
+    if accounts.exchange_slots != counted.exchange_slots {
         return Err("exchange slots");
     }
-    if accounts.receipt_slots != held.receipt_slots {
+    if accounts.receipt_slots != counted.receipt_slots {
         return Err("receipt slots");
     }
     let mut holders = BTreeMap::new();
@@ -2209,6 +2217,7 @@ pub fn recovered_facts_follow_the_order_of_an_inventory<S: DurableStore>(
         target,
         target_revision: Revision::new(1),
         max_qos,
+        identifier: None,
     };
     assert_eq!(
         &facts[1..7],
@@ -2602,6 +2611,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
                     options: mqttiumd_contract::pubsub::SubscriptionOptions::DEFAULT,
                     topic: SharedBytes::copy_from(TOPIC, 256).unwrap(),
                     granted,
+                    identifier: None,
                 }],
                 8,
             )
@@ -2896,6 +2906,7 @@ pub fn replacing_and_removing_qos0_routes_preserves_older_work<S: DurableStore>(
                     options: mqttiumd_contract::pubsub::SubscriptionOptions::DEFAULT,
                     topic: SharedBytes::copy_from(TOPIC, 256).unwrap(),
                     granted,
+                    identifier: None,
                 }],
                 8,
             )
@@ -4488,6 +4499,7 @@ pub fn a_maximum_product_subscription_prefix_fits_the_collection_budget<S: Durab
                 options: mqttiumd_contract::pubsub::SubscriptionOptions::DEFAULT,
                 topic: SharedBytes::copy_from(&topic, 1024).unwrap(),
                 granted: Some(Qos::AtLeastOnce),
+                identifier: None,
             }
         })
         .collect();
@@ -5070,23 +5082,39 @@ pub fn wide_from<S>(world: &World<S>, sequence: u64, first: SessionId) -> Vec<Co
             }),
         })
     };
-    let will = Recipe::WideWill(WideWill {
+    // Of the first receiver, of the last one, and two of another.
+    let identified = |inner| {
+        let last = MIN_WIDE_TARGETS as u32 - 1;
+        let ids = [(0, 1), (7, 300), (7, 2), (last, MAX_SUBSCRIPTION_ID)];
+        let ids = ids.map(|(place, id)| (place, SubscriptionId::new(id).expect("in range")));
+        let ids = ReceiverIds::new(ids.to_vec()).expect("few of them");
+        Recipe::WithIdentifiers(WithIdentifiers {
+            inner: Box::new(inner),
+            identifiers: ids.expect("some"),
+        })
+    };
+    let will = || WideWill {
         operation: admit.operation,
         will: operation_id(world.epoch, sequence + 1),
         publication: admit.publication,
         route_revision: admit.route_revision,
         retain: false,
         message: message(false, Qos::AtLeastOnce),
-    });
+    };
     [
         Recipe::WideAdmit(wide()),
         Recipe::WideRetainedQos0(wide_qos0()),
-        will,
+        Recipe::WideWill(will()),
         expiring(ExpiringAdmission::WideQos12(wide())),
         expiring(ExpiringAdmission::WideQos0(wide_qos0())),
         annotated(Recipe::WideAdmit(wide())),
         annotated(Recipe::WideRetainedQos0(wide_qos0())),
         annotated(expiring(ExpiringAdmission::WideQos12(wide()))),
+        identified(Recipe::WideAdmit(wide())),
+        identified(Recipe::WideWill(will())),
+        identified(annotated(expiring(
+            ExpiringAdmission::WideQos0(wide_qos0()),
+        ))),
     ]
     .map(|recipe| Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),

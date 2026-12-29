@@ -13,6 +13,7 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::durable::MemoryStore;
+use mqttiumd_lab::store::identifiers_conformance;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
 use mqttiumd_lab::store::{replay_conformance, retained_conformance, wide_conformance};
 use mqttiumd_store_api::{
@@ -148,6 +149,13 @@ fn wide_publications_are_those_of_the_reference() {
     wide_conformance::a_refused_wide_publication_reaches_nobody(&open);
     wide_conformance::a_wide_qos0_message_loses_its_copies_then_its_value(&open);
     wide_conformance::a_wide_message_expires_in_slices(&open);
+}
+
+#[test]
+fn a_copy_has_its_identifiers_for_as_long_as_it_is_held() {
+    identifiers_conformance::all(&VolatileStore::create, &|store| {
+        VolatileStore::reopen(store.snapshot().expect("the state is read"))
+    });
 }
 
 #[test]

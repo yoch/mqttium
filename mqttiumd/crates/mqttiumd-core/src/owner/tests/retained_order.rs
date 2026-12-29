@@ -11,6 +11,7 @@ use crate::contract::outcome::OpenedReplays;
 use crate::contract::pubsub::{Qos0DropReason, WorkCursor, WorkItem};
 use crate::contract::replay_page::ReplayPage;
 use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
+use crate::contract::subscription_id::{SubscriptionId, SubscriptionIds};
 use crate::contract::wide::MIN_WIDE_TARGETS;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
 use std::collections::VecDeque;
@@ -73,6 +74,8 @@ struct Flow {
     replays: Vec<Replay>,
     /// The messages sent: connection, value and RETAIN.
     frames: Vec<(u64, Vec<u8>, bool)>,
+    /// The Subscription Identifiers of those that have some.
+    identifiers: Vec<(u64, Vec<u32>)>,
     /// Where those of each SUBSCRIBE begin and end in `frames`, and whether
     /// the lane of its client was closed.
     asked: Vec<(usize, usize, bool)>,
@@ -133,6 +136,7 @@ impl Flow {
             in_pages: false,
             replays: Vec::new(),
             frames: Vec::new(),
+            identifiers: Vec::new(),
             asked: Vec::new(),
             dropped: 0,
             missed: 0,
@@ -258,15 +262,20 @@ impl Flow {
                         connection,
                         payload,
                         retain,
+                        properties,
                         ..
                     }
                     | Effect::EmitQos0 {
                         connection,
                         payload,
                         retain,
+                        properties,
                         ..
                     } => {
                         let to = connection.generation.get();
+                        if let Some(ids) = properties.and_then(|of| of.subscription_ids.clone()) {
+                            self.identifiers.push((to, numbers(&ids)));
+                        }
                         self.frames.push((to, payload.as_slice().to_vec(), retain));
                         if self.stuck {
                             self.unwritten.push((id, connection));
@@ -897,6 +906,10 @@ impl Flow {
     fn in_flight(&self) -> usize {
         self.world.owner.pubsub.retained.flights().count()
     }
+}
+
+fn numbers(ids: &SubscriptionIds) -> Vec<u32> {
+    ids.iter().map(SubscriptionId::get).collect()
 }
 
 /// The sessions that `recipe` gives its message without a reading.
@@ -2574,6 +2587,58 @@ fn a_second_issue_to_many_receivers_names_them_in_the_order_of_their_sessions() 
     };
     let sessions = again.message.targets.iter().map(|to| to.session.get());
     assert!(sessions.eq(3..4 + absent));
+}
+
+/// The client on `connection` subscribes to `ASKED` with the identifier `id`.
+fn asks_identified(flow: &mut Flow, connection: u64, id: u32) {
+    let mut input = asking(connection, 9, Qos::AtLeastOnce, 0);
+    if let Input::Packet {
+        packet: InboundPacket::Subscribe { filters, .. },
+        ..
+    } = &mut input
+    {
+        let mut filter = filters.as_slice()[0].clone();
+        filter.identifier = SubscriptionId::new(id);
+        *filters = crate::contract::pubsub::FilterList::copy_from(&[filter]).expect("short");
+    }
+    assert!(flow.offer(input, None));
+    flow.commit();
+}
+
+/// The copies of a second issue have the identifiers of the subscriptions as
+/// they are then, stored for a client that is away or by the lane of another.
+#[test]
+fn a_second_issue_has_the_identifiers_of_its_own_time() {
+    let stored = |flow: &Flow| {
+        let recipe = flow.lane[0].1.recipe.get();
+        let targets = recipe
+            .retained_qos0()
+            .expect("a message")
+            .targets
+            .as_slice();
+        let ids = recipe.identifiers().and_then(|ids| ids.of(0));
+        let sessions: Vec<_> = targets.iter().map(|to| to.session.get()).collect();
+        (sessions, numbers(&ids.expect("an identifier")))
+    };
+    let mut flow = Flow::new();
+    asks_identified(&mut flow, 12, 5);
+    close_wide(&mut flow.world, 12);
+    let _ = flow.world.drain();
+    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"value"));
+    let sent = flow.newest();
+    assert_eq!(stored(&flow), (vec![3], vec![5]));
+    flow.lane.clear();
+    assert!(flow.offer(connect(13, b"p1-c"), None));
+    assert!(flow.offer(product_settings(13, 8), None));
+    asks_identified(&mut flow, 13, 6);
+    asks_identified(&mut flow, 11, 7);
+    close_wide(&mut flow.world, 13);
+    let _ = flow.world.drain();
+    flow.fire(sent);
+    flow.identifiers.clear();
+    flow.fire(sent);
+    assert_eq!(stored(&flow), (vec![3], vec![6]));
+    assert_eq!(flow.identifiers, [(11, vec![7])]);
 }
 
 /// A client comes back, and its lane is closed until it has read what was

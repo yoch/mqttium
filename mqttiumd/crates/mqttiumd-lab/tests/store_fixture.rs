@@ -100,11 +100,13 @@ fn the_fixture_is_installed_and_opens_no_epoch() {
                 session: session("b"),
                 qos: Qos::AtLeastOnce,
                 options: mqttiumd_contract::pubsub::SubscriptionOptions::DEFAULT,
+                identifier: None,
             },
             RouteTarget {
                 session: session("c"),
                 qos: Qos::AtLeastOnce,
                 options: mqttiumd_contract::pubsub::SubscriptionOptions::DEFAULT,
+                identifier: None,
             },
         ]
     );

@@ -186,6 +186,7 @@ fn a_will_that_is_not_retained_passes_the_older_messages_of_its_client() {
                         filter: bytes(STATUS),
                         qos: Qos::AtLeastOnce,
                         options: SubscriptionOptions::DEFAULT,
+                        identifier: None,
                     }])
                     .expect("one"),
                 },

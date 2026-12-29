@@ -16,7 +16,7 @@ fn a_live_message_reaches_its_clients_in_any_order() {
         topic: bytes(b"t"),
         payload: bytes(b"v"),
         expiry: None,
-        properties: None,
+        properties: CopyProperties::default(),
     }));
     for first in 0..clients.len() {
         let order = clients.iter().cycle().skip(first).take(clients.len());
@@ -101,6 +101,7 @@ impl super::Owner {
                     target_revision: revision,
                     max_qos: change.granted.ok_or(IMPOSSIBLE)?,
                     options: change.options,
+                    identifier: change.identifier,
                 })
                 .map_err(|_| {
                     Stop::Need(CapacityNeed {
@@ -2008,6 +2009,7 @@ fn product_subscribe() -> Input {
                     filter: bytes(b"retained/#"),
                     qos: Qos::AtLeastOnce,
                     options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+                    identifier: None,
                 },
             ])
             .unwrap(),
@@ -3668,9 +3670,9 @@ fn message_expiry_property_and_remaining_length_are_counted_at_both_qos_levels()
     };
     let topic = bytes(b"topic");
     let payload = SharedBytes::copy_from(&[1; 115], 128).unwrap();
-    assert!(owner.qos0_fits(key, &topic, &payload, None, None));
+    assert!(owner.qos0_fits(key, &topic, &payload, None, 0));
     assert!(
-        !owner.qos0_fits(key, &topic, &payload, Some(message_expiry()), None),
+        !owner.qos0_fits(key, &topic, &payload, Some(message_expiry()), 0),
         "qos0_expiry_property_not_charged"
     );
     // The QoS 1 half pinned the closure of the connection. Its purpose
@@ -4198,6 +4200,7 @@ fn message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl() {
                 target_revision: Revision::new(1),
                 max_qos: Qos::ExactlyOnce,
                 options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+                identifier: None,
             };
             owner.push_route(reader).unwrap();
             message_clock(&mut owner, 10);
@@ -4397,6 +4400,7 @@ fn message_expiry_volatile_qos0_drops_expired_work_without_durable_identity_or_m
             target_revision: Revision::new(1),
             max_qos: Qos::AtMostOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         })
         .unwrap();
     let counters = owner.counters;
@@ -5389,6 +5393,7 @@ fn inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire() {
             filter: bytes(b"fast/topic"),
             qos: Qos::AtLeastOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         },
     ])
     .unwrap();
@@ -5727,6 +5732,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
                     filter: bytes(b"fan/out"),
                     qos,
                     options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+                    identifier: None,
                 },
             ])
             .unwrap();
@@ -5960,6 +5966,7 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
             filter: bytes(b"burst/topic"),
             qos: Qos::AtLeastOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         },
     ])
     .unwrap();
@@ -6225,6 +6232,7 @@ fn a_reader_at_qos0(mut owner: Owner) -> (Owner, ConnectionGeneration) {
             filter: bytes(b"t/direct"),
             qos: Qos::AtMostOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         },
     ])
     .unwrap();
@@ -7136,6 +7144,7 @@ fn a_late_commit_marks_no_retired_session() {
             filter: bytes(b"fan/out"),
             qos: Qos::AtLeastOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
         },
     ])
     .unwrap();

@@ -3,7 +3,7 @@
 
 use rusqlite::Connection;
 
-use mqttiumd_store_api::{Accounts, InventoryRows, ReadError};
+use mqttiumd_store_api::{Accounts, InventoryRows, ReadError, identifiers_bytes};
 
 use crate::codec::blob_u64;
 use crate::contents::Contents;
@@ -67,7 +67,8 @@ pub(crate) fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<Content
     let (wills, will_bytes) = wills(conn)?;
     let (retained, retained_bytes) = retained(conn, &contents)?;
     let counted = Accounts {
-        publication_bytes: publication_bytes + replay_places(conn)? - kept.own_bytes,
+        publication_bytes: publication_bytes + identifiers(conn)? + replay_places(conn)?
+            - kept.own_bytes,
         wills,
         will_bytes,
         retained,
@@ -106,6 +107,15 @@ fn publications(conn: &Connection, bound: usize) -> Result<(usize, u64), Fault> 
         usize::try_from(rows).map_err(|_| Fault::Corrupt)?,
         u64::try_from(bytes).map_err(|_| Fault::Corrupt)?,
     ))
+}
+
+/// What the Subscription Identifiers of the copies hold (`identifiers_bytes`).
+fn identifiers(conn: &Connection) -> Result<u64, Fault> {
+    let (copies, bytes) = whole(
+        conn,
+        "SELECT count(sub_ids), coalesce(sum(length(sub_ids)), 0) FROM obligations",
+    )?;
+    Ok(copies * identifiers_bytes(0) + bytes)
 }
 
 /// The bytes of how far the replays have come

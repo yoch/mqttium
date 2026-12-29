@@ -369,6 +369,7 @@ fn granted(
         topic: SharedBytes::copy_from(filter, 256).expect("fits"),
         granted: Some(qos),
         options: SubscriptionOptions::from_bits(options).expect("known"),
+        identifier: None,
     };
     command(Recipe::UpdateSubscriptions(UpdateSubscriptions {
         operation: operation_id(twin.model.epoch, sequence),

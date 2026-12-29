@@ -136,6 +136,7 @@ fn subscribe(owner: &mut Owner, n: u64) {
             target_revision: Revision::new(1),
             max_qos: crate::contract::packet::Qos::AtLeastOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+            identifier: None,
             fully_covered: true,
         })
         .unwrap();

@@ -44,6 +44,7 @@ fn the_rows_of_an_index_that_is_built_stay_in_the_directory_of_its_store() {
             session: world.b,
             qos: Qos::AtLeastOnce,
             options: SubscriptionOptions::DEFAULT,
+            identifier: None,
         };
         let topic = format!("{route:01000}").into_bytes();
         state.routes.insert(topic, vec![target]);

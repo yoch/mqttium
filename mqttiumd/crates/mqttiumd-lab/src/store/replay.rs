@@ -10,13 +10,15 @@ use mqttiumd_contract::replay_page::{
     self, EMPTY_PAGE_NODE_BUDGET, OPENING_NODE_BUDGET, PAGE_NODE_BUDGET, ReplayPage,
 };
 use mqttiumd_contract::retained_trie::Node;
+use mqttiumd_contract::subscription_id::{SubscriptionId, SubscriptionIds};
 
 const FAILED: RejectReason = RejectReason::PreconditionFailed;
 
 type Access<'a> = Option<&'a (dyn AccessCheck + Send + Sync)>;
 
-/// A copy to queue: of which message, and at which QoS.
-type CopyOf = (PublicationId, Qos);
+/// A copy to queue: of which message, at which QoS, and with the identifier of
+/// the subscription that asks for it.
+type CopyOf = (PublicationId, Qos, Option<SubscriptionId>);
 
 fn levels(path: &[u8]) -> Vec<&[u8]> {
     path.split(|byte| *byte == b'/').collect()
@@ -122,9 +124,10 @@ fn costs(state: &DurableState, copies: &[CopyOf]) -> Guard<Accounts> {
         references: References::new(copies.len() as u64),
         ..Accounts::default()
     };
-    for (version, _) in copies {
+    for (version, _, id) in copies {
         let publication = state.publications.get(version).ok_or(FAILED)?;
-        costs.publication_bytes += publication.own_bytes();
+        let ids = id.map(SubscriptionIds::one);
+        costs.publication_bytes += publication.own_bytes() + own_bytes(ids.as_ref());
         let payload = state.payloads.get(&publication.payload).ok_or(FAILED)?;
         if payload.references == u64::from(state.keeps_payload(publication.payload)) {
             costs.payloads += 1;
@@ -145,7 +148,7 @@ fn queue(
     (session, session_revision): (SessionId, Revision),
     order_rev: Revision,
 ) -> Guard<u32> {
-    for (index, (version, qos)) in (0u64..).zip(copies) {
+    for (index, (version, qos, id)) in (0u64..).zip(copies) {
         let sequence = first.sequence().get().checked_add(index).ok_or(FAILED)?;
         let publication = PublicationId::new(
             first.incarnation(),
@@ -172,13 +175,15 @@ fn queue(
             phase: ObligationPhase::Pending,
             order_rev,
         };
+        let ids = id.map(|id| (delivery, SubscriptionIds::one(id)));
+        state.identifiers.extend(ids);
         if state.publications.insert(publication, copy).is_some()
             || state.obligations.insert(delivery, obligation).is_some()
         {
             return Err(FAILED);
         }
     }
-    let above = copies.iter().filter(|(_, qos)| *qos != Qos::AtMostOnce);
+    let above = copies.iter().filter(|(_, qos, _)| *qos != Qos::AtMostOnce);
     u32::try_from(above.count()).map_err(|_| FAILED)
 }
 
@@ -232,6 +237,7 @@ pub(super) fn change(
                 filter: change.topic.clone(),
                 qos,
                 options: change.options,
+                identifier: change.identifier,
                 after_topic: None,
             };
             let key = (session, commit_revision(state), at);
@@ -294,7 +300,8 @@ pub(super) fn page(
             access,
         )? {
             let version = state.publications.get(&value.publication).ok_or(FAILED)?;
-            copies.push((value.publication, version.qos.min(stream.qos)));
+            let qos = version.qos.min(stream.qos);
+            copies.push((value.publication, qos, stream.identifier));
         }
     }
     let exhausted = visited == ahead.len();

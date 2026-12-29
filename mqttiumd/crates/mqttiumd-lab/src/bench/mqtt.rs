@@ -459,6 +459,7 @@ pub mod transport {
                         correlation_data,
                         user_properties: UserProperties::from_pairs(user_properties)
                             .map_err(|_| "User Property beyond bound")?,
+                        subscription_ids: None,
                     };
                     props.check().map_err(|_| "invalid PUBLISH properties")?;
                     if props.is_empty() {
@@ -658,6 +659,7 @@ mod tests {
                 (sb(b"env"), sb(b"arm64")),
             ])
             .unwrap(),
+            subscription_ids: None,
         };
         let bytes = peer::publish_with_properties(
             b"p1/example",

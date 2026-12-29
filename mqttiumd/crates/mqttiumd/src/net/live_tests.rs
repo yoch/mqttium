@@ -299,7 +299,7 @@ fn the_messages_left_in_an_output_that_ends_give_their_memory_back() {
         topic: SharedBytes::copy_from(b"t", 1).unwrap(),
         payload: SharedBytes::copy_from(b"both", 4).unwrap(),
         expiry: None,
-        properties: None,
+        properties: Default::default(),
     }));
     let given = content.given() + content.given();
     assert_eq!(given, whole(4) + whole(0));

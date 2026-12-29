@@ -9,7 +9,7 @@
 use crate::ids::{ConnectionKey, DeliveryId, OperationId};
 use crate::message_expiry::MessageExpiry;
 use crate::packet::{Qos, SharedBytes};
-use crate::properties::PublishProperties;
+use crate::properties::{CopyProperties, PublishProperties};
 use crate::pubsub::{LiveOrigin, Qos0Origin, VolatilePublicationId};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -36,14 +36,14 @@ pub struct LiveMessage {
     pub topic: SharedBytes,
     pub payload: SharedBytes,
     pub expiry: Option<MessageExpiry>,
-    pub properties: Option<Arc<PublishProperties>>,
+    pub properties: CopyProperties,
 }
 
 impl LiveMessage {
     /// What each of its receivers counts.
     #[must_use]
     pub fn part(&self) -> u64 {
-        RECEIVER_BYTES + heading_bytes(&self.topic, self.properties.as_deref())
+        RECEIVER_BYTES + (self.topic.len() + self.properties.most()) as u64
     }
 
     /// Which of its `count` receivers is served first when there is no room
@@ -500,7 +500,7 @@ mod tests {
             topic: SharedBytes::copy_from(b"t", 1).unwrap(),
             payload: SharedBytes::copy_from(&alloc::vec![0; payload], payload).unwrap(),
             expiry: None,
-            properties: None,
+            properties: CopyProperties::default(),
         }
     }
 

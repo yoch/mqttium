@@ -594,6 +594,7 @@ pub(super) fn receiver() -> Owner {
                     filter: bytes(PUMP),
                     qos: Qos::AtMostOnce,
                     options: SubscriptionOptions::DEFAULT,
+                    identifier: None,
                 }])
                 .expect("one"),
             },

@@ -12,6 +12,7 @@ use crate::contract::effects::ReserveRefused;
 use crate::contract::ids::SessionId;
 use crate::contract::live::LiveMessage;
 use crate::contract::packet::{Qos, SharedBytes};
+use crate::contract::properties::CopyProperties;
 use crate::contract::pubsub::{GrantedSubscriptionChange, LiveOrigin};
 
 /// Whether `filter` may match a topic of the broker: one that begins with a
@@ -149,7 +150,7 @@ impl Owner {
             topic: topic.clone(),
             payload: payload.clone(),
             expiry: None,
-            properties: None,
+            properties: CopyProperties::default(),
         };
         (!targets.is_empty()).then_some(LiveQos0Batch { message, targets })
     }

@@ -5,6 +5,7 @@ use mqttiumd_contract::ids::{ExchangeId, InboundPacketId, RequestId};
 use mqttiumd_contract::message_digest::MessageDigest;
 use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::retained::{RetainMask, RetainedQos0};
+use mqttiumd_contract::subscription_id::ReceiverIds;
 use mqttiumd_contract::wide::{WideAdmit, WideRetainedQos0, WideTargets};
 
 pub(super) struct Admission<'a> {
@@ -30,6 +31,8 @@ pub(super) struct Admission<'a> {
     pub costs: Costs,
     /// Each with the RETAIN flag of its copy.
     pub targets: Vec<(Target, bool)>,
+    /// The Subscription Identifiers of the targets, by their place in the list.
+    pub identifiers: Option<&'a ReceiverIds<u32>>,
     pub claims: &'a [InlineClaim],
     pub kept: Kept,
 }
@@ -46,6 +49,7 @@ impl Admission<'_> {
         let value = self.payload.length.get() > 0;
         Self {
             targets: Vec::new(),
+            identifiers: None,
             costs: Costs {
                 references: References::new(u64::from(value)),
                 ..self.costs
@@ -82,6 +86,10 @@ pub(super) fn packed(publication: PublicationId, targets: &WideTargets) -> Vec<(
 /// intent says the rest.
 pub(super) fn admission(recipe: &Recipe) -> Option<Admission<'_>> {
     Some(match recipe {
+        Recipe::WithIdentifiers(value) => Admission {
+            identifiers: Some(&value.identifiers),
+            ..admission(&value.inner)?
+        },
         Recipe::AnnotatedPublication(value) => Admission {
             properties: Some(&value.properties),
             ..admission(&value.inner)?
@@ -139,6 +147,7 @@ fn qos12<'a>(value: &'a AdmitPublication, retained: Option<&RetainMask>) -> Admi
         payload: value.payload,
         costs: value.costs,
         targets: listed(value.targets.as_slice(), retained),
+        identifiers: None,
         claims: &[],
         kept: Kept::Whole,
     }
@@ -164,6 +173,7 @@ fn qos0(value: &RetainedQos0) -> Admission<'_> {
         payload: value.payload,
         costs: value.costs,
         targets: listed(value.targets.as_slice(), Some(&value.retain_targets)),
+        identifiers: None,
         claims: &[],
         kept: Kept::Whole,
     }
@@ -189,6 +199,7 @@ fn wide(value: &WideAdmit) -> Admission<'_> {
         payload: value.message.payload,
         costs: value.message.costs,
         targets: packed(value.publication, &value.message.targets),
+        identifiers: None,
         claims: &[],
         kept: Kept::Whole,
     }
@@ -214,6 +225,7 @@ fn wide_qos0(value: &WideRetainedQos0) -> Admission<'_> {
         payload: value.message.payload,
         costs: value.message.costs,
         targets: packed(value.publication, &value.message.targets),
+        identifiers: None,
         claims: &[],
         kept: Kept::Whole,
     }

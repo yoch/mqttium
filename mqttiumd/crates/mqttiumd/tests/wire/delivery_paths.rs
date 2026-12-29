@@ -160,7 +160,7 @@ fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
     assert_eq!(details("message_expiry_clock")["batch"], 4);
     let policy = details("receipt_policy");
     assert_eq!(policy["receipt_collection_rows"], 512);
-    assert_eq!(policy["receipt_collection_bytes"], 24 * 1024 * 1024);
+    assert_eq!(policy["receipt_collection_bytes"], 32 * 1024 * 1024);
     assert_eq!(policy["receipt_collection_field_bytes"], 2 * 1024 * 1024);
 }
 

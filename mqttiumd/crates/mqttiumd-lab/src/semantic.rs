@@ -1671,6 +1671,7 @@ pub fn representative_fact(kind: &str, topic_hex: &str) -> Option<RecoveredFact>
                 target_revision: Revision::new(0),
                 max_qos: Qos::AtMostOnce,
                 options: mqttiumd_contract::pubsub::SubscriptionOptions::DEFAULT,
+                identifier: None,
             }
         }
         "Session" => RecoveredFact::Session {

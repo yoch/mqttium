@@ -13,6 +13,7 @@
 //! the recipe of kind 26, 27 or 28, from its kind to its costs
 //! target_count:u32
 //! the SHA-256 of "mqttiumd-wide-targets-v1\0" kind:u8 target_count:u32 targets
+//!   with wrappers & 4, of kind 31: and the identifiers of the targets
 //! ```
 
 use alloc::vec::Vec;
@@ -33,6 +34,7 @@ const MAGIC: &[u8; 4] = b"MQDD";
 const FORMAT: u16 = 1;
 const ANNOTATED: u8 = 1;
 const EXPIRING: u8 = 2;
+const IDENTIFIED: u8 = 4;
 const DIGEST_DOMAIN: &[u8] = b"mqttiumd-wide-targets-v1\0";
 
 /// A receipt read back: what it says of the identities its command used.
@@ -70,7 +72,12 @@ impl Recipe {
         out.extend_from_slice(&FORMAT.to_be_bytes());
         let annotated = if properties.is_some() { ANNOTATED } else { 0 };
         let expiring = if expiry.is_some() { EXPIRING } else { 0 };
-        out.push(annotated | expiring);
+        let mut identifiers = Vec::new();
+        let identified = self.identifiers().map_or(0, |ids| {
+            ids.encode(&mut identifiers);
+            IDENTIFIED
+        });
+        out.push(annotated | expiring | identified);
         if let Some(properties) = properties {
             crate::message_expiry::encode_nested(&mut out, |out| properties.encode_canonical(out))?;
         }
@@ -81,7 +88,13 @@ impl Recipe {
         wide.encode_head(&mut out);
         let targets = &wide.message().targets;
         let count = (targets.len() as u32).to_be_bytes();
-        let digest = sha256(&[DIGEST_DOMAIN, &[out[kind]], &count, targets.as_bytes()]);
+        let digest = sha256(&[
+            DIGEST_DOMAIN,
+            &[out[kind]],
+            &count,
+            targets.as_bytes(),
+            &identifiers,
+        ]);
         out.extend_from_slice(&count);
         out.extend_from_slice(&digest);
         Ok(Some(out))
@@ -122,7 +135,7 @@ impl WideReceipt {
             return Err(RecipeError::UnknownFormat(format));
         }
         let wrappers = r.u8()?;
-        if wrappers & !(ANNOTATED | EXPIRING) != 0 {
+        if wrappers & !(ANNOTATED | EXPIRING | IDENTIFIED) != 0 {
             return Err(RecipeError::InvalidField("wide_receipt_wrappers"));
         }
         if wrappers & ANNOTATED != 0 {
@@ -169,7 +182,7 @@ impl WideReceipt {
                 let _route_revision = r.u64()?;
                 (publication, WideSource::RetainedQos0, true, 0)
             }
-            KIND_WIDE_WILL if wrappers == 0 => {
+            KIND_WIDE_WILL if wrappers & !IDENTIFIED == 0 => {
                 let source = WideSource::Will(r.operation()?);
                 let publication = id(&mut r)?;
                 let _route_revision = r.u64()?;

@@ -12,6 +12,7 @@ use mqttiumd_contract::pubsub::{
 use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
 use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
 use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
+use mqttiumd_contract::subscription_id::SubscriptionId;
 use mqttiumd_contract::will::WillSpec;
 use mqttiumd_lab::store::conformance::{
     TOPIC, World, altered, fixture_limits, operation_id, publication_id,
@@ -141,6 +142,7 @@ fn subscribed_to_retained() -> (World<MemoryStore>, Revision) {
         topic: SharedBytes::copy_from(TOPIC, 256).expect("a topic"),
         granted: Some(Qos::AtMostOnce),
         options: SubscriptionOptions::DEFAULT,
+        identifier: SubscriptionId::new(200),
     };
     let subscribe = command(Recipe::UpdateSubscriptions(UpdateSubscriptions {
         operation: operation_id(world.epoch, 2),

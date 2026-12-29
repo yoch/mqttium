@@ -325,6 +325,7 @@ fn route_fact(topic: &[u8], target: u64) -> RecoveredFact {
         target: SessionId::new(target),
         target_revision: Revision::new(target + 10),
         max_qos: Qos::AtLeastOnce,
+        identifier: None,
     }
 }
 
@@ -666,6 +667,7 @@ impl World {
             | Recipe::ClaimedPublication(_)
             | Recipe::MultiClaimedPublication(_)
             | Recipe::WithClaims(_)
+            | Recipe::WithIdentifiers(_)
             | Recipe::AnnotatedPublication(_) => {
                 assert!(command.payload.is_some());
                 let admit = command.recipe.get().admission().expect("an admission");
@@ -5284,6 +5286,7 @@ fn subscribe(connection: u64, packet: u16, topic: &[u8]) -> Input {
                 options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
                 filter: bytes(topic),
                 qos: Qos::AtLeastOnce,
+                identifier: None,
             }])
             .unwrap(),
         },
@@ -5609,6 +5612,7 @@ fn product_qos0_subscription_grants_zero_after_known_commit() {
                 options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
                 filter: bytes(b"fresh"),
                 qos: Qos::AtMostOnce,
+                identifier: None,
             },
         ])
         .unwrap();
@@ -7807,6 +7811,7 @@ fn product_qos0_filter_replacement_preserves_the_qos_of_existing_work() {
                     options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
                     filter: bytes(b"fresh"),
                     qos: new,
+                    identifier: None,
                 },
             ])
             .unwrap();
@@ -8157,11 +8162,13 @@ fn product_pubsub_filter_replacement_and_removal_preserve_preexisting_work() {
                 options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
                 filter: bytes(b"fresh"),
                 qos,
+                identifier: None,
             },
             crate::contract::pubsub::SubscriptionFilter {
                 options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
                 filter: bytes(b"fresh"),
                 qos,
+                identifier: None,
             },
         ])
         .unwrap();

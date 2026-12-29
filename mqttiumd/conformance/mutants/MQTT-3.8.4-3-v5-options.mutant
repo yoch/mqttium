@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -6435,7 +6435,9 @@
-                             options: change.options,
+@@ -6464,7 +6464,9 @@ impl Owner {
+                             identifier: change.identifier,
                          });
                          match (held, granted) {
 -                            (Some(index), Some(route)) => self.replace_route(index, route),
@@ -15,17 +15,18 @@ diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates
 diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 --- a/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-volatile/src/lib.rs
-@@ -2408,11 +2408,13 @@
+@@ -2247,12 +2247,14 @@ impl VolatileStore {
                      }
                      delta_total += 1;
                  }
 -                entry.held = Some(RouteTarget {
 +                // MUTANT MQTT-3.8.4-3 (with the core): an identical filter keeps
-+                // the existing subscription's QoS and options.
++                // the existing subscription's QoS, options and identifier.
 +                entry.held = entry.held.or(Some(RouteTarget {
                      session,
                      qos,
                      options: *options,
+                     identifier: *identifier,
 -                });
 +                }));
              } else if entry.held.take().is_some() {

@@ -640,6 +640,7 @@ fn subscribed(owner: &mut Owner, takes: bool) {
                 filter,
                 qos: Qos::AtLeastOnce,
                 options: SubscriptionOptions::default(),
+                identifier: None,
             }])
             .unwrap(),
             denied: 0,

@@ -26,6 +26,7 @@ fn change(
         topic: filter,
         granted,
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
     };
     let update = Recipe::UpdateSubscriptions(UpdateSubscriptions {
         operation: operation_id(world.epoch, sequence),

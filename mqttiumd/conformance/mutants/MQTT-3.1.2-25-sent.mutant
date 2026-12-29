@@ -1,22 +1,20 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
-index f1fe860bc2d4577b3dc21e558bc2c393158a8d7e..09c62d1352d5eb80d494cef12328cca9afd9a340 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
-@@ -513,7 +513,8 @@ impl Owner {
+@@ -509,7 +509,8 @@ impl Owner {
              let Some((generation, line)) = row.connection.and_then(line) else {
                  return false;
              };
--            if size > line.maximum_packet_size {
+-            if size(session).is_none_or(|size| size > line.maximum_packet_size) {
 +            // MUTANT MQTT-3.1.2-25 (sent): the same for a message in memory.
-+            if size > line.maximum_packet_size && size == 0 {
++            if size(session).is_none() {
                  let reason = DeliveryDiscardReason::PacketTooLarge;
                  lose(draft, session, LineLoss::Discarded(reason));
              } else if line.is_full() {
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 5758ff2b3..1a23166c3 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -4058,7 +4058,8 @@ impl Owner {
+@@ -4340,7 +4340,8 @@ impl Owner {
                  .map_or(0, crate::contract::properties::PublishProperties::wire_len),
          )
          .ok_or(IMPOSSIBLE)?;
@@ -27,10 +25,9 @@ index 5758ff2b3..1a23166c3 100644
          }
          // Without the report, the content goes with the acknowledgement. The
 diff --git a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
-index 055ddff39..180eb6a51 100644
 --- a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
 +++ b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
-@@ -354,7 +354,8 @@ impl EffectSink for Sink<'_, '_> {
+@@ -350,7 +350,8 @@ impl EffectSink for Sink<'_, '_> {
                          expiry_val.map(|value| value.interval),
                          properties.as_deref(),
                      ) {
@@ -40,7 +37,7 @@ index 055ddff39..180eb6a51 100644
                              let write_expiry = expiry_val.map(|expiry| {
                                  Box::new(net::WriteExpiry {
                                      expiry,
-@@ -1125,7 +1126,8 @@ impl EffectSink for Sink<'_, '_> {
+@@ -1132,7 +1133,8 @@ impl EffectSink for Sink<'_, '_> {
                      expiry_val.map(|value| value.interval),
                      properties.as_deref(),
                  ) {

@@ -2,10 +2,12 @@
 use super::routing::Selected;
 use super::{IMPOSSIBLE, Owner, Stop};
 use crate::contract::capacity::{AllocationFailed, CapacityNeed, Resource, WakeCondition};
-use crate::contract::command::{DeliveryCause, RecipeError, Target};
-use crate::contract::ids::{ConnectionGeneration, DeliveryId, PublicationId};
+use crate::contract::command::{DeliveryCause, Recipe, RecipeError, Target, WithIdentifiers};
+use crate::contract::ids::{ConnectionGeneration, DeliveryId, PublicationId, SessionId};
 use crate::contract::retained::RetainMask;
+use crate::contract::subscription_id::ReceiverIds;
 use crate::contract::wide::{MIN_WIDE_TARGETS, WideTarget, WideTargets};
+use alloc::boxed::Box;
 
 /// The copies of `publication` for `selected`, one by one: at most
 /// `MIN_WIDE_TARGETS - 1`, see [`packed`].
@@ -53,6 +55,33 @@ pub(super) fn packed<'a>(
         Err(RecipeError::AllocationFailed) => Err(Stop::from(AllocationFailed)),
         Err(_) => Err(IMPOSSIBLE),
     }
+}
+
+/// `recipe`, with the identifiers `ids` of its receivers, if any of them has one.
+/// `selected` are those receivers, in the order of the recipe, which is that of
+/// their sessions; `ids` may have others too.
+pub(super) fn with_identifiers<'a>(
+    recipe: Recipe,
+    selected: impl Iterator<Item = &'a Selected>,
+    ids: Option<&ReceiverIds<SessionId>>,
+) -> Result<Recipe, Stop> {
+    let Some(ids) = ids else {
+        return Ok(recipe);
+    };
+    let mut places = selected.map(|to| to.session).zip(0_u32..).peekable();
+    let identifiers = ids.renamed(|session| {
+        while places.next_if(|(to, _)| *to < session).is_some() {}
+        places
+            .next_if(|(to, _)| *to == session)
+            .map(|(_, place)| place)
+    });
+    Ok(match identifiers.map_err(|_| IMPOSSIBLE)? {
+        Some(identifiers) => Recipe::WithIdentifiers(WithIdentifiers {
+            inner: Box::new(recipe),
+            identifiers,
+        }),
+        None => recipe,
+    })
 }
 
 /// Wide commands of messages in flight at most. Each is a long commit of its

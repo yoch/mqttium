@@ -150,6 +150,7 @@ impl FaultAction {
 pub enum WorkKind {
     AnnotatedPublication,
     WithClaims,
+    WithIdentifiers,
     WillPublication,
     ExpiringPublication,
     ExpireDelivery,
@@ -178,6 +179,7 @@ impl WorkKind {
         match self {
             Self::AnnotatedPublication => "AnnotatedPublication",
             Self::WithClaims => "WithClaims",
+            Self::WithIdentifiers => "WithIdentifiers",
             Self::WillPublication => "WillPublication",
             Self::ExpiringPublication => "ExpiringPublication",
             Self::ExpireDelivery => "ExpireDelivery",
@@ -560,6 +562,15 @@ fn describe(work: &Work) -> (WorkKind, Option<OperationId>, Source) {
             ),
             Recipe::WithClaims(_) => (
                 WorkKind::WithClaims,
+                Some(command.recipe.operation()),
+                command
+                    .recipe
+                    .get()
+                    .admission()
+                    .map(|a| (a.source.session, a.source.packet_id)),
+            ),
+            Recipe::WithIdentifiers(_) => (
+                WorkKind::WithIdentifiers,
                 Some(command.recipe.operation()),
                 command
                     .recipe

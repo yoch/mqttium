@@ -89,6 +89,7 @@ pub(super) fn step_subscribe(
         filter: SharedBytes::copy_from(filter, filter.len()).unwrap(),
         qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
         options: SubscriptionOptions::DEFAULT,
+        identifier: None,
     };
     let input = Input::Packet {
         connection: subscriber,

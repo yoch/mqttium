@@ -22,6 +22,7 @@ use mqttiumd_contract::ids::{
     SessionId,
 };
 use mqttiumd_contract::receipts::ReceiptClosure;
+use mqttiumd_contract::subscription_id::{SubscriptionId, SubscriptionIds};
 use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::progress::{advance, watched};
 use mqttiumd_store_api::{
@@ -82,7 +83,11 @@ pub trait StateRows {
     fn kept(&self, write: impl FnMut(Revision, &KeptRecord) -> Written) -> Written;
     /// The contents, each with its number.
     fn payloads(&self, write: impl FnMut(u64, PayloadId, &PayloadRecord) -> Written) -> Written;
-    fn obligations(&self, write: impl FnMut(DeliveryId, &ObligationRecord) -> Written) -> Written;
+    /// The copies, each with its Subscription Identifiers if it has some.
+    fn obligations(
+        &self,
+        write: impl FnMut(DeliveryId, &ObligationRecord, Option<&SubscriptionIds>) -> Written,
+    ) -> Written;
     fn replay_streams(
         &self,
         write: impl FnMut(SessionId, Revision, u8, &ReplayStreamRecord) -> Written,
@@ -168,9 +173,10 @@ impl StateRows for DurableState {
 
     fn obligations(
         &self,
-        mut write: impl FnMut(DeliveryId, &ObligationRecord) -> Written,
+        mut write: impl FnMut(DeliveryId, &ObligationRecord, Option<&SubscriptionIds>) -> Written,
     ) -> Written {
-        (self.obligations.iter()).try_for_each(|(id, row)| write(*id, row))
+        (self.obligations.iter())
+            .try_for_each(|(id, row)| write(*id, row, self.identifiers.get(id)))
     }
 
     fn replay_streams(
@@ -550,8 +556,8 @@ pub(crate) fn insert_rows(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO routes (topic, position, session, qos, options)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO routes (topic, position, session, qos, options, sub_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         state.routes(|topic, position, target| {
             stmt.execute(params![
@@ -560,6 +566,7 @@ pub(crate) fn insert_rows(
                 target.session.to_be_bytes().as_slice(),
                 qos_code(target.qos),
                 i64::from(target.options.bits()),
+                target.identifier.map(SubscriptionId::get),
             ])?;
             parts.written(tx, topic.len())
         })?;
@@ -689,10 +696,10 @@ pub(crate) fn insert_rows(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, retain, phase, order_rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, retain, phase, order_rev, sub_ids)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
-        state.obligations(|delivery, row| {
+        state.obligations(|delivery, row, ids| {
             stmt.execute(params![
                 delivery.publication.to_be_bytes().as_slice(),
                 i64::from(delivery.index),
@@ -703,6 +710,7 @@ pub(crate) fn insert_rows(
                 i64::from(row.retain),
                 obligation_phase_code(row.phase),
                 row.order_rev.to_be_bytes().as_slice(),
+                ids.map(SubscriptionIds::as_block),
             ])?;
             Ok(())
         })?;
@@ -710,9 +718,9 @@ pub(crate) fn insert_rows(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO replay_streams (session, cutoff_rev, change, qos, options, filter,
-                 after_topic)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO replay_streams (session, cutoff_rev, change, qos, options, sub_id,
+                 filter, after_topic)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         state.replay_streams(|session, cutoff, change, row| {
             stmt.execute(params![
@@ -721,6 +729,7 @@ pub(crate) fn insert_rows(
                 i64::from(change),
                 qos_code(row.qos),
                 i64::from(row.options.bits()),
+                row.identifier.map(SubscriptionId::get),
                 row.filter.as_slice(),
                 row.after_topic.as_deref(),
             ])?;

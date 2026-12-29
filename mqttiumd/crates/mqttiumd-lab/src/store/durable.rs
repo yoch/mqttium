@@ -43,6 +43,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::pubsub::{
     DeliveryClaim, GrantedSubscriptionChange, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor,
     WorkItem,
@@ -56,6 +57,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
+use mqttiumd_contract::subscription_id::SubscriptionIds;
 use mqttiumd_contract::will::{WillIntent, WillState};
 
 pub use mqttiumd_store_api::*;
@@ -123,6 +125,7 @@ impl MemoryStore {
                 publications: BTreeMap::new(),
                 payloads: BTreeMap::new(),
                 obligations: BTreeMap::new(),
+                identifiers: BTreeMap::new(),
                 inbound: BTreeMap::new(),
                 outbound: BTreeMap::new(),
             },
@@ -303,6 +306,7 @@ impl FactRef<'_> {
                     target_revision: session.revision,
                     max_qos: target.qos,
                     options: target.options,
+                    identifier: target.identifier,
                 }
             }
             Self::Session(session, record) => {
@@ -660,6 +664,11 @@ fn check_snapshot(state: &DurableState, budget: ReadBudget) -> Result<(), ReadEr
     Ok(())
 }
 
+/// What the Subscription Identifiers of a copy hold beside it.
+fn own_bytes(ids: Option<&SubscriptionIds>) -> u64 {
+    ids.map_or(0, |ids| identifiers_bytes(ids.as_block().len()))
+}
+
 /// The steps of the deterministic store on its staged copy. A trait of
 /// this module because `DurableState` is a type of `mqttiumd-store-api`.
 trait Staging {
@@ -915,7 +924,7 @@ impl Staging for DurableState {
         {
             return Err(failed);
         }
-        let own_bytes = publication_bytes(
+        let mut own_bytes = publication_bytes(
             admit.topic.as_slice(),
             admit.properties.map(std::sync::Arc::as_ref),
         );
@@ -977,7 +986,7 @@ impl Staging for DurableState {
                 },
             );
         }
-        for (target, retain) in &targets {
+        for (place, (target, retain)) in (0..).zip(&targets) {
             self.active_session(target.session, target.session_revision)?;
             if expired {
                 continue;
@@ -997,6 +1006,10 @@ impl Staging for DurableState {
                 .is_some()
             {
                 return Err(failed);
+            }
+            if let Some(ids) = admit.identifiers.and_then(|ids| ids.of(place)) {
+                own_bytes += self::own_bytes(Some(&ids));
+                self.identifiers.insert(target.delivery, ids);
             }
         }
         let mut claimed_count = 0u64;
@@ -1089,11 +1102,13 @@ impl Staging for DurableState {
     }
 
     fn stage_subscriptions(&mut self, command: &ChangeSubscriptions) -> Guard<CommitFacts> {
-        let changes: Vec<_> = (command.changes.as_slice().iter())
-            .map(|c| GrantedSubscriptionChange {
-                topic: c.topic.clone(),
-                granted: c.subscribe.then_some(Qos::AtLeastOnce),
+        let changes = command.changes.as_slice().iter();
+        let changes: Vec<_> = changes
+            .map(|change| GrantedSubscriptionChange {
+                topic: change.topic.clone(),
+                granted: change.subscribe.then_some(Qos::AtLeastOnce),
                 options: SubscriptionOptions::DEFAULT,
+                identifier: None,
             })
             .collect();
         self.stage_route_updates(
@@ -1127,16 +1142,17 @@ impl Staging for DurableState {
         let opened = replay_memory::opened(self, session, changes)?;
         let before = subscriptions(self, session);
         for (at, change) in (0u8..).zip(changes) {
-            let GrantedSubscriptionChange {
-                topic,
+            let &GrantedSubscriptionChange {
+                ref topic,
                 granted,
                 options,
+                identifier,
             } = change;
-            let (granted, options) = (*granted, *options);
             if (granted.is_some() && topic.len() > self.limits.max_topic_bytes)
                 || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
                 || SubscriptionOptions::from_bits(options.bits()) != Some(options)
-                || (granted.is_none() && options != SubscriptionOptions::DEFAULT)
+                || (granted.is_none()
+                    && (options != SubscriptionOptions::DEFAULT || identifier.is_some()))
             {
                 return Err(failed);
             }
@@ -1145,6 +1161,7 @@ impl Staging for DurableState {
                 if let Some(target) = targets.iter_mut().find(|target| target.session == session) {
                     target.qos = qos;
                     target.options = options;
+                    target.identifier = identifier;
                 } else {
                     if targets.len() >= self.limits.max_route_targets {
                         return Err(RejectReason::CapacityExceeded(Resource::References));
@@ -1153,6 +1170,7 @@ impl Staging for DurableState {
                         session,
                         qos,
                         options,
+                        identifier,
                     });
                 }
             } else {
@@ -1381,6 +1399,7 @@ impl Staging for DurableState {
     fn end_obligation(&mut self, delivery: DeliveryId) -> Result<(), AdminRefused> {
         let broken = AdminRefused::Inconsistent;
         self.obligations.remove(&delivery).ok_or(broken)?;
+        self.accounts.publication_bytes -= own_bytes(self.identifiers.remove(&delivery).as_ref());
         if self.outbound.remove(&delivery).is_some() {
             self.accounts.exchange_slots = self
                 .accounts
@@ -1481,6 +1500,7 @@ impl Staging for DurableState {
                     session,
                     qos,
                     options: SubscriptionOptions::DEFAULT,
+                    identifier: None,
                 });
                 self.route_revision = self
                     .route_revision
@@ -2429,7 +2449,8 @@ impl DurableStore for MemoryStore {
             | Recipe::WideRetainedQos0(_)
             | Recipe::WillPublication(_)
             | Recipe::WideWill(_)
-            | Recipe::WithClaims(_) => {
+            | Recipe::WithClaims(_)
+            | Recipe::WithIdentifiers(_) => {
                 match (admission(recipe), will_memory::Message::of(recipe)) {
                     (Some(admit), _) => {
                         let payload = command.payload.as_ref();
@@ -2659,6 +2680,8 @@ impl DurableStore for MemoryStore {
             {
                 return Err(ReadError::LimitExceeded);
             }
+            let ids = state.identifiers.get(delivery);
+            let properties = properties + ids.map_or(0, |ids| ids.as_block().len());
             let (topic, payload_len) = (publication.topic.len(), payload.bytes.len());
             match mqttiumd_store_api::work_row(bytes, taken, topic, payload_len, properties) {
                 Ok(total) => taken = total,
@@ -2680,7 +2703,10 @@ impl DurableStore for MemoryStore {
                     cause: record.cause,
                     retain: record.retain,
                     expiry: publication.expiry,
-                    properties: publication.properties.clone(),
+                    properties: PublishProperties::of_copy(
+                        publication.properties.clone(),
+                        ids.cloned(),
+                    ),
                     topic: SharedBytes::copy_from(&publication.topic, STORED_TOPIC_BYTES)
                         .map_err(|_| ReadError::LimitExceeded)?,
                     payload: payload.bytes.clone(),

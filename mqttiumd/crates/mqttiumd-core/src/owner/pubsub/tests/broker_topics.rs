@@ -98,6 +98,7 @@ fn a_value_goes_to_the_connected_readers_of_its_topic() {
             filter: bytes(VERSION),
             qos: Qos::AtLeastOnce,
             options,
+            identifier: None,
         };
         let packet = InboundPacket::Subscribe {
             packet_id: InboundPacketId::new(1).unwrap(),

@@ -207,6 +207,7 @@ fn the_rest_of_a_page_that_waits_goes_on_where_it_was() {
                     filter: bytes(PUMP),
                     qos: Qos::AtMostOnce,
                     options: SubscriptionOptions::DEFAULT,
+                    identifier: None,
                 }])
                 .expect("one"),
             },

@@ -22,6 +22,7 @@ pub mod conformance;
 pub mod durable;
 pub mod evidence;
 pub mod fixture;
+pub mod identifiers_conformance;
 pub mod limits_conformance;
 pub mod ownership_conformance;
 pub mod replay_conformance;

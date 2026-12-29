@@ -2806,7 +2806,7 @@ pub(super) fn run_inner_with(
                 "wildcard_subscriptions": true,
                 "no_local": true,
                 "shared_subscriptions": false,
-                "subscription_identifiers": false,
+                "subscription_identifiers": true,
                 "sqlite_schema": sqlite_schema,
                 "retained_available": true,
                 "retained_topics": capacities.retained_messages,

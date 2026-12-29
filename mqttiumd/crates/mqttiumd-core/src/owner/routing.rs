@@ -4,6 +4,7 @@ use super::filter_tree::FilterTree;
 use super::*;
 use crate::filter_hash::FilterHash;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// The receivers of one message unless the configuration says more. Every grant
@@ -52,6 +53,9 @@ pub(super) struct Selection {
     inline: [Option<Selected>; INLINE_TARGETS],
     wide: Option<Vec<Selected>>,
     count: usize,
+    /// The Subscription Identifiers of the receivers: also of those that
+    /// `retain` left out.
+    identifiers: Option<ReceiverIds<SessionId>>,
 }
 impl Selection {
     pub(super) const fn empty() -> Self {
@@ -59,10 +63,21 @@ impl Selection {
             inline: [None; INLINE_TARGETS],
             wide: None,
             count: 0,
+            identifiers: None,
         }
     }
     pub(super) fn len(&self) -> usize {
         self.count
+    }
+    pub(super) fn identifiers(&self) -> Option<&ReceiverIds<SessionId>> {
+        self.identifiers.as_ref()
+    }
+    /// The properties of the copies of a message that has those of `message`.
+    pub(super) fn copies(&self, message: Option<Arc<PublishProperties>>) -> CopyProperties {
+        CopyProperties {
+            message,
+            identifiers: self.identifiers.clone(),
+        }
     }
     pub(super) fn iter(&self) -> SelectionIter<'_> {
         match &self.wide {
@@ -273,7 +288,7 @@ pub(super) struct RouteIndex {
 }
 
 /// Whether a filter has a wildcard: it is indexed by its levels.
-fn has_wildcard(filter: &[u8]) -> bool {
+pub(super) fn has_wildcard(filter: &[u8]) -> bool {
     filter.contains(&b'+') || filter.contains(&b'#')
 }
 
@@ -418,6 +433,7 @@ impl RouteIndex {
         let limit = usize::try_from(maximum).unwrap_or(usize::MAX);
         let mut wide_positions: Option<BTreeMap<SessionId, usize>> = None;
         let mut read_rights = ReadRights::default();
+        let mut identifiers = Vec::new();
         let mut refusal: Option<Refusal> = None;
 
         let mut apply_bucket = |indices: &[usize]| {
@@ -453,6 +469,9 @@ impl RouteIndex {
                     })
                 {
                     continue;
+                }
+                if let Some(id) = route.identifier {
+                    identifiers.push((route.target, id));
                 }
                 let effective = route.max_qos.min(qos);
                 let existing = if let Some(positions) = &wide_positions {
@@ -534,6 +553,8 @@ impl RouteIndex {
         if let Some(err) = refusal {
             return Err(err);
         }
+        // No session has more than a copy takes (`identified`).
+        selected.identifiers = ReceiverIds::new(identifiers).map_err(|_| Refusal::Revision)?;
         selected.sort_canonical();
         Ok(())
     }
@@ -570,6 +591,7 @@ mod reference {
     ) -> Result<Selection, Refusal> {
         let mut selected = Selection::empty();
         let mut wide_positions: Option<BTreeMap<SessionId, usize>> = None;
+        let mut identifiers = Vec::new();
         let limit = usize::try_from(maximum).unwrap_or(usize::MAX);
         for route in routes {
             if !crate::contract::topic::matches(route.topic.as_slice(), topic) {
@@ -583,6 +605,9 @@ mod reference {
             };
             if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
                 continue;
+            }
+            if let Some(id) = route.identifier {
+                identifiers.push((route.target, id));
             }
             let effective = route.max_qos.min(qos);
             let existing = if let Some(positions) = &wide_positions {
@@ -627,6 +652,7 @@ mod reference {
                 }
             }
         }
+        selected.identifiers = ReceiverIds::new(identifiers).map_err(|_| Refusal::Revision)?;
         selected.sort_canonical();
         Ok(selected)
     }
@@ -839,13 +865,23 @@ impl Owner {
 
     /// How `session` subscribes to `topic` now: `None`, no filter it holds
     /// matches it; otherwise whether one of them asks for RETAIN as published.
-    pub(super) fn subscribed(&self, session: SessionId, topic: &[u8]) -> Option<bool> {
+    /// `ids` gets the identifiers of those that match.
+    pub(super) fn subscribed(
+        &self,
+        session: SessionId,
+        topic: &[u8],
+        ids: &mut Vec<(SessionId, SubscriptionId)>,
+    ) -> Option<bool> {
         let least = (session, SharedBytes::copy_from(&[], 0).expect("empty"));
         self.route_by_key
             .range(&least..)
             .take_while(|((target, _), _)| *target == session)
             .filter(|((_, filter), _)| crate::contract::topic::matches(filter.as_slice(), topic))
-            .map(|(_, &index)| self.routes.as_slice()[index].options.retain_as_published())
+            .map(|(_, &index)| {
+                let route = &self.routes.as_slice()[index];
+                ids.extend(route.identifier.map(|id| (session, id)));
+                route.options.retain_as_published()
+            })
             .reduce(|one, other| one || other)
     }
 
@@ -864,6 +900,7 @@ impl Owner {
         }
         let key = (routes[index].target, routes[index].topic.clone());
         self.route_by_key.insert(key, index);
+        self.identified_route(index, false);
         Ok(())
     }
 
@@ -871,6 +908,7 @@ impl Owner {
     /// the indexes name it already.
     pub(super) fn replace_route(&mut self, index: usize, route: Route) {
         let fully_covered = self.route_covered(&route);
+        let identified = self.is_identified(index);
         let held = &mut self.routes.as_mut_slice()[index];
         self.route_index.uncovered += usize::from(held.fully_covered);
         self.route_index.uncovered -= usize::from(fully_covered);
@@ -880,12 +918,17 @@ impl Owner {
             fully_covered,
             ..route
         };
+        self.identified_route(index, identified);
     }
 
     /// Removes the route at `index`. The last one takes its place: nothing
     /// reads an order in the table, a selection sorts its receivers.
     pub(super) fn remove_route(&mut self, index: usize) {
         self.work.note(crate::work::Work::RouteInspected, 1);
+        if self.is_identified(index) {
+            let route = &self.routes.as_slice()[index];
+            self.identified.left(route.target, &route.topic);
+        }
         self.route_index.swap_remove(self.routes.as_slice(), index);
         let last = self.routes.len() - 1;
         self.routes.as_mut_slice().swap(index, last);
@@ -1296,6 +1339,7 @@ mod tests {
             target_revision: Revision::new(1),
             max_qos: qos,
             options: SubscriptionOptions::from_bits(if no_local { 4 } else { 0 }).unwrap(),
+            identifier: None,
         }
     }
     fn session(id: u64) -> Session {
@@ -1577,6 +1621,7 @@ mod tests {
                 target_revision: r.target_revision,
                 max_qos: r.max_qos,
                 options: r.options,
+                identifier: r.identifier,
             });
         }
         for id in 1..=session_count {
@@ -1762,6 +1807,7 @@ mod tests {
                     filter: bytes(b"a/#"),
                     qos: *qos,
                     options: *options,
+                    identifier: None,
                 },
             )
             .collect();
@@ -2136,22 +2182,28 @@ mod tests {
             };
             let mut r = route(filter, sid, qos, false);
             r.options = SubscriptionOptions::from_bits(bits).unwrap();
+            r.identifier = SubscriptionId::new(i as u32 % 3);
             routes.push(r);
             // Add overlapping route on same session with different filter/options
             let mut overlap = route(b"a/#", sid, Qos::AtLeastOnce, i % 2 == 0);
             overlap.options =
                 SubscriptionOptions::from_bits(if i % 3 == 0 { 8 } else { 0 }).unwrap();
+            overlap.identifier = SubscriptionId::new(i as u32 % 4);
             routes.push(overlap);
         }
         let mut index = RouteIndex::default();
         index.rebuild(&routes);
+        let listed = |selected: Selection| {
+            let targets: Vec<_> = selected.iter().copied().collect();
+            (targets, selected.identifiers)
+        };
         for &topic in topics {
             for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
                 for source in [SessionId::new(1), SessionId::new(2), SessionId::new(19)] {
                     for limit in [1u32, 4, 8, 16, 64] {
                         let expected =
                             super::reference::select(&routes, &sessions, source, topic, qos, limit)
-                                .map(|sel| sel.iter().copied().collect::<Vec<_>>());
+                                .map(listed);
                         let actual = index
                             .select(
                                 &routes,
@@ -2162,7 +2214,7 @@ mod tests {
                                 qos,
                                 limit,
                             )
-                            .map(|sel| sel.iter().copied().collect::<Vec<_>>());
+                            .map(listed);
                         assert_eq!(
                             actual,
                             expected,

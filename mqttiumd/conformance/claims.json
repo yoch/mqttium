@@ -9363,6 +9363,42 @@
       },
       "mutant_does": "A Topic Alias equal to the announced maximum is refused as if it were above it",
       "excludes": "Excludes refusing, or resolving to another topic, any alias from 1 to the maximum announced, 10 and 300, at QoS 0, 1 and 2."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+        "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match",
+        "package": "mqttiumd",
+        "target": "subscription_identifier_wire",
+        "path": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
+      },
+      "assertion": "identifiers-of-the-copy",
+      "mutant": {
+        "runtime": "subscription-identifiers-left-out"
+      },
+      "mutant_does": "An outgoing PUBLISH has none of its Subscription Identifiers",
+      "excludes": "Excludes a copy without the Subscription Identifiers of the subscriptions that match, at QoS 0, 1 and 2, whether the session is stored or ends with its connection."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.4-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_identifier_wire.rs",
+        "test": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match",
+        "package": "mqttiumd",
+        "target": "subscription_identifier_wire",
+        "path": "a_copy_has_the_identifiers_of_all_the_subscriptions_that_match"
+      },
+      "assertion": "identifiers-of-the-copy",
+      "mutant": {
+        "runtime": "first-subscription-identifier-only"
+      },
+      "mutant_does": "An outgoing PUBLISH has the first of its Subscription Identifiers only",
+      "excludes": "Excludes a single copy with some only of the Subscription Identifiers of the subscriptions that match, with another one, or with two equal ones once."
     }
   ]
 }

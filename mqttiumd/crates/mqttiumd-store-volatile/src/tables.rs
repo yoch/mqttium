@@ -944,6 +944,7 @@ mod tests {
                 session: SessionId::new(state >> 32 & 63),
                 qos: [Qos::AtMostOnce, Qos::AtLeastOnce][usize::from(state & 1 << 40 != 0)],
                 options: SubscriptionOptions::DEFAULT,
+                identifier: None,
             };
             let held = list.iter().position(|t| t.session == target.session);
             assert_eq!(targets.get(target.session), held.map(|n| &list[n]));

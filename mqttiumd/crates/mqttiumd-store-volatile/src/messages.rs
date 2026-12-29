@@ -16,8 +16,10 @@ use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::scoped_map::ScopedKey;
+use mqttiumd_contract::subscription_id::SubscriptionIds;
 use mqttiumd_store_api::{
-    ObligationPhase, ObligationRecord, OutboundRecord, PublicationRecord, publication_bytes,
+    ObligationPhase, ObligationRecord, OutboundRecord, PublicationRecord, identifiers_bytes,
+    publication_bytes,
 };
 
 use crate::tables::VSession;
@@ -73,6 +75,9 @@ struct More {
     names: Option<Box<Names>>,
     /// The deliveries after that of index 0, by index.
     deliveries: OrderedMap<u32, Delivery>,
+    /// The Subscription Identifiers of those that have some, by index. Unlike
+    /// the rest, they stay in memory.
+    identifiers: OrderedMap<u32, SubscriptionIds>,
 }
 
 #[derive(Clone, Debug)]
@@ -520,12 +525,36 @@ impl Message {
         }
     }
 
+    /// Its identifiers go with it.
     #[inline]
     pub(crate) fn end_delivery(&mut self, index: u32) -> Option<Delivery> {
+        if let Some(more) = &mut self.more {
+            more.identifiers.remove(&index);
+        }
         match index {
             0 => self.first.take(),
             _ => self.more.as_mut()?.deliveries.remove(&index),
         }
+    }
+
+    /// The Subscription Identifiers of its delivery `index`.
+    #[inline]
+    pub(crate) fn identifiers(&self, index: u32) -> Option<&SubscriptionIds> {
+        self.more.as_ref()?.identifiers.get(&index)
+    }
+
+    pub(crate) fn set_identifiers(&mut self, index: u32, ids: Option<SubscriptionIds>) {
+        if let Some(ids) = ids {
+            let more = self.more.get_or_insert_default();
+            more.identifiers.insert(index, ids);
+        }
+    }
+
+    /// What they hold, which that delivery gives back.
+    #[inline]
+    pub(crate) fn identifiers_bytes(&self, index: u32) -> u64 {
+        let ids = self.identifiers(index);
+        ids.map_or(0, |ids| identifiers_bytes(ids.as_block().len()))
     }
 
     /// The row of `delivery`, which is to `session`.

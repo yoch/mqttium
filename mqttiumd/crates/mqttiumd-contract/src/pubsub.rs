@@ -4,6 +4,7 @@ use crate::ids::{
     ConnectionKey, DeliveryId, EffectId, OperationId, OutboundPacketId, Revision, SessionId,
 };
 use crate::packet::{Qos, SharedBytes, TooLarge};
+use crate::subscription_id::SubscriptionId;
 use alloc::sync::Arc;
 
 pub const MAX_FILTERS: usize = 8;
@@ -47,6 +48,8 @@ pub struct SubscriptionFilter {
     pub filter: SharedBytes,
     pub qos: Qos,
     pub options: SubscriptionOptions,
+    /// That of the packet, which is the same for each of its filters.
+    pub identifier: Option<SubscriptionId>,
 }
 
 /// Ordered packet-specific reason codes, with a fixed bounded representation.
@@ -89,6 +92,7 @@ pub struct GrantedSubscriptionChange {
     pub topic: SharedBytes,
     pub granted: Option<Qos>,
     pub options: SubscriptionOptions,
+    pub identifier: Option<SubscriptionId>,
 }
 /// A publication occurrence in one live connection, with no MQTT identifier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -255,6 +259,7 @@ pub struct WorkItem {
     pub cause: DeliveryCause,
     pub retain: bool,
     pub expiry: Option<crate::message_expiry::MessageExpiry>,
+    /// Those of the message, with the Subscription Identifiers of this copy.
     pub properties: Option<Arc<crate::properties::PublishProperties>>,
     pub topic: SharedBytes,
     pub payload: SharedBytes,

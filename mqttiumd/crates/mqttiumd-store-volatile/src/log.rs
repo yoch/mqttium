@@ -4978,6 +4978,7 @@ mod tests {
             topic: SharedBytes::copy_from(filter, 16).unwrap(),
             granted: Some(Qos::AtLeastOnce),
             options: SubscriptionOptions::DEFAULT,
+            identifier: None,
         };
         of(Recipe::UpdateSubscriptions(UpdateSubscriptions {
             operation: operation_id(world.epoch, seq),

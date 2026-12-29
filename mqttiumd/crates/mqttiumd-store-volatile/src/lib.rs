@@ -73,7 +73,8 @@ use mqttiumd_store_api::{
     MessageExpirySweep, ObligationPhase, OpenReceipts, PublicationRecord, ReadBudget, ReadError,
     RecoveryCursor, RecoveryPage, RecoveryRefused, ReplayStreamRecord, Resolved, RetainedRecord,
     RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
-    UnknownCause, WillPage, WorkPage, client_bytes, exceeds, publication_bytes, will_content,
+    UnknownCause, WillPage, WorkPage, all_identifiers_bytes, client_bytes, exceeds,
+    publication_bytes, will_content,
 };
 
 pub use content::Contents;
@@ -807,7 +808,7 @@ impl VolatileStore {
         })?;
         let mut obligations_by_target: SegmentedMap<SessionId, SessionObligations> =
             SegmentedMap::with_limit(meta.limits.max_sessions);
-        state.obligations(|id, row| {
+        state.obligations(|id, row, ids| {
             let message = messages.get_mut(&id.publication);
             let message = message.ok_or(OpenError::Corrupt)?;
             if message.count() == 0 {
@@ -829,6 +830,7 @@ impl VolatileStore {
                 return Err(OpenError::Corrupt);
             }
             message.add_delivery(id.index, delivery);
+            message.set_identifiers(id.index, ids.cloned());
             obligations_by_target
                 .get_or_insert_default(row.target)
                 .insert(row.place(id));
@@ -1548,6 +1550,7 @@ impl VolatileStore {
     fn end_delivery(&mut self, id: DeliveryId) {
         let message = self.messages.unwritten().get_mut(&id.publication);
         let message = message.expect("preflighted message");
+        self.accounts.publication_bytes -= message.identifiers_bytes(id.index);
         let ended = message.end_delivery(id.index);
         let ended = ended.expect("preflighted delivery");
         let place = WorkCursor {
@@ -1577,6 +1580,7 @@ impl VolatileStore {
         let length = u64::from(held.length);
         let holds = Accounts {
             exchange_slots: ExchangeSlots::new(u64::from(row.packet_id.is_some())),
+            publication_bytes: message.identifiers_bytes(delivery.index),
             ..delivery_holds(length, next_refs == 0)
         };
         self.accounts.released(holds).map(drop).ok_or(broken)
@@ -1628,6 +1632,8 @@ impl VolatileStore {
         // Check aggregate decrements don't underflow.
         let mut ex_sub = markers as u64;
         let mut ref_sub = 0u64;
+        // The replays end.
+        let mut own_sub = self.streams.own_bytes(session);
         // The holders each shared content loses.
         let mut shared_drops: BTreeMap<PayloadId, u64> = BTreeMap::new();
         // The holders each publication loses: exchanges and deliveries.
@@ -1642,6 +1648,7 @@ impl VolatileStore {
                 ex_sub = ex_sub.checked_add(1).ok_or(broken)?;
             }
             ref_sub = ref_sub.checked_add(1).ok_or(broken)?;
+            own_sub += message.identifiers_bytes(delivery.index);
             left.entry(delivery.publication).or_default().1 += 1;
             let id = delivery.publication;
             message.held(id, &self.shared).ok_or(broken)?;
@@ -1660,8 +1667,7 @@ impl VolatileStore {
                 contents.push(content.length);
             }
         }
-        // So do the messages. The replays end.
-        let mut own_sub = self.streams.own_bytes(session);
+        // So do the messages.
         for (id, (markers, deliveries)) in left {
             let exchanges = self.inbound_by_pub.get(&id).copied().unwrap_or(0);
             let message = self.messages.get(&id).ok_or(broken)?;
@@ -2000,6 +2006,8 @@ impl VolatileStore {
         // A publication is kept while an obligation, a retained value or an
         // exchange refers to it: without any there is no row to make.
         let kept = reference_count > 0 || exactly_once;
+        let ids = admit.identifiers.filter(|_| !expired);
+        let ids_bytes = all_identifiers_bytes(ids);
         let exchange_slots = ExchangeSlots::new(
             admit
                 .costs
@@ -2014,7 +2022,7 @@ impl VolatileStore {
                 Accounts {
                     exchange_slots,
                     receipt_slots: admit.costs.receipt_slots,
-                    publication_bytes: if kept { own_bytes } else { 0 },
+                    publication_bytes: if kept { own_bytes } else { 0 } + ids_bytes,
                     ..Accounts::message(admit.costs.payload_bytes, References::new(reference_count))
                 },
             )
@@ -2077,6 +2085,10 @@ impl VolatileStore {
                         retain,
                     },
                 );
+                if let Some(ids) = ids {
+                    let ids = u32::try_from(at).ok().and_then(|place| ids.of(place));
+                    message.set_identifiers(target.delivery.index, ids);
+                }
                 self.obligations_by_target
                     .change(&target.delivery)
                     .get_or_insert_default(target.session)
@@ -2203,11 +2215,13 @@ impl VolatileStore {
                 topic,
                 granted,
                 options,
+                identifier,
             } = change;
             if (granted.is_some() && topic.len() > self.limits.max_topic_bytes)
                 || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
                 || SubscriptionOptions::from_bits(options.bits()) != Some(*options)
-                || (granted.is_none() && *options != SubscriptionOptions::DEFAULT)
+                || (granted.is_none()
+                    && (*options != SubscriptionOptions::DEFAULT || identifier.is_some()))
             {
                 return Err(failed);
             }
@@ -2237,6 +2251,7 @@ impl VolatileStore {
                     session,
                     qos,
                     options: *options,
+                    identifier: *identifier,
                 });
             } else if entry.held.take().is_some() {
                 entry.leaves = true;
@@ -2451,6 +2466,7 @@ impl VolatileStore {
             .accounts
             .released(Accounts {
                 exchange_slots: ExchangeSlots::new(1),
+                publication_bytes: message.identifiers_bytes(command.delivery.index),
                 ..delivery_holds(u64::from(held.length), last)
             })
             .ok_or(failed)?;
@@ -3140,13 +3156,16 @@ impl VolatileStore {
                 | Recipe::WideRetainedQos0(_)
                 | Recipe::WillPublication(_)
                 | Recipe::WideWill(_)
-                | Recipe::WithClaims(_) => match (Admission::of(recipe), WillMessage::of(recipe)) {
-                    (Some(admit), _) => {
-                        self.exec_publication(Admission { digest, ..admit }, &mut payload, None)
+                | Recipe::WithClaims(_)
+                | Recipe::WithIdentifiers(_) => {
+                    match (Admission::of(recipe), WillMessage::of(recipe)) {
+                        (Some(admit), _) => {
+                            self.exec_publication(Admission { digest, ..admit }, &mut payload, None)
+                        }
+                        (None, Some(will)) => self.exec_will_publish(&will, &mut payload),
+                        (None, None) => Err(CommitErr::Refused(RejectReason::PreconditionFailed)),
                     }
-                    (None, Some(will)) => self.exec_will_publish(&will, &mut payload),
-                    (None, None) => Err(CommitErr::Refused(RejectReason::PreconditionFailed)),
-                },
+                }
                 Recipe::ReplayPage(command) => {
                     let ruled = match ruling {
                         Some(Ruling::Page(ruled)) => Some(ruled),
@@ -3170,6 +3189,7 @@ impl VolatileStore {
                             topic: c.topic.clone(),
                             granted: c.subscribe.then_some(Qos::AtLeastOnce),
                             options: SubscriptionOptions::DEFAULT,
+                            identifier: None,
                         })
                         .collect();
                     self.exec_route_updates(*session, *session_revision, *route_revision, &list)
@@ -3884,6 +3904,7 @@ impl DurableStore for VolatileStore {
                         session,
                         qos,
                         options: SubscriptionOptions::DEFAULT,
+                        identifier: None,
                     });
                 self.total_routes += 1;
                 self.routes_by_session

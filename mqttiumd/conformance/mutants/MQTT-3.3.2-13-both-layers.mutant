@@ -1,5 +1,4 @@
 diff --git a/mqttiumd/crates/mqttiumd-contract/src/properties.rs b/mqttiumd/crates/mqttiumd-contract/src/properties.rs
-index 1cf62276b..b074ddce7 100644
 --- a/mqttiumd/crates/mqttiumd-contract/src/properties.rs
 +++ b/mqttiumd/crates/mqttiumd-contract/src/properties.rs
 @@ -81,7 +81,8 @@ pub fn valid_mqtt_utf8(bytes: &[u8]) -> bool {
@@ -11,14 +10,13 @@ index 1cf62276b..b074ddce7 100644
 +    !bytes.is_empty() && !bytes.iter().any(|b| matches!(*b, b'+' | b'#'))
  }
  
- /// The User Properties of a message, in the order and as many times as they
+ /// The properties of the copies of a message: those of the message, which all
 diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-index 1a20a275e..e8469d8fb 100644
 --- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 +++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-@@ -548,6 +548,9 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error>
+@@ -704,6 +704,9 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error>
              }
-             Property::Other
+             Property::Four(value)
          }
 +        // MUTANT MQTT-3.3.2-13 (with the contract): the Response Topic is read
 +        // without the UTF-8 check.

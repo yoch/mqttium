@@ -14,7 +14,7 @@ use crate::contract::will::{WillIntent, WillSpec, WillState};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-const CONN: u64 = 10_000;
+pub(super) const CONN: u64 = 10_000;
 const UNBOUNDED: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(u64::MAX),
 };
@@ -38,16 +38,21 @@ fn bound(count: u32) -> NonZeroU32 {
     NonZeroU32::new(count).expect("at least one")
 }
 
-fn bytes(content: &[u8]) -> SharedBytes {
+pub(super) fn bytes(content: &[u8]) -> SharedBytes {
     SharedBytes::copy_from(content, 64).expect("short")
 }
 
-fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
+pub(super) fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     let outcome = owner.step_checked(input, UNBOUNDED);
     assert!(
         matches!(outcome, StepOutcome::Applied { .. }),
         "{outcome:?}"
     );
+    taken(owner)
+}
+
+/// What the owner has to give.
+pub(super) fn taken(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
     let mut sink = Taking(Vec::new());
     let _ = owner.dispatch(&mut sink);
     sink.0.into_iter().map(OwnedEffect::into_parts).collect()
@@ -79,6 +84,11 @@ fn connect(owner: &mut Owner, session: u64) {
 /// even ones with Retain As Published, and session 2 to `b` too. Session 1,
 /// which publishes, is connected.
 pub(super) fn world(receivers: usize) -> Owner {
+    world_with(receivers, receivers as u32 + 2)
+}
+
+/// `world`, with room for `routes` subscriptions.
+pub(super) fn world_with(receivers: usize, routes: u32) -> Owner {
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(INCARNATION, StartupNonce::new([8; 16]));
     let command = opening.submit(RunEpoch::new(1)).expect("first");
@@ -99,7 +109,7 @@ pub(super) fn world(receivers: usize) -> Owner {
     let most = receivers as u32 + 1;
     let config = OwnerConfig {
         max_sessions: bound(most),
-        max_routes: bound(most + 1),
+        max_routes: bound(routes),
         max_exchanges: bound(4 * most),
         max_deliveries: bound(4 * most),
         session_qos2_exchanges: bound(16),
@@ -137,6 +147,7 @@ pub(super) fn world(receivers: usize) -> Owner {
             max_qos: Qos::ExactlyOnce,
             options: SubscriptionOptions::from_bits(if session % 2 == 0 { 8 } else { 0 })
                 .expect("Retain As Published alone"),
+            identifier: None,
         }
     }));
     facts.extend((1..=u64::from(most)).map(|session| RecoveredFact::Session {
@@ -180,7 +191,7 @@ fn publish(
     }
 }
 
-fn command(effects: &[(EffectId, Effect)]) -> (EffectId, &Command) {
+pub(super) fn command(effects: &[(EffectId, Effect)]) -> (EffectId, &Command) {
     let mut commands = effects.iter().filter_map(|(id, effect)| match effect {
         Effect::Persist { command } => Some((*id, command)),
         _ => None,
@@ -208,7 +219,7 @@ fn names(targets: impl Iterator<Item = WideTarget>, first: u64, qos: Qos, retain
     count
 }
 
-fn some_properties() -> Arc<PublishProperties> {
+pub(super) fn some_properties() -> Arc<PublishProperties> {
     Arc::new(PublishProperties {
         content_type: Some(bytes(b"text")),
         ..PublishProperties::default()

@@ -1,4 +1,4 @@
-//! The schema of version 24. Every table is `STRICT`; identities and 64-bit
+//! The schema of version 26. Every table is `STRICT`; identities and 64-bit
 //! values are 8-byte big-endian BLOBs (32 bytes for an operation-scoped
 //! identity, 16 for an exchange, 24 for an opening attempt); large BLOBs
 //! come last in their row. A content is the one row a number leads to
@@ -6,7 +6,7 @@
 
 /// `PRAGMA user_version` of the schema below. Any other version is
 /// refused before anything is written.
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 26;
 
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
@@ -95,6 +95,7 @@ CREATE TABLE routes (
     session BLOB NOT NULL CHECK (length(session) = 8),
     qos INTEGER NOT NULL,
     options INTEGER NOT NULL DEFAULT 0,
+    sub_id INTEGER CHECK (sub_id IS NULL OR sub_id BETWEEN 1 AND 268435455),
     PRIMARY KEY (topic, position)
 ) STRICT, WITHOUT ROWID;
 
@@ -174,6 +175,7 @@ CREATE TABLE obligations (
     retain INTEGER NOT NULL DEFAULT 0,
     phase INTEGER NOT NULL,
     order_rev BLOB NOT NULL CHECK (length(order_rev) = 8),
+    sub_ids BLOB CHECK (sub_ids IS NULL OR length(sub_ids) BETWEEN 2 AND 640),
     PRIMARY KEY (publication, idx)
 ) STRICT, WITHOUT ROWID;
 
@@ -204,6 +206,7 @@ CREATE TABLE replay_streams (
     change INTEGER NOT NULL CHECK (change BETWEEN 0 AND 7),
     qos INTEGER NOT NULL,
     options INTEGER NOT NULL,
+    sub_id INTEGER CHECK (sub_id IS NULL OR sub_id BETWEEN 1 AND 268435455),
     filter BLOB NOT NULL CHECK (length(filter) BETWEEN 1 AND 65535),
     after_topic BLOB CHECK (after_topic IS NULL OR length(after_topic) BETWEEN 1 AND 65535),
     PRIMARY KEY (session, cutoff_rev, change)

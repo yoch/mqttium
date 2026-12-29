@@ -187,6 +187,7 @@ fn filled(max_sessions: u32, max_routes: u32, routes: u32) -> Owner {
                 target_revision: Revision::new(1),
                 max_qos: Qos::ExactlyOnce,
                 options: SubscriptionOptions::DEFAULT,
+                identifier: None,
             })
             .expect("room");
     }
@@ -283,6 +284,7 @@ fn every_packet_class_fits_the_runtime_turn_grant_at_the_product_bounds() {
                 filter,
                 qos: Qos::ExactlyOnce,
                 options: SubscriptionOptions::DEFAULT,
+                identifier: None,
             })
             .collect();
         packet(
@@ -772,6 +774,7 @@ fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
             filter: named("s/", n),
             qos: Qos::ExactlyOnce,
             options: SubscriptionOptions::DEFAULT,
+            identifier: None,
         })
         .collect();
     let outbound = OutboundPacketId::new(1).unwrap();

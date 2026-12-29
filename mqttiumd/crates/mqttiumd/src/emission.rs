@@ -310,6 +310,7 @@ mod tests {
                         bytes(b"v"),
                     )])
                     .unwrap(),
+                    subscription_ids: None,
                 })),
                 report: true,
             },

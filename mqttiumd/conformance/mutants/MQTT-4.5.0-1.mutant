@@ -1,8 +1,7 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-index c2f335943..e4cfcf6b8 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-@@ -416,6 +416,10 @@ impl RouteIndex {
+@@ -456,6 +456,10 @@ impl RouteIndex {
                  if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
                      continue;
                  }
@@ -13,7 +12,7 @@ index c2f335943..e4cfcf6b8 100644
                  // The read right, against the target's current rights; a
                  // fully covered route (every route under allow-all) pays
                  // this one branch.
-@@ -565,6 +569,10 @@ mod reference {
+@@ -606,6 +610,10 @@ mod reference {
              if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
                  continue;
              }
@@ -21,6 +20,6 @@ index c2f335943..e4cfcf6b8 100644
 +            if target_session.connection.is_none() {
 +                continue;
 +            }
-             let effective = route.max_qos.min(qos);
-             let existing = if let Some(positions) = &wide_positions {
-                 positions.get(&route.target).copied()
+             if let Some(id) = route.identifier {
+                 identifiers.push((route.target, id));
+             }
