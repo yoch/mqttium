@@ -290,74 +290,56 @@ impl AclRules {
         !self.patterns.is_empty() && !principal.is_some_and(wild) && !wild(client)
     }
 
-    fn allowed(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8], want: u8) -> bool {
-        if let Some(section) = self.section(principal) {
-            if section
-                .denies
-                .iter()
-                .any(|d| filter_matches(d, topic, None))
-            {
-                return false;
+    /// What the lines give to an identity, asked of one topic or of all those of
+    /// a filter: its own section first, then the patterns, and in each a refusal
+    /// before a grant. `refuses`: whether a refusal is about some of what is
+    /// asked; `gives`: whether a grant is about all of it.
+    ///
+    /// Both questions have this one answer, so that a filter whose topics are all
+    /// readable is told from its lines alone: if `refuses` says true wherever it
+    /// does for one of the topics, and `gives` only where it does for each, a true
+    /// here is a true for each of them.
+    fn verdict(
+        &self,
+        principal: Option<&[u8]>,
+        client: &[u8],
+        want: u8,
+        refuses: impl Fn(&[u8], Option<Subst>) -> bool,
+        gives: impl Fn(&[u8], Option<Subst>) -> bool,
+    ) -> bool {
+        let says = |lines: &Section, values: Option<Subst>| {
+            // A pattern that names the user says nothing of a client without one.
+            let applies =
+                |filter: &[u8]| values.is_none() || principal.is_some() || !mentions_user(filter);
+            if (lines.denies.iter()).any(|d| applies(d) && refuses(d, values)) {
+                return Some(false);
             }
-            if section
-                .grants
-                .iter()
-                .any(|g| g.access & want != 0 && filter_matches(&g.filter, topic, None))
-            {
-                return true;
-            }
+            (lines.grants.iter())
+                .any(|g| g.access & want != 0 && applies(&g.filter) && gives(&g.filter, values))
+                .then_some(true)
+        };
+        if let Some(said) = self
+            .section(principal)
+            .and_then(|section| says(section, None))
+        {
+            return said;
         }
-        if !self.patterns_apply(principal, client) {
-            return false;
-        }
-        let subst = Subst {
+        let values = Subst {
             user: principal,
             client,
         };
-        let applies = |filter: &[u8]| principal.is_some() || !mentions_user(filter);
-        if self
-            .patterns
-            .denies
-            .iter()
-            .any(|d| applies(d) && filter_matches(d, topic, Some(subst)))
-        {
-            return false;
-        }
-        self.patterns.grants.iter().any(|g| {
-            g.access & want != 0
-                && applies(&g.filter)
-                && filter_matches(&g.filter, topic, Some(subst))
-        })
+        self.patterns_apply(principal, client) && says(&self.patterns, Some(values)) == Some(true)
+    }
+
+    fn allowed(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8], want: u8) -> bool {
+        let about = |rule: &[u8], values: Option<Subst>| filter_matches(rule, topic, values);
+        self.verdict(principal, client, want, about, about)
     }
 
     fn covered(&self, principal: Option<&[u8]>, client: &[u8], filter: &[u8]) -> bool {
-        if let Some(section) = self.section(principal) {
-            if !section.denies.iter().all(|d| disjoint(d, filter, None)) {
-                return false;
-            }
-            if section
-                .grants
-                .iter()
-                .any(|g| g.access & READ != 0 && covers(&g.filter, filter, None))
-            {
-                return true;
-            }
-        }
-        if !self.patterns_apply(principal, client) {
-            return false;
-        }
-        let subst = Subst {
-            user: principal,
-            client,
-        };
-        let applies = |f: &[u8]| principal.is_some() || !mentions_user(f);
-        self.patterns
-            .denies
-            .iter()
-            .all(|d| !applies(d) || disjoint(d, filter, Some(subst)))
-            && self.patterns.grants.iter().any(|g| {
-                g.access & READ != 0 && applies(&g.filter) && covers(&g.filter, filter, Some(subst))
-            })
+        let some = |rule: &[u8], values: Option<Subst>| !disjoint(rule, filter, values);
+        let all = |rule: &[u8], values: Option<Subst>| covers(rule, filter, values);
+        self.verdict(principal, client, READ, some, all)
     }
 }
 

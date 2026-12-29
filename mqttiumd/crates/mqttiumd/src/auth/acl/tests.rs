@@ -578,6 +578,62 @@ fn covers_never_skips_a_check_it_needs() {
     }
 }
 
+/// How the lines are put together, for every way in which one line of each kind
+/// can be about two topics: each topic gets what its lines say in their order,
+/// and the filter that has both is readable only if both are, even when what is
+/// known of a line and a filter is less than what is true.
+#[test]
+fn the_lines_are_put_together_the_same_way_for_a_filter_as_for_its_topics() {
+    // A line is known by its first two letters; what it is about is drawn.
+    let line = |rule: &[u8]| {
+        let kinds: [&[u8]; 4] = [b"od", b"og", b"pd", b"pg"];
+        kinds.iter().position(|kind| *kind == &rule[..2]).unwrap()
+    };
+    let own = "topic deny od\ntopic read og\n";
+    for value in ["%c", "%u"] {
+        let file = format!("{own}user u\n{own}pattern deny pd/{value}\npattern read pg/{value}\n");
+        let rules = rules(&file);
+        for principal in [Some(&b"u"[..]), Some(b"other"), None] {
+            let has_lines = principal != Some(b"other");
+            let has_patterns = value == "%c" || principal.is_some();
+            for drawn in 0..1_u32 << 12 {
+                let topics = |rule: &[u8]| drawn >> (2 * line(rule)) & 3;
+                let unsure = |rule: &[u8]| drawn >> (8 + line(rule)) & 1 == 1;
+                let of_topic = [1, 2].map(|topic| {
+                    let about = |rule: &[u8], _: Option<Subst>| topics(rule) & topic != 0;
+                    let [od, og, pd, pg] =
+                        [&b"od"[..], b"og", b"pd", b"pg"].map(|l| about(l, None));
+                    let expected = if has_lines && od {
+                        false
+                    } else if has_lines && og {
+                        true
+                    } else {
+                        has_patterns && !pd && pg
+                    };
+                    let said = rules.verdict(principal, b"c", READ, about, about);
+                    assert_eq!(said, expected, "{file}{principal:?} {drawn:#x} {topic}");
+                    said
+                });
+                let of_filter = rules.verdict(
+                    principal,
+                    b"c",
+                    READ,
+                    |rule, _| topics(rule) != 0 || unsure(rule),
+                    |rule, _| topics(rule) == 3 && !unsure(rule),
+                );
+                assert!(
+                    !of_filter || of_topic == [true; 2],
+                    "{file}{principal:?} {drawn:#x}"
+                );
+                let clear = (0..4).all(|l| matches!(drawn >> (2 * l) & 3, 0 | 3));
+                if clear && drawn >> 8 == 0 {
+                    assert_eq!(of_filter, of_topic[0], "{file}{principal:?} {drawn:#x}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn covers_answers_the_common_cases_yes() {
     let p = policy(MAIN);
