@@ -1172,6 +1172,10 @@ impl Exchanges {
         let own = self.slots_by_session.get_or_insert_default(slot.session);
         own.rows.insert(index);
         own.answers += usize::from(slot.closed_by().is_some());
+        if slot.holds_identifier() {
+            self.slot_by_key
+                .insert((slot.session, slot.packet_id), index);
+        }
         self.index_state(index);
         Ok(())
     }
@@ -1187,13 +1191,21 @@ impl Exchanges {
         let slot = self.rows.get(index).ok_or(CoreFault::StalePlan)?;
         let served = matches!(slot.state, SlotState::ReleaseRequested)
             && matches!(event, Event::ReleaseSubmitted { .. } | Event::EndedInMemory);
+        let named = slot.holds_identifier();
         self.leaves_state(index);
         let after = self.rows[index].on(event);
         let after = after.and_then(|after| self.settle_lease(index, after));
         if served && after.is_ok() {
             self.release_cursor = index.saturating_add(1);
         }
-        if after == Ok(After::Ends) {
+        let ends = after == Ok(After::Ends);
+        // An exchange that let its Packet Identifier go never takes it again.
+        let slot = &self.rows[index];
+        debug_assert!(named || !slot.holds_identifier());
+        if named && (ends || !slot.holds_identifier()) {
+            self.slot_by_key.remove(&(slot.session, slot.packet_id));
+        }
+        if ends {
             return Ok(self.remove(index));
         }
         self.enters_state(index);
@@ -1340,10 +1352,6 @@ impl Exchanges {
 
     fn index_state(&mut self, index: usize) {
         let slot = &self.rows[index];
-        if slot.holds_identifier() {
-            self.slot_by_key
-                .insert((slot.session, slot.packet_id), index);
-        }
         match &slot.state {
             SlotState::AckPending { effect, .. } => {
                 self.slot_by_effect.insert(*effect, index);
@@ -1382,9 +1390,6 @@ impl Exchanges {
 
     fn unindex_state(&mut self, index: usize) {
         let slot = &self.rows[index];
-        if slot.holds_identifier() {
-            self.slot_by_key.remove(&(slot.session, slot.packet_id));
-        }
         match &slot.state {
             SlotState::AckPending { effect, .. } => {
                 let effect = *effect;
