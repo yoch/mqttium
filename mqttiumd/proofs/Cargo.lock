@@ -28,6 +28,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-connect"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+ "mqttiumd-wire",
+ "zeroize",
+]
+
+[[package]]
 name = "mqttiumd-proof-credits"
 version = "0.0.0"
 dependencies = [

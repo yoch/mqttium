@@ -1,0 +1,15 @@
+[package]
+name = "mqttiumd-proof-connect"
+description = "Kani proofs of mqttiumd-wire CONNECT packet decoding against MQTT 3.1.1 and 5.0 section 3.1."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mqttiumd-contract.workspace = true
+mqttiumd-wire.workspace = true
+zeroize = "=1.9.2"
+
+[lints]
+workspace = true
