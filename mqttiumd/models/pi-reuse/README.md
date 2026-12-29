@@ -153,8 +153,7 @@ evidence and are not inferred from these finite specification mutations.
 
 ## Scope
 
-The model has one owner and one allocator. That is the default runtime,
-`--delivery-shards 0`: every outgoing identifier of a session, for a claim
+The model has one owner and one allocator, as the runtime has: every outgoing identifier of a session, for a claim
 made after a work read or carried by an admission
 (`Owner::plan_inline_claim`), comes from `Deliveries::free_packet_id` of
 the one owner.
@@ -177,10 +176,10 @@ not by an unbounded complexity claim from this tiny domain.
 | Model action | Implementation predicate | Replay |
 | - | - | - |
 | `Reserve` | `State::free_packet_id` hands over to `Deliveries::free_packet_id`, which returns the lowest identifier no delivery row of the session holds in a claim, whatever the phase of that row. It reads `SessionDeliveries::used_pi_mask`, kept by `SessionDeliveries::add_pi` and `SessionDeliveries::sub_pi` each time a row is indexed, while no two rows share an identifier; otherwise, and above 512, it scans the rows of the session with its local predicate `reserves`. | `mut-occupied`, `reach-reuse`; `an_applied_finish_reuses_a_free_identifier_after_the_historical_ceiling`, `a_submitted_unknown_claim_reserves_its_identifier_before_any_publish_or_callback`. |
-| `ClaimCommit` | Canonical guarded Claim commits with the original OperationId. | Safety configurations; store test `lost_claim_and_finish_reply_resolve_without_new_identity`. |
+| `ClaimCommit` | Canonical guarded Claim commits with the original OperationId. | Safety configurations; store test `lost_claim_results_preserve_packet_reservations_until_guarded_finish`, common to the stores. |
 | `ClaimKnown` | Validated direct result or same-operation resolution makes output eligible. | Safety configurations; core test `an_unknown_claim_keeps_its_packet_identifier_unavailable`. |
 | `RecoverClaim` | Complete recovery inventories stored outgoing claims before payload loading. | `reach-recovery-before-payload`; `the_complete_small_domain_counts_unknown_finish_and_unloaded_recovered_claims`. |
-| `RecoveryComplete` | Readiness waits for complete metadata, not only loaded payload pages. | Recovery configurations; store test `recovery_reserves_unloaded_claim_and_failed_finish_cannot_free_its_pi`. |
+| `RecoveryComplete` | Readiness waits for complete metadata, not only loaded payload pages. | Recovery configurations; store test `a_recovered_claim_holds_its_packet_number_until_its_end`. |
 | `LoadPayload` | Bounded work read supplies data without granting another PI. | Recovery configurations; `the_complete_small_domain_counts_unknown_finish_and_unloaded_recovered_claims`. |
 | `EmitPublish` | `Owner::plan_delivery_emit` notes the frame in its row and the effect enters the owner's box. | `mut-boxed-frame`; `a_temporarily_full_output_retries_the_same_durable_publish_without_closing`. |
 | `AcceptPublish` | `Sink::try_submit` accepts the PUBLISH: it leaves the owner's box, which is what makes its delivery the target of an acknowledgement (`Owner::sent_ack_target`). A refused PUBLISH stays in the box. | `reach-ack-before-written`; `a_valid_puback_can_precede_the_local_write_callback_and_duplicates_do_not_finish_twice`. |

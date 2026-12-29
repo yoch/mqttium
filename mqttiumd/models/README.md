@@ -25,7 +25,7 @@ and each point has a selftest that a trace breaking it is refused:
 1. Every kept fixture is pinned by its file name: family, replay, fault,
    the target of the fault, planted defect and expected verdict. A fixture
    is replaced only once every fixture of every family got its verdict.
-2. Every identity (operation, client, session, shard...) is checked in its
+2. Every identity (operation, client, session...) is checked in its
    concrete domain before it is numbered for TLC: a canonical spelling, its
    bounds, the run it belongs to (store incarnation, epoch, owner), the
    scope's set, and uniqueness. Numbering must not erase a difference.

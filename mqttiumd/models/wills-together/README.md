@@ -121,8 +121,7 @@ reach a receiver before the Will (`mut-asks-only-the-store`). So the CONNECT
 waits for the answer that the owner is about to take.
 
 The outcome may be unknown for longer than a CONNECT may wait. The client is
-then refused, and tries again. It gets in all the same (`TheClientGetsIn`,
-`WhoTriesGetsIn`): the Wills go whether their clients wait or not, and a CONNECT
+then refused, and tries again. It gets in all the same (`TheClientGetsIn`): the Wills go whether their clients wait or not, and a CONNECT
 that is refused leaves no Will. So a crowd that comes back cannot go round for
 ever: each Will goes once.
 
@@ -233,7 +232,7 @@ the read.
 | `EveryWillComes`, `EveryWillGoes` | Every Will that the store takes is published in the end. |
 | `TheOthersCome` | The same while the outcome of one stays unknown for ever, for those that are not retained. |
 | `NobodyWaitsForNothing` | A client waits only for a Will that the store has, or that the owner holds. |
-| `TheClientGetsIn`, `WhoTriesGetsIn` | A client that is refused and tries again gets in. |
+| `TheClientGetsIn` | A client that is refused and tries again gets in. |
 | `ThePassKeepsItsOrder` | The Wills of a pass go from the oldest to the newest, but those put off. |
 | `EveryPassEnds` | Nothing holds a pass that has begun, the delay between two passes neither. |
 | `APublicationWaitsForOnePage` | One page at most goes before a publication that has no subscription change before it. |
@@ -322,7 +321,6 @@ The last column names the tests, and the mutant that each catches.
 - The end of the broker. A Will that is in the store is read again after it.
 - Receivers that come or go. `ReaderEndsOnTheValue` says nothing of one that was
   away. A reader at QoS 2 is as one at QoS 1.
-- The order in which several threads hand the claims over: `MInlineLease`.
 - Retained messages at QoS 1 and 2: they are in `MRetainedValue`
   (`models/qos0-queue`).
 - The second issue of a message, and what stands behind it on its topic, are in

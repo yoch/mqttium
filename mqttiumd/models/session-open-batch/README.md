@@ -79,8 +79,8 @@ python -B models/check_trace.py --record       # record R1's traces again and ju
 
 ## Trace check
 
-Lot 14, slice 5 (ADR 0072 §4), the second family of `models/check_trace.py`
-after `shard-stop`, with the same mechanism: records emitted under the
+Lot 14, slice 5 (ADR 0072 §4), a family of
+`models/check_trace.py`: records emitted under the
 test-only feature `model-trace` (`src/model_trace.rs`), one thread, the
 recorded order followed, two TLC runs (legality without coverage, then
 coverage) on the trace specification `trace/MSessionOpenBatchTrace.tla`,

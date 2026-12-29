@@ -172,4 +172,3 @@ The last column names the tests, and the mutant that each was seen to catch.
 - A PUBLISH that waited for a place and is tried again. It goes before the turns
   of the session. If claims are still to be made, its message is kept behind
   them, and a later one goes by the direct way.
-- Delivery shards.

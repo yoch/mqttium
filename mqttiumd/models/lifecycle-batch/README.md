@@ -127,7 +127,7 @@ no operation live that changes the routes.
 | - | - | - | - | - |
 | `safety-released` | released, `Faults` | pass (also `NeverMixedLifecycleGroup`: no end ever shares a group) | | |
 | `safety-batched` | batched, `Faults` | pass | | |
-| `reach-mixed-group` | batched | `NeverMixedLifecycleGroup` violated | an expiry, a detachment and an open of distinct sessions in one group | `expiries_detaches_and_opens_of_distinct_sessions_share_one_store_group` (runtime) |
+| `reach-mixed-group` | batched | `NeverMixedLifecycleGroup` violated | an expiry, a detachment and an open of distinct sessions in one group | `a_set_takes_twenty_four_ends_and_eight_opens_at_the_runtime_sizes` (runtime) for the expiries and the opens; none has a detachment beside them |
 | `reach-followup-grouped` | batched | `NeverFollowupGrouped` violated | the close follow-up of an open closed in flight commits beside another operation | `an_open_closed_in_flight_has_its_close_follow_up_batched_beside_other_operations` (core) |
 | `reach-revisions-out-of-order` | batched | `NeverRevisionsOutOfOrder` violated | answers applied against their revision order | see the two revision mutants |
 | `reach-replacement-beside-another` | batched | `NeverReplacementBesideAnother` violated | the open that replaces a session starts beside the operation of another client | `clients_that_start_anew_go_together` (core) |

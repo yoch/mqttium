@@ -38,8 +38,7 @@ other.
    for it, in its lane or behind a Will, gets the stored value before them, and
    the second issues, which this SUBSCRIBE asked for too, after them. So it may
    get a message once more after a later one, and then the later one again: it
-   ends on the stored value. What waits in a lane is known to its delivery
-   shard, not to the coordinator, which decides the second issues.
+   ends on the stored value.
 6. The commands that may still store a copy for a session are counted, by
    session, beside the list.
 
@@ -80,8 +79,7 @@ the writer has taken it.
 
 One client reads topic 1. With `Client = "subscribes"` it is connected and
 subscribes at any time. With `Client = "returns"` it is away with its
-subscription and comes back at any time: with delivery shards, once its shard
-is told of its connection (`AttachGoesFirst` of `models/qos0-hold`). With
+subscription and comes back at any time. With
 `Client = "wanders"` it subscribes, then goes and comes back as often as it
 likes, when nothing is on its way to it, which it would lose. With
 `Client = "repeats"` it is subscribed
@@ -117,7 +115,7 @@ another reason than the revision; a session command that leaves the routes as
 they are, for which a second issue waits as well; a message without room, which
 the store commits as its value alone, or as a clear
 (`a_message_without_room_is_committed_in_its_place`); a message that the client
-loses on its way, in a full queue or by a delivery shard, which ends the older
+loses on its way, in a full queue, which ends the older
 ones for it as one that it has
 (`a_later_message_ends_the_older_ones_for_a_client_that_lost_it`); a message of
 another publisher that is not retained, which has no order with the list; the
@@ -132,7 +130,7 @@ the bounds of the list (256 commands and a byte budget of its own) and of the
 lane, which drops the newest; the delay before a second issue; the end of the
 session of a reader, an UNSUBSCRIBE of the reader and the access rules, by
 which a second issue chooses its receivers again
-(`a_second_issue_leaves_out_who_may_not_get_it_any_more`); the delivery shards;
+(`a_second_issue_leaves_out_who_may_not_get_it_any_more`);
 a crash, after which a retained QoS 0 message that was not committed is lost.
 
 ## Properties

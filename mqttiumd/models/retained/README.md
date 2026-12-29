@@ -138,12 +138,15 @@ to:
 | Rule | Model |
 | - | - |
 | What a replay owes, which replaced values are kept for it and for how long, and what a restart finds | `MRetainedPages` in [`../retained-pages`](../retained-pages/README.md) |
-| When a page is asked, on a store with room or full, and what a restart, a disconnection or an UNSUBSCRIBE leaves | `MReplayRoom` in [`../inline-lease`](../inline-lease/README.md) |
 | The copies take their place at the cutoff of their SUBSCRIBE, among the live messages and the claims made inline, with two replays too | [`../delivery-order`](../delivery-order/README.md) |
 | What a page and the place of a replay add to the totals, and an opening under the same limits | `MStoredBudget` in [`../budget`](../budget/README.md) |
-| Live QoS 0 waits for the copies | [`../qos0-hold`](../qos0-hold/README.md) and `MReplayRoom` |
+| Live QoS 0 waits for the copies | [`../qos0-hold`](../qos0-hold/README.md) |
 
-Two situations have tests and no model. The same filter subscribed again while
+Three situations have tests and no model. When a page is asked:
+`a_page_waits_until_few_copies_are_left`,
+`a_refused_page_is_asked_again_with_one_copy`,
+`a_page_waits_until_an_expired_copy_is_removed`, `a_full_store_refuses_few_pages`
+and `a_page_waits_for_a_receipt` for the owner. The same filter subscribed again while
 its replay runs is served twice: `volatile_replays_in_pages` for the stores,
 `the_replays_follow_the_subscriptions` for the owner. The replay that ends while
 its page is out: `a_late_page_leaves_the_replay_that_follows_it`.

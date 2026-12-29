@@ -150,7 +150,7 @@ python ../tools/formal/run_tlc.py --models-dir models/changes-together
 | `PublicationComes` | 5 | `Owner::routes_at_rest` | `a_group_closes_for_what_waits_for_its_end` (`mut-publication-goes-beside`), `a_message_at_qos0_passes_the_changes_of_others` |
 | `HeadGoes`, `HeadIsTold` | 3, 5, 6 | the packets that wait are tried again at an answer, the oldest first (`Runtime::pop_selected_input`) | `a_new_change_does_not_take_the_place_of_one_that_waits` (`mut-new-before-the-line`), `a_retained_message_sent_again_goes_among_changes_without_pause` (`mut-never-closes`) |
 | `TakeAnswer` | 4 | `Owner::plan_pubsub_result`, `Change::ControlEnd` | `an_older_answer_moves_no_number_back` (`mut-lowers-the-number`), `a_number_that_no_change_can_leave_is_a_contradiction` |
-| `Commit` | 1, 2 | the writer's group; `route_updates` (SQLite), `plan_routes` (memory and log) | `a_group_of_changes_stops_at_the_limit_of_the_subscriptions` (`mut-only-the-present-number`, `mut-judged-before-the-group`), `the_limit_of_one_client_holds_in_a_group`; `the_subscriptions_of_twelve_clients_share_one_commit` |
+| `Commit` | 1, 2 | the writer's group; `plan_routes` (memory and log) | `a_group_of_changes_stops_at_the_limit_of_the_subscriptions` (`mut-only-the-present-number`, `mut-judged-before-the-group`), `the_limit_of_one_client_holds_in_a_group`; `the_subscriptions_of_twelve_clients_share_one_commit` |
 | `CommitOfUnknownOutcome` | none | `apply_group` answers `PendingOrUnknown` for each member | `each_change_of_a_commit_without_answer_is_asked_for` |
 | `Resolve` | none | `Owner::plan_pubsub_deadline` emits `ResolveAndFence` | `each_change_of_a_commit_without_answer_is_asked_for` |
 | `Done` | none | nothing is left | none |

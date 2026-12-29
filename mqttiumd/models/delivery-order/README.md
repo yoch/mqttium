@@ -37,13 +37,12 @@ So every row in memory when the claim is planned has a smaller revision, and
 every row loaded later a greater one. `OneOrder` checks it for each pair.
 
 The place can be lower than the key the store reads the row by, and a page may
-end on the exact key of another claim. The end of a row therefore spares an
-in-flight work page only when its key and its identity both put it before the
-cursor of the page: the identity is exact for a claim, by 2, and the key for
-every other row, so no row needs a mark. `MWorkCursorFrontier`, in
+end on the exact key of another claim. So nothing is concluded from the place of
+a row that ends while a page is read: the owner notes it
+(`Connections::ended`), and the page leaves it out. `MWorkCursorFrontier`, in
 [`../scan-frontier`](../scan-frontier/README.md), checks it
-(`repaired-inline-claims`), and fails with either half alone
-(`mut-finish-by-key`, `mut-finish-by-delivery-id`).
+(`repaired-inline-claims`), and fails if the page leaves nothing out
+(`mut-the-page-leaves-nothing-out`).
 
 ## Rows without their bytes
 
@@ -109,9 +108,7 @@ ever.
 
 At most six identities: publications, Will, SUBSCRIBE and replay page. One
 session, one retained value, one or two streams of one page each, one disconnect
-and one crash. The deliveries belong to the owner itself; on a delivery shard an
-inline claim arrives after its commit, with its exact revision, and
-`../inline-lease` owns that path. Expiry, QoS 2 second halves and the scan
+and one crash. The deliveries belong to the owner itself. Expiry, QoS 2 second halves and the scan
 cursors are outside.
 
 The payload cache of `repaired-evicted` holds every row. With room for two
@@ -142,10 +139,10 @@ the rule of the product.
 | `PlanWill` | `Owner::plan_will_page`, for the receivers that the Will has no claim for: no inline claim for them while its admission is pending (`Owner::non_inline_by_session`). For the others it is `PlanClaim` | `a_pending_will_refuses_claims_of_its_receivers_only` |
 | `PlanSubscribe` | A SUBSCRIBE whose retained values spill to a replay stream; one change of the subscriptions of a client at a time | `the_replays_follow_the_subscriptions` (`pubsub/tests/replays.rs`) |
 | `PlanPage` | The replay page of the active stream of the lowest cutoff, one in flight | `no_claim_before_the_last_copy_is_sent`, `a_replay_is_served_after_the_ones_before_it` (`pubsub/tests/replays.rs`) |
-| `CommitGroup` | The writer commits consecutive commands of the ordinary lane in one transaction, one revision each | `varied_groups_equal_their_sequential_application` (SQLite, `tests/group_commit.rs`) |
+| `CommitGroup` | The writer commits consecutive commands of the ordinary lane in one transaction, one revision each | `varied_groups_equal_their_sequential_application` (the log store, against the reference store, `tests/engine/group.rs`) |
 | `CommitWill` | Only the defect `will-overtakes-claim` has it: a Will takes its place in the box and in the ordinary lane (`Owner::dispatch`, `Sink::try_submit`), and `CommitGroup` commits it | `a_will_keeps_its_place_in_the_box`; in the runtime, `a_will_goes_behind_the_publications_before_it` |
 | `Answer` | `Owner::plan_inline_claim_result`, `Deliveries::commit_inline_emitted`; a lost answer makes the outcome unknown (`CommandPhase::Indeterminate`) | `inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire` (`pubsub/tests.rs`): the second commit is known before the first, and waits |
-| `Resolve` | `Effect::ResolveAndFence` answered from the receipt, or fenced | `a_claim_of_unknown_outcome_holds_the_claim_after_it`; on a delivery shard, `no_delegated_claim_after_an_unknown_one` (`shard.rs`) |
+| `Resolve` | `Effect::ResolveAndFence` answered from the receipt, or fenced | `a_claim_of_unknown_outcome_holds_the_claim_after_it` |
 | `AnswerWill` | Only the same defect has it: `Answer` takes the answer of a Will (`Owner::stored_targets_committed`) | `a_committed_will_marks_only_its_targets` (`will.rs`) |
 | `BeginRead` | `Owner::plan_work`: a scan is owed and the window has room | `a_claim_without_answer_holds_the_rows_after_it` |
 | `ServeRead` | The store answers `Effect::LoadWork` in commit order, up to the frontier: the lowest cutoff of the active streams | `a_session_is_served_in_the_order_of_the_commits` and, for the frontier, `a_large_replay_comes_in_pages` (the contract of every store) |

@@ -123,8 +123,6 @@ mutant was seen red in the code; the sidecar names the tests.
   a close reads them after it, is also in `models/takeover`.
 - The records that the core writes itself: for a message that waits when its
   connection ends, or that leaves because too many wait.
-- The connections that a delivery shard serves. Their reports go to the shard,
-  and their close always waits for the I/O thread.
 - A client that no longer reads, if the broker ends its lane before its
   connection.
 - A window that grows for a client that takes long messages fast, and that asks

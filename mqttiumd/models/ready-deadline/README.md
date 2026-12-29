@@ -1,7 +1,7 @@
 # Readiness and deadline-bounded waits
 
 Two models of what must replace the periodic wake-ups of the broker (the
-coordinator's and the shards' 20 ms `IDLE_TICK`): while every wait is capped
+coordinator's 20 ms `IDLE_TICK`): while every wait is capped
 by a tick, a missing wake costs at most a tick; once the cap goes, it strands
 work. They are runtime-tier evidence: TLA+ models with mutant
 configurations, not proofs of the Rust code and not a replacement for its
@@ -20,7 +20,7 @@ its clear-to-set edge only, and the wait re-checks `pending` under its lock.
 
 ## MReadyWork
 
-The coordinator's adapter of the owner, `--delivery-shards 0`, with no
+The coordinator's adapter of the owner, with no
 periodic scan. Owner state per session: its Queued rows and its window (rows
 holding a slot, at most `Window`, the Receive Maximum). `Sendable(s)` is
 computed from those two numbers only, never from the adapter's bits; it is
@@ -376,8 +376,7 @@ What the model does not prove, and which test must carry it:
 
 Packet parsing, QoS phases beyond one slot per row, store reads and the
 discovery of unloaded rows, connection close and replacement (a turn for a
-generation that ended, the CONNACK turn), the K>0 dirty messages between the
-coordinator and the shards, the reactors' and the writer's own waits, the
+generation that ended, the CONNACK turn), the reactors' and the writer's own waits, the
 mutex mechanics of `Wake`, real time units and clock domains (BOOTTIME
 across suspend). In `MDeadlineWait`: a core deadline moved later (a new
 token beside the stale one), a connection deadline armed again after its

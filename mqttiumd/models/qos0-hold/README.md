@@ -5,9 +5,9 @@ session gets them through the lane of its connection, in memory: a plain one,
 one with RETAIN, and a Will once its commit is known. A row is stored for an
 absent session, and by a SUBSCRIBE that brings a copy of the retained value: it
 is read back, consumed in the store, then sent. `MQos0Hold` states the rule
-that keeps both in the order of reception, but for the known gap below, in a
-broker without shards; `MShardQos0Hold` has the messages between the
-coordinator and a shard. Both are refinement models. The place of a message
+that keeps both in the order of reception, but for the known gap below.
+`MStoredQos0Read` has more steps: what an answer says and the reads that follow
+are apart. Both are refinement models. The place of a message
 published at QoS 1 or 2 and sent at QoS 0 is the subject of `qos0-queue`.
 
 ## The rule
@@ -27,8 +27,7 @@ published at QoS 1 or 2 and sent at QoS 0 is the subject of `qos0-queue`.
   command, and may have passed its key when it commits: a command that was
   fenced is issued again behind others, and a Will takes another way to the
   store than a message with RETAIN. So each key that is raised makes the reads
-  start again from its row (`mut-reissue-keeps-its-key`, `EveryRowIsRead`;
-  `MShardQos0Hold-mut-raise-keeps-the-read`, `InOrder`).
+  start again from its row (`mut-reissue-keeps-its-key`, `EveryRowIsRead`).
 - **No row waits for the lane.** The owner sends what it has before it reads: a
   row that has not left the table stops the reads, and the lane may need one of
   them to open. Each would wait for the other
@@ -58,11 +57,7 @@ committed. `comparison-subscribe-passes-the-lane` has the trace:
 `InOrder` states this exception and no other: the message that leaves late is a
 live one, and what passed it is a copy of a SUBSCRIBE that committed before it
 had left. Any other reversal breaks it. In `MQos0Hold` such a message waits in a
-closed lane. In the code it can also be on its way there: with shards, the
-order to close the lane is read before the live messages that the shard
-received just before it, and no earlier hold is needed
-(`MShardQos0Hold-reach-gap-without-an-earlier-hold`): a client that subscribes
-again under traffic is enough.
+closed lane.
 
 The reason is that a copy of a SUBSCRIBE is a stored row, and rows do not look
 at the lane. They cannot wait for it as things are: a row that waits stops the
@@ -78,60 +73,49 @@ the reads stop there while it is open, before the rows committed after it.
 - **The stream holds the lane from its commit**, to its cutoff, since the QoS of
   its copies is not known (`mut-stream-raises-nothing`). It may turn out to
   bring none, and the lane then opens at its end.
-- **A read that a stream stopped has passed nothing**, though it found no row
-  (`MShardQos0Hold-mut-stopped-read-passes`).
+- **A read that a stream stopped has passed nothing**, though it found no row.
 - **Its end is told like the answer of a command**: the reads start again, and
-  find the copies and the rows that waited behind them
-  (`MShardQos0Hold-mut-end-of-stream-is-not-told`,
-  `mut-end-of-stream-asks-for-no-read`).
+  find the copies and the rows that waited behind them.
 
-## MShardQos0Hold: the coordinator and the shard
+## MStoredQos0Read: the answers and the reads
 
-With shards the coordinator takes the messages, gives the commands to the store
-and learns their answers; the shard has the lane, reads the rows and sends. One
-queue goes from the first to the second, and keeps its order.
+The module has two parts: a coordinator, which takes the messages, gives the
+commands to the store and learns their answers, and a reader, which has the
+lane, reads the rows and sends. One queue goes from the first to the second, and
+keeps its order. In the broker the one owner is both, and does at once what the
+module does in several steps: the queue only adds delays.
 
-- **`Qos0Hold`** leaves in the step that applies the answer of a command, before
-  any message received after it. It says whether a row was stored, a refusal
-  being told too (`mut-refusal-is-not-told`), and has the answer to the question
-  of the attach. It does not wait for the SUBACK
-  (`mut-close-with-the-suback`): a live message would be in the queue first.
-- **It names no connection.** The hold belongs to the session, and the shard
+- **`hold`** leaves in the step that applies the answer of a command, before any
+  message received after it. It says whether a row was stored, a refusal being
+  told too, and has the answer to the question of the attach. It does not wait
+  for the SUBACK: a live message would be in the queue first.
+- **It names no connection.** The hold belongs to the session, and the reader
   keeps it while there is no connection: a SUBSCRIBE may commit just before its
-  connection ends, and a row may be stored while the session is absent
-  (`mut-close-needs-a-connection`, `mut-detach-forgets-the-hold`). The session
-  is absent only once the shard has let its connection go: before that the
-  shard could read the row for the old connection, and send it ahead of live
+  connection ends, and a row may be stored while the session is absent. The
+  session is absent only once the reader has let its connection go: before that
+  it could read the row for the old connection, and send it ahead of live
   messages it still has.
-- **`Attach`** says whether a command is open (`mut-attach-says-nothing`), and
-  not whether there is a row, which the shard knows. After a restart, recovery
-  tells it (`mut-recovery-tells-no-shard`).
-- **No live message goes before the `Attach`** (`AttachGoesFirst`). The session
-  is open on its connection before the CONNACK is queued and the shard told. A
-  message with RETAIN accepted in between is stored, as while the session is
-  absent, and the attach says that it may come. Sent live, it would reach a
-  shard that does not know the connection, which drops it, and the store would
-  have no copy (`mut-live-before-the-attach`).
-- **The shard ends the hold**, once the reads have passed the row and none is
-  left to send. The coordinator knows what it has told, not what was sent
-  (`mut-coordinator-ends-the-hold`).
+- **`attach`** says whether a command is open, and not whether there is a row,
+  which the reader knows. After a restart, recovery tells it.
+- **No live message goes before the `attach`** (`AttachGoesFirst`). A message
+  with RETAIN accepted before it is stored, as while the session is absent, and
+  the attach says that it may come.
+- **The reader ends the hold**, once the reads have passed the row and none is
+  left to send.
 - **Nobody tells the revision of a row.** The rows are read in the order of
   their commits, and a page gives the revision of the store when it was read.
   The first page of a read begun after the row was told gives the bound: the row
   is not after it (`BoundIsAfterTheRows`). The reads have passed the row when
   that read ends, or goes beyond the bound. One in flight may have missed the
-  row (`mut-read-in-flight-counts`), and so may its next pages, if the row is
-  behind its cursor (`reach-row-below-the-cursor`). So each row that is told
-  undoes what the reads have passed (`mut-raise-keeps-the-read`), and asks for a
-  read from the first row, with the `NotifyDirty` that follows, even if a page
-  in flight has the row already (`reach-page-with-the-row`). Without that read
+  row, and so may its next pages, if the row is behind its cursor. So each row
+  that is told undoes what the reads have passed, and asks for a read from the
+  first row, even if a page in flight has the row already. Without that read
   nothing would open the lane (`mut-raise-asks-for-no-read`).
-- A copy can be read, and sent, before the hold of its SUBSCRIBE arrives
-  (`reach-copy-before-its-hold`). It is early, and nothing passes it.
+- A copy can be read, and sent, before the hold of its SUBSCRIBE arrives. It is
+  early, and nothing passes it.
 
-Without shards the owner does all this in one place, and asks for the read in
-the step that raises the key: `Shards` is then `FALSE` (`repaired-one-owner`).
-The queue only adds delays to what it does.
+The module names a mutation for most of these rules. Only
+`raise-asks-for-no-read` has a configuration: the others are not run.
 
 ## Configurations
 
@@ -168,54 +152,27 @@ The queue only adds delays to what it does.
 | `reach-row-beyond-a-fence` | A command is fenced, and a later row is committed | reached |
 | `reach-older-read` | A scan that found nothing ends after a row was committed | reached |
 
-`MShardQos0Hold`:
+`MStoredQos0Read`:
 
 | Configuration | Workload | Expected |
 | - | - | - |
-| `repaired-subscribe` | A connected session, four live messages or SUBSCRIBEs, at most two of them, a lane of two | every invariant and no deadlock |
-| `repaired-stored` | A session absent first, four messages, one SUBSCRIBE, a lane of one; commands refused | the same |
+| `repaired-one-owner` | A session absent first, four messages, one SUBSCRIBE, a lane of one | every invariant and no deadlock |
+| `repaired-stream-one-owner` | Three of the same, a lane of two; the SUBSCRIBE may open a replay stream that brings one copy or none | the same |
 | `repaired-fenced` | Three of the same, a lane of two; commands refused, or fenced and issued again | the same |
-| `repaired-wills` | A session absent first; three messages or SUBSCRIBEs, some with RETAIN and some Wills, which commit in any order, a lane of one | the same |
-| `repaired-one-owner` | A session absent first, four messages, one SUBSCRIBE, a lane of one, without shards | the same |
-| `repaired-stream` | Three of the same, a lane of two; the SUBSCRIBE may open a replay stream that brings one copy or none | the same |
-| `repaired-stream-one-owner` | The same, without shards | the same |
 | `repaired-cut` | Three of the same, one connection lost, before its attach or after it, and a return | the same |
 | `repaired-restart` | Three of the same, one restart | the same |
-| `mut-close-with-the-suback` | The hold leaves with the SUBACK, behind a live message | `InOrder` violated |
-| `mut-live-beside-its-subscribe` | A message is taken while the session has a SUBSCRIBE open | `InOrder` violated |
-| `mut-coordinator-ends-the-hold` | The request to read ends the hold | `InOrder` violated |
-| `mut-close-needs-a-connection` | The shard ignores a hold while the session has no connection | `InOrder` violated |
-| `mut-detach-forgets-the-hold` | The hold ends with the connection | `InOrder` violated |
-| `mut-attach-says-nothing` | The attach does not say that a command is open | `InOrder` violated |
-| `mut-live-before-the-attach` | A message is live as soon as the session is open | `AttachGoesFirst` violated |
-| `mut-recovery-tells-no-shard` | Recovery does not tell that there is a row | `InOrder` violated |
-| `mut-read-in-flight-counts` | A read begun before the row was told passes it | `InOrder` violated |
-| `mut-raise-keeps-the-read` | A row does not undo what the reads have passed | `InOrder` violated |
-| `mut-stopped-read-passes` | A read that a stream stopped passes the row | `InOrder` violated |
-| `mut-end-of-stream-is-not-told` | The shard does not learn that a stream has ended | `EveryRowIsRead` violated |
-| `mut-end-of-stream-asks-for-no-read` | The end of a stream closes the lane, and no read follows | `EveryRowIsRead` violated |
-| `mut-raise-asks-for-no-read` | Without shards, a row told while a page is in flight asks for no read | deadlock |
-| `mut-refusal-is-not-told` | The shard does not learn that a command was refused | deadlock |
-| `reach-copy-before-its-hold` | A copy leaves before the hold of its SUBSCRIBE has arrived | reached |
-| `reach-hold-for-an-absent-session` | A hold arrives while the session has no connection | reached |
-| `reach-held-by-a-command` | The lane waits for an open command only | reached |
-| `reach-old-message` | A message of the connection that ended is with the shard when the next one is attached | reached |
-| `reach-row-behind-a-read` | A row is committed while a read that does not have it is in flight | reached |
-| `reach-page-with-the-row` | The page in flight has a row that was told after it began | reached |
-| `reach-row-below-the-cursor` | A row is told between two pages of a read that has passed it | reached |
-| `reach-held-by-a-stream` | The lane waits for a stream only | reached |
-| `reach-gap-without-an-earlier-hold` | The known gap, with one SUBSCRIBE and nothing stored before it | reached |
+| `mut-raise-asks-for-no-read` | A row told while a page is in flight asks for no read | deadlock |
 
 ## Bounds
 
-One session, one topic, one row a page. In `MShardQos0Hold` a row is consumed
+One session, one topic, one row a page. In `MStoredQos0Read` a row is consumed
 and sent in one step, and two messages with RETAIN beside a Will have no
 SUBSCRIBE after them. The lane also waits for the output of the connection,
 which is not modelled. Nor are the turns in which the owner looks again: every
 event that opens the lane must ask for one, and a refusal, which no read
 follows, is such an event. The key of a row is its place among the commits. The
 commit of a command and its answer are one step in `MQos0Hold`, and two in
-`MShardQos0Hold`, where a Will can commit before a command given earlier. A
+`MStoredQos0Read`, where a Will can commit before a command given earlier. A
 stream brings one copy at most, in one page. Between a Will and another stored
 row nothing says which came first, and `InOrder` asks nothing.
 
@@ -234,7 +191,7 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `ReceiveStored` | A message with RETAIN that is a row for this absent session (`Owner::plan_admission`), or a SUBSCRIBE that commits a copy or opens a replay stream. | `a_retained_qos0_message_is_stored_for_the_absent_sessions_only`, `a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe` |
 | `Commit` | The store commits a command, or opens a replay stream; in `MQos0Hold`, the owner learns it, raises the key, and asks the question of the attach again. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session`, `a_row_said_after_the_reads_keeps_the_lane_closed`, `a_message_stored_at_qos1_closes_no_lane` |
 | `Refuse` | The store refuses a command, or commits it without a row for this session. | `a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command` |
-| `Fence` | A command stays without an answer and is fenced (`Effect::ResolveAndFence`); in `MShardQos0Hold`, issued again in the same step. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
+| `Fence` | A command stays without an answer and is fenced (`Effect::ResolveAndFence`); in `MStoredQos0Read`, issued again in the same step. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
 | `Reissue` | The fenced command is issued again, behind what was given since. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
 | `Page` | The replay page of a stream commits its copy, or ends the stream without one. | `a_long_replay_comes_whole_before_the_live_messages`, `live_qos0_waits_for_the_copies` |
 | `Remove` | A row expires, is purged, or goes with its subscription. | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |

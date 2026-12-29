@@ -12,18 +12,14 @@ SQLite or of the hardware.
 ## Scope
 
 `M1a` and `M1b` specify the admission of one owner against one store,
-which is the shape of the default runtime (`--delivery-shards 0`). They
-have no delivery claim: an admission that also carries one
-(`Recipe::ClaimedPublication`, `Recipe::MultiClaimedPublication`) is
-outside them in every mode, and so is, with `--delivery-shards K >= 1`
-(record 0066), the reservation of those claims by the Coordinator with
-the delivery shards (`InlineClaimOracle`).
+which is the shape of the runtime. They have no delivery claim: an
+admission that also carries one (`Recipe::ClaimedPublication`,
+`Recipe::MultiClaimedPublication`) is outside them.
 
 `M1Answers` refines the retention rule of `Answers`, code of the core
-that every owner runs. Its hypothesis I3 is an assumption on the store
+that the owner runs. Its hypothesis I3 is an assumption on the store
 writer and its result channel. It is raised below for a writer with one
-request lane; the writer of the sharded mode, which serves 1 + K lanes
-and takes those of the shards first, was not examined against it.
+request lane.
 
 ## Running
 

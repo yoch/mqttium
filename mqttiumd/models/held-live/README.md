@@ -69,7 +69,7 @@ own commit, which the broker no longer does.
 
 | Model action | In the broker | Replay |
 | --- | --- | --- |
-| `SubmitSubscribe`, `CommitSubscribe` | `CommitFacts::SubscriptionsChanged` with a `ReplayOrder` raises `live_mark` (`Lines::holds`), and a scan from the start is asked for (`Owner::read_from_the_start`). | `qos0_retained_replay_raises_live_mark_for_following_qos1_live_copies` |
+| `SubmitSubscribe`, `CommitSubscribe` | `CommitFacts::SubscriptionsChanged` with an `OpenedReplays` raises `live_mark` (`Lines::holds`), and a scan from the start is asked for (`Owner::read_from_the_start`). | `qos0_retained_replay_raises_live_mark_for_following_qos1_live_copies` |
 | `AdmitLive` | A live QoS 1/2 publish (`RETAIN=0`, or `RETAIN=1` after its store commit) charges `MemoryRoom` once, and enters the delivery line or waits in `held_live` with `live_mark` (`Lines::gives`). | `live_copy_is_stamped_with_store_commit_revision_not_route_revision` |
 | `AdmitRetainQos0` | A `RETAIN=1` QoS 0 publish commits to the store (advancing the store commit revision and overwriting the topic's retained entry at QoS 0, without bumping `route_revision` or taking `MemoryRoom`). | `overlapping_subscribes_with_qos0_retain_between_them_keep_order` |
 | `ServeReplayPage` | The store serves `Recipe::ReplayPage` for the oldest `replay_stream` (`entry.stored_rev <= cutoff_rev`), inserting rows at `order_rev = cutoff_rev` and ending the stream when exhausted. | `held_live_waits_behind_open_replay_stream_frontier_and_flushes_earlier_rev` |

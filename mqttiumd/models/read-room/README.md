@@ -1,7 +1,7 @@
 # The room of the stored messages
 
 `MReadRoom` models who reads next when the memory for the stored messages is
-short. One owner, a delivery shard or the only core, loads the messages of its
+short. The owner loads the messages of its
 sessions from the store, within one part of the outgoing memory. It is a TLA+
 model of one owner and its clients. `MWriteAttempt` models one step of it: which
 client is closed as silent. They prove nothing of the Rust code and replace none
@@ -362,35 +362,36 @@ the time that passes. The write to a client that is not slow always ends.
 
 The tests are in `owner/pubsub/tests/outgoing_bytes.rs` and `owner/tests.rs` of
 the core; in the broker those of the line are in `runtime/turns.rs`,
-`delivery_shard/fence_tests.rs` and `runtime_tests/page_admission.rs`, those of
+`runtime_tests/session_debt.rs` and `runtime_tests/page_admission.rs`, those of
 the slow clients in `runtime/room.rs`, that of a claim made again in
 `runtime_tests/combined_charging.rs`, and that of the table in
 `tests/limits_wire.rs`. Each guard names the tests that were seen to fail with
-its defect in the code.
+its defect in the code, but two that have only a neighbour, a test of another
+schedule: `mut-page-wakes-nobody` and `mut-end-of-connection-wakes-nobody`.
 
 | Model action | Rule | Code | Replay |
 | - | - | - | - |
 | `Publish` | a stored message makes its session wait | `Connections::mark_dirty_from` | none |
-| `Claim`, `ClaimWithoutRoom` | 3 | an inline claim committed with its admission (`Owner::plan_inline_claim`) | `a_claim_of_a_shard_does_not_wait_for_room`, `no_message_is_claimed_while_a_read_waits` (`mut-claim-passes-the-line`, `mut-new-content-while-a-read-waits`); `a_client_that_holds_enough_is_given_no_claimed_content` (`mut-a-claim-forgets-the-bound`); `what_waits_for_the_window_counts_for_a_client` (`mut-the-bound-forgets-what-waits-for-the-window`) |
+| `Claim`, `ClaimWithoutRoom` | 3 | an inline claim committed with its admission (`Owner::plan_inline_claim`) | `no_message_is_claimed_while_a_read_waits` (`mut-claim-passes-the-line`, `mut-new-content-while-a-read-waits`); `a_client_that_holds_enough_is_given_no_claimed_content` (`mut-a-claim-forgets-the-bound`); `what_waits_for_the_window_counts_for_a_client` (`mut-the-bound-forgets-what-waits-for-the-window`) |
 | `ReadMore` | 8 | `Owner::plan_page_read` for a connection that holds its first bound: `State::holds_enough` lets it read (`State::takes_more`), as much as `State::read_bytes` says | `a_client_that_reads_gets_long_stored_messages_in_few_turns`; `what_a_client_holds_past_its_first_limit_leaves_half_of_the_room` (`mut-beyond-the-half`, `mut-a-read-is-not-cut-to-the-half`); `a_client_does_not_wait_with_the_others_past_its_first_limit` (`mut-beyond-the-bound-before-those-that-wait`) |
 | `TakeRoom` | 1, 3, 5 | `Owner::plan_page_read` | `a_read_takes_the_room_of_its_page_before_it_is_asked_for` (`mut-room-after-the-read`, `mut-the-longest-only-alone`, `mut-any-room-is-enough`); `a_client_that_holds_enough_is_read_for_once_it_wrote` (`mut-no-bound-for-a-client`); `a_client_is_read_for_whatever_waits_behind_the_message_it_lacks` (`mut-the-bound-counts-what-cannot-be-sent`); `a_store_as_full_as_its_limit_is_delivered` (`released-rows-of-the-table`) |
 | `Wait` | 3, 6 | `ReadLine::wait`: the first in the line stays refused until the next event | `a_long_message_leaves_before_the_short_ones_that_come_after_it` |
 | `Read` | 1, 2 | `Effect::LoadWork`, whose page stops at its bound in bytes | `a_message_longer_than_a_page_is_read_alone` (`mut-same-bound-again`) |
-| `Apply` | 1, 2, 3 | `Owner::plan_work_page` | `a_message_longer_than_a_page_keeps_its_place` (`mut-empty-page-goes-behind`); `two_empty_pages_leave_their_sessions_in_order` (`mut-empty-page-goes-first`); `a_page_that_comes_lets_the_next_session_read` (`mut-page-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-a-page-keeps-what-cannot-be-sent`) |
-| `Write` | 4, 7 | the transport has taken the last byte of the PUBLISH: `Deliveries::mark_written`, or `Deliveries::written_through` for one without a report of its own | `a_written_message_gives_its_content_back` (`mut-content-leaves-at-the-acknowledgement`); `a_read_without_room_waits_for_the_write_that_gives_it_back` (`mut-written-content-wakes-nobody`); `a_client_is_read_for_when_another_one_has_moved_its_limit` (`mut-a-bound-that-moved-wakes-nobody`) |
+| `Apply` | 1, 2, 3 | `Owner::plan_work_page` | `a_message_longer_than_a_page_keeps_its_place` (`mut-empty-page-goes-behind`); `two_empty_pages_leave_their_sessions_in_order` (`mut-empty-page-goes-first`); `the_reads_that_wait_are_not_emitted` (`mut-page-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-a-page-keeps-what-cannot-be-sent`) |
+| `Write` | 4, 7 | the transport has taken the last byte of the PUBLISH: `Deliveries::mark_written`, or `Deliveries::written_through` for one without a report of its own | `a_written_message_gives_its_content_back` (`mut-content-leaves-at-the-acknowledgement`); `a_read_without_room_waits_for_a_release` (`mut-written-content-wakes-nobody`); `a_client_is_read_for_when_another_one_has_moved_its_limit` (`mut-a-bound-that-moved-wakes-nobody`) |
 | `Acknowledge` | 7 | PUBACK, or the end of a QoS 2 exchange | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-full-window-stays-in-line`); `an_acknowledgement_that_opens_the_window_names_its_session` (`mut-opened-window-asks-nothing`) |
 | `GiveUp` | 6 | `Owner::evict_unsendable_payloads`, then `Owner::give_back_unsendable` while the line waits | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-waiting-content-stays`); `a_page_takes_the_content_that_waits_behind_a_message_without_it` (`mut-content-behind-a-gap-stays`); `a_stored_qos0_message_behind_a_full_window_gives_its_content_back`, `a_message_finds_room_again_whatever_waits_behind_it` (`released-qos0`) |
 | `Begin` | 9 | `RoomNote::see` notes what the transport has got for a connection that holds some room of the stored messages, at the first look that sees something to write (`Noted`) | `the_time_of_each_begins_when_it_has_something_to_write` (`mut-only-the-first-look-sees-them`); `one_that_has_written_all_it_had_has_its_time_again` (`mut-a-time-stays-for-the-next-content`); `one_that_stops_is_silent_in_its_next_time`; `those_that_advance_are_closed_when_nothing_else_does_it` (`mut-a-time-starts-again-while-nobody-reads`) |
 | `Take` | 9 | the socket takes 1 KiB of what the client is given (`OutputProgress::taken`) | `those_that_hardly_advance_are_closed_first` |
-| `Send` | 9 | the socket gave some bytes of the peer (`OutputProgress::received`, stored by `ConnCore::note_received`) | `one_that_sends_is_not_silent`, `a_client_that_sends_slowly_is_not_the_silent_one`, `the_bytes_of_a_record_count_before_it_is_whole` (`mut-one-that-sends-is-silent`) |
-| `Stop`, `Resume` | 9 | the transport leaves the socket unread, or reads it again, at the end of a turn (`ConnCore::note_input`), and `OutputProgress::input_changes` counts it; `RoomNote::see` looks at the count | `a_read_stopped_by_a_full_lane_is_resumed_without_a_new_edge`, `an_input_left_unread_is_told_to_the_core`; `one_that_was_left_unread_is_not_silent` (`mut-one-left-unread-is-silent`, `mut-a-stop-counts-only-at-the-end`); `a_client_left_unread_is_not_the_silent_one` (`mut-one-left-unread-is-silent`) |
+| `Send` | 9 | the socket gave some bytes of the peer (`OutputProgress::received`, stored by `ConnCore::note_received`) | `one_that_sends_is_not_silent`, `threaded_a_client_that_sends_slowly_is_not_the_silent_one`, `the_bytes_of_a_record_count_before_it_is_whole` (`mut-one-that-sends-is-silent`) |
+| `Stop`, `Resume` | 9 | the transport leaves the socket unread, or reads it again, at the end of a turn (`ConnCore::note_input`), and `OutputProgress::input_changes` counts it; `RoomNote::see` looks at the count | `a_read_stopped_by_a_full_lane_is_resumed_without_a_new_edge`, `an_input_left_unread_is_told_to_the_core`; `one_that_was_left_unread_is_not_silent` (`mut-one-left-unread-is-silent`, `mut-a-stop-counts-only-at-the-end`); `threaded_a_client_left_unread_is_not_the_silent_one` (`mut-one-left-unread-is-silent`) |
 | `Over` | 9 | `ROOM_WAIT` has passed since `Noted::since`, and one more try was made if nothing was taken (`Noted::tried`) | `an_old_try_closes_nobody` |
 | `Unserved` | 9 | `ReadLine::unserved` is as old as `ROOM_WAIT` | `a_first_reader_that_leaves_restarts_nothing` (`mut-each-first-reader-starts-the-time-again`) |
 | `Close` | 9 | `RoomNote::close`; then the actions of `MWriteAttempt` | `those_that_advance_wait_until_each_has_had_its_time` (`mut-the-others-are-not-awaited`); `one_left_unread_is_closed_when_nothing_else_does_it` (`mut-one-left-unread-is-spared`) |
 | `Receive`, `Report` | the last one | the answer to a packet of the client goes to the transport; the end of its write is reported | `the_report_of_an_answer_is_not_that_of_a_message` (`mut-a-reply-is-taken-for-a-message`) |
 | `Ask`, `Answer` | 6 | the claim or the start of a delivery leaves for the store, and its answer comes | `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-operation-keeps-what-cannot-be-sent`) |
 | `Refuse` | 7 | a claim finds no room for its answer (`no_reply_room`), and `Draft::page_refused` is not set | `a_claim_without_room_for_its_answer_is_not_a_read_refused`, `a_claim_refused_for_its_answer_is_made_again` (`mut-a-refused-claim-waits-as-a-read`) |
-| `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_retired_session_leaves_the_line_of_the_reads`; `a_connection_that_ends_lets_the_next_session_read` (`mut-end-of-connection-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-end-keeps-what-cannot-be-sent`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-keeps-its-place`) |
+| `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_retired_session_leaves_the_line_of_the_reads` (`mut-end-of-connection-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-end-keeps-what-cannot-be-sent`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-keeps-its-place`) |
 | `Drop` | 1, 10 | the answer to a read of a connection that has ended (`Owner::page_gone`) | `a_page_holds_its_room_after_its_connection` (`mut-room-returns-with-the-connection`, `mut-dropped-answer-keeps-the-room`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-ends-the-next-one`) |
 | `Done` | nothing waits, and everything is acknowledged | none | none |
 
@@ -423,8 +424,8 @@ In the code before, `RoomNote::close` ended the connection itself:
   (`Connections::page_bytes`): it has one empty page less.
 - With `InTime` each client takes one message in its time, which is its first
   bound there. A client slower than that may be closed, as with one bound.
-- Expiry, removals and the frontier of a replay are in `message-expiry`,
-  `scan-frontier` and `inline-lease`.
+- Expiry, removals and the frontier of a replay are in `message-expiry` and
+  `scan-frontier`.
 - The window of a client is the same on each of its connections.
 - Times have no length here: each ends at any moment after it began. That the
   first in the line waits 2 s for silent clients, as many times as they fill the

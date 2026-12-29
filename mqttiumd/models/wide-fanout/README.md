@@ -14,8 +14,8 @@ has the core after one with the store in memory.
   (`StandaloneWideCommit`)
 - While its outcome is unknown, does it keep its places in the queues of its
   receivers, and do their claims wait? (`NoUnwindWhileUnknown`)
-- After its commit, is no message claimed for a receiver whose shard has not
-  read its copy? (`NoStaleLeaseAfterCommit`)
+- After its commit, is no message claimed for a receiver whose copy is not
+  read yet? (`NoStaleLeaseAfterCommit`)
 - Is a repeated command with other receivers a mismatch, and an identical one
   answered from the receipt? (`DigestMismatchDetected`)
 - Does the count of each queue stay exact through refusals, deliveries and

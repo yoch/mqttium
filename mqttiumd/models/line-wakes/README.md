@@ -89,7 +89,6 @@ mutant stands for all of them.
 - The limit of 5 seconds of an end whose packets do not leave.
 - More than one Will. Each has its own memory of what came back.
 - The bytes and the retained values: here they are one place.
-- A place that a delivery shard gives back: it comes by a third road.
 - The CONNECT that waits for the Will of its client.
 - The wakes of the threads themselves: `models/reactor-wake`.
 - The first lane may be found empty some time before the other one is read. The

@@ -144,7 +144,7 @@ separate evidence, not inferred from these model configurations.
 | `ConsumeResult` | Owner application of a correlated validated terminal result, not generic `StepOutcome::Applied`. | `mut-cross-hole`; core mutation `MUTANT_CONFIRM_UNKNOWN`. |
 | `RequestCollection` | `Effect::CollectReceipts` with three exact captured namespace frontiers. | Closure/gap configurations and the concrete same-operation/unknown-hole controls. |
 | `RetryCollection` | Replay the same metadata-only closure after uncertainty or while physical rows remain. | Both safety configurations; concrete duplicate/lost maintenance result. |
-| `ApplyCollection` | Atomic `DurableStore::collect_receipts(ReceiptCollection)`: durable logical retirement before visible deletion, exact physical counts. | `mut-delete-unclosed`, `mut-double-credit`; SQLite `MUTANT_DELETE_WITHOUT_CLOSURE` and `MUTANT_DOUBLE_RECEIPT_CREDIT`. |
+| `ApplyCollection` | Atomic `DurableStore::collect_receipts(ReceiptCollection)`: durable logical retirement before visible deletion, exact physical counts. | `mut-delete-unclosed`, `mut-double-credit`; store test `partial_collections_count_each_receipt_once` for the counts. |
 | `ObserveCollection` | `Input::ReceiptsCollected` applies absolute monotone closure, never adds `removed` as a fresh grant. | Both safety configurations and concrete late/repeated maintenance results. |
 | `LoseCollectionReply` | A committed collection can remain uncertain at its origin. | Safety configurations; concrete crash/commit and lost-result reception. |
 | `InjectLateReply` | An authentic old maintenance answer cannot regress absolute known closure. | Both safety configurations; concrete delayed/duplicate maintenance replies. |
@@ -152,8 +152,6 @@ separate evidence, not inferred from these model configurations.
 | `ReplayOld` | Retired operation check precedes physical rows; retained nonretired commands keep canonical-byte mismatch protection. | Safety configurations; concrete same/different old operation recipes. |
 | `Idle` | Scheduler choice, without a liveness promise or busy-loop proof. | Every configuration; production scheduling and maintenance reserve are independently tested. |
 
-The source constants `MUTANT_ALLOW_OLD_PUBLICATION` and
-`MUTANT_ALLOW_OLD_PAYLOAD` are the concrete counterparts of the two separate
-identity mutants. This table names contracts and intended predicates; the model
+The two identity mutants have no counterpart in the code. This table names contracts and intended predicates; the model
 remains a specification model rather than asserting a machine-checked Rust
 refinement or a global MQTT/storage proof.

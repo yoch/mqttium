@@ -206,8 +206,7 @@ flight; `cancellation_ends_idle_and_partial_socket_tasks` does not.
 `MDisconnectQueue` checks MQTT-3.14.4-1 on one connection from the moment
 a DISCONNECT is submitted for it. The coordinator has the DISCONNECT; a
 second producer has two PUBLISH packets in order, and the queue holds two
-frames. With `--delivery-shards K`, `K >= 1`, the second producer is the
-delivery shard on its own thread. With the single owner it stands for a
+frames. The second producer stands for a
 later submission of the coordinator: every submission takes the same
 mutex. The reader can hold a batch outside the mutex while either
 producer runs, and may end at any time (`ReaderEnds`).
@@ -216,13 +215,13 @@ producer runs, and may end at any time (`ReaderEnds`).
 prefix that contains it. It does not say that a queued DISCONNECT is
 written: `reach-no-disconnect` reaches a run that ends without it, because
 the task ended first. The `mut-no-seal` configuration keeps admission open
-as in the original sharded queue. The socket can then transmit the shard's
-PUBLISH after the coordinator's DISCONNECT. The `reach-drained-prefix`
+after the DISCONNECT. The socket can then transmit the second
+producer's PUBLISH after the coordinator's DISCONNECT. The `reach-drained-prefix`
 configuration witnesses an earlier PUBLISH reaching the wire, DISCONNECT
-being written next, and the shard's later submission being refused. On the
-original implementation the deterministic test detects the late admission
-at the shard handle. TLC follows that admitted frame through the socket
-write to exhibit the wire-order violation.
+being written next, and the later submission being refused. With the defect
+in the code the deterministic test detects the late admission. TLC follows
+that admitted frame through the socket write to exhibit the wire-order
+violation.
 
 What this model leaves out:
 
@@ -246,15 +245,15 @@ trace specification `trace/MDisconnectQueueTrace.tla`.
 **What it establishes, and only that.** The recorded run of fixture Q1
 (`q1_records_a_trace_of_the_disconnect_queue_family`, `net.rs`: one plain
 connection on loopback, its output held with `hold_output` while the
-shard's handle submits PUBLISH 1, the coordinator DISCONNECT (0x8e) and
-the shard PUBLISH 2, which is refused; then the hold is lifted, the real
+coordinator submits PUBLISH 1, DISCONNECT (0x8e) and PUBLISH 2, which is
+refused; then the hold is lifted, the real
 socket task writes, the client reads, the core closes the connection) is,
 in its recorded order, an execution of MDisconnectQueue
 (`SealOnDisconnect = TRUE`) that keeps `TypeOK` and `TerminalWire`, whose
 wire is the client's packets in the order read, and that ends `Finished`.
 Q1 under the test mutant `NO_SEAL` (in `ConnCore::try_send`, after
 `enqueue`: admission stays open after a DISCONNECT, `mut-no-seal`) is
-refused by the model with coverage disabled, at the shard's admission of
+refused by the model with coverage disabled, at the admission of
 PUBLISH 2, also when that packet is taken off the wire. Nothing is
 established about another schedule, a producer on another thread, TLS, a
 full queue or a closing connection.
@@ -265,8 +264,8 @@ name to family, replay and planted defect, identical to the kept traces.
 
 | Record | Actor | Emitted at | Model step | Observed |
 | - | - | - | - | - |
-| `Admit`, `ShardAdmit` | coordinator, shard 1 | `ConnCore::try_send`, after `enqueue`, under the output mutex | `Admit(p)`, the frame its producer's next | frame (`DISCONNECT`, `PUBLISH:<topic>`), queue length after |
-| `Refused`, `ShardRefused` | coordinator, shard 1 | `ConnCore::try_send`, the refusal of a sealed queue | `RejectSealed(p)` | frame, queue length |
+| `Admit` | coordinator | `ConnCore::try_send`, after `enqueue`, under the output mutex | `Admit(p)`, the frame its producer's next | frame (`DISCONNECT`, `PUBLISH:<topic>`), queue length after |
+| `Refused` | coordinator | `ConnCore::try_send`, the refusal of a sealed queue | `RejectSealed(p)` | frame, queue length |
 | `TaskRuns` | task | the fixture lifts the hold | a stutter; from here TLC takes the task's `TakeBatch` and `WriteOne`, hidden (the task's thread records nothing) | nothing |
 | `WriteReported` | coordinator | the fixture reads a `Written::Complete`, before the close or once the task finished | a stutter: the next packet whole on the wire, the frame the report's correlation names | the report, its frame |
 | `ClientRead` | client | the fixture reads one whole packet on the client socket | a stutter: the next packet of the wire | frame |
@@ -276,7 +275,7 @@ name to family, replay and planted defect, identical to the kept traces.
 A refusal for a closing connection or a full queue is emitted and refused
 as unsupported. Mandatory: both producers' `Admit`, `RejectSealed`,
 `TakeBatch`, `WriteOne`, and the drained prefix (wire PUBLISH 1 then
-DISCONNECT with the shard's later submission refused). `ReaderEnds` is not:
+DISCONNECT with the later submission refused). `ReaderEnds` is not:
 in Q1 the queue is written out before the close, and the model's
 `ReaderEnds` then has nothing to change.
 
@@ -290,8 +289,8 @@ twice and another not, a surplus report, a task end not read from the
 reactor, and a legal run (DISCONNECT first) refused for coverage only.
 
 **Not covered.** `MTakeoverInFlight` by this family: it is the family
-`takeover` below, recorded on real threads. In Q1 both producers run on
-the test thread (the shard's handle, not a shard thread).
+`takeover` below, recorded on real threads. In Q1 the test thread submits
+the frames of both producers.
 
 ### The family `takeover` (MTakeoverInFlight, real threads)
 
@@ -350,10 +349,10 @@ are flushed in batches: a run that takes before it reports is refused),
 coalesced or expiring writes (not recorded, refused if they occur), the
 `NotStarted` receipts (not in the model, not recorded),
 MQTT 5 (its DISCONNECT 0x8e is MDisconnectQueue's), TLS
-(`Deferred`), delivery shards, a late result of the old connection after
+(`Deferred`), a late result of the old connection after
 the new binding, or another schedule.
 
-**The runs.** K = 0 (the single owner, its writer threaded), plain TCP,
+**The runs.** The single owner, its writer threaded, plain TCP,
 MQTT 3.1.1. Unrecorded set-up: `take-sub` subscribes to `t` at QoS 1, a
 publisher connects, the SUBACK's receipt is read. The old connection's
 output is held (`hold_output`); the publisher's QoS 1 message makes the core

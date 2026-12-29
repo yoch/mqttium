@@ -10,6 +10,10 @@ leave after it all the same, when both come from one client on one topic.
 published them. `MStoredFirst` has the same order for a reader granted QoS 1,
 which gets from its session what is published at QoS 1 or 2.
 
+`MQos0Queue` and `MStoredFirst` give the lane, the reads and the sends to a
+delivery shard. The broker has no shards any more: its one owner does all of
+it, and "the shard" below is that part of the owner.
+
 `qos0-hold` has the order of the messages *published* at QoS 0, and the lane
 that is closed while a stored row has to go first. That rule is taken from it
 here, in one step.
@@ -185,7 +189,7 @@ Of `MRetainedValue`:
 - A store that never answers. What waits on such a topic waits as long as it
   does.
 
-Without shards there is no queue between the coordinator and the lane. Those
+The broker has no queue between the coordinator and the lane. Its
 behaviours are among the ones checked: the steps in which it is empty.
 
 ## Correspondence
@@ -205,7 +209,7 @@ The queue is `owner/qos0_queue.rs`.
 | `Take` | Disabled in the single-owner runtime. | none |
 | `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_copy_ends_with_the_connection_of_its_reader` |
 | `ReadRows` | A read of the rows starts (`Owner::plan_work`). | `a_reader_that_comes_back_gets_its_row_first` |
-| `SendRow` | A row is consumed, unless the connection is marked, which a shard looks at before each turn of work, and sent (`Owner::plan_work`, `Owner::plan_consumed`). | `a_reader_that_comes_back_gets_all_in_order` |
+| `SendRow` | A row is consumed, unless the connection is marked, which is looked at before each turn of work, and sent (`Owner::plan_work`, `Owner::plan_consumed`). | `a_reader_that_comes_back_gets_all_in_order` |
 | `Done` | Nothing is left to do. | none |
 
 Of `MQos0Room`:

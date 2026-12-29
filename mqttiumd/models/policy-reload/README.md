@@ -118,7 +118,7 @@ The coordinator's pass is three steps in the order of `Runtime::turn_from`:
 Every other thread acts between any two steps of the model, inside a pass
 as well as between passes: the signal thread, the writer (which executes
 a page, `WriterExec`, and sends its answer later, `WriterDeliverResp`),
-the store's answers, other traffic, a connection, a shard's claim and the
+the store's answers, other traffic, a connection, a claim and the
 clock. A pass reads one clock at its start (`turn_from(now)`, `passNow`),
 and the step judges a deferred page's instant by it, while the answer's
 retry instant is taken from a fresh reading (`Runtime::clock_now` in
@@ -153,8 +153,7 @@ Abstractions, each stated where the code is richer:
   touches the client (it refuses a carried CONNECT or holds it again,
   chosen by TLC);
 - one removed session: the per-turn budget of revocations
-  (`SESSION_EXPIRY_PER_TURN`) and the forwarding of purged copies to the
-  shards are left to the runtime and store tests;
+  (`SESSION_EXPIRY_PER_TURN`) is left to the runtime and store tests;
 - the writer's page is one step over the store (`begin_policy_purge`, then
   the page or the deferral): a claim between the two calls finds the fence
   already up, and the order on each store is checked by the stores'
@@ -495,7 +494,7 @@ without `begin_policy_purge`) is refused by the model without coverage,
 at that page's record. A clean reload whose purge is one page
 (`one-page`) is legal and refused for coverage only. Nothing is
 established about another schedule, a claim, a refusal of the core or the
-lifecycle, a failed read, the log or volatile store, delivery shards or
+lifecycle, a failed read, the log or volatile store or
 real threads.
 
 `--record` runs the tests `reload_records*` and requires `reload.ndjson`
@@ -570,7 +569,7 @@ malformed.
 | `StoreAnswers` | the store's answer to the removed principal's open, to its connection's detach, or to `Input::EndAbsentSession` | `reconcile_waits_for_an_open_in_flight_of_a_removed_user`, `a_reload_ends_after_revoking_the_session_of_a_removed_user` |
 | `LcFills` | other session expiries taking the lifecycle's room (`LifecycleQueue::expiries_waiting` at `SESSIONS`) | `a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once` |
 | `LcFrees` | the store's answer to those expiries, which signals the coordinator | not replayed: an expiry leaves the room when the core accepts it, before the store's answer (`reach-late-room-answer`) |
-| `Claim` | a delivery shard's claim, refused as fenced (`RejectReason::Fenced`) by the log and volatile stores while `purging` and the copy is unreadable | `reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge`, `purge_claims_nothing_new_between_pages_in_log_storage` |
+| `Claim` | a claim of a copy (by a delivery shard in the model, by the owner in the broker, which has no shards any more), refused as fenced (`RejectReason::Fenced`) by the log and volatile stores while `purging` and the copy is unreadable | `reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge`, `purge_claims_nothing_new_between_pages_in_log_storage` |
 | `ConnectArrives` | a CONNECT of a touched principal read by the coordinator (`Event::touches`) | `reconcile_a_user_connecting_between_swap_and_purge_is_held` |
 | `BarrierAnswered` | an admitted open's Will barrier answered (the open taken from the lifecycle queue is the drain's) | `reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge`, `reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge` |
 | `WillDue` | a Will becoming due (its delay elapsed, or its client lost), planned by the owner only while not gated (`Owner::set_will_gated`, `Runtime::continue_will_discovery`) | `a_will_due_during_an_event_is_published_once_the_event_ends` |

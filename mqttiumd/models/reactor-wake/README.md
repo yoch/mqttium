@@ -15,7 +15,7 @@ proof of that code, and none replaces its tests.
 
 ## Scope
 
-The four models describe the default runtime, `--delivery-shards 0`: one
+The four models describe the runtime with its one
 core thread, which alone publishes frames, notifies links, holds the
 wake-ups and takes what the transport tasks publish; the reactor threads;
 and the store worker where the storage mode has one.
@@ -77,7 +77,7 @@ checked by reading and by the tests below, not by TLC. The list, in
 - the core's input queues, deferred inputs and retries, queued work, the
   outbox and the retained output;
 - answers the direct store left in its local queues (the threaded writer
-  and delivery shards keep the confirming pass);
+  keeps the confirming pass);
 - peers left with queued input or pending work (`pending_peers`), pending
   will connects, the stale-frame sweep;
 - an expiry scan that can go on at once: a message-expiry page that left
@@ -385,8 +385,7 @@ violated when a held guard spanned a sleep. The configuration
 release and is declared violated: a holder takes its hold and keeps it, a
 message is queued for a blocked reactor under it, and nothing gives the
 wake-up. In the current single-owner code `Runtime::turn` always drops its
-hold guard before waiting.
-`9dfd568` and passes since. `hold-kept-liveness` stays as the
+hold guard before waiting. `hold-kept-liveness` stays as the
 counterexample of the earlier behaviour.
 
 ## MLaneOwed
@@ -485,7 +484,7 @@ its verdict is credited only if the same trace with its checks moved under
 the lock is accepted.
 Nothing is established about another schedule, the stress test
 `no_published_item_waits_for_the_timeout`, the runtime's served loops
-(`runtime.rs`, `writer.rs`, the shard workers) or a branch the run did not
+(`runtime.rs`, `writer.rs`) or a branch the run did not
 take.
 
 **The run.** It is ordered by the test without a sleep: producer2 takes the
@@ -549,7 +548,7 @@ read `pending` set from a swap that returned true: both linearise as one
 `ProducerSwap` that leaves `pending` set without the lock.
 
 **Verdicts and evidence.** As for the other families
-(`models/shard-stop/README.md`, "Trace check"); a real-thread trace is
+(`models/session-open-batch/README.md`, "Trace check"); a real-thread trace is
 also `malformed` for a thread hosting two actors or a record on another
 thread than its actor's, ordinals not 1..n on a thread, a lock's sections
 not numbered 1..N (a missing edge), a section split over threads or
@@ -610,7 +609,7 @@ attempts) have no trace check.
 | `ProducerHold` | `MReactorWake` | `Reactors::hold`: the thread-local `HOLDING` set to the pool (released: `held.store(true)`); `hold_wakes` of `net.rs`, called by `Runtime::turn` | `a_held_wake_up_is_given_when_the_hold_ends`; `a_hold_of_another_thread_does_not_defer_a_signal` (`net/reactor.rs`) |
 | `ProducerPreload` | `MReactorWake` | None: only the mutant `CheckBeforePush` reaches it | No deterministic replay |
 | `ProducerPush`, `ProducerOwe`, `ProducerReadHeld` | `MReactorWake` | `Link::ask_run`, `Shared::send`: push under the queue lock, `owing.store(true)`, `HOLDING.get() != self.pool` (released: `held.load()`) | `a_held_wake_up_is_given_when_the_hold_ends`: a notification under a hold; `a_hold_of_another_thread_does_not_defer_a_signal`: a send that holds nothing while another thread holds; the lost-message interleavings have no deterministic replay |
-| `ProducerRelease` | `MReactorWake` | The drop of the guard of `Reactors::hold` (`Held`): `HOLDING` restored (released: `held.store(false)`), then `Shared::release`, which kicks | `a_held_wake_up_is_given_when_the_hold_ends`; no holder waits before its release: `an_idle_shard_waits_without_holding_the_reactors_wake_ups` (`hold-kept-liveness` is the earlier behaviour) |
+| `ProducerRelease` | `MReactorWake` | The drop of the guard of `Reactors::hold` (`Held`): `HOLDING` restored (released: `held.store(false)`), then `Shared::release`, which kicks | `a_held_wake_up_is_given_when_the_hold_ends`; no test shows that a holder releases before it waits (`hold-kept-liveness` is the earlier behaviour) |
 | `ProducerKick`, `ProducerLoad`, `ProducerWake` | `MReactorWake` | `Shared::kick`: `owing.swap(false)`, `sleeping.load()`, `waker.wake()` | `a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline`; `a_held_wake_up_is_given_when_the_hold_ends` |
 | `ProducerUnhold` | `MReactorWake` | None: only the mutant `DebtReadBeforeRelease` of the released `global` hold reaches it | No deterministic replay: it needs a second sending thread |
 | `ReactorTake`, `ReactorHandle` | `MReactorWake` | `Shared::take` and the `Message::Run` arm of `run` | `a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline` |
