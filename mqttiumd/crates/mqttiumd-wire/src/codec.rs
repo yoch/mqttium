@@ -255,9 +255,40 @@ impl FilterRequests {
             Version::V311 if self.unsubscribe => 0,
             Version::V311 => self.filters,
         };
-        let remaining = 2 + codes;
-        let more = [128, 16_384, 2_097_152].iter().filter(|&&n| remaining >= n);
-        2 + more.count() + remaining
+        wire_size(2 + codes)
+    }
+
+    /// The next unit of storable filters, of `MAX_FILTERS` filters at most,
+    /// none after the last. Calls `on_item(Ok(filter))` for each filter in the
+    /// unit and `on_item(Err(code))` for preceding filters that the core is not
+    /// given; returns the number of filters in the unit (`0` when exhausted).
+    pub fn next_unit_with<'a>(
+        &mut self,
+        body: &'a [u8],
+        mut on_item: impl FnMut(Result<Filter<'a>, u8>),
+    ) -> Result<usize, Error> {
+        let mut input = Cursor {
+            bytes: body,
+            at: self.at,
+        };
+        let mut count = 0usize;
+        while count < MAX_FILTERS && !input.is_empty() {
+            let filter = Filter::read(self.version, self.unsubscribe, &mut input)?;
+            if self.to_core > 0 && filter.storable(self.longest) {
+                self.to_core -= 1;
+                on_item(Ok(filter));
+                count += 1;
+            } else if count == 0 {
+                // One behind as many as a client may have is answered as one
+                // that no store keeps.
+                on_item(Err(unstorable(self.version, self.unsubscribe)));
+            } else {
+                // Read again after the codes of this request.
+                break;
+            }
+            self.at = input.at;
+        }
+        Ok(count)
     }
 
     /// The next unit request, of `MAX_FILTERS` filters at most, none after
@@ -268,34 +299,19 @@ impl FilterRequests {
         body: &[u8],
         codes: &mut Vec<u8>,
     ) -> Result<Option<InboundPacket>, Error> {
-        let mut input = Cursor {
-            bytes: body,
-            at: self.at,
-        };
-        let mut unit = Vec::with_capacity(MAX_FILTERS);
-        while unit.len() < MAX_FILTERS && !input.is_empty() {
-            let filter = Filter::read(self.version, self.unsubscribe, &mut input)?;
-            if self.to_core > 0 && filter.storable(self.longest) {
-                self.to_core -= 1;
-                unit.push(filter);
-            } else if unit.is_empty() {
-                // One behind as many as a client may have is answered as one
-                // that no store keeps.
-                codes.push(unstorable(self.version, self.unsubscribe));
-            } else {
-                // Read again after the codes of this request.
-                break;
-            }
-            self.at = input.at;
-        }
-        if unit.is_empty() {
+        let mut unit = FilterUnit::new();
+        let count = self.next_unit_with(body, |item| match item {
+            Ok(f) => unit.push(f),
+            Err(code) => codes.push(code),
+        })?;
+        if count == 0 {
             return Ok(None);
         }
         unit_request(
             self.version,
             self.packet_id,
             self.unsubscribe,
-            &unit,
+            unit.as_slice(),
             self.identifier,
             self.longest,
             self.bridge,
@@ -949,9 +965,11 @@ fn connect_password<'a>(
     input.binary().map(Some)
 }
 
-/// A validated CONNECT whose fields still borrow from its packet body. Every
-/// MQTT 3.1.1 / 5.0 §3.1 rule and size bound has been checked before any owned
-/// bytes are copied (`client_connect`).
+/// A validated CONNECT whose fields still borrow from its packet body.
+/// `valid_connect` checks every MQTT 3.1.1 / 5.0 §3.1 rule and field size
+/// bound; `client_connect` then copies the slices into `SharedBytes` (which
+/// checks its copy limit on `client_id`, Will topic, and Will payload) and
+/// packages `WillProperties` and `Credentials`.
 pub struct ValidConnect<'a> {
     pub version: Version,
     pub will: Option<ValidWill<'a>>,
@@ -1246,17 +1264,12 @@ pub fn valid_connect<'a>(body: &'a [u8], bounds: Bounds) -> Result<ValidConnect<
 pub fn client_connect(body: &[u8], bounds: Bounds) -> Result<Connect, Error> {
     let valid = valid_connect(body, bounds)?;
     let peer_maximum = valid.peer_maximum;
-    let client_id = SharedBytes::copy_from(valid.client_id, valid.max_client_id).map_err(|_| {
-        #[cfg(feature = "mutants")]
-        let reason = crate::mutant::client_id_reason(valid.version, false, 0x85);
-        #[cfg(not(feature = "mutants"))]
-        let reason = 0x85;
-        Error {
+    let client_id =
+        SharedBytes::copy_from(valid.client_id, valid.max_client_id).map_err(|_| Error {
             peer_maximum,
-            reason,
+            reason: 0x85,
             ..oversized("ClientIdTooLarge")
-        }
-    })?;
+        })?;
     let will = valid
         .will
         .map(|will| {
@@ -1996,11 +2009,58 @@ pub fn disconnect_reason(reason: u8) -> Vec<u8> {
 }
 
 /// A filter of a SUBSCRIBE or UNSUBSCRIBE, as its packet carries it.
-struct Filter<'a> {
-    text: &'a [u8],
-    separators: usize,
-    qos: Qos,
-    options: SubscriptionOptions,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Filter<'a> {
+    pub text: &'a [u8],
+    pub separators: usize,
+    pub qos: Qos,
+    pub options: SubscriptionOptions,
+}
+
+impl<'a> Filter<'a> {
+    const EMPTY: Self = Self {
+        text: &[],
+        separators: 0,
+        qos: Qos::AtMostOnce,
+        options: SubscriptionOptions::DEFAULT,
+    };
+}
+
+/// Up to [`MAX_FILTERS`] borrowed filters in one core request unit, stored on
+/// the stack without allocating.
+struct FilterUnit<'a> {
+    items: [Filter<'a>; MAX_FILTERS],
+    len: usize,
+}
+
+impl<'a> FilterUnit<'a> {
+    const fn new() -> Self {
+        Self {
+            items: [Filter::EMPTY; MAX_FILTERS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, filter: Filter<'a>) {
+        self.items[self.len] = filter;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[Filter<'a>] {
+        &self.items[..self.len]
+    }
+}
+
+/// Reads one SUBSCRIBE or UNSUBSCRIBE filter entry from the start of `body`,
+/// returning the validated [`Filter`] and the number of bytes consumed.
+pub fn read_filter<'a>(
+    version: Version,
+    unsubscribe: bool,
+    body: &'a [u8],
+) -> Result<(Filter<'a>, usize), Error> {
+    let mut input = Cursor::new(body);
+    let filter = Filter::read(version, unsubscribe, &mut input)?;
+    Ok((filter, input.at))
 }
 
 impl<'a> Filter<'a> {
@@ -2148,12 +2208,16 @@ fn unit_request(
     })
 }
 
-fn subscribe(
+/// Validates a SUBSCRIBE or UNSUBSCRIBE body without copying filter bytes into
+/// `SharedBytes`, passing up to `MAX_FILTERS` leading storable filters to
+/// `on_unit` and returning its [`FilterRequests`] cursor and leading count.
+pub fn valid_subscribe_with<'a>(
     version: Version,
-    body: &[u8],
+    body: &'a [u8],
     unsubscribe: bool,
     bounds: Bounds,
-) -> Result<Packet, Error> {
+    mut on_unit: impl FnMut(Filter<'a>),
+) -> Result<(FilterRequests, usize), Error> {
     let mut input = Cursor::new(body);
     let packet_id = identifier(&mut input)?;
     let props = versioned_properties(
@@ -2195,30 +2259,43 @@ fn subscribe(
         to_core,
         at: input.at,
     };
-    let mut unit = Vec::with_capacity(MAX_FILTERS);
+    let mut unit_len = 0usize;
     while !input.is_empty() {
         let filter = Filter::read(version, unsubscribe, &mut input)?;
         requests.filters += 1;
-        if unit.len() < MAX_FILTERS.min(to_core) && filter.storable(longest) {
-            unit.push(filter);
+        if unit_len < MAX_FILTERS.min(to_core) && filter.storable(longest) {
+            on_unit(filter);
+            unit_len += 1;
         }
     }
     if outside {
         return Err(unsupported("SubscriptionOptionsOutsideProfile"));
     }
+    Ok((requests, unit_len))
+}
+
+fn subscribe(
+    version: Version,
+    body: &[u8],
+    unsubscribe: bool,
+    bounds: Bounds,
+) -> Result<Packet, Error> {
+    let mut unit = FilterUnit::new();
+    let (requests, unit_len) =
+        valid_subscribe_with(version, body, unsubscribe, bounds, |f| unit.push(f))?;
     // An empty list, read by a mutant alone, is answered with no code.
-    if unit.is_empty() || unit.len() < requests.filters {
+    if unit_len == 0 || unit_len < requests.filters {
         return Ok(Packet::Requests(requests));
     }
     // The ordinary case: one request the core takes as it is.
     unit_request(
-        version,
-        packet_id,
-        unsubscribe,
-        &unit,
-        props.subscription_id,
-        longest,
-        bounds.bridge,
+        requests.version,
+        requests.packet_id,
+        requests.unsubscribe,
+        unit.as_slice(),
+        requests.identifier,
+        requests.longest,
+        requests.bridge,
     )
     .map(Packet::Core)
 }
