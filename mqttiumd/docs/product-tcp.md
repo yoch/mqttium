@@ -837,6 +837,12 @@ SHOULD go to another member (MQTT 5 §4.8.2): the broker departs from it. A shar
 subscription is given no retained message, and it has no No Local: a member may
 get what it publishes. A group ends with its last member.
 
+So a worker whose session ends with its connection loses the work that waited for it
+when it stops, while the others are idle. Workers that must lose none connect with
+an identifier of their own that stays the same and a session that outlives the
+longest stop (Session Expiry Interval, or Clean Session 0), without Clean Start, and
+acknowledge a message once the work is done: each finds its own messages again.
+
 Information the protocol gives a server nothing to do with is validated and left unused: a User Property on CONNECT,
 SUBSCRIBE, UNSUBSCRIBE, an acknowledgement or DISCONNECT, the Reason String of an acknowledgement or of a DISCONNECT, and
 Request Response Information (no Response Information is returned).
