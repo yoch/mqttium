@@ -219,6 +219,19 @@ pub(super) fn in_frames(data: &[u8], lengths: &[usize]) -> Vec<u8> {
     bytes
 }
 
+/// The Pings that `in_frames` puts between the frames of `left` bytes.
+fn pings(mut left: usize, lengths: &[usize]) -> usize {
+    let mut count = 0;
+    for length in lengths.iter().cycle() {
+        count += 1;
+        left = left.saturating_sub(*length);
+        if left == 0 {
+            break;
+        }
+    }
+    count
+}
+
 /// The packets of a client are those it sent, wherever the frames and the
 /// writes cut them (MQTT-6.0.0-2), a body that is read straight into its
 /// packet included; the answer to its request is before any other byte.
@@ -269,17 +282,27 @@ fn the_packets_are_taken_whatever_the_frames_and_the_writes() {
                     assert_eq!(body.len(), packet_body(sent), "{case}");
                 }
                 assert_eq!(incoming.len(), sent.len(), "{case}");
-                // The last Ping has its Pong.
-                let mut heard = vec![0; ANSWER.len()];
-                driver.until(PATIENCE, || connection.output_progress().taken > 0);
-                client.read_exact(&mut heard).unwrap();
+                // The last Ping has its Pong: nothing is left to write.
+                let last_pong = (pings(stream.len(), lengths) - 1).to_be_bytes();
+                let mut heard = Vec::new();
+                client.set_nonblocking(true).unwrap();
+                let answered = driver.until(PATIENCE, || {
+                    let mut part = [0; 256];
+                    while let Ok(length @ 1..) = client.read(&mut part) {
+                        heard.extend_from_slice(&part[..length]);
+                    }
+                    heard.ends_with(&last_pong)
+                });
+                assert!(answered, "{case}: {heard:?}");
+                client.set_nonblocking(false).unwrap();
+                let pongs = heard.split_off(ANSWER.len());
                 assert_eq!(heard, ANSWER.as_bytes(), "{case}");
                 connection.close();
                 assert!(
                     driver.until(PATIENCE, || connection.is_finished()),
                     "{case}"
                 );
-                let mut heard = Vec::new();
+                let mut heard = pongs;
                 client.read_to_end(&mut heard).unwrap();
                 let mut heard = frames(&heard);
                 assert_eq!(heard.pop(), Some((CLOSE, vec![0x03, 0xe8])), "{case}");
