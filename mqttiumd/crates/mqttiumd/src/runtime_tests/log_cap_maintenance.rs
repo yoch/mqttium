@@ -14,6 +14,37 @@ const EXPIRING_RETAINED: [u8; 10] = [0, 1, b't', 5, 2, 0, 0, 0, 1, b'v'];
 /// How long the work may take to complete once the worker is released.
 const RELEASED: Duration = Duration::from_secs(30);
 
+/// Applies the answers of the store, up to the one that `own` knows: whether
+/// it says that the work was done. The answer to an earlier request may come
+/// first.
+fn own_answer(
+    runtime: &mut Runtime<'_>,
+    own: impl Fn(&ControlResponse) -> Option<bool>,
+    goes_on: &str,
+) -> bool {
+    loop {
+        let reply = next_control_reply(runtime);
+        let done = own(&reply);
+        runtime.apply_control_response(reply).expect(goes_on);
+        if let Some(done) = done {
+            return done;
+        }
+    }
+}
+
+/// `own_answer` to a clock checkpoint: `true` when it advanced the anchor.
+fn checkpoint_answer(runtime: &mut Runtime<'_>) -> bool {
+    own_answer(
+        runtime,
+        |reply| match reply {
+            ControlResponse::ClockCheckpoint { result, .. } => Some(result.is_ok()),
+            ControlResponse::ClockCheckpointDeferred { .. } => Some(false),
+            _ => None,
+        },
+        "the coordinator goes on after a clock checkpoint at the cap",
+    )
+}
+
 /// Submits a clock checkpoint as the coordinator does, and applies its
 /// answer. `true` when it advanced the anchor.
 fn clock_checkpoint(runtime: &mut Runtime<'_>) -> bool {
@@ -28,15 +59,7 @@ fn clock_checkpoint(runtime: &mut Runtime<'_>) -> bool {
             reading,
         })
         .unwrap();
-    let reply = next_control_reply(runtime);
-    let done = matches!(
-        &reply,
-        ControlResponse::ClockCheckpoint { result: Ok(_), .. }
-    );
-    runtime
-        .apply_control_response(reply)
-        .expect("the coordinator goes on after a clock checkpoint at the cap");
-    done
+    checkpoint_answer(runtime)
 }
 
 /// Clock checkpoints until one is refused at the cap.
@@ -60,15 +83,20 @@ fn own_sweep(runtime: &mut Runtime<'_>) -> Option<bool> {
     if runtime.message_expiry_request.is_none() || runtime.message_expiry_retry {
         return None;
     }
-    let reply = next_control_reply(runtime);
-    let done = matches!(
-        &reply,
-        ControlResponse::MessageExpiry { result: Ok(sweep), .. } if sweep.retained_removed > 0
-    );
-    runtime
-        .apply_control_response(reply)
-        .expect("the coordinator goes on after a sweep at the cap");
-    Some(done)
+    Some(own_answer(
+        runtime,
+        |reply| match reply {
+            ControlResponse::MessageExpiry { result, .. } => Some(
+                result
+                    .as_ref()
+                    .is_ok_and(|sweep| sweep.retained_removed > 0),
+            ),
+            ControlResponse::MessageExpiryDeferred { .. }
+            | ControlResponse::MessageExpiryUnknown { .. } => Some(false),
+            _ => None,
+        },
+        "the coordinator goes on after a sweep at the cap",
+    ))
 }
 
 /// The coordinator's own clock-checkpoint step, owed once the last one is
@@ -79,15 +107,7 @@ fn own_clock_checkpoint(runtime: &mut Runtime<'_>) -> Option<bool> {
     runtime.last_clock_checkpoint = Instant::now() - Duration::from_millis(30_500);
     runtime.expire_sessions().unwrap();
     runtime.clock_checkpoint?;
-    let reply = next_control_reply(runtime);
-    let done = matches!(
-        &reply,
-        ControlResponse::ClockCheckpoint { result: Ok(_), .. }
-    );
-    runtime
-        .apply_control_response(reply)
-        .expect("the coordinator goes on after a clock checkpoint at the cap");
-    Some(done)
+    Some(checkpoint_answer(runtime))
 }
 
 /// With a deferral pending, the wait's bound is at most its retry's
