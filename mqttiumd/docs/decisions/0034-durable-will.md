@@ -1,4 +1,4 @@
-# 0034 — Durable zero-delay QoS1 Will
+# 0034 — Durable Will
 
 Status: **Accepted with amendments** (21 November 2026, decided under the
 repository owner's delegation on the advice of the independent audit of
@@ -14,7 +14,10 @@ with the publications, and one of unknown outcome holds its own client; the
 Wills that are due are read together; and the
 readers it was claimed for; the limits are settings; see "Capacity and
 progress").
-Amended by 0037. The zero-delay QoS 1 Will supports both Retain values. Size
+Amended 29 December 2026, by the project owner (a Will may have a delay and
+properties; see "Delay and properties", which goes before what the other
+sections say of a Will without them).
+Amended by 0037. The Will supports both Retain values. Size
 durable intentions and their payloads independently of the number of
 connected transports. Record 0048 states the capacities of the runtime and
 their derivation; the sixteen-connection numbers below describe the bounded
@@ -25,9 +28,8 @@ the bounded profile of `runtime::Limits`. The connection limit is an option
 since record 0046 (proposed), and the queues sized for sixteen connections
 grow with it.
 
-A successful MQTT5 CONNECT may install a non-retained QoS1 Will with delay
-absent or zero. All other Will properties, including Message Expiry, are
-explicitly unsupported in this increment. MQTT5 §§3.1.2.5–8, 3.1.3.2.2,
+A successful CONNECT may install a Will. The first increment had a non-retained
+QoS1 Will without a delay or properties. MQTT5 §§3.1.2.5–8, 3.1.3.2.2,
 3.1.4, 3.14 and 4.1 define the network behavior.
 
 ## Authority and order
@@ -54,6 +56,43 @@ Normal cancellation is authoritative when its transaction commits. A crash
 before that commit cannot recover an unrecorded packet receipt. Graceful broker
 shutdown may defer Wills until restart, as permitted by §3.1.2.5. An accepted
 Open whose CONNACK was not received can also survive as a Will intention.
+
+## Delay and properties
+
+**A Will has one time at which it is due, fixed in the commit that records the
+loss of its connection:** the `observed_at` of that commit, plus the shorter of
+its Will Delay Interval and of what is left of its session (MQTT 5, 3.1.3.2.2).
+It is in the broker's one time (record 0030), as the end of the session is. What
+this record calls Pending is a Will whose due time is fixed. That time never
+moves later; the end of its session makes it due at once.
+
+| Event | What becomes of the Will |
+| --- | --- |
+| A CONNECT resumes that very session before the due time | Removed, in the commit of that Open (MQTT-3.1.3-9) |
+| The same at the due time or after it | The CONNECT waits until the Will is published |
+| A CONNECT with Clean Start 1 before the due time | The old session ends first, so the Will is due; the CONNECT waits for it |
+| A takeover | As a loss, then one of the lines above |
+| The broker starts, the Will was Armed | Its connection is taken as lost at the first instant of the start: the same rule |
+| The broker starts, the Will had a due time | The time stands; that of the stop counts as it does for the sessions |
+
+The store alone decides. It gives a Will to publish only if its time has come at
+the instant of the read, and an Open takes back only one whose time has not come
+at its own instant. The instants reach the store in order: the reads and the
+session commands share one lane, and an Open is never sent with an earlier
+instant than a read before it. The publication carries its instant, leaves it in
+the clock of the store as a session command does, and is refused for a Will that
+is not due. The answer of a read gives the next due time, for which the owner
+keeps one wake.
+
+The message of a Will has the properties that its CONNECT gave: Payload Format
+Indicator, Content Type, Response Topic, Correlation Data, and User Properties in
+their order (MQTT-3.1.3-10), under the rules of record 0053. They count in the
+bytes of the Will. Its Message Expiry Interval is counted from the instant of
+its publication, not while it waits.
+
+Session action 9 is the Open that carries a delay or properties; actions 0 to 8
+keep their bytes. Kinds 17, 18, 22 and 28 gain the instant of the publication
+after the identity of the Will.
 
 ## Admission independent of source lifetime
 
@@ -151,7 +190,7 @@ stopped all the others.
   command. Its final answer frees
   the client whatever it says.
 - A CONNECT waits until the store has no Will of its client and the owner holds
-  none. What a client publishes once it is back therefore comes after its Will,
+  none, except one that it takes back (see "Delay and properties"). What a client publishes once it is back therefore comes after its Will,
   which never replaces it.
 - Between a Will and what other clients publish on its topic, their Wills
   included, no order is promised if the store refused or lost the Will: it is

@@ -12,7 +12,10 @@ clock's origin is read). Amended 26 December 2026, by the project owner
 new work may take).
 Amended 26 December 2026, by the project owner (the numbers of decision
 0069, section 4: thirty-two operations at once, twenty-four of them ends).
-Message Expiry, Will, finite-session eviction and general migration are separate.
+Amended 29 December 2026, by the project owner (the due time of a Will is in the
+same time, from the same closure observation as the end of its session; record
+0034).
+Message Expiry, finite-session eviction and general migration are separate.
 
 ## Profile and authority
 

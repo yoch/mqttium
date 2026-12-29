@@ -172,17 +172,17 @@
     {
       "decision": "0030",
       "path": "docs/decisions/0030-finite-session-expiry.md",
-      "sha256": "ac173f55e0d8ee5bdd54629943d846dfd8a4d02ce799bbd3de6962b138fce680"
+      "sha256": "90c42a7e4be29f86eeeef251eb7cdeac05cee251c773a2e228d5501a094002d3"
     },
     {
       "decision": "0031",
       "path": "docs/decisions/0031-hierarchical-subscriptions.md",
-      "sha256": "0f83d8bca6503b1367217f43ffdaee20d108a54adb9093eb2a884bebe61a1000"
+      "sha256": "0d9be143e6a131166234dae8b83b9829055aab5c866e9766aeda97ade4a14a8c"
     },
     {
       "decision": "0032",
       "path": "docs/decisions/0032-durable-retained.md",
-      "sha256": "d762bb51c97f39aafbf53b278d3671c61beff6e2a0b213f15dc1a7d6d81f289f"
+      "sha256": "5acb09785cf8493649a8c762692aa239db22e3f413c44a9edc05f950d5f39e69"
     },
     {
       "decision": "0033",
@@ -192,7 +192,7 @@
     {
       "decision": "0034",
       "path": "docs/decisions/0034-durable-will.md",
-      "sha256": "343721d9e4ee9fe2f11e13dcd059c370aa823cdbae46bd2f528a80a41dc5ee46"
+      "sha256": "8a5fdef8a0ce3f9546dbca31091233cd299a39f19bf68d59cf0e305bb2f79594"
     },
     {
       "decision": "0035",
@@ -207,7 +207,7 @@
     {
       "decision": "0037",
       "path": "docs/decisions/0037-retained-will.md",
-      "sha256": "3322f9990a0e5c0aea656c8988df7baa235c59558d780be1f8d12ec569c0d140"
+      "sha256": "19b2eaeb7b4809dc99a334876e9f50c968bfa7199d6d1c332e1946e035d9dcfb"
     },
     {
       "decision": "0038",
@@ -267,7 +267,7 @@
     {
       "decision": "0049",
       "path": "docs/decisions/0049-functional-compatibility.md",
-      "sha256": "ed47f196d3d6de189326ad8fe267ede2a5d8dbeeba87399e4c9dc07b7b21e5b4"
+      "sha256": "0d8c0f7fd8cbf6b6f01666de6a6e45f6016dd433e754f4c5f84eb2e4259e0919"
     },
     {
       "decision": "0050",
@@ -277,7 +277,7 @@
     {
       "decision": "0051",
       "path": "docs/decisions/0051-core-scaling-indexed-routing-and-credits.md",
-      "sha256": "16dd577c9dfdedfd4726827e84bb7c895abc06bdd11998d72cc68ef7f8bc2383"
+      "sha256": "7c6d275f2c937d714b4e32eac644634bbf29c735a5e090af3fd95aec137d2a87"
     },
     {
       "decision": "0052",
@@ -287,7 +287,7 @@
     {
       "decision": "0053",
       "path": "docs/decisions/0053-publish-properties.md",
-      "sha256": "d05502749a92e02e2f493e44d0a1635c7abc7d63c48a662093fb528b725d34c5"
+      "sha256": "d612a196e77d3f72ef7924bad3f4bd9b36caff4ee57665a2f39d56707687de14"
     },
     {
       "decision": "0054",
@@ -312,7 +312,7 @@
     {
       "decision": "0058",
       "path": "docs/decisions/0058-client-disconnect-reasons-and-tls-close-notify.md",
-      "sha256": "551cc01f0ca55e74ff6d6b8caa2222c0ef51237a0dfdba240b3010bdac114f37"
+      "sha256": "cd975575def208d5c9997a5d5e504671ec30f4cd9abe0c2cd6b75b36aae5403a"
     },
     {
       "decision": "0059",
@@ -387,7 +387,7 @@
     {
       "decision": "0076",
       "path": "docs/decisions/0076-half-closed-transport.md",
-      "sha256": "54cadabfee4bb8c9117ed3844d47c3821d9bb1a336d0fd46afc2d6f788693d75"
+      "sha256": "e728edd2be54a0177ee87c162b58a6759d3c95b2599a6939f25e97bf6967fddd"
     },
     {
       "decision": "0077",
@@ -432,7 +432,7 @@
     {
       "decision": "0085",
       "path": "docs/decisions/0085-message-contents-by-number.md",
-      "sha256": "bcae39fe81af9f1537b58cc27bc463070c16287ca14378c6bdce9df6253aee33"
+      "sha256": "471d3ea4517a7c323cdb5493eda7ff7edad9773281b22770a53aa90118fb0e96"
     },
     {
       "decision": "0086",

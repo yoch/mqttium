@@ -28,7 +28,8 @@ code: sessions (`global_max_clients`, 4,096 by default, 1 to 1,000,000); subscri
 10,000,000); Wills (`mqttiumd_max_wills`, one for each client by default and 4,096 at least, 1
 to 1,000,000); retained messages (`mqttiumd_max_retained_messages`, 100,000 by default, 1 to 1,000,000;
 4,096 and no more until 29 December 2026), the default of these two being lower where `mqttiumd_max_stored_messages` is written lower;
-receivers of one message (`mqttiumd_max_receivers`, one for each client by default, 1 to
+receivers of one message (`mqttiumd_max_receivers`, as many as subscriptions by default, since a client
+counts once more for each group that chose it, 1 to
 1,000,000; how those of more than 1,024 are served is in the last section). The bytes of the
 stored
 messages, retained ones and Wills included, have one limit (`mqttiumd_stored_messages_limit`),

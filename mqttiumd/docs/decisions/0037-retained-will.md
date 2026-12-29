@@ -1,11 +1,13 @@
-# ADR 0037 — Retained zero-delay Will
+# ADR 0037 — Retained Will
 
-Status: **Accepted** (21 November 2026, by the repository owner).
+Status: **Accepted** (21 November 2026, by the repository owner). Amended
+29 December 2026, by the project owner (a retained Will may have a delay and
+properties).
 
 MQTT 5 sections 3.1.2.5–3.1.2.8 and 3.3.1.3 govern the CONNECT Will
 Retain bit, the resulting publication and empty retained payloads. The
-existing QoS 1, zero-delay Will accepts either value of that bit. Will
-Message Expiry and other Will properties beyond a zero delay are refused.
+Will accepts either value of that bit. Its delay and its properties are those
+of record 0034.
 
 ## Durable authority
 

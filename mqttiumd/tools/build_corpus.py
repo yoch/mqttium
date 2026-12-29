@@ -4116,7 +4116,7 @@ ok("store-snapshot-will-pending.json", will_pending_snapshot)
 ok("store-snapshot-will-source-gone.json", edited(will_pending_snapshot,
     lambda v: v.update(sessions=v["sessions"][:-1])))
 # No targets means the normal completed publication need not be archived.
-will_publication_recipe = (b"MQDR".hex() + be(1, 2) + be(17, 1) + scoped(42) + scoped(40)
+will_publication_recipe = (b"MQDR".hex() + be(1, 2) + be(17, 1) + scoped(42) + scoped(40) + be(200)
     + scoped(43) + be(2) + be(len(will_topic), 2) + will_topic.hex()
     + scoped(44) + be(len(will_payload)) + be(0) + be(0) + be(0) + be(1) + be(0, 1))
 will_published_snapshot = copy.deepcopy(will_pending_snapshot)

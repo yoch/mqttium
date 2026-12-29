@@ -13,6 +13,10 @@ Size.
 Amended 26 December 2026, by the project owner (a client that exceeds
 the Receive Maximum at QoS 1 waits).
 
+Amended 29 December 2026, by the project owner (one copy for all the
+subscriptions of a client, with their identifiers; shared subscriptions for
+MQTT 3.1.1 clients).
+
 ## Context
 
 The product is meant to replace Mosquitto 2.0.21 for the clients that use
@@ -69,10 +73,10 @@ and the bench entry names this record.
    published.
 2. *A message that matches several subscriptions of one client is sent
    once, at the highest granted QoS.* MQTT-3.3.4-2 requires that copy and
-   allows more; Mosquitto sends one for each subscription. One copy is
-   kept while Subscription Identifiers are not offered, since without
-   them a client cannot tell the copies apart. The lot that brings
-   Subscription Identifiers decides again.
+   allows more; Mosquitto sends one for each subscription. The copy has
+   the Subscription Identifiers of all those that match (MQTT-3.3.4-3,
+   MQTT-3.3.4-4), so a client that gives some knows them all from it. The
+   copy of a shared subscription is another one, with its own identifier.
 3. *A refusal names its cause as precisely as the specification lets
    it.* PUBCOMP 0x92 for a PUBREL whose identifier is unknown, DISCONNECT
    0x90 for a Topic Name with a wildcard, 0x82 for an invalid Topic
@@ -83,9 +87,8 @@ and the bench entry names this record.
 
 **An extension of Mosquitto is decided with the feature it extends.**
 Mosquitto offers shared subscriptions to MQTT 3.1.1 clients; in 3.1.1 a
-filter that begins with `$share/` is an ordinary filter. mqttiumd answers
-it 0x80 until the lot of shared subscriptions (CMP-002), which decides
-whether 3.1.1 clients are offered them.
+filter that begins with `$share/` is an ordinary filter. mqttiumd offers
+them to these clients too, as Mosquitto does (CMP-002).
 
 **A new difference of these kinds is brought to the owner.** The bench
 fails on an unclassified difference; the person who classifies one as
@@ -113,8 +116,6 @@ it to a record.
 
 ## Left open
 
-- Shared subscriptions for MQTT 3.1.1 clients, with CMP-002.
-- One copy or one for each subscription, with Subscription Identifiers.
 - The two `reference-nonconformant` cases close a connection that
   Mosquitto keeps. A deployment whose clients exceed Receive Maximum or
   the announced size by a defect of their own will see disconnections it

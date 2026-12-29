@@ -3,6 +3,8 @@
 Status: **Accepted** (27 November 2026, by the repository owner after the validation of `9dfd568`, report 0043; proposed on 22 November 2026).
 
 Amended 26 December 2026, by the project owner (what bounds the properties).
+Amended 29 December 2026, by the project owner (the properties of a Will; the
+Topic Aliases of a client).
 
 ## Context
 
@@ -63,7 +65,9 @@ Correlation Data, Payload Format Indicator, and ordered User Properties.
 - MQTT 5 publishers and subscribers exchange all five application properties
   end-to-end across QoS 0, QoS 1, QoS 2, retained replay, durable SQLite
   restarts, and volatile snapshots.
-- Will properties (other than zero Will Delay Interval) remain outside the
-  received profile and continue to be refused explicitly.
-- Topic Aliases (`0x23`) remain disabled (`Topic Alias Maximum = 0`, refused
-  with `0x94`).
+- The message of a Will has the same properties, under the same rules
+  (record 0034).
+- A client may give Topic Aliases (`0x23`), up to `max_topic_alias` of its
+  listener, 10 by default; a larger one is refused with `0x94`. They end with
+  the connection and never pass the broker: it stores and sends the whole
+  topic, and gives no alias itself.

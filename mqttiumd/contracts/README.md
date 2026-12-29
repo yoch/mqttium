@@ -65,6 +65,7 @@ or a reception stays bound to the digest it names.
 | 28 December 2026 | Record 0088 added: one storage engine for the modes `durable` and `log`; the requirement register regenerated | `589ee869e7005622b69043081be2f469cde8c7a4ade4b504433cef71e1804eca` | `0fb638c92514e930a8588cc1a24b3c42f0b5abb2c39931486b0e0a3735cee64b` |
 | 28 December 2026 | Records 0088 and 0014 say what stays in memory in `durable`, and its two limits; the requirement register regenerated | `0fb638c92514e930a8588cc1a24b3c42f0b5abb2c39931486b0e0a3735cee64b` | `b0bfc1cc044f13f1ae9cb9b42a7f66b09f63dee715c8e70f503ddea5ef4e8bb4` |
 | 29 December 2026 | Records 0032, 0051 and 0085, and the registry of the retained messages: a SUBSCRIBE opens a replay that its client reads in pages (`retained.replay.page`), 100,000 retained messages by default; `max_replay_candidates` leaves the product-event schema; the requirement register regenerated | `b0bfc1cc044f13f1ae9cb9b42a7f66b09f63dee715c8e70f503ddea5ef4e8bb4` | `4b9e65609a35d2c581175d90db5f0f27631e9980c2a7278a669b208f3d7fe950` |
+| 29 December 2026 | Records 0030, 0031, 0032, 0034, 0037, 0049, 0051, 0053, 0058, 0076 and 0085, and the registry of the Wills: shared subscriptions, Subscription Identifiers and Topic Aliases are served, a Will may have a delay and properties and is taken back by a client that returns in time (`will.taken_back`), and an altered content is given to nobody; the requirement register regenerated | `4b9e65609a35d2c581175d90db5f0f27631e9980c2a7278a669b208f3d7fe950` | `c3efd76c0e97f8b5b6fe10c26092e32e29c13c880d345e31ebdff97f220be25d` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).
@@ -778,14 +779,15 @@ not become qualifying through this reader extension.
 
 The product profile `tcp-hierarchical-pubsub-v1` advertises wildcard subscriptions
 and No Local, with shared subscriptions and Subscription Identifiers unavailable.
+The broker of today serves both (record 0031).
 Six bounded startup capability fields fit within the event details limit40;
 unknown fields remain subject to the existing bounded primitive representation.
 
 ### Durable zero-delay Will (Proposed0034)
 
 The product profile `tcp-will-pubsub-v1` supports non-retained QoS1 Will,
-with Will Delay absent or zero. Other Will properties, including Message
-Expiry, are explicitly refused. SQLite schema10 is a new explicit format;
+with Will Delay absent or zero. The broker of today serves the delay and the
+other Will properties (record 0034). SQLite schema10 is a new explicit format;
 old formats remain refused without modification or implicit migration.
 The separate reserve is 256 installed/pending intentions and 8 MiB of Will
 bytes; topic and payload are of at most 65,535 bytes each.
@@ -798,7 +800,7 @@ u32-length payload. Action6 `EndWill` carries the exact session guard,
 expiry, original u64 closure observation and publication boolean.
 
 New kind17 `WillPublication` carries OperationId, installing Open OperationId
-(Will occurrence), PublicationId, route revision, u16-length topic, PayloadId,
+(Will occurrence), the u64 instant of the publication, PublicationId, route revision, u16-length topic, PayloadId,
 u64 payload length, the four u64 costs, then one u8 target count. Each target
 contains SessionId, revision, u32 delivery index, effective QoS and cause.
 There are at most16 targets, strictly increasing by SessionId with consecutive

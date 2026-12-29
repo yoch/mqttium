@@ -57,6 +57,9 @@
     "sqlite_schema": 15,
     "storage_mode": "volatile",
     "subscription_identifiers": false,
+    "topic_alias_maximum": [
+      10
+    ],
     "wildcard_subscriptions": true,
     "will": true,
     "will_delay_interval": 0,

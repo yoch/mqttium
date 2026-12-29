@@ -106,8 +106,9 @@ the existing typed, pre-allocation budgets plus the inventory bounds.
 
 ## Scope
 
-No Message Expiry, Will, shared subscriptions, Subscription Identifiers or
-outgoing QoS2. Replay duplicates from distinct requested filter occurrences are
+No Message Expiry, Will or outgoing QoS2. A shared subscription is given no
+retained message; a copy has the Subscription Identifier of its subscription
+(record 0031). Replay duplicates from distinct requested filter occurrences are
 intentional; live overlap remains aggregated. Local QoS0 publish completion is
 not evidence of commit or subscriber receipt. New receptions are system tests,
 not an extension of the oracle's historical qualifying QoS2 scope.

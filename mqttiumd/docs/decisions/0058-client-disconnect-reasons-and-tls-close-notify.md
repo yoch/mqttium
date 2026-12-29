@@ -60,8 +60,8 @@ when the compatibility bench has a scenario for it.
   supplies a validated response limit, so both are closed without a CONNACK;
   the class is what the `packet_refused` event records.
 - An empty PUBLISH Topic Name is `EmptyTopicName`, a Protocol Error answered
-  with DISCONNECT 0x82. Topic Alias Maximum 0 is announced and any alias is
-  refused first with 0x94, so an empty name never designates a topic. The
+  with DISCONNECT 0x82, unless a Topic Alias of the connection gives the topic
+  (record 0053). An alias that nothing defined is a Protocol Error too. The
   check is at the PUBLISH call site: `codec::topic` is shared with the Will
   Topic, the Response Topic and the policy validation, which keep Topic Name
   Invalid (0x90), as does a Topic Name holding a wildcard.

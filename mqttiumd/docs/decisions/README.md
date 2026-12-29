@@ -45,13 +45,13 @@ its source; a test fails when the register and the records drift apart.
 | [0028](0028-outgoing-packet-identifier-reuse.md) | Accepted | Recyclable outgoing Packet Identifiers and immutable PUBACK observations | Product |
 | [0029](0029-explicit-session-lifecycle.md) | Accepted with amendments | Explicit bounded zero/infinite session lifecycle, receipted attachments, target-only cancellation and physical cleanup | Product |
 | [0030](0030-finite-session-expiry.md) | Accepted | Finite session expiry with a durable temporal anchor | Product |
-| [0031](0031-hierarchical-subscriptions.md) | Accepted | Hierarchical subscriptions and per-destination aggregation | Product |
+| [0031](0031-hierarchical-subscriptions.md) | Accepted | Hierarchical and shared subscriptions, Subscription Identifiers, and per-destination aggregation | Product |
 | [0032](0032-durable-retained.md) | Accepted | Topic-owned retained references, atomic frozen replay, ordered RH and live RAP | Product |
 | [0033](0033-message-expiry.md) | Accepted with amendments | Original message lifetime, in the broker's one time, and bounded expiry | Product/system reception |
-| [0034](0034-durable-will.md) | Accepted with amendments | Durable zero-delay QoS1 Will and source-independent intentions | Product and bounded system reception |
+| [0034](0034-durable-will.md) | Accepted with amendments | Durable Will, with a delay and properties, and source-independent intentions | Product and bounded system reception |
 | [0035](0035-private-mtls-profile.md) | Accepted with amendments | TLS 1.3, durable ClientID ownership and topic grants | Product |
 | [0036](0036-offline-monotone-policy.md) | Accepted | Offline inventory, checked backup and atomic monotone authority transition | Product and SQLite |
-| [0037](0037-retained-will.md) | Accepted | Retained zero-delay Will | Product |
+| [0037](0037-retained-will.md) | Accepted | Retained Will | Product |
 | [0038](0038-mqtt311-wire-profile.md) | Accepted | MQTT 3.1.1 wire profile | Product |
 | [0039](0039-per-filter-subscribe-authorization.md) | Accepted | Per-filter SUBSCRIBE authorization | Product |
 | [0040](0040-mqtt311-incoming-qos2.md) | Accepted | Incoming QoS 2 on MQTT 3.1.1 | Product |
@@ -99,7 +99,7 @@ its source; a test fails when the register and the records drift apart.
 | [0082](0082-tls-handshake-budget-backlog.md) | Accepted | A TLS client waits for a handshake place once it has sent its first record: at most `mqttiumd_tls_max_handshakes` handshakes at once per TLS listener (64 by default); on a full broker, the clients slow to send it lose their room first | Runtime |
 | [0083](0083-product-event-wall-clock-time.md) | Accepted | The v1 product-event schema admits `time`, the wall clock of a record in RFC 3339 UTC with microseconds, written when `log_timestamp` is on; `seq` keeps ordering the records; a journal file that failed ends the run at `audit` and is tried again at `ops`; `schema_version` stays 1 | Contract, runtime |
 | [0084](0084-claim-reading-follows-the-witness-code.md) | Accepted | The reading of a conformance claim is bound to the code of its witness, not to its comments or layout, and to its mutant as written; present digests only, no history | Conformance register |
-| [0085](0085-message-contents-by-number.md) | Accepted | The content of a message is stored once, under a number (SQLite schema 24/25) | `mqttiumd-store-sqlite` |
+| [0085](0085-message-contents-by-number.md) | Accepted | The content of a message is stored once, under a number (SQLite schema 28/29) | `mqttiumd-store-sqlite` |
 | [0086](0086-statistics-topics.md) | Accepted | The broker publishes its statistics under `$SYS`, from memory, with the names and the forms of Mosquitto | Core, runtime |
 | [0087](0087-messages-in-memory-for-sessions-that-end.md) | Accepted | The messages at QoS 1 and 2 of a session that ends with its connection stay in memory, within a limit; a PUBLISH that leaves nothing to store waits for no commit (completes 0023, 0025, 0026, 0040, 0041, 0046, 0048, 0055, 0056, 0060) | Core, runtime |
 | [0088](0088-one-storage-engine-for-durable-and-log.md) | Accepted | The modes `durable` and `log` have one storage engine, the log; in `durable` the contents of the messages are in the database, and the number of the stored messages is limited by the memory too (completes 0075; amends 0045, 0052, 0055, 0059) | `mqttiumd-store-volatile`, `mqttiumd-store-sqlite`, `mqttiumd` |

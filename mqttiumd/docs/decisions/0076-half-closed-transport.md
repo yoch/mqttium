@@ -209,8 +209,8 @@ the connection when the end is queued.
 not when the Will and the session's end are published: those are queued at
 the close (`finish_close`), after the transport has finished and, with
 delivery shards, after the detach, and the store's pipeline follows. This
-broker accepts only a Will Delay of zero, and MQTT 5.0 (3.1.2.5) allows the
-Will after the network connection closed. The flushing generation stays in
+delays a Will without a Will Delay Interval by that much, and MQTT 5.0 (3.1.2.5)
+allows the Will after the network connection closed. The flushing generation stays in
 the core's table until that close, so a CONNECT of the same Client
 Identifier takes the take-over path and cannot commit before the retiring
 generation's Will and session end are queued.
