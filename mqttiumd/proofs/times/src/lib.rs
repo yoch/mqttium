@@ -13,7 +13,7 @@ mod harnesses {
     #[kani::proof]
     fn keep_alive() {
         let seconds: u16 = kani::any();
-        let limit = keep_alive_enabled(seconds).then(|| keep_alive_ms(seconds));
+        let limit = (seconds != 0).then(|| keep_alive_ms(seconds));
         let ms = u64::from(seconds) * 1_500;
         assert!(
             limit == (seconds != 0).then_some(ms),
@@ -57,6 +57,44 @@ mod harnesses {
     }
 
     #[kani::proof]
+    fn connect_deadline() {
+        let budget = duration();
+        let (arriving, taken, begun): (bool, bool, bool) = kani::any();
+        let span = connect_span(budget, arriving, taken, || begun);
+        let fire = span.and_then(|d| fire_after(d, true));
+        let extra = if taken && begun { 2 } else { 0 };
+        let seconds = budget.as_secs().checked_add(extra);
+        let expected = seconds
+            .map(|s| Duration::new(s, budget.subsec_nanos()))
+            .unwrap_or(Duration::MAX);
+        assert!(
+            span == (!arriving).then_some(expected),
+            "T16: only a taken takeover gains two seconds"
+        );
+        let nanos = budget.subsec_nanos() + 1;
+        let carry = nanos == 1_000_000_000;
+        let first = seconds
+            .and_then(|s| s.checked_add(u64::from(carry)))
+            .map(|s| (s, if carry { 0 } else { nanos }));
+        assert!(
+            fire.map(|d| (d.as_secs(), d.subsec_nanos())) == if arriving { None } else { first },
+            "T17: strict CONNECT eligibility or unrepresentable"
+        );
+        kani::cover!(arriving && span.is_none(), "transport owns time");
+        kani::cover!(!taken && begun && fire.is_some(), "untaken");
+        kani::cover!(taken && !begun && fire.is_some(), "ordinary take");
+        kani::cover!(
+            taken && begun && carry && fire.is_some(),
+            "takeover and carry"
+        );
+        kani::cover!(!arriving && seconds.is_none(), "extension saturates");
+        kani::cover!(
+            !arriving && seconds.is_some() && fire.is_none(),
+            "strict step exhausted"
+        );
+    }
+
+    #[kani::proof]
     fn ordered_grid() {
         let (a, b) = (duration(), duration());
         kani::assume(a <= b);
@@ -64,6 +102,9 @@ mod harnesses {
             grid_cell(a) <= grid_cell(b),
             "T4: cells do not go backwards"
         );
+        // The final whole second contains only six representable tenths.
+        kani::assume(b.as_secs() <= u64::MAX / 10);
+        kani::assume(b.as_secs() != u64::MAX / 10 || b.subsec_nanos() < 600_000_000);
         assert!(
             !same_cell(a, b)
                 || (b.as_secs() == a.as_secs()
@@ -74,7 +115,7 @@ mod harnesses {
             same_cell(a, b) && b.subsec_nanos() - a.subsec_nanos() == 99_999_999,
             "last nanosecond"
         );
-        kani::cover!(!same_cell(a, b) && b == Duration::MAX, "different cells");
+        kani::cover!(!same_cell(a, b) && grid_cell(b) == u64::MAX, "last cell");
     }
 
     fn cap(ns: u128) -> u64 {

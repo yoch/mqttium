@@ -6,13 +6,17 @@ production edit per harness and the assertion it must break. No stubs.
 ## Shown
 
 - T1–T3. Every u16 Keep Alive gives 1500 ms per second or is disabled at
-  zero. For all u64 elapsed nanoseconds the strict threshold first holds
+  zero. The harness supplies the zero guard, read at the runtime call site.
+  For all u64 elapsed nanoseconds the strict threshold first holds
   one nanosecond later. Separately, for every normalized Duration, the
   production offset is exact for strict and inclusive checks, including
   carry and exhaustion. These are the two sides of the runtime's conversion
   from milliseconds to Duration.
 - T4–T5. For every ordered pair of Durations the cell number never falls.
-  Equal cells have the same whole second and differ by less than 100 ms.
+  For representable tenths, equal cells have the same whole second and
+  differ by less than 100 ms. This covers over 58 billion years, through
+  u64::MAX / 10 seconds plus 599999999 ns. In that last second the
+  saturating u64 index aliases tenths six through nine with the fifth.
 - T6–T8 and T12–T14. One step over arbitrary u64 readings and deferral
   fields. A changed basis samples anew. The inclusive five seconds of
   grace run from that first reading. A 20 ms step stops at the grace
@@ -27,10 +31,16 @@ production edit per harness and the assertion it must break. No stubs.
   variable-byte writer for 0 through 268435455 (five unwind iterations).
   The largest legal Remaining Length gives 268435460 bytes total. Above
   the MQTT range the arithmetic caps digit counts at four.
+- T16–T17. For every Duration and all combinations of arriving, taken and
+  takeover begun, no CONNECT judgment is armed while arriving. Otherwise
+  a taken takeover gets two seconds once, saturating at Duration::MAX.
+  Every other ready case uses the original budget. The first eligible
+  offset is one ns past the selected span or absent on exhaustion.
 
 ## Read, not proved
 
-The adapter passes a strict check, adds the offset with Instant::checked_add
+Peer::connect_at supplies the original budget on every call. The adapter
+passes a strict check, adds the offset with Instant::checked_add
 and tests now >= at. A peer ending input suppresses the check. A stale
 query triggers cancellation and a fresh check. Scheduler gaps and unread
 input can delay judgment. Kani establishes eligibility, not when a socket

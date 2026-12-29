@@ -174,7 +174,7 @@ pub(crate) const READ_DEFER_GRACE: Duration = Duration::from_nanos(times::GRACE_
 /// `DISCONNECT` / refusal `CONNACK` frame cannot flush onto a genuinely
 /// stalled socket; healthy sockets retire immediately upon that frame's own
 /// `Written::Complete` receipt.
-pub(crate) const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
+pub(crate) const CLOSE_FLUSH_FALLBACK: Duration = times::CLOSE_FLUSH_FALLBACK;
 /// How long a maintenance request the store deferred (a `log` store at the
 /// cap of its second segment while the checkpoint image is written, or a
 /// medium with no room) waits before it is sent again.
@@ -1479,16 +1479,11 @@ impl Peer {
     /// to the successor. `None` when not representable.
     #[inline]
     fn connect_at(&self, started: Instant, span: Duration) -> Option<Instant> {
-        // Its transport keeps the time until then.
-        if self.is_arriving() {
-            return None;
-        }
-        if self.connect_taken() {
-            let span = if self.cold.as_deref().is_some_and(|cold| cold.takeover_begun) {
-                span.saturating_add(CLOSE_FLUSH_FALLBACK)
-            } else {
-                span
-            };
+        let taken = self.connect_taken();
+        let span = times::connect_span(span, self.is_arriving(), taken, || {
+            self.cold.as_deref().is_some_and(|cold| cold.takeover_begun)
+        })?;
+        if taken {
             return peer_deadlines::end_instant(self.connect_since(started), span, true);
         }
         let since = self.connect_since(started);
@@ -1505,7 +1500,7 @@ impl Peer {
     #[inline]
     fn keep_alive_at(&self, basis: Instant, started: Instant) -> Option<Instant> {
         // A client that ended its input has nothing more to say.
-        if !times::keep_alive_enabled(self.keep_alive)
+        if self.keep_alive == 0
             || self
                 .cold
                 .as_deref()

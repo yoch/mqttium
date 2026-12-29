@@ -7,14 +7,30 @@ pub const GRID_NS: u32 = 100_000_000;
 
 #[inline]
 #[must_use]
-pub const fn keep_alive_enabled(seconds: u16) -> bool {
-    seconds != 0
-}
-
-#[inline]
-#[must_use]
 pub fn keep_alive_ms(seconds: u16) -> u64 {
     u64::from(seconds) * 1500
+}
+
+pub const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
+
+/// The transport owns the deadline until ready. Only an admitted takeover
+/// gets time for the incumbent to flush. Recompute from the original budget.
+#[inline]
+#[must_use]
+pub fn connect_span(
+    budget: Duration,
+    arriving: bool,
+    taken: bool,
+    takeover_begun: impl FnOnce() -> bool,
+) -> Option<Duration> {
+    if arriving {
+        return None;
+    }
+    Some(if taken && takeover_begun() {
+        budget.saturating_add(CLOSE_FLUSH_FALLBACK)
+    } else {
+        budget
+    })
 }
 
 /// Delay to the first representable nanosecond satisfying the check.
@@ -28,12 +44,14 @@ pub fn fire_after(span: Duration, strict: bool) -> Option<Duration> {
     }
 }
 
-/// Count tenths without dividing a wide integer. The split representation
-/// covers every Duration, including elapsed times beyond u64 nanoseconds.
+/// Count tenths since startup. Unrepresentable cells clamp to the last one.
 #[inline]
 #[must_use]
-pub fn grid_cell(since: Duration) -> u128 {
-    u128::from(since.as_secs()) * 10 + u128::from(since.subsec_nanos() / GRID_NS)
+pub fn grid_cell(since: Duration) -> u64 {
+    since
+        .as_secs()
+        .saturating_mul(10)
+        .saturating_add(u64::from(since.subsec_nanos() / GRID_NS))
 }
 
 #[inline]

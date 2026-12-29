@@ -2,6 +2,7 @@ source = "crates/mqttiumd-core/src/times.rs"
 harnesses = [
     "keep_alive",
     "first_instant",
+    "connect_deadline",
     "ordered_grid",
     "grace_and_recheck",
     "unread",
@@ -121,3 +122,10 @@ find = ".checked_mul(10)"
 replace = ".checked_mul(9)"
 harnesses = ["decimal_step"]
 fails = ["S19: exact digit step"]
+
+[[mutants]]
+name = "untaken-extension"
+find = "if taken && takeover_begun()"
+replace = "if takeover_begun()"
+harnesses = ["connect_deadline"]
+fails = ["T16: only a taken takeover gains two seconds"]
