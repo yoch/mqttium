@@ -30,7 +30,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OutboundPacketId, PayloadId, PayloadSeq,
     PublicationId, RunEpoch, SessionId, StoreIncarnation,
 };
-use mqttiumd_contract::message_expiry::MessageExpiry;
+use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::{PublishProperties, UserProperties};
@@ -366,6 +366,11 @@ pub fn will_message(
     targets: &[SessionId],
 ) -> Command {
     let spec = &state.wills[&id].spec;
+    // At the instant it is due.
+    let due = match state.wills[&id].state {
+        WillState::Due(at) => at,
+        WillState::Armed => 0,
+    };
     let publication = publication_id(epoch, sequence);
     let kept = u64::from(spec.retain && !spec.payload.is_empty());
     let payload = PayloadRef {
@@ -407,7 +412,7 @@ pub fn will_message(
             live_retain: spec
                 .retain
                 .then_some(mqttiumd_contract::retained::RetainMask::EMPTY),
-            now: Default::default(),
+            now: MessageTime { logical: due },
         }))
     }
 }
@@ -932,7 +937,7 @@ impl<S: DurableStore> Run<'_, S> {
         if before
             .wills
             .values()
-            .any(|will| will.session == session && will.state == WillState::Due(0))
+            .any(|will| will.session == session && will.state != WillState::Armed)
         {
             return;
         }
@@ -970,7 +975,7 @@ impl<S: DurableStore> Run<'_, S> {
         let waiting: Vec<OperationId> = before
             .wills
             .iter()
-            .filter(|(_, will)| will.state == WillState::Due(0))
+            .filter(|(_, will)| will.state != WillState::Armed)
             .map(|(id, _)| *id)
             .collect();
         let Some(id) = self.random.one_of(&waiting) else {

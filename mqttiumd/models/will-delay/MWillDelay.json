@@ -2,7 +2,7 @@
   "module": "MWillDelay.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "MQTT 5.0 delayed Will with single due time observed_at + min(delay, session_remaining), one FIFO lane for Will reads and Open commands with Open raised to latest read instant, Will publication advancing store.session_clock, runtime open_blocked_again parking, single runtime wake set when command answers apply (including after lost answers resolved by ResolveAndFence) and cleared only at pass start, and restarts with intact or lost clocks.",
   "issues": [
     648

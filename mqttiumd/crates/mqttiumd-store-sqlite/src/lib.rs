@@ -58,8 +58,8 @@ pub use stored_state::{StoredState, inspect};
 /// Has SQLite write its temporary files in the directory of `database`, for
 /// every connection of this process.
 ///
-/// Such a file has the rows of an index that is built, or pages that a
-/// statement changes, as they were before it: contents of messages. By
+/// Such a file has rows that are sorted, or pages that a statement changes,
+/// as they were before it: contents of messages. By
 /// default it is in a directory of the system, which may be full, or which a
 /// confined service may not have.
 ///
