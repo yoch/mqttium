@@ -11,6 +11,8 @@ use super::*;
 #[test]
 fn a_message_waits_for_the_room_of_those_being_accepted() {
     with_writers(Writers::Threaded, 1 << 26, 16, |runtime| {
+        // A slow store does not end the client here (`mqttiumd_credit_timeout`).
+        runtime.limits.settings.bounds.credit = 2 * PATIENCE;
         let (publisher, mut client) = connected(runtime, b"large", SessionExpiry::Never);
         for id in 1..=6u8 {
             let mut body = vec![0, 1, b'a' + id, 0, id, 0];

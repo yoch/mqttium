@@ -101,7 +101,8 @@ fn an_expiry_a_detachment_and_an_open_go_together() {
         let (leaver, mut leaving) = peer(runtime);
         let connect = codec::Connect {
             keep_alive: 0,
-            expiry: SessionExpiry::Never,
+            // Its deadline is stored: that of a session without one is not.
+            expiry: SessionExpiry::After(u32::MAX - 1),
             ..connect_packet(b"leaver")
         };
         runtime.connect(leaver, connect).unwrap();
@@ -119,13 +120,21 @@ fn an_expiry_a_detachment_and_an_open_go_together() {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(runtime.will_connects.is_empty());
+        // Nothing leaves for the store before the transport of the lost client
+        // has ended.
+        runtime.hold_effects = true;
         runtime.close(leaver, "test_lost").unwrap();
-        runtime.drain_inputs().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.owner.lifecycle_count() < 3 && Instant::now() < deadline {
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
         let [opens, detaches] = [newcomer, leaver]
             .map(|connection| runtime.owner.lifecycle_op_for_connection(connection));
         assert!(opens.is_some(), "the open is not in the group");
         assert!(detaches.is_some(), "the detachment is not in the group");
         assert_eq!(runtime.owner.lifecycle_count(), 3, "with the expiry");
+        runtime.hold_effects = false;
         until(runtime, |r| {
             r.session_requests.is_empty()
                 && r.lifecycle.expiries_waiting() == 0
