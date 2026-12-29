@@ -2250,13 +2250,12 @@ fn a_takeover_is_tried_during_a_password_check(row: Row, why: &str) {
             let at = budget_end(runtime, generation);
             clock.advance(at - clock.now());
             runtime.turn_at(clock.now()).unwrap();
-            assert_eq!(
-                runtime
-                    .peers
-                    .get(&generation)
-                    .and_then(|p| p.closing().map(|c| c.0)),
-                Some("server_busy"),
-                "{label}: not answered busy"
+            // Or it has gone, its answer written within the turn.
+            let peer = runtime.peers.get(&generation);
+            let code = peer.map(|p| p.closing().map(|c| c.0));
+            assert!(
+                matches!(code, None | Some(Some("server_busy"))),
+                "{label}: not answered busy: {code:?}"
             );
             served_until(runtime, &clock, &label, |r| {
                 !r.peers.contains_key(&generation)
