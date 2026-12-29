@@ -572,8 +572,8 @@ fn a_user_start_ignores_user_and_names_the_bind_capability() {
         .stdin(Stdio::null())
         .output()
         .expect("run");
-    assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(78), "{stderr}");
     assert!(stderr.contains("CAP_NET_BIND_SERVICE"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -606,6 +606,12 @@ fn an_empty_client_id_is_assigned_or_refused() {
         seen.push(assigned);
     }
     assert_ne!(seen[0], seen[1]);
+    // The journal names the identifier that the broker made.
+    journalled(broker.dir(), "connect_validated", 2);
+    let journal = journal::journal_file_text(broker.dir().join("events.jsonl"));
+    for assigned in &seen {
+        assert!(journal.contains(&format!("\"client\":\"{assigned}\"")));
+    }
     assert_eq!(
         plain_connack(open, &connect_packet(4, "", true, None)),
         Some((0, None))

@@ -1335,7 +1335,11 @@ impl Events {
         let file = journal
             .file
             .as_deref()
-            .map(|path| Self::open_file(path, journal.max_bytes))
+            .map(|path| {
+                Self::open_file(path, journal.max_bytes).map_err(|error| {
+                    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+                })
+            })
             .transpose()?
             .map(|mut log| {
                 log.queue_bytes = journal.queue_bytes;

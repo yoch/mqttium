@@ -549,7 +549,9 @@ before the journal is open (an unreadable configuration, a journal file
 that cannot be opened) cannot be journalled and is printed only. The
 run's own result survives the writer's shutdown: the first refusal's code
 is the one the run returns and the process prints (`mqttiumd refused: ...`)
-before it exits with status 2, unless it was asked to stop while it started.
+before it exits with status 2, or 78 when
+[the same start would be refused again](migration-from-mosquitto.md#refusals-to-start),
+unless it was asked to stop while it started.
 The writer is then waited for as in any stop (below, "Stopping the
 broker"). One given up is journalled after the refusal as
 `shutdown_incomplete` (`writer_deadline`, outcome unknown), and no `stopped`
