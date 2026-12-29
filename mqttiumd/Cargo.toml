@@ -19,6 +19,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 unsafe_code = "forbid"
 unused_must_use = "deny"
 

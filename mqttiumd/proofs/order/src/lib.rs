@@ -93,4 +93,95 @@ mod harnesses {
         kani::cover!(replacement.is_none() && !wait && rows[changed].1, "removed");
         kani::cover!(replacement.is_none() && wait, "another blocker");
     }
+
+    use mqttiumd_core::owner::proof::{Image, Probe};
+
+    fn effect() -> EffectId {
+        EffectId {
+            epoch: RunEpoch::new(kani::any()),
+            owner: LogicalOwnerId::new(kani::any()),
+            sequence: EffectSeq::new(kani::any()),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn retained_names() {
+        let persist = effect();
+        let q = effect();
+        let image: Option<Image> = kani::any();
+        let named = Probe::new(persist, image).names(q);
+        let scope = persist.epoch == q.epoch && persist.owner == q.owner;
+        let (_, bits, words) = image.unwrap_or_default();
+        let mut hits = 0u8;
+        for i in 0..6 {
+            if words[i] == q.sequence.get() {
+                hits |= 1 << i;
+            }
+        }
+        assert!(
+            named == (persist == q || scope && hits & bits != 0),
+            "O4: only populated words in scope or persist"
+        );
+        kani::cover!(image.is_none() && named, "persist alone");
+        kani::cover!(scope && persist != q && hits & bits == 1, "recent");
+        kani::cover!(scope && persist != q && hits & bits == 32, "landmark");
+        kani::cover!(
+            scope && image.is_some() && hits != 0 && !named,
+            "inactive word"
+        );
+        kani::cover!(
+            persist.owner != q.owner && persist.epoch == q.epoch && hits & bits != 0,
+            "foreign owner"
+        );
+        kani::cover!(
+            persist.epoch != q.epoch && persist.owner == q.owner && hits & bits != 0,
+            "foreign epoch"
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn resolution_step() {
+        let persist = effect();
+        let next = effect();
+        let image: Option<Image> = kani::any();
+        let (id, after) = Probe::new(persist, image).record(next);
+        let accept = persist.epoch == next.epoch && persist.owner == next.owner;
+        let (old, bits, before) = image.unwrap_or_default();
+        let (rank, mask, words) = after.unwrap_or_default();
+        assert!(persist == id && after.is_some() == (image.is_some() || accept));
+        let advance = accept && old != u64::MAX;
+        assert!(rank == if advance { old + 1 } else { old });
+        let mut writes = 0u8;
+        if accept {
+            writes = if rank & 1 == 0 { 1 } else { 2 };
+            // Each nibble selects the exponent modulo four.
+            if rank & (rank - 1) == 0 {
+                writes |= if rank & 0x1111_1111_1111_1111 != 0 {
+                    4
+                } else if rank & 0x2222_2222_2222_2222 != 0 {
+                    8
+                } else if rank & 0x4444_4444_4444_4444 != 0 {
+                    16
+                } else {
+                    32
+                };
+            }
+        }
+        assert!(mask == bits | writes, "O5: presence tracks both writes");
+        for i in 0..6 {
+            let expected = if writes & (1 << i) != 0 {
+                next.sequence.get()
+            } else {
+                before[i]
+            };
+            assert!(words[i] == expected, "O6: exact replacement");
+        }
+        kani::cover!(accept && image.is_none(), "first");
+        kani::cover!(!accept && image.is_some(), "ignored");
+        kani::cover!(accept && rank == 3, "only recent");
+        kani::cover!(accept && rank == 16 && bits & 4 != 0, "landmark eviction");
+        kani::cover!(accept && old == u64::MAX, "saturated");
+    }
 }

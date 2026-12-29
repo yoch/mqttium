@@ -2,6 +2,8 @@ source = "crates/mqttiumd-core/src/owner/order.rs"
 harnesses = [
     "same_connection",
     "projected_order",
+    "retained_names",
+    "resolution_step",
 ]
 
 [[mutants]]
@@ -17,3 +19,19 @@ find = "if changed == index"
 replace = "if changed != index"
 harnesses = ["projected_order"]
 fails = ["O2: planned row supersedes the old place"]
+
+[[mutants]]
+name = "dead-word"
+source = "crates/mqttiumd-core/src/owner.rs"
+find = "(res.present & (1u8 << i)) != 0 && res.recent[i] == seq"
+replace = "res.recent[i] == seq"
+harnesses = ["retained_names"]
+fails = ["O4: only populated words in scope or persist"]
+
+[[mutants]]
+name = "omit-landmark"
+source = "crates/mqttiumd-core/src/owner.rs"
+find = "if rank.is_power_of_two() {"
+replace = "if false {"
+harnesses = ["resolution_step"]
+fails = ["O5: presence tracks both writes"]

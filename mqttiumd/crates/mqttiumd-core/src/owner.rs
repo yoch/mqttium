@@ -76,6 +76,8 @@ mod groups;
 mod identified;
 mod lines;
 pub mod order;
+#[cfg(kani)]
+pub mod proof;
 mod pubsub;
 mod qos0_queue;
 mod queue_bound;
