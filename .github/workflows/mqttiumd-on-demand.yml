@@ -15,10 +15,10 @@ on:
         required: true
         type: string
       action:
-        description: "What cargo does; container: builds the image and plays container/test.sh"
+        description: "What cargo does; container, package: builds it and plays its test.sh"
         required: true
         type: choice
-        options: [test, clippy, check, container]
+        options: [test, clippy, check, container, package]
         default: test
       crate:
         description: Crate, or the whole workspace
@@ -103,6 +103,14 @@ jobs:
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
           rustc --version --verbose
+      - name: Build the Debian package and play it
+        if: inputs.action == 'package'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes debhelper lintian mosquitto-clients
+          dpkg-buildpackage --build=binary --no-sign
+          lintian --fail-on error ../mqttiumd_[0-9]*.deb
+          sudo debian/test.sh ../mqttiumd_[0-9]*.deb
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         if: env.BENCH == 'true'
         with:
@@ -112,10 +120,10 @@ jobs:
         run: python -m pip install --disable-pip-version-check -r tests/oracle/requirements.txt
       # The tests of the time across a restart give their broker another clock.
       - name: Allow time namespaces
-        if: inputs.action != 'container'
+        if: ${{ !contains(fromJSON('["container", "package"]'), inputs.action) }}
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run cargo
-        if: inputs.action != 'container'
+        if: ${{ !contains(fromJSON('["container", "package"]'), inputs.action) }}
         env:
           ACTION: ${{ inputs.action }}
           CRATE: ${{ inputs.crate }}
