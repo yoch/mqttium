@@ -1483,13 +1483,19 @@ impl VolatileStore {
     /// The kept values that no replay owes any more leave, and the oldest ones
     /// as long as they take more than their share: no message is refused for
     /// them, and a replay passes over a topic whose value has left. To call
-    /// between two groups of commands. Each call looks at a few of them.
+    /// between two groups of commands. Each call looks at a few of them, and at
+    /// all of them before one leaves that a replay may still owe.
     pub(crate) fn trim_kept(&mut self) {
         if self.kept.is_empty() {
             return;
         }
-        for end in self.kept.unwritten().unowed() {
-            self.release_kept(end);
+        loop {
+            for end in self.kept.unwritten().unowed() {
+                self.release_kept(end);
+            }
+            if !self.kept.to_look_at() || !self.accounts.too_many_kept(&self.limits) {
+                break;
+            }
         }
         while self.accounts.too_many_kept(&self.limits)
             && let Some(end) = self.kept.oldest()

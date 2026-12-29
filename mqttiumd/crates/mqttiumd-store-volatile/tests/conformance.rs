@@ -159,6 +159,7 @@ fn volatile_replays_in_pages() {
     replay_conformance::a_replay_keeps_the_grant_of_its_subscribe(make);
     replay_conformance::a_replay_gives_nothing_that_has_expired(make);
     replay_conformance::the_values_kept_have_a_share(make);
+    replay_conformance::a_value_still_owed_leaves_after_the_others(make);
     replay_conformance::the_replays_have_a_limit(make);
     replay_conformance::a_page_serves_the_replay_it_was_asked_for(make);
     replay_conformance::a_page_is_for_the_first_replay_of_its_session(make);

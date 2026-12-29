@@ -268,6 +268,7 @@ fn a_large_replay_comes_in_pages() {
         );
         by_pages(case, |make, _| {
             replay_conformance::the_values_kept_have_a_share(make);
+            replay_conformance::a_value_still_owed_leaves_after_the_others(make);
             replay_conformance::the_replays_have_a_limit(make);
         });
         by_pages(case, |make, _| {

@@ -56,6 +56,19 @@ pub(super) fn admitted<S: DurableStore>(
     qos: Qos,
     targets: &[SessionId],
 ) -> Command {
+    let routes = world.store.snapshot().unwrap().route_revision;
+    admitted_under(routes, world, seq, topic, payload, qos, targets)
+}
+/// The same, for who knows the revision of the routes.
+pub(super) fn admitted_under<S: DurableStore>(
+    routes: Revision,
+    world: &World<S>,
+    seq: u64,
+    topic: &[u8],
+    payload: &[u8],
+    qos: Qos,
+    targets: &[SessionId],
+) -> Command {
     let operation = operation_id(world.epoch, seq);
     let publication = publication_id(world.epoch, seq);
     let payload_ref = PayloadRef {
@@ -106,7 +119,7 @@ pub(super) fn admitted<S: DurableStore>(
             session_revision: Revision::new(1),
             connection: ConnectionGeneration::new(1),
             ingress_order: seq,
-            route_revision: world.store.snapshot().unwrap().route_revision,
+            route_revision: routes,
             topic: bytes(topic),
             payload: payload_ref,
             costs,
@@ -128,7 +141,7 @@ pub(super) fn admitted<S: DurableStore>(
                         generation: ExchangeGeneration::new(seq),
                     },
                 },
-                route_revision: world.store.snapshot().unwrap().route_revision,
+                route_revision: routes,
                 qos,
                 retain: true,
                 topic: bytes(topic),

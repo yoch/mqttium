@@ -445,12 +445,15 @@ impl VolatileStore {
         })
     }
 
-    /// Whether `session` has a copy of a replay, expired or not.
+    /// Whether `session`, which has a replay under way, has a copy of one,
+    /// expired or not. The copies come before the messages that wait for it.
     fn has_a_copy(&self, session: SessionId) -> bool {
         let Some(work) = self.obligations_by_target.get(&session) else {
             return false;
         };
-        work.iter_after(None).any(|place| {
+        let last = self.streams.frontier(session);
+        let mut places = (work.iter_after(None)).take_while(|place| Some(place.order_rev) <= last);
+        places.any(|place| {
             let message = self.messages.get(&place.delivery.publication);
             message.is_some_and(|message| message.retained_version().is_some())
         })

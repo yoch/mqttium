@@ -19,8 +19,8 @@ use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_store_api::{KeptRecord, RetainedRecord};
 
-/// The kept values looked at before a group of commands. A commit adds one at
-/// most, and a group has no more commands than that.
+/// The kept values looked at at once, before a group of commands. A commit adds
+/// one at most, and a group has no more commands than that.
 const LOOKED_AT: usize = 256;
 
 #[derive(Debug, Default)]
@@ -138,6 +138,11 @@ impl KeptValues {
             }
         }
         unowed
+    }
+
+    /// Whether some are still to look at.
+    pub(crate) fn to_look_at(&self) -> bool {
+        !self.unanswered.is_empty()
     }
 
     /// The oldest of them.
