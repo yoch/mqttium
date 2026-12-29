@@ -1,14 +1,14 @@
 diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-index 210173f82..ac09d0691 100644
+index 8c7055062..4a648b90a 100644
 --- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 +++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-@@ -1181,7 +1181,15 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
+@@ -1328,7 +1328,15 @@ pub fn client_connect(body: &[u8], bounds: Bounds) -> Result<Connect, Error> {
                  properties: WillProperties {
-                     delay: properties.will_delay.unwrap_or(0),
-                     expiry: properties.message_expiry,
--                    message: properties.of_message()?,
+                     delay: will.delay,
+                     expiry: will.expiry,
+-                    message: will.properties.of_message()?,
 +                    // MUTANT MQTT-3.1.3-10: the User Properties of a Will in the reverse order.
-+                    message: properties.of_message()?.map(|message| {
++                    message: will.properties.of_message()?.map(|message| {
 +                        let pairs: Vec<_> = message.user_properties.iter().collect();
 +                        Arc::new(PublishProperties {
 +                            user_properties: UserProperties::from_pairs(pairs.into_iter().rev())
