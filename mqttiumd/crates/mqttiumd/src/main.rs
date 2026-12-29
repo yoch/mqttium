@@ -3,7 +3,7 @@ use mqttiumd::{
     capacities::Capacities,
     config,
     runtime::{Config, Limits, run},
-    security::{Security, TlsFiles},
+    security::{self, Security, TlsFiles},
     stored_memory::{SizeSetting, StorageMode},
     writer::{self, Hooks},
 };
@@ -47,28 +47,28 @@ fn serving_mode(io_threads: Option<usize>, tls: bool) -> Result<(IoMode, &'stati
 /// one that allows anonymous access, reads a password file or an access
 /// file is refused, naming the directive, as the file itself would be.
 fn command_line_listeners(
-    file: Option<Vec<config::ParsedListener>>,
+    file: Option<Vec<security::ParsedListener>>,
     listen: Option<std::net::SocketAddr>,
     pinned: Option<TlsFiles>,
     auth: &mut [mqttiumd::auth::gate::ListenerAuth],
-) -> Result<Vec<config::ParsedListener>, String> {
+) -> Result<Vec<security::ParsedListener>, String> {
     let Some(mut listeners) = file else {
         let listen = listen
             .unwrap_or_else(|| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1883)));
-        return Ok(vec![config::ParsedListener {
+        return Ok(vec![security::ParsedListener {
             port: listen.port(),
-            bind: config::BindTo::Address(listen.ip()),
-            security: config::SecurityScope {
+            bind: security::BindTo::Address(listen.ip()),
+            security: security::SecurityScope {
                 allow_anonymous: Some(pinned.is_none()),
                 // The native profile refuses an empty ClientID; a
                 // configuration file follows Mosquitto's default (true).
                 allow_zero_length_clientid: Some(false),
-                auto_id_prefix: Some(config::DEFAULT_AUTO_ID_PREFIX.to_owned()),
-                ..config::SecurityScope::default()
+                auto_id_prefix: Some(security::DEFAULT_AUTO_ID_PREFIX.to_owned()),
+                ..security::SecurityScope::default()
             },
             transport: pinned.map_or(
-                config::ListenerTransport::Plain,
-                config::ListenerTransport::Pinned,
+                security::ListenerTransport::Plain,
+                security::ListenerTransport::Pinned,
             ),
             versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
@@ -87,7 +87,7 @@ fn command_line_listeners(
     };
     if let Some(listen) = listen {
         single.port = listen.port();
-        single.bind = config::BindTo::Address(listen.ip());
+        single.bind = security::BindTo::Address(listen.ip());
     }
     if let Some(files) = pinned {
         let mut conflicts = Vec::new();
@@ -106,7 +106,7 @@ fn command_line_listeners(
                 conflicts.join(" and ")
             ));
         }
-        single.transport = config::ListenerTransport::Pinned(files);
+        single.transport = security::ListenerTransport::Pinned(files);
         for scope in auth.iter_mut() {
             scope.offered = false;
         }
@@ -329,7 +329,7 @@ fn load_configuration(path: &Path) -> Result<Loaded, String> {
         details.extend(report.errors);
         return Err(format!("configuration refused: {}", details.join("; ")));
     };
-    let access = mqttiumd::auth::acl::policy_of(&parsed)?;
+    let access = mqttiumd::auth::acl::policy_of(&parsed.listeners)?;
     Ok((parsed, access))
 }
 
@@ -574,7 +574,7 @@ fn from_arguments(
     }
     let tls = listeners
         .iter()
-        .any(|listener| !matches!(listener.transport, config::ListenerTransport::Plain));
+        .any(|listener| !matches!(listener.transport, security::ListenerTransport::Plain));
     // The file's check saw only its own listeners: the command line's TLS
     // options may make one a TLS listener.
     if let Some(refusal) = settings.bounds.tls_handshake_refusal(tls) {
@@ -947,11 +947,11 @@ mod tests {
     #[test]
     fn a_command_line_of_mosquitto_is_read_as_there() {
         let read = |args: &[&str]| parse_arguments(args.iter().map(|arg| (*arg).to_owned()));
-        let served = |config: &Config| -> Vec<(u16, config::BindTo)> {
-            let of = |l: &config::ParsedListener| (l.port, l.bind.clone());
+        let served = |config: &Config| -> Vec<(u16, security::BindTo)> {
+            let of = |l: &security::ParsedListener| (l.port, l.bind.clone());
             config.listeners.iter().map(of).collect()
         };
-        let here = |port| (port, config::BindTo::Loopback);
+        let here = |port| (port, security::BindTo::Loopback);
         let volatile = StorageMode::Volatile {
             snapshot_interval: None,
         };

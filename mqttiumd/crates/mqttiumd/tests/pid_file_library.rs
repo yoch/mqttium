@@ -21,13 +21,13 @@ fn config(dir: &Path, name: &str, pid_file: PathBuf) -> Config {
         storage_mode: StorageMode::Volatile {
             snapshot_interval: None,
         },
-        listeners: vec![mqttiumd::config::ParsedListener {
+        listeners: vec![mqttiumd::security::ParsedListener {
             port: 0,
-            bind: mqttiumd::config::BindTo::Address("127.0.0.1".parse().unwrap()),
-            transport: mqttiumd::config::ListenerTransport::Plain,
-            security: mqttiumd::config::SecurityScope {
+            bind: mqttiumd::security::BindTo::Address("127.0.0.1".parse().unwrap()),
+            transport: mqttiumd::security::ListenerTransport::Plain,
+            security: mqttiumd::security::SecurityScope {
                 allow_anonymous: Some(true),
-                ..mqttiumd::config::SecurityScope::default()
+                ..mqttiumd::security::SecurityScope::default()
             },
             versions: mqttiumd::codec::Versions::default(),
             max_connections: None,

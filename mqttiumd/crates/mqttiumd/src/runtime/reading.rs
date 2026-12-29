@@ -12,8 +12,8 @@ use serde_json::json;
 
 use super::certificates::{Refused, Wanted};
 use super::reload::{Accepted, FileRead, FileToRead};
-use super::{Failure, Runtime, event_failure};
-use crate::security::{ListenerId, ListenerRuntime, Pair, Served};
+use super::{Failure, ListenerRuntime, Runtime, event_failure};
+use crate::security::{ListenerId, Pair, Served};
 use crate::wake::Wake;
 
 /// The time between two readings of a pair that cannot be taken yet.

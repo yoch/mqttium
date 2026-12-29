@@ -23,13 +23,13 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
         storage_mode: StorageMode::Volatile {
             snapshot_interval: None,
         },
-        listeners: vec![mqttiumd::config::ParsedListener {
+        listeners: vec![mqttiumd::security::ParsedListener {
             port: 0,
-            bind: mqttiumd::config::BindTo::Address("127.0.0.1".parse().unwrap()),
-            transport: mqttiumd::config::ListenerTransport::Plain,
-            security: mqttiumd::config::SecurityScope {
+            bind: mqttiumd::security::BindTo::Address("127.0.0.1".parse().unwrap()),
+            transport: mqttiumd::security::ListenerTransport::Plain,
+            security: mqttiumd::security::SecurityScope {
                 allow_anonymous: Some(true),
-                ..mqttiumd::config::SecurityScope::default()
+                ..mqttiumd::security::SecurityScope::default()
             },
             versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
@@ -62,7 +62,7 @@ fn library_entry_refuses_single_owner_with_tls() {
     assert!(mqttiumd::net::single_owner());
 
     let mut tls = config(&dir, "tls");
-    tls.listeners[0].transport = mqttiumd::config::ListenerTransport::Pinned(TlsFiles {
+    tls.listeners[0].transport = mqttiumd::security::ListenerTransport::Pinned(TlsFiles {
         cert: dir.join("missing-cert"),
         key: dir.join("missing-key"),
         client_ca: dir.join("missing-ca"),

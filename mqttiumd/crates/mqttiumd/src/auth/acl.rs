@@ -567,7 +567,7 @@ pub fn broker_policy(
 /// # Errors
 /// As [`shared_access_file`].
 pub fn listeners_access_file(
-    listeners: &[crate::config::ParsedListener],
+    listeners: &[crate::security::ParsedListener],
 ) -> Result<Option<&std::path::Path>, String> {
     let names: Vec<String> = listeners
         .iter()
@@ -581,14 +581,16 @@ pub fn listeners_access_file(
     shared_access_file(&scopes)
 }
 
-/// The access policy of a parsed configuration: the policy of
+/// The access policy of the `listeners` of a configuration: the policy of
 /// [`listeners_access_file`]. The start-up and a reload both build the
 /// policy with it.
 ///
 /// # Errors
 /// As [`listeners_access_file`], or a file [`load`] refuses.
-pub fn policy_of(config: &crate::config::ParsedConfig) -> Result<Option<SharedAccess>, String> {
-    match listeners_access_file(&config.listeners)? {
+pub fn policy_of(
+    listeners: &[crate::security::ParsedListener],
+) -> Result<Option<SharedAccess>, String> {
+    match listeners_access_file(listeners)? {
         None => Ok(None),
         Some(path) => Ok(Some(std::sync::Arc::new(AclPolicy::new(load(path)?)))),
     }

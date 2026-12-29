@@ -2,8 +2,7 @@
 
 use crate::capacities::Capacities;
 use crate::codec;
-use crate::config::{ListenerTransport, ParsedListener, TlsFloor};
-use crate::settings::{CERT_BYTES, CHAIN_CERTS, ClientChain, MAX_UNAUTHENTICATED};
+use crate::settings::{CERT_BYTES, CHAIN_CERTS, ClientChain};
 use mqttiumd_contract::packet::InboundPacket;
 use mqttiumd_contract::pubsub::{FilterList, SubscriptionFilter};
 use mqttiumd_contract::topic;
@@ -23,6 +22,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Cursor, Read};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -414,6 +414,177 @@ impl ListenerId {
     }
 }
 
+/// One listener of a configuration.
+#[derive(Clone)]
+pub struct ParsedListener {
+    pub port: u16,
+    pub bind: BindTo,
+    pub transport: ListenerTransport,
+    /// The security settings in force on this listener: its own with
+    /// `per_listener_settings true`, the broker's otherwise, defaults
+    /// applied (every field is `Some`).
+    pub security: SecurityScope,
+    /// `accept_protocol_versions` of this listener.
+    pub versions: codec::Versions,
+    /// `max_connections` of this listener; `None`: the broker's bound only.
+    pub max_connections: Option<usize>,
+    /// What it asks of its clients, which speak MQTT over WebSocket
+    /// (`protocol websockets`); `None` for MQTT alone.
+    pub websocket: Option<WebSocket>,
+    /// `max_topic_alias` of this listener; `None`: the default, or fewer
+    /// (`topic_aliases::maxima`).
+    pub max_topic_alias: Option<u16>,
+}
+
+/// What a listener asks of the HTTP request that opens a connection of MQTT
+/// over WebSocket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebSocket {
+    /// The most bytes it may have.
+    pub request_bytes: usize,
+    /// The origins it may come from; without any, all may.
+    pub origins: Vec<String>,
+}
+
+/// `socket_domain`: the one family of addresses a listener binds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Family {
+    Ipv4,
+    Ipv6,
+}
+
+impl Family {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "IPv4",
+            Self::Ipv6 => "IPv6",
+        }
+    }
+
+    /// Whether `address` is of this family.
+    #[must_use]
+    pub const fn has(self, address: IpAddr) -> bool {
+        address.is_ipv6() == matches!(self, Self::Ipv6)
+    }
+}
+
+/// Where a listener binds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindTo {
+    /// No address: every interface, IPv4 and IPv6, as Mosquitto binds
+    /// them (two sockets).
+    Every,
+    /// A literal address.
+    Address(IpAddr),
+    /// A host name, resolved at start-up: every address it resolves to, or
+    /// those of one family (`socket_domain`).
+    Host(String, Option<Family>),
+    /// Mosquitto's local-only mode (no listener configured): the loopback
+    /// addresses 127.0.0.1 and ::1.
+    Loopback,
+}
+
+impl BindTo {
+    /// The bind as the reports name it.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Every => "every interface (IPv4 and IPv6)".to_owned(),
+            Self::Address(ip) => format!("address {ip}"),
+            Self::Host(host, None) => {
+                format!("every address of `{host}` (resolved at start-up)")
+            }
+            Self::Host(host, Some(family)) => format!(
+                "every {} address of `{host}` (resolved at start-up)",
+                family.name()
+            ),
+            Self::Loopback => "the loopback addresses 127.0.0.1 and ::1".to_owned(),
+        }
+    }
+
+    /// The addresses of one family among these, for a listener that a line
+    /// names.
+    pub(crate) fn only(self, family: Family) -> Result<Self, String> {
+        match (self, family) {
+            (Self::Every, Family::Ipv4) => Ok(Self::Address(Ipv4Addr::UNSPECIFIED.into())),
+            (Self::Every, Family::Ipv6) => Ok(Self::Address(Ipv6Addr::UNSPECIFIED.into())),
+            (Self::Host(host, _), _) => Ok(Self::Host(host, Some(family))),
+            (Self::Address(ip), _) if !family.has(ip) => Err(format!(
+                "`socket_domain` asks for {} and its address is {ip}",
+                family.name()
+            )),
+            (own, _) => Ok(own),
+        }
+    }
+}
+
+/// The lowest TLS version a listener accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsFloor {
+    Tls12,
+    Tls13,
+}
+
+impl TlsFloor {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tls12 => "TLS 1.2",
+            Self::Tls13 => "TLS 1.3",
+        }
+    }
+}
+
+/// The transport of a listener.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ListenerTransport {
+    /// Plain TCP.
+    Plain,
+    /// TLS without client certificate: TLS 1.3, and TLS 1.2 when the floor
+    /// allows it.
+    ServerOnly {
+        cert: PathBuf,
+        key: PathBuf,
+        floor: TlsFloor,
+    },
+    /// TLS 1.3 with pinned client certificates (records 0035, 0036).
+    Pinned(TlsFiles),
+}
+
+impl ListenerTransport {
+    /// The files of the server's certificate and key.
+    pub(crate) fn pair(&self) -> Option<(&Path, &Path)> {
+        match self {
+            Self::Plain => None,
+            Self::ServerOnly { cert, key, .. } => Some((cert, key)),
+            Self::Pinned(files) => Some((&files.cert, &files.key)),
+        }
+    }
+}
+
+/// The prefix of an assigned ClientID when `auto_id_prefix` is not given.
+pub const DEFAULT_AUTO_ID_PREFIX: &str = "auto-";
+
+/// The security settings of one scope: the whole broker
+/// (`per_listener_settings false`, the default) or one listener
+/// (`per_listener_settings true`), as Mosquitto scopes them. `None` is a
+/// setting the file does not give; its default is applied where it is
+/// used. Each directive family fills only its own fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SecurityScope {
+    /// `allow_anonymous`.
+    pub allow_anonymous: Option<bool>,
+    /// `password_file`.
+    pub password_file: Option<PathBuf>,
+    /// `acl_file`.
+    pub acl_file: Option<PathBuf>,
+    /// `allow_zero_length_clientid` (default true).
+    pub allow_zero_length_clientid: Option<bool>,
+    /// `auto_id_prefix` (default `auto-`).
+    pub auto_id_prefix: Option<String>,
+}
+
 /// How a listener authenticates its clients. Pinned client certificates
 /// and password credentials are never combined in one configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -441,69 +612,6 @@ impl SecurityMode {
     #[must_use]
     pub const fn is_pinned(self) -> bool {
         matches!(self, Self::PinnedMtls)
-    }
-}
-
-/// A listener as the coordinator holds it.
-pub struct ListenerRuntime {
-    pub id: ListenerId,
-    pub mode: SecurityMode,
-    /// The TLS configuration of the listener; None for plain TCP.
-    pub tls: Option<Arc<ServerConfig>>,
-    /// The lowest TLS version a handshake may conclude with.
-    pub min_tls_version: rustls::ProtocolVersion,
-    /// What it asks of a client that speaks MQTT over WebSocket; None for MQTT
-    /// alone.
-    pub(crate) websocket: Option<Arc<crate::config::WebSocket>>,
-    /// The certificate and key within `tls`.
-    pub(crate) served: Option<Served>,
-    /// The security settings in force on this listener (its own with
-    /// `per_listener_settings true`, the broker's otherwise).
-    pub scope: crate::config::SecurityScope,
-    /// `accept_protocol_versions` of this listener.
-    pub versions: crate::codec::Versions,
-    /// `max_connections` of this listener: a connection it accepts beyond
-    /// is refused at once, as Mosquitto refuses it. `None`: only the
-    /// broker's bound.
-    pub max_connections: Option<usize>,
-    /// The Topic Alias Maximum of its connections (`topic_aliases::maxima`).
-    pub(crate) max_topic_alias: u16,
-    /// Its open connections.
-    pub(crate) open: usize,
-    /// Its places for TLS handshakes.
-    pub(crate) places: Arc<crate::net::Places>,
-    /// Its connections whose TLS handshake is not over.
-    pub(crate) arriving: usize,
-}
-
-impl ListenerRuntime {
-    /// The single listener of today's configurations: plain TCP, or the
-    /// pinned-certificate TLS listener of `security`.
-    #[must_use]
-    pub fn single(security: Option<&Security>) -> Vec<Self> {
-        vec![Self {
-            id: ListenerId(0),
-            mode: SecurityMode::of(security),
-            tls: security.map(|security| security.tls.clone()),
-            min_tls_version: rustls::ProtocolVersion::TLSv1_3,
-            websocket: None,
-            served: None,
-            // As the command line's listener: anonymous on plain TCP; an
-            // empty ClientID refused (the native profile; a configuration
-            // file follows Mosquitto's default instead).
-            scope: crate::config::SecurityScope {
-                allow_anonymous: Some(security.is_none()),
-                allow_zero_length_clientid: Some(false),
-                auto_id_prefix: Some(crate::config::DEFAULT_AUTO_ID_PREFIX.to_owned()),
-                ..crate::config::SecurityScope::default()
-            },
-            versions: crate::codec::Versions::default(),
-            max_connections: None,
-            max_topic_alias: crate::topic_aliases::DEFAULT,
-            open: 0,
-            places: crate::net::Places::new(MAX_UNAUTHENTICATED),
-            arriving: 0,
-        }]
     }
 }
 

@@ -3,8 +3,8 @@
 use super::admitted_open_deadline::closed_codes;
 use super::qos0_order::both_modes;
 use super::*;
-use crate::config::WebSocket;
 use crate::net::{REQUEST, client_frame};
+use crate::security::WebSocket;
 
 fn over_websocket(runtime: &mut Runtime<'_>) {
     runtime.listeners[0].websocket = Some(Arc::new(WebSocket {

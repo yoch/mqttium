@@ -77,7 +77,7 @@ use framing::{Ending, Framing, Plain};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
 pub(crate) use unread::JudgedAgain;
 
-use crate::config::WebSocket;
+use crate::security::WebSocket;
 use intake::Reads;
 use reactor::{Driven, Link, Reactors, Turn};
 pub(crate) use traffic::Traffic;

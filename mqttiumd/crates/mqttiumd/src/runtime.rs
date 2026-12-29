@@ -8,7 +8,7 @@ use crate::{
     events::{Events, delivery_text, operation, operation_text, qos0_origin},
     net,
     receiving::Terminal,
-    security::{self, ListenerId, ListenerRuntime, Security, SecurityMode},
+    security::{self, ListenerId, Security, SecurityMode},
     service_manager::ServiceManager,
     topic_aliases::{Aliases, TopicAliases},
     writer::{
@@ -691,7 +691,7 @@ pub struct Config {
     pub require_existing_db: bool,
     pub storage_mode: crate::stored_memory::StorageMode,
     /// The listeners, in the order of the configuration.
-    pub listeners: Vec<crate::config::ParsedListener>,
+    pub listeners: Vec<crate::security::ParsedListener>,
     /// `user`: the account the broker drops to when started as root.
     pub user: Option<String>,
     /// The journal file, if any; without one and without `sinks`, the
@@ -12207,7 +12207,7 @@ impl Runtime<'_> {
             .get(&generation)
             .and_then(|peer| self.listeners.get(peer.listener.index()))
             .and_then(|listener| listener.scope.auto_id_prefix.clone())
-            .unwrap_or_else(|| crate::config::DEFAULT_AUTO_ID_PREFIX.to_owned());
+            .unwrap_or_else(|| crate::security::DEFAULT_AUTO_ID_PREFIX.to_owned());
         // 128 random bits; an identifier held by a live or detached
         // session, or by a pending session request, is drawn again, at most
         // four times: an assigned identifier never takes over a session.
@@ -16727,6 +16727,7 @@ mod lane;
 // builds use the queue, the kept bits and the conditions only.
 #[allow(dead_code)]
 mod lifecycle_queue;
+mod listener;
 mod peer_deadlines;
 mod publishers;
 mod reading;
@@ -16749,6 +16750,7 @@ use arrived::Arrived;
 use behind::Behind;
 mod wide_line;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
+use listener::ListenerRuntime;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
 use room::{Outputs, RoomWatch};

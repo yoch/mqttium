@@ -261,14 +261,14 @@ fn pid_file_refused<T>(reason: &str) -> Result<T, Failure> {
 /// line that secures a file's listener, a library caller. The refusal
 /// names each conflict.
 fn pinned_alone(
-    listeners: &[crate::config::ParsedListener],
+    listeners: &[crate::security::ParsedListener],
     auth: &[crate::auth::gate::ListenerAuth],
     access: bool,
 ) -> Result<(), String> {
     let Some(index) = listeners.iter().position(|listener| {
         matches!(
             listener.transport,
-            crate::config::ListenerTransport::Pinned(_)
+            crate::security::ListenerTransport::Pinned(_)
         )
     }) else {
         return Ok(());
@@ -353,14 +353,14 @@ type Prepared = (Vec<Endpoint>, Option<Security>, Vec<String>);
 /// Prepares the configured `listeners`, of which `file` gave what the command
 /// line did not change: loads their TLS files and resolves their host names.
 fn prepare_listeners(
-    listeners: &[crate::config::ParsedListener],
+    listeners: &[crate::security::ParsedListener],
     file: Option<&crate::config::ParsedConfig>,
     auth: &[crate::auth::gate::ListenerAuth],
     access: bool,
     client_chain: crate::settings::ClientChain,
     room: security::PolicyRoom,
 ) -> Result<Prepared, Failure> {
-    use crate::config::BindTo;
+    use crate::security::BindTo;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
     if let Err(reason) = pinned_alone(listeners, auth, access) {
         crate::console::err(format_args!("mqttiumd: {reason}"));
@@ -732,10 +732,12 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
     // The experimental single-owner mode (`configure_single_owner`) serves
     // plain TCP: a library caller is refused here,
     // before anything is opened, as the command line refuses it.
-    let any_tls = config
-        .listeners
-        .iter()
-        .any(|listener| !matches!(listener.transport, crate::config::ListenerTransport::Plain));
+    let any_tls = config.listeners.iter().any(|listener| {
+        !matches!(
+            listener.transport,
+            crate::security::ListenerTransport::Plain
+        )
+    });
     if crate::net::single_owner() && any_tls {
         let failure = Failure::plain("single_owner_unsupported");
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
@@ -1424,7 +1426,7 @@ fn stop_acceptors(acceptors: Vec<Acceptor>, events: &Events, stop: &mut StopWait
 
 /// `topic_aliases::maxima` for the `listeners` of a run of these `limits`.
 fn topic_alias_maxima(
-    listeners: &[crate::config::ParsedListener],
+    listeners: &[crate::security::ParsedListener],
     limits: &Limits,
     memory: Option<u64>,
 ) -> Result<Vec<u16>, Failure> {

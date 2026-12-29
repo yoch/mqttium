@@ -48,7 +48,8 @@ use serde_json::json;
 use super::{Failure, Request, Runtime, event_failure};
 use crate::auth::acl::{AclPolicy, AclRules};
 use crate::auth::gate::{ListenerAuth, ScopedPolicy};
-use crate::config::{ListenerTransport, ParsedConfig, WebSocket};
+use crate::config::ParsedConfig;
+use crate::security::{ListenerTransport, WebSocket};
 use crate::signals::{ReloadRequest, Request as Asked, Requests};
 
 #[cfg(feature = "model-trace")]
@@ -1198,7 +1199,7 @@ fn rules_of(parsed: &ParsedConfig) -> Result<Option<Arc<AclPolicy>>, String> {
         .map(|l| l.security.acl_file.as_deref());
     let first = files.next().flatten();
     if files.any(|file| file != first) {
-        crate::auth::acl::policy_of(parsed)?;
+        crate::auth::acl::policy_of(&parsed.listeners)?;
         return Err("acl_file differs across listeners".to_owned());
     }
     first
@@ -1411,7 +1412,7 @@ type TlsField = fn(&ListenerTransport) -> Option<TlsValue<'_>>;
 #[derive(PartialEq)]
 enum TlsValue<'a> {
     Path(&'a std::path::Path),
-    Floor(crate::config::TlsFloor),
+    Floor(crate::security::TlsFloor),
     Flag(bool),
 }
 
@@ -1480,8 +1481,8 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     // added or removed is `listener`).
     let pairs = || old.listeners.iter().zip(&new.listeners);
     let any = |differs: &dyn Fn(
-        &crate::config::ParsedListener,
-        &crate::config::ParsedListener,
+        &crate::security::ParsedListener,
+        &crate::security::ParsedListener,
     ) -> bool| { pairs().any(|(a, b)| differs(a, b)) };
     check(listeners_differ, "listener");
     let of_the_start = |name: &str| !matches!(name, "certfile" | "keyfile");

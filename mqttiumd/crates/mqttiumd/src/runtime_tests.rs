@@ -461,7 +461,7 @@ fn with_runtime_at(
             connections,
             ..Limits::BOUNDED
         },
-        listeners: crate::security::ListenerRuntime::single(None),
+        listeners: ListenerRuntime::single(None),
         security: None,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
         reload: Default::default(),
@@ -11557,7 +11557,7 @@ fn direct_runtime<'a>(
         progress: 0,
         wake: crate::wake::Wake::new(),
         limits,
-        listeners: crate::security::ListenerRuntime::single(None),
+        listeners: ListenerRuntime::single(None),
         security: None,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
         reload: Default::default(),

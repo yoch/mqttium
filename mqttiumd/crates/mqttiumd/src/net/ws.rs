@@ -14,7 +14,7 @@ use super::{
     Source as _, Turn, Wire, Write, WriteReport, grow_body, tls,
 };
 use crate::codec;
-use crate::config::WebSocket;
+use crate::security::WebSocket;
 pub(super) use mqttiumd_wire::ws::frame::HEADER_BYTES;
 use mqttiumd_wire::ws::frame::{Control, Event, Header, Reader};
 use mqttiumd_wire::ws::handshake::Request;
