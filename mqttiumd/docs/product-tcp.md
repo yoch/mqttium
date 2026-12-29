@@ -2167,8 +2167,9 @@ the record is then written shortened, never refused. Each of its texts longer
 than 256 characters is cut to its first 256, and `details.shortened` names
 the members that were cut, separated by commas
 (`"details":{"dropped":3,"shortened":"client_id",...}`); `*` stands for all of
-them, where only the record's own members are left. A topic is cut to that
-length and named in the same way in every record. A record without
+them, where only the record's own members are left. A topic, and the client and
+the user that a CONNECT names, are cut to that length and named in the same way
+in every record. A record without
 `shortened` carries every text whole: a reader that matches a ClientID or a
 path looks for the member before it compares. A `counters` summary too long
 for one line is written as several records, each count in one of them.

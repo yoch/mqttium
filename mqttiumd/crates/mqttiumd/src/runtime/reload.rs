@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 
+use crate::events::lifecycle::Named;
 use mqttiumd_contract::access::SharedAccess;
 use mqttiumd_contract::capacity::BoundedVec;
 use mqttiumd_contract::effects::Input;
@@ -455,6 +456,7 @@ impl Runtime<'_> {
                 }
                 self.connect_refusal(
                     *generation,
+                    &Named::of(&connect),
                     "policy_reload",
                     crate::auth::gate::REFUSAL,
                     connect.max_packet_size as usize,

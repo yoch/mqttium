@@ -396,6 +396,7 @@ fn one_case(
             "will_lookup"
         };
         assert_eq!(busy[0]["details"]["stage"], stage, "{label}");
+        assert!(busy[0]["details"]["client"].is_string(), "{label}");
     }
     let closed = mine("connection_closed");
     assert_eq!(closed.len(), 1, "{label}: {closed:?}");
@@ -3620,7 +3621,7 @@ fn abandon_on_input_end_leaves_the_password_check_at_once() {
         let clock = crate::mono::Frozen::at(Instant::now());
         runtime.auth.allow_checks(Some(0));
         let (generation, mut client) = tls_test_peer(runtime, directory);
-        runtime.peers.get_mut(&generation).unwrap().source = Some(source);
+        runtime.peers.get_mut(&generation).unwrap().source = Some((source, 0).into());
         runtime
             .wait_for_credentials(generation, alice(b"abandon-check", codec::Version::V5))
             .unwrap();

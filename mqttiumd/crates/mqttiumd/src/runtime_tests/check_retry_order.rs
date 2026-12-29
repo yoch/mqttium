@@ -16,7 +16,7 @@ fn checked_from_source(
     client: &[u8],
 ) -> (ConnectionGeneration, TcpStream) {
     let (generation, socket) = peer(runtime);
-    runtime.peers.get_mut(&generation).unwrap().source = Some(SOURCE);
+    runtime.peers.get_mut(&generation).unwrap().source = Some((SOURCE, 0).into());
     runtime
         .wait_for_credentials(generation, alice(client, codec::Version::V5))
         .unwrap();
@@ -256,8 +256,7 @@ fn the_fifth_connect_of_an_address_waits_for_a_slot_of_its_address() {
         assert_eq!(runtime.auth.deferred_of(SOURCE), 1);
         // Another address is not affected.
         let (other, _other_client) = peer(runtime);
-        runtime.peers.get_mut(&other).unwrap().source =
-            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 7, 2)));
+        runtime.peers.get_mut(&other).unwrap().source = Some(([127, 0, 7, 2], 0).into());
         runtime
             .wait_for_credentials(other, alice(b"bound-other", codec::Version::V5))
             .unwrap();

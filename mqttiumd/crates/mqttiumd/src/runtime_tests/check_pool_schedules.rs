@@ -78,7 +78,7 @@ fn a_retry_that_finds_the_queue_full_waits_again_and_gives_back_its_sources_slot
         configure(runtime, &conf);
         assert_eq!(runtime.auth.source_held(SOURCE), 0);
         let (generation, mut client) = peer(runtime);
-        runtime.peers.get_mut(&generation).unwrap().source = Some(SOURCE);
+        runtime.peers.get_mut(&generation).unwrap().source = Some((SOURCE, 0).into());
         runtime
             .wait_for_credentials(generation, alice(b"retried-full", codec::Version::V5))
             .unwrap();
@@ -561,7 +561,7 @@ fn a_stale_verdict_read_past_the_budget_is_not_checked_again() {
         configure(runtime, &write_config_of(directory, &[ALICE], None));
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, mut client) = peer(runtime);
-        runtime.peers.get_mut(&generation).unwrap().source = Some(SOURCE);
+        runtime.peers.get_mut(&generation).unwrap().source = Some((SOURCE, 0).into());
         runtime
             .wait_for_credentials(generation, alice(b"stale-late", codec::Version::V5))
             .unwrap();

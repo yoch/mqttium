@@ -13,7 +13,7 @@
 //! Their allocations are counted in a workspace of its own,
 //! `tools/journal-alloc`: its counting allocator needs `unsafe`, which this
 //! workspace forbids.
-use mqttiumd::codec::{Connect, Version};
+use mqttiumd::codec::{Connect, Credentials, Version};
 use mqttiumd::events::{Events, Journal, Level, lifecycle, operation};
 use mqttiumd_contract::ids::{
     ConnectionGeneration, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
@@ -24,6 +24,7 @@ use mqttiumd_contract::session::{
     SessionCancellations, SessionChange, SessionDetachment, SessionExpiry,
 };
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -101,10 +102,15 @@ fn operation_text(id: OperationId) -> String {
     )
 }
 
+/// The address of a peer of the records.
+fn peer() -> SocketAddr {
+    "[fe80::1]:65535".parse().unwrap()
+}
+
 fn old_connection_opened(generation: ConnectionGeneration, sendbuf: usize) -> Value {
     json!({
         "connection": generation.get().to_string(),
-        "details": {"send_buffer_bytes": sendbuf},
+        "details": {"address": peer().to_string(), "send_buffer_bytes": sendbuf},
     })
 }
 
@@ -122,8 +128,9 @@ fn old_tls_authenticated(generation: ConnectionGeneration, handshake_us: u64) ->
     })
 }
 
+/// Its texts over 256 characters are cut, and named.
 fn old_connect_validated(generation: ConnectionGeneration, connect: &Connect) -> Value {
-    json!({
+    let mut record = json!({
         "connection": generation.get().to_string(),
         "details": {
             "protocol_level": connect.version.level(),
@@ -135,7 +142,24 @@ fn old_connect_validated(generation: ConnectionGeneration, connect: &Connect) ->
             "clean_start": connect.clean_start,
             "expiry": expiry_json(connect.expiry),
         },
-    })
+    });
+    let client = std::str::from_utf8(connect.client_id.as_slice()).unwrap();
+    let mut cut = Vec::new();
+    for (name, text) in [
+        ("client", Some(client).filter(|client| !client.is_empty())),
+        ("user", connect.credentials.user_name.as_deref()),
+    ] {
+        let Some(text) = text else { continue };
+        let kept: String = text.chars().take(256).collect();
+        if kept != text {
+            cut.push(name);
+        }
+        record["details"][name] = json!(kept);
+    }
+    if !cut.is_empty() {
+        record["details"]["shortened"] = json!(cut.join(","));
+    }
+    record
 }
 
 fn old_session_established(
@@ -290,7 +314,7 @@ impl Record {
     fn write(&self, events: &Events) -> std::io::Result<()> {
         match self {
             Self::Opened(generation, sendbuf) => {
-                lifecycle::connection_opened(events, *generation, *sendbuf)
+                lifecycle::connection_opened(events, *generation, Some(peer()), *sendbuf)
             }
             Self::Refused(code) => lifecycle::connection_refused(events, code),
             Self::Tls(generation, us) => lifecycle::tls_authenticated(events, *generation, *us),
@@ -326,11 +350,14 @@ fn op(incarnation: u64, epoch: u64, owner: u64, sequence: u64) -> OperationId {
     )
 }
 
+/// The CONNECT of a client and a user whose names have as many characters as
+/// a record keeps, or one more, or, without `flags`, that has no user.
 fn connect(version: Version, expiry: SessionExpiry, max: bool, flags: bool) -> Connect {
+    let name = |of: &str| of.repeat(if max { 257 } else { 256 });
     Connect {
         version,
         will: None,
-        client_id: SharedBytes::copy_from(&[b'c'; 1024], 1024).unwrap(),
+        client_id: SharedBytes::copy_from(name("\u{e9}").as_bytes(), 1024).unwrap(),
         clean_start: flags,
         expiry,
         keep_alive: if max { u16::MAX } else { 0 },
@@ -338,7 +365,10 @@ fn connect(version: Version, expiry: SessionExpiry, max: bool, flags: bool) -> C
         receive_maximum: if max { u16::MAX } else { 1 },
         topic_alias_maximum: if max { u16::MAX } else { 0 },
         request_problem_information: !flags,
-        credentials: Default::default(),
+        credentials: Credentials {
+            user_name: flags.then(|| name("\"").into()),
+            ..Credentials::default()
+        },
     }
 }
 

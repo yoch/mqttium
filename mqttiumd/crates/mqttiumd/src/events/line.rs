@@ -87,6 +87,13 @@ impl<'b> Line<'b> {
         escape(self.out, value);
     }
 
+    /// An address and its port: no character of it needs an escape.
+    pub fn address(&mut self, key: &'static str, value: std::net::SocketAddr) {
+        self.key(key);
+        // Writing into a `Vec` cannot fail.
+        let _ = write!(self.out, "\"{value}\"");
+    }
+
     /// An unsigned integer, written as a JSON number.
     pub fn u64(&mut self, key: &'static str, value: u64) {
         self.key(key);

@@ -19,11 +19,16 @@ const KEPT: usize = 256;
 /// Writes `text` as the member `name` of `details`, cut when it is longer
 /// than [`KEPT`], whatever room its record has.
 pub(crate) fn insert_text(details: &mut Value, name: &str, text: &str) {
-    let end = end(text);
-    details[name] = json!(text[..end.unwrap_or(text.len())]);
-    if end.is_some() {
+    let kept = kept(text);
+    details[name] = json!(kept);
+    if kept.len() < text.len() {
         details[MARK] = json!(name);
     }
+}
+
+/// What a record keeps of `text`.
+pub(super) fn kept(text: &str) -> &str {
+    end(text).map_or(text, |end| &text[..end])
 }
 
 /// The record of `line`, over its `budget`, with each of its texts and of
