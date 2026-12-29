@@ -6002,29 +6002,23 @@ impl Owner {
         }
     }
 
-    /// `session` loses `connection`: what waits to be written there ends, in
-    /// slot order. A PUBREC that was held counts as sent, and its exchange
-    /// waits for the PUBREL. A session with no such answer costs one lookup.
+    /// The exchanges that `ending` reaches: the operations of the admissions of
+    /// those that are over stay visible to a late result.
+    fn end_exchanges(&mut self, mut ending: exchange::Ending) -> Result<(), CoreFault> {
+        while let Some(admission) = self.slots.next_ended(&mut ending)? {
+            self.remember_finished(admission)?;
+        }
+        Ok(())
+    }
+
+    /// `session` loses `connection`, and with it what waits to be written there.
     fn end_answers(
         &mut self,
         session: SessionId,
         connection: ConnectionGeneration,
     ) -> Result<(), CoreFault> {
-        let Some(rows) = self.slots.with_answers(session) else {
-            return Ok(());
-        };
-        self.work.note(crate::work::Work::ClosedSlot, rows.len());
-        let mut ending: alloc::vec::Vec<usize> = (rows.iter())
-            .filter(|&index| self.slots[index].closed_by().is_some())
-            .collect();
-        // The order decides the slots that later exchanges take, and which
-        // ended operations are remembered.
-        ending.sort_unstable();
-        for index in ending {
-            debug_assert_eq!(self.slots[index].closed_by(), Some(connection));
-            self.apply_exchange(index, Event::ConnectionLost)?;
-        }
-        Ok(())
+        let ending = self.slots.close(session, connection, &*self.work);
+        self.end_exchanges(ending)
     }
 
     /// Adds one fact of a page the plan accepted.

@@ -2447,17 +2447,7 @@ impl Owner {
             let _ = self.remove_session_at(index)?;
         }
         self.remove_routes_of(session);
-        let mut slot_indices: alloc::vec::Vec<usize> = (self.slots.of_session(session))
-            .map(|(index, _)| index)
-            .collect();
-        // The index is unordered; slots are freed in index order, which
-        // decides the slots later exchanges take and the order of the
-        // finished ring (review D1).
-        slot_indices.sort_unstable();
-        for index in slot_indices {
-            self.apply_exchange(index, Event::SessionEnded)?;
-        }
-        self.slots.forget_if_none(session);
+        self.end_exchanges(self.slots.retire(session))?;
         for (_, _, done) in self.pubsub.retire_session(session) {
             self.remember_finished(done)?;
         }

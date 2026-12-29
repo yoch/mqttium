@@ -555,6 +555,28 @@ impl Slot {
     }
 }
 
+/// The exchanges of a session that its end, or the loss of its connection,
+/// reaches, and that `Exchanges::next_ended` has still to visit.
+#[derive(Debug)]
+pub(super) struct Ending {
+    session: SessionId,
+    rows: alloc::vec::IntoIter<usize>,
+    session_ended: bool,
+}
+
+impl Ending {
+    /// In slot order: it decides the places that later exchanges take, and
+    /// which ended operations are remembered.
+    fn new(session: SessionId, mut rows: alloc::vec::Vec<usize>, session_ended: bool) -> Self {
+        rows.sort_unstable();
+        Self {
+            session,
+            rows: rows.into_iter(),
+            session_ended,
+        }
+    }
+}
+
 /// The exchanges, one row each, and the indexes that find them. A row keeps
 /// its index until it ends. Each index says what the rows say, and each row
 /// has one lease, given back when it ends: only the methods here write them.
@@ -691,13 +713,6 @@ impl Exchanges {
         (self.slots_by_session.get(&session).into_iter())
             .flat_map(|own| &own.rows)
             .map(|index| (index, &self.rows[index]))
-    }
-
-    /// Those of `session`, if the loss of its connection ends the answer of one
-    /// at least (`Slot::closed_by`).
-    pub(super) fn with_answers(&self, session: SessionId) -> Option<&UnorderedIndexSet> {
-        let own = self.slots_by_session.get(&session)?;
-        (own.answers > 0).then_some(&own.rows)
     }
 
     /// How many answers wait for their turn.
@@ -966,9 +981,60 @@ impl Exchanges {
         Ok(())
     }
 
+    /// `session` loses `connection`: what waits to be written there is to end. A
+    /// session with no such answer costs one look-up.
+    pub(super) fn close(
+        &self,
+        session: SessionId,
+        connection: ConnectionGeneration,
+        work: &dyn crate::work::WorkObserver,
+    ) -> Ending {
+        let own = self.slots_by_session.get(&session);
+        let mut rows = alloc::vec::Vec::new();
+        if let Some(own) = own.filter(|own| own.answers > 0) {
+            work.note(crate::work::Work::ClosedSlot, own.rows.len());
+            rows.extend((own.rows.iter()).filter(|&index| {
+                let closed_by = self.rows[index].closed_by();
+                debug_assert!(closed_by.is_none_or(|by| by == connection));
+                closed_by.is_some()
+            }));
+        }
+        Ending::new(session, rows, false)
+    }
+
+    /// `session` ends, and each of its exchanges with it, but for those whose
+    /// command goes on.
+    pub(super) fn retire(&self, session: SessionId) -> Ending {
+        let rows = self.of_session(session).map(|(index, _)| index).collect();
+        Ending::new(session, rows, true)
+    }
+
+    /// Goes on with `ending` to the next exchange that is over and whose
+    /// admission is to be remembered, and returns that admission. `None` once
+    /// all of them are done.
+    pub(super) fn next_ended(
+        &mut self,
+        ending: &mut Ending,
+    ) -> Result<Option<Finished>, CoreFault> {
+        for index in ending.rows.by_ref() {
+            let event = if ending.session_ended {
+                Event::SessionEnded
+            } else {
+                Event::ConnectionLost
+            };
+            if let Some(admission) = self.apply(index, event)? {
+                return Ok(Some(admission));
+            }
+        }
+        if ending.session_ended {
+            self.forget_if_none(ending.session);
+        }
+        Ok(None)
+    }
+
     /// `session` has ended, or ends: its set of exchanges goes with the last of
     /// them.
-    pub(super) fn forget_if_none(&mut self, session: SessionId) {
+    fn forget_if_none(&mut self, session: SessionId) {
         let own = self.slots_by_session.get(&session);
         if own.is_some_and(|own| own.rows.is_empty()) {
             self.slots_by_session.remove(&session);
