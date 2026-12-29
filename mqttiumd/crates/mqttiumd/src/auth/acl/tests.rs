@@ -930,7 +930,7 @@ fn one_policy_for_the_broker_or_a_named_refusal() {
         shared_access_file(&[("1883", Some(missing)), ("8883", Some(missing))]),
         Ok(Some(missing))
     );
-    let error = load(missing).err().expect("refused");
+    let error = load(missing).expect_err("refused");
     assert!(
         error.starts_with("acl_file /nonexistent/acl/file: "),
         "{error}"

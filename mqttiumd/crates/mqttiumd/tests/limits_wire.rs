@@ -887,6 +887,16 @@ fn parallel(range: std::ops::Range<usize>, makers: usize, make: impl Fn(usize) +
     });
 }
 
+/// What `make` returns for each index under `count`, in that order.
+fn made<T: Send>(count: usize, makers: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let made = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    parallel(0..count, makers, |index| {
+        let one = make(index);
+        made.lock().unwrap().insert(index, one);
+    });
+    made.into_inner().unwrap().into_values().collect()
+}
+
 fn payloads(prefix: &str, count: usize) -> Vec<Vec<u8>> {
     (0..count)
         .map(|i| format!("{prefix}:{i}").into_bytes())
@@ -2518,7 +2528,10 @@ fn a_crowd_lost_at_once_has_all_its_wills_seen() {
 /// and the next is refused.
 #[test]
 fn a_will_with_the_session_store_full() {
-    let broker = Broker::configured(&format!("global_max_clients {FEW}\n"), &[]);
+    let broker = Broker::configured(
+        &format!("global_max_clients {FEW}\n"),
+        &["--max-connections", &FEW.to_string()],
+    );
     let addr = broker.addr;
     let start = Instant::now();
     let old = Will {
@@ -2892,13 +2905,11 @@ fn every_subscriber_of_one_filter_gets_the_message() {
         let start = Instant::now();
         let broker = Broker::start(extra);
         let setup = Setup::begin(&broker);
-        let mut readers: Vec<Client> = (0..MANY)
-            .map(|index| {
-                let (mut reader, _) = setup.session(&format!("many-{index}"), true, KEEP);
-                assert_eq!(reader.subscribe(1, &[("many/#", 2)]), vec![2]);
-                reader
-            })
-            .collect();
+        let mut readers = made(MANY, MAKERS, |index| {
+            let (mut reader, _) = setup.session(&format!("many-{index}"), true, KEEP);
+            assert_eq!(reader.subscribe(1, &[("many/#", 2)]), vec![2]);
+            reader
+        });
         setup.end();
         elapsed(start, "the subscribers");
         let mut everyone_reads = |payload: &[u8], qos: u8| {

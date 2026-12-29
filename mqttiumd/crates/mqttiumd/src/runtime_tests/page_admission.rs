@@ -396,7 +396,7 @@ fn a_page_gives_back_the_room_it_did_not_need(writers: Writers) {
         let mut long = Vec::new();
         let (read, end) = served(runtime, PATIENCE, |r| {
             long.extend(received(&mut a_client));
-            r.read_line.is_empty() && r.work_reads.len() == 0
+            r.read_line.is_empty() && r.work_reads.is_empty()
         });
         assert!(
             read,
