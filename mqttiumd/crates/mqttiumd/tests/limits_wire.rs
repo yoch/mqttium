@@ -2961,8 +2961,14 @@ fn every_subscriber_of_one_filter_gets_the_message() {
 /// with a Will to these receivers. Clients that connect, on disk more than one
 /// commit of the store takes, and others that publish to one receiver, subscribe
 /// or unsubscribe meanwhile, each without a pause too, wait for one of these
-/// messages at most. The test reads the answers of all on its own
-/// threads: it may, now and then, see one more before the answer it waits for.
+/// messages at most.
+///
+/// The test reads the answers of all on its own threads, which a busy machine
+/// delays: it may see one more before the answer it waits for. In memory that is
+/// rare, for the broker reads and answers nothing during such a message. On disk it
+/// serves the others meanwhile and nothing bounds it but the machine: this test
+/// says there that nobody waits for a line of them, and `runtime_tests::wide_turns`,
+/// which holds the store, that it is one.
 #[test]
 fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
     const MESSAGES: usize = 12;
@@ -2973,7 +2979,9 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
     // The clients that connect. In memory the others have the broker after a
     // message for as long as it took: few clients connect, for what they send has
     // to fit in that time.
-    const STORES: [(&str, usize); 3] = [("durable", 20), ("log", 20), ("volatile", 8)];
+    // Last, how many of these messages before an answer are too many.
+    const STORES: [(&str, usize, usize); 3] =
+        [("durable", 20, 3), ("log", 20, 3), ("volatile", 8, 2)];
     /// The others end when the messages do, a failure included.
     struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
     impl Drop for Ends<'_> {
@@ -2981,7 +2989,7 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
             self.0.store(true, Ordering::Release);
         }
     }
-    for (mode, arriving) in STORES {
+    for (mode, arriving, too_many) in STORES {
         let start = Instant::now();
         // Nobody reads the messages: the limit lets all of them wait.
         let room = 4 * RECEIVERS * MESSAGES;
@@ -3095,15 +3103,15 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
                     .or_insert(0) += 1;
             }
             eprintln!("wide messages before an answer: {seen:?}");
-            // The one more is rare. Were the others to have no turn, one CONNECT in
-            // four would see it.
+            // In memory, were the others to have no turn, one CONNECT in four would
+            // see two.
             for what in ["a small message", "a change", "a CONNECT"] {
                 let count = |from: usize| -> usize {
                     let of = seen.iter().filter(|((w, n), _)| *w == what && *n >= from);
                     of.map(|(_, answers)| answers).sum()
                 };
                 assert!(
-                    count(2) * 20 <= count(0) * 3 + 20,
+                    count(too_many) * 20 <= count(0) * 3 + 20,
                     "{mode}, {window:?} at a time, {what}: {seen:?}"
                 );
             }
