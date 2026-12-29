@@ -766,6 +766,12 @@ impl Drop for Held<'_> {
     }
 }
 
+/// Whether this thread defers the wake-ups of a pool (`Held`).
+#[cfg(any(test, debug_assertions))]
+pub(super) fn wakes_are_held() -> bool {
+    HOLDING.get() != 0
+}
+
 struct Entry {
     link: Arc<Link>,
     task: Box<dyn Driven>,

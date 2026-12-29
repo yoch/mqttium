@@ -846,3 +846,15 @@ fn a_release_between_the_refusal_and_the_end_of_the_pass_is_not_slept_over() {
         }
     });
 }
+
+/// What a thread defers while it holds the wake-ups of the reactors would wait
+/// with it: it drops its hold first.
+#[test]
+#[should_panic(expected = "the owner waits while it holds the wake-ups of the reactors")]
+fn an_owner_that_holds_wake_ups_does_not_wait() {
+    let _held = net::hold_wakes().expect("the reactors of the process");
+    super::start::served_wait(
+        &crate::wake::Wake::new(),
+        PassEnd::WaitUntil(Some(Instant::now())),
+    );
+}

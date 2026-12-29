@@ -2509,6 +2509,11 @@ fn serve_single_owner(
 /// the pass's start: a pass that crossed the instant does not block.
 /// `Some(signalled)` after a wait, `None` when there was none.
 pub(super) fn served_wait(wake: &crate::wake::Wake, end: PassEnd) -> Option<bool> {
+    #[cfg(any(test, debug_assertions))]
+    debug_assert!(
+        !crate::net::wakes_are_held(),
+        "the owner waits while it holds the wake-ups of the reactors"
+    );
     end.wait_until().map(|until| wake.wait_until(until))
 }
 

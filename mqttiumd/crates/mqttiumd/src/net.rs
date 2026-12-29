@@ -3555,6 +3555,13 @@ pub(crate) fn hold_wakes() -> Option<reactor::Held<'static>> {
     Reactors::shared().ok().map(Reactors::hold)
 }
 
+/// Debug/test invariant check: this thread waits for a signal only once it has
+/// dropped its hold (`hold_wakes`). What it deferred would wait with it.
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn wakes_are_held() -> bool {
+    reactor::wakes_are_held()
+}
+
 /// Whether Linux/Android edge-triggered `EPOLLRDHUP` + `EPOLLPRI` semantics
 /// are available to let plain-TCP tasks rest after a short read without a
 /// confirming `EAGAIN` `recv`.
