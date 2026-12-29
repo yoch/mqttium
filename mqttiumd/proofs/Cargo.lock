@@ -86,6 +86,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttiumd-proof-slab"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-core",
+]
+
+[[package]]
 name = "mqttiumd-proof-times"
 version = "0.0.0"
 dependencies = [

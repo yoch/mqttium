@@ -147,6 +147,63 @@ impl<T> IndexMut<usize> for BoundedSlab<T> {
     }
 }
 
+/// For `proofs/slab`: a slab made from its rows and its list of free places,
+/// and the check of what ties them.
+#[cfg(kani)]
+pub(crate) mod proof {
+    use super::*;
+
+    /// The places of the slab.
+    pub(crate) const PLACES: usize = 3;
+
+    impl<T: Copy + PartialEq> BoundedSlab<T> {
+        /// The slab whose first `made` rows are `rows`, and whose free list is
+        /// the first `free_len` of `free`, the last one given first.
+        pub(crate) fn from_rows(
+            rows: [Option<T>; PLACES],
+            made: usize,
+            free: [u32; PLACES],
+            free_len: usize,
+        ) -> Self {
+            let mut slab = Self::with_capacity(PLACES).unwrap();
+            slab.entries.push(rows[0]);
+            slab.entries.push(rows[1]);
+            slab.entries.push(rows[2]);
+            slab.entries.truncate(made);
+            slab.free.push(free[0]);
+            slab.free.push(free[1]);
+            slab.free.push(free[2]);
+            slab.free.truncate(free_len);
+            slab.len = made - free_len;
+            slab
+        }
+
+        /// How many times the free list names `place`.
+        fn listed(&self, place: usize) -> usize {
+            let named = |at: usize| usize::from(self.free.get(at) == Some(&(place as u32)));
+            named(0) + named(1) + named(2)
+        }
+
+        /// The free list names each empty row once and nothing else, and the
+        /// count is that of the other rows. Neither vector passes the storage
+        /// it had from the start.
+        pub(crate) fn is_valid(&self) -> bool {
+            let made = self.entries.len();
+            let empty = |at: usize| usize::from(at < made && self.entries[at].is_none());
+            let row = |at: usize| self.listed(at) == empty(at);
+            made <= PLACES
+                && self.capacity == PLACES
+                && self.free.len() == empty(0) + empty(1) + empty(2)
+                && self.len == made - self.free.len()
+                && row(0)
+                && row(1)
+                && row(2)
+                && self.entries.capacity() == PLACES
+                && self.free.capacity() == PLACES
+        }
+    }
+}
+
 const SMALL_SET_INLINE: usize = 8;
 
 /// Inline sorted index set (zero heap allocations for up to 8 active entries

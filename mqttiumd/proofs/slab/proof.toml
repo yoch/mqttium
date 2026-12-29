@@ -1,0 +1,66 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-core/src/slab.rs"
+kani_flags = ["--no-assertion-reach-checks"]
+harnesses = [
+    "a_new_slab_is_empty",
+    "discard_empties_one_place",
+    "insert_gives_a_free_place",
+    "insert_with_gives_a_free_place",
+]
+
+# The free list has no storage: a discard would allocate.
+[[mutants]]
+name = "free-list-without-storage"
+find = "free.try_reserve_exact(capacity)"
+replace = "free.try_reserve_exact(0)"
+harnesses = ["a_new_slab_is_empty"]
+fails = ["the free places are the empty rows"]
+
+# A row left empty is never given again.
+[[mutants]]
+name = "discarded-place-is-lost"
+find = '''
+            self.free.clear();
+        } else {
+            self.free.push(index as u32);
+        }
+'''
+replace = '''
+            self.free.clear();
+        }
+'''
+harnesses = ["discard_empties_one_place"]
+fails = ["the free places are the empty rows"]
+
+# The bound is read one place too far.
+[[mutants]]
+name = "one-row-too-many"
+find = '''
+        if self.entries.len() >= self.capacity {
+            return Err(value);
+        }
+'''
+replace = '''
+        if self.entries.len() > self.capacity {
+            return Err(value);
+        }
+'''
+harnesses = ["insert_gives_a_free_place"]
+fails = ["refused only when every place is taken"]
+
+# A place given again stays in the free list: it would be given twice.
+[[mutants]]
+name = "place-given-twice"
+find = '''
+        if let Some(idx) = self.free.pop() {
+            let idx = idx as usize;
+            self.entries[idx] = Some(make());
+'''
+replace = '''
+        if let Some(idx) = self.free.last().copied() {
+            let idx = idx as usize;
+            self.entries[idx] = Some(make());
+'''
+harnesses = ["insert_with_gives_a_free_place"]
+fails = ["the free places are the empty rows"]
