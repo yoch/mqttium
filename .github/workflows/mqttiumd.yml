@@ -466,7 +466,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1]
+        part: [0, 1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -482,7 +482,7 @@ jobs:
       - name: The runner refuses a proof or a mutant that shows nothing
         run: python3 proofs/selftest.py
       # The solver uses one processor: as many crates at a time as there are,
-      # those with the most to prove first, every other one in each part. What
+      # those with the most to prove first, one in three in each part. What
       # one says is written when it ends. `credits` is in the job above.
       - name: Every other proof, with its mutants
         env:
@@ -491,7 +491,7 @@ jobs:
           mkdir -p proofs/target/said
           find proofs -mindepth 2 -maxdepth 2 -name proof.toml -printf '%s %P\n' |
             sort -rn | cut -d' ' -f2 | cut -d/ -f1 | grep -vx credits |
-            awk -v part="$PART" 'NR % 2 == part' |
+            awk -v part="$PART" 'NR % 3 == part' |
             xargs -P "$(nproc)" -I{} sh -c '
               python3 proofs/prove.py {} > proofs/target/said/{} 2>&1 ||
                 { cat proofs/target/said/{}; exit 1; }
