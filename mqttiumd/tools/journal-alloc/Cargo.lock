@@ -212,6 +212,7 @@ dependencies = [
  "mqttiumd-store-api",
  "mqttiumd-store-sqlite",
  "mqttiumd-store-volatile",
+ "mqttiumd-wire",
  "nix",
  "rustls",
  "rustls-pemfile",
@@ -221,6 +222,10 @@ dependencies = [
  "socket2",
  "zeroize",
 ]
+
+[[package]]
+name = "mqttiumd-checksum"
+version = "0.0.0"
 
 [[package]]
 name = "mqttiumd-contract"
@@ -246,6 +251,7 @@ dependencies = [
 name = "mqttiumd-store-api"
 version = "0.0.0"
 dependencies = [
+ "mqttiumd-checksum",
  "mqttiumd-contract",
 ]
 
@@ -269,6 +275,14 @@ dependencies = [
  "mqttiumd-store-sqlite",
  "nix",
  "sha2",
+]
+
+[[package]]
+name = "mqttiumd-wire"
+version = "0.0.0"
+dependencies = [
+ "mqttiumd-contract",
+ "zeroize",
 ]
 
 [[package]]
