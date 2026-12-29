@@ -184,7 +184,7 @@ fn a_page_in_a_group_comes_back_as_it_was_served() {
             };
             command(Recipe::ReplayPage(ReplayPage {
                 limit: 1,
-                ..page.clone()
+                ..*page
             }))
         };
         let ends = |twin: &Twin, sequence| {
