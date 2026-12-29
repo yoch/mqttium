@@ -495,7 +495,13 @@ impl<'a> Cursor<'a> {
         Ok(result)
     }
     fn byte(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
+        if self.at < self.bytes.len() {
+            let byte = self.bytes[self.at];
+            self.at += 1;
+            Ok(byte)
+        } else {
+            Err(malformed("TruncatedField"))
+        }
     }
     fn u16(&mut self) -> Result<u16, Error> {
         let b = self.take(2)?;
@@ -631,8 +637,9 @@ fn filter(version: Version, bytes: &[u8]) -> Result<(bool, usize), Error> {
     Ok((shared, separators))
 }
 
+/// The MQTT 5.0 inbound packet role governing which properties are allowed.
 #[derive(Clone, Copy)]
-enum Context {
+pub enum Context {
     Connect,
     Will,
     Publish,
@@ -644,7 +651,9 @@ enum Context {
 }
 
 impl Context {
-    fn allows(self, id: u32) -> bool {
+    /// Whether MQTT 5.0 permits property identifier `id` in this inbound role.
+    #[must_use]
+    pub fn allows(self, id: u32) -> bool {
         match self {
             Self::Connect => matches!(
                 id,
@@ -661,13 +670,23 @@ impl Context {
     }
 }
 
-enum Property<'a> {
+/// One decoded MQTT 5.0 property value borrowing from its packet body.
+pub enum Property<'a> {
     Byte(u8),
     Two(u16),
     Four(u32),
     Text(&'a [u8]),
     Binary(&'a [u8]),
     Other,
+}
+
+/// Reads one MQTT 5.0 property value of identifier `id` from the start of
+/// `body`, returning the decoded [`Property`] and the number of bytes consumed.
+#[inline]
+pub fn read_property<'a>(id: u32, body: &'a [u8]) -> Result<(Property<'a>, usize), Error> {
+    let mut input = Cursor::new(body);
+    let value = property(id, &mut input)?;
+    Ok((value, input.at))
 }
 
 fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> {
@@ -738,27 +757,40 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
     Ok(value)
 }
 
+/// Decoded MQTT 5.0 property section borrowing slices from its packet body.
 #[derive(Default)]
-struct Properties<'a> {
+pub struct Properties<'a> {
     expiry: Option<u32>,
     message_expiry: Option<u32>,
     will_delay: Option<u32>,
     max_packet: Option<u32>,
     receive_maximum: Option<u16>,
-    alias_maximum: Option<u16>,
+    pub alias_maximum: Option<u16>,
     topic_alias: Option<NonZeroU16>,
     subscription_id: Option<SubscriptionId>,
-    problem_information: Option<bool>,
+    pub problem_information: Option<bool>,
     payload_format_indicator: Option<u8>,
     content_type: Option<&'a [u8]>,
     response_topic: Option<&'a [u8]>,
     correlation_data: Option<&'a [u8]>,
     /// Encoded as in the packet, where they are nearly always side by side:
     /// a part of it.
-    user_properties: Cow<'a, [u8]>,
-    unsupported: bool,
+    pub user_properties: Cow<'a, [u8]>,
+    pub unsupported: bool,
     /// An Authentication Method was given: no method is supported.
-    authentication: bool,
+    pub authentication: bool,
+}
+
+/// Reads an MQTT 5.0 property section from the start of `body` in `context`,
+/// returning the decoded [`Properties`] and the number of bytes consumed
+/// (the Variable Byte Integer length prefix plus the property bytes).
+pub fn read_properties<'a>(
+    body: &'a [u8],
+    context: Context,
+) -> Result<(Properties<'a>, usize), Error> {
+    let mut input = Cursor::new(body);
+    let props = properties(&mut input, context)?;
+    Ok((props, input.at))
 }
 
 /// The payload is not UTF-8, and its Payload Format Indicator says that it is.
@@ -823,7 +855,8 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
     while !cursor.is_empty() {
         let start = cursor.at;
         let id = cursor.variable()?;
-        let value = property(id, &mut cursor)?;
+        let (value, used) = read_property(id, &cursor.bytes[cursor.at..])?;
+        cursor.at += used;
         if !context.allows(id) {
             return Err(protocol("PropertyNotAllowed"));
         }

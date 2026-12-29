@@ -1,0 +1,118 @@
+# Harnesses and planted defects for `mqttiumd-proof-properties` (proofs/prove.py).
+source = "crates/mqttiumd-wire/src/codec.rs"
+kani_flags = ["-Z", "stubbing"]
+harnesses = [
+    "context_allows_matches_mqtt5_table_2_4",
+    "property_scalar_and_varint_rules_exact",
+    "property_text_binary_and_user_rules_exact",
+    "properties_context_enforcement_exact",
+    "properties_duplicate_rejection_exact",
+    "properties_declared_length_bounds_exact",
+    "properties_auth_and_non_message_user_props_exact",
+    "properties_message_user_properties_exact",
+]
+
+[[mutants]]
+name = "context-allows-sub-id-in-publish"
+harnesses = ["context_allows_matches_mqtt5_table_2_4"]
+find = "Self::Publish => matches!(id, 0x01 | 0x02 | 0x03 | 0x08 | 0x09 | 0x23 | 0x26),"
+replace = "Self::Publish => matches!(id, 0x01 | 0x02 | 0x03 | 0x08 | 0x09 | 0x0b | 0x23 | 0x26),"
+fails = ["P1a: Context::allows matches MQTT 5.0 Table 2-4 inbound rules"]
+
+[[mutants]]
+name = "property-allows-boolean-two"
+harnesses = ["property_scalar_and_varint_rules_exact"]
+find = '''
+            if value > 1 {
+                return Err(protocol("InvalidBooleanProperty"));
+            }
+'''
+replace = '''
+            if value > 2 {
+                return Err(protocol("InvalidBooleanProperty"));
+            }
+'''
+fails = ["P2a: invalid property value or unknown ID rejected"]
+
+[[mutants]]
+name = "property-allows-zero-topic-alias"
+harnesses = ["property_scalar_and_varint_rules_exact"]
+find = '''
+            if id == 0x23 && value == 0 {
+                return Err(Error {
+                    reason: 0x94,
+                    ..protocol("ZeroTopicAlias")
+                });
+            }
+'''
+replace = '''
+            if false && id == 0x23 && value == 0 {
+                return Err(Error {
+                    reason: 0x94,
+                    ..protocol("ZeroTopicAlias")
+                });
+            }
+'''
+fails = ["P2a: invalid property value or unknown ID rejected"]
+
+[[mutants]]
+name = "property-allows-response-topic-wildcard"
+harnesses = ["property_text_binary_and_user_rules_exact"]
+find = '''
+    if id == 0x08
+        && let Property::Text(bytes) = value
+    {
+        topic(bytes)?;
+    }
+'''
+replace = '''
+    if false && id == 0x08
+        && let Property::Text(bytes) = value
+    {
+        topic(bytes)?;
+    }
+'''
+fails = ["P2g: invalid text/binary/user property value rejected"]
+
+[[mutants]]
+name = "properties-skips-context-check"
+harnesses = ["properties_context_enforcement_exact"]
+find = '''
+        if !context.allows(id) {
+            return Err(protocol("PropertyNotAllowed"));
+        }
+'''
+replace = '''
+        if false && !context.allows(id) {
+            return Err(protocol("PropertyNotAllowed"));
+        }
+'''
+fails = ["P3a: disallowed property in context rejected"]
+
+[[mutants]]
+name = "properties-allows-duplicate"
+harnesses = ["properties_duplicate_rejection_exact"]
+find = "if id != 0x26 && seen & mask != 0 {"
+replace = "if false && id != 0x26 && seen & mask != 0 {"
+fails = ["P3b: duplicate non-User-Property rejected as ProtocolError"]
+
+[[mutants]]
+name = "properties-reads-past-declared-length"
+harnesses = ["properties_declared_length_bounds_exact"]
+find = "let mut cursor = Cursor::new(input.take(length)?);"
+replace = "let mut cursor = Cursor::new(input.take(input.bytes.len() - input.at)?);"
+fails = ["P3d: declared length bounds exact consumption; trailing bytes untouched"]
+
+[[mutants]]
+name = "properties-allows-auth-data-without-method"
+harnesses = ["properties_auth_and_non_message_user_props_exact"]
+find = "if auth_data && !auth_method {"
+replace = "if false && auth_data && !auth_method {"
+fails = ["P4d: Authentication Data without Authentication Method rejected"]
+
+[[mutants]]
+name = "properties-drops-first-adjacent-user-prop"
+harnesses = ["properties_message_user_properties_exact"]
+find = "*block = &cursor.bytes[start - block.len()..cursor.at];"
+replace = "*block = &cursor.bytes[start..cursor.at];"
+fails = ["P4a: adjacent User Properties preserve exact bytes and order"]
