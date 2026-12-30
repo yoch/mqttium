@@ -1,0 +1,47 @@
+# Changes
+
+## 0.1.0 (not published yet)
+
+The first version: an MQTT 5.0 and 3.1.1 broker for one machine, which starts from
+an ordinary `mosquitto.conf`.
+
+**What it does**
+
+- MQTT 5.0 and 3.1.1 over TCP, TLS 1.2 and 1.3, and WebSocket: QoS 0, 1 and 2,
+  retained messages, Wills with their delay, message expiry, shared subscriptions,
+  topic aliases, subscription identifiers.
+- The configuration, the password files and the access files of Mosquitto 2.1.
+  `mqttiumd check-config FILE` says what each line does here, and what would refuse
+  the start.
+- With `persistence true`, by default, a message is acknowledged once it is on the disk with all
+  that its acknowledgement promises. Nothing that was acknowledged is lost when the
+  broker is killed.
+- Bounds for everything that a client can make grow, calculated from the memory of
+  the machine; each is a setting.
+- A Debian package, and an image that takes the place of `eclipse-mosquitto`.
+
+**What it does not do**
+
+- No bridge to another broker, no MQTT 3.1, no plugin but the two of Mosquitto for
+  passwords and rights, no enhanced authentication of MQTT 5, no web page of its
+  state. The [migration guide](docs/migration-from-mosquitto.md#gaps) has the whole
+  list, and what else differs from Mosquitto 2.1.4.
+
+**How it was checked, and how far**
+
+- Each normative statement of the two specifications is in a
+  [register](conformance/SUMMARY.md). For most of those that bind a server, a test
+  shows it, which a defect planted in the broker makes fail; the register counts
+  them, and says what the others lack. Seven are refused by this version (enhanced
+  authentication).
+- Parts of the code are proved, each within the bound that its proof states: packets,
+  topics and rights, windows and QoS 2, times, the formats on the disk. The protocols
+  between threads and with the disk are checked on finite models. The broker as a
+  whole is not proved.
+- Killed processes are played for real; power cuts are simulated only, by the loss of
+  what was not synchronised.
+- The tests pass on x86-64, on ARM64, and on x86 in 32 bits. ARM in 32 bits was not
+  tried.
+
+**Before 1.0.0**, a version may change the settings that begin with `mqttiumd_` and
+the format of the store. Its page says so.

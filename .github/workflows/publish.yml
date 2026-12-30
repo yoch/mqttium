@@ -44,6 +44,8 @@ env:
 
 jobs:
   build:
+    # The releases of the broker have tags of their own.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:

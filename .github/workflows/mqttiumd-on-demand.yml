@@ -15,10 +15,10 @@ on:
         required: true
         type: string
       action:
-        description: "What cargo does; container, package: builds it and plays its test.sh"
+        description: What cargo does
         required: true
         type: choice
-        options: [test, clippy, check, container, package]
+        options: [test, clippy, check]
         default: test
       crate:
         description: Crate, or the whole workspace
@@ -91,27 +91,12 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: ${{ env.BENCH == 'true' && '0' || '1' }}
           persist-credentials: false
-      - name: Build the image and play it
-        if: inputs.action == 'container'
-        run: |
-          docker build --file container/Dockerfile --tag mqttiumd:test .
-          docker image ls mqttiumd:test
-          container/test.sh mqttiumd:test
       # The toolchain is pinned by mqttiumd/rust-toolchain.toml.
       - name: Install the pinned toolchain
-        if: inputs.action != 'container'
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
           rustc --version --verbose
-      - name: Build the Debian package and play it
-        if: inputs.action == 'package'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes build-essential debhelper lintian mosquitto-clients
-          dpkg-buildpackage --build=binary --no-sign
-          lintian --fail-on error ../mqttiumd_[0-9]*.deb
-          sudo debian/test.sh ../mqttiumd_[0-9]*.deb
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         if: env.BENCH == 'true'
         with:
@@ -127,10 +112,8 @@ jobs:
           rustup target add i686-unknown-linux-gnu
       # The tests of the time across a restart give their broker another clock.
       - name: Allow time namespaces
-        if: ${{ !contains(fromJSON('["container", "package"]'), inputs.action) }}
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run cargo
-        if: ${{ !contains(fromJSON('["container", "package"]'), inputs.action) }}
         env:
           ACTION: ${{ inputs.action }}
           CRATE: ${{ inputs.crate }}

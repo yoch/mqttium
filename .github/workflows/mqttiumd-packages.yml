@@ -1,0 +1,176 @@
+name: mqttiumd packages
+
+# The Debian package and the image of the broker, for x86-64 and ARM64: built and
+# played on a pull request that changes how. A version is published in two
+# launches on its tag. The first builds, plays and keeps the files; the second
+# publishes those very files, and builds nothing:
+#   gh workflow run mqttiumd-packages.yml --ref mqttiumd-v0.1.0
+#   gh workflow run mqttiumd-packages.yml --ref mqttiumd-v0.1.0 -f run=ID_OF_THE_FIRST
+run-name: "mqttiumd packages: ${{ inputs.run && 'publish' || 'build' }} ${{ github.ref_name }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The run whose files are published; empty to build them and publish nothing
+        required: false
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - .github/workflows/mqttiumd-packages.yml
+      - mqttiumd/container/**
+      - mqttiumd/debian/**
+      - mqttiumd/service/**
+      - mqttiumd/rust-toolchain.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mqttiumd-packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: mqttiumd
+
+jobs:
+  package:
+    name: package (${{ matrix.machine }})
+    if: inputs.run == '' && github.event.pull_request.draft != true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {machine: amd64, runner: ubuntu-24.04}
+          - {machine: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      # On the oldest system served: a program asks for the C library of the one
+      # it was built on, or a later one.
+      - name: Build the package on Debian 12
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          docker run --rm --volume "$GITHUB_WORKSPACE:/sources" --workdir /sources/mqttiumd \
+            --env "RUSTUP_TOOLCHAIN=$channel" "rust:$channel-slim-bookworm" sh -euc '
+              apt-get update
+              apt-get install --yes --no-install-recommends build-essential debhelper python3
+              dpkg-buildpackage --build=binary --no-sign'
+          mkdir "$RUNNER_TEMP/files"
+          cp ../mqttiumd_[0-9]*.deb "$RUNNER_TEMP/files/"
+      - name: Its version is the one of the program, and of the tag
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          [ "$(dpkg-deb --field "$RUNNER_TEMP"/files/*.deb Version)" = "$version" ]
+          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$GITHUB_REF_NAME" = "mqttiumd-v$version" ]; fi
+      - name: It installs on each system served
+        run: |
+          for system in debian:12-slim debian:13-slim ubuntu:22.04 ubuntu:24.04; do
+            echo "== $system"
+            docker run --rm --volume "$RUNNER_TEMP/files:/files:ro" "$system" sh -euc '
+              apt-get update --quiet=2
+              apt-get install --yes --quiet=2 /files/*.deb >/dev/null
+              mqttiumd --version'
+          done
+      - name: Play it to the purge
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes lintian mosquitto-clients
+          lintian --fail-on error "$RUNNER_TEMP"/files/*.deb
+          sudo debian/test.sh "$RUNNER_TEMP"/files/*.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.machine }}
+          path: ${{ runner.temp }}/files
+          if-no-files-found: error
+
+  image:
+    name: image (${{ matrix.machine }})
+    if: inputs.run == '' && github.event.pull_request.draft != true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {machine: amd64, runner: ubuntu-24.04}
+          - {machine: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Build the image and play it
+        env:
+          IMAGE: mqttiumd:${{ matrix.machine }}
+        run: |
+          docker build --file container/Dockerfile --tag "$IMAGE" .
+          docker image ls "$IMAGE"
+          container/test.sh "$IMAGE"
+          docker save "$IMAGE" | gzip > "$RUNNER_TEMP/image-${IMAGE#*:}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.machine }}
+          path: ${{ runner.temp }}/image-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    if: github.event_name == 'workflow_dispatch' && inputs.run != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ inputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: The run built this tag, and all of it passed
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          [ "$GITHUB_REF" = "refs/tags/mqttiumd-v$version" ]
+          built="$(gh run view "$RUN" --repo "$GITHUB_REPOSITORY" --json workflowName,event,headSha,conclusion \
+            --jq '[.workflowName, .event, .headSha, .conclusion] | join(",")')"
+          [ "$built" = "$GITHUB_WORKFLOW,workflow_dispatch,$GITHUB_SHA,success" ]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/files
+          merge-multiple: true
+      - name: Publish the image
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/mqttiumd
+          ACTOR: ${{ github.actor }}
+        run: |
+          docker login ghcr.io --username "$ACTOR" --password-stdin <<< "$GH_TOKEN"
+          for machine in amd64 arm64; do
+            docker load --input "$RUNNER_TEMP/files/image-$machine.tar.gz"
+            docker tag "mqttiumd:$machine" "$IMAGE:$VERSION-$machine"
+            docker push "$IMAGE:$VERSION-$machine"
+          done
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" \
+            "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+      # Not the latest release of the repository: that is the Python client's.
+      - name: Publish the packages
+        run: |
+          (cd "$RUNNER_TEMP/files" && sha256sum -- *.deb > SHA256SUMS)
+          awk -v title="## $VERSION" 'index($0, title) == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md \
+            > "$RUNNER_TEMP/notes.md"
+          [ -s "$RUNNER_TEMP/notes.md" ]
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+            --title "mqttiumd $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$RUNNER_TEMP"/files/*.deb "$RUNNER_TEMP/files/SHA256SUMS"
