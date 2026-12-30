@@ -186,7 +186,7 @@ its own replay from the retained store.
 The coordinator test fills the output with control frames, admits SUBACK,
 and checks 18 required replays for both the slow and the independent
 subscriber. The two-shard test also closes and resumes the slow session,
-checking the terminal outcome for the old generation. [Coordinator tests](../../crates/mqttiumd/src/runtime_tests.rs) · [Shard test](../../crates/mqttiumd/src/runtime_tests/sharded_retained.rs)
+checking the terminal outcome for the old generation. [Coordinator tests](../../crates/mqttiumd/src/runtime_tests.rs)
 
 `MQos0Window` checks the per-generation window, FIFO order and progress
 of the independent subscriber with a reduced queue. The executable load

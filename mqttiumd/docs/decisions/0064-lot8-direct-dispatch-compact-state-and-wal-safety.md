@@ -6,7 +6,7 @@ No wire format, canonical recipe encoding, SQLite schema, or `.mlog` record enco
 
 ## Context
 
-Following Lot 7 (record [0057](0057-flatmap-direct-volatile-and-zero-alloc-framing.md), report [0030](0030-lot7-arm64-performance-and-durability.md)), ARM64 `perf` profiling and idle-memory inspection of `mqttiumd` on `290db2be` identified two primary remaining efficiency gaps against Mosquitto, plus one compaction durability edge case in `LogStore`:
+Following Lot 7 (record [0057](0057-flatmap-direct-volatile-and-zero-alloc-framing.md), report [0030](../reports/0030-lot7-arm64-performance-and-durability.md)), ARM64 `perf` profiling and idle-memory inspection of `mqttiumd` on `290db2be` identified two primary remaining efficiency gaps against Mosquitto, plus one compaction durability edge case in `LogStore`:
 
 1. **Per-message CPU overhead on QoS 1 hot paths (`~54.4k/s` on 32 pairs, `~62.5k/s` on 4 pairs in `volatile` mode)**:
    - **Plan/Change copying and `Outbox` round-trip (`~7.5 %` combined)**: Every `Owner::step` returned a large `Plan` struct by value (~1.2 KiB `memcpy`), and steady-state single-effect transitions still pushed into `Outbox::queue`, allocated a reservation entry, popped from `Outbox`, and re-dispatched into `EffectSink` even when `Outbox` was empty.

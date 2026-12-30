@@ -1337,7 +1337,7 @@ fn the_readiness_line_marks_the_default_io_mode() {
         let _ = std::fs::remove_dir_all(&directory);
         assert!(line.starts_with("mqttiumd ready "), "{line:?}");
         assert!(!line.contains("delivery_shards"));
-        let mode = "io=single-owner experimental (default for plain TCP)";
+        let mode = "io=single-owner (default for plain TCP)";
         assert!(line.contains(mode), "{line:?}");
     }
 }

@@ -384,7 +384,7 @@ On standard output, once the broker serves: the readiness line, then one
 line per socket.
 
 ```text
-mqttiumd ready ADDRESS (tcp-will-pubsub-v1, storage=volatile, durability=none_in_memory_only, io=single-owner experimental (default for plain TCP))
+mqttiumd ready ADDRESS (tcp-will-pubsub-v1, storage=volatile, durability=none_in_memory_only, io=single-owner (default for plain TCP))
 mqttiumd listener 0.0.0.0:1883: plain TCP, passwords checked, credentials in clear
 mqttiumd listener [::]:8883: TLS 1.2 and 1.3, no client certificate, passwords checked
 ```

@@ -1,4 +1,4 @@
-//! Experimental durable hierarchical MQTT TCP broker.
+//! The MQTT broker `mqttiumd`.
 use mqttiumd::{
     capacities::Capacities,
     config,
@@ -28,9 +28,7 @@ enum IoMode {
 /// supported.
 fn serving_mode(io_threads: Option<usize>, tls: bool) -> Result<(IoMode, &'static str), String> {
     match io_threads {
-        Some(0) if tls => {
-            Err("--io-threads 0 (single-owner, experimental) does not support TLS".to_owned())
-        }
+        Some(0) if tls => Err("--io-threads 0 (single-owner) does not support TLS".to_owned()),
         Some(0) => Ok((IoMode::SingleOwner, "set")),
         Some(threads) => Ok((IoMode::Threads(Some(threads)), "set")),
         None if tls => Ok((IoMode::Threads(None), "default with TLS")),
@@ -1158,7 +1156,7 @@ mod tests {
         let refused = serving_mode(Some(0), true).unwrap_err();
         assert_eq!(
             refused,
-            "--io-threads 0 (single-owner, experimental) does not support TLS"
+            "--io-threads 0 (single-owner) does not support TLS"
         );
     }
 

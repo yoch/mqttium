@@ -3194,16 +3194,15 @@ fn directive_plugin(acc: &mut Accumulator, line: &Line<'_>) -> bool {
 }
 
 /// The connection bound (`ParsedConfig::connections`), and the refusals of the
-/// capacities and of the experimental single-owner mode.
+/// capacities and of the single-owner mode.
 fn resolve_connections(
     acc: &mut Accumulator,
     tls: bool,
     listeners: &[ParsedListener],
 ) -> Option<usize> {
     if acc.io_threads == Some(0) && tls {
-        acc.errors.push(
-            "mqttiumd_io_threads 0 (single-owner, experimental) does not support TLS".to_owned(),
-        );
+        acc.errors
+            .push("mqttiumd_io_threads 0 (single-owner) does not support TLS".to_owned());
     }
     acc.errors.extend(acc.settings.capacities.refusals());
     // The broker's bound: `global_max_connections`, and the sum of the

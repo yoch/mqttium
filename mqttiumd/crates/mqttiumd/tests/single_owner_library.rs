@@ -1,4 +1,4 @@
-//! The library entry refuses the experimental single-owner mode with TLS,
+//! The library entry refuses the single-owner mode with TLS,
 //! as the command line and the configuration file do, and
 //! a run it serves leaves nothing on the caller's thread. A file of its
 //! own: the mode is a process-wide selection.

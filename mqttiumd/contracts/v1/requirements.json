@@ -197,7 +197,7 @@
     {
       "decision": "0035",
       "path": "docs/decisions/0035-private-mtls-profile.md",
-      "sha256": "e58e8e0c19ce2bf8db2216b813c919897bed3693f29ac12c4249cf189e6d3b57"
+      "sha256": "105e4fdab2c0df06d92e974972b52c2e1e034fb31d2f49b14946c6ceeb80fd87"
     },
     {
       "decision": "0036",
@@ -277,7 +277,7 @@
     {
       "decision": "0051",
       "path": "docs/decisions/0051-core-scaling-indexed-routing-and-credits.md",
-      "sha256": "01a66e11feb4c9c5ebf3f29132b3dc3f004a0fbbf2b4de907e6b8628af5c4e70"
+      "sha256": "a4a17e8dfd6f48d450ccadfd538b2dccacb24ff2de7233c23de0fc4e33a66e6c"
     },
     {
       "decision": "0052",
@@ -337,12 +337,12 @@
     {
       "decision": "0063",
       "path": "docs/decisions/0063-qos0-paced-per-connection.md",
-      "sha256": "91c11a60dcc81c08df8129633299f1113e6587e8a17851336b04b13d04050261"
+      "sha256": "35cbccf1ad9077ee4764c55a0b770a48c54539fcf3ee0c6c8275311583d2ab80"
     },
     {
       "decision": "0064",
       "path": "docs/decisions/0064-lot8-direct-dispatch-compact-state-and-wal-safety.md",
-      "sha256": "ca76fee4379fc8dce4b1520fff0087023649276f695d47c8976adb8a69006bf4"
+      "sha256": "86f1eac55001a9a5e5c45c9199e69c98270859744270ffc1922df8a57d38fe56"
     },
     {
       "decision": "0065",
@@ -417,7 +417,7 @@
     {
       "decision": "0082",
       "path": "docs/decisions/0082-tls-handshake-budget-backlog.md",
-      "sha256": "f90dbb75f645db8dd1021ffbd66ab5fa98aff657ead670f2ed62b8274451d2c7"
+      "sha256": "d758606effe545fe0d9e993abc88338fea8e458caf7134bf956ba4425e75dcf1"
     },
     {
       "decision": "0083",

@@ -8,7 +8,8 @@ QoS 2 exchanges of a session.
 
 Amended 19 December 2026, by the project owner (the default serving mode, which point 5
 stated as the threaded mode in every case; the sentence made exact 21 December 2026, by the
-project owner: the mode is chosen once for a run): Since 14 December 2026 the executable chooses its
+project owner: the mode is chosen once for a run; no longer called experimental 30 December 2026,
+by the project owner): Since 14 December 2026 the executable chooses its
 serving mode as follows when neither the command line (`--io-threads N`) nor the configuration
 file (`mqttiumd_io_threads N`) sets the I/O threads: a run whose listeners are all plain TCP, without delivery shards, is served in the single-owner
 mode (the coordinator thread does the network I/O, no reactor thread); a run with any TLS
@@ -16,8 +17,7 @@ listener, its plain listeners included, or with delivery shards (`--delivery-sha
 the threaded mode with the default number of reactor threads (the CPUs available, within 2 to
 4).
 A setting always wins; `--io-threads 0` with TLS or delivery shards is refused at start-up as
-before. The readiness line names the mode and the reason (`io=single-owner experimental
-(default for plain TCP)`, `io=threaded (default with TLS)`, `io=threaded (default with delivery
+before. The readiness line names the mode and the reason (`io=single-owner (default for plain TCP)`, `io=threaded (default with TLS)`, `io=threaded (default with delivery
 shards)`, `io=<mode> (set)`); the `ready` event keeps recording the mode in `single_owner`
 (record 0077), and its value is now `true` for a default plain TCP start.
 

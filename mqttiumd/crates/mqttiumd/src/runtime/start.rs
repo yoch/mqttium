@@ -766,7 +766,7 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
             )
             .map_err(event_failure)?;
     }
-    // The experimental single-owner mode (`configure_single_owner`) serves
+    // The single-owner mode (`configure_single_owner`) serves
     // plain TCP: a library caller is refused here,
     // before anything is opened, as the command line refuses it.
     let any_tls = config.listeners.iter().any(|listener| {
@@ -2989,7 +2989,7 @@ pub(super) fn run_inner_with(
         events.wait_for_the_file();
         runtime.serves(&manager);
         let mode = if crate::net::single_owner() {
-            "single-owner experimental"
+            "single-owner"
         } else {
             "threaded"
         };

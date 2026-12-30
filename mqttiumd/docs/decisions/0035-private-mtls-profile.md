@@ -11,6 +11,9 @@ write deadline, where the two seconds of a handshake start, the size of a policy
 Amended 26 December 2026, by the project owner (the certificate and the
 key of a listener are read again while the broker runs).
 
+Amended 30 December 2026, by the project owner (ten seconds and 512 places for
+handshakes by default, the CONNECT timeout starts when the handshake is over).
+
 Amendment of acceptance (21 November 2026).
 Amended by 0058 (accepted): the broker sends close_notify on an orderly TLS
 close, and the TLS task shuts its own socket.
@@ -122,13 +125,12 @@ durable routes and obligations.
 
 One nonblocking task owns the socket I/O and a single TLS state. Unauthenticated
 handshakes may occupy the transport slots up to a number per TLS listener
-of 64 (default; settable from 8 to 1,024 by `mqttiumd_tls_max_handshakes`);
+of 512 (default; settable from 8 to 1,024 by `mqttiumd_tls_max_handshakes`);
 the bounded qualification profile of this record used eight of its 16
-transport slots. Each has a two-second (default; settable from 1 to 30 seconds
-by `mqttiumd_tls_handshake_timeout`, and shorter than
-`mqttiumd_connect_timeout` on a broker with a TLS listener, or the start is
-refused) and 64 KiB incoming budget. The two seconds count from the place,
-after as much for the first record of the client (record 0082). Up to four
+transport slots. Each has a ten-second (default; settable from 1 to 30 seconds
+by `mqttiumd_tls_handshake_timeout`) and 64 KiB incoming budget. The ten
+seconds count from the place, after as much for the first record of the client
+(record 0082); the CONNECT timeout starts when the handshake is over. Up to four
 certificates (default;
 settable from 4 to 10 by `mqttiumd_tls_chain_certificates`) of up to 8 KiB
 each (default; settable from 8,192 to 16,384 bytes by

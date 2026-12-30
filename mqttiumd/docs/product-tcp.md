@@ -524,10 +524,10 @@ PINGREQ; the threaded mode keeps a higher peak throughput, mostly for bulk
 large payloads. Choose `--io-threads N` (`N >= 1`) for the highest peak
 throughput, or to keep the earlier default. The readiness line names the
 mode and why it was chosen, for example
-`io=single-owner experimental (default for plain TCP)`,
+`io=single-owner (default for plain TCP)`,
 `io=threaded (default with TLS)` or `io=threaded (set)`. The `ready` event records the mode in
-`single_owner`. The single-owner mode is still marked **experimental**: its
-sleep and its wake are explored by Loom, and its loop has tests but no model
+`single_owner`. In the single-owner mode the
+sleep and the wake are explored by Loom, and the loop has tests but no model
 ([open conditions](reception/open-conditions.md)).
 
 The distributed executable is built with
