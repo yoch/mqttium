@@ -1,4 +1,3 @@
-
 use super::*;
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId};

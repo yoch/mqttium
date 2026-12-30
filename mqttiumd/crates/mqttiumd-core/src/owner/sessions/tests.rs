@@ -1,4 +1,3 @@
-
 use super::super::*;
 use crate::contract::effects::{OwnerAuthority, SubmitResult};
 use crate::contract::ids::LogicalTime;
