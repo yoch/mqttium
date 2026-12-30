@@ -704,8 +704,10 @@ Everything this record changes in what is written, in one place:
 - The bytes of log not superseded by a checkpoint are those of both
   segments; `LogStore::wal_len` reports their sum.
 - `compact` (shutdown, tests) completes a rotation in progress (and a
-  repair due), then rotates again if anything was committed since the base:
-  same result as before, an empty `.mlog` rooted at the checkpoint.
+  repair due), then saves what was committed since the base, and only then
+  puts an empty `.mlog` rooted at that checkpoint in place of its own.
+  Without room for the save, `.mlog` is as it was, and the next open needs
+  no checkpoint.
 - Directory sync failures and ambiguous renames hold acknowledgements, never
   lose one; an unexplained set stops writes until a reopen validates it. A
   frame whose append completes the rotation at the cap settles the
