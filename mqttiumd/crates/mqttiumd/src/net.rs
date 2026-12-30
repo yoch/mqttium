@@ -529,6 +529,20 @@ impl ReactorScratch {
     }
 }
 
+/// The two parts of a frame as they are written. When they are short, `room`
+/// joins them: one `send` costs less than a `writev`.
+#[inline]
+fn joined<'a>(head: &'a [u8], tail: &'a [u8], room: &'a mut Vec<u8>) -> (&'a [u8], &'a [u8]) {
+    const SHORT: usize = 1024;
+    if tail.is_empty() || head.len() + tail.len() > SHORT {
+        return (head, tail);
+    }
+    room.clear();
+    room.extend_from_slice(head);
+    room.extend_from_slice(tail);
+    (room, &[])
+}
+
 const ALIVE_IN_RX: u8 = 1 << 0;
 const ALIVE_IN_TX: u8 = 1 << 1;
 const ALIVE_WRITTEN_RX: u8 = 1 << 2;
@@ -1303,24 +1317,15 @@ impl ConnCore {
         self.sent.store(sent + count as u64, Ordering::Relaxed);
     }
 
-    /// One socket write of `head`, then `tail`. A short pair is joined on the
-    /// stack so it leaves in one `send` instead of `writev`.
+    /// One socket write of `head`, then `tail`.
     #[inline]
     fn write_socket(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
-        const STACK_JOIN: usize = 1024;
         #[cfg(test)]
         if let Some(result) = self.test_write(head) {
             return result;
         }
         if tail.is_empty() {
             (&self.stream).write(head)
-        } else if let Some(total) = head.len().checked_add(tail.len())
-            && total <= STACK_JOIN
-        {
-            let mut stack = [0u8; STACK_JOIN];
-            stack[..head.len()].copy_from_slice(head);
-            stack[head.len()..total].copy_from_slice(tail);
-            (&self.stream).write(&stack[..total])
         } else {
             (&self.stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
         }
@@ -6003,10 +6008,12 @@ impl<F: Framing> Task<F> {
                         }
                         #[cfg(feature = "model-trace")]
                         self.core.trace_takeover_task("Check", frame.correlation);
-                        let write_res = self.core.send_bytes(
+                        let (head, tail) = joined(
                             &frame.bytes,
                             frame.payload.as_ref().map_or(&[], SharedBytes::as_slice),
+                            &mut scratch.coalesce_bytes,
                         );
+                        let write_res = self.core.send_bytes(head, tail);
                         if let Ok(count) = &write_res {
                             reactor::note_bytes(*count);
                         }
@@ -7070,28 +7077,20 @@ mod tests {
     }
 
     #[test]
-    fn write_socket_joins_short_pairs_and_preserves_order() {
-        let (connection, mut peer) = pair();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        for (head, tail) in [
-            (vec![0x32, 0x05, 0x00, 0x01, b't'], vec![]),
-            (vec![0x32, 0x45, 0x00, 0x01, b't'], vec![b'x'; 64]),
-            (vec![b'h'; 24], vec![b't'; 1000]),
-            (vec![b'h'; 24], vec![b't'; 1001]),
+    fn a_short_frame_leaves_in_one_piece_and_a_long_one_in_its_two_parts() {
+        // What the frame before left there is not sent again.
+        let mut room = vec![9; 40];
+        for (head, tail, one_piece) in [
+            (5, 0, false),
+            (5, 64, true),
+            (24, 1000, true),
+            (24, 1001, false),
         ] {
-            let expected: Vec<u8> = head.iter().chain(&tail).copied().collect();
-            let mut wrote = 0;
-            while wrote < expected.len() {
-                let (h, t) = if wrote < head.len() {
-                    (&head[wrote..], tail.as_slice())
-                } else {
-                    (&tail[wrote - head.len()..], &[][..])
-                };
-                wrote += connection.core.write_socket(h, t).unwrap();
-            }
-            let mut got = vec![0u8; expected.len()];
-            peer.read_exact(&mut got).unwrap();
-            assert_eq!(got, expected);
+            let (head, tail) = (vec![b'h'; head], vec![b't'; tail]);
+            let whole = [&head[..], &tail[..]].concat();
+            let (first, second) = joined(&head, &tail, &mut room);
+            assert_eq!([first, second].concat(), whole);
+            assert_eq!(second.is_empty(), one_piece || tail.is_empty());
         }
     }
 
