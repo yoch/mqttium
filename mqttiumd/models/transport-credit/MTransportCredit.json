@@ -6,70 +6,70 @@
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd/src/net.rs",
+    "mqttiumd/crates/mqttiumd/src/net/tests.rs",
     "mqttiumd/crates/mqttiumd/src/net/reactor.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/input_end_flush.rs"
   ],
   "replays": [
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_full_output_queue_refuses_a_frame_until_the_task_takes_one"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_frame_that_cannot_start_fails_once_and_the_frame_before_it_keeps_its_completion"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "fresh_reports_preserve_lane_capacity_and_retry_in_order"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "cancellation_reports_every_accepted_output_frame"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_peer_ack_precedes_the_local_completion_receipt"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "expired_queued_publication_is_disposed_without_closing_the_transport"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "output_is_confirmed_only_after_all_bytes_are_written"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "nonreading_peer_is_closed_at_its_write_timeout"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_write_the_socket_takes_whole_completes_whatever_the_clock_reads"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "eof_in_body_is_distinct_from_clean_eof"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_completion_held_behind_a_full_progress_lane_survives_the_close"
     },
     {
@@ -89,7 +89,7 @@
       "test": "a_write_timeout_during_the_flush_keeps_the_latched_close_code"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
       "test": "a_late_complete_write_keeps_the_connection_and_reports_each_frame_once"
     },
     {

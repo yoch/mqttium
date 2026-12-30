@@ -11,7 +11,7 @@
     "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/retained.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/engine/group.rs",
-    "mqttiumd/crates/mqttiumd-store-volatile/src/log.rs"
+    "mqttiumd/crates/mqttiumd-store-volatile/src/log/tests.rs"
   ],
   "mutant_actions": {
     "GroupUnsubThenPage": "a group is cut before a page following a command of the same session; this action exists only for the Rule 6 mutant"
@@ -106,7 +106,7 @@
       "invariant": "RestartExact",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-volatile/src/log.rs",
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/src/log/tests.rs",
           "test": "the_record_of_a_page_says_what_it_served"
         }
       ]

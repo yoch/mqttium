@@ -193,7 +193,7 @@ The shared types are in
 regressions are in
 [`engine/sessions.rs`](../../crates/mqttiumd-store-volatile/tests/engine/sessions.rs),
 owner tests in
-[`owner/sessions.rs`](../../crates/mqttiumd-core/src/owner/sessions.rs), and
+[`owner/sessions/tests.rs`](../../crates/mqttiumd-core/src/owner/sessions/tests.rs), and
 transport tests in
 [`runtime_tests.rs`](../../crates/mqttiumd/src/runtime_tests.rs).
 

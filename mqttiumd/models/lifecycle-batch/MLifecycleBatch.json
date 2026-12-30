@@ -8,7 +8,7 @@
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/sessions/tests.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/clients_beside_a_full_store.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/tests/session_ends.rs"
   ],
@@ -331,7 +331,7 @@
       "test": "an_open_closed_in_flight_has_its_close_follow_up_batched_beside_other_operations"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/tests.rs",
       "test": "concurrent_distinct_opens_pipeline_and_serialize_conflicts"
     },
     {

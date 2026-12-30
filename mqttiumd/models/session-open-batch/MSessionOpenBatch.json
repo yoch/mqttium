@@ -6,7 +6,7 @@
     685
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/sessions/tests.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/replay/log_group.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/replay/r1.rs",
@@ -14,11 +14,11 @@
   ],
   "replays": [
     {
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/tests.rs",
       "test": "concurrent_distinct_opens_pipeline_and_serialize_conflicts"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/tests.rs",
       "test": "mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume"
     },
     {
@@ -38,7 +38,7 @@
       "test": "openings_are_decided_once"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/tests.rs",
       "test": "a_mixed_batch_answered_unknown_is_resolved_from_each_receipt"
     },
     {

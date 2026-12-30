@@ -8,7 +8,7 @@
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd/src/net.rs",
+    "mqttiumd/crates/mqttiumd/src/net/tests.rs",
     "mqttiumd/crates/mqttiumd/src/runtime/room.rs"
   ],
   "mutant_actions": {},
@@ -68,7 +68,7 @@
       "invariant": "WhoReadsIsNotClosed",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
           "test": "the_attempt_that_judges_spares_a_client_that_takes_bytes"
         }
       ]
