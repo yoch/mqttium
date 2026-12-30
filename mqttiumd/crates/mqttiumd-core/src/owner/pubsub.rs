@@ -5150,14 +5150,13 @@ impl Owner {
         let generation = self.settled_connection(session)?;
         let settings = self.pubsub.connections.as_slice()[self.pubsub.connection(generation)?];
         let deliveries = &self.pubsub.deliveries;
-        let rows = deliveries.session(session).map_or(0, |sd| sd.all.len());
+        let (rows, held) =
+            (deliveries.session(session)).map_or((0, 0), |sd| (sd.all.len(), sd.loaded_bytes()));
         let behind = self.pubsub.connections.has_more(&settings)
             || self.pubsub.non_inline_by_session.contains_key(&session)
             || deliveries.end_of_gap(session).is_some();
         (rows < most_claimed(settings.receive_maximum)
-            && self
-                .pubsub
-                .takes_more(deliveries.session_bytes(session), taken, bytes)
+            && self.pubsub.takes_more(held, taken, bytes)
             && !(behind && deliveries.is_cut(session)))
         .then_some(behind)
     }
@@ -5173,7 +5172,7 @@ impl Owner {
         if selected.qos == Qos::AtMostOnce || !self.session_claimable(selected.session) {
             return None;
         }
-        let generation = self.connection_of(selected.session)?;
+        let generation = self.chosen(&selected)?.1.connection?;
         let conn_idx = self.pubsub.connection(generation)?;
         let settings = self.pubsub.connections.as_slice()[conn_idx];
         let session_deliveries = self.pubsub.deliveries.session(selected.session);
@@ -5183,7 +5182,7 @@ impl Owner {
             })
             || at_once && !self.takes_window(selected.session, generation, None)
             || !(self.pubsub).takes_more(
-                self.pubsub.deliveries.session_bytes(selected.session),
+                session_deliveries.map_or(0, |sd| sd.loaded_bytes()),
                 taken,
                 bytes,
             )

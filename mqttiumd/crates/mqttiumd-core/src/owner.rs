@@ -1827,7 +1827,7 @@ impl Owner {
             wide_admissions: 0,
             wide_commands: 0,
             wide_place: WidePlace::Anyone,
-            queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
+            queue: queue_bound::QueueBound::new(operations, max_sessions, max_exchanges),
             qos0_queues: qos0_queue::Qos0Queues::new(max_exchanges),
             lines: lines::Lines::new(max_sessions),
             message_now: None,

@@ -449,6 +449,11 @@ impl Default for SessionDeliveries {
 }
 
 impl SessionDeliveries {
+    /// The bytes of the contents loaded for the session.
+    pub(super) fn loaded_bytes(&self) -> u64 {
+        self.loaded
+    }
+
     pub(super) fn waiting_candidates(
         &self,
         generation: ConnectionGeneration,
@@ -1499,7 +1504,8 @@ impl Deliveries {
 
     /// The bytes of the contents loaded for `session`.
     pub(super) fn session_bytes(&self, session: SessionId) -> u64 {
-        self.session(session).map_or(0, |sd| sd.loaded)
+        self.session(session)
+            .map_or(0, SessionDeliveries::loaded_bytes)
     }
 
     /// Whether a report to come covers messages of `session` that have none of

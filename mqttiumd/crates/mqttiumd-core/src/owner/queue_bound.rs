@@ -28,16 +28,21 @@ pub(super) struct QueueBound {
     /// `max_queued_messages`; 0: no bound.
     limit: u32,
     /// The sessions each unanswered admission or Will reserved for.
-    reserved: SegmentedMap<OperationId, Box<[SessionId]>>,
+    reserved: ScopedSeqMap<OperationId, Box<[SessionId]>>,
     /// Receivers skipped since the runtime last took them, per session.
     dropped: SegmentedMap<SessionId, u64>,
 }
 
 impl QueueBound {
-    pub(super) fn new(max_sessions: usize, max_exchanges: usize) -> Self {
+    /// `operations`: the scope of the operations of this run.
+    pub(super) fn new(
+        operations: (StoreIncarnation, RunEpoch, LogicalOwnerId),
+        max_sessions: usize,
+        max_exchanges: usize,
+    ) -> Self {
         Self {
             limit: 0,
-            reserved: SegmentedMap::with_limit(max_exchanges),
+            reserved: ScopedSeqMap::with_scope(operations, max_exchanges),
             dropped: SegmentedMap::with_limit(max_sessions),
         }
     }
