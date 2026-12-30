@@ -1076,7 +1076,14 @@ pub fn valid_connect<'a>(body: &'a [u8], bounds: Bounds) -> Result<ValidConnect<
     let will = flags & 4 != 0;
     // Will QoS 3 is a Malformed Packet (MQTT-3.1.2-12). The other forbidden
     // combinations parse and are Protocol Errors.
-    if (flags >> 3) & 3 == 3 {
+    #[cfg(feature = "mutants")]
+    let qos3_accepted = version == Version::V311
+        && will
+        && (flags >> 3) & 3 == 3
+        && crate::mutant::active(crate::mutant::Mutant::LegacyWillQos3Accepted);
+    #[cfg(not(feature = "mutants"))]
+    let qos3_accepted = false;
+    if (flags >> 3) & 3 == 3 && !qos3_accepted {
         return Err(malformed("ReservedWillQos"));
     }
     let will_bits = flags & 0x38;
@@ -1240,9 +1247,12 @@ pub fn valid_connect<'a>(body: &'a [u8], bounds: Bounds) -> Result<ValidConnect<
         let retain = crate::mutant::will_retain(version, flags & 0x20 != 0);
         #[cfg(not(feature = "mutants"))]
         let retain = flags & 0x20 != 0;
+        let qos = check_will(flags);
+        #[cfg(feature = "mutants")]
+        let qos = crate::mutant::will_qos(version, qos);
         ValidWill {
             retain,
-            qos: check_will(flags),
+            qos,
             topic,
             payload,
             delay: properties.will_delay.unwrap_or(0),
@@ -1254,6 +1264,15 @@ pub fn valid_connect<'a>(body: &'a [u8], bounds: Bounds) -> Result<ValidConnect<
     let will = if will.is_some()
         && version == Version::V5
         && crate::mutant::active(crate::mutant::Mutant::WillDroppedAtConnect)
+    {
+        None
+    } else {
+        will
+    };
+    #[cfg(feature = "mutants")]
+    let will = if will.is_some()
+        && version == Version::V311
+        && crate::mutant::active(crate::mutant::Mutant::LegacyWillDroppedAtConnect)
     {
         None
     } else {
@@ -1508,10 +1527,13 @@ fn valid_publish(
             None => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
                 .map_err(|_| topic_refused("TopicTooLarge"))?,
         };
+        let retain = first & 1 != 0;
+        #[cfg(feature = "mutants")]
+        let retain = crate::mutant::publish_retain(version, topic.as_slice(), payload, retain);
         return Ok(ValidPublish {
             topic,
             qos,
-            retain: first & 1 != 0,
+            retain,
             dup: first & 8 != 0,
             packet_id,
             properties: None,
@@ -1572,10 +1594,13 @@ fn valid_publish(
     {
         aliases.give(alias, topic.clone());
     }
+    let retain = first & 1 != 0;
+    #[cfg(feature = "mutants")]
+    let retain = crate::mutant::publish_retain(version, topic.as_slice(), payload, retain);
     Ok(ValidPublish {
         topic,
         qos,
-        retain: first & 1 != 0,
+        retain,
         dup: first & 8 != 0,
         packet_id,
         properties: publish_props,

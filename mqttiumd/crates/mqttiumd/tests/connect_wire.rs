@@ -1023,6 +1023,35 @@ fn a_legacy_connect_with_the_reserved_flag_is_closed_without_connack() {
     }
 }
 
+#[test]
+fn a_legacy_will_qos_3_is_closed_without_connack() {
+    let broker = Broker::start();
+    let will = concatenated(&will_fields(V311, b"will/t", b"gone"));
+    // The same CONNECT at Will QoS 2 is accepted, with Will Retain 0 and 1:
+    // its Will QoS alone is what is refused at 3.
+    for (label, retain) in [("Will Retain 0", 0), ("Will Retain 1", 0x20)] {
+        let connect = |qos: u8| {
+            packet(
+                0x10,
+                &connect_body(V311, 0x02 | 0x04 | retain | (qos << 3), b"will-qos", &will),
+            )
+        };
+        let mut accepted = Client::open(&broker);
+        accepted.send(&connect(2));
+        assert!(
+            is_success(&accepted.read()),
+            "conformance-guard: legacy-will-qos-2-accepted ({label})"
+        );
+        drop(accepted);
+        let first = legacy_malformed(&broker, &connect(3));
+        assert_eq!(
+            first,
+            Read1::Closed,
+            "conformance-assert: legacy-will-qos-3-refused ({label})"
+        );
+    }
+}
+
 /// A level-4 CONNECT whose User Name is `user`. The profile refuses every
 /// User Name of a valid CONNECT (return code 4), so a malformed one is told
 /// apart by the absence of any CONNACK; the ClientId and the topics are

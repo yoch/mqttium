@@ -7995,6 +7995,16 @@ impl Runtime<'_> {
             } else {
                 will_disconnect
             };
+            #[cfg(feature = "mutants")]
+            let will_disconnect = if will_disconnect.is_none()
+                && peer.will_managed
+                && peer.version == Some(codec::Version::V311)
+                && crate::mutant::active(crate::mutant::Mutant::LegacyWillNotPublishedOnClose)
+            {
+                Some(false)
+            } else {
+                will_disconnect
+            };
             let intent = CloseIntent {
                 expiry: disconnect_expiry.unwrap_or(peer.connect_expiry),
                 observed_at,
@@ -12235,6 +12245,8 @@ impl Runtime<'_> {
         // four times: an assigned identifier never takes over a session.
         for _ in 0..5 {
             let id = assigned_client_id(&prefix)?;
+            #[cfg(feature = "mutants")]
+            let id = crate::mutant::assigned_client_id(connect.version, &prefix, id);
             let taken = self.owner.holds_client(id.as_bytes())
                 || self.session_requests.earliest_of(id.as_bytes()).is_some()
                 || self
@@ -12242,6 +12254,8 @@ impl Runtime<'_> {
                     .values()
                     .any(|pending| pending.connect.client_id.as_slice() == id.as_bytes())
                 || self.reload_holds_client(id.as_bytes());
+            #[cfg(feature = "mutants")]
+            let taken = taken && !crate::mutant::held_client_id_assigned();
             if taken {
                 continue;
             }
@@ -12253,7 +12267,14 @@ impl Runtime<'_> {
             if connect.version == codec::Version::V5
                 && let Some(peer) = self.peers.get_mut(&generation)
             {
-                peer.cold_mut().assigned_client_id = Some(connect.client_id.clone());
+                let announced = Some(connect.client_id.clone());
+                #[cfg(feature = "mutants")]
+                let announced = announced.and_then(crate::mutant::announced_client_id);
+                peer.cold_mut().assigned_client_id = announced;
+            }
+            #[cfg(feature = "mutants")]
+            if connect.version == codec::Version::V311 {
+                crate::mutant::note_legacy_assigned(&connect.client_id);
             }
             return Ok(true);
         }
@@ -12602,6 +12623,11 @@ impl Runtime<'_> {
         }
         crate::events::lifecycle::connect_validated(&self.events, generation, &connect)
             .map_err(event_failure)?;
+        #[cfg(feature = "mutants")]
+        let connect = codec::Connect {
+            client_id: crate::mutant::legacy_session_client_id(connect.version, connect.client_id),
+            ..connect
+        };
         let now_ns = self.elapsed_ns(crate::mono::now());
         if let Some(p) = self.peers.get_mut(&generation) {
             if p.connected || p.pending {

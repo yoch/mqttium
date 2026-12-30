@@ -9723,6 +9723,258 @@
         "verdict": "sound",
         "source": "independent review, the MQTT 5 capabilities and the Will"
       }
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-12",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/will_qos_wire.rs",
+        "test": "a_will_is_published_at_its_qos",
+        "package": "mqttiumd",
+        "target": "will_qos_wire",
+        "path": "a_will_is_published_at_its_qos"
+      },
+      "assertion": "will-qos-0-1-2",
+      "mutant": {
+        "runtime": "will-qos-at-most-1"
+      },
+      "mutant_does": "A Will asked at QoS 2 is stored at QoS 1",
+      "excludes": "Excludes a broker that refuses an MQTT 5 CONNECT with the Will Flag 1 and Will QoS 0, 1 or 2, or that publishes that Will to a QoS 2 subscriber at another QoS than the one asked."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-14",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/will_qos_wire.rs",
+        "test": "a_legacy_will_is_published_at_its_qos",
+        "package": "mqttiumd",
+        "target": "will_qos_wire",
+        "path": "a_legacy_will_is_published_at_its_qos"
+      },
+      "assertion": "legacy-will-qos-0-1-2",
+      "mutant": {
+        "runtime": "legacy-will-qos-at-most-1"
+      },
+      "mutant_does": "A 3.1.1 Will asked at QoS 2 is stored at QoS 1",
+      "excludes": "Excludes a broker that refuses an MQTT 3.1.1 CONNECT with the Will Flag 1 and Will QoS 0, 1 or 2, or that publishes that Will to a QoS 2 subscriber at another QoS than the one asked."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-14",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "a_legacy_will_qos_3_is_closed_without_connack",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "a_legacy_will_qos_3_is_closed_without_connack"
+      },
+      "assertion": "legacy-will-qos-3-refused",
+      "mutant": {
+        "runtime": "legacy-will-qos-3-accepted"
+      },
+      "mutant_does": "A 3.1.1 CONNECT with the Will Flag 1 and Will QoS 3 is read as Will QoS 2",
+      "excludes": "Excludes a broker that accepts an MQTT 3.1.1 CONNECT with the Will Flag 1 and Will QoS 3, with Will Retain 0 or 1, or that answers it by any packet, where the same CONNECT at Will QoS 2 is accepted."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-8",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_will_flag_1_stores_the_will",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_will_flag_1_stores_the_will"
+      },
+      "assertion": "legacy-will-stored",
+      "mutant": {
+        "runtime": "legacy-will-dropped-at-connect"
+      },
+      "mutant_does": "The Will of a 3.1.1 CONNECT with the Will Flag 1 is not stored",
+      "excludes": "Excludes a broker that accepts an MQTT 3.1.1 CONNECT with the Will Flag 1, at CleanSession 1 or 0, without its Will in the store while the connection is open, or that publishes at the close of one connection the Will of another."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-8",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_will_is_published_when_the_connection_is_closed",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_will_is_published_when_the_connection_is_closed"
+      },
+      "assertion": "legacy-will-published-after-close",
+      "mutant": {
+        "runtime": "legacy-will-not-published-on-close"
+      },
+      "mutant_does": "A 3.1.1 connection closed without a DISCONNECT from its client does not publish its Will",
+      "excludes": "Excludes a broker that publishes the Will of an open MQTT 3.1.1 connection, or that does not publish it once the connection is closed without a DISCONNECT, by the client or by the broker for a protocol violation."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.3-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+        "test": "clients_without_an_identifier_get_one_each",
+        "package": "mqttiumd",
+        "target": "assigned_client_id_wire",
+        "path": "clients_without_an_identifier_get_one_each"
+      },
+      "assertion": "assigned-ids-unique",
+      "mutant": {
+        "runtime": "assigned-client-id-constant"
+      },
+      "mutant_does": "Every empty ClientID is assigned the same identifier",
+      "excludes": "Excludes a broker that accepts the empty ClientIDs of four clients connected together, at Clean Start 1 and 0, and gives two of them the same identifier, gives one none, or ends the connection of one for another."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.3-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+        "test": "the_assigned_identifier_names_the_session",
+        "package": "mqttiumd",
+        "target": "assigned_client_id_wire",
+        "path": "the_assigned_identifier_names_the_session"
+      },
+      "assertion": "assigned-id-names-the-session",
+      "mutant": {
+        "runtime": "assigned-client-id-other"
+      },
+      "mutant_does": "The CONNACK names another identifier than the one the session is opened under",
+      "excludes": "Excludes a broker whose CONNACK to an empty ClientID, at Clean Start 1 or 0, names no identifier, or one under which a later CONNECT does not find the session, its subscription and the message that came meanwhile."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-16",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+        "test": "the_connack_names_the_assigned_identifier",
+        "package": "mqttiumd",
+        "target": "assigned_client_id_wire",
+        "path": "the_connack_names_the_assigned_identifier"
+      },
+      "assertion": "assigned-id-in-connack",
+      "mutant": {
+        "runtime": "assigned-client-id-unannounced"
+      },
+      "mutant_does": "The CONNACK of an empty ClientID has no Assigned Client Identifier",
+      "excludes": "Excludes a broker that accepts an empty ClientID, at Clean Start 1 or 0, by a CONNACK without an Assigned Client Identifier or with an empty one."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-16",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/assigned_client_id.rs",
+        "test": "an_assigned_client_id_never_takes_a_held_or_pending_identifier",
+        "package": "mqttiumd",
+        "target": "lib",
+        "path": "runtime::tests::assigned_client_id::an_assigned_client_id_never_takes_a_held_or_pending_identifier"
+      },
+      "assertion": "assigned-id-of-no-session",
+      "mutant": {
+        "runtime": "assigned-client-id-held"
+      },
+      "mutant_does": "The identifier drawn is assigned although another session has it",
+      "excludes": "Excludes a broker that assigns to an empty ClientID an identifier it drew which a stored session without a connection, or a CONNECT whose session is being opened, already has."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_retained_publish_replaces_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_retained_publish_replaces_the_retained_message"
+      },
+      "assertion": "retained-publish-stored",
+      "mutant": {
+        "runtime": "retained-not-stored"
+      },
+      "mutant_does": "A PUBLISH with RETAIN 1 is read with RETAIN 0: nothing is stored",
+      "excludes": "Excludes a broker that, after a PUBLISH with RETAIN 1 at QoS 0, 1 or 2 on a topic without a retained message, does not send it, with RETAIN 1 and once, to a client that subscribes later."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_retained_publish_replaces_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_retained_publish_replaces_the_retained_message"
+      },
+      "assertion": "retained-publish-replaced",
+      "mutant": {
+        "runtime": "retained-not-replaced"
+      },
+      "mutant_does": "A PUBLISH with RETAIN 1 on a topic that has a retained message is read with RETAIN 0: the first one stays",
+      "excludes": "Excludes a broker that, after a second PUBLISH with RETAIN 1 at QoS 0, 1 or 2 on the same topic, sends to a client that subscribes later the first message, both, or none."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.3-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+        "test": "legacy_clients_without_an_identifier_get_one_each",
+        "package": "mqttiumd",
+        "target": "assigned_client_id_wire",
+        "path": "legacy_clients_without_an_identifier_get_one_each"
+      },
+      "assertion": "legacy-assigned-ids-unique",
+      "mutant": {
+        "runtime": "legacy-assigned-client-id-constant"
+      },
+      "mutant_does": "Every empty 3.1.1 ClientId is assigned the same identifier",
+      "excludes": "Excludes a broker that accepts the empty ClientIds of three MQTT 3.1.1 clients connected together and gives two of them the same identifier, so that one ends the connection of another, or gives one none."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.3-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+        "test": "a_legacy_assigned_identifier_names_its_client",
+        "package": "mqttiumd",
+        "target": "assigned_client_id_wire",
+        "path": "a_legacy_assigned_identifier_names_its_client"
+      },
+      "assertion": "legacy-assigned-id-names-the-client",
+      "mutant": {
+        "runtime": "legacy-assigned-client-id-other"
+      },
+      "mutant_does": "The session of an empty 3.1.1 ClientId is opened under another identifier than the one assigned",
+      "excludes": "Excludes a broker that does not serve an MQTT 3.1.1 client with an empty ClientId as the client of the identifier assigned to it: a client that gives that identifier would not end its connection, or would end that of another."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.8.0-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/transient_error_wire.rs",
+        "test": "a_legacy_publish_the_store_has_no_room_for_closes_its_connection",
+        "package": "mqttiumd",
+        "target": "transient_error_wire",
+        "path": "a_legacy_publish_the_store_has_no_room_for_closes_its_connection"
+      },
+      "assertion": "transient-error-closes",
+      "mutant": {
+        "runtime": "legacy-capacity-kept-open"
+      },
+      "mutant_does": "A 3.1.1 connection whose PUBLISH the store has no room for is left open, without an answer",
+      "excludes": "Excludes a broker that, when its store has no room for an MQTT 3.1.1 PUBLISH at QoS 1 or 2, which it takes once messages were delivered, leaves the connection of that PUBLISH open or answers on it."
     }
   ]
 }

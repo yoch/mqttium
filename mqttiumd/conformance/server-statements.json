@@ -566,11 +566,12 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/wire/will_qos_wire.rs",
-            "test": "a_will_is_published_at_its_qos"
+            "file": "mqttiumd/crates/mqttiumd/tests/will_qos_wire.rs",
+            "test": "a_will_is_published_at_its_qos",
+            "assertion": "will-qos-0-1-2"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/wire/will_qos_wire.rs",
+            "file": "mqttiumd/crates/mqttiumd/tests/will_qos_wire.rs",
             "test": "a_qos2_will_survives_a_restart_before_its_delivery"
           },
           {
@@ -582,8 +583,9 @@
             "test": "reserved_will_qos_is_a_malformed_packet"
           }
         ],
-        "note": "Will QoS 0, 1 and 2 are accepted and kept (record 0080). On the wire (`wire/will_qos_wire.rs::a_will_is_published_at_its_qos`): a connection lost without DISCONNECT publishes its Will to a QoS 2 subscriber at QoS 0, 1 and 2 as asked; a QoS 2 Will queued for an offline subscriber survives a restart and is delivered at QoS 2 (`a_qos2_will_survives_a_restart_before_its_delivery`). The decoder keeps the QoS (`codec.rs::a_will_keeps_its_qos_and_its_properties`); Will QoS 3 is a Malformed Packet closed without CONNACK (`reserved_will_qos_is_a_malformed_packet`). Previous note: Only Will QoS 1 is accepted: Will QoS 2 was answered with CONNACK 0x9B and Will QoS 0 with 0x83, then closed.",
-        "evidence_kind": "direct"
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "On the wire (`crates/mqttiumd/tests/will_qos_wire.rs::a_will_is_published_at_its_qos`): a CONNECT with a Will at QoS 0, 1 and 2 is accepted, and the Will of the connection lost is published to a QoS 2 subscriber at the QoS asked (`will-qos-0-1-2`). Runtime mutant `will-qos-at-most-1`. A QoS 2 Will queued for an absent subscriber survives a restart. Will QoS 3 is a Malformed Packet, closed without a CONNACK (`codec.rs::reserved_will_qos_is_a_malformed_packet`)."
       },
       {
         "id": "MQTT-3.1.2-13",
@@ -771,7 +773,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
         ],
-        "note": "With the broker's Keep Alive (`max_keepalive 1`, then 2, announced as the Server Keep Alive to an MQTT 5 client that asked for 60 s, and to one that asked for 0, each with a retained Will), each silent connection is closed at or after one and a half times that value and less than 1 s later, timed from before its TCP connect (1.5 to 2.5 s, then 3 to 4 s: twice the value is refused at 2), and its Will is then read by a later subscriber (`configured_connect_wire.rs::the_server_keep_alive_is_the_one_enforced`, `server-keep-alive-enforced`, runtime mutant `server-keep-alive-not-enforced`: the connection is held to the value its CONNECT asked). With the client's own value: With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there; the wire witness asserts it. Both tests drive MQTT 5 connections. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it. While the broker has stopped reading the connection (its messages wait for the store, or for a place) and bytes wait there, the client is not judged, for as long as that lasts: the statement closes a client from which the server receives no packet, and here a packet has reached the server, which has not looked at it. The clock starts again when these bytes are read, so a client that is gone is closed one and a half Keep Alive after that; one whose bytes have all been read is closed at its deadline, although its lane is full. A store that stops answering keeps such a client connected until it answers again; the other limits of the connection still hold: a write that makes no progress, the wait for a credit (`runtime_tests/keep_alive_stopped_reading.rs`, model `MStoppedReading`)."
+        "note": "With the broker's Keep Alive (`max_keepalive 1`, then 2, announced as the Server Keep Alive to an MQTT 5 client that asked for 60 s, and to one that asked for 0, each with a retained Will), each silent connection is closed at or after one and a half times that value and less than 1 s later, timed from before its TCP connect (1.5 to 2.5 s, then 3 to 4 s: twice the value is refused at 2), and its Will is then read by a later subscriber (`configured_connect_wire.rs::the_server_keep_alive_is_the_one_enforced`, `server-keep-alive-enforced`, runtime mutant `server-keep-alive-not-enforced`: the connection is held to the value its CONNECT asked). With the client's own value: With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests; on the wire, a silent client is closed at or after one and a half times its own Keep Alive and less than 1 s later, at 1 s and 2 s (`connect_wire.rs::the_client_keep_alive_is_the_one_enforced`). That the closure is handled as a network failure, with the Will published, is not asserted there; the wire witness asserts it. Both tests drive MQTT 5 connections. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it. While the broker has stopped reading the connection (its messages wait for the store, or for a place) and bytes wait there, the client is not judged, for as long as that lasts: the statement closes a client from which the server receives no packet, and here a packet has reached the server, which has not looked at it. The clock starts again when these bytes are read, so a client that is gone is closed one and a half Keep Alive after that; one whose bytes have all been read is closed at its deadline, although its lane is full. A store that stops answering keeps such a client connected until it answers again; the other limits of the connection still hold: a write that makes no progress, the wait for a credit (`runtime_tests/keep_alive_stopped_reading.rs`, model `MStoppedReading`)."
       },
       {
         "id": "MQTT-3.1.2-23",
@@ -884,7 +886,7 @@
           }
         ],
         "evidence_kind": "partial",
-        "note": "The broker never sends a Topic Alias. A delivered PUBLISH carries the Message Expiry Interval and the properties record 0053 forwards (Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Properties): the type that holds them has no Topic Alias, and an incoming one is refused before admission (Topic Alias Maximum 0). The cited tests compare whole packets without forwarded properties; `publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311` (`crates/mqttiumd/tests/wire/publish_properties.rs`) reads the forwarded ones on a socket."
+        "note": "The broker never sends a Topic Alias. A delivered PUBLISH carries the Message Expiry Interval, the Subscription Identifiers and the properties record 0053 forwards (Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Properties): the type that holds them has no Topic Alias. The alias of an incoming PUBLISH (up to `max_topic_alias`, 4 by default) is replaced by its topic name when it is read. The cited tests compare whole packets without forwarded properties; `publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311` (`crates/mqttiumd/tests/wire/publish_properties.rs`) reads the forwarded ones on a socket."
       },
       {
         "id": "MQTT-3.1.2-27",
@@ -944,7 +946,7 @@
           }
         ],
         "evidence_kind": "partial",
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Request Problem Information is parsed and needs no further handling."
+        "note": "The broker writes no Reason String, and User Properties on a PUBLISH only, where it forwards those of the message: the encoders of its other packets have neither. Request Problem Information is parsed and needs no further handling."
       },
       {
         "id": "MQTT-3.1.2-30",
@@ -1037,6 +1039,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+            "test": "clients_without_an_identifier_get_one_each",
+            "assertion": "assigned-ids-unique"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/wire/listeners_wire.rs",
             "test": "an_empty_client_id_is_assigned_or_refused"
           },
@@ -1045,8 +1052,9 @@
             "test": "an_assigned_client_id_never_takes_a_held_or_pending_identifier"
           }
         ],
-        "note": "From a configuration file (`allow_zero_length_clientid` true by default, as Mosquitto), a zero-length ClientID is assigned `auto_id_prefix` (`auto-`) and 128 random bits, with Clean Start 1 and 0 (`tests/wire/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`); an identifier held by a live or detached session or by a pending session request is drawn again, at most four times, then the CONNECT is refused with 0x88 (`src/runtime_tests/assigned_client_id.rs`). The command line without a file, and the pinned-certificate listener, refuse it with 0x85 (MQTT-3.1.3-8). Previous note: A zero-length ClientID is not allowed: CONNACK 0x85, then the connection is closed. Nothing is assigned.",
-        "evidence_kind": "direct"
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "A listener of a configuration file serves a zero-length ClientID unless `allow_zero_length_clientid false`: it is assigned `auto_id_prefix` (`auto-`) and 128 random bits. On the wire (`crates/mqttiumd/tests/assigned_client_id_wire.rs::clients_without_an_identifier_get_one_each`): four such clients connected together, Clean Start 1 and 0, have four identifiers and are all served (`assigned-ids-unique`). Runtime mutant `assigned-client-id-constant`. An identifier in use is drawn again: MQTT-3.2.2-16. The command line without a file, and the pinned-certificate listener, refuse a zero-length ClientID with 0x85 (MQTT-3.1.3-8)."
       },
       {
         "id": "MQTT-3.1.3-7",
@@ -1055,12 +1063,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+            "test": "the_assigned_identifier_names_the_session",
+            "assertion": "assigned-id-names-the-session"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/wire/listeners_wire.rs",
             "test": "an_empty_client_id_is_assigned_or_refused"
           }
         ],
-        "note": "The assigned ClientID is returned in the CONNACK as the Assigned Client Identifier (0x12), and the session is opened under it (`tests/wire/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`). Previous note: A zero-length ClientID is not allowed: CONNACK 0x85, then the connection is closed. No Assigned Client Identifier is ever sent.",
-        "evidence_kind": "direct"
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "On the wire (`crates/mqttiumd/tests/assigned_client_id_wire.rs::the_assigned_identifier_names_the_session`): a client without a ClientID, Clean Start 1 and 0, subscribes and leaves; a CONNECT with the identifier its CONNACK named finds the session (Session Present 1) and the message that came meanwhile (`assigned-id-names-the-session`). Runtime mutant `assigned-client-id-other`."
       },
       {
         "id": "MQTT-3.1.3-8",
@@ -1577,12 +1591,23 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+            "test": "the_connack_names_the_assigned_identifier",
+            "assertion": "assigned-id-in-connack"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/assigned_client_id.rs",
+            "test": "an_assigned_client_id_never_takes_a_held_or_pending_identifier",
+            "assertion": "assigned-id-of-no-session"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/wire/listeners_wire.rs",
             "test": "an_empty_client_id_is_assigned_or_refused"
           }
         ],
-        "note": "A CONNECT with a zero-length ClientID that is served gets a CONNACK carrying the Assigned Client Identifier (0x12), `auto_id_prefix` followed by 8-4-4-4-12 uppercase hexadecimal digits; a client whose Maximum Packet Size cannot hold that CONNACK is refused with 0x95 before anything is opened (`tests/wire/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`). Previous note: A zero-length ClientID is refused with CONNACK 0x85 and the connection is closed; no identifier is assigned.",
-        "evidence_kind": "direct"
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "On the wire (`crates/mqttiumd/tests/assigned_client_id_wire.rs::the_connack_names_the_assigned_identifier`): the CONNACK of a client without a ClientID has the Assigned Client Identifier (0x12), Clean Start 1 and 0 (`assigned-id-in-connack`); runtime mutant `assigned-client-id-unannounced`. In the runtime, with the draws given by the test (`src/runtime_tests/assigned_client_id.rs`): an identifier that a stored session or a CONNECT under way has is not assigned, another is drawn (`assigned-id-of-no-session`), and after five that are all taken the CONNECT is refused with 0x88; runtime mutant `assigned-client-id-held`. A client whose Maximum Packet Size cannot hold that CONNACK is refused with 0x95 before anything is opened (`wire/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`)."
       },
       {
         "id": "MQTT-3.2.2-17",
@@ -1752,6 +1777,16 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_retained_publish_replaces_the_retained_message",
+            "assertion": "retained-publish-stored"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_retained_publish_replaces_the_retained_message",
+            "assertion": "retained-publish-replaced"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
             "test": "log_with_contents_on_file_passes_the_retained_suite"
           },
@@ -1760,7 +1795,9 @@
             "test": "a_product_retained_publish_is_a_durable_admission_even_without_live_subscribers"
           }
         ],
-        "note": "Store and core level: a retained publication is stored without subscribers and replaces the previous one."
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "On the wire (`crates/mqttiumd/tests/retained_wire.rs::a_retained_publish_replaces_the_retained_message`, durable store), at QoS 0, 1 and 2: a client that subscribes after a PUBLISH with RETAIN 1 gets it (`retained-publish-stored`), and after a second one on the same topic gets the second only (`retained-publish-replaced`). Runtime mutants `retained-not-stored` and `retained-not-replaced`. A zero-length payload is MQTT-3.3.1-6 and MQTT-3.3.1-7. Past the limits of the store (`mqttiumd_max_retained_messages` and its bytes) a message at QoS 1 or 2 is refused with 0x97, and one at QoS 0 may not be kept."
       },
       {
         "id": "MQTT-3.3.1-6",
@@ -4013,7 +4050,7 @@
           }
         ],
         "evidence_kind": "partial",
-        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Not certified: the mutant giving a new message an identifier in use (`MUTANT_IGNORE_OCCUPIED_PI`) is stopped by the owner's identifier index, the connection closes before any such PUBLISH is written, so the wire sees a close, not a reused identifier. The witness asserts three distinct identifiers (`distinct-identifiers`) without a claim; the in-flight identifier property is a reachable-state property (Kani, TLA+ `pi-reuse`). Previous note: Core level: the identifier of a QoS 2 delivery stays reserved until PUBCOMP is committed."
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in the store and a last resume reads a fresh marker first. Not certified: the mutant giving a new message an identifier in use (`MUTANT_IGNORE_OCCUPIED_PI`) is stopped by the owner's identifier index, the connection closes before any such PUBLISH is written, so the wire sees a close, not a reused identifier. The witness asserts three distinct identifiers (`distinct-identifiers`) without a claim; the in-flight identifier property is a reachable-state property (Kani, TLA+ `pi-reuse`). Previous note: Core level: the identifier of a QoS 2 delivery stays reserved until PUBCOMP is committed."
       },
       {
         "id": "MQTT-4.3.3-2",
@@ -4305,7 +4342,7 @@
           }
         ],
         "evidence_kind": "partial",
-        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `resent-with-original-identifiers`; diff mutant `MQTT-4.4.0-1.mutant`: a PUBLISH sent again takes a new identifier. Partial: \"MUST NOT resend at any other time\" is asserted (no resend within the connection before the restart) but no mutant resends in session. Previous note: Core level: unacknowledged PUBLISH and PUBREL are replayed with their identifiers after a reconnection, and never on a live connection."
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in the store and a last resume reads a fresh marker first. Certified at `resent-with-original-identifiers`; diff mutant `MQTT-4.4.0-1.mutant`: a PUBLISH sent again takes a new identifier. Partial: \"MUST NOT resend at any other time\" is asserted (no resend within the connection before the restart) but no mutant resends in session. Previous note: Core level: unacknowledged PUBLISH and PUBREL are replayed with their identifiers after a reconnection, and never on a live connection."
       },
       {
         "id": "MQTT-4.4.0-2",
@@ -4584,7 +4621,7 @@
             "test": "field_bounds_accept_the_boundary_and_refuse_one_byte_more"
           }
         ],
-        "note": "Partial (lot 13 slice 4): the codec accepts its configured Topic Name limit and refuses one byte more (cited). Not witnessed: the 65,535-byte boundary of the UTF-8 encoding, which the profile's lower topic bound refuses before the rule applies (mission L13, class \"bounds the profile does not admit\"); evidence for it needs a codec boundary test at unconstrained bounds. Previous note: The broker's own bound is 1,024 bytes: a longer Topic Name or filter is refused (DISCONNECT 0x95).",
+        "note": "Partial (lot 13 slice 4): the codec accepts its configured Topic Name limit and refuses one byte more (cited). That limit is `mqttiumd_max_topic_bytes`, 1,024 by default and 65,535 at most; at 65,535, names and filters of that length are served on the wire (`tests/limits_wire.rs::the_longest_topics_are_served`). A longer string cannot be written: its length has two bytes. Over the limit, a PUBLISH is answered by DISCONNECT 0x90 and a filter is refused in the SUBACK with 0x97.",
         "evidence_kind": "partial"
       },
       {
@@ -4883,7 +4920,7 @@
           }
         ],
         "evidence_kind": "partial",
-        "note": "The CONNACK is a fixed layout without an Authentication Method, and the broker has no encoder for AUTH."
+        "note": "The CONNACK has fixed properties and, where they apply, a Session Expiry Interval, a Server Keep Alive and an Assigned Client Identifier, never an Authentication Method, and the broker has no encoder for AUTH."
       },
       {
         "id": "MQTT-4.12.0-7",
@@ -5476,6 +5513,16 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_legacy_will_flag_1_stores_the_will",
+            "assertion": "legacy-will-stored"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_legacy_will_is_published_when_the_connection_is_closed",
+            "assertion": "legacy-will-published-after-close"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will"
           },
@@ -5484,8 +5531,9 @@
             "test": "normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "The Will is admitted when the connection is taken over and cancelled by DISCONNECT. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire. Only a QoS 1 Will is accepted."
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "On the wire at level 4 (`crates/mqttiumd/tests/strings_will_wire.rs`): the Wills of two connections, CleanSession 1 and 0, are in the store while these are open, and the close of each publishes its own (`legacy-will-stored`; runtime mutant `legacy-will-dropped-at-connect`); a Will is not published while its connection is open, and is once the client closes it without a DISCONNECT or the broker closes it for a PINGREQ with a body (`legacy-will-published-after-close`; runtime mutant `legacy-will-not-published-on-close`). That a DISCONNECT deletes it is witnessed by MQTT-3.1.2-10 and MQTT-3.14.4-3."
       },
       {
         "id": "MQTT-3.1.2-9",
@@ -5595,11 +5643,17 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/wire/will_qos_wire.rs",
-            "test": "a_legacy_will_is_published_at_its_qos"
+            "file": "mqttiumd/crates/mqttiumd/tests/will_qos_wire.rs",
+            "test": "a_legacy_will_is_published_at_its_qos",
+            "assertion": "legacy-will-qos-0-1-2"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/wire/will_qos_wire.rs",
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_will_qos_3_is_closed_without_connack",
+            "assertion": "legacy-will-qos-3-refused"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/will_qos_wire.rs",
             "test": "a_legacy_qos2_will_survives_a_restart_before_its_delivery"
           },
           {
@@ -5611,8 +5665,9 @@
             "test": "reserved_will_qos_is_a_malformed_packet"
           }
         ],
-        "note": "Will QoS 0, 1 and 2 are accepted and kept (record 0080). On the wire at level 4 (`wire/will_qos_wire.rs::a_legacy_will_is_published_at_its_qos`): a lost connection publishes its Will at QoS 0, 1 and 2 as asked; a QoS 2 Will survives a restart before its delivery. Will QoS 3 is refused as a Malformed Packet by code shared by both levels, tested at level 5 only (`codec.rs::reserved_will_qos_is_a_malformed_packet`): partial. Previous note: Only Will QoS 1 is accepted: a CONNECT with Will QoS 0 or 2 is answered with return code 0x03 and closed. Will QoS 3 is closed without a CONNACK.",
-        "evidence_kind": "partial"
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "On the wire at level 4: a CONNECT with a Will at QoS 0, 1 and 2 is accepted and the Will of the connection lost is published at the QoS asked (`crates/mqttiumd/tests/will_qos_wire.rs::a_legacy_will_is_published_at_its_qos`, `legacy-will-qos-0-1-2`; runtime mutant `legacy-will-qos-at-most-1`); Will QoS 3 is closed without a CONNACK, where the same CONNECT at Will QoS 2 is accepted (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_qos_3_is_closed_without_connack`, `legacy-will-qos-3-refused`; runtime mutant `legacy-will-qos-3-accepted`). A QoS 2 Will survives a restart before its delivery."
       },
       {
         "id": "MQTT-3.1.2-15",
@@ -5799,7 +5854,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
         ],
-        "note": "With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there. Both tests drive MQTT 5 connections; the check has no branch on the protocol version. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it. While the broker has stopped reading the connection (its messages wait for the store, or for a place) and bytes wait there, the client is not judged, for as long as that lasts: the statement closes a client from which the server receives no packet, and here a packet has reached the server, which has not looked at it. The clock starts again when these bytes are read, so a client that is gone is closed one and a half Keep Alive after that; one whose bytes have all been read is closed at its deadline, although its lane is full. A store that stops answering keeps such a client connected until it answers again; the other limits of the connection still hold: a write that makes no progress, the wait for a credit (`runtime_tests/keep_alive_stopped_reading.rs`, model `MStoppedReading`)."
+        "note": "With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`times::keep_alive_ms`, since the last complete packet heard), which both versions share, and timed on the wire at level 5 only (`connect_wire.rs::the_client_keep_alive_is_the_one_enforced`). That the closure is handled as a network failure, with the Will published, is not asserted there. Both tests drive MQTT 5 connections; the check has no branch on the protocol version. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it. While the broker has stopped reading the connection (its messages wait for the store, or for a place) and bytes wait there, the client is not judged, for as long as that lasts: the statement closes a client from which the server receives no packet, and here a packet has reached the server, which has not looked at it. The clock starts again when these bytes are read, so a client that is gone is closed one and a half Keep Alive after that; one whose bytes have all been read is closed at its deadline, although its lane is full. A store that stops answering keeps such a client connected until it answers again; the other limits of the connection still hold: a write that makes no progress, the wait for a credit (`runtime_tests/keep_alive_stopped_reading.rs`, model `MStoppedReading`)."
       },
       {
         "id": "MQTT-3.1.3-1",
@@ -5880,12 +5935,23 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+            "test": "legacy_clients_without_an_identifier_get_one_each",
+            "assertion": "legacy-assigned-ids-unique"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/assigned_client_id_wire.rs",
+            "test": "a_legacy_assigned_identifier_names_its_client",
+            "assertion": "legacy-assigned-id-names-the-client"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/wire/listeners_wire.rs",
             "test": "an_empty_client_id_is_assigned_or_refused"
           }
         ],
-        "note": "From a configuration file, a zero-length ClientID with CleanSession 1 is served under an assigned identifier (return code 0); with CleanSession 0 it gets return code 2 (MQTT-3.1.3-8), and `allow_zero_length_clientid false` refuses both with return code 2 (`tests/wire/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`). The command line without a file refuses it with return code 2. Previous note: A zero-length ClientID is not allowed, whatever CleanSession says: return code 0x02, then the connection is closed. Nothing is assigned.",
-        "evidence_kind": "direct"
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "A listener of a configuration file serves a zero-length ClientId with CleanSession 1 unless `allow_zero_length_clientid false`; with CleanSession 0 it answers return code 2 (MQTT-3.1.3-8). MQTT 3.1.1 does not tell the client its identifier; the journal names it. On the wire (`crates/mqttiumd/tests/assigned_client_id_wire.rs`): three such clients connected together are all served, under three identifiers (`legacy-assigned-ids-unique`; runtime mutant `legacy-assigned-client-id-constant`); a client that gives the identifier assigned to one ends the connection of that one only (`legacy-assigned-id-names-the-client`; runtime mutant `legacy-assigned-client-id-other`). The command line without a file refuses a zero-length ClientId with return code 2."
       },
       {
         "id": "MQTT-3.1.3-7",
@@ -6222,13 +6288,23 @@
         "id": "MQTT-3.2.2-6",
         "feature": "connack",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_connect_with_the_reserved_flag_is_closed_without_connack"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd-wire/src/codec.rs",
+            "test": "a_fenced_open_is_refused_as_server_unavailable_in_both_versions"
+          }
+        ],
+        "evidence_kind": "partial",
         "code": [
           "mqttiumd/crates/mqttiumd-wire/src/codec.rs:legacy_connack_refusal",
           "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
         ],
-        "note": "A refusal without a specific return code is sent as 0x03 (Server unavailable); only a malformed CONNECT is closed without a CONNACK. Neither choice is asserted. Slice 5 reading: the clause leaves to the Server which return codes are \"deemed applicable\". The broker applies 1 (level), 2 (ClientId; also a Keep Alive above `max_keepalive`, or 0 while it is set, as Mosquitto answers it), 4 (credentials, on the command line and the pinned-certificate listener, which refuse them), 5 (credentials a listener of a configuration file refuses) and 3 (a password check that cannot be queued) where they fit; for a valid CONNECT this profile refuses for another reason (a field outside the profile; Will QoS 2 is accepted since Lot 17) it deems 3 (Server unavailable) applicable, and it closes without a CONNACK only a malformed CONNECT (certified under MQTT-3.1.4-1, `a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`). Whether 3 fits a profile refusal is a judgement the text gives the Server, not a rule a witness can falsify: no mutant can make the broker deviate from \"deemed\". The row stays implemented-untested as a judgement call, not as a missing test."
+        "note": "Partial: a malformed CONNECT, for which the broker deems no return code applicable, is closed without a CONNACK (three malformed CONNECTs at level 4). Not shown: that no other CONNECT should be closed that way. The broker finds a code for every CONNECT it reads whole and refuses: 1 (level), 2 (ClientId, or a Keep Alive that `max_keepalive` does not allow), 4 and 5 (credentials), and 3 (Server unavailable) for every other reason (`codec.rs::a_fenced_open_is_refused_as_server_unavailable_in_both_versions`); whether 3 is applicable is a judgement the statement leaves to the Server, which no test can contradict."
       },
       {
         "id": "MQTT-3.3.1-1",
@@ -7311,7 +7387,7 @@
           }
         ],
         "evidence_kind": "partial",
-        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `qos2-first-send` (B and C first sent 0x34, QoS 2 DUP 0); diff mutant `MQTT-4.3.3-1-dup.mutant`. The same witness asserts the other steps of the QoS 2 sender (distinct identifiers, PUBREL with the original identifier, no PUBLISH after PUBREL, PUBREL unacknowledged until PUBCOMP: resent after the restart); those are certified for MQTT 5.0 (4.3.3-3, 4.3.3-6) and 3.1.1 2.3.1-6, not by a 3.1.1 claim of this row. Previous note: Core level: PUBREL follows the committed PUBREC with the same identifier, the exchange stays open until PUBCOMP and PUBLISH is not sent again after PUBREL. The first emission's DUP 0 is asserted for QoS 1 only."
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in the store and a last resume reads a fresh marker first. Certified at `qos2-first-send` (B and C first sent 0x34, QoS 2 DUP 0); diff mutant `MQTT-4.3.3-1-dup.mutant`. The same witness asserts the other steps of the QoS 2 sender (distinct identifiers, PUBREL with the original identifier, no PUBLISH after PUBREL, PUBREL unacknowledged until PUBCOMP: resent after the restart); those are certified for MQTT 5.0 (4.3.3-3, 4.3.3-6) and 3.1.1 2.3.1-6, not by a 3.1.1 claim of this row. Previous note: Core level: PUBREL follows the committed PUBREC with the same identifier, the exchange stays open until PUBCOMP and PUBLISH is not sent again after PUBREL. The first emission's DUP 0 is asserted for QoS 1 only."
       },
       {
         "id": "MQTT-4.3.3-2",
@@ -7678,7 +7754,7 @@
             "test": "field_bounds_accept_the_boundary_and_refuse_one_byte_more"
           }
         ],
-        "note": "Partial (lot 13 slice 4): as the MQTT 5.0 row; the level-5 codec fixture exercises the configured Topic Name limit. Not witnessed: the 65,535-byte protocol boundary for level-4 names and filters, beyond the profile's bounds (mission L13, class \"bounds the profile does not admit\"). Previous note: The broker's own bound is 1,024 bytes: a longer Topic Name or filter is refused and the 3.1.1 connection closed.",
+        "note": "Partial (lot 13 slice 4): as the MQTT 5.0 row; the level-5 codec fixture exercises the configured Topic Name limit. Not witnessed at level 4: names and filters of 65,535 bytes, which `mqttiumd_max_topic_bytes` allows (1,024 by default). Over the limit, a PUBLISH closes the connection and a filter is refused in the SUBACK with 0x80.",
         "evidence_kind": "partial"
       },
       {
@@ -7736,6 +7812,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/transient_error_wire.rs",
+            "test": "a_legacy_publish_the_store_has_no_room_for_closes_its_connection",
+            "assertion": "transient-error-closes"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "a_publish_no_credit_can_ever_cover_closes_its_connection"
           },
@@ -7744,7 +7825,9 @@
             "test": "mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix"
           }
         ],
-        "note": "A saturated lookahead that cannot reach the remote PUBREL ends that connection. A second live peer answers a PING and the persistent client completes its eight admitted exchanges after reconnect."
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
+        "note": "On the wire (`crates/mqttiumd/tests/transient_error_wire.rs::a_legacy_publish_the_store_has_no_room_for_closes_its_connection`): a PUBLISH at QoS 1, and one at QoS 2, that the store has no room for closes its connection without an answer, another connection is still served, and the same PUBLISH is taken once messages were delivered (`transient-error-closes`). Runtime mutant `legacy-capacity-kept-open`. A client that sends more behind a waiting publication than the broker keeps is closed too, and completes its exchanges when it is back (`mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix`)."
       },
       {
         "id": "MQTT-6.0.0-1",

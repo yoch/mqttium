@@ -1104,6 +1104,85 @@ fn the_legacy_will_is_removed_after_disconnect() {
     resumed(&resumption);
 }
 
+#[test]
+fn a_legacy_will_flag_1_stores_the_will() {
+    // Two connections with a Will each: both Wills are stored while their
+    // connections are open, each with its own client, and the close of one
+    // publishes that one only. CleanSession 1 and 0.
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"will-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"w/#", 1, 1);
+    let mut publisher = connected(&broker, V311, b"will-marker");
+    let mut first = Client::open(&broker);
+    first.send(&will_connect_flags(V311, 0x02, b"will-stored-a", b"w/a"));
+    let mut second = Client::open(&broker);
+    second.send(&will_connect_flags(V311, 0x00, b"will-stored-b", b"w/b"));
+    assert!(
+        is_success(&first.read()) && is_success(&second.read()),
+        "conformance-guard: will-connected"
+    );
+    let stored = [
+        stored_wills(&broker, b"will-stored-a", 1),
+        stored_wills(&broker, b"will-stored-b", 1),
+    ];
+    let mut published = Vec::new();
+    for lost in [first, second] {
+        drop(lost);
+        let reads = rounds_with_topics(&mut subscriber, &mut publisher, V311, b"w/t");
+        published.push(
+            reads
+                .into_iter()
+                .filter(|(_, payload)| payload == b"gone")
+                .map(|(topic, _)| topic)
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(
+        stored == [1, 1] && published == [[b"w/a".to_vec()], [b"w/b".to_vec()]],
+        "conformance-assert: legacy-will-stored (stored while connected {stored:?}; published after each close {published:?})"
+    );
+}
+
+#[test]
+fn a_legacy_will_is_published_when_the_connection_is_closed() {
+    // Closed by the client without a DISCONNECT, then by the broker, for a
+    // PINGREQ with a body.
+    for (label, by_broker) in [("the client", false), ("the broker", true)] {
+        let broker = Broker::start();
+        let mut subscriber = connected(&broker, V311, b"will-subscriber");
+        subscribe(&mut subscriber, V311, 1, b"w/t", 1, 1);
+        let mut publisher = connected(&broker, V311, b"will-marker");
+        let mut will = Client::open(&broker);
+        will.send(&will_connect(V311, b"will-closed", b"w/t"));
+        assert!(
+            is_success(&will.read()),
+            "conformance-guard: will-connected"
+        );
+        // While the connection lives, nothing: a Will published at CONNECT
+        // would be read here.
+        let open = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+        if by_broker {
+            will.send(&[0xc0, 1, 0]);
+            assert_eq!(
+                will.read(),
+                Read1::Closed,
+                "conformance-guard: closed-by-the-broker"
+            );
+        }
+        drop(will);
+        let after = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+        assert!(
+            open.len() == 40
+                && open.iter().all(|p| p == b"marker")
+                && after.iter().any(|p| p == b"gone"),
+            "conformance-assert: legacy-will-published-after-close (closed by {label}: {} read while open, {} after, the Will among them: {})",
+            open.len(),
+            after.len(),
+            after.iter().any(|p| p == b"gone")
+        );
+    }
+}
+
 // -- Slice 5: Will Retain 0, no Will ------------------------------------
 
 /// A Will with Will Retain 0 is published after a lost connection (guard);

@@ -72,7 +72,13 @@ fn an_assigned_client_id_never_takes_a_held_or_pending_identifier() {
         runtime.session_requests.remove_of(pending);
         let (kind, body) = served_frame(runtime, &mut client);
         assert_eq!((kind, body[1]), (0x20, 0), "{body:02x?}");
-        assert_eq!(assigned_of(&body), Some(assigned(2)));
+        let given = assigned_of(&body);
+        assert!(
+            given == Some(assigned(2)),
+            "conformance-assert: assigned-id-of-no-session (a stored session holds {}, a CONNECT under way {}: {given:?})",
+            assigned(0),
+            assigned(1)
+        );
 
         // Five draws that all collide: refused, Server unavailable.
         draw(&[0]);

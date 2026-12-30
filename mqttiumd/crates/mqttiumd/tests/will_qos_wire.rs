@@ -4,15 +4,24 @@
 //! the delivery. Mosquitto 2.1.4 publishes the Will at the QoS asked.
 //!
 //! A real executable over loopback TCP with a minimal client written here,
-//! whose decoder is independent of the product codec.
+//! whose decoder is independent of the product codec. Native witnesses of the
+//! conformance gate: a message `conformance-guard: <name>` names what must hold
+//! before a claim is graded, `conformance-assert: <name>` the claim's own
+//! observation.
 #![cfg(target_os = "linux")]
 
-use crate::support::{Broker, broker_command, bytes_field, packet};
+#[path = "support/journal.rs"]
+mod journal;
+#[path = "wire/support.rs"]
+#[allow(dead_code)]
+mod support;
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use support::{Broker, broker_command, bytes_field, packet};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -227,38 +236,53 @@ fn delivered(client: &mut Client, level: u8) -> (u8, Vec<u8>, Vec<u8>) {
     (qos, topic, payload)
 }
 
+/// A Will as a subscriber reads it: its QoS, topic and payload; or the answer
+/// to its CONNECT, if that is a refusal.
+type Published = Result<(u8, Vec<u8>, Vec<u8>), Read1>;
+
 /// The Will of a connection lost without DISCONNECT reaches a subscriber at
-/// QoS 2 at the Will's own QoS, for each QoS and each protocol level.
-fn will_at_its_qos(level: u8) {
+/// QoS 2 at the Will's own QoS, for each QoS: what is read for the Wills asked
+/// at QoS 0, 1 and 2, or the answer to a CONNECT that is not accepted.
+fn wills_at_their_qos(level: u8) -> [Published; 3] {
     let dir = Directory::new();
     let broker = start_broker(&dir.0);
     let (mut subscriber, _) =
         Client::connected(broker.addr, &connect(level, b"watcher", false, None));
     subscribe(&mut subscriber, level, b"will/#", 2);
-    for qos in [0u8, 1, 2] {
+    [0u8, 1, 2].map(|qos| {
         let client = format!("will-{qos}");
-        let (will, _) = Client::connected(
-            broker.addr,
-            &connect(level, client.as_bytes(), false, Some(qos)),
-        );
+        let mut will = Client::open(broker.addr);
+        will.send(&connect(level, client.as_bytes(), false, Some(qos)));
+        match will.read() {
+            Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0 => {}
+            refused => return Err(refused),
+        }
         drop(will);
-        let (delivered_qos, topic, payload) = delivered(&mut subscriber, level);
-        assert_eq!(
-            (delivered_qos, topic.as_slice(), payload.as_slice()),
-            (qos, &b"will/a"[..], &b"gone"[..]),
-            "level {level}: the Will asked at QoS {qos}"
-        );
-    }
+        Ok(delivered(&mut subscriber, level))
+    })
+}
+
+/// The Will of `connect`, published at QoS 0, 1 and 2.
+fn at_each_qos() -> [Published; 3] {
+    [0u8, 1, 2].map(|qos| Ok((qos, b"will/a".to_vec(), b"gone".to_vec())))
 }
 
 #[test]
 fn a_will_is_published_at_its_qos() {
-    will_at_its_qos(V5);
+    let read = wills_at_their_qos(V5);
+    assert!(
+        read == at_each_qos(),
+        "conformance-assert: will-qos-0-1-2 (asked at QoS 0, 1 and 2: {read:02x?})"
+    );
 }
 
 #[test]
 fn a_legacy_will_is_published_at_its_qos() {
-    will_at_its_qos(V311);
+    let read = wills_at_their_qos(V311);
+    assert!(
+        read == at_each_qos(),
+        "conformance-assert: legacy-will-qos-0-1-2 (asked at QoS 0, 1 and 2: {read:02x?})"
+    );
 }
 
 /// The durable obligations of the store at `dir`, read until there are

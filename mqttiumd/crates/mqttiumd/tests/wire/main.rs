@@ -61,6 +61,5 @@ mod support;
 mod sys_topics_wire;
 mod tls_close_wire;
 mod volatile_mode;
-mod will_qos_wire;
 mod wire_classes;
 mod written_paths;

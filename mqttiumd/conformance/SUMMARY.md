@@ -21,14 +21,14 @@ are killed but one of whose claims lacks such a review is
 
 | Status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
-| `covered` | 210 | 121 |
-| of which `direct` | 198 | 108 |
+| `covered` | 210 | 122 |
+| of which `direct` | 199 | 111 |
 | `direct`, certified (killed mutant, claims reviewed against the clause) | 194 | 107 |
-| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 0 | 0 |
-| `direct`, pending certification | 4 | 1 |
-| of which `partial` | 10 | 12 |
-| not reviewed | 2 | 1 |
-| `implemented-untested` | 0 | 1 |
+| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 5 | 4 |
+| `direct`, pending certification | 0 | 0 |
+| of which `partial` | 10 | 11 |
+| not reviewed | 1 | 0 |
+| `implemented-untested` | 0 | 0 |
 | `profile-refused` | 7 | 0 |
 | `open` | 0 | 0 |
 | `not-applicable` | 34 | 17 |
@@ -43,8 +43,8 @@ certified by an independent reader, or not.
 | Review status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
 | certified | 219 | 120 |
-| unreviewed | 0 | 0 |
-| claims | 219 | 120 |
+| unreviewed | 7 | 7 |
+| claims | 226 | 127 |
 
 ## Open (0)
 

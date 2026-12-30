@@ -849,6 +849,12 @@ impl EffectSink for Sink<'_, '_> {
                         } else {
                             "failure_without_wire_ack"
                         };
+                        #[cfg(feature = "mutants")]
+                        if code == "capacity_exceeded"
+                            && crate::mutant::active(crate::mutant::Mutant::LegacyCapacityKeptOpen)
+                        {
+                            return offer.refuse(SubmitBlock::Closed);
+                        }
                         self.close.push((generation, code));
                         return offer.refuse(SubmitBlock::Closed);
                     }

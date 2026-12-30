@@ -612,6 +612,53 @@ fn a_legacy_empty_retained_publish_removes_the_retained_message() {
 }
 
 #[test]
+fn a_retained_publish_replaces_the_retained_message() {
+    for qos in [0u8, 1, 2] {
+        let broker = Broker::start();
+        let mut publisher = connected(&broker, V5, b"replace-publisher");
+        let mut read = Vec::new();
+        for (packet_id, payload) in [(1u16, &b"first"[..]), (2, b"second")] {
+            if qos == 0 {
+                let mut body = Vec::new();
+                bytes_field(b"r/p", &mut body);
+                body.push(0);
+                body.extend_from_slice(payload);
+                publisher.send(&packet(0x31, &body));
+                // Its PUBACK comes once the PUBLISH before it was served.
+                publish(&mut publisher, V5, 10, b"r/other", 1, false, b"after");
+            } else {
+                publish(&mut publisher, V5, packet_id, b"r/p", qos, true, payload);
+            }
+            // What a new subscriber reads, up to a marker sent after its
+            // SUBACK: (RETAIN, payload).
+            read.push(
+                drained_after_subscribe(&broker, V5, b"r/p", 0x01)
+                    .into_iter()
+                    .map(|read| (read.first & 1, read.payload))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let with = |retained: &[u8]| {
+            vec![
+                (1, retained.to_vec()),
+                (0, b"live".to_vec()),
+                (0, b"marker".to_vec()),
+            ]
+        };
+        assert!(
+            read[0] == with(b"first"),
+            "conformance-assert: retained-publish-stored (QoS {qos}: {:02x?})",
+            read[0]
+        );
+        assert!(
+            read[1] == with(b"second"),
+            "conformance-assert: retained-publish-replaced (QoS {qos}: {:02x?})",
+            read[1]
+        );
+    }
+}
+
+#[test]
 fn a_legacy_retained_message_keeps_its_qos_2() {
     // The stored QoS is the publication's: QoS 2 kept under a QoS 2
     // subscription, and QoS 1 kept (not raised to the grant) under a QoS 2

@@ -571,6 +571,34 @@ mutants! {
         "An outgoing PUBLISH has the first of its Subscription Identifiers only (MQTT-3.3.4-4).";
     EqualSubscriptionIdentifiersOnce => "equal-subscription-identifiers-once",
         "An outgoing PUBLISH has two equal Subscription Identifiers once (MQTT-3.3.4-4).";
+    WillQosAtMostOne => "will-qos-at-most-1",
+        "An MQTT 5 Will asked at QoS 2 is stored at QoS 1 (MQTT-3.1.2-12).";
+    LegacyWillQosAtMostOne => "legacy-will-qos-at-most-1",
+        "An MQTT 3.1.1 Will asked at QoS 2 is stored at QoS 1 (MQTT 3.1.1 MQTT-3.1.2-14).";
+    LegacyWillQos3Accepted => "legacy-will-qos-3-accepted",
+        "An MQTT 3.1.1 CONNECT with Will QoS 3 is read as Will QoS 2 (MQTT 3.1.1 MQTT-3.1.2-14).";
+    LegacyWillDroppedAtConnect => "legacy-will-dropped-at-connect",
+        "The Will of an MQTT 3.1.1 CONNECT is not stored (MQTT 3.1.1 MQTT-3.1.2-8).";
+    LegacyWillNotPublishedOnClose => "legacy-will-not-published-on-close",
+        "An MQTT 3.1.1 connection closed without DISCONNECT does not publish its Will (MQTT 3.1.1 MQTT-3.1.2-8).";
+    AssignedClientIdConstant => "assigned-client-id-constant",
+        "Every empty MQTT 5 ClientID is assigned the same identifier (MQTT-3.1.3-6).";
+    LegacyAssignedClientIdConstant => "legacy-assigned-client-id-constant",
+        "Every empty MQTT 3.1.1 ClientId is assigned the same identifier (MQTT 3.1.1 MQTT-3.1.3-6).";
+    AssignedClientIdOther => "assigned-client-id-other",
+        "The CONNACK names another identifier than the one the session is opened under (MQTT-3.1.3-7).";
+    LegacyAssignedClientIdOther => "legacy-assigned-client-id-other",
+        "The session of an empty MQTT 3.1.1 ClientId is opened under another identifier than the one assigned (MQTT 3.1.1 MQTT-3.1.3-6).";
+    AssignedClientIdUnannounced => "assigned-client-id-unannounced",
+        "The CONNACK of an empty ClientID has no Assigned Client Identifier (MQTT-3.2.2-16).";
+    AssignedClientIdHeld => "assigned-client-id-held",
+        "The identifier assigned to an empty ClientID may be that of another session (MQTT-3.2.2-16).";
+    RetainedNotStored => "retained-not-stored",
+        "An MQTT 5 PUBLISH with RETAIN 1 is read with RETAIN 0 (MQTT-3.3.1-5).";
+    RetainedNotReplaced => "retained-not-replaced",
+        "An MQTT 5 PUBLISH with RETAIN 1 on a topic that has a retained message is read with RETAIN 0 (MQTT-3.3.1-5).";
+    LegacyCapacityKeptOpen => "legacy-capacity-kept-open",
+        "An MQTT 3.1.1 connection whose PUBLISH the store has no room for is left open, unanswered (MQTT 3.1.1 MQTT-4.8.0-2).";
 }
 
 impl Mutant {
@@ -709,7 +737,7 @@ pub fn insert_property(mutants: &[Mutant], frame: &mut Vec<u8>, properties: usiz
 
 use crate::codec::{EncodedSegments, Version};
 use crate::topic_aliases::TopicAliases;
-use mqttiumd_contract::packet::{OutboundFrame, SharedBytes};
+use mqttiumd_contract::packet::{OutboundFrame, Qos, SharedBytes};
 use mqttiumd_contract::properties::{PublishProperties, UserProperties};
 use mqttiumd_contract::subscription_id::ReceiverIds;
 use std::num::NonZeroU16;
@@ -1635,6 +1663,120 @@ pub fn websocket_answer(answer: String) -> String {
     } else {
         answer
     }
+}
+
+/// The QoS of a stored Will under the selected mutant.
+pub fn will_qos(version: Version, qos: Qos) -> Qos {
+    let mutant = match version {
+        Version::V5 => Mutant::WillQosAtMostOne,
+        Version::V311 => Mutant::LegacyWillQosAtMostOne,
+    };
+    if qos == Qos::ExactlyOnce && active(mutant) {
+        Qos::AtLeastOnce
+    } else {
+        qos
+    }
+}
+
+/// The identifier the selected mutant assigns to an empty ClientID in
+/// place of the one drawn.
+pub fn assigned_client_id(version: Version, prefix: &str, drawn: String) -> String {
+    if active(match version {
+        Version::V5 => Mutant::AssignedClientIdConstant,
+        Version::V311 => Mutant::LegacyAssignedClientIdConstant,
+    }) {
+        format!("{prefix}constant")
+    } else {
+        drawn
+    }
+}
+
+/// Whether the selected mutant assigns an identifier that another session
+/// or CONNECT holds.
+pub fn held_client_id_assigned() -> bool {
+    any_of(&[
+        Mutant::AssignedClientIdConstant,
+        Mutant::LegacyAssignedClientIdConstant,
+    ]) || active(Mutant::AssignedClientIdHeld)
+}
+
+/// The identifiers assigned to empty MQTT 3.1.1 ClientIds.
+static LEGACY_ASSIGNED: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+/// `id` with its last byte changed.
+fn other_client_id(id: &SharedBytes) -> SharedBytes {
+    let mut other = id.as_slice().to_vec();
+    if let Some(last) = other.last_mut() {
+        *last = b'x';
+    }
+    SharedBytes::copy_from(&other, other.len()).expect("the length of the identifier")
+}
+
+/// What the CONNACK names as the identifier assigned, `id`, under the
+/// selected mutant.
+pub fn announced_client_id(id: SharedBytes) -> Option<SharedBytes> {
+    if active(Mutant::AssignedClientIdUnannounced) {
+        None
+    } else if active(Mutant::AssignedClientIdOther) {
+        Some(other_client_id(&id))
+    } else {
+        Some(id)
+    }
+}
+
+/// Records the identifier assigned to an empty MQTT 3.1.1 ClientId.
+pub fn note_legacy_assigned(id: &SharedBytes) {
+    if any_of(&[Mutant::LegacyAssignedClientIdOther]) {
+        LEGACY_ASSIGNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id.as_slice().to_vec());
+    }
+}
+
+/// The identifier the session of an MQTT 3.1.1 CONNECT is opened under:
+/// another than `id` if that one was assigned and the mutant is selected.
+pub fn legacy_session_client_id(version: Version, id: SharedBytes) -> SharedBytes {
+    if version == Version::V311 {
+        let mut assigned = LEGACY_ASSIGNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Taken out: a later CONNECT that gives this identifier itself
+        // keeps it.
+        if let Some(at) = assigned.iter().position(|one| one == id.as_slice())
+            && active(Mutant::LegacyAssignedClientIdOther)
+        {
+            assigned.swap_remove(at);
+            return other_client_id(&id);
+        }
+    }
+    id
+}
+
+/// The payload of the first retained message of each topic
+/// (`retained-not-replaced`).
+static FIRST_RETAINED: std::sync::Mutex<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The RETAIN flag of a received PUBLISH under the selected mutant. The
+/// payload tells a replacement from the same PUBLISH read once more.
+pub fn publish_retain(version: Version, topic: &[u8], payload: &[u8], retain: bool) -> bool {
+    if version != Version::V5 || !retain || payload.is_empty() {
+        return retain;
+    }
+    if active(Mutant::RetainedNotStored) {
+        return false;
+    }
+    if !any_of(&[Mutant::RetainedNotReplaced]) {
+        return true;
+    }
+    let mut first = FIRST_RETAINED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept = first
+        .entry(topic.to_vec())
+        .or_insert_with(|| payload.to_vec());
+    kept == payload || !active(Mutant::RetainedNotReplaced)
 }
 
 #[cfg(test)]
