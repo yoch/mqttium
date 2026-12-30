@@ -1303,15 +1303,24 @@ impl ConnCore {
         self.sent.store(sent + count as u64, Ordering::Relaxed);
     }
 
-    /// One socket write of `head`, then `tail`.
+    /// One socket write of `head`, then `tail`. A short pair is joined on the
+    /// stack so it leaves in one `send` instead of `writev`.
     #[inline]
     fn write_socket(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
+        const STACK_JOIN: usize = 1024;
         #[cfg(test)]
         if let Some(result) = self.test_write(head) {
             return result;
         }
         if tail.is_empty() {
             (&self.stream).write(head)
+        } else if let Some(total) = head.len().checked_add(tail.len())
+            && total <= STACK_JOIN
+        {
+            let mut stack = [0u8; STACK_JOIN];
+            stack[..head.len()].copy_from_slice(head);
+            stack[head.len()..total].copy_from_slice(tail);
+            (&self.stream).write(&stack[..total])
         } else {
             (&self.stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
         }
@@ -7058,6 +7067,32 @@ mod tests {
         assert!(matches!(written.as_slice(),
             [Written::Complete { correlation: a, .. }, Written::Complete { correlation: b, .. }]
             if *a == correlation(1104) && *b == correlation(1105)));
+    }
+
+    #[test]
+    fn write_socket_joins_short_pairs_and_preserves_order() {
+        let (connection, mut peer) = pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        for (head, tail) in [
+            (vec![0x32, 0x05, 0x00, 0x01, b't'], vec![]),
+            (vec![0x32, 0x45, 0x00, 0x01, b't'], vec![b'x'; 64]),
+            (vec![b'h'; 24], vec![b't'; 1000]),
+            (vec![b'h'; 24], vec![b't'; 1001]),
+        ] {
+            let expected: Vec<u8> = head.iter().chain(&tail).copied().collect();
+            let mut wrote = 0;
+            while wrote < expected.len() {
+                let (h, t) = if wrote < head.len() {
+                    (&head[wrote..], tail.as_slice())
+                } else {
+                    (&tail[wrote - head.len()..], &[][..])
+                };
+                wrote += connection.core.write_socket(h, t).unwrap();
+            }
+            let mut got = vec![0u8; expected.len()];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
