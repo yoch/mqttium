@@ -1,0 +1,84 @@
+.TH MQTTIUMD 8 "" "" "System administration"
+.SH NAME
+mqttiumd \- MQTT broker that reads the configuration of Mosquitto
+.SH SYNOPSIS
+.B mqttiumd
+.RB [ \-c
+.IR CONFIG_PATH ]
+.RB [ \-d ]
+.RB [ \-p
+.IR PORT ]
+.RB [ \-q ]
+.RB [ \-v ]
+.RI [ OPTIONS ]
+.br
+.B mqttiumd \-c
+.I CONFIG_PATH
+.B \-\-test\-config
+.br
+.B mqttiumd check\-config
+.I CONFIG_PATH
+.SH DESCRIPTION
+.B mqttiumd
+serves clients of MQTT 3.1.1 and MQTT 5.0. It takes the configuration file of a
+Mosquitto broker, and says of each line whether it follows it.
+.PP
+Without a file and without an option of its own, it serves this machine alone,
+on port 1883, and keeps its messages in memory.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config\-file " \fIPATH\fR"
+The configuration file.
+.TP
+.BR \-\-test\-config
+Reads and checks the file that
+.B \-c
+names, and starts nothing.
+.TP
+.BI check\-config " PATH"
+Does the same, and gives the decision on every line.
+.TP
+.BR \-h ", " \-\-help
+Prints every option.
+.SH SIGNALS
+.TP
+.BR SIGTERM ", " SIGINT
+Stop the broker.
+.TP
+.B SIGHUP
+Reads the configuration and the certificates again. Opens the file of its
+journal again if it was moved.
+.TP
+.B SIGUSR1
+Writes what the store has not written yet.
+.SH EXIT STATUS
+.TP
+.B 0
+The broker was told to stop, or the file that it checked is accepted.
+.TP
+.B 2
+The start was refused, or the broker stopped by itself. The same start may
+succeed later.
+.B check\-config
+also ends so for a file that would be refused.
+.TP
+.B 78
+The start would be refused again: the configuration is to be corrected.
+.SH FILES
+.TP
+.I /etc/mqttiumd/mqttiumd.conf
+The configuration of the service.
+.TP
+.I /etc/mqttiumd/conf.d/
+Your own files, whose names end in
+.IR .conf .
+.TP
+.I /var/lib/mqttiumd/
+What the service keeps.
+.SH SEE ALSO
+.BR mosquitto.conf (5),
+.BR systemctl (1),
+.BR journalctl (1)
+.PP
+The guide, in
+.IR /usr/share/doc/mqttiumd/guide.md .
