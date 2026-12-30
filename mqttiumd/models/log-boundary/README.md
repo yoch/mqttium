@@ -40,10 +40,11 @@ start syncs it before it relies on it.
 | `CommitChanges` | The worker commits what changed (`StateAt::take_changes`), then syncs the directory, and the write-ahead log if it has one (`StateFile::settle`). An attempt that follows one reported failed reads which state the file holds. | `a_checkpoint_whose_changes_fail_at_any_step_writes_an_image` |
 | `ReplaceFile` | An image of the state takes the name of the file (`LogStore::install_prepared`). | `a_reader_that_stays_in_the_file_delays_no_checkpoint` |
 | `Promote` | `LogStore::promote` | `a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds` |
+| `Save`, `ReplaceLog` | A checkpoint that is asked for, at a stop, saves the state (`LogStore::write_checkpoint`), then an empty log takes the place of the one that led to it (`LogStore::repair_steps`). One that failed is made again before the next frame. | `a_store_stopped_without_room_for_its_checkpoint_starts_without_one` |
 | `PowerCut` | Everything not synced may be lost, or not. | `a_commit_undone_by_a_power_cut_is_made_again` |
 | `Kill` | The process ends at any step. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
 | `Read` | A start reads the file and the logs, and syncs the end of a log, that of the write-ahead log of the file and the directory. | `a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames`, `a_start_makes_the_commit_it_finds_durable_first` |
-| `FreshLog` | The file is past the whole log: a new log takes its place. | `a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced` |
+| `FreshLog` | The file is past the base of the log: a new log takes its place. | `a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced` |
 | `StartWritesFile`, `StartSyncsFile` | A start completes a rotation: by the changes, or by an image where they fail. | `a_start_that_cannot_write_the_changes_writes_the_state` |
 | `StartPromotes`, `StartSyncsNames`, `Serve` | It then renames the new log and syncs the directory before it serves. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
 | `CommitPiece` | none: a start commits a log whole | none |
@@ -63,5 +64,8 @@ start syncs it before it relies on it.
   by a killed process, is in the file and not yet durable. A retry, or a start,
   that takes it for done gives the new log the name of the old one; a power cut
   then undoes the commit, and the file is before the only log left.
+- `MLogBoundary-mut-write-after-failed-save.cfg`: a save reported failed is in the
+  file, and its log goes on. The next start finds the file past the base of that
+  log and replaces it: what the log took since is lost.
 - `MLogBoundary-comparison-commit-in-pieces.cfg`: a start that commits a long log
   by parts, killed between two of them, leaves a file at the base of neither log.

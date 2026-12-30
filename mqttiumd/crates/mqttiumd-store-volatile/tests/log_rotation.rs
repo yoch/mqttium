@@ -999,7 +999,7 @@ fn a_policy_changed_before_the_names_of_the_log_are_undone_is_kept() {
     );
     let admission = world.admission(1, 7, b"payload", &[world.b]);
     assert!(world.store.apply(&admission).committed_now());
-    world.store.compact().expect("a whole rotation");
+    world.store.rotate().expect("a whole rotation");
     let expected = world.store.snapshot().unwrap();
     drop(world);
     assert!(!LogStore::holds_more(&path).unwrap());
@@ -1181,7 +1181,7 @@ fn a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal() {
         if refuse_first {
             script.lock().unwrap().fail = vec![StorePoint::FrameCut];
             assert!(
-                run.world.store.compact().is_err(),
+                run.world.store.rotate().is_err(),
                 "no rotation while the cut cannot be made"
             );
             assert!(!run.next().exists());
@@ -1190,7 +1190,7 @@ fn a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal() {
         }
 
         script.lock().unwrap().crash_at = Some((StorePoint::ImageWritten, 0));
-        let crashed = catch_unwind(AssertUnwindSafe(|| run.world.store.compact()));
+        let crashed = catch_unwind(AssertUnwindSafe(|| run.world.store.rotate()));
         assert!(matches!(crashed, Err(ref p) if is_crash(p.as_ref())));
         assert!(run.next().exists());
         assert_eq!(header_of(&run.wal()).0, FLAGS_SEALED);
@@ -4029,14 +4029,15 @@ fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
 fn a_checkpoint_whose_last_promotion_left_a_failing_repair_is_not_reported_done() {
     let script = Arc::new(Mutex::new(Script {
         fail_while_broken: vec![StorePoint::ImageWritten],
-        break_at: Some(StorePoint::PromotedRenamed),
         ..Script::default()
     }));
     let mut run = Run::new("compact-repair", &script);
-    for _ in 0..3 {
-        assert_eq!(run.step(), Ok(true));
+    run.step_until(|r| r.next().exists());
+    {
+        let mut s = script.lock().unwrap();
+        s.break_at = Some(StorePoint::PromotedRenamed);
+        s.replace_at = vec![(StorePoint::PromotedRenamed, run.wal())];
     }
-    script.lock().unwrap().replace_at = vec![(StorePoint::PromotedRenamed, run.wal())];
     let reported = run.world.store.compact();
     assert!(
         script.lock().unwrap().broken,
