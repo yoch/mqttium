@@ -8806,7 +8806,9 @@ impl Runtime<'_> {
     }
 
     fn step_inputs(&mut self) -> Result<(), Failure> {
-        self.journal_lines_lost()?;
+        if self.owner.has_lines_lost() {
+            self.journal_lines_lost()?;
+        }
         if self.owner.has_queue_dropped() || !self.queue_dropped.pending.is_empty() {
             self.journal_queue_dropped()?;
         }
@@ -11420,7 +11422,20 @@ impl Runtime<'_> {
             .map_err(event_failure)
     }
 
+    #[inline]
     fn writer_results(&mut self) -> Result<(), Failure> {
+        if self.writer.results_pending() {
+            return self.read_writer_results();
+        }
+        #[cfg(test)]
+        {
+            self.check_reply_permits("read");
+            self.check_page_permits("receipt");
+        }
+        Ok(())
+    }
+
+    fn read_writer_results(&mut self) -> Result<(), Failure> {
         // Every answer that becomes a control input carries the permit its
         // request reserved before it was accepted (`crate::writer::permits`):
         // its room is reserved, and the answers are read as they come,

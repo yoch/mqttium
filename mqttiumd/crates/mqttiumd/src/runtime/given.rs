@@ -19,40 +19,56 @@ type HeaderOf = (Version, Qos, bool, Option<SubscriptionIds>);
 #[derive(Default)]
 struct Headers {
     of: Option<*const LiveContent>,
-    made: Vec<(HeaderOf, Option<codec::EncodedSegments>)>,
+    made: Vec<(HeaderOf, Option<Header>)>,
+}
+
+/// The bytes before the payload, and where the expiry is among them.
+type Header = (net::FrameBytes, Option<usize>);
+
+/// The header of `place`, if the packet can be written.
+fn encode(place: &LivePlace, version: Version, retain: bool) -> Option<Header> {
+    let message = place.content.message();
+    let encoded = codec::encode_live_segments(
+        version,
+        place.qos,
+        &message.topic,
+        &message.payload,
+        retain,
+        message.expiry.map(|expiry| expiry.interval),
+        (message.properties)
+            .of_copy(place.connection.session, place.group)
+            .as_deref(),
+    );
+    let encoded = encoded.ok()?;
+    Some((encoded.header, encoded.expiry_value_offset))
+}
+
+/// The version of the client of `peer`, and whether `place` tells it RETAIN.
+fn told(place: &LivePlace, peer: &Peer) -> (Version, bool) {
+    let copy = matches!(place.content.message().origin, LiveOrigin::Copy { .. });
+    let retain = place.retain && peer.is_told_retain(copy);
+    (peer.version.unwrap_or_default(), retain)
 }
 
 impl Headers {
     /// That of `place` for the client of `peer`, if the packet can be written.
-    fn of(&mut self, place: &LivePlace, peer: &Peer) -> Option<&codec::EncodedSegments> {
+    fn of(&mut self, place: &LivePlace, peer: &Peer) -> Option<Header> {
         if self.of.replace(Arc::as_ptr(&place.content)) != Some(Arc::as_ptr(&place.content)) {
             self.made.clear();
         }
-        let version = peer.version.unwrap_or_default();
-        let copy = matches!(place.content.message().origin, LiveOrigin::Copy { .. });
-        let retain = place.retain && peer.is_told_retain(copy);
-        let message = place.content.message();
-        let receiver = (place.connection.session, place.group);
-        let ids = message.properties.identifiers_of(receiver.0, receiver.1);
+        let (version, retain) = told(place, peer);
+        let properties = &place.content.message().properties;
+        let ids = properties.identifiers_of(place.connection.session, place.group);
         let key = (version, place.qos, retain, ids);
-        let at = self.made.iter().position(|(made, _)| *made == key);
-        let at = at.unwrap_or_else(|| {
-            if key.3.is_some() {
-                self.made.retain(|(made, _)| made.3.is_none());
-            }
-            let encoded = codec::encode_live_segments(
-                version,
-                place.qos,
-                &message.topic,
-                &message.payload,
-                retain,
-                message.expiry.map(|expiry| expiry.interval),
-                (message.properties.of_copy(receiver.0, receiver.1)).as_deref(),
-            );
-            self.made.push((key, encoded.ok()));
-            self.made.len() - 1
-        });
-        self.made[at].1.as_ref()
+        if let Some((_, header)) = self.made.iter().find(|(made, _)| *made == key) {
+            return header.clone();
+        }
+        if key.3.is_some() {
+            self.made.retain(|(made, _)| made.3.is_none());
+        }
+        let header = encode(place, version, retain);
+        self.made.push((key, header.clone()));
+        header
     }
 }
 
@@ -60,6 +76,8 @@ impl Sink<'_, '_> {
     /// Each connection takes its message, or its content comes back.
     pub(super) fn give_live(&mut self, effect: EffectId, places: Vec<LivePlace>) {
         let mut headers = Headers::default();
+        // The header of a single one is kept for nobody.
+        let alone = places.len() == 1;
         let report = if self.events.records("frame_written") {
             net::WriteReport::Complete
         } else {
@@ -72,8 +90,15 @@ impl Sink<'_, '_> {
             let generation = connection.generation;
             let peer = self.peers.get_mut(&generation);
             let peer = peer.filter(|peer| peer.closing().is_none());
-            let header = (peer.as_deref()).and_then(|peer| headers.of(&place, peer));
-            let (Some(peer), Some(header)) = (peer, header) else {
+            let header = (peer.as_deref()).and_then(|peer| {
+                if alone {
+                    let (version, retain) = told(&place, peer);
+                    encode(&place, version, retain)
+                } else {
+                    headers.of(&place, peer)
+                }
+            });
+            let (Some(peer), Some((bytes, value_offset))) = (peer, header) else {
                 self.live.add(LiveFrame::Shared(place.content).end());
                 continue;
             };
@@ -81,7 +106,7 @@ impl Sink<'_, '_> {
             let write_expiry = message.expiry.map(|expiry| {
                 Box::new(net::WriteExpiry {
                     expiry,
-                    value_offset: header.expiry_value_offset,
+                    value_offset,
                     started: false,
                 })
             });
@@ -90,7 +115,7 @@ impl Sink<'_, '_> {
             let sent = peer.io.try_send_outgoing(net::Write {
                 expiry: write_expiry,
                 correlation: Some((effect, connection)),
-                bytes: header.header.clone(),
+                bytes,
                 payload,
                 report,
                 live: Some(LiveFrame::Shared(place.content)),

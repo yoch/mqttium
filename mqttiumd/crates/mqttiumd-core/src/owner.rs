@@ -3153,22 +3153,18 @@ impl Owner {
             return WorkUnits::ZERO;
         }
         let Input::Recovery { facts, last } = input else {
+            let of_its_kind = match input {
+                Input::Packet {
+                    packet: InboundPacket::Publish { .. },
+                    ..
+                } => self.routing_work_bound(input),
+                Input::FrameResult { .. } | Input::ObservedPuback { .. } => 0,
+                _ => self.work_beside_messages(input),
+            };
             return WorkUnits::new(
                 1u64.saturating_add(self.pubsub.work_bound(input))
                     .saturating_add(self.session_work_bound(input))
-                    .saturating_add(self.routing_work_bound(input))
-                    .saturating_add(self.retained_work_bound(input))
-                    .saturating_add(self.receipts.work(input))
-                    .saturating_add(self.will_work_bound(input))
-                    .saturating_add(
-                        if self.receipts.enabled
-                            && matches!(input, Input::MaintainReceipts | Input::Continue { .. })
-                        {
-                            16
-                        } else {
-                            0
-                        },
-                    ),
+                    .saturating_add(of_its_kind),
             );
         };
         let routes = capacity_of(self.routes.capacity());
@@ -3195,6 +3191,17 @@ impl Owner {
             work = work.saturating_add(routes.saturating_mul(sessions).saturating_add(1));
         }
         WorkUnits::new(work)
+    }
+
+    /// What `input` costs for retained messages, receipts and Wills. Nothing for
+    /// a PUBLISH, a PUBACK or a frame that has left (`Self::cost`).
+    fn work_beside_messages(&self, input: &Input) -> u64 {
+        let receipts = self.receipts.enabled
+            && matches!(input, Input::MaintainReceipts | Input::Continue { .. });
+        self.retained_work_bound(input)
+            .saturating_add(self.receipts.work(input))
+            .saturating_add(self.will_work_bound(input))
+            .saturating_add(if receipts { 16 } else { 0 })
     }
 
     fn plan_change(&self, input: &Input, draft: &mut Draft) -> Result<Change, Stop> {
@@ -5513,8 +5520,12 @@ impl Owner {
         if let Some(step) = draft.qos0_queues.take() {
             self.apply_queues(*step);
         }
-        self.receipts.apply_issued(draft.receipt_issued)?;
-        self.receipts.consume(draft.receipt_consumed)?;
+        if let Some(issued) = draft.receipt_issued {
+            self.receipts.apply_issued(issued)?;
+        }
+        if let Some(operation) = draft.receipt_consumed {
+            self.receipts.consume(operation)?;
+        }
         if let Some(at) = draft.next_will {
             self.wills.comes_due(at, self.time());
         }

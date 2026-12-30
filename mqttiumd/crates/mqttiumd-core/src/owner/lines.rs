@@ -436,6 +436,13 @@ impl Owner {
         }
     }
 
+    /// Whether a receiver lost a message since `take_lines_lost`.
+    #[inline]
+    #[must_use]
+    pub fn has_lines_lost(&self) -> bool {
+        !self.lines.lost.is_empty()
+    }
+
     /// Moves out the receivers that lost a message since the last call.
     #[must_use]
     pub fn take_lines_lost(&mut self) -> BTreeMap<(SessionId, DeliveryDiscardReason), u64> {
@@ -759,12 +766,19 @@ impl Owner {
             let waits = self.plan_queue_wait(&source.client_id, (batch, lines), ahead, draft)?;
             Some(pubsub::Live::Behind(alloc::boxed::Box::new(waits)))
         } else {
-            if !lines.is_empty() {
-                bytes = message.bytes(lines.len());
-                self.plan_leave(message.clone(), lines, LeavesFrom::Publisher, draft)?;
-            }
             let count = connected.len();
-            self.plan_live(message, connected.into_iter(), count, draft)?
+            let rest = if lines.is_empty() {
+                Some(message)
+            } else {
+                bytes = message.bytes(lines.len());
+                let rest = (count > 0).then(|| message.clone());
+                self.plan_leave(message, lines, LeavesFrom::Publisher, draft)?;
+                rest
+            };
+            match rest {
+                Some(message) => self.plan_live(message, connected.into_iter(), count, draft)?,
+                None => None,
+            }
         };
         Ok(Change::Given(alloc::boxed::Box::new(Given {
             opening: Opening {

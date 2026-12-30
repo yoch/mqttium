@@ -178,20 +178,18 @@ impl State {
         self.enabled && self.pending.is_none() && self.next_collection().is_some()
     }
 
-    pub(super) fn apply_issued(&mut self, entry: Option<Entry>) -> Result<(), CoreFault> {
-        if let Some(entry) = entry {
-            if self.entries.len() >= RECEIPT_WINDOW {
-                return Err(CoreFault::ReservationOverrun);
-            }
-            if !entry.consumed {
-                self.unconsumed += 1;
-            }
-            self.opens += usize::from(entry.class == ReceiptClass::Open);
-            self.business += usize::from(entry.class == ReceiptClass::Business);
-            self.bytes[entry.class as usize] += entry.bytes as usize;
-            self.entries.push_back(entry);
-            self.count_consumed();
+    pub(super) fn apply_issued(&mut self, entry: Entry) -> Result<(), CoreFault> {
+        if self.entries.len() >= RECEIPT_WINDOW {
+            return Err(CoreFault::ReservationOverrun);
         }
+        if !entry.consumed {
+            self.unconsumed += 1;
+        }
+        self.opens += usize::from(entry.class == ReceiptClass::Open);
+        self.business += usize::from(entry.class == ReceiptClass::Business);
+        self.bytes[entry.class as usize] += entry.bytes as usize;
+        self.entries.push_back(entry);
+        self.count_consumed();
         Ok(())
     }
 
@@ -201,41 +199,39 @@ impl State {
         });
     }
 
-    pub(super) fn consume(&mut self, operation: Option<OperationId>) -> Result<(), CoreFault> {
+    pub(super) fn consume(&mut self, operation: OperationId) -> Result<(), CoreFault> {
         if !self.enabled {
             return Ok(());
         }
-        if let Some(operation) = operation {
-            let origin = ReceiptOrigin::of(operation);
-            let seq = operation.sequence();
-            // Sequences are issued strictly monotonically; probe direct offset
-            // first and fall back to binary search in O(log N).
-            let index = self
-                .entries
-                .front()
-                .and_then(|first| {
-                    let offset = seq.get().checked_sub(first.boundary.through.get())?;
-                    let idx = usize::try_from(offset).ok()?;
-                    let candidate = self.entries.get(idx)?;
-                    (candidate.boundary.through == seq && candidate.boundary.origin == origin)
-                        .then_some(idx)
-                })
-                .or_else(|| {
-                    let idx = self
-                        .entries
-                        .partition_point(|entry| entry.boundary.through < seq);
-                    let candidate = self.entries.get(idx)?;
-                    (candidate.boundary.through == seq && candidate.boundary.origin == origin)
-                        .then_some(idx)
-                })
-                .ok_or(CoreFault::ImpossibleInput)?;
-            let entry = &mut self.entries[index];
-            if !entry.consumed {
-                entry.consumed = true;
-                self.unconsumed = self.unconsumed.saturating_sub(1);
-            }
-            self.count_consumed();
+        let origin = ReceiptOrigin::of(operation);
+        let seq = operation.sequence();
+        // Sequences are issued strictly monotonically; probe direct offset
+        // first and fall back to binary search in O(log N).
+        let index = self
+            .entries
+            .front()
+            .and_then(|first| {
+                let offset = seq.get().checked_sub(first.boundary.through.get())?;
+                let idx = usize::try_from(offset).ok()?;
+                let candidate = self.entries.get(idx)?;
+                (candidate.boundary.through == seq && candidate.boundary.origin == origin)
+                    .then_some(idx)
+            })
+            .or_else(|| {
+                let idx = self
+                    .entries
+                    .partition_point(|entry| entry.boundary.through < seq);
+                let candidate = self.entries.get(idx)?;
+                (candidate.boundary.through == seq && candidate.boundary.origin == origin)
+                    .then_some(idx)
+            })
+            .ok_or(CoreFault::ImpossibleInput)?;
+        let entry = &mut self.entries[index];
+        if !entry.consumed {
+            entry.consumed = true;
+            self.unconsumed = self.unconsumed.saturating_sub(1);
         }
+        self.count_consumed();
         Ok(())
     }
 
@@ -570,7 +566,7 @@ mod test_support {
             ] {
                 while self.free(class) > 0 {
                     let sequence = first.through.get() + u64::try_from(self.entries.len()).unwrap();
-                    self.apply_issued(Some(Entry {
+                    self.apply_issued(Entry {
                         boundary: ReceiptClosure {
                             through: OperationSeq::new(sequence),
                             ..first
@@ -578,7 +574,7 @@ mod test_support {
                         consumed: self.entries.len() < consumed,
                         class,
                         bytes: 0,
-                    }))
+                    })
                     .unwrap();
                 }
             }
@@ -645,7 +641,7 @@ mod tests {
                 class,
                 ..entry(state, *next, true)
             };
-            state.apply_issued(Some(entry)).unwrap();
+            state.apply_issued(entry).unwrap();
         }
         state.entries.len() - before
     }
@@ -676,7 +672,7 @@ mod tests {
                     bytes: u32::try_from(bytes).unwrap(),
                     ..entry(state, next, true)
                 };
-                state.apply_issued(Some(entry)).unwrap();
+                state.apply_issued(entry).unwrap();
             };
             while state.will_available() {
                 issue(
@@ -760,7 +756,7 @@ mod tests {
         let mut state = state();
         for sequence in 1..=RECEIPT_WINDOW as u64 {
             state
-                .apply_issued(Some(entry(&state, sequence, sequence != 1)))
+                .apply_issued(entry(&state, sequence, sequence != 1))
                 .unwrap();
         }
         assert!(state.next_collection().is_none(), "closure_crossed_unknown");
@@ -772,7 +768,7 @@ mod tests {
             state.acknowledged.origin.owner,
             OperationSeq::new(1),
         );
-        state.consume(Some(first)).unwrap();
+        state.consume(first).unwrap();
         let collection = state.next_collection().unwrap();
         assert_eq!(
             collection.closure.through.get(),
@@ -801,9 +797,7 @@ mod tests {
     fn business_cannot_spend_the_continuation_window() {
         let mut state = state();
         for sequence in 1..=(RECEIPT_DATA_WINDOW - RECEIPT_OPEN_PART) as u64 {
-            state
-                .apply_issued(Some(entry(&state, sequence, false)))
-                .unwrap();
+            state.apply_issued(entry(&state, sequence, false)).unwrap();
         }
         assert!(state.check(ReceiptClass::Business).is_err());
         assert!(state.check(ReceiptClass::Control).is_ok());
@@ -821,9 +815,7 @@ mod tests {
         let mut state = state();
         for sequence in 1..=u64::from(MAX_COLLECTION_ROWS) {
             assert!(state.next_collection().is_none(), "{sequence}");
-            state
-                .apply_issued(Some(entry(&state, sequence, true)))
-                .unwrap();
+            state.apply_issued(entry(&state, sequence, true)).unwrap();
         }
         let closure = state.next_collection().unwrap().closure;
         assert_eq!(closure.through.get(), u64::from(MAX_COLLECTION_ROWS));
@@ -836,7 +828,7 @@ mod tests {
         let mut state = state();
         for sequence in 1..=u64::from(MAX_COLLECTION_ROWS) {
             let entry = entry(&state, sequence, sequence != 1);
-            state.apply_issued(Some(entry)).unwrap();
+            state.apply_issued(entry).unwrap();
         }
         assert!(!state.collects(), "the first command has no answer");
         let ReceiptOrigin {
@@ -845,7 +837,7 @@ mod tests {
             owner,
         } = state.acknowledged.origin;
         let first = OperationId::new(incarnation, epoch, owner, OperationSeq::new(1));
-        state.consume(Some(first)).unwrap();
+        state.consume(first).unwrap();
         assert!(state.collects());
         let effect = EffectId {
             epoch,
@@ -874,7 +866,7 @@ mod tests {
                     class,
                     ..entry(&state, sequence, true)
                 };
-                state.apply_issued(Some(entry)).unwrap();
+                state.apply_issued(entry).unwrap();
             }
             assert!(state.next_collection().is_none());
             let parts = [
@@ -903,7 +895,7 @@ mod tests {
                     next += 1;
                     let consumed = pick.is_multiple_of(5);
                     let entry = entry(&state, next, consumed);
-                    state.apply_issued(Some(entry)).unwrap();
+                    state.apply_issued(entry).unwrap();
                 }
                 4..=7 if state.entries.len() > state.consumed => {
                     let among = (state.entries.len() - state.consumed).min(40);
@@ -912,7 +904,7 @@ mod tests {
                     let origin = state.acknowledged.origin;
                     let operation =
                         OperationId::new(origin.incarnation, origin.epoch, origin.owner, through);
-                    state.consume(Some(operation)).unwrap();
+                    state.consume(operation).unwrap();
                 }
                 8 => match asked.take() {
                     Some(closure) => {
@@ -934,9 +926,7 @@ mod tests {
         let mut state = state();
         assert!(state.next_collection().is_none());
         for sequence in 1..RECEIPT_COLLECTION_TRIGGER as u64 {
-            state
-                .apply_issued(Some(entry(&state, sequence, true)))
-                .unwrap();
+            state.apply_issued(entry(&state, sequence, true)).unwrap();
         }
         assert!(state.next_collection().is_none());
         state.sweep = true;
@@ -956,7 +946,7 @@ mod tests {
         let mut state = state();
         for sequence in 1..=(RECEIPT_DATA_WINDOW - RECEIPT_OPEN_PART) as u64 {
             state
-                .apply_issued(Some(entry(&state, sequence, sequence == 1)))
+                .apply_issued(entry(&state, sequence, sequence == 1))
                 .unwrap();
         }
         let collection = state.next_collection().unwrap();
