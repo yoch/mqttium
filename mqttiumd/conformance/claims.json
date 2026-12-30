@@ -9740,7 +9740,17 @@
         "runtime": "will-qos-at-most-1"
       },
       "mutant_does": "A Will asked at QoS 2 is stored at QoS 1",
-      "excludes": "Excludes a broker that refuses an MQTT 5 CONNECT with the Will Flag 1 and Will QoS 0, 1 or 2, or that publishes that Will to a QoS 2 subscriber at another QoS than the one asked."
+      "excludes": "Excludes a broker that refuses an MQTT 5 CONNECT with the Will Flag 1 and Will QoS 0, 1 or 2, or that publishes that Will to a QoS 2 subscriber at another QoS than the one asked.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "b044a46d13db4a310de3324870b7aebe9e88183d7f8de65b51a9bf75dc981832",
+        "mutant": "92e604c13156051beaaab60c6012f7c2a985968f4b716a41b78b862ed378965c"
+      }
     },
     {
       "version": "3.1.1",
@@ -9758,7 +9768,17 @@
         "runtime": "legacy-will-qos-at-most-1"
       },
       "mutant_does": "A 3.1.1 Will asked at QoS 2 is stored at QoS 1",
-      "excludes": "Excludes a broker that refuses an MQTT 3.1.1 CONNECT with the Will Flag 1 and Will QoS 0, 1 or 2, or that publishes that Will to a QoS 2 subscriber at another QoS than the one asked."
+      "excludes": "Excludes a broker that refuses an MQTT 3.1.1 CONNECT with the Will Flag 1 and Will QoS 0, 1 or 2, or that publishes that Will to a QoS 2 subscriber at another QoS than the one asked.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "e61abc487efcd048006755f835d80ef64f2c362ce41c09af3fd5503d1e142506",
+        "mutant": "1048002b7d529d7a3eb2f2bfb3765e549059be0bff542c3bc8aae3bb7bd36ea3"
+      }
     },
     {
       "version": "3.1.1",
@@ -9776,7 +9796,17 @@
         "runtime": "legacy-will-qos-3-accepted"
       },
       "mutant_does": "A 3.1.1 CONNECT with the Will Flag 1 and Will QoS 3 is read as Will QoS 2",
-      "excludes": "Excludes a broker that accepts an MQTT 3.1.1 CONNECT with the Will Flag 1 and Will QoS 3, with Will Retain 0 or 1, or that answers it by any packet, where the same CONNECT at Will QoS 2 is accepted."
+      "excludes": "Excludes a broker that accepts an MQTT 3.1.1 CONNECT with the Will Flag 1 and Will QoS 3, with Will Retain 0 or 1, or that answers it by any packet, where the same CONNECT at Will QoS 2 is accepted.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "1b04908fad92ae911f265b62613de1dc4215314df3873647b8ab64a3e9d3a749",
+        "mutant": "2299f06d572b1b3e7dbcd2294acdedc506a52487b700a49a5812ee2b4f5839cc"
+      }
     },
     {
       "version": "3.1.1",
@@ -9794,7 +9824,17 @@
         "runtime": "legacy-will-dropped-at-connect"
       },
       "mutant_does": "The Will of a 3.1.1 CONNECT with the Will Flag 1 is not stored",
-      "excludes": "Excludes a broker that accepts an MQTT 3.1.1 CONNECT with the Will Flag 1, at CleanSession 1 or 0, without its Will in the store while the connection is open, or that publishes at the close of one connection the Will of another."
+      "excludes": "Excludes a broker that accepts an MQTT 3.1.1 CONNECT with the Will Flag 1, at CleanSession 1 or 0, without its Will in the store while the connection is open, or that publishes at the close of one connection the Will of another.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "674d1ad3014b8374ec00b126b31bef5b2ceffc25f177f5f595b3f357b8252767",
+        "mutant": "d8d9473c6179515666462e01a9066b87b74701512d831cef59a2e36efb208b31"
+      }
     },
     {
       "version": "3.1.1",
@@ -9812,7 +9852,17 @@
         "runtime": "legacy-will-not-published-on-close"
       },
       "mutant_does": "A 3.1.1 connection closed without a DISCONNECT from its client does not publish its Will",
-      "excludes": "Excludes a broker that publishes the Will of an open MQTT 3.1.1 connection, or that does not publish it once the connection is closed without a DISCONNECT, by the client or by the broker for a protocol violation."
+      "excludes": "Excludes a broker that publishes the Will of an open MQTT 3.1.1 connection, or that does not publish it once the connection is closed without a DISCONNECT, by the client or by the broker for a protocol violation.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "62a629d86d945361ca5532ff4fb1b0c4484ce1ba10196f5bbb9979003e6763f2",
+        "mutant": "a16310c46d61f6f104cf6f599409cf7f230a058189dda771357d7ba2f90e2862"
+      }
     },
     {
       "version": "5.0",
@@ -9830,7 +9880,17 @@
         "runtime": "assigned-client-id-constant"
       },
       "mutant_does": "Every empty ClientID is assigned the same identifier",
-      "excludes": "Excludes a broker that accepts the empty ClientIDs of four clients connected together, at Clean Start 1 and 0, and gives two of them the same identifier, gives one none, or ends the connection of one for another."
+      "excludes": "Excludes a broker that accepts the empty ClientIDs of four clients connected together, at Clean Start 1 and 0, and gives two of them the same identifier, gives one none, or ends the connection of one for another.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "f35fa271ff2cfc77814473c5f572709bd7ae44125ac393882502802b5c5e4e6a",
+        "mutant": "182c423ba8c596fb896c219a0050b6136e86dfaef2a7f71909b295c69db2c225"
+      }
     },
     {
       "version": "5.0",
@@ -9848,7 +9908,17 @@
         "runtime": "assigned-client-id-other"
       },
       "mutant_does": "The CONNACK names another identifier than the one the session is opened under",
-      "excludes": "Excludes a broker whose CONNACK to an empty ClientID, at Clean Start 1 or 0, names no identifier, or one under which a later CONNECT does not find the session, its subscription and the message that came meanwhile."
+      "excludes": "Excludes a broker whose CONNACK to an empty ClientID, at Clean Start 1 or 0, names no identifier, or one under which a later CONNECT does not find the session, its subscription and the message that came meanwhile.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "9d0f5c2f4d3ad1329765962d9d8ac20b1c89800206af97bbac416266134952ca",
+        "mutant": "21549f89f6d5c76782999383b7ca33a45bda2dbdbb43470a6e09fc8574763f69"
+      }
     },
     {
       "version": "5.0",
@@ -9866,7 +9936,17 @@
         "runtime": "assigned-client-id-unannounced"
       },
       "mutant_does": "The CONNACK of an empty ClientID has no Assigned Client Identifier",
-      "excludes": "Excludes a broker that accepts an empty ClientID, at Clean Start 1 or 0, by a CONNACK without an Assigned Client Identifier or with an empty one."
+      "excludes": "Excludes a broker that accepts an empty ClientID, at Clean Start 1 or 0, by a CONNACK without an Assigned Client Identifier or with an empty one.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "be64e47ad59cac81a3ca1c2c1c2504f4732953a8e26d2a0b1d279433ca5d2dc2",
+        "mutant": "439b108ddb9031949f81995703547f086d801163ade09056a867f8573ffea1de"
+      }
     },
     {
       "version": "5.0",
@@ -9884,7 +9964,17 @@
         "runtime": "assigned-client-id-held"
       },
       "mutant_does": "The identifier drawn is assigned although another session has it",
-      "excludes": "Excludes a broker that assigns to an empty ClientID an identifier it drew which a stored session without a connection, or a CONNECT whose session is being opened, already has."
+      "excludes": "Excludes a broker that assigns to an empty ClientID an identifier it drew which a stored session without a connection, or a CONNECT whose session is being opened, already has.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "d6ac041fdc929e4398c61bf956f1842c047ba38ada3c1b7b7cb0d124822fade8",
+        "mutant": "af2235ae3da177e11c41fe9eaaa18e45659e5869f2a974d13287e8bd294a2d57"
+      }
     },
     {
       "version": "5.0",
@@ -9902,7 +9992,17 @@
         "runtime": "retained-not-stored"
       },
       "mutant_does": "A PUBLISH with RETAIN 1 is read with RETAIN 0: nothing is stored",
-      "excludes": "Excludes a broker that, after a PUBLISH with RETAIN 1 at QoS 0, 1 or 2 on a topic without a retained message, does not send it, with RETAIN 1 and once, to a client that subscribes later."
+      "excludes": "Excludes a broker that, after a PUBLISH with RETAIN 1 at QoS 0, 1 or 2 on a topic without a retained message, does not send it, with RETAIN 1 and once, to a client that subscribes later.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "93b0717bfcc2ea4eefd13346e400ed241177c7db95dca06044d2b5bcf654592f",
+        "mutant": "d3c967b71ddefab38dd97bbfa2fa617785512621be392b6b4dd24344c0a3cf27"
+      }
     },
     {
       "version": "5.0",
@@ -9920,7 +10020,17 @@
         "runtime": "retained-not-replaced"
       },
       "mutant_does": "A PUBLISH with RETAIN 1 on a topic that has a retained message is read with RETAIN 0: the first one stays",
-      "excludes": "Excludes a broker that, after a second PUBLISH with RETAIN 1 at QoS 0, 1 or 2 on the same topic, sends to a client that subscribes later the first message, both, or none."
+      "excludes": "Excludes a broker that, after a second PUBLISH with RETAIN 1 at QoS 0, 1 or 2 on the same topic, sends to a client that subscribes later the first message, both, or none.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "5d4aa7e07fcb33d808a57075c256db13e91697df6c5eac6451447011d68faaaf",
+        "mutant": "1ff190bd1967baddb87510ec7729def9d999d8f6769596ef1a6743545d668961"
+      }
     },
     {
       "version": "3.1.1",
@@ -9938,7 +10048,17 @@
         "runtime": "legacy-assigned-client-id-constant"
       },
       "mutant_does": "Every empty 3.1.1 ClientId is assigned the same identifier",
-      "excludes": "Excludes a broker that accepts the empty ClientIds of three MQTT 3.1.1 clients connected together and gives two of them the same identifier, so that one ends the connection of another, or gives one none."
+      "excludes": "Excludes a broker that accepts the empty ClientIds of three MQTT 3.1.1 clients connected together and gives two of them the same identifier, so that one ends the connection of another, or gives one none.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "074b436a39237856567294b1f635d57e152142a5ed1e8c37c18166cbaf77d42f",
+        "mutant": "ee74f4dce881d557a8b25f5bb86c2965ab4e0921ad999e4e17aa21f5c3c8e43e"
+      }
     },
     {
       "version": "3.1.1",
@@ -9956,7 +10076,17 @@
         "runtime": "legacy-assigned-client-id-other"
       },
       "mutant_does": "The session of an empty 3.1.1 ClientId is opened under another identifier than the one assigned",
-      "excludes": "Excludes a broker that does not serve an MQTT 3.1.1 client with an empty ClientId as the client of the identifier assigned to it: a client that gives that identifier would not end its connection, or would end that of another."
+      "excludes": "Excludes a broker that does not serve an MQTT 3.1.1 client with an empty ClientId as the client of the identifier assigned to it: a client that gives that identifier would not end its connection, or would end that of another.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "abe9281ed1b3bd93f494403ec7e6d190b360d236e9f652ea3b11cb84e4e9197b",
+        "mutant": "fe75101d60be50f8ba0885bd36c609e4aa06ea0fe41f71b0f53071fce9549428"
+      }
     },
     {
       "version": "3.1.1",
@@ -9974,7 +10104,17 @@
         "runtime": "legacy-capacity-kept-open"
       },
       "mutant_does": "A 3.1.1 connection whose PUBLISH the store has no room for is left open, without an answer",
-      "excludes": "Excludes a broker that, when its store has no room for an MQTT 3.1.1 PUBLISH at QoS 1 or 2, which it takes once messages were delivered, leaves the connection of that PUBLISH open or answers on it."
+      "excludes": "Excludes a broker that, when its store has no room for an MQTT 3.1.1 PUBLISH at QoS 1 or 2, which it takes once messages were delivered, leaves the connection of that PUBLISH open or answers on it.",
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, the last statements of the first version"
+      },
+      "reviewed": {
+        "by": "independent review, the last statements of the first version",
+        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "witness": "77cd46d78bc9749bd6629ae0b84b92057f0fb78d92b0530a44b67a752994f4d8",
+        "mutant": "735c949146ac2a4afdff33d62d0abe6c6192030e6d7eb5a631e98b670f0cdbf6"
+      }
     }
   ]
 }
