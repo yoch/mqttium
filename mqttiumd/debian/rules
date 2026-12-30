@@ -31,6 +31,7 @@ override_dh_compress:
 	dh_compress -X.md
 
 # An installation starts nothing: the port may be another broker's. An upgrade
-# starts again a broker that was running.
+# starts again a broker that was running, and that one only. With --no-start the
+# removal does not stop it: mqttiumd.prerm does.
 override_dh_installsystemd:
-	dh_installsystemd --no-enable --no-start
+	dh_installsystemd --no-enable --no-start --restart-after-upgrade
