@@ -36,9 +36,9 @@ at QoS 0, 1 or 2 to persistent exact and hierarchical subscriptions. Sessions an
 are durable. A connected session receives QoS 0 publications by a bounded volatile path;
 QoS 1/2 admissions atomically create durable recipient obligations for the
 sessions that outlive their connection; the others have their messages in
-memory (`mqttiumd_clean_session_messages_limit`). This is
-an experimental subset, not complete MQTT conformance or reception of all
-P1/P2 behavior; the [migration guide](migration-from-mosquitto.md) lists what differs from Mosquitto.
+memory (`mqttiumd_clean_session_messages_limit`). The
+[register](../conformance/SUMMARY.md) says which statements of MQTT are shown, and how;
+the [migration guide](migration-from-mosquitto.md) lists what differs from Mosquitto.
 
 Effective delivery QoS is the minimum of the published and granted QoS:
 
@@ -2492,9 +2492,9 @@ See [0030](decisions/0030-finite-session-expiry.md) and
 
 ## Durable retained values (record 0032)
 
-The normal preview stores up to 100,000 exact retained topics by default
+The broker stores up to 100,000 retained topics by default
 (`mqttiumd_max_retained_messages`), which may take four ninths of
-`mqttiumd_stored_messages_limit` (32 topics and 1 MiB in the frozen profile).
+`mqttiumd_stored_messages_limit`.
 Each topic owns one reference independently of subscribers
 and producer session lifetime. It records the original producer ClientID for
 No Local. The durable payload and reference quotas also apply; old
@@ -2534,7 +2534,7 @@ observe the value at a client that subscribes afterwards, or after a restart.
 Unknown commands keep their exact operation and recipe; historical lookup
 precedes execution and collection preserves non-execution frontiers.
 
-A subscription update considers up to 8 ordered filter occurrences. RH0 always requests replay; RH1 only when that literal
+The filters of a SUBSCRIBE are taken in their order. RH0 always requests replay; RH1 only when that literal
 filter is absent at that step; RH2 never. Repeated filters are evaluated in order,
 including intermediate effects. The final route keeps the last options. Each
 eligible occurrence gives each matching topic once: overlapping requested
@@ -2580,24 +2580,14 @@ of the `durable` and `log` storage modes names the messages that it served and
 where it stopped: recovery serves the same values and does not consult the
 policy.
 
-Schema8 adds the retained map, replay version and frozen delivery RETAIN flag.
-Historical SQLite schemas are refused before modification; no migration/reset
-is provided. New canonical tags10/11/12 preserve tags1–9 byte meanings. Readers
-validate bounded inventory, producer fields, QoS, causes, flags and version
-relationships; physical quick_check alone is insufficient.
-
-Enhanced Authentication and shared
-subscriptions remain outside the profile.
-
 ## Message Expiry (record 0033)
 
-Property0x02 is accepted only for PUBLISH, once, as four-byte seconds. Absence
-is unlimited, zero expires at reception and every positive value including
-0xffffffff is finite. Other unsupported properties retain their refusals.
+A PUBLISH or a Will may carry a Message Expiry Interval, once, in seconds. Without
+one the message never expires; zero expires at reception, and every other value is
+finite, 0xffffffff included.
 The interval and the instant of reception, in the broker's time, are frozen at
 TCP frame completion before the reader channel, pending CONNECT or core input
 deferral and copied unchanged through retained replay and old owed versions.
-Tags13..16 preserve all historical tags1..12. Current SQLite schema 28/29 refuses older formats before modification.
 
 A stored message is fresh or has expired, whatever stopped in between: the time
 that the broker is stopped counts, as [the broker's
@@ -2613,7 +2603,7 @@ Temporary socket-queue pressure retains a durable QoS1 PUBLISH effect for
 retry with its original identity and lifetime. The provisional ACK binding is
 removed until actual acceptance. The socket has 256 output slots and the write timeout (`mqttiumd_write_timeout`); disconnection and a write past it still close the transport.
 The exact pre-attempt reading is the local decision boundary; physical departure
-and arbitrary host scheduling are not timestamped or bounded by this preview.
+and arbitrary host scheduling are not timestamped or bounded.
 The lifetime bounds the start of an exchange, not its end. A PUBLISH that may
 have left before its connection ended, or before the broker stopped, is sent
 again to the client that comes back, with its Packet Identifier, and reports
@@ -2630,15 +2620,10 @@ has 265 frame registrations (its 256 output places and nine more); each
 reserves one runtime input for the end of its frame, plus the effect box.
 Correlated lifecycle/receipt controls retain independent lanes.
 
-Message Expiry does not implement
-dynamic authentication or schema migration.
-
 
 ## Durable Will (record 0034)
 
 A CONNECT Will is accepted at QoS 0, 1 or 2 and published at its QoS, with either RETAIN value.
-The broker binds
-localhost by default. The authenticated listener has a separate configuration and storage profile.
 
 OpenWillAt installs the exact attachment's immutable Will before known Open
 allows CONNACK. Normal DISCONNECT0 cancels it durably; DISCONNECT4 and every other reason
@@ -2699,13 +2684,7 @@ asks the store for it once, then again when that Will has gone.
 Between a Will and what other clients publish on its topic, their Wills included,
 no order is promised when the store refused or lost the Will: it is published
 again, after them, and a retained one stays the value of the topic.
-No historical intention row remains after cancellation or admission.
-
-The original Will uses kind 8 actions 5/6 and kind 17 for the admission. The
-standalone finite model and Will system tests are separate from the historically
-qualified K1/K2b/K3 fixture campaigns. Hex-encoded maximum-capacity Will snapshots
-may exceed the independent document reader's16MiB evidence budget: that reader
-refuses them; product bounded raw readers retain their32MiB limit.
+Nothing of a Will remains after it is cancelled or published.
 
 The message of a Will is published with the Payload Format Indicator, Content
 Type, Response Topic, Correlation Data and User Properties of its CONNECT, whose
@@ -2713,8 +2692,7 @@ bytes count with those of its payload. Its Message Expiry Interval begins when i
 is published. Cancellation survives a crash only after its
 transaction commits; a parsed normal DISCONNECT followed by an earlier crash
 cannot leave recoverable proof of an uncommitted cancellation. Server shutdown
-or failure may defer Wills until restart. This is not a guarantee of notification
-before a server SIGKILL, power-loss certification, or complete MQTT compliance.
+or failure may defer Wills until restart.
 
 ## Retained presence (record 0037)
 
@@ -2724,9 +2702,8 @@ QoS and RAP rules as other retained publications. Fresh SUBSCRIBE replay uses
 the saved producer ClientID for No Local even after the source session ends.
 Already owed deliveries preserve their original payloads and QoS.
 
-Kind 8 action 7 installs the retained intent. Kind 18 admits it and appends a
-live RAP bitmap. Older canonical encodings are unchanged. The retained reference,
-live obligations, intent consumption and receipt have one commit boundary.
+The retained value, the messages owed, the end of the Will and its receipt are one
+commit.
 Same-ClientID CONNECT waits on the durable Will barrier, so that nothing the
 client publishes once back comes before its Will. Messages that fill the store
 do not make it wait, the Will having its place; three causes may, until its
@@ -2735,6 +2712,5 @@ or more bytes than the value it replaces), a Will for more receivers than
 `mqttiumd_max_receivers`, and a Will whose answer was lost, for the ten seconds
 until its receipt is asked for. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
-Existing and unrelated connections keep progressing. SQLite schemas 28 and
-29 refuse older formats before modification. The [decision](decisions/0037-retained-will.md)
+The other connections keep progressing. The [decision](decisions/0037-retained-will.md)
 describes the ordering and the bounded deferral.
