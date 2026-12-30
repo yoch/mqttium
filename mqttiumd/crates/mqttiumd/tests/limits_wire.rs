@@ -48,8 +48,9 @@ const TARGETS: usize = 1_024;
 /// A limit that is a setting is reached as well when it is low.
 const FEW: usize = 128;
 const OUTPUT_SLOTS: usize = 256;
+/// `mqttiumd_tls_max_handshakes` and `mqttiumd_tls_handshake_timeout` where a
+/// test reaches them.
 const TLS_HANDSHAKES: usize = 64;
-/// `mqttiumd_tls_handshake_timeout`, the default.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTIONS: usize = 4_096;
 
@@ -3938,7 +3939,7 @@ fn the_rules_of_a_client_apply_to_every_filter_of_a_long_request() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The TLS handshake limit (64 connections authenticating at once): with
+/// The TLS handshake limit, 64 connections authenticating at once here: with
 /// 63 clients that sent their ClientHello and nothing more, a 64th
 /// completes its handshake and is served; with 64 such clients, the next one
 /// is accepted at once and waits for a place, while the established
@@ -3956,9 +3957,13 @@ fn the_tls_handshake_limit() {
     std::fs::create_dir_all(&dir).unwrap();
     let ids: Vec<String> = (0..4).map(|i| format!("t{i:04}")).collect();
     let pki = tls::pki(&dir, &ids);
-    let args = tls::args(&pki);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let broker = Broker::start(&args);
+    let broker = tls::broker(
+        &pki,
+        &format!(
+            "mqttiumd_tls_max_handshakes {TLS_HANDSHAKES}\nmqttiumd_tls_handshake_timeout {}\n",
+            HANDSHAKE_TIMEOUT.as_secs()
+        ),
+    );
     let addr = broker.addr;
     let mut control = tls::TlsClient::open(addr, &pki).expect("handshake");
     assert_eq!(control.connect("t0000"), 0);

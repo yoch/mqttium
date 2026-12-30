@@ -1066,8 +1066,8 @@ impl PeerCold {
 struct Peer {
     io: net::Connection,
     /// The instant from which its CONNECT is waited for, in nanoseconds since
-    /// `Runtime::started`: the acceptance, or the beginning of its TLS
-    /// handshake, `u64::MAX` until that is over (`Runtime::authenticated`).
+    /// `Runtime::started`: the acceptance, or the end of its TLS handshake,
+    /// `u64::MAX` until then (`Runtime::authenticated`).
     created_ns: u64,
     /// The instant the coordinator took its CONNECT, never before
     /// `created_ns`, in nanoseconds since `Runtime::started`; `u64::MAX`
@@ -5577,22 +5577,22 @@ impl Runtime<'_> {
         }
     }
 
-    /// The handshake of `generation`, begun at `since`, is over. The CONNECT
-    /// timeout counts from there too: the wait for a place is the broker's.
+    /// The handshake of `generation` ended at `at`, after `elapsed`. The time
+    /// of its CONNECT starts there: that of the handshake was its own.
     fn authenticated(
         &mut self,
         generation: ConnectionGeneration,
-        since: Instant,
+        at: Instant,
         elapsed: Duration,
     ) -> Result<(), Failure> {
-        let since = self.elapsed_ns(since);
+        let at = self.elapsed_ns(at);
         if let Some(peer) = self.peers.get_mut(&generation) {
             if peer.is_arriving()
                 && let Some(on) = self.listeners.get_mut(peer.listener.index())
             {
                 on.arriving -= 1;
             }
-            peer.created_ns = since;
+            peer.created_ns = at;
             self.peer_deadlines
                 .arm(generation, peer, self.started, self.progress_at);
         }
@@ -5628,6 +5628,7 @@ impl Runtime<'_> {
             places: Arc::clone(&on.places),
             websocket: on.websocket.clone(),
             handshake_timeout: self.limits.settings.bounds.tls_handshake,
+            late_after: self.limits.settings.bounds.late_after(),
             limits: self.transport_limits(),
             clock: self.clock.clone(),
             #[cfg(feature = "test-hooks")]
@@ -14655,9 +14656,9 @@ impl Runtime<'_> {
                                 }
                                 total_drained += 1;
                                 match incoming {
-                                    net::Incoming::Authenticated { since, elapsed } => {
+                                    net::Incoming::Authenticated { at, elapsed } => {
                                         non_ack_drained += 1;
-                                        self.authenticated(generation, since, elapsed)?;
+                                        self.authenticated(generation, at, elapsed)?;
                                     }
                                     net::Incoming::Packet {
                                         first,
@@ -14907,8 +14908,8 @@ impl Runtime<'_> {
                                 self.progress = self.progress.wrapping_add(1);
                             }
                             match incoming {
-                                Ok(net::Incoming::Authenticated { since, elapsed }) => {
-                                    self.authenticated(generation, since, elapsed)?;
+                                Ok(net::Incoming::Authenticated { at, elapsed }) => {
+                                    self.authenticated(generation, at, elapsed)?;
                                 }
                                 Ok(net::Incoming::Packet {
                                     first,

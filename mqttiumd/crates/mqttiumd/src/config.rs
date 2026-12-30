@@ -3470,9 +3470,6 @@ fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
     let connections = resolve_connections(&mut acc, any_tls, &listeners);
     let auth = resolve_auth(&mut acc, &listeners);
     resolve_warnings(&mut acc, &listeners);
-    if let Some(refusal) = acc.settings.bounds.tls_handshake_refusal(any_tls) {
-        acc.errors.push(refusal);
-    }
     if let Some(refusal) = acc.settings.events_queue_refusal() {
         acc.errors.push(refusal);
     }
@@ -5821,36 +5818,18 @@ log_dest file ./events.jsonl
 
     /// The two time bounds `mqttiumd_tls_handshake_timeout` and
     /// `mqttiumd_connect_timeout`, in seconds, as a file writes them.
-    fn handshake_and_connect(handshake: u64, connect: u64) -> String {
-        format!("mqttiumd_tls_handshake_timeout {handshake}\nmqttiumd_connect_timeout {connect}\n")
-    }
-
-    /// A TLS handshake timeout not shorter than the CONNECT timeout refuses
-    /// the configuration when a TLS listener exists, naming both settings
-    /// and their values: the CONNECT deadline counts from the start of the
-    /// handshake. Without a TLS listener, or shorter, it is accepted.
+    /// The handshake and the CONNECT each have their own time: any of the one
+    /// goes with any of the other.
     #[test]
-    fn a_tls_handshake_timeout_not_shorter_than_the_connect_timeout_is_refused_with_tls() {
-        let tls = "listener 8883\ncertfile s.pem\nkeyfile k.pem\nallow_anonymous true\n";
-        let plain = "listener 1883\nallow_anonymous true\n";
-        for (handshake, connect) in [(3, 3), (5, 3), (30, 1)] {
-            let report = refused(
-                "handshake-relation",
-                &format!("{}{tls}", handshake_and_connect(handshake, connect)),
-            );
-            let message = format!(
-                "mqttiumd_tls_handshake_timeout {handshake} s must be shorter than mqttiumd_connect_timeout {connect} s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake"
-            );
-            assert!(report.errors.contains(&message), "{:?}", report.errors);
+    fn a_tls_handshake_timeout_is_free_of_the_connect_timeout() {
+        for (handshake, connect) in [(1, 60), (3, 3), (30, 1)] {
             accepted(
-                "handshake-relation-plain",
-                &format!("{}{plain}", handshake_and_connect(handshake, connect)),
+                "handshake-and-connect",
+                &format!(
+                    "mqttiumd_tls_handshake_timeout {handshake}\nmqttiumd_connect_timeout {connect}\nlistener 8883\ncertfile s.pem\nkeyfile k.pem\nallow_anonymous true\n"
+                ),
             );
         }
-        accepted(
-            "handshake-relation-shorter",
-            &format!("{}{tls}", handshake_and_connect(2, 3)),
-        );
     }
 
     /// The start-up report does not warn of a short CONNECT timeout (a

@@ -201,9 +201,9 @@ const SEGMENTED_PAYLOAD_THRESHOLD: usize = 1_024;
 #[derive(Debug)]
 pub enum Incoming {
     Authenticated {
-        /// The instant the handshake began, from which the CONNECT is
-        /// waited for too.
-        since: Instant,
+        /// The instant the handshake ended: the CONNECT is waited for from
+        /// there.
+        at: Instant,
         elapsed: Duration,
     },
     Packet {
@@ -6961,7 +6961,7 @@ mod tests {
         let (effect, key) = correlation(1).unwrap();
         let mut stalled = Some(Box::new(StalledState {
             held: VecDeque::from([Incoming::Authenticated {
-                since: Instant::now(),
+                at: Instant::now(),
                 elapsed: Duration::ZERO,
             }]),
             ..StalledState::default()
@@ -7066,7 +7066,7 @@ mod tests {
         let core = &connection.core;
         let mut initial: Vec<_> = (0..INPUT_SLOTS)
             .map(|_| Incoming::Authenticated {
-                since: Instant::now(),
+                at: Instant::now(),
                 elapsed: Duration::ZERO,
             })
             .collect();

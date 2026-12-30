@@ -41,6 +41,7 @@ pub(in crate::net) fn listener(pki: &Pki, places: &Arc<Places>, timeout: Duratio
         places: Arc::clone(places),
         websocket: None,
         handshake_timeout: timeout,
+        late_after: timeout / 8,
         limits: super::super::TransportLimits::DEFAULT,
         clock: shared_clock(),
         #[cfg(feature = "test-hooks")]
@@ -267,7 +268,7 @@ fn a_record_that_came_in_time_is_heard_by_a_late_thread() {
             let (core, _connection) = open_on(&pool, server, wake.clone(), None, true).unwrap();
             let mut arrival = Arrival::new(core, listener(&pki, &places, time), Plain);
             if late {
-                arrival.accepted -= time / LATE_PART;
+                arrival.accepted -= time / 8;
             }
             assert!(matches!(arrival.wait(scratch), Ok(Some(_))));
             assert_eq!(places.late(), usize::from(late));
@@ -278,7 +279,7 @@ fn a_record_that_came_in_time_is_heard_by_a_late_thread() {
                 let look = arrival.core.first_bytes(&mut buffer);
                 look.is_ok_and(|bytes| bytes.len() == sent.len())
             });
-            arrival.accepted -= if late { time } else { time / LATE_PART };
+            arrival.accepted -= if late { time } else { time / 8 };
             let turn = arrival.wait(scratch);
             if sent.len() == hello.len() {
                 assert!(matches!(turn, Ok(None)), "its record was not seen");
