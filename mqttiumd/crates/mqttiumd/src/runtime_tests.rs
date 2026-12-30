@@ -361,6 +361,21 @@ fn with_runtime_at(
     hooks: Hooks,
     test: impl FnOnce(&mut Runtime<'_>, &Path),
 ) {
+    let test = Box::new(test);
+    run_runtime_at(directory, max_exchanges, max_sessions, writer, hooks, test);
+}
+
+type Case<'a> = Box<dyn FnOnce(&mut Runtime<'_>, &Path) + 'a>;
+
+/// `with_runtime_at`, compiled once for all the tests.
+fn run_runtime_at(
+    directory: &Path,
+    max_exchanges: u32,
+    max_sessions: u32,
+    writer: TestWriter,
+    hooks: Hooks,
+    test: Case<'_>,
+) {
     // A restart on `directory` reopens the journal and the store of the
     // runtime before it (`child_spawns`).
     crate::child_spawns::settle();
