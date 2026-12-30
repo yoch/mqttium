@@ -48,7 +48,7 @@ fn an_epoch_opens_whatever_number_of_sessions_a_file_allows() {
         let world =
             a_store_of_every_account(&|incarnation, limits| files.create(incarnation, limits));
         let limits = Limits {
-            max_sessions: 1 << 60,
+            max_sessions: 1 << (usize::BITS - 4),
             ..world.store.limits().expect("its limits")
         };
         let mut reference = world.store.snapshot().expect("healthy");
