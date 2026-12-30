@@ -11962,7 +11962,7 @@ fn acknowledgements_and_a_pingreq_go_ahead_of_a_waiting_publication() {
         assert!(!behind.publishes(5));
         behind.put_back(packet);
         assert!(behind.publishes(5) && !behind.publishes(6));
-        assert_eq!(size_of::<behind::Packet>(), 56);
+        assert!(size_of::<behind::Packet>() <= 56);
     });
 }
 

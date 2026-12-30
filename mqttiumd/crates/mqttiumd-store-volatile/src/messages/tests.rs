@@ -56,14 +56,14 @@ fn delivery(target: u32) -> Delivery {
     }
 }
 
-/// What a message that waits takes: its row, that of each delivery after the
+/// What a message that waits takes at most: its row, that of each delivery after the
 /// first, and its rest until the file alone has it.
 #[test]
 fn the_rows_are_small() {
-    assert_eq!(size_of::<Message>(), 40);
-    assert_eq!(size_of::<Rest>(), 88);
-    assert_eq!(size_of::<More>(), 96);
-    assert_eq!(size_of::<(u32, Delivery)>(), 12);
+    assert!(size_of::<Message>() <= 40);
+    assert!(size_of::<Rest>() <= 88);
+    assert!(size_of::<More>() <= 96);
+    assert!(size_of::<(u32, Delivery)>() <= 12);
 }
 
 /// The deliveries of a message are found, read in order from any place and

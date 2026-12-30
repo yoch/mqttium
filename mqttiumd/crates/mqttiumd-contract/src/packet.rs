@@ -512,6 +512,6 @@ mod tests {
         let empty = SharedBytes::tail_of(frame, 99, 0).expect("empty");
         assert!(empty.is_empty());
         // Either storage fits the size of one `Arc<[u8]>`.
-        assert_eq!(core::mem::size_of::<SharedBytes>(), 16);
+        assert_eq!(size_of::<SharedBytes>(), size_of::<Arc<[u8]>>());
     }
 }
