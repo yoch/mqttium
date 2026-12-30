@@ -5,7 +5,7 @@ associated with MQTTium. Its central contract: in Durable mode, a positive
 acknowledgement becomes eligible only after every responsibility it stands
 for is durably committed.
 
-**Status: an MQTT 3.1.1 and 5 broker, before its first release.** It starts
+**Status: an MQTT 3.1.1 and 5 broker, in its [first version](CHANGELOG.md).** It starts
 from an ordinary `mosquitto.conf`, on plain TCP, TLS and WebSocket, with QoS
 0, 1 and 2, retained messages, Message Expiry and Wills. The core is a pure
 state machine: the laboratory plays it against a deterministic store and

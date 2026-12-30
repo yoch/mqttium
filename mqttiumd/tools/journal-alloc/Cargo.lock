@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "mqttiumd"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ctrlc",
  "getrandom 0.3.4",
@@ -225,15 +225,15 @@ dependencies = [
 
 [[package]]
 name = "mqttiumd-checksum"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "mqttiumd-contract"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "mqttiumd-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "mqttiumd-contract",
 ]
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "mqttiumd-store-api"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "mqttiumd-checksum",
  "mqttiumd-contract",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "mqttiumd-store-sqlite"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "mqttiumd-contract",
  "mqttiumd-store-api",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "mqttiumd-store-volatile"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "mqttiumd-contract",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "mqttiumd-wire"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "mqttiumd-contract",
  "zeroize",

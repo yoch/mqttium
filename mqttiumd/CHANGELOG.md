@@ -1,6 +1,6 @@
 # Changes
 
-## 0.1.0 (not published yet)
+## 0.1.0
 
 The first version: an MQTT 5.0 and 3.1.1 broker for one machine, which starts from
 an ordinary `mosquitto.conf`.
