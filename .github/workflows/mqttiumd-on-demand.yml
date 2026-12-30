@@ -108,7 +108,7 @@ jobs:
         if: inputs.action == 'package'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes debhelper lintian mosquitto-clients
+          sudo apt-get install --yes build-essential debhelper lintian mosquitto-clients
           dpkg-buildpackage --build=binary --no-sign
           lintian --fail-on error ../mqttiumd_[0-9]*.deb
           sudo debian/test.sh ../mqttiumd_[0-9]*.deb
