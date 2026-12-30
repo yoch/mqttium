@@ -210,12 +210,6 @@ impl Closes {
         self.lane.forget_refusals();
     }
 
-    /// `Lane::clear`.
-    pub(super) fn clear(&mut self) {
-        self.lane.clear();
-        self.of.clear();
-    }
-
     /// `Lane::retain`. Tests.
     #[cfg(test)]
     pub(super) fn retain(&mut self, keep: impl FnMut(&Input) -> bool) {
@@ -1036,7 +1030,7 @@ mod tests {
         assert!(waited > 1_000, "inputs waited aside: {waited}");
     }
 
-    /// Whatever comes in, is refused, leaves or is dropped, the look-up of
+    /// Whatever comes in, is refused or leaves, the look-up of
     /// a connection's close answers what a scan of the lane does.
     #[test]
     fn the_lane_of_closes_holds_what_a_scan_finds() {
@@ -1060,7 +1054,7 @@ mod tests {
                         closes.refuse_back(input);
                     }
                 }
-                5 if state >> 40 & 15 == 0 => closes.clear(),
+                5 if state >> 40 & 15 == 0 => while closes.pop_front().is_some() {},
                 _ => {}
             }
             for n in 0..16 {

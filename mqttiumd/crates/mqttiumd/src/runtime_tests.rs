@@ -12278,6 +12278,8 @@ mod past_the_store;
 mod past_the_window;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
+#[path = "runtime_tests/peer_table.rs"]
+mod peer_table;
 #[path = "runtime_tests/per_pass.rs"]
 mod per_pass;
 #[path = "runtime_tests/ping_wakes.rs"]

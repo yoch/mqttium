@@ -1906,6 +1906,8 @@ struct PeerTable {
     entries: Vec<Option<(ConnectionGeneration, Peer)>>,
     free: Vec<u32>,
     index: SegmentedMap<ConnectionGeneration, u32>,
+    /// The row found last (`row_of`).
+    last: std::cell::Cell<usize>,
     len: usize,
 }
 
@@ -1947,6 +1949,7 @@ impl PeerTable {
             entries: Vec::new(),
             free: Vec::new(),
             index: SegmentedMap::with_limit(connections),
+            last: std::cell::Cell::new(0),
             len: 0,
         }
     }
@@ -1961,27 +1964,44 @@ impl PeerTable {
         self.len == 0
     }
 
+    /// The row of `key`: mostly the one found last, for what is done for a
+    /// connection looks it up many times in a row. A row says whose it is.
+    #[inline]
+    fn row_of(&self, key: &ConnectionGeneration) -> Option<usize> {
+        let last = self.last.get();
+        match self.entries.get(last) {
+            Some(Some((held, _))) if held == key => Some(last),
+            _ => self.look_up(key),
+        }
+    }
+
+    #[inline(never)]
+    fn look_up(&self, key: &ConnectionGeneration) -> Option<usize> {
+        let row = *self.index.get(key)? as usize;
+        self.last.set(row);
+        Some(row)
+    }
+
     #[inline]
     fn contains_key(&self, key: &ConnectionGeneration) -> bool {
-        self.index.contains_key(key)
+        self.row_of(key).is_some()
     }
 
     #[inline]
     fn get(&self, key: &ConnectionGeneration) -> Option<&Peer> {
-        let &slot = self.index.get(key)?;
-        self.entries[slot as usize].as_ref().map(|(_, p)| p)
+        self.entries[self.row_of(key)?].as_ref().map(|(_, p)| p)
     }
 
     #[inline]
     fn get_mut(&mut self, key: &ConnectionGeneration) -> Option<&mut Peer> {
-        let &slot = self.index.get(key)?;
-        self.entries[slot as usize].as_mut().map(|(_, p)| p)
+        let row = self.row_of(key)?;
+        self.entries[row].as_mut().map(|(_, p)| p)
     }
 
     /// The row of `key` in the table, for `heard_at_row`.
     #[inline]
     fn row(&self, key: &ConnectionGeneration) -> Option<u32> {
-        self.index.get(key).copied()
+        self.row_of(key).map(|row| row as u32)
     }
 
     /// What the transport of `key` has heard (`net::Connection::heard_mark`),
@@ -9615,9 +9635,6 @@ impl Runtime<'_> {
         }
         if self.terminal_inputs.is_empty() {
             self.terminal_inputs.clear();
-        }
-        if self.closing_inputs.is_empty() {
-            self.closing_inputs.clear();
         }
         if self.deferred_inputs.is_empty() {
             self.deferred_inputs.clear();
