@@ -1607,7 +1607,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "On the wire (`crates/mqttiumd/tests/assigned_client_id_wire.rs::the_connack_names_the_assigned_identifier`): the CONNACK of a client without a ClientID has the Assigned Client Identifier (0x12), Clean Start 1 and 0 (`assigned-id-in-connack`); runtime mutant `assigned-client-id-unannounced`. In the runtime, with the draws given by the test (`src/runtime_tests/assigned_client_id.rs`): an identifier that a stored session or a CONNECT under way has is not assigned, another is drawn (`assigned-id-of-no-session`), and after five that are all taken the CONNECT is refused with 0x88; runtime mutant `assigned-client-id-held`. A client whose Maximum Packet Size cannot hold that CONNACK is refused with 0x95 before anything is opened (`wire/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`)."
+        "note": "On the wire (`crates/mqttiumd/tests/assigned_client_id_wire.rs::the_connack_names_the_assigned_identifier`): the CONNACK of a client without a ClientID has the Assigned Client Identifier (0x12), Clean Start 1 and 0 (`assigned-id-in-connack`); runtime mutant `assigned-client-id-unannounced`. In the runtime, with the draws given by the test (`src/runtime_tests/assigned_client_id.rs`): an identifier that a stored session or a CONNECT under way has is not assigned, another is drawn (`assigned-id-of-no-session`), and after five that are all taken the CONNECT is refused with 0x88; runtime mutant `assigned-client-id-held`. A client whose Maximum Packet Size cannot hold that CONNACK is refused before anything is opened: with 0x95 if that refusal fits its maximum (40 bytes in `wire/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`), by a close without it below."
       },
       {
         "id": "MQTT-3.2.2-17",
@@ -4621,7 +4621,7 @@
             "test": "field_bounds_accept_the_boundary_and_refuse_one_byte_more"
           }
         ],
-        "note": "Partial (lot 13 slice 4): the codec accepts its configured Topic Name limit and refuses one byte more (cited). That limit is `mqttiumd_max_topic_bytes`, 1,024 by default and 65,535 at most; at 65,535, names and filters of that length are served on the wire (`tests/limits_wire.rs::the_longest_topics_are_served`). A longer string cannot be written: its length has two bytes. Over the limit, a PUBLISH is answered by DISCONNECT 0x90 and a filter is refused in the SUBACK with 0x97.",
+        "note": "Partial (lot 13 slice 4): the codec accepts its configured Topic Name limit and refuses one byte more (cited). That limit is `mqttiumd_max_topic_bytes`, 1,024 by default and 65,535 at most; at 65,535, filters of that length are served on the wire to an MQTT 5 client, which reads a message whose name is as long, sent at level 4 (`tests/limits_wire.rs::the_longest_topics_are_served`). A longer string cannot be written: its length has two bytes. Over the limit, a PUBLISH is answered by DISCONNECT 0x90 and a filter is refused in the SUBACK with 0x97.",
         "evidence_kind": "partial"
       },
       {
@@ -7754,7 +7754,7 @@
             "test": "field_bounds_accept_the_boundary_and_refuse_one_byte_more"
           }
         ],
-        "note": "Partial (lot 13 slice 4): as the MQTT 5.0 row; the level-5 codec fixture exercises the configured Topic Name limit. Not witnessed at level 4: names and filters of 65,535 bytes, which `mqttiumd_max_topic_bytes` allows (1,024 by default). Over the limit, a PUBLISH closes the connection and a filter is refused in the SUBACK with 0x80.",
+        "note": "Partial (lot 13 slice 4): as the MQTT 5.0 row; the level-5 codec fixture exercises the configured Topic Name limit. With `mqttiumd_max_topic_bytes` at 65,535 (1,024 by default), a PUBLISH whose name has that length is served on the wire (`tests/limits_wire.rs::the_longest_topics_are_served`). Not witnessed at level 4: a filter of that length. Over the limit, a PUBLISH closes the connection and a filter is refused in the SUBACK with 0x80.",
         "evidence_kind": "partial"
       },
       {

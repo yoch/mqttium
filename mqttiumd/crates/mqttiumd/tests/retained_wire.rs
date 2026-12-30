@@ -611,49 +611,54 @@ fn a_legacy_empty_retained_publish_removes_the_retained_message() {
     );
 }
 
+/// On `r/p` a subscriber reads what each of the two PUBLISH left. On `r/q`
+/// nobody subscribes before the second, so that no reading can have taken the
+/// first away.
 #[test]
 fn a_retained_publish_replaces_the_retained_message() {
     for qos in [0u8, 1, 2] {
         let broker = Broker::start();
         let mut publisher = connected(&broker, V5, b"replace-publisher");
-        let mut read = Vec::new();
-        for (packet_id, payload) in [(1u16, &b"first"[..]), (2, b"second")] {
+        let mut retain = |topic: &[u8], packet_id: u16, payload: &[u8]| {
             if qos == 0 {
                 let mut body = Vec::new();
-                bytes_field(b"r/p", &mut body);
+                bytes_field(topic, &mut body);
                 body.push(0);
                 body.extend_from_slice(payload);
                 publisher.send(&packet(0x31, &body));
                 // Its PUBACK comes once the PUBLISH before it was served.
                 publish(&mut publisher, V5, 10, b"r/other", 1, false, b"after");
             } else {
-                publish(&mut publisher, V5, packet_id, b"r/p", qos, true, payload);
+                publish(&mut publisher, V5, packet_id, topic, qos, true, payload);
             }
-            // What a new subscriber reads, up to a marker sent after its
-            // SUBACK: (RETAIN, payload).
-            read.push(
-                drained_after_subscribe(&broker, V5, b"r/p", 0x01)
-                    .into_iter()
-                    .map(|read| (read.first & 1, read.payload))
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let with = |retained: &[u8]| {
-            vec![
-                (1, retained.to_vec()),
-                (0, b"live".to_vec()),
-                (0, b"marker".to_vec()),
-            ]
         };
+        // What a new subscriber reads, up to a marker sent after its SUBACK:
+        // (RETAIN, topic, payload).
+        let read = |topic: &[u8]| -> Vec<_> {
+            drained_after_subscribe(&broker, V5, topic, 0x01)
+                .into_iter()
+                .map(|read| (read.first & 1, read.topic, read.payload))
+                .collect()
+        };
+        let with = |topic: &[u8], retained: &[u8]| {
+            [(1, retained), (0, &b"live"[..]), (0, b"marker")]
+                .map(|(flag, payload)| (flag, topic.to_vec(), payload.to_vec()))
+                .to_vec()
+        };
+        retain(b"r/p", 1, b"first");
+        let stored = read(b"r/p");
+        retain(b"r/p", 2, b"second");
+        let replaced = read(b"r/p");
+        retain(b"r/q", 3, b"first");
+        retain(b"r/q", 4, b"second");
+        let unread = read(b"r/q");
         assert!(
-            read[0] == with(b"first"),
-            "conformance-assert: retained-publish-stored (QoS {qos}: {:02x?})",
-            read[0]
+            stored == with(b"r/p", b"first"),
+            "conformance-assert: retained-publish-stored (QoS {qos}: {stored:02x?})"
         );
         assert!(
-            read[1] == with(b"second"),
-            "conformance-assert: retained-publish-replaced (QoS {qos}: {:02x?})",
-            read[1]
+            replaced == with(b"r/p", b"second") && unread == with(b"r/q", b"second"),
+            "conformance-assert: retained-publish-replaced (QoS {qos}: {replaced:02x?}; without a reading between the two {unread:02x?})"
         );
     }
 }

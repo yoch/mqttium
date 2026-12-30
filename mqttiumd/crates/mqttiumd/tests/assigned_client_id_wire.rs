@@ -15,7 +15,7 @@ mod support;
 
 use support::{Broker, bytes_field, packet, read_packet, read_varint};
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -98,6 +98,22 @@ fn served(client: &mut TcpStream) -> bool {
     matches!(read_packet(client), Ok((0xd0, _)))
 }
 
+/// Whether the broker ended the connection of `client`, which sends nothing.
+fn ended(client: &mut TcpStream) -> bool {
+    match read_packet(client) {
+        Ok(_) => false,
+        Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+    }
+}
+
+/// The topic and the payload of an MQTT 5 PUBLISH at QoS 1 without
+/// properties.
+fn message(body: &[u8]) -> (&[u8], &[u8]) {
+    let end = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+    assert_eq!(body[end + 2], 0, "conformance-guard: no-properties");
+    (&body[2..end], &body[end + 3..])
+}
+
 fn subscribe(client: &mut TcpStream, level: u8, filter: &[u8]) {
     let mut body = vec![0, 1];
     if level == V5 {
@@ -148,7 +164,8 @@ fn the_connack_names_the_assigned_identifier() {
 
 /// The session of a client without an identifier is that of the identifier
 /// its CONNACK names: a client that gives it finds the session, with its
-/// subscription and the message that came meanwhile.
+/// subscription and the message that came meanwhile. Each session has a topic
+/// and a payload of its own, so that one is not taken for the other.
 #[test]
 fn the_assigned_identifier_names_the_session() {
     let broker = start("session");
@@ -165,7 +182,7 @@ fn the_assigned_identifier_names_the_session() {
         let mut body = Vec::new();
         bytes_field(topic, &mut body);
         body.extend_from_slice(&[0, 1, 0]);
-        body.extend_from_slice(b"meanwhile");
+        body.extend_from_slice(&[b"meanwhile ", topic].concat());
         publisher.write_all(&packet(0x32, &body)).unwrap();
         let puback = read_packet(&mut publisher).expect("conformance-guard: puback");
         assert_eq!(puback.0, 0x40, "conformance-guard: puback");
@@ -175,8 +192,8 @@ fn the_assigned_identifier_names_the_session() {
             let message = (connack[0] == 1).then(|| read_packet(&mut client));
             (connack[0], message)
         });
-        let found = matches!(&again, Some((1, Some(Ok((first, body)))))
-            if first >> 4 == 3 && body.ends_with(b"meanwhile"));
+        let found = matches!(&again, Some((1, Some(Ok((0x32, body)))))
+            if message(body) == (topic, &[b"meanwhile ", topic].concat()[..]));
         assert!(
             found,
             "conformance-assert: assigned-id-names-the-session (Clean Start {clean}, {id:?}: {again:02x?})"
@@ -228,8 +245,8 @@ fn legacy_clients_without_an_identifier_get_one_each() {
 }
 
 /// Each of two MQTT 3.1.1 clients without an identifier is the client of the
-/// one assigned to it: a client that gives that identifier ends its connection
-/// (MQTT-3.1.4-2), and not that of the other.
+/// one assigned to it: for a client that gives that identifier the broker ends
+/// its connection (MQTT-3.1.4-2), which sends nothing, and not that of the other.
 #[test]
 fn a_legacy_assigned_identifier_names_its_client() {
     let broker = start("legacy-client");
@@ -240,11 +257,12 @@ fn a_legacy_assigned_identifier_names_its_client() {
         "conformance-guard: both-served"
     );
     let _first = connect(&broker, V311, ids[0].as_bytes(), true);
-    let after_first = clients.each_mut().map(served);
+    let first_ended = ended(&mut clients[0]);
+    let second_served = served(&mut clients[1]);
     let _second = connect(&broker, V311, ids[1].as_bytes(), true);
-    let after_second = served(&mut clients[1]);
+    let second_ended = ended(&mut clients[1]);
     assert!(
-        after_first == [false, true] && !after_second,
-        "conformance-assert: legacy-assigned-id-names-the-client ({ids:?}: served after the first is given {after_first:?}, the second after its own {after_second})"
+        first_ended && second_served && second_ended,
+        "conformance-assert: legacy-assigned-id-names-the-client ({ids:?}: the first ended when its own is given {first_ended}, the second served then {second_served}, ended when its own is given {second_ended})"
     );
 }
