@@ -5221,6 +5221,7 @@ fn unobtainable() -> NonZeroUsize {
 // was, and the identity stays taken: no second owner of it can be
 // built. The owner goes on stepping and dispatching.
 #[test]
+#[cfg_attr(target_pointer_width = "32", ignore = "2 GiB can be had")]
 fn a_failed_renewal_keeps_the_box_the_state_and_the_authority() {
     for (capacity, refusal) in [
         (nonzero(usize::MAX), CreateRefused::TooLarge),
@@ -5266,6 +5267,7 @@ fn a_failed_renewal_keeps_the_box_the_state_and_the_authority() {
 // R2, reception 4: after refused renewals, a valid one succeeds and the
 // counters go on.
 #[test]
+#[cfg_attr(target_pointer_width = "32", ignore = "2 GiB can be had")]
 fn a_valid_renewal_after_refused_ones_keeps_the_counters() {
     let mut world = World::connected();
     let first = world.submit(publish(7));

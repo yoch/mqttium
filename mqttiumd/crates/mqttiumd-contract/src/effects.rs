@@ -3316,8 +3316,9 @@ mod authority_tests {
         }
     }
 
-    /// The largest capacity an allocation can express. No allocator
-    /// provides it, so creating such a box fails for lack of memory.
+    /// The largest capacity an allocation can express. No allocator of a
+    /// 64-bit process provides it, so creating such a box fails for lack of
+    /// memory.
     fn unobtainable() -> NonZeroUsize {
         slots(isize::MAX as usize / size_of::<OwnedEffect>())
     }
@@ -3393,6 +3394,7 @@ mod authority_tests {
     // Review of 437edc2, finding 4: a failed allocation hands the same
     // grant back, and the same grant then issues the authority.
     #[test]
+    #[cfg_attr(target_pointer_width = "32", ignore = "2 GiB can be had")]
     fn a_failed_allocation_hands_the_grant_back_and_the_same_grant_then_succeeds() {
         let (mut opening, grant) = opened(INCARNATION, EPOCH);
         let before = grant.opened();
@@ -3616,6 +3618,7 @@ mod authority_tests {
     }
 
     #[test]
+    #[cfg_attr(target_pointer_width = "32", ignore = "2 GiB can be had")]
     fn a_failed_allocation_is_recoverable_and_consumes_no_serial() {
         let mut authority = authority(2);
         let before = authority_state(&authority);
@@ -3636,6 +3639,7 @@ mod authority_tests {
     // Review of 437edc2, finding 1: a size that no allocation can ever
     // satisfy is not a recoverable failure the caller may retry.
     #[test]
+    #[cfg_attr(target_pointer_width = "32", ignore = "2 GiB can be had")]
     fn a_size_that_can_never_be_allocated_is_not_reported_as_recoverable() {
         let mut authority = authority(2);
         let before = authority_state(&authority);
@@ -3663,6 +3667,7 @@ mod authority_tests {
     // ADR 0009: a refused creation leaves unchanged the table of active
     // owners, the boxes that exist and the next serial.
     #[test]
+    #[cfg_attr(target_pointer_width = "32", ignore = "2 GiB can be had")]
     fn a_refused_creation_changes_nothing() {
         let mut authority = authority(2);
         let mut first = create(&mut authority, 1).expect("room in the table");
@@ -3969,6 +3974,7 @@ mod authority_tests {
     }
 
     #[test]
+    #[cfg_attr(target_pointer_width = "32", ignore = "2 GiB can be had")]
     fn a_refused_replacement_changes_nothing_and_gives_the_box_back() {
         // The reasons of a creation, a failed allocation included.
         for (capacity, reason) in [
