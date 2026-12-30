@@ -142,9 +142,15 @@ mod tests {
         state
     }
 
-    /// The tests are played on processors that have the instruction.
+    /// The tests are played on processors that have the instruction, or on a
+    /// 32-bit one, for which the broker has the tables alone.
     fn instruction(state: u32, bytes: &[u8]) -> u32 {
-        by_instruction(state, bytes).expect("a processor with the instruction")
+        let found = by_instruction(state, bytes);
+        if cfg!(target_pointer_width = "32") {
+            assert_eq!(found, None);
+            return by_table(state, bytes);
+        }
+        found.expect("a processor with the instruction")
     }
 
     #[test]
