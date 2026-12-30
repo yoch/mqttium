@@ -1,9 +1,10 @@
 name: mqttiumd packages
 
 # The Debian package and the image of the broker, for x86-64 and ARM64: built and
-# played on a pull request that changes how. A version is published in two
-# launches on its tag. The first builds, plays and keeps the files; the second
-# publishes those very files, and builds nothing:
+# played on a pull request that changes how. The packages of a version are
+# published in two launches on its tag. The first builds, plays and keeps them;
+# the second publishes those very files, and builds nothing. The image is not
+# published:
 #   gh workflow run mqttiumd-packages.yml --ref mqttiumd-v0.1.0
 #   gh workflow run mqttiumd-packages.yml --ref mqttiumd-v0.1.0 -f run=ID_OF_THE_FIRST
 run-name: "mqttiumd packages: ${{ inputs.run && 'publish' || 'build' }} ${{ github.ref_name }}"
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       run:
-        description: The run whose files are published; empty to build them and publish nothing
+        description: The run whose packages are published; empty to build them and publish nothing
         required: false
         type: string
         default: ""
@@ -114,12 +115,6 @@ jobs:
           docker build --file container/Dockerfile --tag "$IMAGE" .
           docker image ls "$IMAGE"
           container/test.sh "$IMAGE"
-          docker save "$IMAGE" | gzip > "$RUNNER_TEMP/image-${IMAGE#*:}.tar.gz"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: image-${{ matrix.machine }}
-          path: ${{ runner.temp }}/image-*.tar.gz
-          if-no-files-found: error
 
   publish:
     name: publish
@@ -129,7 +124,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-      packages: write
     env:
       GH_TOKEN: ${{ github.token }}
       RUN: ${{ inputs.run }}
@@ -159,15 +153,20 @@ jobs:
           for machine in amd64 arm64; do
             [ "$(dpkg-deb --field "mqttiumd_${VERSION}_$machine.deb" Version)" = "$VERSION" ]
             [ "$(dpkg-deb --field "mqttiumd_${VERSION}_$machine.deb" Architecture)" = "$machine" ]
-            docker load --input "image-$machine.tar.gz"
-            [ "$(docker image inspect --format '{{.Architecture}}' "mqttiumd:$machine")" = "$machine" ]
           done
           sha256sum -- "mqttiumd_${VERSION}_amd64.deb" "mqttiumd_${VERSION}_arm64.deb" > SHA256SUMS
-          awk -v version="$VERSION" '/^## / {on = $2 == version; next} on' \
-            "$GITHUB_WORKSPACE/mqttiumd/CHANGELOG.md" > "$RUNNER_TEMP/notes.md"
+          # On the page a cut line stays cut, and the links are not from the folder.
+          awk -v version="$VERSION" '
+            /^## / {on = $2 == version; next}
+            on {
+              printf "%s", !last || /^$|^- / ? "\n" : " "
+              sub(/^ +/, ""); printf "%s", $0; last = length($0)
+            }' "$GITHUB_WORKSPACE/mqttiumd/CHANGELOG.md" \
+            | sed "s#](\([^):]*\))#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/mqttiumd/\1)#g" \
+            > "$RUNNER_TEMP/notes.md"
           [ -s "$RUNNER_TEMP/notes.md" ]
-      # The page is a draft until all the rest is out. A launch that stopped half way
-      # is made again as it was; a version that is out is never replaced.
+      # The page is a draft until all its files are there. A launch that stopped half
+      # way is made again as it was; a version that is out is never replaced.
       - name: Prepare the page, with the packages
         run: |
           draft="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft || true)"
@@ -181,18 +180,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "mqttiumd $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
             "mqttiumd_${VERSION}_amd64.deb" "mqttiumd_${VERSION}_arm64.deb" SHA256SUMS
-      - name: Publish the image
-        env:
-          IMAGE: ghcr.io/${{ github.repository_owner }}/mqttiumd
-          ACTOR: ${{ github.actor }}
-        run: |
-          docker login ghcr.io --username "$ACTOR" --password-stdin <<< "$GH_TOKEN"
-          for machine in amd64 arm64; do
-            docker tag "mqttiumd:$machine" "$IMAGE:$VERSION-$machine"
-            docker push "$IMAGE:$VERSION-$machine"
-          done
-          docker buildx imagetools create --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" \
-            "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
       # Not the latest release of the repository: that is the Python client's.
       - name: Publish the page
         run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
