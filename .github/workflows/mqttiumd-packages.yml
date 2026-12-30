@@ -141,9 +141,10 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           [ "$GITHUB_REF" = "refs/tags/mqttiumd-v$version" ]
-          built="$(gh run view "$RUN" --repo "$GITHUB_REPOSITORY" --json workflowName,event,headSha,conclusion \
-            --jq '[.workflowName, .event, .headSha, .conclusion] | join(",")')"
-          [ "$built" = "$GITHUB_WORKFLOW,workflow_dispatch,$GITHUB_SHA,success" ]
+          built="$(gh run view "$RUN" --repo "$GITHUB_REPOSITORY" \
+            --json workflowName,event,headBranch,headSha,conclusion \
+            --jq '[.workflowName, .event, .headBranch, .headSha, .conclusion] | join(",")')"
+          [ "$built" = "$GITHUB_WORKFLOW,workflow_dispatch,$GITHUB_REF_NAME,$GITHUB_SHA,success" ]
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -151,6 +152,35 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/files
           merge-multiple: true
+      # All that can fail for want of a file fails here, before anything is seen.
+      - name: Nothing is missing
+        run: |
+          cd "$RUNNER_TEMP/files"
+          for machine in amd64 arm64; do
+            [ "$(dpkg-deb --field "mqttiumd_${VERSION}_$machine.deb" Version)" = "$VERSION" ]
+            [ "$(dpkg-deb --field "mqttiumd_${VERSION}_$machine.deb" Architecture)" = "$machine" ]
+            docker load --input "image-$machine.tar.gz"
+            [ "$(docker image inspect --format '{{.Architecture}}' "mqttiumd:$machine")" = "$machine" ]
+          done
+          sha256sum -- "mqttiumd_${VERSION}_amd64.deb" "mqttiumd_${VERSION}_arm64.deb" > SHA256SUMS
+          awk -v version="$VERSION" '/^## / {on = $2 == version; next} on' \
+            "$GITHUB_WORKSPACE/mqttiumd/CHANGELOG.md" > "$RUNNER_TEMP/notes.md"
+          [ -s "$RUNNER_TEMP/notes.md" ]
+      # The page is a draft until all the rest is out. A launch that stopped half way
+      # is made again as it was; a version that is out is never replaced.
+      - name: Prepare the page, with the packages
+        run: |
+          draft="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft || true)"
+          if [ "$draft" = false ]; then
+            echo "::error::$GITHUB_REF_NAME is already published"
+            exit 1
+          elif [ "$draft" = true ]; then
+            gh release delete "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          cd "$RUNNER_TEMP/files"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "mqttiumd $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            "mqttiumd_${VERSION}_amd64.deb" "mqttiumd_${VERSION}_arm64.deb" SHA256SUMS
       - name: Publish the image
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/mqttiumd
@@ -158,19 +188,11 @@ jobs:
         run: |
           docker login ghcr.io --username "$ACTOR" --password-stdin <<< "$GH_TOKEN"
           for machine in amd64 arm64; do
-            docker load --input "$RUNNER_TEMP/files/image-$machine.tar.gz"
             docker tag "mqttiumd:$machine" "$IMAGE:$VERSION-$machine"
             docker push "$IMAGE:$VERSION-$machine"
           done
           docker buildx imagetools create --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" \
             "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
       # Not the latest release of the repository: that is the Python client's.
-      - name: Publish the packages
-        run: |
-          (cd "$RUNNER_TEMP/files" && sha256sum -- *.deb > SHA256SUMS)
-          awk -v title="## $VERSION" 'index($0, title) == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md \
-            > "$RUNNER_TEMP/notes.md"
-          [ -s "$RUNNER_TEMP/notes.md" ]
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
-            --title "mqttiumd $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
-            "$RUNNER_TEMP"/files/*.deb "$RUNNER_TEMP/files/SHA256SUMS"
+      - name: Publish the page
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
