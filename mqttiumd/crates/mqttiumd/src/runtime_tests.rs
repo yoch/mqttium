@@ -1083,6 +1083,7 @@ fn read_frame(client: &mut impl Read) -> (u8, Vec<u8>) {
 
 /// One turn as after a wait of `RESOLUTION_DELAY`: every store answer that has
 /// not come is asked for again.
+#[cfg(feature = "test-hooks")]
 #[track_caller]
 fn resolve_what_is_unknown(runtime: &mut Runtime<'_>) {
     let due = Instant::now() + Duration::from_millis(RESOLUTION_DELAY.get());
