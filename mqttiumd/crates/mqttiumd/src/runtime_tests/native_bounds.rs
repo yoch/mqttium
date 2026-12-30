@@ -385,14 +385,15 @@ fn the_tls_max_handshakes_holds_back_the_next_handshake() {
 }
 
 /// Gives `runtime` two TLS listeners, a plain one, and room for 12 connections;
-/// a handshake may take `timeout`.
-fn twelve_rooms(runtime: &mut Runtime<'_>, directory: &Path, timeout: Duration) {
+/// a client is late after `late`.
+fn twelve_rooms(runtime: &mut Runtime<'_>, directory: &Path, late: Duration) {
     two_tls_listeners(runtime, directory);
     let mut plain = ListenerRuntime::single(None).remove(0);
     plain.id = crate::security::ListenerId(2);
     runtime.listeners.push(plain);
     runtime.limits.connections = 12;
-    runtime.limits.settings.bounds.tls_handshake = timeout;
+    runtime.limits.settings.bounds.tls_handshake = late * 8;
+    runtime.limits.settings.bounds.tls_late = late;
 }
 
 /// Whether a client that connects to `listener` is taken at once.
@@ -430,7 +431,7 @@ fn until_taken(runtime: &mut Runtime<'_>, waiting: usize) {
 fn the_arrivals_of_a_listener_hold_no_more_room_than_they_leave() {
     with_runtime(128, |runtime, directory| {
         // Nobody is late here.
-        twelve_rooms(runtime, directory, Duration::from_secs(8000));
+        twelve_rooms(runtime, directory, Duration::from_secs(1000));
         let clients = &mut Vec::new();
         for _ in 0..6 {
             assert!(taken_at_once(runtime, clients, 0));
@@ -478,8 +479,7 @@ fn the_arrivals_of_a_listener_hold_no_more_room_than_they_leave() {
 #[test]
 fn late_connections_lose_their_room_on_a_full_broker_only() {
     with_runtime(128, |runtime, directory| {
-        // A client is late after two seconds.
-        twelve_rooms(runtime, directory, Duration::from_secs(16));
+        twelve_rooms(runtime, directory, Duration::from_secs(2));
         let clients = &mut Vec::new();
         for _ in 0..4 {
             assert!(taken_at_once(runtime, clients, 0));
@@ -533,8 +533,7 @@ fn late_connections_lose_their_room_on_a_full_broker_only() {
 fn taken_before_a_plain_client(flooded: &[u16]) -> usize {
     let mut before = None;
     with_runtime(128, |runtime, directory| {
-        // A client is late after a quarter of a second.
-        twelve_rooms(runtime, directory, Duration::from_secs(2));
+        twelve_rooms(runtime, directory, Duration::from_millis(250));
         let clients = &mut Vec::new();
         let (lanes, _senders): (Vec<_>, Vec<_>) = (flooded.iter())
             .map(|&listener| accepted_on(listener, 8, clients))

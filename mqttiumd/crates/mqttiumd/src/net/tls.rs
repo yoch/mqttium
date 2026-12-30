@@ -1097,7 +1097,8 @@ impl<F: Framing> Task<F> {
         {
             return Err("tls_handshake_profile");
         }
-        let elapsed = start.elapsed();
+        let at = Instant::now();
+        let elapsed = at.saturating_duration_since(start);
         if let Some(policy) = &self.policy {
             let principal = self
                 .state
@@ -1115,10 +1116,7 @@ impl<F: Framing> Task<F> {
         self.machine.place = None;
         if self
             .core
-            .push_incoming_one(Incoming::Authenticated {
-                since: start,
-                elapsed,
-            })
+            .push_incoming_one(Incoming::Authenticated { at, elapsed })
             .map_err(|_| "tls_authentication_receipt")?
             .is_some()
         {
@@ -1974,36 +1972,12 @@ pub(super) mod tests {
         server: TcpStream,
         clock: Arc<BrokerClock>,
     ) -> Connection {
-        spawn_with_handshake_budget(pool, pki, server, clock, HANDSHAKE_TIMEOUT)
+        spawn_with_machine(pool, pki, server, clock, Machine::new())
     }
 
     /// The patience of a case's set-up: the bound of `within` and of the
     /// client's reads.
     const SET_UP: Duration = Duration::from_secs(5);
-
-    /// As `spawn_on_with_clock`, its handshake deadline `budget` from now:
-    /// the handshake's start is stamped that much less `HANDSHAKE_TIMEOUT`
-    /// from now, the only use the transport makes of it. A case whose
-    /// subject is not the handshake makes it part of its set-up, bounded by
-    /// the set-up's patience (`SET_UP`), not by the product's two seconds
-    /// of real time, which a busy machine can take from an unoptimised
-    /// handshake.
-    fn spawn_with_handshake_budget(
-        pool: &Reactors,
-        pki: &Pki,
-        server: TcpStream,
-        clock: Arc<BrokerClock>,
-        budget: Duration,
-    ) -> Connection {
-        let machine = Machine {
-            phase: Phase::Handshake {
-                start: Instant::now() + budget.saturating_sub(HANDSHAKE_TIMEOUT),
-                received: 0,
-            },
-            ..Machine::new()
-        };
-        spawn_with_machine(pool, pki, server, clock, machine)
-    }
 
     /// A TLS transport of `pool` on `server` whose task starts as `machine`.
     fn spawn_with_machine(
@@ -2070,7 +2044,7 @@ pub(super) mod tests {
     ) {
         let (server, socket) = socket_pair();
         socket.set_read_timeout(Some(SET_UP)).unwrap();
-        let connection = spawn_with_handshake_budget(pool, pki, server, clock, SET_UP);
+        let connection = spawn_on_with_clock(pool, pki, server, clock);
         let mut client = rustls::StreamOwned::new(client(pki), socket);
         while client.conn.is_handshaking() {
             client.conn.complete_io(&mut client.sock).unwrap();
@@ -2250,51 +2224,28 @@ pub(super) mod tests {
         )
     }
 
-    /// A client that sends nothing is closed at the end of the handshake
-    /// budget, and the reactor is seldom woken for it before.
+    /// A client that sends nothing is closed at the end of its time,
+    /// `mqttiumd_tls_handshake_timeout`, and the reactor is seldom woken for it
+    /// before.
     #[test]
     fn a_silent_handshake_ends_at_its_deadline_and_is_seldom_woken_for_before() {
         let pki = pki();
         let pool = Reactors::new(1).unwrap();
         let (server, _client) = socket_pair();
+        let timeout = Duration::from_secs(2);
         let before = pool.timed_wakes_for_test();
         let started = Instant::now();
-        let connection = spawn_on(&pool, &pki, server);
+        let machine = Machine::new().with_handshake_timeout(timeout);
+        let connection = spawn_with_machine(&pool, &pki, server, shared_clock(), machine);
         let (reason, took, timed) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_handshake_deadline"));
         assert!(
-            took >= HANDSHAKE_TIMEOUT && took < HANDSHAKE_TIMEOUT + Duration::from_secs(1),
+            took >= timeout && took < timeout + Duration::from_secs(1),
             "closed after {took:?}"
         );
         assert!(
-            timed <= crate::gaps::sleeps(HANDSHAKE_TIMEOUT) + 1,
+            timed <= crate::gaps::sleeps(timeout) + 1,
             "{timed} timed wake-ups for one handshake deadline"
-        );
-    }
-
-    /// `mqttiumd_tls_handshake_timeout`: a client that sends nothing is
-    /// closed at the configured handshake time (1 s), not at the default
-    /// (2 s).
-    #[test]
-    fn a_configured_handshake_timeout_ends_a_silent_handshake_at_its_value() {
-        let pki = pki();
-        let pool = Reactors::new(1).unwrap();
-        let (server, _client) = socket_pair();
-        let timeout = Duration::from_secs(1);
-        let before = pool.timed_wakes_for_test();
-        let started = Instant::now();
-        let connection = spawn_with_machine(
-            &pool,
-            &pki,
-            server,
-            shared_clock(),
-            Machine::new().with_handshake_timeout(timeout),
-        );
-        let (reason, took, _) = ended(&pool, &connection, started, before);
-        assert_eq!(reason, Some("tls_handshake_deadline"));
-        assert!(
-            took >= timeout && took < HANDSHAKE_TIMEOUT,
-            "closed after {took:?}"
         );
     }
 

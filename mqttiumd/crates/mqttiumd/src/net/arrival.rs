@@ -28,10 +28,6 @@ const TOO_LONG: usize = 16_384 + 2_048;
 pub(super) const RECORD: usize = HEADER + TOO_LONG - 1;
 const _: () = assert!(RECORD <= super::READ_BUFFER);
 
-/// The part of its time after which a silent client is late. A client that
-/// speaks as soon as it is connected never is, whatever the distance.
-const LATE_PART: u32 = 8;
-
 /// Whether the TLS library has something to do with `bytes`, the first of a
 /// connection: a whole record, or a header it refuses. It waits for more
 /// otherwise, and so does the connection, without it. A first byte that
@@ -269,6 +265,8 @@ pub(crate) struct Listener {
     /// MQTT alone.
     pub websocket: Option<Arc<super::WebSocket>>,
     pub handshake_timeout: Duration,
+    /// The time after which a silent client is late.
+    pub late_after: Duration,
     pub limits: super::TransportLimits,
     pub clock: Arc<BrokerClock>,
     #[cfg(feature = "test-hooks")]
@@ -332,7 +330,7 @@ impl<F: Framing> Arrival<F> {
         let held = false;
         let time = self.listener.handshake_timeout;
         let deadline = match self.core.stage.get() {
-            SILENT => self.accepted + time / LATE_PART,
+            SILENT => self.accepted + self.listener.late_after,
             _ => self.accepted + time,
         };
         let over = !self.heard && Instant::now() >= deadline;

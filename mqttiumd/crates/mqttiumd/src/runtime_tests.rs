@@ -10821,6 +10821,7 @@ fn tls_test_client_on(
         places: net::Places::new(1),
         websocket: None,
         handshake_timeout: crate::settings::HANDSHAKE_TIMEOUT,
+        late_after: crate::settings::LATE,
         limits: crate::net::TransportLimits::DEFAULT,
         clock: runtime.clock.clone(),
         #[cfg(feature = "test-hooks")]

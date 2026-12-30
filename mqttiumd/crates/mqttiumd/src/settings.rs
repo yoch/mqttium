@@ -24,7 +24,7 @@ pub const MAX_LOG: usize = 16 * 1024 * 1024;
 pub const QUEUE_BYTES: usize = 1 << 20;
 /// The TLS handshakes in progress at once on a listener, by default
 /// (`mqttiumd_tls_max_handshakes`).
-pub const MAX_UNAUTHENTICATED: usize = 64;
+pub const MAX_UNAUTHENTICATED: usize = 512;
 /// The most bytes of one certificate of a chain, by default
 /// (`mqttiumd_tls_certificate_bytes`).
 pub const CERT_BYTES: usize = 8 * 1024;
@@ -55,7 +55,9 @@ pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 pub(crate) const CAPACITY_WAIT: Duration = Duration::from_secs(60);
 /// The default time of a TLS client for its first record, then for the end of
 /// its handshake (`mqttiumd_tls_handshake_timeout`).
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most a silent client of a TLS listener has before it is late.
+pub const LATE: Duration = Duration::from_millis(250);
 /// How long a packet in progress may wait without a byte arriving, unless
 /// `mqttiumd_partial_packet_timeout` says otherwise: each byte that arrives
 /// starts it again.
@@ -257,8 +259,8 @@ pub struct Bounds {
     /// How long a phase of the stop may complete no step before it is
     /// reported incomplete and the next one begins (`runtime::stop`).
     pub stop: Duration,
-    /// The time a connection has from its acceptance to the reception of
-    /// its CONNECT, and then, from the instant the broker takes that
+    /// The time a connection has from its acceptance, or from the end of its
+    /// TLS handshake, to the reception of its CONNECT, and then, from the instant the broker takes that
     /// CONNECT, the budget of what the broker does for it up to the
     /// CONNACK.
     pub connect: Duration,
@@ -268,6 +270,8 @@ pub struct Bounds {
     /// The time a TLS client may take to send its first record, then its
     /// handshake to end.
     pub tls_handshake: Duration,
+    /// What `late_after` never passes; not a setting.
+    pub tls_late: Duration,
     /// How long a packet a peer started may wait without a byte arriving.
     pub partial_packet: Duration,
     /// How long what the broker writes to a client may wait without the
@@ -284,6 +288,7 @@ impl Bounds {
         connect: CONNECT_DEADLINE,
         credit: CAPACITY_WAIT,
         tls_handshake: HANDSHAKE_TIMEOUT,
+        tls_late: LATE,
         partial_packet: PARTIAL_PACKET_TIMEOUT,
         write: WRITE_TIMEOUT,
         clock: crate::session_time::ClockStart::DEFAULT,
@@ -297,20 +302,12 @@ impl Default for Bounds {
 }
 
 impl Bounds {
-    /// The refusal of a TLS handshake timeout not shorter than the CONNECT
-    /// timeout on a broker with a TLS listener (`any_tls`), or `None`: the
-    /// CONNECT deadline counts from the start of the handshake too, so it
-    /// would close a handshake before the handshake's own timeout.
-    /// `check-config` and the start call it.
+    /// The time after which a silent client of a TLS listener is late: its
+    /// room goes to a newcomer when there is no other. A client that speaks as
+    /// soon as it is connected never is, whatever the distance.
     #[must_use]
-    pub fn tls_handshake_refusal(&self, any_tls: bool) -> Option<String> {
-        (any_tls && self.tls_handshake >= self.connect).then(|| {
-            format!(
-                "mqttiumd_tls_handshake_timeout {} s must be shorter than mqttiumd_connect_timeout {} s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake",
-                self.tls_handshake.as_secs(),
-                self.connect.as_secs()
-            )
-        })
+    pub fn late_after(&self) -> Duration {
+        self.tls_late.min(self.tls_handshake / 8)
     }
 }
 
@@ -389,7 +386,7 @@ pub const NATIVE: &[Native] = &[
         min: 1,
         max: 60,
         unit: "seconds",
-        bounds: "time from a connection's acceptance to the reception of its CONNECT, then from the taking of that CONNECT to its CONNACK, before `connect_deadline` closes it",
+        bounds: "time from a connection's acceptance, or the end of its TLS handshake, to the reception of its CONNECT, then from the taking of that CONNECT to its CONNACK, before `connect_deadline` closes it",
         set: |settings, value| settings.bounds.connect = Duration::from_secs(value),
         get: |settings| settings.bounds.connect.as_secs(),
     },
