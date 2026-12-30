@@ -50,12 +50,12 @@ fails = ["C2a: V3.1.1 CONNECT acceptance matches §3.1"]
 name = "connect-will-qos3-accepted"
 harnesses = ["connect_v5_will_credentials_and_flags_exact"]
 find = '''
-    if (flags >> 3) & 3 == 3 {
+    if (flags >> 3) & 3 == 3 && !qos3_accepted {
         return Err(malformed("ReservedWillQos"));
     }
 '''
 replace = '''
-    if false && (flags >> 3) & 3 == 3 {
+    if false && (flags >> 3) & 3 == 3 && !qos3_accepted {
         return Err(malformed("ReservedWillQos"));
     }
 '''
