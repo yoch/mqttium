@@ -13,9 +13,9 @@ an ordinary `mosquitto.conf`.
 - The configuration, the password files and the access files of Mosquitto 2.1.
   `mqttiumd check-config FILE` says what each line does here, and what would refuse
   the start.
-- With `persistence true`, by default, a message is acknowledged once it is on the disk with all
-  that its acknowledgement promises. Nothing that was acknowledged is lost when the
-  broker is killed.
+- With `persistence true`, by default, a message is acknowledged once it is on the
+  disk with all that its acknowledgement promises. Nothing that was acknowledged is
+  lost when the broker is killed.
 - Bounds for everything that a client can make grow, calculated from the memory of
   the machine; each is a setting.
 - A Debian package, and an image that takes the place of `eclipse-mosquitto`.
