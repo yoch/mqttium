@@ -252,7 +252,7 @@
     {
       "decision": "0046",
       "path": "docs/decisions/0046-input-backpressure.md",
-      "sha256": "0299c3fbf126e98ba9357bab362298cd37500834a5103111c7680f6417ad70dd"
+      "sha256": "9b2ed5195d5d2236ae273d3cd1436d03dbc41ae4a19544470aaa7801768806a2"
     },
     {
       "decision": "0047",
@@ -262,7 +262,7 @@
     {
       "decision": "0048",
       "path": "docs/decisions/0048-runtime-limits.md",
-      "sha256": "369654de013ec4b91cd66fb548105906d9d3b4dd8d439e025aba8e18743d711e"
+      "sha256": "8d05b68614d0b6d08774aa79bcab7dedd52ef46405ad36c9316b401f47a49f90"
     },
     {
       "decision": "0049",
@@ -277,7 +277,7 @@
     {
       "decision": "0051",
       "path": "docs/decisions/0051-core-scaling-indexed-routing-and-credits.md",
-      "sha256": "7c6d275f2c937d714b4e32eac644634bbf29c735a5e090af3fd95aec137d2a87"
+      "sha256": "01a66e11feb4c9c5ebf3f29132b3dc3f004a0fbbf2b4de907e6b8628af5c4e70"
     },
     {
       "decision": "0052",
@@ -322,12 +322,12 @@
     {
       "decision": "0060",
       "path": "docs/decisions/0060-reading-behind-a-waiting-publication.md",
-      "sha256": "c9bc47f4e3f920a57156b05bbfc5dffd2e4e6fac29c789b023899707ce90f61d"
+      "sha256": "6faa0f4c2331be1b1666fd5852127277872f3854d8d19b7193019c07c4b9c071"
     },
     {
       "decision": "0061",
       "path": "docs/decisions/0061-session-exchange-bound.md",
-      "sha256": "794ac9c99c2a583d1fbe05b75480ea6e522591acf023c8d320e33b2917922308"
+      "sha256": "771038d9c1adbb0f8707dc6960ecfdb9c89ffed5af2fd92f24e368a124a13d3d"
     },
     {
       "decision": "0062",
@@ -367,7 +367,7 @@
     {
       "decision": "0072",
       "path": "docs/decisions/0072-lot14-loom-and-trace-evidence-seams.md",
-      "sha256": "14e7ee96bf5dcb3aa59906288f31c0e7411ca491cd91d351f7fe7cb93e05c549"
+      "sha256": "ca791da53192dfe28cffe3714d3de58c647149b22f654bc72ef1b980f9e52005"
     },
     {
       "decision": "0073",
@@ -387,7 +387,7 @@
     {
       "decision": "0076",
       "path": "docs/decisions/0076-half-closed-transport.md",
-      "sha256": "e728edd2be54a0177ee87c162b58a6759d3c95b2599a6939f25e97bf6967fddd"
+      "sha256": "2bd8d06f02b75330df24f090d672c3c2c4cf1b951647a5302a971ac2be10f8af"
     },
     {
       "decision": "0077",

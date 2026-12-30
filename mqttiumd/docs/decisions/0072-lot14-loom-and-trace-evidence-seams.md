@@ -311,13 +311,12 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   execution receipt reports `1 passed; 0 failed; 0 ignored`, never relying on a
   bare exit code or wildcard filter that can pass with zero tests):
   - Loom suite and non-test guard:
-    `python3 mqttiumd/tools/run_loom.py` (which verifies the non-test
-    `cfg(loom)` `compile_error!` guard, matches `--list` against the manifest
-    of all twelve harnesses, and runs each with
-    `RUSTFLAGS="--cfg loom" cargo test -p mqttiumd --lib --locked -- --exact <harness_test_name>`,
-    requiring exact `1 passed; 0 failed; 0 ignored` and `- should panic ... ok`
-    on the six mutant witnesses; run sequentially under the single build slot
-    on constrained hosts).
+    `python -B tools/formal/run_loom.py --bound 1500`, which checks that the
+    library without its tests is refused under `cfg(loom)` (`compile_error!`),
+    takes the list of the harnesses from the test program itself, and runs each
+    alone with `--exact`. One that runs no test, or whose result is not one
+    test passed, fails the run; a witness of a fault passes only when it panics
+    as it says (`#[should_panic(expected = ...)]`).
   - Exploration overrides cannot shorten the search. Loom 0.7.3's
     `loom::model` takes its bounds from the environment: `LOOM_MAX_PERMUTATIONS`,
     `LOOM_MAX_DURATION` and `LOOM_MAX_PREEMPTIONS` cut it short,
@@ -334,10 +333,9 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     witness expects its own panic message. The diagnostic variables `LOOM_LOG`
     and `LOOM_LOCATION` do not change what is explored and are left alone.
   - As a first line of defence, the runner also refuses to start, naming each
-    one, when such a variable is set in its own environment, even empty, or in
-    the top-level `[env]` table of a Cargo configuration file it finds. That
-    check is not the guarantee: it cannot see an included configuration or a
-    variable a runner sets later; the harnesses' explicit bounds are.
+    one, when such a variable is set in its own environment, even empty. It
+    starts the test program itself, so no Cargo configuration reaches it. That
+    check is not the guarantee; the harnesses' explicit bounds are.
   - Trace checks (Slice 5): run against `--features model-trace` traces and
     validated via TLC alongside `models/check_models.py`:
     `python -B models/check_trace.py --record` records R2 and R1 again,

@@ -3,7 +3,7 @@
 Status: **Accepted** (27 November 2026, by the repository owner after the validation of `9dfd568`, report 0043; proposed on 22 November 2026). Applied to contract, core, SQLite store, and runtime.
 
 Amended by 0061 (accepted): `OwnerConfig.max_exchanges` is the sessions times the window (81,920
-by default) whatever the connection limit, and `OwnerConfig.session_qos2_exchanges` bounds the
+with 4,096 sessions) whatever the connection limit, and `OwnerConfig.session_qos2_exchanges` bounds the
 QoS 2 exchanges of a session.
 
 Amended 19 December 2026, by the project owner (the default serving mode, which point 5
@@ -23,7 +23,7 @@ shards)`, `io=<mode> (set)`); the `ready` event keeps recording the mode in `sin
 
 Amended 26 December 2026, by the project owner (the bounds of point 1 are settings). They
 are read from the configuration file, and the numbers of point 1 are no longer constants of the
-code: sessions (`global_max_clients`, 4,096 by default, 1 to 1,000,000); subscriptions
+code: sessions (`global_max_clients`, by default as amended below, 1 to 1,000,000); subscriptions
 (`mqttiumd_max_subscriptions`, five for each client by default and 20,480 at least, 1 to
 10,000,000); Wills (`mqttiumd_max_wills`, one for each client by default and 4,096 at least, 1
 to 1,000,000); retained messages (`mqttiumd_max_retained_messages`, 100,000 by default, 1 to 1,000,000;
@@ -36,6 +36,14 @@ messages, retained ones and Wills included, have one limit (`mqttiumd_stored_mes
 in place of `MAX_RETAINED_BYTES` and `MAX_WILL_BYTES`. A collection takes 512 rows at most. The
 index of point 4 on the obligations is `(target, order_rev, publication, idx)`: the store reads
 the messages of a session in the order in which they were stored.
+
+Amended 30 December 2026, by the project owner (the defaults, after a
+campaign with 100,000 clients). Where `global_max_clients` is not written, the sessions are
+25,000 for each GiB of the memory of the machine, or of its container's when that is lower,
+from 4,096 to 100,000. Five subscriptions, ten stored messages and one Will for each of them
+give the other defaults: 500,000, 1,000,000 and 100,000 with 100,000 sessions. A client has at
+most 10,000 subscriptions by default. These numbers are calculated, so they never refuse a
+store: where the last run on it had more, this run has as many, and says so.
 
 ## Context
 

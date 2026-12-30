@@ -43,7 +43,7 @@ way.
   the 64 MiB the core lends to every admission.
 
 In both cases a QoS 1 or QoS 2 PUBLISH of any other client found no credit,
-waited, and its connection was closed after five seconds (the default of
+waited, and its connection was closed after five seconds (the default then of
 what is now `mqttiumd_credit_timeout`, settable from 1 to 60 seconds)
 (`input_capacity`), for as long as those sessions lived.
 
@@ -120,7 +120,7 @@ do not take the room of the others.
 ### A table sized for the sessions
 
 The product sizes the exchange table as the sessions times the window: 81,920
-entries by default, whatever `--max-connections`: every session the broker can
+entries with 4,096 sessions, whatever `--max-connections`: every session the broker can
 hold can owe its whole window of PUBREL at once and an entry is left for none
 of them to take from another. The exchange account of the store has these
 entries, and one for each message the store may hold: an outgoing QoS 1 or 2
@@ -156,8 +156,8 @@ This amends records 0046 (the broker no longer holds 128 credits for all),
   all acknowledged. It now states this one.
 - With a small `--max-connections` the broker reserves the table of the
   default limit. Report 0035 has the measured memory.
-- The readiness event reports `max_exchange_slots` 81,920 by default, for
-  every connection limit.
+- The readiness event reports `max_exchange_slots` 81,920 with 4,096
+  sessions, for every connection limit.
 - Core tests that stated the bytes of an exchange at PUBREC now state none.
 - The bench of the lab sets no bound of its own
   (`session_qos2_exchanges` at its maximum): the table of a fixture bounds

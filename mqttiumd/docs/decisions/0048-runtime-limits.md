@@ -18,7 +18,7 @@ Amended 26 December 2026, by the project owner (the numbers are
 settings). What a broker holds at most, sessions, connections, subscriptions,
 stored and retained messages, Wills and receivers, is set in the configuration
 file. The number of connections may be 1 to 1,000,000. By default it is that
-of the sessions, 4,096, or less if the open files that the system allows, or
+of the sessions, or less if the open files that the system allows, or
 an eighth of the memory, hold fewer: `Limits::new` no longer brings a value to
 a bound of 128 or 4,096. More connections than sessions are never served. The
 window of a connection is a setting too (`max_inflight_messages`, twenty by

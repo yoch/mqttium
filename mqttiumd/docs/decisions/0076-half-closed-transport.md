@@ -128,8 +128,9 @@ The end of the peer's input is no end of the transport.
    DISCONNECT does: every packet received before it is processed first, as if the client had
    stayed. They are waited for as long as something moves: one of them is taken, the client
    takes some of the answers being written, or, for a packet in the line of the core, the head
-   of that line moves. After `mqttiumd_credit_timeout` (5 seconds by default) without any of
-   these, the publications, SUBSCRIBEs and UNSUBSCRIBEs left are given up, and a DISCONNECT
+   of that line moves. After `mqttiumd_credit_timeout` (60 seconds by default; 5 at most where
+   the connection ends because others wait for its room) without any of these, the
+   publications, SUBSCRIBEs and UNSUBSCRIBEs left are given up, and a DISCONNECT
    behind them still counts. A publication that waits for its window when every place waits
    for a PUBREL is given up at once, with those at QoS 1 and 2 behind it: no PUBREL can come
    any more. For the other reasons, a failure of the transport included, the judgement admits
@@ -196,7 +197,7 @@ the connection when the end is queued.
   connection not yet established: the CONNECT deadline (3 s by default;
   settable from 1 to 60 s by `mqttiumd_connect_timeout`).
 - The end queued behind a packet that waits for capacity: the capacity
-  wait (5 s by default; settable from 1 to 60 s by
+  wait (60 s by default; settable from 1 to 60 s by
   `mqttiumd_credit_timeout`).
 - The end queued behind a blocked output: none is needed, the end lifts
   that wait and is taken at once.
