@@ -107,7 +107,9 @@ docker run -p 1883:1883 -v "$PWD/config:/mosquitto/config" -v mqtt-data:/mosquit
 ```
 
 - Without a configuration of yours, the image serves port 1883 to all without a
-  password, as Mosquitto's does since 2.1. It has no web page on port 9883.
+  password, as Mosquitto's does since 2.1. It has no web page on port 9883: the
+  file of Mosquitto's image serves as it is, and the start says that this port is
+  not opened.
 - `mosquitto_passwd` is not in it: write the password file with Mosquitto's image.
 - Docker kills a container 10 s after it asked it to stop. Give a longer time
   (`stop_grace_period`) where [the stop](product-tcp.md#stopping-the-broker) has
@@ -157,7 +159,7 @@ behind it. Each refusal is quoted under [refusals to start](#refusals-to-start).
 
 | Gap | Mosquitto 2.1.4 | Here |
 | - | - | - |
-| Files and state over HTTP | `http_dir`, `protocol http_api` | Refuses to start: a web server gives the files |
+| State and files over HTTP | `protocol http_api`, `http_dir` | A listener with `protocol http_api` is not opened, whatever its other lines say: the other listeners serve, and the start says it. Refuses to start when no listener is left, and for `http_dir` on any other: a web server gives the files. The state is under [`$SYS`](product-tcp.md#the-topics-of-the-broker-sys) |
 | Bridges | `connection`, `address`, `topic`, `bridge_*` | Refuses to start |
 | argon2id password lines | Read when built with argon2 (the Debian build of 2.1.4 is not) | Refuses to start, naming the line; rewrite the user with `mosquitto_passwd -H sha512-pbkdf2`. A `$7$` line above 300,000 iterations, the cost one CONNECT check may take, is refused too |
 | Access files that differ across listeners | Each listener's own `acl_file` under `per_listener_settings true`; the rules of the listener a client last connected through apply | Refuses to start when the listeners do not all name the same `acl_file` (or none); `check-config` reports the same refusal |
@@ -203,8 +205,8 @@ joined by `; `, followed by the file-level errors. It goes to standard error onl
 | Cause | REASON |
 | - | - |
 | A directive this version does not know | ``CFG-001: unknown or unsupported directive `NAME` `` |
-| `protocol`, neither `mqtt` nor `websockets` | ``protocol `VALUE` is unsupported (`mqtt` or `websockets`)`` |
-| `http_dir` | `this broker gives no files over HTTP: a web server does` |
+| `protocol`, neither `mqtt`, `websockets` nor `http_api` | ``protocol `VALUE` is unsupported (`mqtt` or `websockets`)`` |
+| `http_dir`, not after `protocol http_api` | `this broker gives no files over HTTP: a web server does` |
 | `packet_buffer_size`, `websockets_headers_size`; `websockets_origin` | `NAME must be 256..=65535`; `no origin` |
 | A line of a bridge: `connection`, and what follows it (`address`, `topic`, `remote_username`, `cleansession`, `bridge_…`) | ``CFG-002: MQTT bridging directive `NAME` is not supported``. Take the whole block out, or keep a Mosquitto that bridges to this broker |
 | `plugin` or `global_plugin` (another plugin), `auth_plugin` | ``CFG-002: `NAME VALUE`: only Mosquitto's password-file and access-file plugins are read (`mosquitto_password_file.so`, `mosquitto_acl_file.so`); use them, or `password_file` and `acl_file` `` |
@@ -243,6 +245,7 @@ File-level errors, printed after the directives:
 | A TLS handshake timeout not shorter than the CONNECT timeout, with a TLS listener (the file's, or one the command line's TLS options make) | `mqttiumd_tls_handshake_timeout H s must be shorter than mqttiumd_connect_timeout C s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake` (H and C the values in force; `check-config` reports it in `errors`; when the command line's TLS options make the listener, it is refused as an error of the command line) |
 | `allow_anonymous` and `listener_allow_anonymous` of one listener under `per_listener_settings true`, one `true` and the other `false` | ``NAME: `allow_anonymous` and `listener_allow_anonymous` contradict each other (with `per_listener_settings true` both are about this listener): keep one`` |
 | `crlfile` or `capath` on the pinned-certificate listener | ``NAME: `crlfile` is not read: client certificates are checked with `cafile` and `mqttiumd_identities` `` |
+| `protocol http_api` on every listener | ``no listener serves MQTT: `protocol http_api` ones are not opened`` |
 | Settings before the first `listener` of the main file or of an included one, with no `port` | `` `NAME` before the first `listener` line of its file applies to no listener (no `port` starts the default listener) `` |
 
 Refusals after the file is read print `mqttiumd: MESSAGE`, then

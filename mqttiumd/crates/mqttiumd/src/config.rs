@@ -283,6 +283,10 @@ struct ListenerAcc {
     max_connections: Option<usize>,
     /// `protocol websockets`.
     websocket: bool,
+    /// `protocol http_api`: the web page of Mosquitto's state, not opened here.
+    page: bool,
+    /// The reports of its `listener` and `http_dir` lines, restated for a page.
+    page_lines: Vec<usize>,
     /// Each `websockets_origin` line, and the index of its report.
     origins: Vec<(String, usize)>,
     /// `max_topic_alias` of this listener, of the same kind.
@@ -1063,6 +1067,7 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             acc.current = Some(acc.listeners.len());
             acc.listeners.push(ListenerAcc {
                 origin: format!("{}:{line_no}", path.display()),
+                page_lines: vec![acc.reports.len()],
                 port: Some(port),
                 bind: Some(bind.clone()),
                 ..ListenerAcc::default()
@@ -1144,12 +1149,15 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     DirectiveStatus::Equivalent,
                     "MQTT over WebSocket on this listener, and no MQTT without it".to_owned(),
                 ),
+                "http_api" => (DirectiveStatus::Translated, NO_PAGE.to_owned()),
                 _ => (
                     DirectiveStatus::Blocking,
                     format!("protocol `{rest}` is unsupported (`mqtt` or `websockets`)"),
                 ),
             };
-            acc.listener().websocket = rest == "websockets";
+            let listener = acc.listener();
+            listener.websocket = rest == "websockets";
+            listener.page = rest == "http_api";
             acc.record(path, line_no, directive, status, reason);
         }
         "accept_protocol_versions" => {
@@ -1390,10 +1398,14 @@ fn directive_websocket(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             acc.without_effect(line, "`log_type` says what is written");
             return true;
         }
-        "http_dir" => (
-            DirectiveStatus::Blocking,
-            "this broker gives no files over HTTP: a web server does".to_owned(),
-        ),
+        "http_dir" => {
+            let report = acc.reports.len();
+            acc.listener().page_lines.push(report);
+            (
+                DirectiveStatus::Blocking,
+                "this broker gives no files over HTTP: a web server does".to_owned(),
+            )
+        }
         _ => return false,
     };
     acc.record(line.path, line.line_no, line.directive, status, reason);
@@ -2628,6 +2640,9 @@ fn directive_bounded(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     true
 }
 
+/// What becomes of a listener with `protocol http_api`.
+const NO_PAGE: &str = "`protocol http_api` is the web page of Mosquitto's own state, which this broker does not have: the listener is not opened";
+
 /// The listeners of the configuration, in the order of the file: the
 /// default listener first when `port` or `bind_address` gives it, then
 /// one per `listener` line. Without either, Mosquitto's local-only mode:
@@ -2666,6 +2681,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             ("max_connections", default.max_connections.is_some()),
             ("max_topic_alias", default.max_topic_alias.is_some()),
             ("protocol websockets", default.websocket),
+            ("protocol http_api", default.page),
             ("websockets_origin", !default.origins.is_empty()),
             ("socket_domain", default.family.is_some()),
         ];
@@ -2697,6 +2713,14 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         } else {
             format!("listener {port} ({})", listener.origin)
         };
+        if listener.page {
+            acc.warnings.push(format!("{name}: {NO_PAGE}"));
+            for &line in &listener.page_lines {
+                acc.reports[line].status = DirectiveStatus::Translated;
+                NO_PAGE.clone_into(&mut acc.reports[line].reason);
+            }
+            continue;
+        }
         let bind = match listener.family {
             Some(family) if local_only => {
                 acc.warnings.push(format!(
@@ -2743,6 +2767,10 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             websocket,
             max_topic_alias: acc.listeners[index].max_topic_alias,
         });
+    }
+    if parsed.is_empty() {
+        acc.errors
+            .push("no listener serves MQTT: `protocol http_api` ones are not opened".to_owned());
     }
     if let Some((_, line)) = &acc.request_bytes
         && parsed.iter().all(|listener| listener.websocket.is_none())
@@ -4203,7 +4231,7 @@ log_dest file ./events.jsonl
         assert!(origin.starts_with("websockets_origin https://a: no effect"));
         assert!(size.starts_with("packet_buffer_size 256: no listener"));
         for (line, why) in [
-            ("protocol http_api", "`mqtt` or `websockets`"),
+            ("protocol mqtt-sn", "`mqtt` or `websockets`"),
             ("packet_buffer_size 255", "256..=65535"),
             (
                 "websockets_headers_size 65536",
@@ -4216,6 +4244,79 @@ log_dest file ./events.jsonl
             let last = report.reports.last().unwrap();
             assert_eq!(last.status, DirectiveStatus::Blocking, "{line}");
             assert!(last.reason.contains(why), "{line}: {}", last.reason);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `protocol http_api` is the web page of Mosquitto's own state, which its
+    /// Docker image opens on port 9883: the listener is not opened, the start
+    /// says so, and the others serve.
+    #[test]
+    fn a_listener_of_the_web_page_is_not_opened() {
+        let dir = temp_dir("web-page");
+        let mqtt = "listener 1883\nallow_anonymous true\n";
+        for (lines, port) in [
+            // The file of the image of Mosquitto 2.1.
+            (
+                "listener 9883\nprotocol http_api\nhttp_dir /usr/share/mosquitto/dashboard\n",
+                9883,
+            ),
+            // In the other order, with files that nobody reads.
+            (
+                "listener 9884 127.0.0.1\nhttp_dir /srv\ncertfile /absent\nkeyfile /absent\nprotocol http_api\n",
+                9884,
+            ),
+        ] {
+            for text in [format!("{mqtt}{lines}"), format!("{lines}{mqtt}")] {
+                let (report, parsed) = check(&dir, "page.conf", &text);
+                assert!(report.ok, "{text}: {report:?}");
+                let served: Vec<u16> = parsed.unwrap().listeners.iter().map(|on| on.port).collect();
+                assert_eq!(served, [1883], "{text}");
+                let [warning] = &report.warnings[..] else {
+                    panic!("{text}: {:?}", report.warnings);
+                };
+                assert!(
+                    warning.starts_with(&format!("listener {port} (")),
+                    "{warning}"
+                );
+                assert!(warning.contains("is not opened"), "{warning}");
+                for directive in ["listener", "http_dir"] {
+                    let line = report
+                        .reports
+                        .iter()
+                        .rfind(|r| r.directive == directive && r.reason.contains("not opened"));
+                    let line = line.unwrap_or_else(|| panic!("{directive}: {report:?}"));
+                    assert_eq!(line.status, DirectiveStatus::Translated);
+                }
+            }
+        }
+        // The last `protocol` of a listener is its own.
+        let (report, parsed) = check(
+            &dir,
+            "page.conf",
+            &format!("{mqtt}protocol http_api\nprotocol mqtt\n"),
+        );
+        assert!(report.ok && report.warnings.is_empty(), "{report:?}");
+        assert_eq!(parsed.unwrap().listeners.len(), 1);
+        // Nobody could connect; and the files of a listener that serves MQTT
+        // are asked of a web server.
+        for (text, why) in [
+            (
+                "listener 9883\nprotocol http_api\n".to_owned(),
+                "no listener serves MQTT",
+            ),
+            ("protocol http_api\n".to_owned(), "no listener serves MQTT"),
+            (
+                format!("protocol http_api\n{mqtt}"),
+                "applies to no listener",
+            ),
+        ] {
+            let (report, parsed) = check(&dir, "page.conf", &text);
+            assert!(!report.ok && parsed.is_none(), "{text}");
+            assert!(
+                report.errors.iter().any(|e| e.contains(why)),
+                "{text}: {report:?}"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
