@@ -3,8 +3,9 @@
 (* log `.mlog`, its successor `.mlog.next`, and their names in the           *)
 (* directory. A checkpoint moves the file from the base of one log to the    *)
 (* base of the next, by a commit in the file or by a rename that replaces    *)
-(* it. Power may fail and the process may be killed at any step, those of    *)
-(* the starts that follow among them.                                        *)
+(* it. A checkpoint that is asked for, at a stop, saves the state first and  *)
+(* replaces its log then. Power may fail and the process may be killed at    *)
+(* any step, those of the starts that follow among them.                     *)
 (*                                                                           *)
 (* A frame is one operation, and moves the revision by one. A name is        *)
 (* visible as soon as it changes and survives a power cut once the directory *)
@@ -21,13 +22,18 @@ CONSTANTS
                             (* be lost                                      *)
     SEAL_BEFORE_CUT,        (* a log is sealed with a frame that its writer *)
                             (* gave up at its end                           *)
+    WRITE_AFTER_FAILED_SAVE, (* the log whose checkpoint was asked for goes *)
+                            (* on when that checkpoint is reported failed   *)
+    SAVE_BEFORE_NAMES,      (* a promotion whose result cannot be read is   *)
+                            (* repaired without a sync of the directory     *)
     TRUST_COMMIT_FOUND      (* who takes a commit found in the file for a   *)
                             (* durable one: nobody, a retry or a start      *)
 
 ASSUME /\ MAX_OPS \in Nat \ {0}
        /\ MAX_CUTS \in Nat
        /\ MAX_KILLS \in Nat
-       /\ {COMMIT_IN_PIECES, ANSWER_BEFORE_DIR_SYNC, SEAL_BEFORE_CUT} \subseteq BOOLEAN
+       /\ {COMMIT_IN_PIECES, ANSWER_BEFORE_DIR_SYNC, SEAL_BEFORE_CUT,
+           WRITE_AFTER_FAILED_SAVE, SAVE_BEFORE_NAMES} \subseteq BOOLEAN
        /\ TRUST_COMMIT_FOUND \in {"nobody", "retry", "start"}
 
 OPS == 1..MAX_OPS
@@ -48,7 +54,8 @@ VARIABLES
     rev, live,  (* the state in memory                                      *)
     tail,       (* clean; written: a frame not synced; left: given up       *)
     due,        (* a sync of the directory is owed                          *)
-    rot         (* none, sealed, next (`.mlog.next` has its name), written  *)
+    rot         (* none, sealed, next (`.mlog.next` has its name), written; *)
+                (* saving, saved: of a checkpoint that is asked for         *)
 
 vars == <<segs, vis, dur, file, held, answered, nextOp, cuts, kills,
           phase, active, rev, live, tail, due, rot>>
@@ -90,7 +97,7 @@ WriteFrame ==
     /\ phase = "running"
     /\ nextOp \in OPS
     /\ tail = "clean"
-    /\ rot # "sealed"
+    /\ rot \notin {"sealed", "saving", "saved"}
     /\ ~due \/ (ANSWER_BEFORE_DIR_SYNC /\ rot = "next")
     /\ segs' = [segs EXCEPT ![active].ops = Append(@, nextOp)]
     /\ nextOp' = nextOp + 1
@@ -202,18 +209,58 @@ ReplaceFile ==
     /\ UNCHANGED <<segs, vis, answered, nextOp, faults, phase,
                    active, rev, live, tail>>
 
+(* The new log takes the name of the old one. Where the writer cannot tell   *)
+(* that it did, it saves the state and begins a log of its own.              *)
 Promote ==
     /\ phase = "running"
     /\ rot = "written"
     /\ ~due
     /\ vis' = [mlog |-> vis.next, next |-> NONE]
-    /\ \E synced \in BOOLEAN :
-        /\ dur' = IF synced THEN vis' ELSE dur
-        /\ due' = ~synced
+    /\ \/ /\ \E synced \in BOOLEAN :
+              /\ dur' = IF synced THEN vis' ELSE dur
+              /\ due' = ~synced
+          /\ rot' = "none"
+       \/ /\ dur' = dur
+          /\ due' = ~SAVE_BEFORE_NAMES
+          /\ rot' = "saving"
     /\ segs' = Kept(segs, vis', dur')
-    /\ rot' = "none"
     /\ UNCHANGED <<file, held, answered, nextOp, faults, phase,
                    active, rev, live, tail>>
+
+(* A checkpoint that is asked for: the file takes the state in memory, by a  *)
+(* commit or by an image, and its log is as it was. One reported failed may  *)
+(* have reached the file: it is made again before the next frame.            *)
+Save ==
+    /\ phase = "running"
+    /\ rot \in {"none", "saving"}
+    /\ ~due
+    /\ tail # "written"
+    /\ rev > segs[active].base \/ rot = "saving"
+    /\ file' = [rev |-> rev, ops |-> live]
+    /\ \E synced, image \in BOOLEAN :
+        /\ held' = IF synced THEN file' ELSE held
+        /\ due' = (image /\ ~synced)
+        /\ rot' = IF synced \/ image THEN "saved"
+                  ELSE IF WRITE_AFTER_FAILED_SAVE THEN "none"
+                  ELSE "saving"
+    /\ UNCHANGED <<segs, vis, dur, answered, nextOp, faults, phase,
+                   active, rev, live, tail>>
+
+(* The state is saved: an empty log takes the name of the one that led to it. *)
+ReplaceLog ==
+    /\ phase = "running"
+    /\ rot = "saved"
+    /\ ~due
+    /\ LET next == 3 - active IN
+       /\ vis' = [vis EXCEPT !.mlog = next]
+       /\ \E synced \in BOOLEAN :
+           /\ dur' = IF synced THEN vis' ELSE dur
+           /\ due' = ~synced
+       /\ segs' = Kept([segs EXCEPT ![next] = Log(rev)], vis', dur')
+       /\ active' = next
+    /\ tail' = "clean"
+    /\ rot' = "none"
+    /\ UNCHANGED <<file, held, answered, nextOp, faults, phase, rev, live>>
 
 -----------------------------------------------------------------------------
 (* The faults. *)
@@ -267,7 +314,7 @@ Read ==
     /\ phase = "read"
     /\ phase' = IF Lone
                 THEN CASE file.rev = segs[vis.mlog].base -> "serve"
-                       [] file.rev = End(segs[vis.mlog]) -> "fresh"
+                       [] file.rev > segs[vis.mlog].base -> "fresh"
                        [] OTHER -> "refused"
                 ELSE IF ~PairFits THEN "refused"
                 ELSE IF file.rev = segs[vis.next].base THEN "promote"
@@ -277,7 +324,7 @@ Read ==
     /\ segs' = Kept([id \in SEG |-> Synced(segs[id])], vis, vis)
     /\ UNCHANGED <<vis, file, answered, nextOp, faults, memory>>
 
-(* The file is past the whole log: a new one takes its name. *)
+(* The file is past the base of the log: a new one takes its name. *)
 FreshLog ==
     /\ phase = "fresh"
     /\ LET next == 3 - vis.mlog IN
@@ -330,10 +377,9 @@ Serve ==
     /\ live' = With(file, segs[vis.mlog]).ops
     /\ UNCHANGED <<storage, answered, nextOp, faults, tail, due, rot>>
 
-(* All is done. *)
+(* All is done, or the store is refused. *)
 Done ==
-    /\ phase = "running"
-    /\ nextOp \notin OPS
+    /\ phase = "refused" \/ (phase = "running" /\ nextOp \notin OPS)
     /\ UNCHANGED vars
 
 -----------------------------------------------------------------------------
@@ -341,6 +387,7 @@ Next ==
     \/ WriteFrame \/ SyncFrame \/ FrameFails \/ CutFrame \/ SyncDirectory
     \/ Seal \/ NameNext \/ NextNotNamed
     \/ CommitChanges \/ ReplaceFile \/ Promote
+    \/ Save \/ ReplaceLog
     \/ Kill \/ PowerCut
     \/ Read \/ FreshLog \/ CommitPiece \/ StartWritesFile
     \/ StartSyncsFile \/ StartPromotes \/ StartSyncsNames \/ Serve
@@ -369,7 +416,7 @@ TypeOK ==
     /\ live \subseteq OPS
     /\ tail \in {"clean", "written", "left"}
     /\ due \in BOOLEAN
-    /\ rot \in {"none", "sealed", "next", "written"}
+    /\ rot \in {"none", "sealed", "next", "written", "saving", "saved"}
 
 (* No start refuses what the broker left. *)
 NeverRefusesItsStore == phase # "refused"

@@ -155,8 +155,8 @@ class TlsSettingRangeTests(unittest.TestCase):
             (scaled, {"certificate_bytes": 16385}, "FAIL"),
             (scaled, {"chain_certificates": 3}, "FAIL"),
             (scaled, {"chain_certificates": 11}, "FAIL"),
-            # The archived buffer belongs to the archived count alone.
-            (archived, {"max_handshakes": 64}, "FAIL"),
+            (archived, {"max_handshakes": 512, "handshake_ms": 10000}, "PASS"),
+            (archived, {"tls_buffer_bytes": 65536}, "FAIL"),
         )
         for base, change, expected in cases:
             with self.subTest(change=change, expected=expected):

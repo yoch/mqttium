@@ -9,8 +9,7 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
-    "mqttiumd/crates/mqttiumd/src/net.rs",
-    "mqttiumd/crates/mqttiumd/src/net.rs",
+    "mqttiumd/crates/mqttiumd/src/net/tests.rs",
     "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs"
@@ -182,11 +181,11 @@
       "invariant": "NoStaleFirstSend",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
           "test": "every_zero_progress_retry_rechecks_expiry_before_any_byte_can_leave"
         },
         {
-          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
           "test": "expired_retained_publication_never_reaches_the_first_socket_attempt"
         }
       ]

@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The files of a store in log mode across a rotation: the state file moves from the base of one log to the base of the next, by one commit in it or by a rename that replaces it, while power fails and the process is killed at any step, those of the starts that follow among them; nothing answered is lost, nothing is served twice, and no start refuses the store.",
+  "summary": "The files of a store in log mode across a rotation: the state file moves from the base of one log to the base of the next, by one commit in it or by a rename that replaces it, or at a stop is saved before its log is replaced, while power fails and the process is killed at any step, those of the starts that follow among them; nothing answered is lost, nothing is served twice, and no start refuses the store.",
   "issues": [
     648
   ],
@@ -89,6 +89,30 @@
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_changes.rs",
           "test": "a_start_makes_the_commit_it_finds_durable_first"
+        }
+      ]
+    },
+    {
+      "config": "MLogBoundary-mut-write-after-failed-save.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AnsweredIsServed",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
+          "test": "a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart"
+        }
+      ]
+    },
+    {
+      "config": "MLogBoundary-mut-save-before-names.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverRefusesItsStore",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_rotation.rs",
+          "test": "a_promotion_reported_done_is_verified_by_the_identity_of_the_file"
         }
       ]
     },

@@ -4200,9 +4200,11 @@ ok("product-mtls-profile-scaled.json", scaled_tls)
 # in the range the settings accept.
 ok("product-mtls-profile-configured.json", edited(scaled_tls, lambda v: v["details"].update(
     max_handshakes=16, handshake_ms=1000, certificate_bytes=12288, chain_certificates=6)))
-bad("product-mtls-profile-mixed.json", "schema-violation", "/details",
-    "The archived TLS buffer belongs to the archived handshake capacity alone.",
-    edited(archived_tls, lambda v: v["details"].update(max_handshakes=64)))
+ok("product-mtls-profile-current.json", edited(archived_tls, lambda v: v["details"].update(
+    max_handshakes=512, handshake_ms=10000)))
+bad("product-mtls-profile-other-buffer.json", "schema-violation", "/details/tls_buffer_bytes",
+    "The TLS buffer has one of the two sizes it ever had.",
+    edited(archived_tls, lambda v: v["details"].update(tls_buffer_bytes=65536)))
 bad("product-mtls-profile-handshakes-above.json", "schema-violation", "/details/max_handshakes",
     "At most 1,024 TLS handshakes are settable.",
     edited(scaled_tls, lambda v: v["details"].update(max_handshakes=1025)))

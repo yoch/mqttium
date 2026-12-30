@@ -11,10 +11,10 @@ diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs b/mqttiumd/crates/
                      group: target.group,
                  });
              }
-diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
---- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
-+++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -1179,7 +1179,8 @@ impl InlineClaimPlan {
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/admission_claims.rs b/mqttiumd/crates/mqttiumd-core/src/owner/admission_claims.rs
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/admission_claims.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/admission_claims.rs
+@@ -28,7 +28,8 @@ impl InlineClaimPlan {
              target: selected.session,
              target_revision: selected.revision,
              qos: selected.qos,

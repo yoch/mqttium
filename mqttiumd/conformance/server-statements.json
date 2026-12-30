@@ -93,7 +93,7 @@
             "test": "remaining_length_is_canonical_and_at_most_four_bytes"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "noncanonical_header_is_a_malformed_packet_not_clean_eof"
           },
           {
@@ -369,7 +369,7 @@
             "test": "replacement_at_the_full_session_quota_reuses_only_its_own_slot"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+            "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/tests.rs",
             "test": "full_capacity_refuses_a_new_name_but_clean_start_replaces_in_one_slot"
           }
         ],
@@ -2083,11 +2083,11 @@
             "assertion": "expired-copy-deleted"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "expired_queued_publication_is_disposed_without_closing_the_transport"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "expired_retained_publication_never_reaches_the_first_socket_attempt"
           },
           {
@@ -2119,7 +2119,7 @@
             "assertion": "message-expiry-decremented"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "first_positive_progress_freezes_the_value_and_finishes_after_expiry"
           },
           {
@@ -3887,7 +3887,7 @@
             "assertion": "stream-lossless"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "fragmented_and_concatenated_packets_keep_their_boundaries"
           },
           {
@@ -4962,7 +4962,7 @@
             "assertion": "malformed-closed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "noncanonical_header_is_a_malformed_packet_not_clean_eof"
           },
           {
@@ -5200,7 +5200,7 @@
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "noncanonical_header_is_a_malformed_packet_not_clean_eof"
           }
         ],
@@ -7794,7 +7794,7 @@
             "assertion": "violation-closed"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "noncanonical_header_is_a_malformed_packet_not_clean_eof"
           },
           {
@@ -7936,7 +7936,7 @@
             "assertion": "legacy-stream-lossless"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+            "file": "mqttiumd/crates/mqttiumd/src/net/tests.rs",
             "test": "fragmented_and_concatenated_packets_keep_their_boundaries"
           }
         ],

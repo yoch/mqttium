@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::Command;
@@ -29,7 +30,7 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_sqlite::{acquire_writer_lock, save_state_atomic};
 use mqttiumd_store_volatile::log::{ChangesGate, LogWritePoint, StoreHook, StorePoint};
-use mqttiumd_store_volatile::{Contents, LogStore};
+use mqttiumd_store_volatile::{Contents, LogStore, OpenError};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -138,6 +139,15 @@ fn failing_any(points: &[StorePoint], broken: &Arc<Mutex<bool>>) -> StoreHook {
     })
 }
 
+/// The two ways that save a state: the rotation, which seals its log and goes
+/// on in a second one, and the explicit checkpoint, which keeps its log as it
+/// is until the state is saved.
+const WAYS: [(&str, Save); 2] = [
+    ("rotation", LogStore::rotate),
+    ("checkpoint", LogStore::compact),
+];
+type Save = fn(&mut LogStore) -> Result<(), OpenError>;
+
 /// A checkpoint whose save failed after its rename took effect (its
 /// directory sync failed, and so does the sync owed before the
 /// promotion): `<path>` already holds the state at its revision. A write
@@ -146,40 +156,120 @@ fn failing_any(points: &[StorePoint], broken: &Arc<Mutex<bool>>) -> StoreHook {
 /// loss) gives back every acknowledged write.
 #[test]
 fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
-    let dir = temp_dir("checkpoint-sync");
+    for (way, save) in WAYS {
+        let dir = temp_dir("checkpoint-sync");
+        let path = dir.join("store.sqlite");
+        let mut store =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+                .expect("created");
+        for n in 0..3 {
+            store
+                .admin(session(&format!("before-{n}")))
+                .expect("acknowledged");
+        }
+        let broken = Arc::new(Mutex::new(true));
+        store.set_store_hook(Some(failing_any(&CHECKPOINT_DIR_SYNCS, &broken)));
+        assert!(
+            save(&mut store).is_err(),
+            "the checkpoint is reported failed"
+        );
+        *broken.lock().unwrap() = false;
+        // An explicit checkpoint is tried again after a time.
+        let asked = Instant::now();
+        while store.admin(session("after")).is_err() {
+            assert!(asked.elapsed().as_secs() < 20, "{way}: refused");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let expected = store.snapshot().unwrap();
+        drop(store);
+        let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+            .expect("reopen");
+        assert_eq!(
+            again.snapshot().unwrap(),
+            expected,
+            "every acknowledged write"
+        );
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A stop whose checkpoint finds no room, in the file or for another, leaves
+/// the log it had: the next start reads that log without a checkpoint, and
+/// serves while the room is still short.
+#[test]
+fn a_store_stopped_without_room_for_its_checkpoint_starts_without_one() {
+    const TAKE_ROOM: [StorePoint; 4] = [
+        StorePoint::ChangesOpened,
+        StorePoint::ImageWritten,
+        StorePoint::RecoveryCheckpointing,
+        StorePoint::RecoveryImageWritten,
+    ];
+    for contents in [Contents::InMemory, Contents::OnFile] {
+        let dir = temp_dir("stop-without-room");
+        let path = dir.join("store.sqlite");
+        let full = Arc::new(Mutex::new(false));
+        let open = || {
+            LogStore::open_with_contents_and_store_hook(
+                &path,
+                StoreIncarnation::new(9),
+                limits(),
+                contents,
+                failing_any(&TAKE_ROOM, &full),
+            )
+        };
+        let mut store = open().expect("created");
+        store.admin(session("saved")).expect("acknowledged");
+        store.compact().expect("the room is there");
+        store.admin(session("in-the-log")).expect("acknowledged");
+        *full.lock().unwrap() = true;
+        for _ in 0..2 {
+            assert!(store.compact().is_err(), "{contents:?}: no room");
+        }
+        let expected = store.snapshot().unwrap();
+        drop(store);
+
+        let mut store = open().unwrap_or_else(|e| panic!("{contents:?}: refused: {e:?}"));
+        assert_eq!(store.snapshot().unwrap(), expected, "{contents:?}");
+        store.admin(session("while-short")).expect("acknowledged");
+        let expected = store.snapshot().unwrap();
+        *full.lock().unwrap() = false;
+        store.compact().expect("the room is back");
+        store.admin(session("after")).expect("acknowledged");
+        assert_ne!(store.snapshot().unwrap(), expected, "{contents:?}");
+        let expected = store.snapshot().unwrap();
+        drop(store);
+        let store = open().expect("reopen");
+        assert_eq!(store.snapshot().unwrap(), expected, "{contents:?}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A file that is not of the store at `.mlog.next`, beside the log: no open
+/// takes the two together. A stop says so, and replaces neither.
+#[test]
+fn a_stop_beside_a_file_left_at_the_new_segment_name_is_not_reported_done() {
+    let dir = temp_dir("stop-beside-a-file");
     let path = dir.join("store.sqlite");
+    let (wal, next) = (suffixed(&path, ".mlog"), suffixed(&path, ".mlog.next"));
     let mut store =
         LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
             .expect("created");
-    for n in 0..3 {
-        store
-            .admin(session(&format!("before-{n}")))
-            .expect("acknowledged");
-    }
-    let broken = Arc::new(Mutex::new(true));
-    store.set_store_hook(Some(failing_any(&CHECKPOINT_DIR_SYNCS, &broken)));
-    assert!(
-        store.compact().is_err(),
-        "the checkpoint is reported failed"
-    );
-    *broken.lock().unwrap() = false;
-    let mut acknowledged = 0;
-    for n in 0..3 {
-        if store.admin(session(&format!("after-{n}"))).is_ok() {
-            acknowledged += 1;
-        }
-    }
-    assert!(acknowledged > 0, "the store writes again");
+    store.admin(session("in-the-log")).expect("acknowledged");
+    std::fs::write(&next, b"not of the store").unwrap();
+    let log = std::fs::read(&wal).unwrap();
+    assert!(store.compact().is_err(), "a stop that no open can follow");
+    assert_eq!(std::fs::read(&wal).unwrap(), log, "the log is as it was");
+    assert_eq!(std::fs::read(&next).unwrap(), b"not of the store");
     let expected = store.snapshot().unwrap();
     drop(store);
-    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+
+    std::fs::remove_file(&next).unwrap();
+    let store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
         .expect("reopen");
-    assert_eq!(
-        again.snapshot().unwrap(),
-        expected,
-        "every acknowledged write"
-    );
-    drop(again);
+    assert_eq!(store.snapshot().unwrap(), expected);
+    drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -189,62 +279,64 @@ const CHECKPOINT_DIR_SYNCS: [StorePoint; 2] =
     [StorePoint::CheckpointDirSync, StorePoint::DirectorySync];
 
 /// The same failed checkpoint, then a restart at once: the open finds
-/// `<path>` at the new revision and the log based before it (the sealed
-/// `.mlog`, beside `.mlog.next`), and the checkpoint's name may not be
+/// `<path>` at the new revision and the log based before it (sealed, beside
+/// `.mlog.next`, or alone), and the checkpoint's name may not be
 /// durable. That log is the only durable copy of every write acknowledged
 /// since the previous checkpoint: it must not be replaced before the
-/// directory is synced (recovery's sync before the promotion), or a power
+/// directory is synced, or a power
 /// loss could keep the replacement and restore the previous checkpoint.
 #[test]
 fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
-    let dir = temp_dir("reopen-checkpoint-sync");
-    let path = dir.join("store.sqlite");
-    let mut log_path = path.clone().into_os_string();
-    log_path.push(".mlog");
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-            .expect("created");
-    for n in 0..3 {
-        store
-            .admin(session(&format!("before-{n}")))
-            .expect("acknowledged");
+    for (way, save) in WAYS {
+        let dir = temp_dir("reopen-checkpoint-sync");
+        let path = dir.join("store.sqlite");
+        let mut log_path = path.clone().into_os_string();
+        log_path.push(".mlog");
+        let mut store =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+                .expect("created");
+        for n in 0..3 {
+            store
+                .admin(session(&format!("before-{n}")))
+                .expect("acknowledged");
+        }
+        let broken = Arc::new(Mutex::new(true));
+        store.set_store_hook(Some(failing_any(&CHECKPOINT_DIR_SYNCS, &broken)));
+        assert!(
+            save(&mut store).is_err(),
+            "the checkpoint is reported failed"
+        );
+        let expected = store.snapshot().unwrap();
+        drop(store);
+        let old_log = std::fs::read(&log_path).expect("the log");
+        let reopened = LogStore::open_or_create_with_store_hook(
+            &path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            true,
+            failing_any(
+                &[StorePoint::DirectorySync, StorePoint::RecoveryDirSync],
+                &broken,
+            ),
+        );
+        assert_eq!(
+            std::fs::read(&log_path).expect("the log"),
+            old_log,
+            "{way}: the old log is kept byte for byte while the directory sync fails"
+        );
+        assert!(reopened.is_err(), "the open fails with the directory sync");
+        drop(reopened);
+        let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+            .expect("reopen");
+        assert_eq!(
+            again.snapshot().unwrap(),
+            expected,
+            "every acknowledged write"
+        );
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    let broken = Arc::new(Mutex::new(true));
-    store.set_store_hook(Some(failing_any(&CHECKPOINT_DIR_SYNCS, &broken)));
-    assert!(
-        store.compact().is_err(),
-        "the checkpoint is reported failed"
-    );
-    let expected = store.snapshot().unwrap();
-    drop(store);
-    let old_log = std::fs::read(&log_path).expect("the log");
-    let reopened = LogStore::open_or_create_with_store_hook(
-        &path,
-        StoreIncarnation::new(9),
-        limits(),
-        None,
-        true,
-        failing_any(
-            &[StorePoint::DirectorySync, StorePoint::RecoveryDirSync],
-            &broken,
-        ),
-    );
-    assert_eq!(
-        std::fs::read(&log_path).expect("the log"),
-        old_log,
-        "the old log is kept byte for byte while the directory sync fails"
-    );
-    assert!(reopened.is_err(), "the open fails with the directory sync");
-    drop(reopened);
-    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("reopen");
-    assert_eq!(
-        again.snapshot().unwrap(),
-        expected,
-        "every acknowledged write"
-    );
-    drop(again);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A hook that removes the prepared checkpoint image of the store in `dir`
@@ -268,65 +360,68 @@ fn image_vanishes(dir: PathBuf) -> StoreHook {
 
 /// The prepared checkpoint image disappears before its rename: the rename
 /// fails and the temporary name is gone, which does not establish that the
-/// image was installed (here it was not). The compact must fail and keep
-/// the frames of the old log (sealed, its header's flags aside), the
-/// stalled store must refuse another write and leave both segments as they
-/// were, and every earlier acknowledgement is recovered.
+/// image was installed (here it was not). The save must fail and keep
+/// the frames of the old log (its header's flags aside, a rotation seals it),
+/// the stalled store must refuse another write and leave its log or both
+/// segments as they were, and every earlier acknowledgement is recovered.
 #[test]
 fn a_checkpoint_image_gone_before_its_rename_fails_the_compact_and_keeps_the_log() {
-    let dir = temp_dir("image-gone");
-    let path = dir.join("store.sqlite");
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-            .expect("created");
-    for n in 0..3 {
-        store
-            .admin(session(&format!("before-{n}")))
-            .expect("acknowledged");
+    for (way, save) in WAYS {
+        let dir = temp_dir("image-gone");
+        let path = dir.join("store.sqlite");
+        let mut store =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+                .expect("created");
+        for n in 0..3 {
+            store
+                .admin(session(&format!("before-{n}")))
+                .expect("acknowledged");
+        }
+        let expected = store.snapshot().unwrap();
+        let mut log_path = path.clone().into_os_string();
+        log_path.push(".mlog");
+        let old_log = std::fs::read(&log_path).expect("the log");
+        store.set_store_hook(Some(image_vanishes(dir.clone())));
+        assert!(
+            save(&mut store).is_err(),
+            "{way}: a rename whose effect cannot be told fails the save"
+        );
+        let sealed_log = std::fs::read(&log_path).expect("the log");
+        assert_eq!(
+            sealed_log.get(WAL_HEADER_LEN..),
+            old_log.get(WAL_HEADER_LEN..),
+            "the frames of the old log are kept"
+        );
+        let mut next_path = log_path.clone();
+        next_path.push(".next");
+        let next = std::fs::read(&next_path).ok();
+        assert_eq!(next.is_some(), way == "rotation");
+        assert!(
+            store.admin(session("after-stall")).is_err(),
+            "the stalled store refuses another write"
+        );
+        assert_eq!(
+            std::fs::read(&log_path).expect("the log"),
+            sealed_log,
+            "the refused write leaves the old log as it was"
+        );
+        assert_eq!(
+            std::fs::read(&next_path).ok(),
+            next,
+            "and the second segment"
+        );
+        assert_eq!(store.snapshot().unwrap(), expected, "nothing applied");
+        drop(store);
+        let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+            .expect("reopen");
+        assert_eq!(
+            again.snapshot().unwrap(),
+            expected,
+            "every acknowledged write"
+        );
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    let expected = store.snapshot().unwrap();
-    let mut log_path = path.clone().into_os_string();
-    log_path.push(".mlog");
-    let old_log = std::fs::read(&log_path).expect("the log");
-    store.set_store_hook(Some(image_vanishes(dir.clone())));
-    assert!(
-        store.compact().is_err(),
-        "a rename whose effect cannot be told fails the compact"
-    );
-    let sealed_log = std::fs::read(&log_path).expect("the log");
-    assert_eq!(
-        sealed_log.get(WAL_HEADER_LEN..),
-        old_log.get(WAL_HEADER_LEN..),
-        "the frames of the old log are kept"
-    );
-    let mut next_path = log_path.clone();
-    next_path.push(".next");
-    let next = std::fs::read(&next_path).expect("the second segment");
-    assert!(
-        store.admin(session("after-stall")).is_err(),
-        "the stalled store refuses another write"
-    );
-    assert_eq!(
-        std::fs::read(&log_path).expect("the log"),
-        sealed_log,
-        "the refused write leaves the old log as it was"
-    );
-    assert_eq!(
-        std::fs::read(&next_path).expect("the second segment"),
-        next,
-        "and the second segment"
-    );
-    assert_eq!(store.snapshot().unwrap(), expected, "nothing applied");
-    drop(store);
-    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("reopen");
-    assert_eq!(
-        again.snapshot().unwrap(),
-        expected,
-        "every acknowledged write"
-    );
-    drop(again);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A writer stopped with a complete frame written and not synced
@@ -415,7 +510,7 @@ fn a_recovery_syncs_a_replayed_frame_of_the_second_segment_before_exposing_it() 
     store.admin(session("before")).expect("acknowledged");
     let broken = Arc::new(Mutex::new(true));
     store.set_store_hook(Some(failing(StorePoint::ImageWritten, &broken)));
-    assert!(store.compact().is_err(), "the image is not installed");
+    assert!(store.rotate().is_err(), "the image is not installed");
     assert!(next_path.exists(), "a rotation in progress");
     store.admin(session("synced")).expect("acknowledged");
     let held = store.snapshot().unwrap();
@@ -765,7 +860,7 @@ fn a_killed_file_opened_as_a_log_keeps_its_last_commits() {
                 Ok(())
             });
             refusal.world.store.set_changes_gate(Some(copied));
-            refusal.world.store.compact().expect("a checkpoint");
+            refusal.world.store.rotate().expect("a checkpoint");
             assert_ne!(std::fs::metadata(suffixed(path, "-wal")).unwrap().len(), 0);
             refusal.left()
         });
@@ -794,7 +889,7 @@ fn a_rotation_left_half_done_is_completed_before_a_change_of_limits() {
                     hook,
                 )
                 .expect("log");
-                log.set_retry_pause(std::time::Duration::from_secs(3_600));
+                log.set_retry_pause(Duration::from_secs(3_600));
                 if !sealed {
                     // What follows is in the second log.
                     let created = log.admin(session("before")).unwrap();
@@ -802,12 +897,12 @@ fn a_rotation_left_half_done_is_completed_before_a_change_of_limits() {
                         unreachable!("{created:?}");
                     };
                     log.admin(AdminCommand::DeleteSession { session }).unwrap();
-                    log.compact().expect_err("no image");
+                    log.rotate().expect_err("no image");
                 }
                 log
             });
             if sealed {
-                refusal.world.store.compact().expect_err("no image");
+                refusal.world.store.rotate().expect_err("no image");
             }
             let left = refusal.left();
             let next = std::fs::metadata(suffixed(path, ".mlog.next")).expect("half done");

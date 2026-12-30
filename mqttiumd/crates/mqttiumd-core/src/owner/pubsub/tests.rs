@@ -38,33 +38,6 @@ fn a_live_message_reaches_its_clients_in_any_order() {
 }
 
 /// Used by the tests only.
-impl super::VolatileQueue {
-    pub(in crate::owner) fn to_vec(
-        &self,
-    ) -> (alloc::vec::Vec<super::LaneMarks>, alloc::vec::Vec<Volatile>) {
-        let marks = self.sent.iter().map(|(generation, sent)| {
-            let lane = self.lanes.get(generation);
-            let asked = lane.is_some_and(|lane| lane.asked.is_some());
-            (*generation, sent.given, sent.gone, asked)
-        });
-        let marks = marks.collect();
-        let mut queued = alloc::vec::Vec::with_capacity(self.parked_len + self.pending.len());
-        queued.extend(
-            self.lanes
-                .values()
-                .flat_map(|lane| lane.parked.iter().cloned()),
-        );
-        queued.extend(self.pending.iter().cloned());
-        (marks, queued)
-    }
-
-    /// What its messages count.
-    pub(in crate::owner) fn counted(&self) -> u64 {
-        self.taken_bytes()
-    }
-}
-
-/// Used by the tests only.
 impl super::State {
     pub(in crate::owner) fn rebuild_indices(&mut self) {
         self.connections.rebuild_indices();
