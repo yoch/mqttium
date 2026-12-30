@@ -4,7 +4,7 @@
 its session are in flight on its previous connection. It is runtime-tier
 evidence (ADR 0044): its actions are the steps of `connect`,
 `start_takeover`, `pump_will_connects`, `close`, `finish_close` and
-`collect_written` in `crates/mqttiumd/src/runtime.rs`, of `ConnCore::stop`
+`collect_written` in `crates/mqttiumd/src/runtime.rs` and `runtime/written.rs`, of `ConnCore::stop`
 and `ConnCore::finish_task` in `net.rs`, and of `plan_frame_result` in
 `crates/mqttiumd-core/src/owner.rs`. `MDisconnectQueue` models the order
 of the packets the old connection writes once a DISCONNECT is queued for
