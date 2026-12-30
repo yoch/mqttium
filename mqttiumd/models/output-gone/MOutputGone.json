@@ -9,7 +9,7 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-contract/src/live.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/volatile/tests.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
     "mqttiumd/crates/mqttiumd/src/net/live_tests.rs",
     "mqttiumd/crates/mqttiumd/src/net/live_loom_tests.rs",
@@ -203,7 +203,7 @@
       "invariant": "NobodyWaitsBesideRoom",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/volatile/tests.rs",
           "test": "a_few_long_messages_wake_the_core_when_half_have_left"
         },
         {
@@ -271,7 +271,7 @@
       "invariant": "WhatIsCountedIsKept",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/volatile/tests.rs",
           "test": "a_message_written_leaves_memory_before_the_core_looks"
         }
       ]
