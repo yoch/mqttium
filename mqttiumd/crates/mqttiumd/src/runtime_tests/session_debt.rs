@@ -70,6 +70,18 @@ fn frames_turning(
     read
 }
 
+/// Whole turns until the store has dropped the answer that `control` asks it
+/// to drop, then one after the delay of its resolution.
+fn dropped_then_resolved(runtime: &mut Runtime<'_>, control: &Path) {
+    let deadline = Instant::now() + PATIENCE;
+    while control.exists() {
+        assert!(Instant::now() < deadline, "no answer was dropped");
+        runtime.turn_at(Instant::now()).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    resolve_what_is_unknown(runtime);
+}
+
 /// A client connected with no Keep Alive: its silence ends nothing.
 fn silent(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut client) = peer(runtime);
@@ -128,7 +140,9 @@ fn a_retained_qos0_publication_committed_by_a_resolution_reaches_an_idle_subscri
         fence_pending_retained(runtime);
         let (_, mut subscribed) = silent(runtime, b"debt-subscriber");
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
-        std::fs::write(controls.join("drop-next-retainedqos0-result"), []).unwrap();
+        let control = controls.join("drop-next-retainedqos0-result");
+        std::fs::write(&control, []).unwrap();
+        dropped_then_resolved(runtime, &control);
         let read = frames_turning(runtime, &mut subscribed, PATIENCE, |read| !read.is_empty());
         assert!(
             resolved(directory),
@@ -161,10 +175,12 @@ fn a_subscription_committed_by_a_resolution_sends_its_retained_value_after_its_s
             false
         });
         assert!(quiet.is_empty(), "{case}: {quiet:x?}");
-        std::fs::write(controls.join("drop-next-subscriptions-result"), []).unwrap();
+        let control = controls.join("drop-next-subscriptions-result");
+        std::fs::write(&control, []).unwrap();
         runtime
             .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
             .unwrap();
+        dropped_then_resolved(runtime, &control);
         let read = frames_turning(runtime, &mut subscribed, PATIENCE, |read| read.len() >= 2);
         assert!(
             resolved(directory),
@@ -279,6 +295,7 @@ fn a_session_waiting_for_an_unknown_pubrel_ready_answer_reads_nothing() {
         );
 
         std::fs::remove_file(controls.join("hold-pubrel-ready-result")).unwrap();
+        resolve_what_is_unknown(runtime);
         let published = |read: &[(u8, Vec<u8>)]| read.iter().any(|(kind, _)| kind & 0xf0 == 0x30);
         let released =
             |read: &[(u8, Vec<u8>)]| read.iter().filter(|(kind, _)| *kind == 0x62).count();

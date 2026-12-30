@@ -1081,6 +1081,14 @@ fn read_frame(client: &mut impl Read) -> (u8, Vec<u8>) {
     try_read_frame(client).unwrap()
 }
 
+/// One turn as after a wait of `RESOLUTION_DELAY`: every store answer that has
+/// not come is asked for again.
+#[track_caller]
+fn resolve_what_is_unknown(runtime: &mut Runtime<'_>) {
+    let due = Instant::now() + Duration::from_millis(RESOLUTION_DELAY.get());
+    runtime.turn_at(due).unwrap();
+}
+
 /// The identifiers of the last publication that has a place in the window of its
 /// connection, and of the one that finds none.
 const LAST: u16 = crate::capacities::DEFAULT_INFLIGHT;
@@ -3182,8 +3190,8 @@ fn a_connection_keeps_at_most_its_window_of_business_packets_waiting() {
 #[test]
 fn deliveries_keep_the_order_of_reception_when_an_earlier_store_result_is_late() {
     use codec::Version::{V5, V311};
-    // Each case waits for a resolution, which takes seconds: the four run
-    // side by side, each with a runtime and a store of its own.
+    // The four cases run side by side, each with a runtime and a store of
+    // its own.
     std::thread::scope(|cases| {
         for (version, qos) in [(V5, 1u8), (V5, 2), (V311, 1), (V311, 2)] {
             cases.spawn(move || late_first_result(version, qos));
@@ -3261,10 +3269,10 @@ fn late_first_result(version: codec::Version, qos: u8) {
                     );
                 }
 
-                // The core resolves an unknown result on a deadline of
-                // seconds, with whole turns and not only the passes of
-                // `pump`.
+                // The core resolves an unknown result once its deadline has
+                // passed, with whole turns and not only the passes of `pump`.
                 std::fs::remove_file(&hold).unwrap();
+                resolve_what_is_unknown(runtime);
                 let deadline = Instant::now() + PATIENCE;
                 let mut acknowledged = Vec::new();
                 while acknowledged.len() < 2 {
@@ -3370,10 +3378,10 @@ fn pubrels_keep_the_order_of_the_pubrecs_when_an_earlier_store_result_is_late() 
                     );
                 }
 
-                // The core resolves an unknown result on a deadline of
-                // seconds, with whole turns and not only the passes of
-                // `pump`.
+                // The core resolves an unknown result once its deadline has
+                // passed, with whole turns and not only the passes of `pump`.
                 std::fs::remove_file(&hold).unwrap();
+                resolve_what_is_unknown(runtime);
                 let deadline = Instant::now() + PATIENCE;
                 let mut released = Vec::new();
                 while released.len() < delivered.len() {

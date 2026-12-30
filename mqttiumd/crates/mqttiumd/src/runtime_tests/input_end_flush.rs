@@ -5,6 +5,7 @@
 //! decision, and a frame the transport wrote is not failed by it.
 use super::*;
 use mqttiumd_contract::outcome::RejectReason;
+use std::io::ErrorKind;
 use std::net::Shutdown;
 
 /// Waits until the transport of `generation` has queued the end of its
@@ -213,14 +214,32 @@ fn a_refusal_written_before_its_flush_is_armed_keeps_the_ends_close_code() {
     });
 }
 
-/// The kinds of every frame `client` reads until the end of its stream.
-fn frames_to_end(client: &mut TcpStream) -> Vec<u8> {
-    client.set_read_timeout(Some(PATIENCE)).unwrap();
+/// The kinds of every frame `client` reads until the end of its stream, the
+/// broker served meanwhile.
+#[track_caller]
+fn frames_to_end(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> Vec<u8> {
+    let deadline = Instant::now() + PATIENCE;
     let mut kinds = Vec::new();
-    while let Ok((kind, _)) = try_read_frame(client) {
-        kinds.push(kind);
+    loop {
+        client
+            .set_read_timeout(Some(Duration::from_millis(2)))
+            .unwrap();
+        match client.peek(&mut [0]) {
+            Ok(0) => return kinds,
+            Ok(_) => {
+                client.set_read_timeout(Some(PATIENCE)).unwrap();
+                kinds.push(read_frame(client).0);
+            }
+            Err(error) => {
+                assert!(
+                    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                    "the stream did not end: {error}"
+                );
+                assert!(Instant::now() < deadline, "the stream did not end");
+                pump(runtime);
+            }
+        }
     }
-    kinds
 }
 
 /// Waits until the transport of `generation` holds a frame whose first
@@ -260,7 +279,7 @@ fn an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close(
         end_queued(runtime, generation);
         runtime.connections().unwrap();
         pause.hold_output(false);
-        let kinds = frames_to_end(&mut client);
+        let kinds = frames_to_end(runtime, &mut client);
         assert!(
             kinds.contains(&0x40) && kinds.iter().any(|kind| kind & 0xf6 == 0x32),
             "what was queued before the end was lost: {kinds:02x?}"
