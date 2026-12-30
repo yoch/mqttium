@@ -2221,6 +2221,7 @@ impl LogStore {
             self.repair_now()?;
         }
         if self.store.revision > self.wal_base_rev {
+            self.next_name_is_free()?;
             self.repair = Some(Repair::Checkpoint);
             self.repair_now()?;
         }
@@ -2247,6 +2248,18 @@ impl LogStore {
     pub fn rotate(&mut self) -> Result<(), OpenError> {
         self.start_rotation()?;
         self.advance_rotation(Advance::Join)
+    }
+
+    /// Without a rotation nothing of the store is at `.mlog.next`: a file
+    /// there is someone else's, and no open takes it beside the log.
+    fn next_name_is_free(&mut self) -> Result<(), OpenError> {
+        match named(&self.next_path).map_err(OpenError::WriterLock)? {
+            Named::Missing => Ok(()),
+            Named::File(_) | Named::Other => {
+                self.stalled = true;
+                Err(OpenError::Corrupt)
+            }
+        }
     }
 
     /// Cuts the log appended to back to its end, durably, if a failed cut
@@ -2321,13 +2334,7 @@ impl LogStore {
             self.repair = Some(Repair::Checkpoint);
             return self.repair_now();
         }
-        match named(&self.next_path).map_err(OpenError::WriterLock)? {
-            Named::Missing => {}
-            Named::File(_) | Named::Other => {
-                self.stalled = true;
-                return Err(OpenError::Corrupt);
-            }
-        }
+        self.next_name_is_free()?;
         // The sealed segment must end at `R1` for recovery: a frame that was
         // not committed and that a failed cut left past the end is cut
         // first, durably, or the rotation is refused.
@@ -2962,7 +2969,10 @@ impl LogStore {
             // may lie in a file no name leads to. The whole state is
             // checkpointed and a fresh log rooted there (`repair_now`),
             // before any other frame is written. A file left at
-            // `.mlog.next` is no state the store leaves: a stall below.
+            // `.mlog.next` is no state the store leaves: a stall below. The
+            // names are synced before that checkpoint: a state later than
+            // both segments beside the pair is one that no open takes.
+            self.dir_sync_due = true;
             self.compact_at = self.checkpoint_bytes;
             self.repair = Some(Repair::Checkpoint);
             return Ok(());

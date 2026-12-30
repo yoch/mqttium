@@ -4,8 +4,8 @@
 (* directory. A checkpoint moves the file from the base of one log to the    *)
 (* base of the next, by a commit in the file or by a rename that replaces    *)
 (* it. A checkpoint that is asked for, at a stop, saves the state first and  *)
-(* replaces its log then. Power may fail and the process may be killed at any step, those of    *)
-(* the starts that follow among them.                                        *)
+(* replaces its log then. Power may fail and the process may be killed at    *)
+(* any step, those of the starts that follow among them.                     *)
 (*                                                                           *)
 (* A frame is one operation, and moves the revision by one. A name is        *)
 (* visible as soon as it changes and survives a power cut once the directory *)
@@ -24,6 +24,8 @@ CONSTANTS
                             (* gave up at its end                           *)
     WRITE_AFTER_FAILED_SAVE, (* the log whose checkpoint was asked for goes *)
                             (* on when that checkpoint is reported failed   *)
+    SAVE_BEFORE_NAMES,      (* a promotion whose result cannot be read is   *)
+                            (* repaired without a sync of the directory     *)
     TRUST_COMMIT_FOUND      (* who takes a commit found in the file for a   *)
                             (* durable one: nobody, a retry or a start      *)
 
@@ -31,7 +33,7 @@ ASSUME /\ MAX_OPS \in Nat \ {0}
        /\ MAX_CUTS \in Nat
        /\ MAX_KILLS \in Nat
        /\ {COMMIT_IN_PIECES, ANSWER_BEFORE_DIR_SYNC, SEAL_BEFORE_CUT,
-           WRITE_AFTER_FAILED_SAVE} \subseteq BOOLEAN
+           WRITE_AFTER_FAILED_SAVE, SAVE_BEFORE_NAMES} \subseteq BOOLEAN
        /\ TRUST_COMMIT_FOUND \in {"nobody", "retry", "start"}
 
 OPS == 1..MAX_OPS
@@ -207,16 +209,21 @@ ReplaceFile ==
     /\ UNCHANGED <<segs, vis, answered, nextOp, faults, phase,
                    active, rev, live, tail>>
 
+(* The new log takes the name of the old one. Where the writer cannot tell   *)
+(* that it did, it saves the state and begins a log of its own.              *)
 Promote ==
     /\ phase = "running"
     /\ rot = "written"
     /\ ~due
     /\ vis' = [mlog |-> vis.next, next |-> NONE]
-    /\ \E synced \in BOOLEAN :
-        /\ dur' = IF synced THEN vis' ELSE dur
-        /\ due' = ~synced
+    /\ \/ /\ \E synced \in BOOLEAN :
+              /\ dur' = IF synced THEN vis' ELSE dur
+              /\ due' = ~synced
+          /\ rot' = "none"
+       \/ /\ dur' = dur
+          /\ due' = ~SAVE_BEFORE_NAMES
+          /\ rot' = "saving"
     /\ segs' = Kept(segs, vis', dur')
-    /\ rot' = "none"
     /\ UNCHANGED <<file, held, answered, nextOp, faults, phase,
                    active, rev, live, tail>>
 
@@ -228,7 +235,7 @@ Save ==
     /\ rot \in {"none", "saving"}
     /\ ~due
     /\ tail # "written"
-    /\ rev > segs[active].base
+    /\ rev > segs[active].base \/ rot = "saving"
     /\ file' = [rev |-> rev, ops |-> live]
     /\ \E synced, image \in BOOLEAN :
         /\ held' = IF synced THEN file' ELSE held

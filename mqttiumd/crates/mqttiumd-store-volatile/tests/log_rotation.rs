@@ -1502,6 +1502,19 @@ fn promotion_whose_name_is_replaced(at_the_cap: bool) {
             &script.lock().unwrap().seen[from..]
         );
     }
+    // The rename took effect and no sync of the directory followed it: the
+    // state is saved once one has, or a power loss brings back the pair
+    // beside a state later than both of its segments, which no open takes.
+    let synced = position(&script, promoted, StorePoint::DirectorySync);
+    let saved = [StorePoint::ChangesOpened, StorePoint::ImageIdentifying]
+        .into_iter()
+        .filter_map(|point| position(&script, promoted, point))
+        .min();
+    assert!(
+        matches!((synced, saved), (Some(d), Some(s)) if d < s),
+        "the names before the state: {:?}",
+        &script.lock().unwrap().seen[promoted..]
+    );
     let expected = run.world.store.snapshot().unwrap();
     let Run {
         dir, path, world, ..

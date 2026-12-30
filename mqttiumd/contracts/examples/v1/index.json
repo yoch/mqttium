@@ -202,6 +202,7 @@
     "contracts/examples/v1/valid/product-mtls-profile.json",
     "contracts/examples/v1/valid/product-mtls-profile-scaled.json",
     "contracts/examples/v1/valid/product-mtls-profile-configured.json",
+    "contracts/examples/v1/valid/product-mtls-profile-current.json",
     "contracts/examples/v1/valid/product-secure-authorization-refused.json",
     "contracts/examples/v1/valid/product-hook-tls-frame-sealed.json",
     "contracts/examples/v1/valid/product-hook-tls-frame-first_bytes.json"
@@ -2848,10 +2849,10 @@
       "why": "Infinite detachment has no finite deadline; legacy null remains readable."
     },
     {
-      "file": "contracts/examples/v1/invalid/product-mtls-profile-mixed.json",
+      "file": "contracts/examples/v1/invalid/product-mtls-profile-other-buffer.json",
       "code": "schema-violation",
-      "pointer": "/details",
-      "why": "The archived TLS buffer belongs to the archived handshake capacity alone."
+      "pointer": "/details/tls_buffer_bytes",
+      "why": "The TLS buffer has one of the two sizes it ever had."
     },
     {
       "file": "contracts/examples/v1/invalid/product-mtls-profile-handshakes-above.json",

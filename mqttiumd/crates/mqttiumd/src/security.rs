@@ -30,7 +30,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const HANDSHAKE_BYTES: usize = 64 * 1024;
 pub const CHAIN_BYTES: usize = 32 * 1024;
-pub const TLS_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// The most that the TLS library holds to send. A record of 16 KiB at most is
+/// given to it at once, when it has nothing else.
+pub const TLS_BUFFER_BYTES: usize = 96 * 1024;
 const PEM_BYTES: usize = 48 * 1024;
 const KEY_BYTES: usize = 16 * 1024;
 const FIELD_BYTES: usize = 1024;

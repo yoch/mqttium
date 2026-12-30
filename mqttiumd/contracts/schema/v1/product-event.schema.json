@@ -1219,26 +1219,7 @@
               "early_data": {
                 "const": false
               }
-            },
-            "oneOf": [
-              {
-                "properties": {
-                  "max_handshakes": {
-                    "const": 8
-                  },
-                  "tls_buffer_bytes": {
-                    "const": 98304
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "tls_buffer_bytes": {
-                    "const": 2097152
-                  }
-                }
-              }
-            ]
+            }
           }
         }
       }
