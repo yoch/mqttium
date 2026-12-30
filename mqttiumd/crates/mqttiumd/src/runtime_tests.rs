@@ -996,6 +996,30 @@ fn detach(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
     });
 }
 
+/// The rests between the passes of a wait: short ones at first, for what comes
+/// within a pass or two, then of one millisecond.
+struct Rests(Duration);
+
+impl Rests {
+    const LONGEST: Duration = Duration::from_millis(1);
+
+    fn new() -> Self {
+        Self(Duration::from_micros(50))
+    }
+
+    fn rest(&mut self) {
+        thread::sleep(self.0);
+        self.0 = Self::LONGEST.min(self.0 * 2);
+    }
+}
+
+/// `TcpStream::peek` of one byte, which never waits.
+fn peek_now(client: &TcpStream) -> std::io::Result<usize> {
+    use nix::libc::{MSG_DONTWAIT, MSG_PEEK};
+    let mut byte = [std::mem::MaybeUninit::uninit()];
+    socket2::SockRef::from(client).recv_with_flags(&mut byte, MSG_PEEK | MSG_DONTWAIT)
+}
+
 /// `until` for a wait that spans several durable commits, one after the
 /// other: its budget is that of the commits on a slow disk.
 #[track_caller]
@@ -1005,9 +1029,10 @@ fn until_within(
     condition: impl Fn(&Runtime<'_>) -> bool,
 ) {
     let deadline = Instant::now() + budget;
+    let mut rests = Rests::new();
     while !condition(runtime) && Instant::now() < deadline {
         pump(runtime);
-        thread::sleep(Duration::from_millis(1));
+        rests.rest();
     }
     assert!(
         condition(runtime),
@@ -1031,26 +1056,19 @@ fn until_within(
 #[track_caller]
 fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u8>) {
     let deadline = Instant::now() + PATIENCE;
-    let mut first = [0u8; 1];
-    client
-        .set_read_timeout(Some(Duration::from_millis(2)))
-        .unwrap();
+    let mut rests = Rests::new();
     loop {
-        match client.peek(&mut first) {
+        match peek_now(client) {
             Ok(0) => panic!("peer closed before any frame byte arrived"),
             Ok(_) => break,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,
                     "no frame arrived; {}",
                     runtime.rest_report()
                 );
                 pump(runtime);
+                rests.rest();
             }
             Err(err) => panic!("peek failed waiting for frame: {err:?}"),
         }

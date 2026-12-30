@@ -235,6 +235,14 @@ fn a_persistently_undecided_open_is_closed_silently_and_reconciled_later() {
             assert_eq!(probes(), 1, "one prompt resolution before the close");
             assert!(runtime.owner.session_status().lifecycle_pending);
             std::fs::remove_file(&failing).unwrap();
+            // The prompt resolution was asked for before the CONNECT deadline.
+            let half = Duration::from_millis(RESOLUTION_DELAY.get() / 2);
+            for _ in 0..20 {
+                runtime.turn_at(Instant::now() + half).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(probes(), 1, "resolved again before the full delay");
+            resolve_what_is_unknown(runtime);
             until_timed(runtime, |r| {
                 !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
             });
@@ -347,6 +355,7 @@ fn a_burst_of_opens_on_a_failing_medium_stays_bounded() {
                 "the answers are not recorded one by one"
             );
             std::fs::remove_file(&failing).unwrap();
+            resolve_what_is_unknown(runtime);
             until_timed(runtime, |r| {
                 !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
             });
