@@ -378,7 +378,10 @@ fn the_places_behind_a_waiting_publication_count() {
             cold.map_or(0, |cold| cold.behind.iter().len())
         };
         until(runtime, |r| kept(r) == BEHIND_PACKETS);
-        until(runtime, |_| room.count() > 55 * 1_024);
+        // Each place holds its packet and its identifier, and the first 2,048
+        // bytes of a connection do not count.
+        let places = BEHIND_PACKETS * (size_of::<behind::Packet>() + size_of::<u16>());
+        until(runtime, |_| room.count() >= places - 2_048);
         for _ in 0..LAST {
             assert_eq!(served_frame(runtime, &mut holder).0, 0x50);
         }

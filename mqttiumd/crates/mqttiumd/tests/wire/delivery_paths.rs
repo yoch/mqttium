@@ -256,6 +256,17 @@ fn subscribe_v5(stream: &mut TcpStream, pid: u16, filter: &str, qos: u8) {
     );
 }
 
+/// The index of a message in its payload: eight bytes, whatever the processor.
+fn index_bytes(index: usize) -> [u8; 8] {
+    u64::try_from(index).unwrap().to_be_bytes()
+}
+
+fn index_in(payload: &[u8]) -> usize {
+    u64::from_be_bytes(payload[..8].try_into().unwrap())
+        .try_into()
+        .unwrap()
+}
+
 fn publish_packet(qos: u8, retain: bool, pid: Option<u16>, topic: &str, payload: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(topic.len() + payload.len() + 8);
     push_str(topic, &mut body);
@@ -323,7 +334,7 @@ fn run_fanout_1x16(mode: &'static str, total: usize) {
                 let (qos, _retain, topic, pid, payload) = decode_v5_publish(hdr, &body);
                 assert_eq!(qos, 1);
                 assert_eq!(topic, "fanout/topic");
-                let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+                let got = index_in(&payload);
                 assert_eq!(
                     got, expected,
                     "sub {i} out of FIFO order in {mode}: expected {expected}, got {got}"
@@ -349,7 +360,7 @@ fn run_fanout_1x16(mode: &'static str, total: usize) {
         while sent < total && sent - acked < window {
             let pid = ((sent % 60_000) + 1) as u16;
             let mut payload = [0u8; 64];
-            payload[..8].copy_from_slice(&sent.to_be_bytes());
+            payload[..8].copy_from_slice(&index_bytes(sent));
             pub_stream
                 .write_all(&publish_packet(
                     1,
@@ -412,7 +423,7 @@ fn slow_subscriber_isolation_and_fifo_drain() {
                 let (hdr, body) = read_packet(&mut sub).unwrap();
                 assert_eq!(hdr & 0xf0, 0x30);
                 let (_qos, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-                let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+                let got = index_in(&payload);
                 assert_eq!(got, expected, "slow-sub FIFO violation");
                 thread::sleep(slow_ack_delay);
                 send_ack(&mut sub, 0x40, pid.unwrap());
@@ -434,7 +445,7 @@ fn slow_subscriber_isolation_and_fifo_drain() {
                 let (hdr, body) = read_packet(&mut sub).unwrap();
                 assert_eq!(hdr & 0xf0, 0x30);
                 let (_qos, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-                let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+                let got = index_in(&payload);
                 assert_eq!(got, expected, "fast-sub-{i} FIFO violation");
                 send_ack(&mut sub, 0x40, pid.unwrap());
                 expected += 1;
@@ -452,7 +463,7 @@ fn slow_subscriber_isolation_and_fifo_drain() {
     for seq in 0..total {
         let pid = (seq + 1) as u16;
         let mut payload = [0u8; 32];
-        payload[..8].copy_from_slice(&seq.to_be_bytes());
+        payload[..8].copy_from_slice(&index_bytes(seq));
         pub_stream
             .write_all(&publish_packet(1, false, Some(pid), "iso/topic", &payload))
             .unwrap();
@@ -512,7 +523,7 @@ fn bidirectional_fanin_qos2_and_max_packet_discard() {
                             false,
                             Some(pid),
                             &my_pub,
-                            &sent.to_be_bytes(),
+                            &index_bytes(sent),
                         ))
                         .unwrap();
                     sent += 1;
@@ -526,7 +537,7 @@ fn bidirectional_fanin_qos2_and_max_packet_discard() {
                     }
                     0x30 => {
                         let (_qos, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-                        let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+                        let got = index_in(&payload);
                         assert_eq!(got, received, "bidi-{i} FIFO mismatch");
                         send_ack(&mut stream, 0x40, pid.unwrap());
                         received += 1;
@@ -554,10 +565,7 @@ fn bidirectional_fanin_qos2_and_max_packet_discard() {
                     let (qos, _, _, pid, payload) = decode_v5_publish(hdr, &body);
                     assert_eq!(qos, 2);
                     let pid = pid.unwrap();
-                    assert_eq!(
-                        usize::from_be_bytes(payload[..8].try_into().unwrap()),
-                        expected_pub
-                    );
+                    assert_eq!(index_in(&payload), expected_pub);
                     expected_pub += 1;
                     assert!(awaiting_pubrel.insert(pid));
                     send_ack(&mut sub2, 0x50, pid); // PUBREC
@@ -583,7 +591,7 @@ fn bidirectional_fanin_qos2_and_max_packet_discard() {
             false,
             Some(pid),
             "q2/topic",
-            &seq.to_be_bytes(),
+            &index_bytes(seq),
         ))
         .unwrap();
         let (hdr, body) = read_packet(&mut pub2).unwrap();
@@ -759,7 +767,7 @@ fn qos0_live_burst_and_retained_replay() {
                     false,
                     None,
                     "live/q0",
-                    &seq.to_be_bytes(),
+                    &index_bytes(seq),
                 ))
                 .unwrap();
         }
@@ -791,7 +799,7 @@ fn qos0_live_burst_and_retained_replay() {
                     send_ack(&mut sub, 0x40, pid.unwrap());
                 } else {
                     assert_eq!(qos, 0);
-                    assert_eq!(payload, next_seq.to_be_bytes(), "sub {i} in {mode}");
+                    assert_eq!(payload, index_bytes(next_seq), "sub {i} in {mode}");
                     next_seq += 1;
                 }
             }
@@ -819,14 +827,14 @@ fn churn_takeover_and_persistent_reconnect_replay() {
                 false,
                 Some((seq + 1) as u16),
                 "persist/topic",
-                &seq.to_be_bytes(),
+                &index_bytes(seq),
             ))
             .unwrap();
         let (h, _) = read_packet(&mut pub_stream).unwrap();
         assert_eq!(h, 0x40);
         let (hdr, body) = read_packet(&mut psub).unwrap();
         let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-        assert_eq!(usize::from_be_bytes(payload[..8].try_into().unwrap()), seq);
+        assert_eq!(index_in(&payload), seq);
         send_ack(&mut psub, 0x40, pid.unwrap());
     }
     // Clean disconnect preserving session (expiry=300)
@@ -855,7 +863,7 @@ fn churn_takeover_and_persistent_reconnect_replay() {
                 false,
                 Some((seq + 1) as u16),
                 "persist/topic",
-                &seq.to_be_bytes(),
+                &index_bytes(seq),
             ))
             .unwrap();
         let (h, body) = read_packet(&mut pub_stream).unwrap();
@@ -875,7 +883,7 @@ fn churn_takeover_and_persistent_reconnect_replay() {
         let (hdr, body) = read_packet(&mut psub2).unwrap();
         assert_eq!(hdr & 0xf0, 0x30);
         let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-        let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+        let got = index_in(&payload);
         assert_eq!(got, expected, "offline replay FIFO mismatch");
         send_ack(&mut psub2, 0x40, pid.unwrap());
     }
@@ -916,7 +924,7 @@ fn takeover_then_live(
                 false,
                 Some((seq + 1) as u16),
                 "persist/topic",
-                &seq.to_be_bytes(),
+                &index_bytes(seq),
             ))
             .unwrap();
         let (h, _) = read_packet(pub_stream).unwrap();
@@ -925,7 +933,7 @@ fn takeover_then_live(
             let (hdr, body) = read_packet(&mut new).unwrap();
             assert_eq!(hdr & 0xf0, 0x30);
             let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-            let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+            let got = index_in(&payload);
             send_ack(&mut new, 0x40, pid.unwrap());
             if got < 60 {
                 // A redelivery: only before the first live message.
@@ -972,7 +980,7 @@ fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
                 false,
                 Some((seq + 1) as u16),
                 "persist/topic",
-                &seq.to_be_bytes(),
+                &index_bytes(seq),
             ))
             .unwrap();
         let (h, _) = read_packet(&mut pub_stream).unwrap();
@@ -983,10 +991,7 @@ fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
     for expected in 20..60usize {
         let (hdr, body) = read_packet(&mut psub2).unwrap();
         let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-        assert_eq!(
-            usize::from_be_bytes(payload[..8].try_into().unwrap()),
-            expected
-        );
+        assert_eq!(index_in(&payload), expected);
         if expected < 53 {
             send_ack(&mut psub2, 0x40, pid.unwrap());
         }
@@ -999,7 +1004,7 @@ fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
     for expected in 53..60usize {
         let (hdr, body) = read_packet(&mut psub3).unwrap();
         let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-        let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+        let got = index_in(&payload);
         assert_eq!(got, expected, "redeliveries out of order or lost");
         assert!(hdr & 0x08 != 0, "redelivery of {got} without DUP");
         send_ack(&mut psub3, 0x40, pid.unwrap());
@@ -1011,14 +1016,14 @@ fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
                 false,
                 Some((seq + 1) as u16),
                 "persist/topic",
-                &seq.to_be_bytes(),
+                &index_bytes(seq),
             ))
             .unwrap();
         let (h, _) = read_packet(&mut pub_stream).unwrap();
         assert_eq!(h, 0x40);
         let (hdr, body) = read_packet(&mut psub3).unwrap();
         let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-        assert_eq!(usize::from_be_bytes(payload[..8].try_into().unwrap()), seq);
+        assert_eq!(index_in(&payload), seq);
         assert!(hdr & 0x08 == 0, "live message {seq} with DUP");
         send_ack(&mut psub3, 0x40, pid.unwrap());
     }
@@ -1078,14 +1083,14 @@ fn run_sigkill_crash_recovery(mode: &str) {
                     false,
                     Some((seq + 1) as u16),
                     "crash/topic",
-                    &seq.to_be_bytes(),
+                    &index_bytes(seq),
                 ))
                 .unwrap();
             let (h, _) = read_packet(&mut pub_stream).unwrap();
             assert_eq!(h, 0x40);
             let (hdr, body) = read_packet(&mut sub).unwrap();
             let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-            assert_eq!(usize::from_be_bytes(payload[..8].try_into().unwrap()), seq);
+            assert_eq!(index_in(&payload), seq);
             send_ack(&mut sub, 0x40, pid.unwrap());
         }
         // The ten finishes are committed before the subscriber leaves, and
@@ -1104,7 +1109,7 @@ fn run_sigkill_crash_recovery(mode: &str) {
                     false,
                     Some((seq + 1) as u16),
                     "crash/topic",
-                    &seq.to_be_bytes(),
+                    &index_bytes(seq),
                 ))
                 .unwrap();
             let (h, _) = read_packet(&mut pub_stream).unwrap();
@@ -1126,7 +1131,7 @@ fn run_sigkill_crash_recovery(mode: &str) {
             let (hdr, body) = read_packet(&mut sub).unwrap();
             assert_eq!(hdr & 0xf0, 0x30);
             let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-            let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+            let got = index_in(&payload);
             assert_eq!(got, expected, "post-SIGKILL replay mismatch in {mode}");
             send_ack(&mut sub, 0x40, pid.unwrap());
         }
@@ -1144,7 +1149,7 @@ fn run_sigkill_crash_recovery(mode: &str) {
                     false,
                     Some((seq + 1) as u16),
                     "crash/topic",
-                    &seq.to_be_bytes(),
+                    &index_bytes(seq),
                 ))
                 .unwrap();
             let (h, _) = read_packet(&mut pub_stream).unwrap();
@@ -1163,7 +1168,7 @@ fn run_sigkill_crash_recovery(mode: &str) {
             let (hdr, body) = read_packet(&mut sub).unwrap();
             assert_eq!(hdr & 0xf0, 0x30);
             let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-            let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+            let got = index_in(&payload);
             assert_eq!(
                 got, expected,
                 "cross-mode post-SIGKILL replay mismatch in {mode}"
@@ -1260,7 +1265,7 @@ fn receipt_collection_under_sustained_fanout() {
                 let (hdr, body) = read_packet(&mut sub).unwrap();
                 assert_eq!(hdr & 0xf0, 0x30);
                 let (_qos, _, _, pid, payload) = decode_v5_publish(hdr, &body);
-                let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+                let got = index_in(&payload);
                 assert_eq!(got, expected, "rc-sub-{i} FIFO mismatch");
                 send_ack(&mut sub, 0x40, pid.unwrap());
                 expected += 1;
@@ -1286,7 +1291,7 @@ fn receipt_collection_under_sustained_fanout() {
                     false,
                     Some(pid),
                     "rc/topic",
-                    &sent.to_be_bytes(),
+                    &index_bytes(sent),
                 ))
                 .unwrap();
             sent += 1;

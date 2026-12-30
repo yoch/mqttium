@@ -3064,7 +3064,7 @@ mod tests {
         assert_eq!(domain_size([2; 32]), Some(1 << 32));
         assert_eq!(domain_size([2; 63]), Some(1 << 63));
         assert_eq!(domain_size([2; 64]), None, "2^64 does not fit");
-        assert_eq!(domain_size([usize::MAX, usize::MAX]), None);
+        assert_eq!(domain_size([1 << 31; 3]), None);
         assert_eq!(domain_size([5, 0, 7]), Some(0));
     }
 
