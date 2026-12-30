@@ -2499,10 +2499,10 @@
         "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places and, for a session that ends with its connection, where memory takes the copies (`take_lines`). It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test plays a session of each kind."
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the code that moved into modules of its own",
+        "at": "86ceab167387d3cf3e780010705b8283f3bc82a2",
         "witness": "bbcdc7f74c87f98afba668932e9dad52a1a823cb351370dbd54c1fc7216117ec",
-        "mutant": "a6bf337785f78e096788f26b3d789ad5290d5b9e251913b95f8b0d768ee38dc0"
+        "mutant": "dd21cbc0d38a712b14b3dce5aed880f434d94d1a0696cfdc031d3fd08e575d80"
       },
       "excludes": "Excludes forwarding with RETAIN set to a RAP=0 subscription at QoS 1 for either incoming RETAIN value, with a RAP=1 subscription providing the comparison. A subscription at QoS 0 is not read here."
     },
@@ -2529,10 +2529,10 @@
       },
       "excludes": "A broker that always clears or always sets RETAIN on the RAP=1 route at QoS 1 would fail the observed sequence of retained and non-retained publications. A subscription at QoS 0 is not read here.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the code that moved into modules of its own",
+        "at": "86ceab167387d3cf3e780010705b8283f3bc82a2",
         "witness": "cbb64a63e62e1e9d2ec8f1ece35913e66c0c4d885d114ce10af2c65ecd845e06",
-        "mutant": "56bb48ea66402bc7c6c8bdf29fa916f02e3e08a76c2264379e8ce6eda0be6f50"
+        "mutant": "808ac3bef94d2dd1832bd6bee774c7b49e288ba991e31289daa0598f72b713dc"
       }
     },
     {
@@ -3440,10 +3440,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, the code that moved into modules of its own",
+        "at": "86ceab167387d3cf3e780010705b8283f3bc82a2",
         "witness": "fe8bfa68d134c222f39cabb18b105726399a9bd271c3fa0713a737d831a2c66e",
-        "mutant": "113bb5abf534f0b2ea4c35b0043dc7fe20a70edfddc7befd8dfcab2251f1597f"
+        "mutant": "bd298a8dace844a1f2588c856fa6af59ca79fc15ffbfecc9033d68a1e3a61d36"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3704,10 +3704,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, the code that moved into modules of its own",
+        "at": "86ceab167387d3cf3e780010705b8283f3bc82a2",
         "witness": "0a4453739d87ef6154337480bccf6e17963a89e4605b2fa84eb118787196cacc",
-        "mutant": "39119bc70b37163304784256328d03e016686dfda4848f1f9f896f56e5fed08e"
+        "mutant": "ebcafd1b79fd10a9d5acb78925507b28765723bbf9bd81d691b4b112bd65ab47"
       }
     },
     {
@@ -5347,10 +5347,10 @@
         "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places, where memory takes the copies of a session that ends with its connection (`take_lines`), and in the 3.1.1 writer, together. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test plays a session of each kind."
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the code that moved into modules of its own",
+        "at": "86ceab167387d3cf3e780010705b8283f3bc82a2",
         "witness": "72ffdd22f3323b9aa90ebc0356f551bdfb6d6552fb159372c44647757f63e6fb",
-        "mutant": "999c18667822fefbcc2625aea71ae8b02f62f0c1607525de9b0fc4709a8a0394"
+        "mutant": "6ea1b7c8a2d8efca3ec39390a3e97865f8074c2c2c48261ef057b3127a3f0f64"
       },
       "excludes": "Excludes setting outgoing RETAIN on a live delivery at QoS 1 through an established subscription for either incoming RETAIN value. A subscription at QoS 0 is not read here."
     },
