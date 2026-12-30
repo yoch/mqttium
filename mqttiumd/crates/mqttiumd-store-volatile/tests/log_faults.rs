@@ -246,6 +246,33 @@ fn a_store_stopped_without_room_for_its_checkpoint_starts_without_one() {
     }
 }
 
+/// A file that is not of the store at `.mlog.next`, beside the log: no open
+/// takes the two together. A stop says so, and replaces neither.
+#[test]
+fn a_stop_beside_a_file_left_at_the_new_segment_name_is_not_reported_done() {
+    let dir = temp_dir("stop-beside-a-file");
+    let path = dir.join("store.sqlite");
+    let (wal, next) = (suffixed(&path, ".mlog"), suffixed(&path, ".mlog.next"));
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect("created");
+    store.admin(session("in-the-log")).expect("acknowledged");
+    std::fs::write(&next, b"not of the store").unwrap();
+    let log = std::fs::read(&wal).unwrap();
+    assert!(store.compact().is_err(), "a stop that no open can follow");
+    assert_eq!(std::fs::read(&wal).unwrap(), log, "the log is as it was");
+    assert_eq!(std::fs::read(&next).unwrap(), b"not of the store");
+    let expected = store.snapshot().unwrap();
+    drop(store);
+
+    std::fs::remove_file(&next).unwrap();
+    let store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    assert_eq!(store.snapshot().unwrap(), expected);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The directory syncs that make the checkpoint's name durable: the one
 /// after its rename, and the one owed before `.mlog.next` is promoted.
 const CHECKPOINT_DIR_SYNCS: [StorePoint; 2] =

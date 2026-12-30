@@ -105,6 +105,18 @@
       ]
     },
     {
+      "config": "MLogBoundary-mut-save-before-names.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverRefusesItsStore",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_rotation.rs",
+          "test": "a_promotion_reported_done_is_verified_by_the_identity_of_the_file"
+        }
+      ]
+    },
+    {
       "config": "MLogBoundary-comparison-commit-in-pieces.cfg",
       "kind": "comparison",
       "expect": "violation",
