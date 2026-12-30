@@ -105,3 +105,34 @@ fn a_handshake_turn_waiting_for_the_client_counts_as_no_read() {
         }
     });
 }
+
+/// Commands that wait for the store may leave no room for a CONNECT. The
+/// end of a handshake takes none: it is taken then, and the client that
+/// sends nothing after it has the time of its CONNECT, no more.
+#[test]
+fn the_end_of_a_handshake_is_taken_without_room_for_a_connect() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = tls_test_client(runtime, directory);
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        peer.created_ns = u64::MAX;
+        runtime.listeners[0].arriving += 1;
+        runtime.limits.ordinary_inputs = 0;
+        up_to_the_last_flight(&mut client);
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut client.sock).unwrap();
+        }
+        let begun = Instant::now();
+        while runtime.peers[&generation].is_arriving() {
+            assert!(begun.elapsed() < PATIENCE, "its end waits for room");
+            pump(runtime);
+        }
+        let ended_at = runtime.peers[&generation].created_instant(runtime.started);
+        for (late, closed) in [(0, false), (1, true)] {
+            let now = ended_at + CONNECT_DEADLINE + Duration::from_nanos(late);
+            runtime
+                .peer_deadline_check(generation, now, false, false)
+                .unwrap();
+            assert_eq!(ended(runtime, generation), closed, "{late} ns late");
+        }
+    });
+}

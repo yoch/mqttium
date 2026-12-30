@@ -2209,7 +2209,8 @@ files, each at the `ops` level and once per occurrence
 
 The checkpoint of a clean stop that fails is reported as
 `log_checkpoint_failed` with its `cause` and `forced: true`, and the stop
-reports the failure.
+reports the failure. Its log is kept as it was: the next start reads it, and
+needs no room for a checkpoint.
 
 A store in these modes keeps its temporary files in a directory beside the
 database, `<db>.mqttiumd-tmp`, mode `0o700`, marked by a file `owner`. Two

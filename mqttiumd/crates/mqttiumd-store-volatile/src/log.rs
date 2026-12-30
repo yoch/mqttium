@@ -862,6 +862,24 @@ impl StateAt {
         )
     }
 
+    /// Writes `state` for its file: its changes into it when they are `due`, or
+    /// an image of the whole.
+    fn write(
+        &self,
+        state: &StateView,
+        due: bool,
+        at: impl FnMut(StorePoint) -> std::io::Result<()>,
+    ) -> ImageResult {
+        if due {
+            let taken = self.take_changes(state, at);
+            // The file has contents that an image would lack.
+            if taken.is_ok() || self.contents == Contents::OnFile {
+                return taken.map(Written::Changes);
+            }
+        }
+        self.image(state).map(Written::Image)
+    }
+
     /// Commits into the file what it lacks of `state`, durably: the messages
     /// that may leave the memory then. After an error the file holds the state
     /// it had or this one, and an image of this one may replace it.
@@ -1159,9 +1177,10 @@ impl ImageDone {
     }
 }
 
-/// The repair of a log whose name no longer refers to the file appended to:
-/// the whole state checkpointed at the current revision, then a fresh log
-/// rooted there. No frame is written meanwhile, so the revision stays put.
+/// What a log takes before its next frame when its name no longer refers to
+/// the file appended to, and at an explicit checkpoint: the whole state
+/// checkpointed at the current revision, then a fresh log rooted there. No
+/// frame is written meanwhile, so the revision stays put.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Repair {
     Checkpoint,
@@ -2184,8 +2203,10 @@ impl LogStore {
 
     /// Checkpoints the full state into the SQLite
     /// database at `<path>` and leaves `<path>.mlog` an empty log rooted at
-    /// its revision: completes a rotation in progress, then rotates again if
-    /// anything was committed since its base.
+    /// its revision: completes a rotation in progress, then saves what was
+    /// committed since. The log is replaced once the state is saved: without
+    /// room for it, the log is as it was, and an open reads it without a
+    /// checkpoint.
     pub fn compact(&mut self) -> Result<(), OpenError> {
         if self.stalled {
             return Err(OpenError::Corrupt);
@@ -2200,15 +2221,7 @@ impl LogStore {
             self.repair_now()?;
         }
         if self.store.revision > self.wal_base_rev {
-            self.start_rotation()?;
-            if self.rotation.is_some() {
-                self.advance_rotation(Advance::Join)?;
-            }
-        }
-        // The last promotion can leave a repair due (`.mlog` no longer
-        // names the file appended to): a checkpoint whose repair failed is
-        // not done.
-        if self.repair.is_some() {
+            self.repair = Some(Repair::Checkpoint);
             self.repair_now()?;
         }
         // Frames that wrote nothing, which a crash left before their cut: they
@@ -2226,6 +2239,14 @@ impl LogStore {
         self.settle_directory()?;
         self.store.let_go(usize::MAX);
         Ok(())
+    }
+
+    /// Rotates now, as a log that reached its threshold does, and waits for
+    /// the checkpoint.
+    #[cfg(feature = "log-write-points")]
+    pub fn rotate(&mut self) -> Result<(), OpenError> {
+        self.start_rotation()?;
+        self.advance_rotation(Advance::Join)
     }
 
     /// Cuts the log appended to back to its end, durably, if a failed cut
@@ -2471,24 +2492,49 @@ impl LogStore {
     /// Writes and installs a checkpoint of the current state at `<path>`, on
     /// this thread.
     fn write_checkpoint(&mut self) -> Result<(), OpenError> {
-        if self.at.contents == Contents::OnFile {
-            self.settle_directory()?;
-            // An attempt that failed left what it was to write: nothing is
-            // committed until the repair is done.
-            let state = (self.repair_state.take()).unwrap_or_else(|| self.store.share_for_file());
-            let points = &mut self.points;
-            match self.at.take_changes(&state, |point| points.pass(point)) {
-                Ok(brought) => self.store.file_holds(brought),
-                Err(error) => {
-                    self.repair_state = Some(state);
-                    return Err(error);
-                }
-            }
-            return Ok(());
+        // An attempt that failed left what it was to write: nothing is
+        // committed until the repair is done.
+        let state = (self.repair_state.take()).unwrap_or_else(|| self.store.share_for_file());
+        let saved = self.save(&state);
+        if saved.is_err() {
+            self.repair_state = Some(state);
         }
-        let state = self.store.share_for_file();
-        let image = self.at.image(&state)?;
-        self.install_prepared(&image)
+        saved
+    }
+
+    fn save(&mut self, state: &StateView) -> Result<(), OpenError> {
+        let changes_due = self.changes_due(state)?;
+        let points = &mut self.points;
+        let written = self
+            .at
+            .write(state, changes_due, |point| points.pass(point))?;
+        self.installed(written)
+    }
+
+    /// Whether `<path>` is to take the changes of `state`. The names that such
+    /// a checkpoint relies on are durable before it is.
+    fn changes_due(&mut self, state: &StateView) -> Result<bool, OpenError> {
+        let due = self.at.contents == Contents::OnFile
+            || state.changed().is_some()
+                && names(&self.at.path, self.at.id)
+                && self.points.pass(StorePoint::ChangesDue).is_ok();
+        if due {
+            self.settle_directory()?;
+        }
+        Ok(due)
+    }
+
+    /// What was written is the checkpoint: an image takes its name.
+    fn installed(&mut self, written: Written) -> Result<(), OpenError> {
+        match written {
+            Written::Image(image) => self.install_prepared(&image),
+            Written::Changes(brought) if names(&self.at.path, self.at.id) => {
+                self.stats.changes += 1;
+                self.store.file_holds(brought);
+                Ok(())
+            }
+            Written::Changes(_) => Err(state_replaced()),
+        }
     }
 
     /// Starts the worker that writes `state`: its changes into `<path>`, or an
@@ -2496,15 +2542,7 @@ impl LogStore {
     /// where they are more to write, unless the contents are in that file alone.
     /// It holds a share of the lease until it ends; it renames nothing.
     fn spawn_image(&mut self, state: &Arc<StateView>) -> Result<ImageWorker, OpenError> {
-        let on_file = self.at.contents == Contents::OnFile;
-        let changes_due = on_file
-            || state.changed().is_some()
-                && names(&self.at.path, self.at.id)
-                && self.points.pass(StorePoint::ChangesDue).is_ok();
-        if changes_due {
-            // The names the checkpoint relies on are durable before it is.
-            self.settle_directory()?;
-        }
+        let changes_due = self.changes_due(state)?;
         let at = self.at.clone();
         #[cfg(feature = "log-write-points")]
         let changes = self.changes_gate.clone();
@@ -2528,14 +2566,7 @@ impl LogStore {
                     let _ = point;
                     Ok(())
                 };
-                if changes_due {
-                    let taken = at.take_changes(state, pass);
-                    // The file has contents that an image would lack.
-                    if taken.is_ok() || on_file {
-                        return taken.map(Written::Changes);
-                    }
-                }
-                at.image(state).map(Written::Image)
+                at.write(state, changes_due, pass)
             })
         };
         let after = move |unsent: Option<ImageResult>| {
@@ -2678,14 +2709,7 @@ impl LogStore {
                     self.ended_workers.push(worker);
                     self.image_joined();
                     let installed = match published {
-                        Ok(Ok(Written::Image(image))) => self.install_prepared(&image),
-                        Ok(Ok(Written::Changes(brought))) if names(&self.at.path, self.at.id) => {
-                            self.stats.changes += 1;
-                            self.store.file_holds(brought);
-                            Ok(())
-                        }
-                        Ok(Ok(Written::Changes(_))) => Err(state_replaced()),
-                        Ok(Err(error)) => Err(error),
+                        Ok(written) => written.and_then(|written| self.installed(written)),
                         Err(()) => {
                             // Its image, if it made one, is left behind.
                             remove_leftover_temps(&self.at.temp_dir);
