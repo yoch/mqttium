@@ -527,9 +527,8 @@ mode and why it was chosen, for example
 `io=single-owner experimental (default for plain TCP)`,
 `io=threaded (default with TLS)` or `io=threaded (set)`. The `ready` event records the mode in
 `single_owner`. The single-owner mode is still marked **experimental**: its
-pass, its wait and the wake of its owner have no model
-(`models/reactor-wake/README.md`, "Not covered"), and its open conditions
-are listed in `docs/reception/open-conditions.md`.
+sleep and its wake are explored by Loom, and its loop has tests but no model
+([open conditions](reception/open-conditions.md)).
 
 The distributed executable is built with
 `cargo build -p mqttiumd --profile dist --locked`.

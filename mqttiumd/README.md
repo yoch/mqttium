@@ -11,9 +11,9 @@ from an ordinary `mosquitto.conf`, on plain TCP, TLS and WebSocket, with QoS
 state machine: the laboratory plays it against a deterministic store and
 against the store of the product, with real process kills, and an oracle in Python reads the
 results. What it accepts and refuses is in the
-[product guide](docs/product-tcp.md), what is not done yet in
-[the open conditions](docs/reception/open-conditions.md). It makes no claim of
-complete MQTT conformance or of performance.
+[product guide](docs/product-tcp.md), what is proved in [`proofs/`](proofs/README.md),
+and what is left open in [the open conditions](docs/reception/open-conditions.md). It
+makes no claim of complete MQTT conformance or of performance.
 
 ## Install and run
 
@@ -51,7 +51,7 @@ the protocol profile, the command-line options and the bounds are in the
 | `tools/build_corpus.py` | Rebuilds the derived contract files: the requirement register and the examples |
 | `tools/check_schemas.py` | A second, independent reader of the schemas, with pinned versions |
 | `tools/install-tools.sh` | Installs the proof, model and fuzzing tools at pinned versions |
-| `docs/reception/open-conditions.md` | What is deliberately not done yet, and which lot closes it |
+| `docs/reception/open-conditions.md` | What is left open, and what the evidence does not cover |
 | `docs/missions/` | What each lot set out to deliver, kept as history |
 | `contracts/schema/v1/` | JSON Schema 2020-12 files of every v1 format |
 | `contracts/v1/` | Catalogues, requirement register, seed transition registry |
@@ -96,5 +96,5 @@ qualifying K1/K2b/K3 campaigns, recomputation and matching second builds.
 1. `docs/spec/README.md` for the chapters and the precedence between them.
 2. `docs/decisions/README.md` for what was decided and what is proposed.
 3. `contracts/README.md` for the formats and the example corpus.
-4. `docs/reception/open-conditions.md` for what later lots must close.
+4. `docs/reception/open-conditions.md` for what is left open.
 5. `AGENTS.md` before changing anything.

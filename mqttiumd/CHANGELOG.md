@@ -34,7 +34,7 @@ an ordinary `mosquitto.conf`.
   shows it, which a defect planted in the broker makes fail; the register counts
   them, and says what the others lack. Seven are refused by this version (enhanced
   authentication).
-- Parts of the code are proved, each within the bound that its proof states: packets,
+- Parts of the code are [proved](proofs/README.md), each within its bound: packets,
   topics and rights, windows and QoS 2, times, the formats on the disk. The protocols
   between threads and with the disk are checked on finite models. The broker as a
   whole is not proved.
