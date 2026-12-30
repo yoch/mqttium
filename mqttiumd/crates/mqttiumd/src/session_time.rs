@@ -383,9 +383,10 @@ fn nanos(clock: ClockId) -> Result<u64, TimeError> {
     tick_from_parts(time.tv_sec(), time.tv_nsec())
 }
 
-fn tick_from_parts(seconds: i64, nanoseconds: i64) -> Result<u64, TimeError> {
-    let seconds = u64::try_from(seconds).map_err(|_| TimeError::InvalidReading)?;
-    let nanoseconds = u64::try_from(nanoseconds).map_err(|_| TimeError::InvalidReading)?;
+/// The parts have the width that the system gives them.
+fn tick_from_parts(seconds: impl Into<i64>, nanoseconds: impl Into<i64>) -> Result<u64, TimeError> {
+    let seconds = u64::try_from(seconds.into()).map_err(|_| TimeError::InvalidReading)?;
+    let nanoseconds = u64::try_from(nanoseconds.into()).map_err(|_| TimeError::InvalidReading)?;
     if nanoseconds >= NANOS_PER_SECOND {
         return Err(TimeError::InvalidReading);
     }

@@ -254,8 +254,10 @@ impl Segment {
         {
             use nix::errno::Errno;
             use nix::fcntl::{FallocateFlags, fallocate};
-            let room = i64::try_from(lines.max(ROOM)).unwrap_or(i64::MAX);
-            let end = i64::try_from(self.bytes).unwrap_or(i64::MAX - room);
+            // Nor is one asked for an offset that the system cannot say.
+            let (Ok(end), Ok(room)) = (self.bytes.try_into(), lines.max(ROOM).try_into()) else {
+                return Ok(());
+            };
             match fallocate(&self.file, FallocateFlags::FALLOC_FL_KEEP_SIZE, end, room) {
                 Ok(()) | Err(Errno::EOPNOTSUPP | Errno::ENOSYS) => {}
                 Err(error) => return Err(error.into()),
