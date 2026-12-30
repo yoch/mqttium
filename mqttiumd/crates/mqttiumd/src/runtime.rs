@@ -14832,7 +14832,11 @@ impl Runtime<'_> {
                             {
                                 break;
                             }
-                            if self.ordinary_room() < 2 {
+                            // The first thing that a handshake gives is its end,
+                            // which takes no slot and starts the time of a CONNECT.
+                            if self.ordinary_room() < 2
+                                && !self.peers.get(&generation).is_some_and(Peer::is_arriving)
+                            {
                                 starved_offset.get_or_insert(peer_offset);
                                 break;
                             }
