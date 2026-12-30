@@ -26,8 +26,8 @@ are killed but one of whose claims lacks such a review is
 | `direct`, certified (killed mutant, claims reviewed against the clause) | 199 | 111 |
 | `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 0 | 0 |
 | `direct`, pending certification | 0 | 0 |
-| of which `partial` | 10 | 11 |
-| not reviewed | 1 | 0 |
+| of which `partial` | 11 | 11 |
+| not reviewed | 0 | 0 |
 | `implemented-untested` | 0 | 0 |
 | `profile-refused` | 7 | 0 |
 | `open` | 0 | 0 |
