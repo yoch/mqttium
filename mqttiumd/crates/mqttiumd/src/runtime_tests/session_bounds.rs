@@ -87,7 +87,7 @@ fn lost(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) -> SessionI
 
 fn detached_after(runtime: &mut Runtime<'_>, session: SessionId) {
     until(runtime, |r| {
-        r.expiry_timers.contains_key(&session)
+        r.session_deadlines.timers().contains_key(&session)
             && !r.owner.session_status().lifecycle_pending
             && r.closing_facts() == 0
             && r.lifecycle_inflight.is_empty()
@@ -97,7 +97,7 @@ fn detached_after(runtime: &mut Runtime<'_>, session: SessionId) {
 /// How long after now `session` expires, in nanoseconds of the session
 /// clock.
 fn remaining(runtime: &Runtime<'_>, session: SessionId) -> u64 {
-    let deadline = runtime.expiry_timers[&session]
+    let deadline = runtime.session_deadlines.timers()[&session]
         .detached
         .deadline
         .expect("a finite deadline");
@@ -106,7 +106,8 @@ fn remaining(runtime: &Runtime<'_>, session: SessionId) -> u64 {
 
 fn queued(runtime: &Runtime<'_>, session: SessionId) -> bool {
     runtime
-        .expiry_timers
+        .session_deadlines
+        .timers()
         .get(&session)
         .is_none_or(|timer| timer.queued)
 }
@@ -144,7 +145,7 @@ pub(super) fn arm_recovered(runtime: &mut Runtime<'_>) {
                 session: s.id,
                 opened_by: s.opened_by,
             };
-            runtime.expiry_timers.insert(
+            runtime.session_deadlines.hold(
                 s.id,
                 ExpiryTimer {
                     guard,
@@ -154,7 +155,6 @@ pub(super) fn arm_recovered(runtime: &mut Runtime<'_>) {
             );
         }
     }
-    runtime.session_deadlines = SessionDeadlines::restored(&runtime.expiry_timers);
 }
 
 fn v311(client: &[u8]) -> codec::Connect {
@@ -299,7 +299,8 @@ fn without_the_directive_sessions_keep_the_interval_asked() {
         });
         assert!(
             runtime
-                .expiry_timers
+                .session_deadlines
+                .timers()
                 .get(&session)
                 .is_none_or(|timer| timer.detached.deadline.is_none()),
             "a 3.1.1 persistent session has no deadline"

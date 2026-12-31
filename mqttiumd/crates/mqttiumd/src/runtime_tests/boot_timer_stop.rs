@@ -20,7 +20,7 @@ fn detached(runtime: &mut Runtime<'_>, client: &[u8], seconds: u32) -> SessionId
     let session = runtime.peers[&generation].session.unwrap();
     runtime.close(generation, "test_lost").unwrap();
     until(runtime, |r| {
-        r.expiry_timers.contains_key(&session)
+        r.session_deadlines.timers().contains_key(&session)
             && !r.owner.session_status().lifecycle_pending
             && r.closing_facts() == 0
             && r.lifecycle_inflight.is_empty()

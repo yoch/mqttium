@@ -188,7 +188,7 @@ fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
             assert_eq!(read_frame(&mut detached_socket).0, 0x20);
             runtime.close(detached, "test_lost").unwrap();
             until(runtime, |r| {
-                !r.expiry_timers.is_empty()
+                !r.session_deadlines.timers().is_empty()
                     && !r.owner.session_status().lifecycle_pending
                     && r.closing_facts() == 0
                     && r.lifecycle_inflight.is_empty()

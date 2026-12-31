@@ -86,7 +86,7 @@ fn detached(runtime: &mut Runtime<'_>, client: &[u8], seconds: u32) -> SessionId
     let session = runtime.peers[&generation].session.unwrap();
     runtime.close(generation, "test_lost").unwrap();
     until(runtime, |r| {
-        r.expiry_timers.contains_key(&session)
+        r.session_deadlines.timers().contains_key(&session)
             && !r.owner.session_status().lifecycle_pending
             && r.closing_facts() == 0
             && r.lifecycle_inflight.is_empty()
@@ -97,7 +97,8 @@ fn detached(runtime: &mut Runtime<'_>, client: &[u8], seconds: u32) -> SessionId
 /// Whether the expiry of `session` was queued.
 fn queued(runtime: &Runtime<'_>, session: SessionId) -> bool {
     runtime
-        .expiry_timers
+        .session_deadlines
+        .timers()
         .get(&session)
         .is_none_or(|timer| timer.queued)
 }
@@ -424,10 +425,9 @@ fn a_healthy_timer_fires_and_wakes_the_coordinator() {
         let _untick = Untick::on(Planted::None);
         let session = detached(runtime, b"healthy-fire", 3600);
         let due = runtime.session_now().unwrap() + SECOND;
-        let mut timer = runtime.expiry_timers.remove(&session).unwrap();
-        runtime.session_deadlines.forget(session, &timer);
+        let mut timer = runtime.session_deadlines.timers()[&session];
         timer.detached.deadline = Some(due);
-        runtime.arm_expiry(session, timer);
+        runtime.session_deadlines.hold(session, timer);
         let fired = |runtime: &Runtime<'_>| runtime.session_deadlines.boot_timer_fired() >= 1;
         // The passes the coordinator runs until it decides a wait.
         let projected = Instant::now() + Duration::from_secs(1);

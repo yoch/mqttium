@@ -503,7 +503,8 @@ fn reopen_actions(seen: &Rc<RefCell<Vec<String>>>) -> Actions {
                 let session = runtime.sessions.get(client.as_bytes())?;
                 let revision = session.revision;
                 let timer = runtime
-                    .expiry_timers
+                    .session_deadlines
+                    .timers()
                     .get(&session.id)
                     .map(|timer| (timer.detached, timer.guard.opened_by));
                 seen.borrow_mut().push(format!(

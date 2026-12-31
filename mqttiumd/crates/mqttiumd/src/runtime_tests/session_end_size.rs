@@ -61,7 +61,7 @@ pub(super) fn hold_others(runtime: &mut Runtime<'_>, count: u64) {
                 detached: Some(Box::new(detached)),
             },
         );
-        runtime.arm_expiry(
+        runtime.session_deadlines.hold(
             session,
             ExpiryTimer {
                 guard: SessionGuard {
@@ -187,7 +187,7 @@ fn the_expiry_of_a_session_visits_only_what_it_holds() {
                 runtime.packet(ending, 0xe0, vec![]).unwrap();
                 until(runtime, |r| {
                     !r.peers.contains_key(&ending)
-                        && r.expiry_timers.contains_key(&session)
+                        && r.session_deadlines.timers().contains_key(&session)
                         && settled(r)
                 });
                 clock.set(sample(2_000_000_000));
@@ -220,7 +220,7 @@ fn a_deadline_forgotten_visits_no_other_deadline() {
         let mut most = 0;
         for _ in 0..2 * OTHERS {
             let before = END_VISITED.with(std::cell::Cell::get);
-            runtime.arm_expiry(
+            runtime.session_deadlines.hold(
                 session,
                 ExpiryTimer {
                     guard: SessionGuard {

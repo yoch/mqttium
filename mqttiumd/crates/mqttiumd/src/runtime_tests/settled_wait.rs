@@ -260,7 +260,7 @@ fn a_fifth_due_session_is_queued_for_expiry_before_a_wait() {
             detach(runtime, generation);
         }
         quiesce(runtime);
-        assert_eq!(runtime.expiry_timers.len(), SESSIONS);
+        assert_eq!(runtime.session_deadlines.timers().len(), SESSIONS);
         clock.set(SessionClockReading {
             tick: START.tick + 1_000_000_000_000,
             ..START
@@ -269,9 +269,10 @@ fn a_fifth_due_session_is_queued_for_expiry_before_a_wait() {
         // Every due session is expired, or its expiry is queued: neither
         // has a producer that would end the wait.
         assert!(
-            runtime.expiry_timers.is_empty() && runtime.lifecycle.expiries_waiting() == 0,
+            runtime.session_deadlines.timers().is_empty()
+                && runtime.lifecycle.expiries_waiting() == 0,
             "a wait after {passes} passes left {} session(s) alive, {} expiry input(s) queued",
-            runtime.expiry_timers.len(),
+            runtime.session_deadlines.timers().len(),
             runtime.lifecycle.expiries_waiting()
         );
     });

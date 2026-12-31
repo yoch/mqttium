@@ -172,7 +172,7 @@ fn a_session_deadline_read_stale_is_caught() {
             Planted::Stale(DeadlineSource::SessionExpiry),
             |r, _| {
                 // A detached session's timer owes the clock checkpoint.
-                r.expiry_timers.insert(
+                r.session_deadlines.hold(
                     SessionId::new(7),
                     ExpiryTimer {
                         guard: SessionGuard {

@@ -1852,11 +1852,6 @@ struct CloseIntent {
     explicit: bool,
     will: Option<bool>,
 }
-struct ExpiryTimer {
-    guard: SessionGuard,
-    detached: SessionDetachment,
-    queued: bool,
-}
 #[derive(Clone)]
 struct AppliedSessionChange {
     operation: OperationId,
@@ -2289,9 +2284,8 @@ struct Runtime<'a> {
     clock_checkpoint_deferred:
         wait_bound::OwedInstant<{ wait_bound::DeadlineSource::SessionExpiry as u8 }>,
     checkpoint_degraded: bool,
-    expiry_timers: BTreeMap<SessionId, ExpiryTimer>,
-    /// The deadlines of `expiry_timers`, earliest first, and the
-    /// boot-time timer armed at the earliest
+    /// The expiry timers of the detached sessions, their deadlines, earliest
+    /// first, and the boot-time timer armed at the earliest
     /// (`session_deadlines::SessionDeadlines`).
     session_deadlines: SessionDeadlines,
     /// Every waiting lifecycle operation (opens, close, Will end and
@@ -2916,10 +2910,10 @@ impl Runtime<'_> {
     fn expire_sessions(&mut self) -> Result<(), Failure> {
         self.session_scan_left = false;
         self.session_deadlines.checkpoint_refused = false;
-        if !self.expiry_timers.is_empty() {
+        if !self.session_deadlines.timers().is_empty() {
             let now = self.session_now()?;
             let mut budget = SESSION_EXPIRY_PER_TURN;
-            while let Some(session) = self.session_deadlines.due(now) {
+            while self.session_deadlines.due(now).is_some() {
                 if budget == 0 {
                     // The next pass queues it: nothing else would.
                     self.session_scan_left = true;
@@ -2928,8 +2922,7 @@ impl Runtime<'_> {
                 if self.lifecycle.expiries_waiting() >= self.limits.capacities().sessions() {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
-                self.session_deadlines.taken();
-                let Some(timer) = self.expiry_timers.get_mut(&session) else {
+                let Some(timer) = self.session_deadlines.take_first() else {
                     continue;
                 };
                 let input = Input::ExpireSession {
@@ -2937,7 +2930,6 @@ impl Runtime<'_> {
                     detached: timer.detached,
                     now,
                 };
-                timer.queued = true;
                 self.queue_expiry(input);
                 budget -= 1;
             }
@@ -2984,7 +2976,7 @@ impl Runtime<'_> {
         // A deferred checkpoint is still asked for: its attempts, as many as
         // the store refuses, are not recorded one by one.
         let inventory = (
-            self.expiry_timers.len(),
+            self.session_deadlines.timers().len(),
             self.clock_checkpoint.is_some() || self.clock_checkpoint_deferred.get().is_some(),
         );
         if self.last_expiry_inventory != Some(inventory) {
@@ -4602,7 +4594,7 @@ impl Runtime<'_> {
                 && self.sessions.holds(guard.session)
             {
                 assert!(
-                    self.expiry_timers.contains_key(&guard.session),
+                    (self.session_deadlines.timers()).contains_key(&guard.session),
                     "lifecycle_stale_expiry: an expiry of {:?} waits without its timer",
                     guard.session
                 );
@@ -4852,7 +4844,7 @@ impl Runtime<'_> {
     /// deadline of a detached session, a Will that waits, or a message that can
     /// expire. The anchor is then written every 30 s.
     fn anchor_is_used(&self) -> bool {
-        !self.expiry_timers.is_empty()
+        !self.session_deadlines.timers().is_empty()
             || self.owner.next_will().is_some()
             || !self.writer.skip_empty_message_expiry_sweep()
     }
@@ -4992,7 +4984,7 @@ impl Runtime<'_> {
         let mut due = false;
         let mut owed: Vec<(String, Instant)> = Vec::new();
         let mut earliest: Option<(u64, SessionId)> = None;
-        for (session, timer) in &self.expiry_timers {
+        for (session, timer) in self.session_deadlines.timers() {
             let Some(deadline) = timer.detached.deadline.filter(|_| !timer.queued) else {
                 continue;
             };
@@ -5076,7 +5068,7 @@ impl Runtime<'_> {
             first, earliest,
             "the index's earliest deadline {first:?} is not the scan's {earliest:?}"
         );
-        self.session_deadlines.check_owed(&self.expiry_timers);
+        self.session_deadlines.check_owed();
         self.session_deadlines.check_boot_arm(&self.clock);
     }
 
@@ -5711,10 +5703,7 @@ impl Runtime<'_> {
                 if self.lifecycle.expiries_waiting() >= self.limits.capacities().sessions() {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
-                if let Some(timer) = self.expiry_timers.get_mut(&guard.session) {
-                    timer.queued = true;
-                    self.session_deadlines.forget(guard.session, timer);
-                }
+                self.session_deadlines.ends_otherwise(guard.session);
                 self.queue_expiry(input);
             }
             return Ok(());
@@ -8401,7 +8390,7 @@ impl Runtime<'_> {
                 self.rearm_ready_work(session, true);
             }
             SessionChange::Closed { session, .. } => {
-                let timer = self.expiry_timers.get(&session);
+                let timer = self.session_deadlines.timers().get(&session);
                 if let Some(deadline) = timer.and_then(|timer| timer.detached.deadline)
                     && self.session_now()? >= deadline
                 {
@@ -8420,7 +8409,7 @@ impl Runtime<'_> {
                     .ok_or_else(|| Failure::plain("detached_session_missing"))?
                     .opened_by;
                 if detached.deadline.is_some() {
-                    self.arm_expiry(
+                    self.session_deadlines.hold(
                         session,
                         ExpiryTimer {
                             guard: SessionGuard { session, opened_by },
@@ -8552,25 +8541,12 @@ impl Runtime<'_> {
         }
     }
 
-    /// Holds the expiry timer of a detached session and its deadline.
-    fn arm_expiry(&mut self, session: SessionId, timer: ExpiryTimer) {
-        let due = timer.detached.deadline;
-        if let Some(replaced) = self.expiry_timers.insert(session, timer) {
-            self.session_deadlines.forget(session, &replaced);
-        }
-        if let Some(due) = due {
-            self.session_deadlines.arm(session, due);
-        }
-    }
-
     /// Drops the expiry timer of `session`, if any, and its deadline.
     /// Its expiry waiting in the lifecycle queue, if any, goes with it:
     /// one left would be stale, and expiries of one session would
     /// accumulate.
     fn forget_expiry(&mut self, session: SessionId) {
-        if let Some(timer) = self.expiry_timers.remove(&session) {
-            self.session_deadlines.forget(session, &timer);
-        }
+        self.session_deadlines.release(session);
         self.lifecycle.cancel_expiries(session);
     }
 
@@ -15635,7 +15611,7 @@ use queue_dropped::QueueDroppedJournal;
 use retiring::Retiring;
 use room::{Outputs, RoomWatch};
 use scalar_deadlines::WILL_DISCOVERY_THROTTLE;
-use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
+use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, ExpiryTimer, SessionDeadlines};
 use session_requests::SessionRequests;
 use sessions::Sessions;
 pub use start::run;

@@ -518,7 +518,6 @@ fn run_runtime_at(
         last_clock_checkpoint: Instant::now(),
         anchor_used: false,
         checkpoint_degraded: false,
-        expiry_timers: BTreeMap::new(),
         session_deadlines: SessionDeadlines::default(),
         lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
@@ -9124,9 +9123,12 @@ fn finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport
         assert_eq!(&read_frame(&mut client).1[..2], &[0, 0]);
         clock.set(sample(2_000_000_100));
         runtime.expire_sessions().unwrap();
-        assert!(runtime.expiry_timers.is_empty(), "active_session_expired");
+        assert!(
+            runtime.session_deadlines.timers().is_empty(),
+            "active_session_expired"
+        );
         detach(runtime, generation);
-        let timer = runtime.expiry_timers.values().next().unwrap();
+        let timer = runtime.session_deadlines.timers().values().next().unwrap();
         assert_eq!(timer.detached.deadline, Some(3_000_000_000));
         clock.set(sample(3_000_000_099));
         runtime.expire_sessions().unwrap();
@@ -9139,7 +9141,7 @@ fn finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport
         until(runtime, |r| {
             r.sessions.is_empty() && r.lifecycle_inflight.is_empty()
         });
-        assert!(runtime.expiry_timers.is_empty());
+        assert!(runtime.session_deadlines.timers().is_empty());
         assert!(
             mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                 .unwrap()
@@ -9167,7 +9169,7 @@ fn due_connect_cannot_resume_while_the_expiration_timer_is_deliberately_unpolled
         read_frame(&mut old_client);
         let original = runtime.peers[&old].session.unwrap();
         detach(runtime, old);
-        assert_eq!(runtime.expiry_timers.len(), 1);
+        assert_eq!(runtime.session_deadlines.timers().len(), 1);
         clock.set(sample(1_000_000_000));
         let (current, mut client) = peer(runtime);
         runtime.connect(current, connect).unwrap();
@@ -9178,7 +9180,7 @@ fn due_connect_cannot_resume_while_the_expiration_timer_is_deliberately_unpolled
             "late_open_resumed_without_timer"
         );
         assert_ne!(runtime.peers[&current].session, Some(original));
-        assert!(runtime.expiry_timers.is_empty());
+        assert!(runtime.session_deadlines.timers().is_empty());
     });
 }
 
@@ -9210,7 +9212,7 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
 
         // Detach the subscriber so it has an expiry deadline at 1_000_000_000.
         detach(runtime, sub);
-        assert_eq!(runtime.expiry_timers.len(), 1);
+        assert_eq!(runtime.session_deadlines.timers().len(), 1);
 
         // Connect a publisher and submit an admission against route "t",
         // leaving its store result unread so the admission stays pending.
@@ -9710,7 +9712,7 @@ fn coalesced_clock_cas_reply_does_not_hide_an_uncheckpointed_interval() {
         let state =
             mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(state.session_clock.unwrap().logical, 5_000_000_000);
-        assert_eq!(runtime.expiry_timers.len(), 1);
+        assert_eq!(runtime.session_deadlines.timers().len(), 1);
     });
 }
 
@@ -9740,7 +9742,7 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
             read_frame(&mut finite_client);
             detach(runtime, generation);
         }
-        assert_eq!(runtime.expiry_timers.len(), 8);
+        assert_eq!(runtime.session_deadlines.timers().len(), 8);
         clock.set(sample(1_000_000_000));
         runtime.expire_sessions().unwrap();
         assert_eq!(
@@ -9771,7 +9773,7 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
                 && r.lifecycle.expiries_waiting() == 0
                 && r.lifecycle_inflight.is_empty()
         });
-        assert!(runtime.expiry_timers.is_empty());
+        assert!(runtime.session_deadlines.timers().is_empty());
         assert_eq!(runtime.peers[&witness].session, Some(retained));
         let state =
             mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
@@ -11635,7 +11637,6 @@ fn direct_runtime<'a>(
         last_clock_checkpoint: Instant::now(),
         anchor_used: false,
         checkpoint_degraded: false,
-        expiry_timers: BTreeMap::new(),
         session_deadlines: SessionDeadlines::default(),
         lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,

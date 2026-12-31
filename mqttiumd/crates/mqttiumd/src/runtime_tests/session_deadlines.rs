@@ -77,7 +77,7 @@ fn detached(runtime: &mut Runtime<'_>, client: &[u8], seconds: u32) -> SessionId
     let session = runtime.peers[&generation].session.unwrap();
     runtime.close(generation, "test_lost").unwrap();
     until(runtime, |r| {
-        r.expiry_timers.contains_key(&session)
+        r.session_deadlines.timers().contains_key(&session)
             && !r.owner.session_status().lifecycle_pending
             && r.closing_facts() == 0
             && r.lifecycle_inflight.is_empty()
@@ -87,7 +87,7 @@ fn detached(runtime: &mut Runtime<'_>, client: &[u8], seconds: u32) -> SessionId
 
 /// The logical instant `session` expires at.
 fn deadline_of(runtime: &Runtime<'_>, session: SessionId) -> u64 {
-    runtime.expiry_timers[&session]
+    runtime.session_deadlines.timers()[&session]
         .detached
         .deadline
         .expect("a finite deadline")
@@ -96,7 +96,8 @@ fn deadline_of(runtime: &Runtime<'_>, session: SessionId) -> u64 {
 /// Whether the expiry of `session` was queued.
 fn queued(runtime: &Runtime<'_>, session: SessionId) -> bool {
     runtime
-        .expiry_timers
+        .session_deadlines
+        .timers()
         .get(&session)
         .is_none_or(|timer| timer.queued)
 }
@@ -486,7 +487,9 @@ fn the_boot_timer_is_disarmed_and_armed_again() {
         assert_eq!(read_frame(&mut socket).0, 0x20);
         let session = runtime.peers[&generation].session.unwrap();
         runtime.close(generation, "test_lost").unwrap();
-        until(runtime, |r| r.expiry_timers.contains_key(&session));
+        until(runtime, |r| {
+            r.session_deadlines.timers().contains_key(&session)
+        });
         runtime.turn_at(Instant::now()).unwrap();
         let left = runtime.session_deadlines.boot_timer_left().flatten();
         assert!(
@@ -498,7 +501,7 @@ fn the_boot_timer_is_disarmed_and_armed_again() {
         runtime.connect(generation, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut socket).0, 0x20);
-        assert!(runtime.expiry_timers.is_empty());
+        assert!(runtime.session_deadlines.timers().is_empty());
         runtime.turn_at(Instant::now()).unwrap();
         assert_eq!(runtime.session_deadlines.earliest(), None);
         assert_eq!(runtime.session_deadlines.boot_timer_left(), Some(None));
@@ -552,7 +555,7 @@ fn the_boot_timer_follows_the_clock_not_its_origin() {
         },
     );
     let wake = crate::wake::Wake::new();
-    let mut deadlines = SessionDeadlines::restored(&timers);
+    let mut deadlines = SessionDeadlines::restored(timers.clone());
     deadlines.settle(&clock, &wake);
     let left = deadlines.boot_timer_left().flatten();
     assert!(
@@ -562,7 +565,7 @@ fn the_boot_timer_follows_the_clock_not_its_origin() {
     assert!(!deadlines.needs_tick(&clock));
 
     let injected = BrokerClock::new(Arc::new(FakeClock::new(reading)), anchor);
-    let mut deadlines = SessionDeadlines::restored(&timers);
+    let mut deadlines = SessionDeadlines::restored(timers);
     deadlines.settle(&injected, &wake);
     assert_eq!(
         deadlines.boot_timer_left(),
@@ -597,7 +600,8 @@ fn overdue_deadlines_recovered_at_start_up_are_queued_at_once() {
             logical: latest + 10 * SECOND,
         };
         runtime.clock = Arc::new(BrokerClock::new(clock.clone(), runtime.clock_anchor));
-        runtime.session_deadlines = SessionDeadlines::restored(&runtime.expiry_timers);
+        let timers = runtime.session_deadlines.timers().clone();
+        runtime.session_deadlines = SessionDeadlines::restored(timers);
         assert_eq!(
             runtime.clock.tick_at(deadline_of(runtime, sessions[0])),
             now_tick,
@@ -789,7 +793,7 @@ fn the_oracle_rejects_a_zero_wait_with_no_session_due() {
                 .any(|(at, s)| at == due && s == session)
         );
         // The entry forgotten, the same state passes.
-        runtime.session_deadlines.taken();
+        runtime.session_deadlines.take_first();
         runtime.after_pass(true, true, now);
         assert_eq!(runtime.session_deadlines.earliest(), None);
     });

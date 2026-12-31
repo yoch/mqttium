@@ -3282,8 +3282,7 @@ pub(super) fn runtime_on_boot<'a>(
         last_clock_checkpoint: crate::mono::now(),
         anchor_used: false,
         checkpoint_degraded: false,
-        session_deadlines: SessionDeadlines::restored(&expiry_timers),
-        expiry_timers,
+        session_deadlines: SessionDeadlines::restored(expiry_timers),
         lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
         #[cfg(test)]
