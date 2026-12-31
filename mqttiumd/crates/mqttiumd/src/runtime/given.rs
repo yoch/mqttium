@@ -120,34 +120,27 @@ impl Sink<'_, '_> {
                 report,
                 live: Some(LiveFrame::Shared(place.content)),
             });
-            match sent {
-                Ok(()) => {
-                    peer.live_given = true;
-                    let recorded = self.events.emit_with("frame_queued", || {
-                        json!({
-                            "connection": generation.get().to_string(),
-                            "details": {
-                                "packet_kind": "PUBLISH",
-                                "qos": place.qos as u8,
-                                "origin": qos0_origin(Qos0Origin::Live(origin)),
-                                "effect": effect_text(effect),
-                            },
-                        })
-                    });
-                    if recorded.is_err() {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                    }
-                }
+            if let Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) = sent {
                 // It has just ended, and says so itself.
-                Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => {
-                    if let Some(live) = frame.live {
-                        self.live.add(live.end());
-                    }
-                    continue;
+                if let Some(live) = frame.live {
+                    self.live.add(live.end());
                 }
+                continue;
             }
-            if let Some(gone) = tell.and_then(|point| peer.io.await_output(Line::Exchanges, point))
-            {
+            peer.live_given = true;
+            let gone = tell.and_then(|point| peer.io.await_output(Line::Exchanges, point));
+            self.tell("frame_queued", || {
+                json!({
+                    "connection": generation.get().to_string(),
+                    "details": {
+                        "packet_kind": "PUBLISH",
+                        "qos": place.qos as u8,
+                        "origin": qos0_origin(Qos0Origin::Live(origin)),
+                        "effect": effect_text(effect),
+                    },
+                })
+            });
+            if let Some(gone) = gone {
                 self.push_terminal(Input::ExchangesGone { connection, gone });
             }
         }

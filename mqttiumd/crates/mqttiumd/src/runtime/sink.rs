@@ -3,8 +3,14 @@
 //! or refuses it with the reason the owner reads.
 
 use super::*;
-use crate::emission::{Lent, Taken};
-use mqttiumd_contract::live::{Line, Qos0Frame};
+use mqttiumd_contract::effects::{EffectOffer, SubmitDecision};
+use mqttiumd_contract::ids::DeadlineToken;
+use mqttiumd_contract::live::{Line, OutputMark};
+
+mod emit;
+#[cfg(feature = "test-hooks")]
+mod held;
+mod store;
 
 pub(super) struct Sink<'a, 'b> {
     pub(super) writer: &'a mut StoreHandle<'b>,
@@ -76,262 +82,29 @@ impl Sink<'_, '_> {
         self.terminal_inputs.push_back(input);
     }
 
-    /// Whether the writer's reply storage has room for the answer of a
-    /// request other than a read of stored work. The pages' share (`page_quota`)
-    /// is reserved whole: their reads are prepaid before the core emits them
-    /// (`Runtime::take_page_permit`),
-    /// and the other answers keep the rest.
-    fn writer_reply_room(&mut self) -> bool {
-        #[cfg(test)]
-        assert_eq!(
-            *self.writer_pending,
-            super::writer_pending_of(
-                self.limits.in_flight,
-                self.inflight.len(),
-                self.will_reads.is_some(),
-            ),
-            "writer_pending_out_of_step"
-        );
-        let pending =
-            *self.writer_pending + usize::from(self.will_page_waits) + super::reply_storage_taken();
-        if self.inputs.total() + pending < WRITER_INPUTS {
-            return true;
-        }
-        // The answers the lane holds, pages left out: its counter.
-        self.inputs.replies() + pending < WRITER_INPUTS
-    }
-}
-impl Sink<'_, '_> {
-    /// Whether the last connection of `session` closes and has not left yet:
-    /// the next one opens the session behind it.
-    fn still_closing(&self, session: SessionId) -> bool {
-        let closes = (self.incumbents.get(&session))
-            .and_then(|last| self.peers.get(last))
-            .is_some_and(|peer| peer.closing().is_some());
-        #[cfg(test)]
-        assert_eq!(
-            closes,
-            (self.peers.values()).any(|p| p.session == Some(session) && p.closing().is_some()),
-            "the last connection of {session:?} is the only one that may close"
-        );
-        closes
+    /// Records `kind`; a run that cannot write its journal ends.
+    #[inline]
+    pub(super) fn tell(&mut self, kind: &str, fields: impl FnOnce() -> serde_json::Value) {
+        let told = self.events.emit_with(kind, fields);
+        self.told(told);
     }
 
-    fn submit_lifecycle(&mut self, effect: OwnedEffect) -> SubmitResult {
-        let (operation_id, is_resolve) = match effect.effect() {
-            Effect::Persist { command } => (command.recipe.operation(), false),
-            Effect::ResolveAndFence { operation } => (*operation, true),
-            _ => unreachable!("lifecycle effect classified by caller"),
-        };
-        if is_resolve {
-            // Writer-side recovery credit: counts every ResolveAndFence
-            // currently queued for or executing inside the writer thread,
-            // across all operations and retry deadlines, and releases as soon
-            // as the writer finishes executing each probe (independent of
-            // lossy outcome replies).
-            if self.writer.lifecycle_resolve_pending() >= LIFECYCLE_RESOLVE_IN_FLIGHT {
-                return SubmitResult::NotSubmitted {
-                    effect,
-                    reason: SubmitBlock::InFlightLimit,
-                };
-            }
-        } else if self.lifecycle_inflight.len() >= LIFECYCLE_IN_FLIGHT {
-            return SubmitResult::NotSubmitted {
-                effect,
-                reason: SubmitBlock::InFlightLimit,
-            };
-        }
-        // The room of its answer, reserved before the request is accepted:
-        // the answer is read whatever the control lane holds, and returns
-        // the permit once its input is disposed of. A resolution's
-        // operation holds at most `RESOLVES_PER_OPERATION` of them.
-        let pool = if is_resolve {
-            crate::writer::permits::Pool::Resolve
-        } else {
-            crate::writer::permits::Pool::Persist
-        };
-        let Some(permit) = self
-            .reply_pools
-            .take(pool, is_resolve.then_some(operation_id))
-        else {
-            return SubmitResult::NotSubmitted {
-                effect,
-                reason: SubmitBlock::InFlightLimit,
-            };
-        };
-        let id = effect.id();
-        let record_submitted = self.events.records("command_submitted");
-        let details = record_submitted.then(|| match effect.effect() {
-            Effect::Persist { command } => recipe_details(command.recipe.get()),
-            _ => json!({"action":"Resolve"}),
-        });
-        #[cfg(feature = "model-trace")]
-        let traced = trace_lifecycle_submission(
-            effect.effect(),
-            self.sessions,
-            self.limits.capacities().sessions(),
-        );
-        match self
-            .writer
-            .try_send_control_quiet(ControlRequest::Lifecycle(effect, permit))
-        {
-            Ok(()) => {
-                #[cfg(feature = "model-trace")]
-                crate::model_trace::emit(|| traced);
-                self.wake_control = true;
-                if is_resolve {
-                    // A resolution holds no runtime entry: its writer credit
-                    // is the writer's own, and the owner correlates its
-                    // answer (ADR 0071).
-                    self.outbox_lifecycle_resolves.remove(&id);
-                } else {
-                    self.lifecycle_inflight.insert(id, operation_id);
-                }
-                if let Some(details) = details
-                    && self
-                        .events
-                        .emit(
-                            "command_submitted",
-                            json!({
-                                "operation": operation(operation_id),
-                                "command_kind": "SessionLifecycle",
-                                "details": details,
-                            }),
-                        )
-                        .is_err()
-                {
-                    self.error = Some(Failure::plain("events_unavailable"));
-                }
-                SubmitResult::Accepted
-            }
-            Err(TrySendError::Full(ControlRequest::Lifecycle(effect, _))) => {
-                SubmitResult::NotSubmitted {
-                    effect,
-                    reason: SubmitBlock::QueueFull,
-                }
-            }
-            Err(TrySendError::Disconnected(ControlRequest::Lifecycle(effect, _))) => {
-                self.error = Some(Failure::plain("writer_control_disconnected"));
-                SubmitResult::NotSubmitted {
-                    effect,
-                    reason: SubmitBlock::Closed,
-                }
-            }
-            _ => unreachable!("exact control request variant"),
+    #[inline]
+    fn told(&mut self, told: std::io::Result<()>) {
+        if told.is_err() {
+            self.error = Some(Failure::plain("events_unavailable"));
         }
     }
 }
 
-/// The record of a lifecycle effect the coordinator's control lane took,
-/// for the trace check of `models/session-open-batch` (ADR 0072 §4): a
-/// session open (`SubmitOpen`), with what the coordinator knew of its
-/// client then, a resolution (`ResolveAsk`), or another lifecycle command
-/// (`SubmitOther`, which that check does not support).
-#[cfg(feature = "model-trace")]
-fn trace_lifecycle_submission(
-    effect: &Effect,
-    sessions: &Sessions,
-    capacity: usize,
-) -> Option<crate::model_trace::Record> {
-    use mqttiumd_contract::session::{SessionAction, SessionExpiry};
-    let coord = crate::model_trace::Actor::Coord;
-    let (id, recipe) = match effect {
-        Effect::ResolveAndFence { operation: id } => {
-            let obs = json!({"op": crate::model_trace::operation(*id)});
-            return Some(crate::model_trace::Record::new(coord, "ResolveAsk", obs));
-        }
-        Effect::Persist { command } => (command.recipe.operation(), command.recipe.get()),
-        _ => return None,
-    };
-    let open = match recipe {
-        Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
-            SessionAction::Open {
-                client_id,
-                expected,
-                expiry,
-                ..
-            }
-            | SessionAction::OpenAt {
-                client_id,
-                expected,
-                expiry,
-                ..
-            } => Some((client_id, expected, expiry, false)),
-            SessionAction::OpenWillAt {
-                client_id,
-                expected,
-                expiry,
-                will,
-                ..
-            } => Some((client_id, expected, expiry, will.is_some())),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some((client, expected, expiry, will)) = open else {
-        let obs = json!({"op": crate::model_trace::operation(id)});
-        return Some(crate::model_trace::Record::new(coord, "SubmitOther", obs));
-    };
-    let obs = json!({
-        "op": crate::model_trace::operation(id),
-        "client": String::from_utf8_lossy(client.as_slice()),
-        "creates": expected.is_none(),
-        "member": sessions.contains_key(client.as_slice()),
-        "sessions": sessions.len(),
-        "capacity": capacity,
-        "close_followup": !will && *expiry == SessionExpiry::OnDisconnect,
-    });
-    Some(crate::model_trace::Record::new(coord, "SubmitOpen", obs))
+/// `effect` is carried out: nothing of it is left to hand over.
+fn done(effect: OwnedEffect) -> SubmitResult {
+    let _ = effect.into_parts();
+    SubmitResult::Accepted
 }
 
-#[cfg(feature = "test-hooks")]
-impl Sink<'_, '_> {
-    pub(super) fn release_qos0(&mut self) {
-        let Some(front) = self.emission_barriers.front_mut() else {
-            return;
-        };
-        if !front.released {
-            let Some(dir) = &self.hooks.directory else {
-                self.error = Some(Failure::plain("hook_directory"));
-                return;
-            };
-            let release = dir.join(format!("release-{}", front.point));
-            if release.exists() {
-                if std::fs::remove_file(release).is_err() {
-                    self.error = Some(Failure::plain("hook_release"));
-                    return;
-                }
-                front.released = true;
-            } else if crate::mono::since(front.since) > Duration::from_secs(30) {
-                self.error = Some(Failure::plain("hook_deadline"));
-                return;
-            } else {
-                return;
-            }
-        }
-        let held = self
-            .emission_barriers
-            .pop_front()
-            .expect("checked bounded queue");
-        self.releasing_qos0 = true;
-        let result = self.try_submit(held.effect);
-        self.releasing_qos0 = false;
-        if let SubmitResult::NotSubmitted { effect, .. } = result {
-            self.emission_barriers.push_front(HeldEmission {
-                point: held.point,
-                effect,
-                since: held.since,
-                released: true,
-            });
-        }
-    }
-}
 impl EffectSink for Sink<'_, '_> {
-    fn offer<'o>(
-        &mut self,
-        offer: mqttiumd_contract::effects::EffectOffer<'o>,
-    ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
-        let id = offer.effect().id();
+    fn offer<'o>(&mut self, offer: EffectOffer<'o>) -> SubmitDecision<'o> {
         if self.error.is_some() {
             return offer.refuse(SubmitBlock::Closed);
         }
@@ -341,865 +114,19 @@ impl EffectSink for Sink<'_, '_> {
             return offer.refuse(SubmitBlock::QueueFull);
         }
         match offer.effect().effect() {
-            Effect::EmitQos0 {
-                expiry,
-                properties,
-                connection,
-                frame,
-                cause,
-                retain,
-                topic,
-                payload,
-            } => {
-                let (connection, origin, live) = (*connection, frame.origin(), frame.is_live());
-                // A live message has no place among `frames`: only its loss
-                // is reported, and by itself (`net::LiveEnd`).
-                if !self.terminal_room() || !live && self.frames.len() >= self.limits.frames {
-                    return offer.refuse(SubmitBlock::QueueFull);
-                }
-                #[cfg(feature = "test-hooks")]
-                if let Qos0Origin::Consumed {
-                    operation: id_op, ..
-                } = origin
-                    && self.hooks.pause.iter().any(|p| p == "consume.emission")
-                    && !self.releasing_qos0
-                {
-                    if self.emission_barriers.len() >= IN_FLIGHT {
-                        return offer.refuse(SubmitBlock::QueueFull);
-                    }
-                    if self
-                        .events
-                        .emit(
-                            "barrier_hit",
-                            json!({
-                                "point": "consume.emission",
-                                "command_kind": "Consume",
-                                "operation": operation(id_op),
-                            }),
-                        )
-                        .is_err()
-                    {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                        return offer.refuse(SubmitBlock::Closed);
-                    }
-                    let (effect, accepted) = offer.accept();
-                    self.emission_barriers.push_back(HeldEmission {
-                        point: "consume.emission",
-                        effect,
-                        since: crate::mono::now(),
-                        released: false,
-                    });
-                    return accepted.into();
-                }
-                let generation = connection.generation;
-                let mut before = FrameLink::NONE;
-                // What a live message that no frame carries held.
-                let mut lost = None;
-                let lose = |effect: OwnedEffect| match effect.into_parts().1 {
-                    Effect::EmitQos0 {
-                        frame: Qos0Frame::Live(live),
-                        ..
-                    } => Some(live),
-                    _ => None,
-                };
-                let (result, decision) = if let Some(peer) =
-                    self.peers.get_mut(&generation).filter(|p| {
-                        p.closing().is_none()
-                            && self.bindings.get(&connection.session) == Some(&generation)
-                    }) {
-                    let version = peer.version.unwrap_or_default();
-                    let expiry_val = expiry.as_deref().copied();
-                    match codec::encode_live_segments(
-                        version,
-                        Qos::AtMostOnce,
-                        topic,
-                        payload,
-                        *retain
-                            && peer.is_told_retain(
-                                *cause == DeliveryCause::RetainedReplay
-                                    || origin.is_present_value(),
-                            ),
-                        expiry_val.map(|value| value.interval),
-                        properties.as_deref(),
-                    ) {
-                        Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => {
-                            let write_expiry = expiry_val.map(|expiry| {
-                                Box::new(net::WriteExpiry {
-                                    expiry,
-                                    value_offset: encoded.expiry_value_offset,
-                                    started: false,
-                                })
-                            });
-                            let replay = *cause == DeliveryCause::RetainedReplay;
-                            let mut result = Ok(());
-                            let report = if live && !self.events.records("frame_written") {
-                                net::WriteReport::None
-                            } else {
-                                net::WriteReport::Complete
-                            };
-                            // The payload moves from the emission into its
-                            // frame; a refused frame gives it back (`Lent`).
-                            let decision = offer.submit_with(|effect| {
-                                let Ok((
-                                    lent,
-                                    Taken {
-                                        payload,
-                                        live: frame,
-                                    },
-                                )) = Lent::take(effect)
-                                else {
-                                    unreachable!("matched Effect::EmitQos0");
-                                };
-                                let sent = peer.io.try_send_outgoing(net::Write {
-                                    expiry: write_expiry,
-                                    correlation: Some((id, connection)),
-                                    bytes: encoded.header,
-                                    payload,
-                                    report,
-                                    live: frame,
-                                });
-                                let (frame, reason) = match sent {
-                                    Ok(()) => {
-                                        if live {
-                                            peer.live_given = true;
-                                        } else {
-                                            before = peer.last_frame.follow(id);
-                                        }
-                                        return SubmitResult::Accepted;
-                                    }
-                                    Err(TrySendError::Full(frame)) => {
-                                        (frame, Qos0DropReason::OutputSaturated)
-                                    }
-                                    Err(TrySendError::Disconnected(frame)) => {
-                                        (frame, Qos0DropReason::ConnectionClosed)
-                                    }
-                                };
-                                let taken = Taken::from(frame);
-                                if replay && reason == Qos0DropReason::OutputSaturated {
-                                    return SubmitResult::NotSubmitted {
-                                        effect: lent.restore(taken),
-                                        reason: SubmitBlock::TransportBackpressure,
-                                    };
-                                }
-                                lost = taken.live;
-                                result = Err(reason);
-                                SubmitResult::Accepted
-                            });
-                            if matches!(
-                                decision,
-                                mqttiumd_contract::effects::SubmitDecision::Refused(_)
-                            ) {
-                                return decision;
-                            }
-                            (result, decision)
-                        }
-                        _ => (
-                            Err(Qos0DropReason::PacketTooLarge),
-                            offer.submit_with(|effect| {
-                                lost = lose(effect);
-                                SubmitResult::Accepted
-                            }),
-                        ),
-                    }
-                } else {
-                    (
-                        Err(Qos0DropReason::ConnectionClosed),
-                        offer.submit_with(|effect| {
-                            lost = lose(effect);
-                            SubmitResult::Accepted
-                        }),
-                    )
-                };
-                match result {
-                    Ok(()) => {
-                        if !live {
-                            self.frames.insert(
-                                id,
-                                PendingFrame {
-                                    connection,
-                                    kind: FrameKind::Publish0,
-                                    packet_id: None,
-                                    receive_serial: None,
-                                    terminal: None,
-                                    wire_released: false,
-                                    was_retained: false,
-                                    before,
-                                },
-                            );
-                        }
-                        if self
-                            .events
-                            .emit_with("frame_queued", || {
-                                json!({
-                                    "connection": generation.get().to_string(),
-                                    "details": {
-                                        "packet_kind": "PUBLISH",
-                                        "qos": 0,
-                                        "origin": qos0_origin(origin),
-                                        "effect": effect_text(id),
-                                    },
-                                })
-                            })
-                            .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                    }
-                    Err(reason) => self.push_terminal(match lost {
-                        Some(live) => {
-                            let (origin, bytes) = (live.origin(), live.carried());
-                            self.live.add(live.end());
-                            Input::LiveRefused {
-                                connection,
-                                origin,
-                                bytes,
-                                reason,
-                            }
-                        }
-                        None => Input::Qos0EmitRefused {
-                            effect: id,
-                            connection,
-                            reason,
-                        },
-                    }),
-                }
-                decision
-            }
+            Effect::EmitQos0 { .. } => self.emit_qos0(offer),
+            Effect::EmitPublish { .. } => self.emit_publish(offer),
+            Effect::EmitFrame { .. } => self.emit_frame(offer),
             Effect::Persist { command }
-                if matches!(command.recipe.get(), Recipe::SessionLifecycle(_)) =>
+                if !matches!(command.recipe.get(), Recipe::SessionLifecycle(_)) =>
             {
-                offer.submit_with(|effect| self.submit_cold(effect))
-            }
-            Effect::Persist { command } => {
-                if self.inflight.len() >= self.limits.in_flight || !self.writer_reply_room() {
-                    return offer.refuse(SubmitBlock::InFlightLimit);
-                }
-                let operation_id = command.recipe.operation();
-                let record_submitted = self.events.records("command_submitted");
-                let submitted_meta = record_submitted.then(|| {
-                    (
-                        crate::writer::recipe_kind(command.recipe.get()),
-                        recipe_details(command.recipe.get()),
-                    )
-                });
-                if self.writer.is_direct() {
-                    let (effect, accepted) = offer.accept();
-                    let (id, Effect::Persist { command }) = effect.into_parts() else {
-                        unreachable!("matched Effect::Persist");
-                    };
-                    let reply = self.writer.apply_persist_direct(
-                        command,
-                        operation_id,
-                        self.pending_work_targets,
-                    );
-                    self.inputs.push_back(Input::StoreResult {
-                        effect: id,
-                        operation: operation_id,
-                        reply,
-                    });
-                    if let Some((command_kind, details)) = submitted_meta
-                        && self
-                            .events
-                            .emit(
-                                "command_submitted",
-                                json!({
-                                    "operation": operation(operation_id),
-                                    "command_kind": command_kind,
-                                    "details": details,
-                                }),
-                            )
-                            .is_err()
-                    {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                    }
-                    return accepted.into();
-                }
-                offer.submit_with(
-                    |effect| match self.writer.try_send(Request::Effect(effect)) {
-                        Ok(()) => {
-                            self.inflight.insert(id, operation_id);
-                            *self.writer_pending += 1;
-                            if let Some((command_kind, details)) = submitted_meta
-                                && self
-                                    .events
-                                    .emit(
-                                        "command_submitted",
-                                        json!({
-                                            "operation": operation(operation_id),
-                                            "command_kind": command_kind,
-                                            "details": details,
-                                        }),
-                                    )
-                                    .is_err()
-                            {
-                                self.error = Some(Failure::plain("events_unavailable"));
-                            }
-                            SubmitResult::Accepted
-                        }
-                        Err(TrySendError::Full(Request::Effect(effect))) => {
-                            SubmitResult::NotSubmitted {
-                                effect,
-                                reason: SubmitBlock::QueueFull,
-                            }
-                        }
-                        Err(TrySendError::Disconnected(Request::Effect(effect))) => {
-                            self.error = Some(Failure::plain("writer_disconnected"));
-                            SubmitResult::NotSubmitted {
-                                effect,
-                                reason: SubmitBlock::Closed,
-                            }
-                        }
-                        _ => unreachable!(),
-                    },
-                )
-            }
-            Effect::EmitFrame {
-                connection,
-                frame,
-                publish_order,
-                pubrel,
-            } => {
-                let (connection, frame) = (*connection, *frame);
-                let receive_serial = *publish_order;
-                let terminal = match frame {
-                    OutboundFrame::Puback { .. } => Some(Terminal::Puback),
-                    OutboundFrame::Pubcomp { .. } => Some(Terminal::Pubcomp),
-                    OutboundFrame::Pubrec { reason, .. }
-                        if reason != mqttiumd_contract::packet::AckReason::Success =>
-                    {
-                        Some(Terminal::RejectedPubrec)
-                    }
-                    _ => None,
-                };
-                let generation = connection.generation;
-                let (kind, packet_id) = frame_info(frame);
-                if self
-                    .terminal_inputs
-                    .len()
-                    .checked_add(self.frames.len())
-                    .is_none_or(|used| used >= self.limits.terminal_inputs)
-                    || self.frames.len() >= self.limits.frames
-                {
-                    return offer.refuse(SubmitBlock::QueueFull);
-                }
-                let Some(peer) = self.peers.get_mut(&generation).filter(|peer| {
-                    peer.closing().is_none()
-                        && self.bindings.get(&connection.session) == Some(&generation)
-                }) else {
-                    if self
-                        .events
-                        .emit_with("frame_failed", || {
-                            json!({
-                                "connection": generation.get().to_string(),
-                                "details": {
-                                    "effect": effect_text(id),
-                                    "packet_kind": kind.as_str(),
-                                    "code": "unusable_generation",
-                                },
-                            })
-                        })
-                        .is_err()
-                    {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                    }
-                    if pubrel.is_some() {
-                        self.unsent(generation, id);
-                    }
-                    self.push_terminal(Input::FrameResult {
-                        effect: id,
-                        connection,
-                        progress: FrameProgress::Failed,
-                    });
-                    return offer.accept_mut(|_| {});
-                };
-                // The answer of one unit request of a larger SUBSCRIBE or
-                // UNSUBSCRIBE: it is kept for the one acknowledgement of
-                // the whole request and reported to the core as written.
-                if matches!(kind, FrameKind::Suback | FrameKind::Unsuback)
-                    && let Some(cold) = peer.cold.as_deref_mut()
-                {
-                    // An end that reached its limit gave up the rest of such
-                    // a request: a part of its answer is no answer.
-                    let given_up = cold.end_wait.as_ref().is_some_and(|w| w.since.is_none());
-                    let part_of = matches!(frame, OutboundFrame::Unsuback { .. });
-                    let part = cold.requests.as_mut().filter(|requests| {
-                        requests.awaiting
-                            && Some(requests.left.packet_id.get()) == packet_id
-                            && requests.left.unsubscribe == part_of
-                    });
-                    if given_up || part.is_some() {
-                        let version = peer.version.unwrap_or_default();
-                        let Ok(bytes) = codec::encode_for(version, frame) else {
-                            self.close.push((generation, "failure_without_wire_ack"));
-                            return offer.refuse(SubmitBlock::Closed);
-                        };
-                        if let Some(requests) = part {
-                            requests
-                                .codes
-                                .extend_from_slice(codec::filter_ack_codes(version, &bytes));
-                            requests.awaiting = false;
-                        }
-                        self.push_terminal(Input::FrameResult {
-                            effect: id,
-                            connection,
-                            progress: FrameProgress::Written {
-                                confirmed: bytes.len() as u64,
-                                total: bytes.len() as u64,
-                            },
-                        });
-                        return offer.accept_mut(|_| {});
-                    }
-                }
-                let bytes = match codec::encode_frame_bytes(peer.version.unwrap_or_default(), frame)
-                {
-                    #[cfg(feature = "mutants")]
-                    Ok(bytes)
-                        if bytes.len() > peer.max_packet_bytes()
-                            && crate::mutant::active(
-                                crate::mutant::Mutant::SinkSizeCheckLifted,
-                            ) =>
-                    {
-                        bytes
-                    }
-                    Ok(bytes) if bytes.len() <= peer.max_packet_bytes() => bytes,
-                    Err(error) if error.code() == "AckNotEncodableInMqtt311" => {
-                        let code = if matches!(
-                            frame,
-                            OutboundFrame::Puback {
-                                reason: mqttiumd_contract::packet::PubackReason::QuotaExceeded,
-                                ..
-                            } | OutboundFrame::Pubrec {
-                                reason: mqttiumd_contract::packet::AckReason::QuotaExceeded,
-                                ..
-                            }
-                        ) {
-                            "capacity_exceeded"
-                        } else {
-                            "failure_without_wire_ack"
-                        };
-                        #[cfg(feature = "mutants")]
-                        if code == "capacity_exceeded"
-                            && crate::mutant::active(crate::mutant::Mutant::LegacyCapacityKeptOpen)
-                        {
-                            return offer.refuse(SubmitBlock::Closed);
-                        }
-                        self.close.push((generation, code));
-                        return offer.refuse(SubmitBlock::Closed);
-                    }
-                    _ => {
-                        self.close.push((generation, "outgoing_queue_full"));
-                        return offer.refuse(SubmitBlock::Closed);
-                    }
-                };
-                // The CONNACK of an assigned ClientID carries it (0x12), and
-                // the values the broker uses in place of the client's (0x11,
-                // 0x13); the CONNECT was refused if the client's Maximum
-                // Packet Size could not hold them (`Runtime::connack_size`).
-                let bytes = match frame {
-                    OutboundFrame::Connack { session_present } => {
-                        // Read, not taken: a CONNACK the output does not take
-                        // now is offered again with them (they are cleared
-                        // once it enters the output).
-                        let (assigned, values) = peer.cold.as_ref().map_or((None, None), |cold| {
-                            (cold.assigned_client_id.clone(), cold.connack_values)
-                        });
-                        let values = values.unwrap_or_default();
-                        if assigned.is_none() && values == super::ConnackValues::default() {
-                            bytes
-                        } else {
-                            match codec::encode_connack(
-                                peer.version.unwrap_or_default(),
-                                &codec::ConnackInfo {
-                                    session_present,
-                                    assigned_client_id: assigned
-                                        .as_ref()
-                                        .map(SharedBytes::as_slice),
-                                    session_expiry: values.session_expiry,
-                                    server_keep_alive: values.server_keep_alive,
-                                },
-                            ) {
-                                Ok(with_values) if with_values.len() <= peer.max_packet_bytes() => {
-                                    with_values
-                                }
-                                _ => {
-                                    self.close.push((generation, "outgoing_queue_full"));
-                                    return offer.refuse(SubmitBlock::Closed);
-                                }
-                            }
-                        }
-                    }
-                    _ => bytes,
-                };
-                #[cfg(feature = "mutants")]
-                let bytes =
-                    crate::mutant::after_size_check(peer.version.unwrap_or_default(), frame, bytes);
-                // `max_inflight_messages`, `max_packet_size` and
-                // `max_topic_alias`: the CONNACK announces them.
-                let settings = &self.limits.settings;
-                let (window, packet) = (settings.window(), settings.announced_packet_bytes());
-                let aliases = peer.aliases.maximum();
-                let defaults = (
-                    crate::capacities::DEFAULT_INFLIGHT,
-                    codec::ANNOUNCED_PACKET_BYTES,
-                    crate::topic_aliases::DEFAULT,
-                );
-                let bytes = if (window, packet, aliases) != defaults
-                    && matches!(frame, OutboundFrame::Connack { .. })
-                {
-                    codec::announcing(bytes.as_slice(), window, packet, aliases).unwrap_or(bytes)
-                } else {
-                    bytes
-                };
-                let report = if cfg!(any(test, feature = "test-hooks")) && terminal.is_some() {
-                    net::WriteReport::CompleteAndWireProgress
-                } else {
-                    net::WriteReport::Complete
-                };
-                let write = net::Write {
-                    expiry: None,
-                    correlation: Some((id, connection)),
-                    bytes,
-                    payload: None,
-                    report,
-                    live: None,
-                };
-                let sent = peer.io.try_send_outgoing(write);
-                match sent {
-                    Ok(()) => {
-                        if kind == FrameKind::Connack {
-                            #[cfg(debug_assertions)]
-                            if let Some((now, started, span)) = self.budget {
-                                debug_assert!(
-                                    !peer.connect_taken()
-                                        || peer.connect_at(started, span).is_none_or(|at| now < at),
-                                    "the CONNACK of connection {} entered its output past its budget",
-                                    generation.get()
-                                );
-                            }
-                            if let Some(cold) = peer.cold.as_mut() {
-                                cold.assigned_client_id = None;
-                                cold.connack_values = None;
-                            }
-                            // Pipeline processing starts only after the core's
-                            // CONNACK occupies the ordered socket output queue.
-                            peer.pending = false;
-                            self.mark_pending_peers.push(generation);
-                            // Readiness is effective only after the ordered
-                            // CONNACK enters the bounded writer queue. The
-                            // earlier cache-install fence deliberately kept
-                            // this destination ineligible for discovery.
-                            // Its work notification takes an ordinary place
-                            // if one is free, else waits with the others
-                            // for one (`Runtime::queue_work`): the CONNACK
-                            // never waits for the ordinary lane, whose
-                            // packets may wait for the box it holds.
-                            let session = connection.session;
-                            let room = ordinary_room(
-                                self.inputs,
-                                self.ordinary_reserved,
-                                self.limits.ordinary_inputs,
-                            );
-                            if !self.pending_work.is_empty()
-                                || !turn_room(room, self.queued_work_sessions)
-                            {
-                                if self.pending_work.len() < self.limits.capacities().sessions() {
-                                    self.pending_work.push_back(session);
-                                }
-                            } else if self.queued_work_sessions.insert(session) {
-                                self.inputs.push_back(Input::WorkAvailable { session });
-                            }
-                        }
-                        self.frames.insert(
-                            id,
-                            PendingFrame {
-                                connection,
-                                kind,
-                                packet_id,
-                                receive_serial,
-                                terminal,
-                                wire_released: false,
-                                was_retained: peer.submitted_output(id),
-                                before: peer.last_frame.follow(id),
-                            },
-                        );
-                        if kind != FrameKind::Pingresp
-                            && self
-                                .events
-                                .emit_with("frame_queued", || {
-                                    json!({
-                                        "connection": generation.get().to_string(),
-                                        "details": {
-                                            "packet_kind": kind.as_str(),
-                                            "effect": effect_text(id),
-                                            "packet_id": packet_id.unwrap_or(0),
-                                        },
-                                    })
-                                })
-                                .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                        offer.accept_mut(|_| {})
-                    }
-                    Err(TrySendError::Full(_)) => {
-                        self.mark_pending_peers.push(generation);
-                        if peer.cold_mut().blocked_output.replace(id) != Some(id)
-                            && self
-                                .events
-                                .emit_with("effect_retained", || {
-                                    json!({
-                                        "connection": generation.get().to_string(),
-                                        "details": {
-                                            "code": "output_queue_full",
-                                            "effect": effect_text(id),
-                                            "packet_kind": kind.as_str(),
-                                        },
-                                    })
-                                })
-                                .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                        offer.refuse(SubmitBlock::TransportBackpressure)
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        self.close.push((generation, "outgoing_queue_full"));
-                        // A failure of the transport (`Runtime::close_at_transport_end`).
-                        self.output_ended.push(generation);
-                        offer.refuse(SubmitBlock::Closed)
-                    }
-                }
+                self.persist(offer)
             }
             Effect::ArmDeadline { token, after } => {
-                if self.timers.len() >= self.limits.timers {
-                    return offer.refuse(SubmitBlock::QueueFull);
-                }
-                let Some(due) = crate::mono::now().checked_add(Duration::from_millis(after.get()))
-                else {
-                    self.error = Some(Failure::plain("timer_overflow"));
-                    return offer.refuse(SubmitBlock::Closed);
-                };
-                self.timers.insert(*token, due);
-                offer.accept_mut(|_| {})
-            }
-            Effect::EmitPublish {
-                expiry,
-                properties,
-                report,
-                connection,
-                delivery,
-                cause,
-                qos,
-                packet_id,
-                claim,
-                topic,
-                payload,
-                dup,
-                retain,
-            } => {
-                let (connection, delivery, packet_id, claim, dup, retain) =
-                    (*connection, *delivery, *packet_id, *claim, *dup, *retain);
-                #[cfg(feature = "test-hooks")]
-                if self
-                    .hooks
-                    .pause
-                    .iter()
-                    .any(|point| point == "publish.emission")
-                    && !self.releasing_qos0
-                {
-                    if self.emission_barriers.len() >= IN_FLIGHT {
-                        return offer.refuse(SubmitBlock::QueueFull);
-                    }
-                    if self
-                        .events
-                        .emit(
-                            "barrier_hit",
-                            json!({
-                                "point": "publish.emission",
-                                "command_kind": "Claim",
-                                "operation": operation(claim),
-                                "details": {"delivery": delivery_text(delivery)},
-                            }),
-                        )
-                        .is_err()
-                    {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                        return offer.refuse(SubmitBlock::Closed);
-                    }
-                    let (effect, accepted) = offer.accept();
-                    self.emission_barriers.push_back(HeldEmission {
-                        point: "publish.emission",
-                        effect,
-                        since: crate::mono::now(),
-                        released: false,
-                    });
-                    return accepted.into();
-                }
-                if self
-                    .terminal_inputs
-                    .len()
-                    .checked_add(self.frames.len())
-                    .is_none_or(|used| used >= self.limits.terminal_inputs)
-                    || self.frames.len() >= self.limits.frames
-                {
-                    return offer.refuse(SubmitBlock::QueueFull);
-                }
-                let generation = connection.generation;
-                let Some(peer) = self.peers.get_mut(&generation).filter(|p| {
-                    p.closing().is_none()
-                        && self.bindings.get(&connection.session) == Some(&generation)
-                }) else {
-                    if self
-                        .events
-                        .emit_with("frame_failed", || {
-                            json!({
-                                "connection": generation.get().to_string(),
-                                "details": {"effect": effect_text(id), "packet_kind": "PUBLISH",
-                                            "code": "unusable_generation"}
-                            })
-                        })
-                        .is_err()
-                    {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                    }
-                    self.unsent(generation, id);
-                    self.push_terminal(Input::FrameResult {
-                        effect: id,
-                        connection,
-                        progress: FrameProgress::Failed,
-                    });
-                    return offer.accept_mut(|_| {});
-                };
-                let version = peer.version.unwrap_or_default();
-                let retain = retain && peer.is_told_retain(*cause == DeliveryCause::RetainedReplay);
-                let expiry_val = expiry.as_deref().copied();
-                let encoded = match codec::encode_delivery_segments(
-                    version,
-                    (packet_id, *qos),
-                    topic,
-                    payload,
-                    dup,
-                    retain,
-                    expiry_val.map(|value| value.interval),
-                    properties.as_deref(),
-                ) {
-                    Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,
-                    _ => {
-                        self.close.push((generation, "outgoing_packet_limit"));
-                        return offer.refuse(SubmitBlock::Closed);
-                    }
-                };
-                let write_expiry = expiry_val.map(|expiry| {
-                    Box::new(net::WriteExpiry {
-                        expiry,
-                        value_offset: encoded.expiry_value_offset,
-                        started: dup,
-                    })
-                });
-                let written = if self.events.records("frame_written") {
-                    net::WriteReport::Complete
-                } else if *report || write_expiry.is_some() || peer.blocked_output() == Some(id) {
-                    net::WriteReport::Room
-                } else {
-                    net::WriteReport::None
-                };
-                let track_written = written != net::WriteReport::None;
-                let mut sent = Ok(());
-                // The payload moves from the emission into its frame; a
-                // refused frame gives it back (`Lent`).
-                let decision = offer.submit_with(|effect| {
-                    let Ok((lent, Taken { payload, .. })) = Lent::take(effect) else {
-                        unreachable!("matched Effect::EmitPublish");
-                    };
-                    let (frame, reason) = match peer.io.try_send_outgoing(net::Write {
-                        expiry: write_expiry,
-                        correlation: track_written.then_some((id, connection)),
-                        bytes: encoded.header,
-                        payload,
-                        report: written,
-                        live: None,
-                    }) {
-                        Ok(()) => return SubmitResult::Accepted,
-                        Err(TrySendError::Full(frame)) => {
-                            (frame, SubmitBlock::TransportBackpressure)
-                        }
-                        Err(TrySendError::Disconnected(frame)) => (frame, SubmitBlock::Closed),
-                    };
-                    sent = Err(reason);
-                    SubmitResult::NotSubmitted {
-                        effect: lent.restore(frame.into()),
-                        reason,
-                    }
-                });
-                match sent {
-                    Ok(()) => {
-                        let was_retained = peer.submitted_output(id);
-                        if track_written {
-                            self.frames.insert(
-                                id,
-                                PendingFrame {
-                                    connection,
-                                    kind: FrameKind::Publish,
-                                    packet_id: Some(packet_id.get()),
-                                    receive_serial: None,
-                                    terminal: None,
-                                    wire_released: false,
-                                    was_retained,
-                                    before: peer.last_frame.follow(id),
-                                },
-                            );
-                        }
-                        if self
-                            .events
-                            .emit_with("frame_queued", || {
-                                json!({
-                                    "connection": generation.get().to_string(),
-                                    "details": {
-                                        "packet_kind": "PUBLISH",
-                                        "effect": effect_text(id),
-                                        "delivery": delivery_text(delivery),
-                                        "target": connection.session.get().to_string(),
-                                        "packet_id": packet_id.get(),
-                                        "claim": operation_text(claim),
-                                        "dup": dup,
-                                        "retain": retain,
-                                    },
-                                })
-                            })
-                            .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                        decision
-                    }
-                    Err(SubmitBlock::TransportBackpressure) => {
-                        self.mark_pending_peers.push(generation);
-                        if peer.cold_mut().blocked_output.replace(id) != Some(id)
-                            && self
-                                .events
-                                .emit_with("effect_retained", || {
-                                    json!({
-                                        "connection": generation.get().to_string(),
-                                        "details": {
-                                            "code": "output_queue_full",
-                                            "effect": effect_text(id),
-                                            "packet_kind": "PUBLISH",
-                                        },
-                                    })
-                                })
-                                .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                        decision
-                    }
-                    Err(_) => {
-                        self.close.push((generation, "outgoing_queue_full"));
-                        // The output lane has ended: a failure of the
-                        // transport (`Runtime::close_at_transport_end`).
-                        self.output_ended.push(generation);
-                        decision
-                    }
+                let (token, after) = (*token, Duration::from_millis(after.get()));
+                match self.arm(token, after) {
+                    Ok(()) => offer.accept_mut(|_| {}),
+                    Err(reason) => offer.refuse(reason),
                 }
             }
             _ => offer.submit_with(|effect| self.submit_cold(effect)),
@@ -1208,29 +135,38 @@ impl EffectSink for Sink<'_, '_> {
 }
 
 impl Sink<'_, '_> {
-    /// The frame `id` of a delivery is given up: its connection closes
-    /// (`Runtime::ack_target`).
-    fn unsent(&mut self, generation: ConnectionGeneration, id: EffectId) {
-        if let Some(cold) = self
-            .peers
-            .get_mut(&generation)
-            .and_then(|peer| peer.cold.as_deref_mut())
-            && cold.closing().is_some()
-        {
-            cold.unsent_from.get_or_insert(id.sequence);
+    #[inline]
+    fn arm(&mut self, token: DeadlineToken, after: Duration) -> Result<(), SubmitBlock> {
+        if self.timers.len() >= self.limits.timers {
+            return Err(SubmitBlock::QueueFull);
         }
+        let Some(due) = crate::mono::now().checked_add(after) else {
+            self.error = Some(Failure::plain("timer_overflow"));
+            return Err(SubmitBlock::Closed);
+        };
+        self.timers.insert(token, due);
+        Ok(())
     }
 
-    /// The effects of `try_submit` that neither the QoS 0/1 publish, the
-    /// PUBACK nor the persist path of a plain load reaches: session
-    /// lifecycle commands, resolutions, closes, receipt
-    /// collections, continuations, reads and journal-only effects.
+    /// The effects that no message brings: the commands and the questions of
+    /// sessions, closes, collections of receipts, continuations, reads and
+    /// effects that are only recorded.
     #[cold]
     #[inline(never)]
     fn submit_cold(&mut self, effect: OwnedEffect) -> SubmitResult {
         let id = effect.id();
-        let refused = |effect, reason| SubmitResult::NotSubmitted { effect, reason };
-        match effect.effect() {
+        let carried = match effect.effect() {
+            // These go whole.
+            Effect::Persist { .. } => return self.persist_lifecycle(effect),
+            Effect::ResolveAndFence { .. } => return self.resolve(effect),
+            Effect::LoadWork { .. } => return self.load_work(effect),
+            Effect::GiveLive { .. } if self.terminal_room() => {
+                if let (id, Effect::GiveLive { places }) = effect.into_parts() {
+                    self.give_live(id, places);
+                }
+                return SubmitResult::Accepted;
+            }
+            Effect::GiveLive { .. } => Err(SubmitBlock::QueueFull),
             Effect::SessionChanged {
                 operation,
                 connection,
@@ -1243,117 +179,23 @@ impl Sink<'_, '_> {
                     client_id: client_id.clone(),
                     change: *change,
                 });
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
+                Ok(())
             }
             Effect::SessionRefused { connection, reason } => {
-                let generation = *connection;
-                let reason = *reason;
-                // A connection closing or retiring is answered by nothing
-                // more (its close was decided first, a CONNECT past its
-                // budget among them): the refusal is consumed. `answered`
-                // is journaled true only when the refusal entered the
-                // connection's output.
-                let peer = self
-                    .peers
-                    .get_mut(&generation)
-                    .filter(|peer| peer.closing().is_none());
-                let mut answered = false;
-                if let Some(peer) = peer {
-                    #[cfg(debug_assertions)]
-                    if let Some((now, started, span)) = self.budget {
-                        debug_assert!(
-                            !peer.connect_taken()
-                                || peer.connect_at(started, span).is_none_or(|at| now < at),
-                            "the refusal of connection {} was answered past its budget",
-                            generation.get()
-                        );
-                    }
-                    let bytes = match codec::session_refusal_for(
-                        peer.version.unwrap_or_default(),
-                        reason,
-                    ) {
-                        Ok(bytes) => bytes,
-                        Err(_) => {
-                            self.error = Some(Failure::plain("invalid_session_refusal"));
-                            return refused(effect, SubmitBlock::Closed);
-                        }
-                    };
-                    if peer.tell_last(bytes, peer.max_packet_bytes()) {
-                        answered = true;
-                        if let Err(error) = peer.set_closing("session_refused", self.clock) {
-                            self.error = Some(error);
-                        }
-                        self.mark_pending_peers.push(generation);
-                    } else {
-                        self.close.push((generation, "session_refused"));
-                    }
-                }
-                if self.events.emit("session_refused", json!({
-                    "connection": generation.get().to_string(),
-                    "details": {"reason_code": reason, "code": "lifecycle_rejected_certain", "answered": answered},
-                })).is_err() {
-                    self.error = Some(Failure::plain("events_unavailable"));
-                }
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
+                self.session_refused(*connection, *reason)
             }
             // The per-session queue bound records it once that bound exists.
-            Effect::SessionQueueDropped { .. } => {
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
-            }
-            Effect::AwaitOutput { connection, point } => {
-                let connection = *connection;
-                if !self.terminal_room() {
-                    return SubmitResult::NotSubmitted {
-                        effect,
-                        reason: SubmitBlock::QueueFull,
-                    };
-                }
-                // One that has closed says nothing more.
-                let peer = self.peers.get(&connection.generation);
-                if let Some(gone) =
-                    peer.and_then(|peer| peer.io.await_output(Line::AtMostOnce, *point))
-                {
-                    self.push_terminal(Input::OutputGone {
-                        connection,
-                        gone,
-                        waited: false,
-                    });
-                }
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
-            }
-            Effect::GiveLive { .. } => {
-                if !self.terminal_room() {
-                    return SubmitResult::NotSubmitted {
-                        effect,
-                        reason: SubmitBlock::QueueFull,
-                    };
-                }
-                let (id, effect) = effect.into_parts();
-                if let Effect::GiveLive { places } = effect {
-                    self.give_live(id, places);
-                }
-                SubmitResult::Accepted
-            }
+            Effect::SessionQueueDropped { .. } => Ok(()),
+            Effect::AwaitOutput { connection, point } => self.await_output(*connection, *point),
             Effect::Qos0Dropped {
                 origin,
                 target,
                 receivers,
                 reason,
             } => {
-                let (origin, target, receivers, reason) = (*origin, *target, *receivers, *reason);
-                if self
-                    .events
-                    .qos0_dropped(origin, target, receivers, reason)
-                    .is_err()
-                {
-                    self.error = Some(Failure::plain("events_unavailable"));
-                }
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
+                let told = (self.events).qos0_dropped(*origin, *target, *receivers, *reason);
+                self.told(told);
+                Ok(())
             }
             Effect::DeliveryDiscarded {
                 delivery,
@@ -1361,154 +203,24 @@ impl Sink<'_, '_> {
                 operation: finished,
                 reason,
             } => {
-                let (delivery, target, finished, reason) = (*delivery, *target, *finished, *reason);
-                if self
-                    .events
-                    .emit_with("delivery_discarded", || {
-                        json!({
-                            "operation": operation(finished),
-                            "command_kind": "Finish",
-                            "details": {
-                                "delivery": delivery_text(delivery),
-                                "target": target.get().to_string(),
-                                "reason": reason.code(),
-                            },
-                        })
+                self.tell("delivery_discarded", || {
+                    json!({
+                        "operation": operation(*finished),
+                        "command_kind": "Finish",
+                        "details": {
+                            "delivery": delivery_text(*delivery),
+                            "target": target.get().to_string(),
+                            "reason": reason.code(),
+                        },
                     })
-                    .is_err()
-                {
-                    self.error = Some(Failure::plain("events_unavailable"));
-                }
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
-            }
-            Effect::Persist { command }
-                if matches!(command.recipe.get(), Recipe::SessionLifecycle(_)) =>
-            {
-                if let Recipe::SessionLifecycle(lifecycle) = command.recipe.get()
-                    && let SessionAction::Open {
-                        expected: Some(guard),
-                        ..
-                    }
-                    | SessionAction::OpenAt {
-                        expected: Some(guard),
-                        ..
-                    }
-                    | SessionAction::OpenWillAt {
-                        expected: Some(guard),
-                        ..
-                    } = &lifecycle.action
-                    && self.still_closing(guard.session)
-                {
-                    return refused(effect, SubmitBlock::QueueFull);
-                }
-                self.submit_lifecycle(effect)
-            }
-            Effect::ResolveAndFence { operation } if self.lifecycle_ops.contains(operation) => {
-                self.submit_lifecycle(effect)
-            }
-            Effect::ResolveAndFence { .. } if self.outbox_lifecycle_resolves.remove(&id) => {
-                // Already settled (e.g. a late Persist reply finished the
-                // operation while this ResolveAndFence waited in the outbox):
-                // drop it rather than routing a stale lifecycle probe onto the
-                // business lane, even if its Finished record was evicted.
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
-            }
-            Effect::ResolveAndFence { operation } => {
-                if self.inflight.len() >= self.limits.in_flight || !self.writer_reply_room() {
-                    return refused(effect, SubmitBlock::InFlightLimit);
-                }
-                let op = *operation;
-                match self.writer.try_send(Request::Effect(effect)) {
-                    Ok(()) => {
-                        self.inflight.insert(id, op);
-                        *self.writer_pending += 1;
-                        SubmitResult::Accepted
-                    }
-                    Err(TrySendError::Full(Request::Effect(e))) => {
-                        refused(e, SubmitBlock::QueueFull)
-                    }
-                    Err(TrySendError::Disconnected(Request::Effect(e))) => {
-                        refused(e, SubmitBlock::Closed)
-                    }
-                    _ => unreachable!(),
-                }
+                });
+                Ok(())
             }
             Effect::CloseConnection { connection, reason } => {
-                let code = match reason {
-                    CloseReason::ProtocolError => "protocol_error",
-                    CloseReason::SessionTakenOver => "session_taken_over",
-                    CloseReason::OutcomeUnknown => "outcome_unknown",
-                    CloseReason::CapacityExceeded => "capacity_exceeded",
-                };
-                let mut flushing = false;
-                // An MQTT 5 client is told why a limit of the broker was
-                // exceeded (Quota exceeded). A take-over is closed by the
-                // runtime (`Runtime::takeover_close`): what the transport
-                // decoded before comes first, its notice is written then.
-                let notice = match reason {
-                    CloseReason::CapacityExceeded => Some(0x97),
-                    CloseReason::SessionTakenOver
-                    | CloseReason::ProtocolError
-                    | CloseReason::OutcomeUnknown => None,
-                };
-                if let Some(notice) = notice
-                    && let Some(peer) = self.peers.get_mut(connection)
-                {
-                    if peer.closing().is_some() {
-                        flushing = true;
-                    } else if peer.tell_disconnect(notice) {
-                        if let Err(error) = peer.set_closing(code, self.clock) {
-                            self.error = Some(error);
-                        }
-                        self.mark_pending_peers.push(*connection);
-                        flushing = true;
-                    }
-                }
-                if !flushing {
-                    self.close.push((*connection, code));
-                }
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
+                self.close_connection(*connection, reason);
+                Ok(())
             }
-            Effect::CollectReceipts { collection } => {
-                let collection = *collection;
-                // The coordinator's collector slot: its answer is read and
-                // selected whatever the control lane holds.
-                let Some(permit) = self
-                    .reply_pools
-                    .take(crate::writer::permits::Pool::Collector, None)
-                else {
-                    return refused(effect, SubmitBlock::InFlightLimit);
-                };
-                match self.writer.try_send_control(ControlRequest::Collect {
-                    effect: id,
-                    collection,
-                    permit,
-                }) {
-                    Ok(()) => {
-                        if self
-                            .events
-                            .emit_with("receipt_collection_submitted", || {
-                                let mut details = crate::writer::collection_details(collection);
-                                details["effect"] = json!(effect_text(id));
-                                json!({"command_kind":"ReceiptCollection","details":details})
-                            })
-                            .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                        let _ = effect.into_parts();
-                        SubmitResult::Accepted
-                    }
-                    Err(TrySendError::Full(_)) => refused(effect, SubmitBlock::QueueFull),
-                    Err(TrySendError::Disconnected(_)) => {
-                        self.error = Some(Failure::plain("writer_control_disconnected"));
-                        refused(effect, SubmitBlock::Closed)
-                    }
-                }
-            }
+            Effect::CollectReceipts { collection } => self.collect(id, *collection),
             // A continuation takes no ordinary place: it keeps its own
             // (`ordinary_room`), one per continuation the core runs, so it
             // never waits for packets that may wait for the box it holds.
@@ -1517,58 +229,124 @@ impl Sink<'_, '_> {
                     continuation: *continuation,
                     budget: self.limits.turn_work,
                 });
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
+                Ok(())
             }
-            // It follows the session commands sent before it, in their lane
-            // ([`ControlRequest::Wills`]); its page takes the room of an
-            // ordinary answer.
             Effect::LoadWills { after, limit, now } => {
-                if self.will_reads.is_some() || !self.writer_reply_room() {
-                    return refused(effect, SubmitBlock::InFlightLimit);
-                }
                 let request = ControlRequest::Wills {
                     effect: id,
                     after: *after,
                     limit: *limit,
                     now: *now,
                 };
-                match self.writer.try_send_control(request) {
-                    Ok(()) => {
-                        *self.will_reads = Some(id);
-                        *self.writer_pending += 1;
-                        let _ = effect.into_parts();
-                        SubmitResult::Accepted
-                    }
-                    Err(TrySendError::Full(_)) => refused(effect, SubmitBlock::QueueFull),
-                    Err(TrySendError::Disconnected(_)) => {
-                        self.error = Some(Failure::plain("writer_control_disconnected"));
-                        refused(effect, SubmitBlock::Closed)
-                    }
-                }
+                self.load_wills(id, request)
             }
-            Effect::LoadWork { session, .. } => {
-                // The read is prepaid: its page permit was taken before the
-                // core emitted it, so no room refuses it here, where a refusal
-                // would stop the outbox
-                // ahead of the command that frees the payload cache.
-                let session = *session;
-                match self.writer.try_send(Request::Effect(effect)) {
-                    Ok(()) => {
-                        self.work_reads.insert(id, session);
-                        SubmitResult::Accepted
-                    }
-                    Err(TrySendError::Full(Request::Effect(e))) => {
-                        refused(e, SubmitBlock::QueueFull)
-                    }
-                    Err(TrySendError::Disconnected(Request::Effect(e))) => {
-                        self.error = Some(Failure::plain("writer_disconnected"));
-                        refused(e, SubmitBlock::Closed)
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            _ => unreachable!("hot effect classified by try_submit"),
+            _ => unreachable!("matched by the offer"),
+        };
+        match carried {
+            Ok(()) => done(effect),
+            Err(reason) => SubmitResult::NotSubmitted { effect, reason },
         }
+    }
+
+    /// The answer of a CONNECT whose session is refused.
+    ///
+    /// A connection closing or retiring is answered by nothing more (its close
+    /// was decided first, a CONNECT past its budget among them): the refusal
+    /// is consumed. `answered` is journaled true only when the refusal entered
+    /// the connection's output.
+    fn session_refused(
+        &mut self,
+        generation: ConnectionGeneration,
+        reason: u8,
+    ) -> Result<(), SubmitBlock> {
+        let peer = self
+            .peers
+            .get_mut(&generation)
+            .filter(|peer| peer.closing().is_none());
+        let mut answered = false;
+        if let Some(peer) = peer {
+            #[cfg(debug_assertions)]
+            if let Some((now, started, span)) = self.budget {
+                debug_assert!(
+                    !peer.connect_taken()
+                        || peer.connect_at(started, span).is_none_or(|at| now < at),
+                    "the refusal of connection {} was answered past its budget",
+                    generation.get()
+                );
+            }
+            let Ok(bytes) = codec::session_refusal_for(peer.version.unwrap_or_default(), reason)
+            else {
+                self.error = Some(Failure::plain("invalid_session_refusal"));
+                return Err(SubmitBlock::Closed);
+            };
+            if peer.tell_last(bytes, peer.max_packet_bytes()) {
+                answered = true;
+                if let Err(error) = peer.set_closing("session_refused", self.clock) {
+                    self.error = Some(error);
+                }
+                self.mark_pending_peers.push(generation);
+            } else {
+                self.close.push((generation, "session_refused"));
+            }
+        }
+        self.tell("session_refused", || {
+            json!({
+                "connection": generation.get().to_string(),
+                "details": {
+                    "reason_code": reason,
+                    "code": "lifecycle_rejected_certain",
+                    "answered": answered,
+                },
+            })
+        });
+        Ok(())
+    }
+
+    fn await_output(
+        &mut self,
+        connection: ConnectionKey,
+        point: OutputMark,
+    ) -> Result<(), SubmitBlock> {
+        if !self.terminal_room() {
+            return Err(SubmitBlock::QueueFull);
+        }
+        // One that has closed says nothing more.
+        let peer = self.peers.get(&connection.generation);
+        if let Some(gone) = peer.and_then(|peer| peer.io.await_output(Line::AtMostOnce, point)) {
+            self.push_terminal(Input::OutputGone {
+                connection,
+                gone,
+                waited: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// An MQTT 5 client is told why a limit of the broker was exceeded (Quota
+    /// exceeded). A take-over is closed by the runtime
+    /// (`Runtime::takeover_close`): what the transport decoded before comes
+    /// first, its notice is written then.
+    fn close_connection(&mut self, generation: ConnectionGeneration, reason: &CloseReason) {
+        let (code, notice) = match reason {
+            CloseReason::ProtocolError => ("protocol_error", None),
+            CloseReason::SessionTakenOver => ("session_taken_over", None),
+            CloseReason::OutcomeUnknown => ("outcome_unknown", None),
+            CloseReason::CapacityExceeded => ("capacity_exceeded", Some(0x97)),
+        };
+        if let Some(notice) = notice
+            && let Some(peer) = self.peers.get_mut(&generation)
+        {
+            if peer.closing().is_some() {
+                return;
+            }
+            if peer.tell_disconnect(notice) {
+                if let Err(error) = peer.set_closing(code, self.clock) {
+                    self.error = Some(error);
+                }
+                self.mark_pending_peers.push(generation);
+                return;
+            }
+        }
+        self.close.push((generation, code));
     }
 }

@@ -166,7 +166,7 @@ while another failed.
 
 | Model action | Code | Replay |
 | - | - | - |
-| `CoreSubmit` | `Sink::try_submit`: `peer.closing().is_none()` and `bindings.get(&connection.session) == Some(&generation)`, then `Connection::try_send_outgoing` (`runtime/sink.rs`) | `a_real_puback_write_receipt_returns_its_receive_credit` (`runtime_tests.rs`) for a frame accepted on the bound generation; `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once` (`net/tests.rs`) for the refusal once the task has ended |
+| `CoreSubmit` | `Sink::try_submit`: `peer.closing().is_none()` and `bindings.get(&connection.session) == Some(&generation)`, then `Connection::try_send_outgoing` (`runtime/sink/emit.rs`) | `a_real_puback_write_receipt_returns_its_receive_credit` (`runtime_tests.rs`) for a frame accepted on the bound generation; `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once` (`net/tests.rs`) for the refusal once the task has ended |
 | `CoreCollect` | `collect_written` | `a_real_puback_write_receipt_returns_its_receive_credit` (`runtime_tests.rs`) |
 | `NewConnect` | `connect`, `start_takeover` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections` (`runtime_tests.rs`): the old peer is `closing` and the new one is not bound |
 | `TakeoverDecided` | `ensure_takeover_closing` sets `takeover_look`; `peer_deadline_check` ends it in `take_over` | `a_disconnect_not_read_yet_cancels_the_will_before_a_takeover`, `a_takeover_does_not_wait_for_a_thread_that_stays_busy` (`runtime_tests/takeover_framed.rs`; `mut-look-without-end`) |

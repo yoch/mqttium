@@ -24,26 +24,28 @@ diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates
              return Ok(Emission::TooLarge);
          }
          // Without the report, the content goes with the acknowledgement. The
-diff --git a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
---- a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
-+++ b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
-@@ -350,7 +350,8 @@ impl EffectSink for Sink<'_, '_> {
-                         expiry_val.map(|value| value.interval),
-                         properties.as_deref(),
-                     ) {
--                        Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => {
-+                        // MUTANT MQTT-3.1.2-25 (sent): no size check on a PUBLISH.
-+                        Ok(encoded) => {
-                             let write_expiry = expiry_val.map(|expiry| {
-                                 Box::new(net::WriteExpiry {
-                                     expiry,
-@@ -1132,7 +1133,8 @@ impl EffectSink for Sink<'_, '_> {
-                     expiry_val.map(|value| value.interval),
+diff --git a/mqttiumd/crates/mqttiumd/src/runtime/sink/emit.rs b/mqttiumd/crates/mqttiumd/src/runtime/sink/emit.rs
+--- a/mqttiumd/crates/mqttiumd/src/runtime/sink/emit.rs
++++ b/mqttiumd/crates/mqttiumd/src/runtime/sink/emit.rs
+@@ -283,9 +283,8 @@
+                     expiry.map(|value| value.interval),
                      properties.as_deref(),
                  ) {
--                    Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,
+-                    Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => {
+-                        Ok((peer, encoded, expiry))
+-                    }
 +                    // MUTANT MQTT-3.1.2-25 (sent): no size check on a PUBLISH.
-+                    Ok(encoded) => encoded,
-                     _ => {
-                         self.close.push((generation, "outgoing_packet_limit"));
-                         return offer.refuse(SubmitBlock::Closed);
++                    Ok(encoded) => Ok((peer, encoded, expiry)),
+                     _ => Err(Qos0DropReason::PacketTooLarge),
+                 }
+             }
+@@ -473,7 +472,8 @@
+             expiry.map(|value| value.interval),
+             properties.as_deref(),
+         ) {
+-            Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,
++            // MUTANT MQTT-3.1.2-25 (sent): no size check on a PUBLISH.
++            Ok(encoded) => encoded,
+             _ => {
+                 self.close.push((generation, "outgoing_packet_limit"));
+                 return offer.refuse(SubmitBlock::Closed);
