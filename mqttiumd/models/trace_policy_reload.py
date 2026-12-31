@@ -37,11 +37,25 @@ _MANDATORY = frozenset(
     }
 )
 _STATE = "gen pending event"
-_EVENT = (
-    "g swapped page_out pages purge_done retry blocked expired refused "
-    "sessions unbound queued opening held"
-).split()
-_EVENT_FLAGS = frozenset({"swapped", "page_out", "purge_done", "retry", "blocked", "opening"})
+# What a record says of the event under way, and what stands for it when there
+# is none: `False` for a flag, 0 for a count.
+_EVENT = {
+    "g": 0,
+    "swapped": False,
+    "page_out": False,
+    "pages": 0,
+    "purge_done": False,
+    "retry": False,
+    "blocked": False,
+    "expired": 0,
+    "sessions": 0,
+    "unbound": 0,
+    "queued": 0,
+    "opening": False,
+    "held": 0,
+}
+# The fields of the model named otherwise.
+_IN_MODEL = {"page_out": "pageOut", "purge_done": "purgeDone"}
 
 
 def register(ct):
@@ -55,8 +69,8 @@ def register(ct):
             return
         if not isinstance(value, dict) or set(value) != set(_EVENT):
             raise ct.Malformed(f"{where}: not an event: {value!r}")
-        for key in _EVENT:
-            if key in _EVENT_FLAGS:
+        for key, absent in _EVENT.items():
+            if absent is False:
                 ct._bool(f"{where}.{key}", value[key])
             else:
                 ct._count(f"{where}.{key}", value[key])
@@ -135,19 +149,7 @@ def register(ct):
             "gen": obs.get("gen", 0),
             "pending": obs.get("pending", False),
             "active": bool(ev),
-            "g": ev.get("g", 0),
-            "swapped": ev.get("swapped", False),
-            "pageOut": ev.get("page_out", False),
-            "pages": ev.get("pages", 0),
-            "purgeDone": ev.get("purge_done", False),
-            "retry": ev.get("retry", False),
-            "blocked": ev.get("blocked", False),
-            "expired": ev.get("expired", 0),
-            "sessions": ev.get("sessions", 0),
-            "unbound": ev.get("unbound", 0),
-            "queued": ev.get("queued", 0),
-            "opening": ev.get("opening", False),
-            "held": ev.get("held", 0),
+            **{_IN_MODEL.get(key, key): ev.get(key, absent) for key, absent in _EVENT.items()},
             "next": obs.get("next", ""),
             "immediate": obs.get("immediate", False),
             "due": -1 if obs.get("due") is None else obs["due"],
@@ -232,8 +234,8 @@ def register(ct):
             "OneEventAtATime",
             "WaitBoundCoversRetry",
             "NoSleepOverImmediateWork",
-            "NoSweepAnswerDiscarded",
             "RespMatchesActiveEvent",
+            "OneRevocationHandedOver",
         ),
         check_obs=check_obs,
         check_trace=check_trace,
