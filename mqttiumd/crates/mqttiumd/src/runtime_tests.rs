@@ -575,9 +575,11 @@ fn run_runtime_at(
         session_changes: session_changes::SessionChanges::default(),
         session_cardinality_dirty: false,
         last_session_cardinality: None,
-        work_reads: ScopedSeqMap::new(),
-        page_permits: ScopedSeqMap::new(),
-        read_line: ReadLine::new(16),
+        stored_reads: StoredReads {
+            in_flight: ScopedSeqMap::new(),
+            permits: ScopedSeqMap::new(),
+            line: ReadLine::new(16),
+        },
         room: RoomWatch::default(),
         pending_work: Turns::new(16),
         queued_work_sessions: SegmentedSet::default(),
@@ -1694,7 +1696,7 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
                     r.owner.outbox_is_empty()
                         && (commands == page
                             || (commands == 1 && alone)
-                            || (commands == 0 && !r.work_reads.is_empty()))
+                            || (commands == 0 && !r.stored_reads.in_flight.is_empty()))
                 });
                 gate.grant();
                 grants += 1;
@@ -2161,7 +2163,7 @@ fn twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page(
         until_without_scan(runtime, |r| {
             r.inputs.is_empty()
                 && r.inflight.is_empty()
-                && r.work_reads.is_empty()
+                && r.stored_reads.in_flight.is_empty()
                 && mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite"))
                     .unwrap()
                     .obligations
@@ -2196,7 +2198,7 @@ fn empty_ready_work_settles_and_wakes_are_deduplicated() {
         until_without_scan(runtime, |r| {
             r.session_requests.is_empty()
                 && r.inputs.is_empty()
-                && r.work_reads.is_empty()
+                && r.stored_reads.in_flight.is_empty()
                 && r.frames.is_empty()
         });
         assert_eq!(read_frame(&mut client).0, 0x20);
@@ -2212,7 +2214,9 @@ fn empty_ready_work_settles_and_wakes_are_deduplicated() {
                 .count(),
             1
         );
-        until_without_scan(runtime, |r| r.inputs.is_empty() && r.work_reads.is_empty());
+        until_without_scan(runtime, |r| {
+            r.inputs.is_empty() && r.stored_reads.in_flight.is_empty()
+        });
         let revision = runtime.owner.revision();
         for _ in 0..256 {
             event_turn_without_scan(runtime);
@@ -2463,7 +2467,7 @@ fn a_delivery_over_the_subscribers_maximum_packet_size_is_discarded_and_the_sess
             assert_eq!(header, 0x20);
             assert_eq!(body[0] & 1, 1, "Session Present");
             until(runtime, |r| {
-                r.inflight.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
+                r.inflight.is_empty() && r.inputs.is_empty() && r.stored_reads.in_flight.is_empty()
             });
             runtime.packet(next, 0xc0, vec![]).unwrap();
             assert_eq!(
@@ -5039,7 +5043,7 @@ fn a_full_ordinary_lane_still_collects_an_authentic_writer_reply() {
         until(runtime, |r| {
             r.session_requests.is_empty()
                 && r.frames.is_empty()
-                && r.work_reads.is_empty()
+                && r.stored_reads.in_flight.is_empty()
                 && r.inputs.is_empty()
         });
         assert_eq!(read_frame(&mut client).0, 0x20);
@@ -7725,7 +7729,7 @@ fn ephemeral_sessions_return_owner_cache_and_durable_capacity() {
                     && !status.lifecycle_pending
                     && r.closing_facts() == 0
                     && r.lifecycle_inflight.is_empty()
-                    && r.work_reads.is_empty()
+                    && r.stored_reads.in_flight.is_empty()
                     && r.frames.is_empty()
                     && r.timers.is_empty()
             });
@@ -8447,7 +8451,7 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
             clients.push(client);
         }
         until(runtime, |r| {
-            r.frames.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
+            r.frames.is_empty() && r.inputs.is_empty() && r.stored_reads.in_flight.is_empty()
         });
         runtime.close(confirmed[0], "test_hold_close").unwrap();
         runtime.drain_inputs().unwrap();
@@ -8550,7 +8554,7 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
             clients.push(client);
         }
         until(runtime, |r| {
-            r.frames.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
+            r.frames.is_empty() && r.inputs.is_empty() && r.stored_reads.in_flight.is_empty()
         });
         runtime.close(confirmed[0], "test_hold_close").unwrap();
         runtime.drain_inputs().unwrap();
@@ -8654,7 +8658,7 @@ fn a_departed_peer_keeps_its_close_credit_until_its_late_open_commit() {
             clients.push(client);
         }
         until(runtime, |r| {
-            r.frames.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
+            r.frames.is_empty() && r.inputs.is_empty() && r.stored_reads.in_flight.is_empty()
         });
         let (departed, client) = peer(runtime);
         let mut connect = connect_packet(b"late-credit-departed");
@@ -8763,7 +8767,7 @@ fn accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure() {
             clients.push(client);
         }
         until(runtime, |r| {
-            r.frames.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
+            r.frames.is_empty() && r.inputs.is_empty() && r.stored_reads.in_flight.is_empty()
         });
         let mut retained = false;
         // Drive the configured reservation to saturation, with the fact
@@ -8983,7 +8987,7 @@ fn an_actual_held_work_page_cannot_repopulate_a_retired_session_cache() {
             .packet(old, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
             .unwrap();
         until(runtime, |r| {
-            r.inputs.is_empty() && r.inflight.is_empty() && r.work_reads.is_empty()
+            r.inputs.is_empty() && r.inflight.is_empty() && r.stored_reads.in_flight.is_empty()
         });
         assert_eq!(read_frame(&mut subscriber).0, 0x90);
         let old_sid = runtime.peers[&old].session.unwrap();
@@ -9033,7 +9037,8 @@ fn an_actual_held_work_page_cannot_repopulate_a_retired_session_cache() {
         );
         assert!(
             runtime
-                .work_reads
+                .stored_reads
+                .in_flight
                 .values()
                 .all(|session| *session != old_sid),
             "the real accepted read correlation is consumed exactly once"
@@ -11270,7 +11275,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             until(runtime, |state| {
                 held_acks(state).len() == 2
                     && state.inflight.is_empty()
-                    && state.work_reads.is_empty()
+                    && state.stored_reads.in_flight.is_empty()
                     && state.inputs.is_empty()
             });
             let pending = held_acks(runtime);
@@ -11294,7 +11299,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             // before intercepting the real admission result on that channel.
             until_without_socket_receipts(runtime, |state| {
                 state.will_reads.is_none()
-                    && state.work_reads.is_empty()
+                    && state.stored_reads.in_flight.is_empty()
                     && state.control_inputs.is_empty()
                     && state.inputs.is_empty()
             });
@@ -11633,9 +11638,11 @@ fn direct_runtime<'a>(
         session_changes: session_changes::SessionChanges::default(),
         session_cardinality_dirty: false,
         last_session_cardinality: None,
-        work_reads: ScopedSeqMap::new(),
-        page_permits: ScopedSeqMap::new(),
-        read_line: ReadLine::new(16),
+        stored_reads: StoredReads {
+            in_flight: ScopedSeqMap::new(),
+            permits: ScopedSeqMap::new(),
+            line: ReadLine::new(16),
+        },
         room: RoomWatch::default(),
         pending_work: Turns::new(16),
         queued_work_sessions: SegmentedSet::default(),

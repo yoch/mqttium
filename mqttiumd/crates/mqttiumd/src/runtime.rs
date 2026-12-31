@@ -2367,17 +2367,7 @@ struct Runtime<'a> {
     session_changes: session_changes::SessionChanges,
     session_cardinality_dirty: bool,
     last_session_cardinality: Option<[usize; 13]>,
-    work_reads: ScopedSeqMap<EffectId, SessionId>,
-    /// The page permit of each read of stored work (K = 0), by the effect
-    /// of its `LoadWork`: taken before the core emitted the read, held
-    /// while the read waits in the outbox, at the writer, and while its
-    /// page is queued, returned at the page's disposition
-    /// (`Runtime::dispose_page`).
-    page_permits: ScopedSeqMap<EffectId, crate::writer::ReplyPermit>,
-    /// The sessions whose read of stored work the core selected while others
-    /// waited, or without a page permit or room for the page: the first is
-    /// offered its work again once it may read (`Runtime::offer_first_reader`).
-    read_line: ReadLine,
+    stored_reads: StoredReads,
     /// Who holds the room that a read or a message lacks.
     room: RoomWatch,
     /// The sessions whose work turn found no place in the ordinary lane,
@@ -3423,90 +3413,6 @@ impl Runtime<'_> {
             );
         }
         self.check_page_permits(at);
-    }
-
-    /// The conservation of the page permits (K = 0), checked at each
-    /// transition of a read of stored work (planning, dispatch, receipt,
-    /// park, disposition) and with the other pools: the permits free and
-    /// held make the pool's total; the coordinator lists each one held
-    /// (`page_permits`), no more than `page_quota` of them unless a test
-    /// lowered the limit meanwhile; a permit before its page names one
-    /// read, in the core's outbox or at the writer; a permit at its page
-    /// names one page, queued or parked; and every such read and page
-    /// holds one. Tests.
-    #[cfg(test)]
-    pub(super) fn check_page_permits(&self, at: &str) {
-        use crate::writer::permits::{Pool, Stage};
-        let (free, [requests, replies, inputs]) = self.reply_pools.counts(Pool::Page);
-        assert_eq!(
-            free + requests + replies + inputs,
-            Pool::Page.total(),
-            "{at}: page permits: {free} free, {requests} before their page, {replies} in answers, {inputs} at their page"
-        );
-        assert_eq!(
-            requests + replies + inputs,
-            self.page_permits.len(),
-            "{at}: page permits held {}, listed {}",
-            requests + replies + inputs,
-            self.page_permits.len()
-        );
-        let outbox: Vec<EffectId> = self
-            .owner
-            .outbox()
-            .pending()
-            .filter(|effect| matches!(effect.effect(), Effect::LoadWork { .. }))
-            .map(mqttiumd_core::contract::effects::OwnedEffect::id)
-            .collect();
-        #[cfg(feature = "test-hooks")]
-        let held: Vec<EffectId> = self
-            .deferred_work
-            .iter()
-            .filter_map(|response| match response {
-                Response::Work { effect, .. } => Some(*effect),
-                _ => None,
-            })
-            .collect();
-        #[cfg(not(feature = "test-hooks"))]
-        let held: Vec<EffectId> = Vec::new();
-        let pages: Vec<EffectId> = self
-            .inputs
-            .all()
-            .chain(self.deferred_inputs.iter())
-            .chain(self.test_controls.held_results.iter())
-            .filter_map(|input| match input {
-                Input::WorkPage { effect, .. } => Some(*effect),
-                _ => None,
-            })
-            .collect();
-        for (effect, permit) in self.page_permits.iter() {
-            // A page a test holds back is still correlated with its read.
-            let reads = outbox.iter().filter(|id| **id == effect).count()
-                + usize::from(self.work_reads.contains_key(&effect) || held.contains(&effect));
-            let queued = pages.iter().filter(|id| **id == effect).count();
-            match permit.stage() {
-                Some(Stage::Request) => assert!(
-                    reads == 1 && queued == 0,
-                    "{at}: the permit of the read {effect:?} names {reads} reads and {queued} pages"
-                ),
-                Some(Stage::Input) => assert!(
-                    reads == 0 && queued == 1,
-                    "{at}: the permit of the page {effect:?} names {reads} reads and {queued} pages"
-                ),
-                stage => panic!("{at}: the page permit of {effect:?} at {stage:?}"),
-            }
-        }
-        for effect in outbox
-            .iter()
-            .copied()
-            .chain(self.work_reads.keys())
-            .chain(held.iter().copied())
-            .chain(pages.iter().copied())
-        {
-            assert!(
-                self.page_permits.contains_key(&effect),
-                "{at}: the read or page {effect:?} holds no page permit"
-            );
-        }
     }
 
     /// Every effect in the box whose answer the owner disposes of was
@@ -7383,7 +7289,7 @@ impl Runtime<'_> {
                 && self.session_requests.is_empty()
                 && self.lifecycle_inflight.is_empty()
                 && self.inflight.is_empty()
-                && self.work_reads.is_empty()
+                && self.stored_reads.in_flight.is_empty()
                 && self.will_reads.is_none()
                 && self.frames.is_empty()
                 && self
@@ -7466,7 +7372,7 @@ impl Runtime<'_> {
                     && (barrier.is_some()
                         || !self.inflight.is_empty()
                         || !self.lifecycle_inflight.is_empty()
-                        || !self.work_reads.is_empty()
+                        || !self.stored_reads.in_flight.is_empty()
                         || self.will_reads.is_some()
                         || self.anchor.asked())
                 {
@@ -7529,7 +7435,7 @@ impl Runtime<'_> {
             + self.lifecycle.len()
             + self.lifecycle_inflight.len()
             + self.inflight.len()
-            + self.work_reads.len()
+            + self.stored_reads.in_flight.len()
             + usize::from(self.will_reads.is_some())
             + usize::from(self.anchor.asked())
             + self.frames.len();
@@ -7773,7 +7679,7 @@ impl Runtime<'_> {
             self.sessions.len(),
             owner.sessions,
             owner.bindings,
-            self.work_reads.len(),
+            self.stored_reads.in_flight.len(),
             ready,
             self.owner.emitted_deliveries(),
             self.session_requests.len()
@@ -7855,9 +7761,9 @@ impl Runtime<'_> {
         self.session_cardinality_dirty = true;
         self.sessions.remove(client_id.as_slice(), retired);
         self.pending_work.remove(&retired);
-        self.read_line.leave(retired);
+        self.stored_reads.line.leave(retired);
         self.owner
-            .set_page_reads_wait(self.read_line.waits_for_room());
+            .set_page_reads_wait(self.stored_reads.line.waits_for_room());
         // A turn waits in the lane only while its flag is set.
         if self.queued_work_sessions.remove(&retired) {
             note_end_visited(self.inputs.total());
@@ -7945,25 +7851,8 @@ impl Runtime<'_> {
         if need.resource == Resource::Work {
             return Err(self.work_grant_exceeded(&input, work_limit, need.amount));
         }
-        // A read of stored work that must wait: its session waits in the
-        // line, the notification handed back whole (nothing was published).
         if page_refused && let Input::WorkAvailable { session } = input {
-            let connection = self.owner.connection_of(session);
-            self.read_line.wait(session, connection);
-            if need.resource == Resource::PayloadBytes {
-                // The bytes of messages that cannot be sent now, durable in
-                // the store, give way, for this read and for every input
-                // that waits for them.
-                if self.owner.evict_unsendable_payloads(need.amount) > 0 {
-                    self.releases.resource("payload eviction")?;
-                    self.queue_work_front(session);
-                } else {
-                    self.read_line.refused(connection, need.amount);
-                    self.room.read_refused();
-                }
-                self.owner
-                    .set_page_reads_wait(self.read_line.waits_for_room());
-            }
+            self.page_read_refused(session, need)?;
             return Ok(false);
         }
         self.last_refusal = Some(need.resource);
@@ -8540,7 +8429,7 @@ impl Runtime<'_> {
             return Err(Failure::plain(code));
         }
         if let Some((effect, session, again)) = facts.page {
-            self.read_line.end(session, effect, again);
+            self.stored_reads.line.end(session, effect, again);
             self.dispose_page(effect);
         }
         if facts.reply_input && self.reply_room_waits {
@@ -9131,8 +9020,8 @@ impl Runtime<'_> {
             let held_page = false;
             let woken = held_page
                 || self.pending_work.contains(&session)
-                || self.read_line.contains(&session)
-                || self.work_reads.values().any(|s| *s == session)
+                || self.stored_reads.line.contains(&session)
+                || self.stored_reads.in_flight.values().any(|s| *s == session)
                 || self
                     .inputs
                     .all()
@@ -9181,71 +9070,11 @@ impl Runtime<'_> {
             self.pending_work.push_back(session);
         }
     }
-    /// The page permit of the read of stored work that the next step of
-    /// `Input::WorkAvailable` may emit (K = 0): taken before the step, so
-    /// that the read is charged from its planning on; none while
-    /// `page_quota` permits are held.
-    fn take_page_permit(&self) -> Option<crate::writer::ReplyPermit> {
-        use crate::writer::permits::Pool;
-        let held = Pool::Page.total() - self.reply_pools.free(Pool::Page);
-        if held >= page_quota(self.limits.in_flight) {
-            return None;
-        }
-        self.reply_pools.take(Pool::Page, None)
-    }
-
-    /// The page of `effect` is disposed of (applied, discarded as stale or
-    /// ignored for a retired session): its permit returns, and the session
-    /// that waits first is offered its work again.
-    fn dispose_page(&mut self, effect: EffectId) {
-        self.owner.page_gone(effect);
-        if self.page_permits.remove(&effect).is_some() {
-            self.offer_first_reader();
-        }
-        #[cfg(test)]
-        self.check_page_permits("page disposition");
-    }
-
     /// Closes the connections that keep the room that a read of stored work, a
     /// QoS 0 message or a message in memory lacks, and hardly advance.
     #[inline]
     fn look_for_room(&mut self) {
-        (self.room).look(&mut self.owner, &self.read_line, &self.peers);
-    }
-
-    /// Offers its work again to the session that waits first to read, if a
-    /// permit is free and room came back since it found none.
-    fn offer_first_reader(&mut self) {
-        use crate::writer::permits::Pool;
-        if self.read_line.is_empty() {
-            return;
-        }
-        let held = Pool::Page.total() - self.reply_pools.free(Pool::Page);
-        if held < page_quota(self.limits.in_flight)
-            && let Some(session) = self.read_line.to_offer(
-                |first| self.owner.connection_of(first),
-                |bytes| self.owner.has_page_room(bytes),
-            )
-        {
-            self.queue_work(session);
-        }
-    }
-
-    /// `session` was offered its work, and the step did other work or none.
-    /// It stays in the line of the reads while it has work: that may be the
-    /// read it waits for.
-    #[cold]
-    fn reader_stepped(&mut self, session: SessionId) {
-        if !self.read_line.is_first(session) {
-            return;
-        }
-        if self.owner.has_ready_work(session) {
-            self.queue_work(session);
-        } else {
-            self.read_line.leave(session);
-            self.owner
-                .set_page_reads_wait(self.read_line.waits_for_room());
-        }
+        (self.room).look(&mut self.owner, &self.stored_reads.line, &self.peers);
     }
 
     #[inline]
@@ -12013,48 +11842,7 @@ impl Runtime<'_> {
                 else {
                     return Err(Failure::plain("held_work_kind"));
                 };
-                let removed = self.work_reads.remove(&effect);
-                if removed != Some(session) {
-                    return Err(Failure::plain("uncorrelated_work_page"));
-                }
-                if let Some(permit) = self.page_permits.get_mut(&effect) {
-                    permit.advance(crate::writer::permits::Stage::Input);
-                }
-                let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
-                self.session_cardinality_dirty = true;
-                if !self.sessions.holds(session) {
-                    self.dispose_page(effect);
-                    self.counted()
-                        .emit(
-                            "work_page_ignored",
-                            json!({
-                                "details": {
-                                    "session": session.get().to_string(),
-                                    "effect": effect_text(effect),
-                                    "code": "retired_session",
-                                },
-                            }),
-                        )
-                        .map_err(event_failure)?;
-                    continue;
-                }
-                for item in page.items.as_slice() {
-                    if self.work_cache.len() >= self.limits.capacities().delivery_rows()
-                        && !self.work_cache.contains_key(&item.delivery)
-                    {
-                        return Err(Failure::plain("work_cache_budget"));
-                    }
-                    self.work_cache.insert(item.delivery, item.clone());
-                }
-                self.queue(Input::WorkPage {
-                    effect,
-                    session,
-                    items: page.items,
-                    next: page.next,
-                    left_out: page.left_out,
-                    frontier: page.frontier,
-                    read_rev: page.read_rev,
-                })?;
+                self.work_page(effect, session, result)?;
             }
         }
         if let Some(dir) = &self.hooks.directory {
@@ -12710,6 +12498,7 @@ mod sessions;
 mod sink;
 mod start;
 mod stop;
+mod stored_reads;
 pub(crate) mod sys_tree;
 #[cfg(test)]
 mod test_controls;
@@ -12744,6 +12533,7 @@ use session_requests::SessionRequests;
 use sessions::Sessions;
 pub use start::run;
 pub(crate) use stop::{Fewest, StopPhase, StopWait};
+use stored_reads::StoredReads;
 #[cfg(test)]
 use test_controls::TestControls;
 use turns::{ReadLine, Turns};

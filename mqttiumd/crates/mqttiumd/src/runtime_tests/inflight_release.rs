@@ -92,7 +92,7 @@ fn the_first_writer_answer_alone_releases_the_in_flight_limit() {
             |r| {
                 r.inflight.len() == 1
                     && (started.load(Ordering::SeqCst)
-                        || (r.work_reads.is_empty() && r.will_reads.is_none()))
+                        || (r.stored_reads.in_flight.is_empty() && r.will_reads.is_none()))
                     && r.owner
                         .outbox()
                         .pending()

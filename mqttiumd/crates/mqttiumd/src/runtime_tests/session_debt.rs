@@ -407,7 +407,7 @@ fn a_read_without_room_waits_for_a_release() {
         runtime.peers[&a].io.hold_output(true);
         publish(runtime, 1, b'a');
         publish(runtime, 2, b'b');
-        until(runtime, |r| !r.read_line.is_empty());
+        until(runtime, |r| !r.stored_reads.line.is_empty());
         let mut passes = 0;
         let mut retried = 0;
         let deadline = Instant::now() + Duration::from_millis(300);

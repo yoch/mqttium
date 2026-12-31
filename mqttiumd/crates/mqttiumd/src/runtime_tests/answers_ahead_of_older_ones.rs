@@ -70,7 +70,7 @@ fn a_page_read_before_a_reload_removes_its_messages_does_not_close_the_client() 
         runtime
             .connect(generation, connect_packet(b"narrowed"))
             .unwrap();
-        until(runtime, |r| !r.work_reads.is_empty());
+        until(runtime, |r| !r.stored_reads.in_flight.is_empty());
         runtime.reload_begin_rules(narrowing_rules());
         runtime.reload_progress(Instant::now()).unwrap();
         assert!(runtime.reload_pages().is_some_and(|(out, ..)| out));

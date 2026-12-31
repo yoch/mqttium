@@ -46,7 +46,7 @@ fn only_its_message_waits(runtime: &Runtime<'_>, held: ConnectionGeneration) -> 
     runtime.peers[&held].io.queued_first_bytes().len() == 1
         && runtime.frames.len() == 1
         && runtime.inflight.is_empty()
-        && runtime.work_reads.is_empty()
+        && runtime.stored_reads.in_flight.is_empty()
 }
 
 /// The output of `held` is let go: the coordinator, which waits, is woken.
@@ -94,7 +94,7 @@ fn a_read_without_room(writers: Writers) {
         publisher.publish(runtime, b'a', b"012345678a");
         asleep(runtime, |r| only_its_message_waits(r, a));
         publisher.publish(runtime, b'b', b"0123456789");
-        asleep(runtime, |r| r.read_line.len() == 1);
+        asleep(runtime, |r| r.stored_reads.line.len() == 1);
         its_report_wakes(runtime, a);
         arrive(runtime, &mut b_client, 1, b'9');
     });
@@ -121,7 +121,9 @@ fn a_client_at_its_limit(writers: Writers) {
             publisher.publish(runtime, b'a', &long(40, b'9'));
         }
         asleep(runtime, |r| {
-            r.read_line.is_empty() && r.work_reads.is_empty() && r.inflight.is_empty()
+            r.stored_reads.line.is_empty()
+                && r.stored_reads.in_flight.is_empty()
+                && r.inflight.is_empty()
         });
         its_report_wakes(runtime, a);
         arrive(runtime, &mut a_client, 4, b'9');
@@ -211,7 +213,7 @@ fn a_report_that_woke_nobody_is_found_before_the_wait(writers: Writers) {
         (runtime.peers[&publisher.generation()].io).hold_output(true);
         // These passes do not end as those of the loop, which says that B waits.
         publisher.send(runtime, b'b', b"0123456789");
-        until(runtime, |r| r.read_line.len() == 1);
+        until(runtime, |r| r.stored_reads.line.len() == 1);
         loop {
             for peer in runtime.peers.values() {
                 peer.io.settle_for_test(PATIENCE).unwrap();

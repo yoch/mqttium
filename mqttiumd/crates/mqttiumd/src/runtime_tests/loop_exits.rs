@@ -757,7 +757,7 @@ fn hold_business_lane(
 fn owes_the_business_lane_nothing(runtime: &Runtime<'_>) -> bool {
     !runtime.owner.will_discovery_owed()
         && runtime.will_reads.is_none()
-        && runtime.work_reads.is_empty()
+        && runtime.stored_reads.in_flight.is_empty()
         && runtime.inflight.is_empty()
         && runtime.lifecycle_inflight.is_empty()
         && runtime.frames.is_empty()

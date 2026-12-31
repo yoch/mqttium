@@ -453,7 +453,7 @@ impl Runtime<'_> {
             tick: read_source(DeadlineSource::Tick, tick),
             page_room: read_source(
                 DeadlineSource::PageRoom,
-                self.room.due(&self.read_line, &self.owner),
+                self.room.due(&self.stored_reads.line, &self.owner),
             ),
             sys_topics: read_source(DeadlineSource::SysTopics, self.sys_topics_due()),
             scalars,
@@ -496,7 +496,7 @@ impl Runtime<'_> {
             DeadlineSource::QueueDropped => self.queue_dropped.due_recomputed(),
             DeadlineSource::SessionExpiry => self.session_wait_until(now),
             DeadlineSource::Tick => self.tick_bound(now),
-            DeadlineSource::PageRoom => self.room.due(&self.read_line, &self.owner),
+            DeadlineSource::PageRoom => self.room.due(&self.stored_reads.line, &self.owner),
             DeadlineSource::SysTopics => self.sys_topics_due(),
             DeadlineSource::Maintenance => self.maintenance_due(now),
             DeadlineSource::WillDiscovery => self.will_discovery_due(),

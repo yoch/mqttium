@@ -471,8 +471,8 @@ fn a_look_for_room_read_stale_is_caught() {
             &clock,
             Planted::Stale(DeadlineSource::PageRoom),
             |r, now| {
-                r.read_line.wait(SessionId::new(1), None);
-                r.read_line.refused(None, 1);
+                r.stored_reads.line.wait(SessionId::new(1), None);
+                r.stored_reads.line.refused(None, 1);
                 r.room.look_at(now + Duration::from_millis(5));
             },
         );

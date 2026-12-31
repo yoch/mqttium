@@ -79,7 +79,7 @@ macro_rules! sink_of {
             lifecycle_ops: $lifecycle_ops,
             outbox_lifecycle_resolves: &mut $runtime.outbox_lifecycle_resolves,
             will_reads: &mut $runtime.will_reads,
-            work_reads: &mut $runtime.work_reads,
+            work_reads: &mut $runtime.stored_reads.in_flight,
             writer_pending: &mut $runtime.writer_pending,
             #[cfg(feature = "model-trace")]
             sessions: &$runtime.sessions,

@@ -156,7 +156,7 @@ fn occupancy(runtime: &Runtime<'_>) -> Occupancy {
         persist: Pool::Persist.total() - runtime.reply_pools.free(Pool::Persist)
             + runtime.owner.outbox().control_persists(),
         pages: Pool::Page.total() - runtime.reply_pools.free(Pool::Page),
-        readers: runtime.read_line.len(),
+        readers: runtime.stored_reads.line.len(),
         business_free: runtime.reply_room(),
         boxed: runtime.owner.outbox().len(),
     }
@@ -239,12 +239,12 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             .unwrap();
         let wait = rounds_until(runtime, Duration::from_secs(5), |r| {
             publisher_frames.extend(received(&mut publisher_client));
-            r.read_line.len() == readers.len()
+            r.stored_reads.line.len() == readers.len()
         });
         assert!(
             wait,
             "{mode:?}: the subscribers of `b` do not all wait: {}; {}",
-            runtime.read_line.len(),
+            runtime.stored_reads.line.len(),
             runtime.rest_report()
         );
         // The business connection's QoS 2 exchanges reach PUBREC: their
@@ -480,12 +480,12 @@ fn a_claim_refused_for_its_answer_is_made_again(mode: Mode) {
             let message = [&[0, 1, topic, 0, id, 0][..], b"0123456789"].concat();
             runtime.packet(publisher, 0x32, message).unwrap();
         }
-        let both = rounds_until(runtime, PATIENCE, |r| r.read_line.len() == 2);
+        let both = rounds_until(runtime, PATIENCE, |r| r.stored_reads.line.len() == 2);
         assert!(both, "{mode:?}: both wait; {}", runtime.rest_report());
         // Until every answer is applied, the message of the held client's read
         // included, the storage is not full: that claim is not the one refused.
         let quiet = rounds_until(runtime, PATIENCE, |r| {
-            r.work_reads.is_empty()
+            r.stored_reads.in_flight.is_empty()
                 && r.inflight.is_empty()
                 && r.inputs.is_empty()
                 && r.owner.outbox_is_empty()
@@ -496,7 +496,7 @@ fn a_claim_refused_for_its_answer_is_made_again(mode: Mode) {
         runtime.reply_room_waits = false;
         runtime.peers[&holder].io.hold_output(false);
         let refused = rounds_until(runtime, PATIENCE, |r| {
-            r.reply_room_waits && r.read_line.len() == 1
+            r.reply_room_waits && r.stored_reads.line.len() == 1
         });
         assert!(
             refused,

@@ -340,50 +340,7 @@ impl Runtime<'_> {
                                 .map_err(event_failure)?;
                             continue;
                         }
-                        let removed = self.work_reads.remove(&effect);
-                        if removed != Some(session) {
-                            return Err(Failure::plain("uncorrelated_work_page"));
-                        }
-                        // The page holds the permit its read took.
-                        if let Some(permit) = self.page_permits.get_mut(&effect) {
-                            permit.advance(crate::writer::permits::Stage::Input);
-                        }
-                        let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
-                        self.session_cardinality_dirty = true;
-                        if !self.sessions.holds(session) {
-                            self.dispose_page(effect);
-                            self.counted()
-                                .emit(
-                                    "work_page_ignored",
-                                    json!({
-                                        "details": {
-                                            "session": session.get().to_string(),
-                                            "effect": effect_text(effect),
-                                            "code": "retired_session",
-                                        },
-                                    }),
-                                )
-                                .map_err(event_failure)?;
-                            continue;
-                        }
-                        #[cfg(feature = "test-hooks")]
-                        for item in page.items.as_slice() {
-                            if self.work_cache.len() >= self.limits.capacities().delivery_rows()
-                                && !self.work_cache.contains_key(&item.delivery)
-                            {
-                                return Err(Failure::plain("work_cache_budget"));
-                            }
-                            self.work_cache.insert(item.delivery, item.clone());
-                        }
-                        self.queue(Input::WorkPage {
-                            effect,
-                            session,
-                            items: page.items,
-                            next: page.next,
-                            left_out: page.left_out,
-                            frontier: page.frontier,
-                            read_rev: page.read_rev,
-                        })?;
+                        self.work_page(effect, session, result)?;
                     }
                     Response::Session { .. } => {
                         // Product CONNECTs exclusively use the receipted owner path.

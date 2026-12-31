@@ -34,13 +34,13 @@ fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
         .filter(|input| matches!(input, Input::WorkPage { .. }))
         .count();
     let will = usize::from(runtime.will_reads.is_some());
-    let owed = runtime.inflight.len() + will + runtime.work_reads.len();
+    let owed = runtime.inflight.len() + will + runtime.stored_reads.in_flight.len();
     let share = page_quota(runtime.limits.in_flight);
     let state = || {
         format!(
             "{what}: {queued} answers queued ({pages} pages), {} business requests and {will} Will read in flight, {} reads at the writer, page share {share}; {}",
             runtime.inflight.len(),
-            runtime.work_reads.len(),
+            runtime.stored_reads.in_flight.len(),
             runtime.rest_report()
         )
     };
@@ -50,7 +50,11 @@ fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
         "{}",
         state()
     );
-    assert!(pages + runtime.work_reads.len() <= share, "{}", state());
+    assert!(
+        pages + runtime.stored_reads.in_flight.len() <= share,
+        "{}",
+        state()
+    );
     (pages, queued - pages)
 }
 
@@ -127,7 +131,7 @@ fn answers_behind_a_full_box(writers: Writers) {
         // Pages charged (queued or at the writer), answers queued.
         let observe = |r: &Runtime<'_>| {
             let (pages, others) = budget_holds(r, &what);
-            let charged = pages + r.work_reads.len();
+            let charged = pages + r.stored_reads.in_flight.len();
             let (most_pages, most_others) = seen.get();
             seen.set((most_pages.max(charged), most_others.max(others)));
             others
@@ -142,8 +146,9 @@ fn answers_behind_a_full_box(writers: Writers) {
         let mut progress = runtime.progress;
         let (reached, end) = super::page_admission::served(runtime, PATIENCE, |r| {
             let idle = std::mem::replace(&mut progress, r.progress) == r.progress;
-            let answered =
-                r.inflight.is_empty() && r.work_reads.is_empty() && r.will_reads.is_none();
+            let answered = r.inflight.is_empty()
+                && r.stored_reads.in_flight.is_empty()
+                && r.will_reads.is_none();
             standing(r) && idle && answered
         });
         assert!(
@@ -301,7 +306,7 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
         while !(runtime.inflight.len() == 1
             && waiting(runtime).0.len() == 2
             && runtime.will_reads.is_none()
-            && runtime.work_reads.is_empty())
+            && runtime.stored_reads.in_flight.is_empty())
         {
             assert!(Instant::now() < deadline, "{}", runtime.rest_report());
             super::external_release::round(runtime, Instant::now());
@@ -328,7 +333,7 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
             "the excess does not wait deferred in its order; {}",
             runtime.rest_report()
         );
-        assert!(runtime.will_reads.is_none() && runtime.work_reads.is_empty());
+        assert!(runtime.will_reads.is_none() && runtime.stored_reads.in_flight.is_empty());
         assert_eq!(
             runtime.inputs.of_writer() + runtime.inflight.len() + share,
             WRITER_INPUTS,

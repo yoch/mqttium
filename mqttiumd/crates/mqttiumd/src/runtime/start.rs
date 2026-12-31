@@ -3350,12 +3350,7 @@ pub(super) fn runtime_on_boot<'a>(
         session_changes: super::session_changes::SessionChanges::default(),
         session_cardinality_dirty: false,
         last_session_cardinality: None,
-        work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0)), super::WRITER_INPUTS),
-        page_permits: ScopedSeqMap::with_scope(
-            (epoch, LogicalOwnerId::new(0)),
-            super::WRITER_INPUTS,
-        ),
-        read_line: ReadLine::new(sessions),
+        stored_reads: StoredReads::new((epoch, LogicalOwnerId::new(0)), sessions),
         room: RoomWatch::default(),
         pending_work: Turns::new(sessions),
         queued_work_sessions: SegmentedSet::with_limit(sessions),

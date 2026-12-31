@@ -461,36 +461,6 @@ impl Runtime<'_> {
         Ok(outcome)
     }
 
-    /// A read of stored work is admitted before the core may emit it: the step
-    /// takes the page permit first, or the core hands the notification back
-    /// before any effect (`Owner::set_page_reads_admitted`).
-    fn page_read_admitted(&mut self, session: SessionId) -> Option<crate::writer::ReplyPermit> {
-        let grant = if self
-            .read_line
-            .may_read(session, || self.owner.connection_of(session))
-        {
-            self.take_page_permit()
-        } else {
-            None
-        };
-        self.owner.set_page_reads_admitted(grant.is_some());
-        grant
-    }
-
-    /// The read that the step emitted holds the permit taken for it.
-    fn page_read_began(&mut self, session: SessionId, grant: Option<crate::writer::ReplyPermit>) {
-        if let Some(grant) = grant
-            && let Some(read) = self.owner.last_page_read()
-        {
-            self.page_permits.insert(read, grant);
-            self.read_line
-                .begin(session, self.owner.connection_of(session), read);
-            self.owner.set_page_reads_wait(false);
-        }
-        #[cfg(test)]
-        self.check_page_permits("page planning");
-    }
-
     /// The live lifecycle before a step: its transitions write the kept bits of
     /// the lifecycle choice (`lifecycle_stepped`). A step of the data plane
     /// changes no lifecycle flight (checked in test builds). Watched only
@@ -722,7 +692,7 @@ impl Runtime<'_> {
                 }
             }
         }
-        if !self.read_line.is_empty() {
+        if !self.stored_reads.line.is_empty() {
             if let Some(session) = reader {
                 self.reader_stepped(session);
             }

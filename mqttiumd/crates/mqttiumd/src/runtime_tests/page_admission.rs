@@ -110,7 +110,12 @@ pub(super) fn publications(frames: &[(u8, Vec<u8>)], last: u8) -> usize {
 /// holds one page permit until its page is disposed of.
 #[cfg(feature = "test-hooks")]
 pub(super) fn charged_reads(runtime: &Runtime<'_>) -> usize {
-    let mut effects: Vec<EffectId> = runtime.work_reads.iter().map(|(id, _)| id).collect();
+    let mut effects: Vec<EffectId> = runtime
+        .stored_reads
+        .in_flight
+        .iter()
+        .map(|(id, _)| id)
+        .collect();
     effects.extend(
         runtime
             .owner
@@ -134,9 +139,9 @@ pub(super) fn page_state(runtime: &Runtime<'_>, end: &PassEnd) -> String {
     format!(
         "{} releases, {} reads, {} page permits, waiting {:?}, outbox {}, end {end:?}; {}",
         runtime.owner.page_room_releases(),
-        runtime.work_reads.len(),
-        runtime.page_permits.len(),
-        runtime.read_line,
+        runtime.stored_reads.in_flight.len(),
+        runtime.stored_reads.permits.len(),
+        runtime.stored_reads.line,
         runtime.owner.outbox().len(),
         runtime.rest_report()
     )
@@ -239,7 +244,7 @@ pub(super) fn six_subscribers_wait_to_read(writers: Writers) {
         let mut waited = false;
         let (_, end) = served(runtime, Duration::from_secs(1), |r| {
             most = most.max(charged_reads(r));
-            waited |= !r.read_line.is_empty();
+            waited |= !r.stored_reads.line.is_empty();
             false
         });
         let before = page_state(runtime, &end);
@@ -288,7 +293,9 @@ pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
         runtime.peers[&a].io.hold_output(true);
         publisher.publish(runtime, b'a', b"012345678a");
         publisher.publish(runtime, b'b', b"0123456789");
-        let (waits, end) = served(runtime, Duration::from_secs(2), |r| r.read_line.len() == 2);
+        let (waits, end) = served(runtime, Duration::from_secs(2), |r| {
+            r.stored_reads.line.len() == 2
+        });
         assert!(
             waits,
             "the two sessions do not wait to read: {}",
@@ -297,7 +304,7 @@ pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
         let first = [b, c]
             .into_iter()
             .map(|connection| runtime.peers[&connection].session.expect("a session"))
-            .find(|&session| runtime.read_line.is_first(session))
+            .find(|&session| runtime.stored_reads.line.is_first(session))
             .expect("one of them is the first");
         let (ended, waiting) = if runtime.owner.connection_of(first) == Some(b) {
             (&mut b_client, &mut c_client)
@@ -306,7 +313,7 @@ pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
         };
         ended.write_all(&[0xe0, 0]).unwrap();
         let (retired, end) = served(runtime, PATIENCE, |r| {
-            !r.sessions.holds(first) && r.read_line.len() == 1
+            !r.sessions.holds(first) && r.stored_reads.line.len() == 1
         });
         assert!(
             retired,
@@ -348,7 +355,9 @@ fn a_connection_that_ends_gives_its_room(writers: Writers) {
         runtime.peers[&a].io.hold_output(true);
         publisher.publish(runtime, b'a', b"012345678a");
         publisher.publish(runtime, b'b', b"0123456789");
-        let (waits, end) = served(runtime, Duration::from_secs(2), |r| r.read_line.len() == 1);
+        let (waits, end) = served(runtime, Duration::from_secs(2), |r| {
+            r.stored_reads.line.len() == 1
+        });
         assert!(waits, "B does not wait: {}", page_state(runtime, &end));
         drop(a_client);
         let mut frames = Vec::new();
@@ -390,13 +399,15 @@ fn a_page_gives_back_the_room_it_did_not_need(writers: Writers) {
         }
         publisher.publish(runtime, b'a', &[b'a'; PAGE + 30]);
         publisher.publish(runtime, b'b', b"0123456789");
-        let (waits, end) = served(runtime, Duration::from_secs(2), |r| r.read_line.len() == 2);
+        let (waits, end) = served(runtime, Duration::from_secs(2), |r| {
+            r.stored_reads.line.len() == 2
+        });
         assert!(waits, "B and C do not wait: {}", page_state(runtime, &end));
         runtime.peers[&a].io.hold_output(false);
         let mut long = Vec::new();
         let (read, end) = served(runtime, PATIENCE, |r| {
             long.extend(received(&mut a_client));
-            r.read_line.is_empty() && r.work_reads.is_empty()
+            r.stored_reads.line.is_empty() && r.stored_reads.in_flight.is_empty()
         });
         assert!(
             read,
@@ -455,7 +466,9 @@ fn a_long_message_leaves_before_the_short_ones_that_come_after_it(writers: Write
         for (topic, _, _) in &receivers[3..] {
             publisher.publish(runtime, *topic, &short);
         }
-        let (waits, end) = served(runtime, Duration::from_secs(1), |r| r.read_line.len() == 3);
+        let (waits, end) = served(runtime, Duration::from_secs(1), |r| {
+            r.stored_reads.line.len() == 3
+        });
         assert!(waits, "they do not wait: {}", page_state(runtime, &end));
         let mut frames = received(&mut long);
         assert!(frames.is_empty(), "sent without room: {frames:x?}");
@@ -515,7 +528,7 @@ fn a_message_longer_than_a_page_keeps_its_place(writers: Writers) {
         for (waiting, (topic, length, _)) in (1..).zip(&receivers) {
             publisher.publish(runtime, *topic, &vec![*topic; *length]);
             let (waits, end) = served(runtime, Duration::from_secs(5), |r| {
-                r.read_line.len() == waiting
+                r.stored_reads.line.len() == waiting
             });
             assert!(waits, "it does not wait: {}", page_state(runtime, &end));
         }
