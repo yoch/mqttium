@@ -22,21 +22,21 @@ impl Runtime<'_> {
         if let Some(facts) = peer.cold.as_ref().and_then(|c| c.closing()) {
             return Ok(Some(facts));
         }
-        let facts = CloseFacts {
-            code,
-            decided: crate::mono::now(),
-            observed_at: match disconnect {
-                Some((_, _, observed_at)) => observed_at,
-                None => self.session_now()?,
-            },
-            expiry: disconnect.and_then(|(expiry, _, _)| expiry),
-            will: disconnect.and_then(|(_, will, _)| will),
-        };
         self.no_longer_reads(generation);
         let peer = self.peers.get_mut(&generation).expect("live peer");
-        Ok(Some(
-            peer.cold_mut().decide_close(facts, disconnect.is_some()),
-        ))
+        let facts = || match disconnect {
+            Some((expiry, will, observed_at)) => Ok(CloseFacts {
+                code,
+                decided: crate::mono::now(),
+                observed_at,
+                expiry,
+                will,
+            }),
+            None => CloseFacts::now(code, &self.clock),
+        };
+        peer.cold_mut()
+            .decide_close(disconnect.is_some(), facts)
+            .map(Some)
     }
 
     /// The end of `generation` begins, by a decision to close it, by the end of
@@ -458,14 +458,7 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
-        let end = CloseFacts {
-            code,
-            decided: crate::mono::now(),
-            observed_at: self.session_now()?,
-            expiry: None,
-            will: None,
-        };
-        self.take_input_end(generation, end)
+        self.take_input_end(generation, CloseFacts::now(code, &self.clock)?)
     }
 
     /// Takes the end of the peer's input, or keeps it until nothing that
@@ -833,9 +826,8 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
-        let observed_at = self.session_now()?;
         if let Some(peer) = self.peers.get_mut(&generation) {
-            peer.set_closing(code, observed_at);
+            peer.set_closing(code, &self.clock)?;
         }
         self.settle_closing(generation);
         Ok(())

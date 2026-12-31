@@ -14,6 +14,47 @@ use super::release_path::{
 };
 use super::*;
 
+/// The end of its client's input is taken with the clock read then. The clock
+/// fails before the decision to close: nothing more is asked of it, and the end
+/// keeps its facts. A decision with its own facts still fails with the clock.
+#[test]
+fn an_end_already_read_asks_nothing_more_of_the_clock() {
+    use crate::session_time::{TimeError, testing::FakeClock};
+    let sample = |tick| SessionClockReading {
+        domain: [91; 32],
+        tick,
+        civil: 0,
+    };
+    let clock = Arc::new(FakeClock::new(sample(100)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let mut clients = Vec::new();
+        for id in [&b"half-closed"[..], b"open"] {
+            let (generation, client) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                ..connect_packet(id)
+            };
+            runtime.connect(generation, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            clients.push((generation, client));
+        }
+        let (half_closed, open) = (clients[0].0, clients[1].0);
+        let end = CloseFacts::now("peer_closed", &runtime.clock).unwrap();
+        let peer = runtime.peers.get_mut(&half_closed).unwrap();
+        peer.cold_mut().input_end = Some(end);
+        clock.fail(TimeError::ClockUnavailable);
+        let mut latch = |of| runtime.latch_close_facts(of, "transport_closed", None);
+        let facts = latch(half_closed).map_err(|error| error.code);
+        let failed = latch(open).err().map(|error| error.code);
+        clock.set(sample(200));
+        assert_eq!(
+            facts.map(|facts| facts.map(|facts| (facts.code, facts.observed_at))),
+            Ok(Some((end.code, end.observed_at)))
+        );
+        assert_eq!(failed, Some("session_clock_unavailable"));
+    });
+}
+
 /// Where the incumbent is when its successor connects.
 #[derive(Clone, Copy, Debug)]
 enum Incumbent {

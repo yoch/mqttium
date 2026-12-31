@@ -19,6 +19,20 @@ pub(super) struct CloseFacts {
     pub(super) will: Option<bool>,
 }
 
+impl CloseFacts {
+    /// Of a decision taken now, which says nothing of the session.
+    pub(super) fn now(code: &'static str, clock: &BrokerClock) -> Result<Self, Failure> {
+        let now = clock.now().map_err(|error| Failure::plain(error.code()))?;
+        Ok(Self {
+            code,
+            decided: crate::mono::now(),
+            observed_at: now.logical,
+            expiry: None,
+            will: None,
+        })
+    }
+}
+
 /// The end of a connection, from the decision to close it until it is gone.
 #[derive(Clone, Copy)]
 pub(super) struct Ending {
@@ -186,16 +200,26 @@ impl PeerCold {
     /// the peer's input that waits (`input_end`) came before a decision of
     /// the broker and gives its facts, but to a decision that says what
     /// becomes of the session and its Will (`says_intent`): the client's
-    /// DISCONNECT, read before that end, or a policy reload.
-    pub(super) fn decide_close(&mut self, facts: CloseFacts, says_intent: bool) -> CloseFacts {
-        let ending = self.ending.get_or_insert_with(|| {
-            let end = self.input_end.take();
-            Ending {
-                facts: end.filter(|_| !says_intent).unwrap_or(facts),
-                stage: EndStage::Decided,
-            }
+    /// DISCONNECT, read before that end, or a policy reload. `facts` is read
+    /// for a decision that takes its own only: a clock that fails ends nothing
+    /// that is decided.
+    pub(super) fn decide_close(
+        &mut self,
+        says_intent: bool,
+        facts: impl FnOnce() -> Result<CloseFacts, Failure>,
+    ) -> Result<CloseFacts, Failure> {
+        if let Some(ending) = self.ending {
+            return Ok(ending.facts);
+        }
+        let facts = match self.input_end.take().filter(|_| !says_intent) {
+            Some(end) => end,
+            None => facts()?,
+        };
+        self.ending = Some(Ending {
+            facts,
+            stage: EndStage::Decided,
         });
-        ending.facts
+        Ok(facts)
     }
 
     /// The facts of the decision to close, once taken.
@@ -862,10 +886,8 @@ impl Peer {
             will: None,
         };
         let cold = self.cold_mut();
-        cold.decide_close(facts, false);
-        if let Some(ending) = &mut cold.ending {
-            ending.facts = facts;
-        }
+        let stage = cold.ending.map_or(EndStage::Decided, |ending| ending.stage);
+        cold.ending = Some(Ending { facts, stage });
     }
 
     /// The code and the instant of the decision to close, once taken.
@@ -883,19 +905,17 @@ impl Peer {
     /// flush that retires the connection is armed. No packet is read any more.
     /// What the coordinator holds of the connection is let go in the same step
     /// (`Runtime::settle_closing`).
-    pub(super) fn set_closing(&mut self, code: &'static str, observed_at: u64) {
+    pub(super) fn set_closing(
+        &mut self,
+        code: &'static str,
+        clock: &BrokerClock,
+    ) -> Result<(), Failure> {
         let (target, _) = self.io.arm_flush();
         self.io.mark_closing();
         let cold = self.cold_mut();
-        let facts = CloseFacts {
-            code,
-            decided: crate::mono::now(),
-            observed_at,
-            expiry: None,
-            will: None,
-        };
-        cold.decide_close(facts, false);
+        cold.decide_close(false, || CloseFacts::now(code, clock))?;
         cold.flush_to(target);
+        Ok(())
     }
 
     #[inline]

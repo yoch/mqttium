@@ -245,16 +245,30 @@ impl StopWait {
 /// table, and everything their closes left to do.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LeftAtStop {
-    pub(crate) peers: usize,
-    pub(crate) work: usize,
+    peers: usize,
+    /// Each thing to do counts once, wherever it is on its way.
+    things: usize,
+    /// What goes with one of these for a time: the deadline of a command, what
+    /// the core keeps of it, its effects, the request of a CONNECT.
+    beside: usize,
 }
 
 impl LeftAtStop {
+    pub(crate) fn total(self) -> usize {
+        self.peers + self.things + self.beside
+    }
+
+    /// Whether the connections are all that is left.
+    fn only_peers(self) -> bool {
+        self.things + self.beside == 0
+    }
+
     /// What a step makes fewer. One thing becomes another on its way (a
-    /// connection an end, an end a command), so only the sum tells what is
-    /// done.
-    pub(crate) fn steps(self) -> [usize; 2] {
-        [self.peers, self.peers + self.work]
+    /// connection an end, an end a command), so only their sum tells what is
+    /// done; and it may bring several beside it, which must not hide that
+    /// another is.
+    pub(crate) fn steps(self) -> [usize; 3] {
+        [self.peers, self.peers + self.things, self.total()]
     }
 }
 
@@ -362,7 +376,7 @@ impl Runtime<'_> {
             // session end (a DISCONNECT's expiry override included) is
             // queued only when it does. Completion waits for it.
             let left = self.left_at_stop();
-            let settled = left.work == 0;
+            let settled = left.only_peers();
             if settled && !self.peers.is_empty() && !peers_reported {
                 peers_reported = true;
                 self.events
@@ -372,7 +386,7 @@ impl Runtime<'_> {
                     )
                     .map_err(event_failure)?;
             }
-            let complete = settled && left.peers == 0;
+            let complete = left.total() == 0;
             let answered =
                 barrier.is_some_and(|(target, _)| self.control_barriers_answered >= target);
             let mut barrier_holds = false;
@@ -431,7 +445,7 @@ impl Runtime<'_> {
                     .map_err(event_failure)?;
                 return Ok(());
             }
-            if !wait.goes_on(fewest.steps(left.steps()), left.peers + left.work) {
+            if !wait.goes_on(fewest.steps(left.steps()), left.total()) {
                 // The store of this thread answers when it is asked.
                 if !self.writer.is_direct()
                     && (barrier.is_some()
@@ -494,11 +508,7 @@ impl Runtime<'_> {
             .timers
             .iter()
             .filter(|(token, _)| Some(*token) != retry);
-        let work = self.sessions.unsettled()
-            + usize::from(status.lifecycle_pending)
-            + status.retired_flights
-            + self.owner.releases_requested()
-            + self.owner.outbox().len()
+        let things = self.sessions.unsettled()
             + self.inputs.total()
             + self.pending_work.len()
             + self.ack_inputs.len()
@@ -508,16 +518,21 @@ impl Runtime<'_> {
             + self.control_inputs.len()
             + self.lifecycle.len()
             + self.lifecycle_inflight.len()
-            + self.session_requests.len()
             + self.inflight.len()
             + self.stored_reads.in_flight.len()
             + usize::from(self.will_reads.is_some())
             + usize::from(self.anchor.asked())
-            + self.frames.len()
+            + self.frames.len();
+        let beside = usize::from(status.lifecycle_pending)
+            + status.retired_flights
+            + self.owner.releases_requested()
+            + self.owner.outbox().len()
+            + self.session_requests.len()
             + timers.count();
         LeftAtStop {
             peers: self.peers.len(),
-            work,
+            things,
+            beside,
         }
     }
 }

@@ -4380,7 +4380,8 @@ fn a_puback_names_no_publish_given_up_on_a_closing_connection() {
             .peers
             .get_mut(&target)
             .unwrap()
-            .set_closing("test_end", 0);
+            .set_closing("test_end", &runtime.clock)
+            .unwrap();
         runtime.dispatch().unwrap();
         assert!(
             runtime.terminal_inputs.iter().any(|input| matches!(

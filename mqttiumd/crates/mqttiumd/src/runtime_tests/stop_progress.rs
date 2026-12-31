@@ -83,6 +83,51 @@ fn a_stop_waits_for_ends_that_are_committed_slowly() {
     );
 }
 
+/// The change of a subscription is done, and four ends that waited for it
+/// begin: each brings its deadline and what the core keeps of it. That more is
+/// left beside them does not hide the step.
+#[test]
+fn a_change_done_is_a_step_whatever_begins_after_it() {
+    const ENDS: usize = 4;
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        detach_expiring_sessions(runtime, ENDS);
+        let connect = codec::Connect {
+            expiry: HELD,
+            keep_alive: 0,
+            ..connect_packet(b"subscriber")
+        };
+        let (subscriber, _client) = opened(runtime, connect);
+        until(runtime, |r| r.frames.is_empty());
+        let filter = vec![0, 1, 0, 0, 1, b't', 1];
+        runtime.packet(subscriber, 0x82, filter).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert_eq!(runtime.inflight.len(), 1, "the change is with the store");
+        make_due(runtime, &clock, ENDS);
+        let mut fewest = Fewest::new();
+        let left = runtime.left_at_stop();
+        let steps = fewest.steps(left.steps());
+        assert!(runtime.lifecycle_inflight.is_empty(), "{left:?}");
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.inflight.len() == 1 {
+            assert!(Instant::now() < deadline, "the store did not answer");
+            thread::sleep(Duration::from_millis(1));
+            runtime.writer_results().unwrap();
+        }
+        // Its SUBACK is written; what the store answers to the ends is not read.
+        while !runtime.frames.is_empty() || runtime.lifecycle_inflight.is_empty() {
+            assert!(Instant::now() < deadline, "the SUBACK was not written");
+            runtime.connections().unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+        }
+        assert_eq!(runtime.lifecycle_inflight.len(), ENDS, "the ends began");
+        let now = runtime.left_at_stop();
+        assert!(fewest.steps(now.steps()) > steps, "{left:?}, then {now:?}");
+    });
+}
+
 /// A store that refuses every end keeps the coordinator busy, which asks
 /// again for ever: its own count of progress moves, and is not the stop's.
 #[test]

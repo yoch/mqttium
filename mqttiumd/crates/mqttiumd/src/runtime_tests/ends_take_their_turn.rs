@@ -769,7 +769,7 @@ fn the_limit_of_an_end_does_not_count_during_the_closing_flush() {
                 expiry: None,
                 will: None,
             };
-            cold.decide_close(facts, false);
+            cold.decide_close(false, || Ok(facts)).unwrap();
         });
         assert_eq!(owed(runtime), None);
         cold(runtime, |cold, _| cold.retire());

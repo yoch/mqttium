@@ -1281,9 +1281,8 @@ impl Sink<'_, '_> {
                     };
                     if peer.tell_last(bytes, peer.max_packet_bytes()) {
                         answered = true;
-                        match self.clock.now() {
-                            Ok(now) => peer.set_closing("session_refused", now.logical),
-                            Err(e) => self.error = Some(Failure::plain(e.code())),
+                        if let Err(error) = peer.set_closing("session_refused", self.clock) {
+                            self.error = Some(error);
                         }
                         self.mark_pending_peers.push(generation);
                     } else {
@@ -1460,9 +1459,8 @@ impl Sink<'_, '_> {
                     if peer.closing().is_some() {
                         flushing = true;
                     } else if peer.tell_disconnect(notice) {
-                        match self.clock.now() {
-                            Ok(now) => peer.set_closing(code, now.logical),
-                            Err(e) => self.error = Some(Failure::plain(e.code())),
+                        if let Err(error) = peer.set_closing(code, self.clock) {
+                            self.error = Some(error);
                         }
                         self.mark_pending_peers.push(*connection);
                         flushing = true;
