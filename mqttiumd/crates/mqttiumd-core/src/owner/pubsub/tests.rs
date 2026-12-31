@@ -458,14 +458,14 @@ fn outgoing_pi_fallback_finds_the_lowest_gap_above_the_bitmap() {
             ))
             .unwrap();
     }
-    assert_eq!(table.free_packet_id(TARGET, 513, false, false), None);
+    assert_eq!(table.free_packet_id(TARGET, 513), None);
     assert_eq!(
-        table.free_packet_id(TARGET, u16::MAX, false, false),
+        table.free_packet_id(TARGET, u16::MAX),
         OutboundPacketId::new(514)
     );
     table.remove(table.slot_of(delivery(512)).unwrap());
     assert_eq!(
-        table.free_packet_id(TARGET, u16::MAX, false, false),
+        table.free_packet_id(TARGET, u16::MAX),
         OutboundPacketId::new(512)
     );
 }

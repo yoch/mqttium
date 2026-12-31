@@ -184,10 +184,6 @@ impl Runtime<'_> {
             self.last_will_scan = now;
             self.ask_for_wills();
         }
-        #[cfg(feature = "test-hooks")]
-        if MUTANT_NOTIFICATIONS_ONLY {
-            return;
-        }
         // Work notifications are lossless: `queue_work` retains sessions in
         // `pending_work` whenever the ordinary input lane is full and
         // `drain_pending_work` re-enqueues them as soon as space opens. Only

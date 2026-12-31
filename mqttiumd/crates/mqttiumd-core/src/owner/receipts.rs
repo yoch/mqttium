@@ -6,9 +6,6 @@ use crate::contract::receipts::{
 };
 use alloc::collections::VecDeque;
 
-/// Targeted reception mutant: closing a live unknown hole is never permitted.
-const MUTANT_CONFIRM_UNKNOWN: bool = false;
-
 /// Resume at a known consumed prefix. A missing entry also ends the scan.
 #[inline]
 pub fn prefix(mut cursor: usize, at: impl Fn(usize) -> Option<bool>) -> usize {
@@ -30,11 +27,6 @@ pub fn collection(
     acknowledged: ReceiptClosure,
     at: impl FnOnce(usize) -> ReceiptClosure,
 ) -> Option<ReceiptCollection> {
-    let consumed = if MUTANT_CONFIRM_UNKNOWN {
-        len
-    } else {
-        consumed
-    };
     let consumed = consumed.min(usize::from(MAX_COLLECTION_ROWS));
     if registered && !sweep && consumed < RECEIPT_COLLECTION_TRIGGER && !(pressured && consumed > 0)
     {

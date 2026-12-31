@@ -198,10 +198,8 @@ not by an unbounded complexity claim from this tiny domain.
 | `Takeover` | The frame of a row names its connection, so the frames of the former one are no target, while durable claims retain their PIs. | Recovery safety, `mut-former-frame`; `takeover_keeps_claim_and_number_but_replaces_the_connection_and_emission_target`. |
 | `Idle` | No scheduling fairness is assumed. | Every configuration; finite product liveness/pressure reception remains separate. |
 
-The mutation classes correspond to `MUTANT_EARLY_PI_RELEASE`,
-`MUTANT_IGNORE_OCCUPIED_PI`, `MUTANT_REBIND_OBSERVED_PUBACK` and
-`MUTANT_STALE_OUTGOING_FRAME_RESULT`. The last is an old callback update guard,
-not a claim that a local Written callback normally returns delivery credit.
+The mutation of an old frame callback removes an update guard: it is not a
+claim that a local Written callback normally returns delivery credit.
 Exact-credit checks still cover ordinary and duplicate old Finish outcomes.
 This correspondence is reviewed documentation: the status remains
 `specification`, not a machine-checked Rust refinement.

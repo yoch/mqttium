@@ -669,28 +669,6 @@ const BOUNDS: Bounds = Bounds {
 };
 // The announced Maximum Packet Size follows the payload limit.
 const _: () = assert!(codec::ANNOUNCED_PACKET_BYTES as usize == BOUNDS.max_payload + 8);
-#[cfg(feature = "test-hooks")]
-const MUTANT_EARLY_ACK: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_ALLOW_STALE: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_EARLY_PUBACK: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_STALE_RECEIPT: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_EARLY_OUTGOING: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_EARLY_FINISH: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_NOTIFICATIONS_ONLY: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_EARLY_QOS0: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_REPLAY_QOS0: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_QOS0_ACCOUNTING: bool = false;
-#[cfg(feature = "test-hooks")]
-const MUTANT_REBIND_OBSERVED_PUBACK: bool = false;
 
 pub struct Config {
     pub db: PathBuf,
@@ -2066,16 +2044,6 @@ impl Runtime<'_> {
 
     fn admit_generation(&self, generation: ConnectionGeneration) -> Result<bool, Failure> {
         if self.peers.contains_key(&generation) {
-            return Ok(true);
-        }
-        #[cfg(feature = "test-hooks")]
-        if MUTANT_ALLOW_STALE {
-            self.events
-                .emit(
-                    "stale_generation_accepted",
-                    json!({"connection":generation.get().to_string()}),
-                )
-                .map_err(event_failure)?;
             return Ok(true);
         }
         self.events

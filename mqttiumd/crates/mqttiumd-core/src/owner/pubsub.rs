@@ -32,11 +32,6 @@ use retained::RetainedList;
 pub(super) use volatile::LaneMarks;
 pub(super) use volatile::VolatileQueue;
 
-// Isolated transition mutants. Production builds retain these false values.
-const MUTANT_EARLY_PI_RELEASE: bool = false;
-const MUTANT_IGNORE_OCCUPIED_PI: bool = false;
-const MUTANT_STALE_OUTGOING_FRAME_RESULT: bool = false;
-
 #[derive(Debug)]
 pub(super) struct Control {
     pub(super) session: SessionId,
@@ -816,12 +811,7 @@ impl State {
         session: SessionId,
         maximum: u16,
     ) -> Option<OutboundPacketId> {
-        self.deliveries.free_packet_id(
-            session,
-            maximum,
-            MUTANT_EARLY_PI_RELEASE,
-            MUTANT_IGNORE_OCCUPIED_PI,
-        )
+        self.deliveries.free_packet_id(session, maximum)
     }
 
     pub(super) fn loaded_bytes(&self) -> u64 {
@@ -2358,21 +2348,11 @@ impl Owner {
             }
             _ => None,
         };
-        let found = if MUTANT_STALE_OUTGOING_FRAME_RESULT {
-            self.pubsub
-                .deliveries
-                .iter()
-                .find(|(_, d)| !d.retired && d.frame.is_some_and(|(_, sent)| sent == connection))
-        } else {
-            self.pubsub
-                .deliveries
-                .slot_by_frame(effect)
-                .and_then(|slot| {
-                    let d = self.pubsub.deliveries.row(slot);
-                    (d.frame == Some((effect, connection))).then_some((slot, d))
-                })
-        };
-        let Some((slot, d)) = found else {
+        let deliveries = &self.pubsub.deliveries;
+        let found = deliveries
+            .slot_by_frame(effect)
+            .map(|slot| (slot, deliveries.row(slot)));
+        let Some((slot, d)) = found.filter(|(_, d)| d.frame == Some((effect, connection))) else {
             return Ok(None);
         };
         if let Some(reason) = qos0_terminal
@@ -2558,41 +2538,21 @@ impl Owner {
         if self.connection_of(connection.session) != Some(connection.generation) {
             return None;
         }
-        if !MUTANT_IGNORE_OCCUPIED_PI && !MUTANT_EARLY_PI_RELEASE {
-            let idx = self
-                .pubsub
-                .deliveries
-                .slot_by_target_pi(connection.session, packet_id)?;
-            let delivery = self.pubsub.deliveries.row(idx);
-            let claim = delivery.claim?;
-            let (frame, sent) = delivery.frame?;
-            return (eligible(delivery, claim)
-                && sent == connection
-                && claim.packet_id == packet_id)
-                .then_some((
-                    idx,
-                    PubackTarget {
-                        delivery: delivery.id,
-                        claim: claim.operation,
-                        frame,
-                    },
-                ));
-        }
-        let sd = self.pubsub.deliveries.session(connection.session)?;
-        sd.all.iter().find_map(|idx| {
-            let delivery = self.pubsub.deliveries.row(idx);
-            let claim = delivery.claim?;
-            let (frame, sent) = delivery.frame?;
-            (eligible(delivery, claim) && sent == connection && claim.packet_id == packet_id)
-                .then_some((
-                    idx,
-                    PubackTarget {
-                        delivery: delivery.id,
-                        claim: claim.operation,
-                        frame,
-                    },
-                ))
-        })
+        let deliveries = &self.pubsub.deliveries;
+        let slot = deliveries.slot_by_target_pi(connection.session, packet_id)?;
+        let delivery = deliveries.row(slot);
+        let claim = delivery.claim?;
+        let (frame, sent) = delivery.frame?;
+        (eligible(delivery, claim) && sent == connection && claim.packet_id == packet_id).then_some(
+            (
+                slot,
+                PubackTarget {
+                    delivery: delivery.id,
+                    claim: claim.operation,
+                    frame,
+                },
+            ),
+        )
     }
 
     fn outgoing_ack_target(

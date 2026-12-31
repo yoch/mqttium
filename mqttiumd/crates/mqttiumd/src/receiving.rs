@@ -81,18 +81,6 @@ impl Window {
         self.open.iter_mut().find(|exchange| exchange.id == id)
     }
 
-    /// Isolated test mutation: deliberately discard the occurrence and QoS
-    /// guards. This entry point is absent from a normal product build.
-    #[cfg(feature = "test-hooks")]
-    pub fn complete_current(&mut self, id: u16) -> bool {
-        if let Some(idx) = self.find(id) {
-            self.open.swap_remove(idx);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Refreshing a reusable identifier does not consume another receive
     /// slot. Older accepted frames retain their own frozen occurrence serial.
     #[inline]

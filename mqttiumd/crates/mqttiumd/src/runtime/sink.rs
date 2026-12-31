@@ -394,14 +394,6 @@ impl EffectSink for Sink<'_, '_> {
                                 else {
                                     unreachable!("matched Effect::EmitQos0");
                                 };
-                                #[cfg(feature = "test-hooks")]
-                                let duplicate = if MUTANT_REPLAY_QOS0
-                                    && matches!(origin, Qos0Origin::Consumed { .. })
-                                {
-                                    Some((encoded.header.clone(), payload.clone()))
-                                } else {
-                                    None
-                                };
                                 let sent = peer.io.try_send_outgoing(net::Write {
                                     expiry: write_expiry,
                                     correlation: Some((id, connection)),
@@ -410,19 +402,6 @@ impl EffectSink for Sink<'_, '_> {
                                     report,
                                     live: frame,
                                 });
-                                #[cfg(feature = "test-hooks")]
-                                if sent.is_ok()
-                                    && let Some((bytes, payload)) = duplicate
-                                {
-                                    let _ = peer.io.try_send_outgoing(net::Write {
-                                        expiry: None,
-                                        correlation: None,
-                                        bytes,
-                                        payload,
-                                        report: net::WriteReport::None,
-                                        live: None,
-                                    });
-                                }
                                 let (frame, reason) = match sent {
                                     Ok(()) => {
                                         if live {
@@ -547,110 +526,6 @@ impl EffectSink for Sink<'_, '_> {
                         recipe_details(command.recipe.get()),
                     )
                 });
-                #[cfg(feature = "test-hooks")]
-                if MUTANT_EARLY_QOS0
-                    && let Recipe::ConsumeDelivery(c) = command.recipe.get()
-                    && let Some(item) = self.work_cache.get(&c.delivery)
-                    && let Some(g) = self.bindings.get(&c.target)
-                    && let Some(peer) = self.peers.get(g)
-                    && let Ok(bytes) = codec::encode_qos0(&item.topic, &item.payload)
-                {
-                    let _ = peer.io.try_send_outgoing(net::Write {
-                        expiry: None,
-                        correlation: None,
-                        bytes: net::FrameBytes::from(bytes),
-                        payload: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    });
-                }
-                #[cfg(feature = "test-hooks")]
-                let early_finish = if MUTANT_EARLY_FINISH
-                    && let Recipe::FinishDelivery(f) = command.recipe.get()
-                {
-                    Some(Input::StoreResult {
-                        effect: id,
-                        operation: operation_id,
-                        reply: StoreReply::Outcome(StoreOutcome::Committed(
-                            CommitFacts::DeliveryFinished {
-                                delivery: f.delivery,
-                                target: f.target,
-                                packet_id: f.packet_id,
-                                claim: f.claim,
-                            },
-                        )),
-                    })
-                } else {
-                    None
-                };
-                #[cfg(feature = "test-hooks")]
-                if MUTANT_EARLY_OUTGOING
-                    && let Recipe::ClaimDelivery(c) = command.recipe.get()
-                    && let Some(item) = self.work_cache.get(&c.delivery)
-                    && let Some(generation) = self.bindings.get(&c.target)
-                    && let Some(peer) = self.peers.get(generation)
-                    && let Ok(bytes) =
-                        codec::encode_publish(c.packet_id, &item.topic, &item.payload, false)
-                {
-                    let _ = peer.io.try_send_outgoing(net::Write {
-                        expiry: None,
-                        correlation: None,
-                        bytes: net::FrameBytes::from(bytes),
-                        payload: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    });
-                }
-                #[cfg(feature = "test-hooks")]
-                if MUTANT_EARLY_ACK
-                    && let mqttiumd_contract::command::Recipe::AdmitPublication(admission) =
-                        command.recipe.get()
-                    && admission.qos == mqttiumd_contract::packet::Qos::ExactlyOnce
-                    && let Some(p) = self.peers.values().find(|p| {
-                        p.receiving_serial(admission.source.packet_id.get())
-                            .is_some()
-                    })
-                {
-                    let _ = p.io.try_send_outgoing(net::Write {
-                        expiry: None,
-                        correlation: None,
-                        bytes: net::FrameBytes::from(
-                            codec::encode(OutboundFrame::Pubrec {
-                                packet_id: admission.source.packet_id,
-                                reason: mqttiumd_contract::packet::AckReason::Success,
-                            })
-                            .unwrap_or_default(),
-                        ),
-                        payload: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    });
-                }
-                #[cfg(feature = "test-hooks")]
-                if MUTANT_EARLY_PUBACK
-                    && let mqttiumd_contract::command::Recipe::AdmitPublication(admission) =
-                        command.recipe.get()
-                    && admission.qos == mqttiumd_contract::packet::Qos::AtLeastOnce
-                    && let Some(p) = self.peers.values().find(|p| {
-                        p.receiving_serial(admission.source.packet_id.get())
-                            .is_some()
-                    })
-                {
-                    let _ = p.io.try_send_outgoing(net::Write {
-                        expiry: None,
-                        correlation: None,
-                        bytes: net::FrameBytes::from(
-                            codec::encode(OutboundFrame::Puback {
-                                packet_id: admission.source.packet_id,
-                                reason: mqttiumd_contract::packet::PubackReason::Success,
-                            })
-                            .unwrap_or_default(),
-                        ),
-                        payload: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    });
-                }
                 if self.writer.is_direct() {
                     let (effect, accepted) = offer.accept();
                     let (id, Effect::Persist { command }) = effect.into_parts() else {
@@ -688,10 +563,6 @@ impl EffectSink for Sink<'_, '_> {
                         Ok(()) => {
                             self.inflight.insert(id, operation_id);
                             *self.writer_pending += 1;
-                            #[cfg(feature = "test-hooks")]
-                            if let Some(input) = early_finish {
-                                self.inputs.push_back(input);
-                            }
                             if let Some((command_kind, details)) = submitted_meta
                                 && self
                                     .events

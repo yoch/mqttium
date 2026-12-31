@@ -193,10 +193,6 @@ impl Runtime<'_> {
                     }
                     _ => {}
                 }
-                #[cfg(feature = "test-hooks")]
-                if MUTANT_QOS0_ACCOUNTING {
-                    self.charge_qos0_for_a_test(generation, ingress_order, &packet)?;
-                }
                 self.queue(Input::Packet {
                     connection: generation,
                     ingress_order,
@@ -469,40 +465,5 @@ impl Runtime<'_> {
             reason,
             target,
         })
-    }
-
-    /// Fault: a publication at QoS 0 takes a place of the window.
-    #[cfg(feature = "test-hooks")]
-    fn charge_qos0_for_a_test(
-        &mut self,
-        generation: ConnectionGeneration,
-        ingress_order: u64,
-        packet: &InboundPacket,
-    ) -> Result<(), Failure> {
-        use mqttiumd_contract::packet::Qos;
-        if !matches!(
-            packet,
-            InboundPacket::Publish {
-                qos: Qos::AtMostOnce,
-                ..
-            }
-        ) {
-            return Ok(());
-        }
-        let charged = (self.peers.get_mut(&generation)).is_some_and(|peer| {
-            let window = peer.receiving_mut();
-            window
-                .publish_qos(65535, ingress_order, Qos::AtLeastOnce)
-                .is_ok()
-        });
-        self.events
-            .emit(
-                "qos0_receive_credit",
-                json!({
-                    "connection": generation.get().to_string(),
-                    "details": {"charged": charged, "wrong_qos": 1},
-                }),
-            )
-            .map_err(event_failure)
     }
 }

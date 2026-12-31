@@ -2029,16 +2029,14 @@ impl Deliveries {
         &self,
         session: SessionId,
         maximum: u16,
-        mutant_early_pi_release: bool,
-        mutant_ignore_occupied_pi: bool,
     ) -> Option<OutboundPacketId> {
         let Some(sd) = self.by_session.get(&session) else {
             return OutboundPacketId::new(1).filter(|id| id.get() <= maximum);
         };
-        if sd.all.is_empty() || mutant_ignore_occupied_pi {
+        if sd.all.is_empty() {
             return OutboundPacketId::new(1).filter(|id| id.get() <= maximum);
         }
-        if !mutant_early_pi_release && sd.pi_collisions == 0 {
+        if sd.pi_collisions == 0 {
             for (word_idx, &word) in sd.used_pi_mask.iter().enumerate() {
                 if word != u64::MAX {
                     let candidate = (word_idx * 64 + word.trailing_ones() as usize + 1) as u16;
@@ -2052,11 +2050,7 @@ impl Deliveries {
                 return None;
             }
         }
-        let reserves = |delivery: &Delivery| {
-            delivery.target == session
-                && delivery.claim.is_some()
-                && !(mutant_early_pi_release && matches!(delivery.phase, Phase::FinishPending(_)))
-        };
+        let reserves = |delivery: &Delivery| delivery.target == session && delivery.claim.is_some();
         let mut mask = [0u64; PI_BITMAP_WORDS];
         for idx in &sd.all {
             let delivery = &self.rows[idx];

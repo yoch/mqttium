@@ -479,12 +479,6 @@ impl Runtime<'_> {
             // confirms its own already published wire completion. A newer
             // occurrence still meets the exact guards and is left untouched.
             let released = released_now || (pending.wire_released && !p.receiving_contains(id));
-            #[cfg(feature = "test-hooks")]
-            let released = if MUTANT_STALE_RECEIPT && !released {
-                p.receiving.as_mut().is_some_and(|w| w.complete_current(id))
-            } else {
-                released
-            };
             let serial = pending.receive_serial;
             self.counted()
                 .emit_with("receive_credit", || {

@@ -94,10 +94,6 @@ impl Runtime<'_> {
                     self.closes_may_settle();
                     return Ok(false);
                 }
-                #[cfg(feature = "test-hooks")]
-                if MUTANT_REBIND_OBSERVED_PUBACK {
-                    *target = self.owner.puback_target(conn, pi);
-                }
                 if target.is_none() {
                     self.journal_puback_ignored(
                         conn,
