@@ -3440,10 +3440,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, a visit reads its connection with one loop",
+        "at": "1f0fe643aa11970c3385c95a9b4e041c9016681a",
         "witness": "fe8bfa68d134c222f39cabb18b105726399a9bd271c3fa0713a737d831a2c66e",
-        "mutant": "b751b553c87efe436dec43d654fa33d80294e6190657dce1ef00462ed82b7d56"
+        "mutant": "3e59ced9a83ade83e0fb6b38911884d7ef7350d545943be9a31c1d4369348890"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3704,10 +3704,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, a visit reads its connection with one loop",
+        "at": "1f0fe643aa11970c3385c95a9b4e041c9016681a",
         "witness": "0a4453739d87ef6154337480bccf6e17963a89e4605b2fa84eb118787196cacc",
-        "mutant": "a8d44a155a3ef89c70adc2e29d11d9fe68524a5b890f2109d6e93f73c2a6a4bf"
+        "mutant": "76bca2f933493f112c7429f2a66d81b0a39964f6a84bc873bba8fb57987220d7"
       }
     },
     {
@@ -6449,10 +6449,10 @@
       },
       "excludes": "Excludes sending DISCONNECT for the pipelined malformed SUBSCRIBE before a successful CONNACK, the exact packet order observed in the mutant receipt.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, a visit reads its connection with one loop",
+        "at": "1f0fe643aa11970c3385c95a9b4e041c9016681a",
         "witness": "79cbeddaead2c2d593c5e8405a8b214c4c7495b620211c90f9c18ddd0b1d76ea",
-        "mutant": "a1595107bea8cd06f932cd5224fd74ef22efe5f92779a3ce9368ed2389a9c440"
+        "mutant": "070bec8ba9335f812f1f31349c953130403d3399f23052d0e98b0ed1601e9e39"
       }
     },
     {
@@ -6933,10 +6933,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, a visit reads its connection with one loop",
+        "at": "1f0fe643aa11970c3385c95a9b4e041c9016681a",
         "witness": "1b2ec826d529b36d1d4ba6bdf97db20e7c9cc0921fb23638154e2ca1b2780bb7",
-        "mutant": "afa3f13f5b4ae216f9d3bde963a7a8d81e49875751d5f8330ccce3c28349d9bf"
+        "mutant": "2b4f3d3a548432577de8cdb8b146725290d8276ffb0b6cc670e9e8a69940d950"
       },
       "excludes": "Excludes sending a pipelined PINGRESP before a successful CONNACK on a fresh or resumed connection, or replaying a queued PUBLISH before the resumed CONNACK."
     },
