@@ -398,9 +398,8 @@ fn a_store_over_a_calculated_budget_starts_and_says_so() {
                 false,
                 storage_mode,
                 RunLimits {
-                    limits: limits(stored_bytes),
                     calculated,
-                    calculated_count: false,
+                    ..limits(stored_bytes).into()
                 },
                 ClockWait::NONE,
             )

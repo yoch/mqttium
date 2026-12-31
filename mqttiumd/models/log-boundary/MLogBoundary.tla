@@ -17,7 +17,6 @@ CONSTANTS
     MAX_OPS,
     MAX_CUTS,
     MAX_KILLS,
-    COMMIT_IN_PIECES,       (* a start commits a log by parts               *)
     ANSWER_BEFORE_DIR_SYNC, (* a frame is answered in a log whose name may  *)
                             (* be lost                                      *)
     SEAL_BEFORE_CUT,        (* a log is sealed with a frame that its writer *)
@@ -32,8 +31,8 @@ CONSTANTS
 ASSUME /\ MAX_OPS \in Nat \ {0}
        /\ MAX_CUTS \in Nat
        /\ MAX_KILLS \in Nat
-       /\ {COMMIT_IN_PIECES, ANSWER_BEFORE_DIR_SYNC, SEAL_BEFORE_CUT,
-           WRITE_AFTER_FAILED_SAVE, SAVE_BEFORE_NAMES} \subseteq BOOLEAN
+       /\ {ANSWER_BEFORE_DIR_SYNC, SEAL_BEFORE_CUT, WRITE_AFTER_FAILED_SAVE,
+           SAVE_BEFORE_NAMES} \subseteq BOOLEAN
        /\ TRUST_COMMIT_FOUND \in {"nobody", "retry", "start"}
 
 OPS == 1..MAX_OPS
@@ -297,7 +296,8 @@ PowerCut ==
     /\ UNCHANGED <<answered, nextOp, kills>>
 
 -----------------------------------------------------------------------------
-(* A start. It syncs the names and the end of the log before anything else. *)
+(* A start. It syncs the names and the end of the log before anything else,  *)
+(* and takes a rotation up where it stands: the writer goes on with it.      *)
 
 Lone == vis.next = NONE
 
@@ -317,8 +317,7 @@ Read ==
                        [] file.rev > segs[vis.mlog].base -> "fresh"
                        [] OTHER -> "refused"
                 ELSE IF ~PairFits THEN "refused"
-                ELSE IF file.rev = segs[vis.next].base THEN "promote"
-                ELSE "write"
+                ELSE "serve"
     /\ dur' = vis
     /\ held' = IF TRUST_COMMIT_FOUND = "start" THEN held ELSE file
     /\ segs' = Kept([id \in SEG |-> Synced(segs[id])], vis, vis)
@@ -333,35 +332,6 @@ FreshLog ==
     /\ phase' = "sync"
     /\ UNCHANGED <<dur, file, held, answered, nextOp, faults, memory>>
 
-CommitPiece ==
-    /\ COMMIT_IN_PIECES
-    /\ phase = "write"
-    /\ file.rev = segs[vis.mlog].base
-    /\ \E n \in 1..(Len(segs[vis.mlog].ops) - 1) :
-        file' = [rev |-> file.rev + n,
-                 ops |-> file.ops \cup Elements(SubSeq(segs[vis.mlog].ops, 1, n))]
-    /\ held' = file'
-    /\ UNCHANGED <<segs, vis, dur, answered, nextOp, faults, phase, memory>>
-
-(* By a commit in the file or by an image that takes its name.               *)
-StartWritesFile ==
-    /\ phase = "write"
-    /\ file' = With(file, segs[vis.mlog])
-    /\ phase' = "written"
-    /\ UNCHANGED <<segs, vis, dur, held, answered, nextOp, faults, memory>>
-
-StartSyncsFile ==
-    /\ phase = "written"
-    /\ held' = file
-    /\ phase' = "promote"
-    /\ UNCHANGED <<segs, vis, dur, file, answered, nextOp, faults, memory>>
-
-StartPromotes ==
-    /\ phase = "promote"
-    /\ vis' = [mlog |-> vis.next, next |-> NONE]
-    /\ phase' = "sync"
-    /\ UNCHANGED <<segs, dur, file, held, answered, nextOp, faults, memory>>
-
 StartSyncsNames ==
     /\ phase = "sync"
     /\ dur' = vis
@@ -372,10 +342,14 @@ StartSyncsNames ==
 Serve ==
     /\ phase = "serve"
     /\ phase' = "running"
-    /\ active' = vis.mlog
-    /\ rev' = End(segs[vis.mlog])
-    /\ live' = With(file, segs[vis.mlog]).ops
-    /\ UNCHANGED <<storage, answered, nextOp, faults, tail, due, rot>>
+    /\ LET last == IF Lone THEN vis.mlog ELSE vis.next
+           behind == file.rev # segs[last].base
+           read == IF behind THEN With(file, segs[vis.mlog]) ELSE file IN
+       /\ active' = last
+       /\ rev' = End(segs[last])
+       /\ live' = With(read, segs[last]).ops
+       /\ rot' = IF Lone THEN "none" ELSE IF behind THEN "next" ELSE "written"
+    /\ UNCHANGED <<storage, answered, nextOp, faults, tail, due>>
 
 (* All is done, or the store is refused. *)
 Done ==
@@ -389,8 +363,7 @@ Next ==
     \/ CommitChanges \/ ReplaceFile \/ Promote
     \/ Save \/ ReplaceLog
     \/ Kill \/ PowerCut
-    \/ Read \/ FreshLog \/ CommitPiece \/ StartWritesFile
-    \/ StartSyncsFile \/ StartPromotes \/ StartSyncsNames \/ Serve
+    \/ Read \/ FreshLog \/ StartSyncsNames \/ Serve
     \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -409,8 +382,7 @@ TypeOK ==
     /\ answered \subseteq OPS
     /\ nextOp \in 1..(MAX_OPS + 1)
     /\ cuts \in 0..MAX_CUTS /\ kills \in 0..MAX_KILLS
-    /\ phase \in {"running", "read", "fresh", "write", "written", "promote",
-                  "sync", "serve", "refused"}
+    /\ phase \in {"running", "read", "fresh", "sync", "serve", "refused"}
     /\ active \in SEG \cup {NONE}
     /\ rev \in 0..MAX_OPS
     /\ live \subseteq OPS

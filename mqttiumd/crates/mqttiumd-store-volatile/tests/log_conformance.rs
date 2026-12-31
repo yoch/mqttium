@@ -3016,9 +3016,8 @@ fn log_of(dir: &Path, state: &mqttiumd_store_api::DurableState) -> LogStore {
     save_state_atomic(&path, state, None, &lease).expect("the image is written");
     drop(lease);
     let run = RunLimits {
-        limits: state.limits,
         calculated: true,
-        calculated_count: false,
+        ..state.limits.into()
     };
     LogStore::open_or_create(&path, StoreIncarnation::new(999), run, None, true)
         .expect("the log opens")

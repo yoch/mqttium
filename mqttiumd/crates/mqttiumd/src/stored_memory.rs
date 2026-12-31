@@ -255,9 +255,8 @@ impl Sizing {
         let wills = &mut limits.budget.wills;
         *wills = self.wills.map_or(*wills, |most| most.min(*wills));
         RunLimits {
-            limits,
             calculated: self.calculated,
-            calculated_count: false,
+            ..limits.into()
         }
     }
 

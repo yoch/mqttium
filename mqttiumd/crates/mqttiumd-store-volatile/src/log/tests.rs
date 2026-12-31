@@ -20,11 +20,10 @@ use mqttiumd_store_sqlite::{Journal, OpenError, StateFile, inspect};
 use super::{
     AdminCommand, AdminDone, Applied, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command,
     DurableStore, Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_FOOTER_MAGIC, FRAME_HEADER_LEN,
-    FooterKey, FrozenRecipe, Limits, LogPaths, LogRead, LogStore, MessageTime, Ordering, Points,
-    Qos, ReadError, Recipe, SharedBytes, StateAt, StoredState, TAG_REPLAY_PAGE, UnknownCause,
-    VolatileStore, complete_rotation, crc32c, decode_wal_header, encode_command_record,
-    encode_expire_messages_record, encode_wal_header, file_id, is_cut_write, own_temp_dir,
-    read_log, replay_frame_body, seal_segment, tags_equal,
+    FooterKey, FrozenRecipe, Limits, LogStore, MessageTime, Ordering, Qos, ReadError, Recipe,
+    SharedBytes, TAG_REPLAY_PAGE, UnknownCause, VolatileStore, crc32c, decode_wal_header,
+    encode_command_record, encode_expire_messages_record, encode_wal_header, is_cut_write,
+    replay_frame_body, seal_segment, tags_equal,
 };
 use super::{Page, Ruling, encode_ruled_record};
 
@@ -663,9 +662,8 @@ fn a_sweep_out_of_its_bounds_is_damage() {
 /// A state that a defect of the store damaged, so that no opening would
 /// accept it, never replaces the checkpoint before it. Every attempt is
 /// refused as the first, whatever the store does since; writes are
-/// refused once `.mlog.next` is at its cap; an opening that finds the
-/// same state is refused and keeps every file. Nothing acknowledged is
-/// lost: an opening without the defect finds it all.
+/// refused once `.mlog.next` is at its cap. Nothing acknowledged is lost: an
+/// opening without the defect finds it all.
 #[test]
 fn a_state_that_fails_its_check_is_never_installed() {
     const DAMAGE: u64 = 1;
@@ -722,49 +720,7 @@ fn a_state_that_fails_its_check_is_never_installed() {
     assert_eq!(world.store.checkpoint_stats().failures, failures + 1);
 
     let acknowledged = world.store.snapshot().unwrap();
-    let (wal_path, next_path) = (world.store.wal_path.clone(), world.store.next_path.clone());
     drop(world);
-    let files = || {
-        // A segment is read up to the end of what was written to it.
-        [&path, &wal_path, &next_path].map(|path| {
-            let mut bytes = std::fs::read(path).unwrap();
-            bytes.truncate(bytes.iter().rposition(|byte| *byte != 0).unwrap() + 1);
-            bytes
-        })
-    };
-    let kept = files();
-    {
-        let (mut store, stored) =
-            StoredState::read(&path, None, |rows| VolatileStore::of_rows(rows)).unwrap();
-        let (revision, incarnation) = (store.revision, store.ledger.incarnation());
-        store.follow_file().unwrap();
-        damage(&mut store);
-        let paths = LogPaths {
-            path: &path,
-            wal_path: &wal_path,
-            next_path: &next_path,
-        };
-        let read = read_log(&paths, &mut store, revision, incarnation).unwrap();
-        let LogRead::Rotation(rotation) = read else {
-            panic!("a rotation in progress");
-        };
-        let lease = stored.into_lease().unwrap();
-        let points = &mut Points::default();
-        let mut at = StateAt {
-            path: path.clone(),
-            id: file_id(&std::fs::metadata(&path).unwrap()),
-            temp_dir: own_temp_dir(points, &path).unwrap(),
-            policy: None,
-            lease: Arc::new(lease),
-            contents: Contents::InMemory,
-        };
-        let opened = complete_rotation(&paths, rotation, &mut at, points);
-        assert!(matches!(
-            opened.err(),
-            Some(OpenError::Read(ReadError::InvalidData))
-        ));
-    }
-    assert!(files() == kept, "every file is kept");
 
     let incarnation = acknowledged.ledger.incarnation();
     let store = LogStore::open_or_create(&path, incarnation, limits, None, true).unwrap();

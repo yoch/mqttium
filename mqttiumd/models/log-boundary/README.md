@@ -45,9 +45,7 @@ start syncs it before it relies on it.
 | `Kill` | The process ends at any step. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
 | `Read` | A start reads the file and the logs, and syncs the end of a log, that of the write-ahead log of the file and the directory. | `a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames`, `a_start_makes_the_commit_it_finds_durable_first` |
 | `FreshLog` | The file is past the base of the log: a new log takes its place. | `a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced` |
-| `StartWritesFile`, `StartSyncsFile` | A start completes a rotation: by the changes, or by an image where they fail. | `a_start_that_cannot_write_the_changes_writes_the_state` |
-| `StartPromotes`, `StartSyncsNames`, `Serve` | It then renames the new log and syncs the directory before it serves. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
-| `CommitPiece` | none: a start commits a log whole | none |
+| `StartSyncsNames`, `Serve` | The names are durable before the store serves. A rotation that a stop left is taken up where it stands (`recovery::take_up`): the writer completes it as one it began. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing`, `a_rotation_taken_up_that_cannot_write_the_changes_writes_the_state` |
 | `Done` | none: the bound on operations | none |
 
 ## Configurations
@@ -70,5 +68,3 @@ start syncs it before it relies on it.
 - `MLogBoundary-mut-save-before-names.cfg`: a promotion took effect and its
   writer cannot tell. It saves the state without a sync of the directory; a power
   cut brings the old names back beside a file that is past both logs.
-- `MLogBoundary-comparison-commit-in-pieces.cfg`: a start that commits a long log
-  by parts, killed between two of them, leaves a file at the base of neither log.

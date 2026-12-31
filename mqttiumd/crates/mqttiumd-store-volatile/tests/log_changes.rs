@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -337,11 +337,28 @@ impl Run {
     }
 }
 
-/// Opens copies of the store that a killed process left in `files`: where the
-/// contents are in memory, one that writes the changes into the file and one that
-/// replaces it. In the last two starts, one more keeps the contents the other
-/// way. The state is `expected`, as it is for `kills` processes more, one after
-/// the other, each killed at any step of the start before.
+/// Two writes complete the rotation that a start took up: the first starts its
+/// worker and the second finds the worker ended. `next` is told of each before.
+fn completed(store: &mut LogStore, name: &str, mut next: impl FnMut()) -> [DurableState; 2] {
+    ["one", "two"].map(|write| {
+        next();
+        let client_id = format!("{name}-{write}").into_bytes();
+        (store.admin(AdminCommand::CreateSession { client_id })).expect("a write");
+        let deadline = Instant::now() + PATIENCE;
+        while store.image_in_progress() {
+            assert!(Instant::now() < deadline, "the worker ends");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        store.snapshot().expect("a state")
+    })
+}
+
+/// Opens copies of the store that a killed process left in `files`, and
+/// completes the rotation found there: where the contents are in memory, one
+/// writes the changes into the file and one replaces it. In the last two starts,
+/// one more keeps the contents the other way. The state is `expected`, as it is,
+/// with what was written since, for `kills` processes more, one after the other,
+/// each killed at any step of the one before.
 fn killed_again(files: &Files, expected: &DurableState, kills: u32, what: &str) {
     let starts = [
         ("changes", Contents::InMemory),
@@ -355,38 +372,47 @@ fn killed_again(files: &Files, expected: &DurableState, kills: u32, what: &str) 
         let what = format!("{what}, then {start}");
         let mut started = files.copy();
         started.1 = contents;
+        // What is left at each step, and the writes begun before it.
         let left = Arc::new(Mutex::new(Vec::new()));
-        let (copy, taken) = (started.copier(), Arc::clone(&left));
-        let mut store = started.open(Box::new(move |point| {
-            if kills > 0 {
-                let (mut left, files) = (taken.lock().unwrap(), copy());
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (copy, taken) = (Mutex::new(started.copier()), Arc::clone(&left));
+        let begun = Arc::clone(&writes);
+        let step = Arc::new(move |point| {
+            // The worker started there changes the files meanwhile.
+            if kills > 0 && point != StorePoint::WorkerStarted {
+                let mut left = taken.lock().unwrap();
+                let files = copy.lock().unwrap()();
                 // Where the step before changed no file, this start is played.
-                let same = |(_, last): &(_, Files)| last.contents() == files.contents();
+                let same = |(.., last): &(_, _, Files)| last.contents() == files.contents();
                 if !left.last().is_some_and(same) {
-                    left.push((point, files));
+                    left.push((point, begun.load(Ordering::Relaxed), files));
                 }
             }
             match point {
                 StorePoint::ChangesDue if start == "image" => Err(injected()),
                 _ => Ok(()),
             }
-        }));
-        store.set_store_hook(None);
+        });
+        let of_writer = Arc::clone(&step);
+        let mut store = started.open(Box::new(move |point| of_writer(point)));
         assert_eq!(store.snapshot().as_ref(), Ok(expected), "{what}");
+        store.set_changes_gate(Some(step));
+        let next = || {
+            writes.fetch_add(1, Ordering::Relaxed);
+        };
+        let after = completed(&mut store, &format!("after-{kills}"), next);
         assert!(!started.next().exists(), "{what}: the rotation is complete");
-        let client_id = b"after".to_vec();
-        (store.admin(AdminCommand::CreateSession { client_id })).expect("a write");
-        let after = store.snapshot();
         drop(store);
         let again = started.open(Box::new(|_| Ok(())));
-        assert_eq!(again.snapshot(), after, "{what}, again");
+        assert_eq!(again.snapshot().as_ref(), Ok(&after[1]), "{what}, again");
         let left = std::mem::take(&mut *left.lock().unwrap());
-        for (point, files) in left {
+        for (point, writes, files) in left {
+            let expected = [expected, &after[0], &after[1]][writes];
             killed_again(
                 &files,
                 expected,
                 kills - 1,
-                &format!("{what} up to {point:?}"),
+                &format!("{what} up to {point:?} after {writes}"),
             );
         }
     }
@@ -566,16 +592,16 @@ fn a_start_makes_the_commit_it_finds_durable_first() {
     killed_again(&left, &expected, 1, "a start refused");
 }
 
-/// A start whose file cannot take the changes replaces the file, before their
-/// commit or after it.
+/// Where the file cannot take the changes of a rotation taken up, an image
+/// replaces the file, before their commit or after it.
 #[test]
-fn a_start_that_cannot_write_the_changes_writes_the_state() {
+fn a_rotation_taken_up_that_cannot_write_the_changes_writes_the_state() {
     let (left, expected) = killed_at(StorePoint::ChangesOpened, 4);
     let start = |left: &Files, mut fails: Box<dyn FnMut(StorePoint) -> bool + Send>| {
         let images = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&images);
-        let store = left.open(Box::new(move |point| {
-            if point == StorePoint::RecoveryImageWritten {
+        let step = Arc::new(Mutex::new(move |point| {
+            if point == StorePoint::ImageWritten {
                 counted.fetch_add(1, Ordering::Relaxed);
             }
             if fails(point) {
@@ -584,9 +610,14 @@ fn a_start_that_cannot_write_the_changes_writes_the_state() {
                 Ok(())
             }
         }));
+        let of_writer = Arc::clone(&step);
+        let mut store = left.open(Box::new(move |point| of_writer.lock().unwrap()(point)));
         assert_eq!(store.snapshot().as_ref(), Ok(&expected));
+        store.set_changes_gate(Some(Arc::new(move |point| step.lock().unwrap()(point))));
+        let [_, after] = completed(&mut store, "after", || {});
+        assert!(!left.next().exists());
         drop(store);
-        killed_again(left, &expected, 1, "after a failure in a start");
+        killed_again(left, &after, 1, "after a failure");
         images.load(Ordering::Relaxed)
     };
     let images = start(&left.copy(), Box::new(|_| false));
@@ -606,7 +637,7 @@ fn a_start_that_cannot_write_the_changes_writes_the_state() {
     let images = start(
         &files,
         Box::new(move |point| {
-            if point == StorePoint::RecoveryCheckpointing
+            if point == StorePoint::ChangesDue
                 && let Some(other) = other.take()
             {
                 other.execute_batch("BEGIN IMMEDIATE").expect("its write");

@@ -1,5 +1,5 @@
 //! What a start reads of the logs of a store, before it writes anything, and how it
-//! completes a rotation that a stop left.
+//! takes up a rotation that a stop left.
 use super::*;
 
 /// The names of a store.
@@ -67,7 +67,10 @@ pub(super) struct ReadRotation {
     /// The segment handed over is the descriptor replayed: `.mlog.next` must
     /// name this file before the promotion's rename, and `.mlog` after it.
     next_id: Option<FileId>,
-    state_at_next: Option<Box<StateView>>,
+    /// Where the replay of the sealed `.mlog` ended, or the length of that file
+    /// when the checkpoint holds it already.
+    sealed_len: u64,
+    state_at_next: Option<Arc<StateView>>,
 }
 
 /// What the logs of a store say after its checkpoint.
@@ -167,7 +170,7 @@ fn read_rotation(
         return Err(OpenError::Corrupt);
     }
     let mut sealed = File::open(paths.wal_path).map_err(OpenError::WriterLock)?;
-    let sealed_len = sealed.metadata().map_err(OpenError::WriterLock)?.len();
+    let mut sealed_len = sealed.metadata().map_err(OpenError::WriterLock)?.len();
     let old = read_wal_header(&sealed)?;
     let mut next = OpenOptions::new()
         .read(true)
@@ -189,11 +192,11 @@ fn read_rotation(
         sealed
             .seek(SeekFrom::Start(WAL_HEADER_LEN))
             .map_err(OpenError::WriterLock)?;
-        replay_wal(&mut sealed, sealed_len, store, &old.key)?;
+        (sealed_len, _) = replay_wal(&mut sealed, sealed_len, store, &old.key)?;
         if store.revision != new.base_revision {
             return Err(OpenError::Corrupt);
         }
-        Some(Box::new(store.share_for_file()))
+        Some(Arc::new(store.share_for_file()))
     } else if checkpoint_rev == new.base_revision {
         None
     } else {
@@ -212,74 +215,35 @@ fn read_rotation(
             torn: !clean_tail && valid_len < next_len,
         },
         next_id: file_id(&next_meta),
+        sealed_len,
         state_at_next,
     }))
 }
 
-/// Completes a rotation [`read_rotation`] read. The state at `R1` is
-/// checkpointed if it was not; the directory is synced (reading `R1` does not
-/// prove its rename durable), `.mlog.next` is renamed over `.mlog`, and the
-/// directory synced again. A crash at any step leaves a set `read_rotation`
-/// accepts again.
-pub(super) fn complete_rotation(
+/// Takes up a rotation [`read_rotation`] read, where it stands: the store that
+/// runs completes it as one it began ([`LogStore::step_rotation`]). What was read
+/// is durable first, the names and the checkpoint among it. A crash at any step
+/// leaves a set `read_rotation` accepts again.
+pub(super) fn take_up(
     paths: &LogPaths<'_>,
-    rotation: ReadRotation,
-    at: &mut StateAt,
+    read: ReadRotation,
     points: &mut Points,
-) -> Result<(Segment, Vec<PublicationId>), OpenError> {
-    let next_id = rotation.next_id;
-    // Cut to its valid end and synced before any name changes.
-    let segment = rotation.next.kept(points)?;
-    let mut brought = Vec::new();
-    match rotation.state_at_next {
-        Some(state) => {
-            points
-                .pass(StorePoint::RecoveryCheckpointing)
-                .map_err(OpenError::WriterLock)?;
-            let on_file = at.contents == Contents::OnFile;
-            let mut written = None;
-            if on_file || state.changed().is_some() && points.pass(StorePoint::ChangesDue).is_ok() {
-                // The name of the segment that follows is durable first.
-                points.sync(StorePoint::DirectorySync, || sync_parent_dir(paths.path))?;
-                written = Some(at.take_changes(&state, |point| points.pass(point)));
-            }
-            match written {
-                Some(Ok(contents)) => brought = contents,
-                Some(Err(error)) if on_file => return Err(error),
-                // A file that cannot take them, held by another program for
-                // one, is replaced.
-                _ => {
-                    let steps = [
-                        StorePoint::RecoveryImageWritten,
-                        StorePoint::RecoveryCheckpointRenamed,
-                    ];
-                    save_state_in(points, at, &state, steps)?;
-                }
-            }
-        }
-        None => {
-            points
-                .pass(StorePoint::RecoveryDirSync)
-                .map_err(OpenError::WriterLock)?;
-            sync_parent_dir(paths.path)?;
-        }
-    }
-    points
-        .pass(StorePoint::RecoveryPromoting)
-        .map_err(OpenError::WriterLock)?;
-    if !still_names(paths.next_path, next_id) {
+) -> Result<(Segment, Rotation), OpenError> {
+    let segment = read.next.kept(points)?;
+    points.sync(StorePoint::DirectorySync, || sync_parent_dir(paths.path))?;
+    // A file put at `.mlog.next` meanwhile would be the log by name while the
+    // writes went to this descriptor: the open is refused, and the next one
+    // reads what the names hold.
+    if !still_names(paths.next_path, read.next_id) {
         return Err(segment_replaced());
     }
-    std::fs::rename(paths.next_path, paths.wal_path).map_err(OpenError::WriterLock)?;
-    points
-        .pass(StorePoint::RecoveryPromoted)
-        .map_err(OpenError::WriterLock)?;
-    // A file put at `.mlog` meanwhile would be the log by name while the
-    // writes went to this descriptor: the open is refused, and the next
-    // one reads what the names hold.
-    if !still_names(paths.wal_path, next_id) || !names_nothing(paths.next_path) {
-        return Err(segment_replaced());
-    }
-    sync_parent_dir(paths.wal_path)?;
-    Ok((segment, brought))
+    let rotation = Rotation {
+        sealed_len: read.sealed_len,
+        next_id: read.next_id,
+        checkpoint: match read.state_at_next {
+            Some(state) => Checkpoint::Pending { state, retry_at: 0 },
+            None => Checkpoint::Installed,
+        },
+    };
+    Ok((segment, rotation))
 }

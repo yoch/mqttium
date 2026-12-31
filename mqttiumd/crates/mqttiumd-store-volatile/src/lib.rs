@@ -1055,19 +1055,18 @@ impl VolatileStore {
 
     /// Puts the store under the limits of this run, if they admit what it
     /// holds: a change of the state like any other, of the next revision.
-    /// Says whether they differ from its own.
-    pub(crate) fn adopt(&mut self, run: &RunLimits) -> Result<bool, OpenError> {
+    pub(crate) fn adopt(&mut self, run: &RunLimits) -> Result<(), OpenError> {
         self.check(run)?;
         let limits = run.limits;
         if self.limits == limits {
-            return Ok(false);
+            return Ok(());
         }
         self.revision = self
             .revision
             .checked_add(1)
             .ok_or(OpenError::Read(ReadError::LimitExceeded))?;
         self.limits = limits;
-        Ok(true)
+        Ok(())
     }
 
     /// Applies up to `MAX_GROUP` commands in order, as one commit.

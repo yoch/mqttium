@@ -633,6 +633,9 @@ pub struct RunLimits {
     /// retained messages and of the exchanges included: it is what the memory
     /// has room for.
     pub calculated_count: bool,
+    /// The size of the log at which a store that has one begins a checkpoint;
+    /// `None`: that of the store.
+    pub log_checkpoint_bytes: Option<u64>,
 }
 
 /// Amounts someone wrote.
@@ -642,6 +645,7 @@ impl From<Limits> for RunLimits {
             limits,
             calculated: false,
             calculated_count: false,
+            log_checkpoint_bytes: None,
         }
     }
 }
@@ -660,6 +664,7 @@ impl RunLimits {
             limits,
             calculated,
             calculated_count,
+            log_checkpoint_bytes: _,
         } = self;
         let accounts = &held.accounts;
         for (limit, held, allowed, last) in [
@@ -2483,7 +2488,7 @@ mod tests {
         let run = |limits, calculated| RunLimits {
             limits,
             calculated,
-            calculated_count: false,
+            ..limits.into()
         };
         let higher = Limits {
             budget: Budget::of(last.budget.stored + 1),

@@ -31,7 +31,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -86,7 +86,7 @@ use crate::{GroupRefused, Owners, Ruling, VolatileStore};
 
 mod handover;
 mod recovery;
-use recovery::{LogPaths, LogRead, Segment, complete_rotation, read_log};
+use recovery::{LogPaths, LogRead, Segment, read_log, take_up};
 
 /// Exact I/O boundaries of one prepared journal frame in instrumented builds.
 #[cfg(feature = "log-write-points")]
@@ -128,11 +128,11 @@ pub enum StorePoint {
     /// error is ignored: the point exists for a crash with a worker running.
     WorkerStarted,
     /// Before the changes since the last checkpoint are written into
-    /// `<path>`, on the writer or in a recovery. An error, here as at the three
-    /// points that follow: an image of the whole state replaces that file.
+    /// `<path>`. An error, here as at the three points that follow: an image of
+    /// the whole state replaces that file.
     ChangesDue,
-    /// `<path>` is open to take the changes, on the worker or in a recovery
-    /// as the two points that follow.
+    /// `<path>` is open to take the changes. The worker of a rotation passes
+    /// this point and the two that follow at a hook of its own.
     ChangesOpened,
     /// The changes are in `<path>` and what they replace in its journal: an
     /// opening undoes them.
@@ -185,25 +185,9 @@ pub enum StorePoint {
     /// open exposes the frames it replayed from the log it keeps. An
     /// error: that sync fails.
     DirectorySync,
-    /// Recovery, before it saves the checkpoint at the base of `.mlog.next`.
-    RecoveryCheckpointing,
     /// The sync of the write-ahead log that a killed process left beside the
     /// file: the commit read there may not be durable yet.
     CommitSettling,
-    /// Recovery, the image of its checkpoint at `R1` synced under its
-    /// temporary name. An error: its rename fails and does not take effect.
-    RecoveryImageWritten,
-    /// Recovery, that image renamed over `<path>`, before the directory
-    /// sync. An error: that sync fails.
-    RecoveryCheckpointRenamed,
-    /// Recovery with the checkpoint at `R1` found, before the directory
-    /// sync that makes it durable. An error: that sync fails.
-    RecoveryDirSync,
-    /// Recovery, before it renames `.mlog.next` over `.mlog`.
-    RecoveryPromoting,
-    /// Recovery, after that rename and before its directory sync. An
-    /// error: that sync fails.
-    RecoveryPromoted,
     /// A fresh log (at creation, replacing a stale or missing log, or in a
     /// repair) was renamed to `.mlog`, before its directory sync. An error
     /// is ignored: the point exists for a change of the directory
@@ -327,6 +311,14 @@ pub const LOG_MAX_GROUP: usize = 256;
 
 /// Default `.mlog` size threshold before automatic SQLite checkpoint compaction.
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The threshold of a run that asked for `bytes`: no log is smaller than its
+/// header.
+fn threshold(bytes: Option<u64>) -> u64 {
+    bytes
+        .unwrap_or(DEFAULT_CHECKPOINT_BYTES)
+        .max(WAL_HEADER_LEN)
+}
 
 const MIN_PREALLOC_CHUNK: u64 = 256 * 1024;
 const MAX_PREALLOC_CHUNK: u64 = 4 * 1024 * 1024;
@@ -923,22 +915,17 @@ fn state_replaced() -> OpenError {
     OpenError::WriterLock(std::io::Error::other("checkpoint_replaced"))
 }
 
-/// The points of an open that writes a whole state by itself.
-const OWN_STEPS: [StorePoint; 2] = [StorePoint::StateWritten, StorePoint::StateRenamed];
-
 /// Saves `state` at `path` as `save_state_atomic` does, its image written
 /// in the temporary directory of the store: one that cannot be written (no
-/// space, a read-only medium) names the file that failed. The two points are
-/// passed before the rename and after it.
+/// space, a read-only medium) names the file that failed.
 fn save_state_in(
     points: &mut Points,
     at: &mut StateAt,
     state: &StateView,
-    [written, renamed]: [StorePoint; 2],
 ) -> Result<(), OpenError> {
     let image = at.image(state)?;
     let ready = points
-        .pass(written)
+        .pass(StorePoint::StateWritten)
         .map_err(OpenError::WriterLock)
         .and_then(|()| remove_state_sidecars(&at.path, &at.lease));
     if let Err(error) = ready {
@@ -946,7 +933,7 @@ fn save_state_in(
         return Err(error);
     }
     at.id = rename_pinned(points, &image, &at.path)?;
-    points.pass(renamed).map_err(OpenError::WriterLock)?;
+    (points.pass(StorePoint::StateRenamed)).map_err(OpenError::WriterLock)?;
     sync_parent_dir(&at.path)
 }
 
@@ -1157,11 +1144,14 @@ enum Checkpoint {
 struct ImageDone {
     result: mpsc::Receiver<ImageResult>,
     steps: Progress,
+    /// Tells the worker to give up at its next step.
+    stop: Arc<AtomicBool>,
 }
 
 impl ImageDone {
     /// The worker's result, however long its image takes. Whoever watches
-    /// this thread (the end of the broker) sees the image advance.
+    /// this thread (a start, the end of the broker) sees the image advance, and
+    /// ends it by telling this thread to give up.
     fn wait(&self) -> Result<ImageResult, mpsc::RecvError> {
         use mpsc::{RecvError, RecvTimeoutError};
         let mut steps = self.steps.steps();
@@ -1173,7 +1163,9 @@ impl ImageDone {
             }
             if self.steps.steps() != steps {
                 steps = self.steps.steps();
-                let _ = mqttiumd_store_api::progress::advance();
+                if !mqttiumd_store_api::progress::advance() {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -1364,9 +1356,9 @@ impl LogStore {
     /// exclusive writer lease, or creates a fresh SQLite checkpoint + `.mlog`
     /// journal if `<path>` does not yet exist.
     ///
-    /// A rotation the store left (`<path>.mlog.next` present) is completed
-    /// under the lease before anything else, or the open fails closed with
-    /// every file kept: see [`recover_rotation`].
+    /// A rotation the store left (`<path>.mlog.next` present) is taken up where
+    /// it stands, and completed by the writes that follow, or the open fails
+    /// closed with every file kept: see [`take_up`](recovery::take_up).
     pub fn open_or_create(
         path: &Path,
         incarnation: StoreIncarnation,
@@ -1626,6 +1618,7 @@ impl LogStore {
             points,
         )?;
         opened.adopt(run)?;
+        opened.make_room()?;
         if contents == Contents::OnFile {
             let file = StoredContents::open(path, &opened.at.lease)?;
             opened.store.read_contents_from(Some(file));
@@ -1644,6 +1637,7 @@ impl LogStore {
         contents: Contents,
         mut points: Points,
     ) -> Result<Self, OpenError> {
+        let checkpoint_bytes = threshold(run.log_checkpoint_bytes);
         let wal_path = wal_path_for(path);
         let next_path = next_path_for(path);
         let policy = policy.map(Arc::new);
@@ -1687,7 +1681,7 @@ impl LogStore {
                     lease: Arc::new(lease),
                     contents,
                 };
-                save_state_in(&mut points, &mut at, &store.share_for_file(), OWN_STEPS)?;
+                save_state_in(&mut points, &mut at, &store.share_for_file())?;
                 let (wal, footer_key) =
                     write_fresh_wal_atomic(&mut points, &at.temp_dir, &wal_path, incarnation, 0)?;
                 return Ok(Self {
@@ -1699,9 +1693,9 @@ impl LogStore {
                     wal_len: WAL_HEADER_LEN,
                     wal_alloc_len: WAL_HEADER_LEN,
                     cut_pending: false,
-                    checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
+                    checkpoint_bytes,
                     durability: Durability::Available,
-                    compact_at: DEFAULT_CHECKPOINT_BYTES,
+                    compact_at: checkpoint_bytes,
                     next_path,
                     wal_base_rev: 0,
                     rotation: None,
@@ -1793,7 +1787,7 @@ impl LogStore {
         let Named::File(id) = named(path).map_err(OpenError::WriterLock)? else {
             return Err(OpenError::Corrupt);
         };
-        let mut at = StateAt {
+        let at = StateAt {
             path: path.to_path_buf(),
             id,
             temp_dir,
@@ -1801,12 +1795,12 @@ impl LogStore {
             lease: Arc::new(lease),
             contents,
         };
+        let mut rotation = None;
         let (segment, wal_base_rev) = match read {
-            // A rotation in progress is completed first.
-            LogRead::Rotation(rotation) => {
-                let base = rotation.next.base_revision;
-                let (segment, brought) = complete_rotation(&paths, rotation, &mut at, &mut points)?;
-                store.file_holds(brought);
+            LogRead::Rotation(read) => {
+                let base = read.next.base_revision;
+                let (segment, left) = take_up(&paths, read, &mut points)?;
+                rotation = Some(left);
                 (segment, base)
             }
             LogRead::Log(log) => {
@@ -1866,12 +1860,12 @@ impl LogStore {
             wal_len,
             wal_alloc_len,
             cut_pending: false,
-            checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
+            checkpoint_bytes,
             durability: Durability::Available,
-            compact_at: DEFAULT_CHECKPOINT_BYTES,
+            compact_at: checkpoint_bytes,
             next_path,
             wal_base_rev,
-            rotation: None,
+            rotation,
             repair: None,
             cap_refused: false,
             ended_workers: Vec::new(),
@@ -1917,13 +1911,18 @@ impl LogStore {
     /// follows: other limits start from a checkpoint of their own, at the next
     /// revision, which makes the log before it a stale one.
     fn adopt(&mut self, run: &RunLimits) -> Result<(), OpenError> {
-        if !self.store.adopt(run)? {
+        self.store.check(run)?;
+        if self.store.limits == run.limits {
             return Ok(());
         }
+        // The rotation that the last run left ends under the limits it was
+        // made with: no name of it is beside the checkpoint of the new ones.
+        self.settle_log()?;
+        self.store.adopt(run)?;
         let state = self.store.share_for_file();
         match self.at.contents {
             Contents::InMemory => {
-                save_state_in(&mut self.points, &mut self.at, &state, OWN_STEPS)?;
+                save_state_in(&mut self.points, &mut self.at, &state)?;
             }
             Contents::OnFile => {
                 let points = &mut self.points;
@@ -1942,6 +1941,21 @@ impl LogStore {
         self.wal_alloc_len = WAL_HEADER_LEN;
         self.wal_base_rev = self.store.revision;
         Ok(())
+    }
+
+    /// Completes the rotation that the last run left if the log after it is
+    /// itself due for a checkpoint: the frames of an opening could reach its
+    /// cap, where a write waits for no worker. Without room for the checkpoint
+    /// the log is as it was: the store opens if it takes a frame.
+    fn make_room(&mut self) -> Result<(), OpenError> {
+        if self.rotation.is_none() || self.wal_len < self.checkpoint_bytes {
+            return Ok(());
+        }
+        match self.advance_rotation(Advance::Join) {
+            // Kept for the report of a failed checkpoint.
+            Err(_) if !self.stalled && self.wal_len < self.cap() => Ok(()),
+            done => done,
+        }
     }
 
     /// Observes the write stages of frames appended while the hook is installed.
@@ -2167,7 +2181,7 @@ impl LogStore {
 
     /// Configures the automatic checkpoint compaction threshold in bytes.
     pub fn set_checkpoint_bytes(&mut self, bytes: u64) {
-        self.checkpoint_bytes = bytes.max(WAL_HEADER_LEN);
+        self.checkpoint_bytes = threshold(Some(bytes));
         self.compact_at = self.checkpoint_bytes;
     }
 
@@ -2210,18 +2224,7 @@ impl LogStore {
     /// room for it, the log is as it was, and an open reads it without a
     /// checkpoint.
     pub fn compact(&mut self) -> Result<(), OpenError> {
-        if self.stalled {
-            return Err(OpenError::Corrupt);
-        }
-        if self.repair.is_some() {
-            self.repair_now()?;
-        }
-        if self.rotation.is_some() {
-            self.advance_rotation(Advance::Join)?;
-        }
-        if self.repair.is_some() {
-            self.repair_now()?;
-        }
+        self.settle_log()?;
         if self.store.revision > self.wal_base_rev {
             self.next_name_is_free()?;
             self.repair = Some(Repair::Checkpoint);
@@ -2244,10 +2247,29 @@ impl LogStore {
         Ok(())
     }
 
+    /// Completes what the log has in progress, a rotation or a repair, and makes
+    /// its names durable.
+    fn settle_log(&mut self) -> Result<(), OpenError> {
+        if self.stalled {
+            return Err(OpenError::Corrupt);
+        }
+        if self.repair.is_some() {
+            self.repair_now()?;
+        }
+        if self.rotation.is_some() {
+            self.advance_rotation(Advance::Join)?;
+        }
+        if self.repair.is_some() {
+            self.repair_now()?;
+        }
+        self.settle_directory()
+    }
+
     /// Rotates now, as a log that reached its threshold does, and waits for
     /// the checkpoint.
     #[cfg(feature = "log-write-points")]
     pub fn rotate(&mut self) -> Result<(), OpenError> {
+        self.settle_log()?;
         self.start_rotation()?;
         self.advance_rotation(Advance::Join)
     }
@@ -2559,7 +2581,8 @@ impl LogStore {
         let gate = self.image_gate.clone();
         #[cfg(feature = "log-write-points")]
         let teardown = self.teardown_gate.clone();
-        let steps = Progress::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let steps = Progress::until(Arc::clone(&stop));
         let watched = steps.clone();
         let image = move |state: &StateView| {
             watched.watch(|| {
@@ -2590,7 +2613,12 @@ impl LogStore {
         };
         let (worker, result) =
             handover::start(state, image, after).map_err(OpenError::WriterLock)?;
-        Ok((worker, ImageDone { result, steps }))
+        let done = ImageDone {
+            result,
+            steps,
+            stop,
+        };
+        Ok((worker, done))
     }
 
     /// Installs the synced image `tmp` at `<path>`, or removes it.
@@ -2770,7 +2798,7 @@ impl LogStore {
     /// that only an attempt that fails again or is slower than the log
     /// makes a frame wait or be refused there.
     fn retry_at(&self, sealed_len: u64, total: u64) -> u64 {
-        let cap = sealed_len.saturating_add(self.checkpoint_bytes.saturating_mul(2));
+        let cap = sealed_len.saturating_add(self.cap());
         total.saturating_add(self.checkpoint_bytes).min(cap)
     }
 
@@ -2799,6 +2827,11 @@ impl LogStore {
         }
     }
 
+    /// The most that `.mlog.next` holds before the frame that crosses it.
+    fn cap(&self) -> u64 {
+        self.checkpoint_bytes.saturating_mul(2)
+    }
+
     /// Whether the frame that would end the segment appended to at
     /// `needed_end` may be written. Under a rotation, `.mlog.next` holds at
     /// most `2 × checkpoint_bytes` (one frame may cross the line): there the
@@ -2822,7 +2855,7 @@ impl LogStore {
         // no directory sync owed. A failed promotion, a stall or a repair
         // is not.
         self.cap_temporary = false;
-        let cap = self.checkpoint_bytes.saturating_mul(2);
+        let cap = self.cap();
         if self.wal_len < cap || needed_end <= cap {
             return true;
         }

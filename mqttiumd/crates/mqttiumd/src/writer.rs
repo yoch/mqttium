@@ -1371,8 +1371,7 @@ impl Writer {
     }
 
     /// [`Writer::spawn_configured`] whose store serves its retained
-    /// replay under `access` from its first command (`None`: allow-all),
-    /// a `log` store checkpointing at `log_checkpoint_bytes`.
+    /// replay under `access` from its first command (`None`: allow-all).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_access(
         path: PathBuf,
@@ -1383,7 +1382,6 @@ impl Writer {
         require_existing: bool,
         storage_mode: StorageMode,
         access: Option<mqttiumd_contract::access::SharedAccess>,
-        log_checkpoint_bytes: u64,
         limits: RunLimits,
         clock_start: ClockStart,
     ) -> Result<Self, Failure> {
@@ -1399,7 +1397,6 @@ impl Writer {
             require_existing,
             storage_mode,
             access,
-            log_checkpoint_bytes,
             limits,
             clock_start,
         )
@@ -1428,7 +1425,6 @@ impl Writer {
             require_existing,
             storage_mode,
             None,
-            mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             limits(STORED_BYTES).into(),
             ClockStart::DEFAULT,
         )
@@ -1446,7 +1442,6 @@ impl Writer {
         require_existing: bool,
         storage_mode: StorageMode,
         access: Option<mqttiumd_contract::access::SharedAccess>,
-        log_checkpoint_bytes: u64,
         limits: RunLimits,
         clock_start: ClockStart,
     ) -> Result<Self, Failure> {
@@ -1462,7 +1457,6 @@ impl Writer {
             storage_mode,
         )?;
         start.access = access;
-        start.log_checkpoint_bytes = log_checkpoint_bytes;
         start.limits = limits;
         start.clock_start = clock_start;
         let handle = thread::Builder::new()
@@ -1598,7 +1592,6 @@ impl Writer {
                 worker_entered,
                 idle,
                 access: None,
-                log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
                 clock_start: ClockStart::DEFAULT,
                 limits: limits(STORED_BYTES).into(),
             },
@@ -1664,8 +1657,6 @@ pub(crate) struct WriterStart {
     /// The access policy the store's retained replay serves under from its
     /// first command (`None`: allow-all until a reconcile installs one).
     access: Option<mqttiumd_contract::access::SharedAccess>,
-    /// A `log` store's checkpoint threshold (`mqttiumd_log_checkpoint_bytes`).
-    log_checkpoint_bytes: u64,
     /// The limits the store opens under.
     limits: RunLimits,
     /// What the start does about the civil clock of the machine.
@@ -1676,7 +1667,7 @@ impl WriterStart {
     /// This start-up, its `log` store checkpointing at `bytes`.
     #[cfg(test)]
     pub(crate) fn with_log_checkpoint_bytes(mut self, bytes: u64) -> Self {
-        self.log_checkpoint_bytes = bytes;
+        self.limits.log_checkpoint_bytes = Some(bytes);
         self
     }
 
@@ -1730,7 +1721,6 @@ impl WriterStart {
             worker_entered,
             idle,
             access,
-            log_checkpoint_bytes,
             limits,
             clock_start,
         } = self;
@@ -1758,11 +1748,6 @@ impl WriterStart {
         let mut store = store;
         if let Some(access) = access {
             store.set_access_policy(access);
-        }
-        if log_checkpoint_bytes != mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES
-            && let StoreBackend::Log(log) = &mut store
-        {
-            log.set_checkpoint_bytes(log_checkpoint_bytes);
         }
         #[cfg(feature = "test-hooks")]
         log_test_controls(&mut store, &hooks);
@@ -6091,7 +6076,6 @@ impl Writer {
             require_existing,
             storage_mode,
             None,
-            mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             limits(STORED_BYTES).into(),
             ClockStart::DEFAULT,
         )

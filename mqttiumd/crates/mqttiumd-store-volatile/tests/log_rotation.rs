@@ -30,7 +30,7 @@ use mqttiumd_lab::store::conformance::{World, fixture_limits, operation_id, publ
 use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::progress::{Progress, advance};
 use mqttiumd_store_api::{
-    AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
+    AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, RunLimits, Shares,
 };
 use mqttiumd_store_sqlite::{OpenError, StoragePolicy, apply_policy, inspect, inspect_policy};
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
@@ -571,15 +571,9 @@ const LATE: [StorePoint; 6] = [
     StorePoint::PromotedDirSync,
 ];
 
-/// The points of recovery, in the order they pass.
-const RECOVERY: [StorePoint; 6] = [
-    StorePoint::RecoveryCheckpointing,
-    StorePoint::RecoveryImageWritten,
-    StorePoint::RecoveryCheckpointRenamed,
-    StorePoint::RecoveryDirSync,
-    StorePoint::RecoveryPromoting,
-    StorePoint::RecoveryPromoted,
-];
+/// The points of a start that takes a rotation up. Those of its end follow, as
+/// in the run that began it.
+const START: [StorePoint; 2] = [StorePoint::LogSync, StorePoint::DirectorySync];
 
 /// Opens the store at `path` with `script`'s hook: a crash at a point is
 /// `Err(None)`.
@@ -596,6 +590,19 @@ fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, O
     }));
     match opened {
         Ok(result) => result.map_err(Some),
+        Err(payload) if is_crash(payload.as_ref()) => Err(None),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// The same, and the rotation it takes up is completed.
+fn complete_scripted(
+    path: &Path,
+    script: &Arc<Mutex<Script>>,
+) -> Result<LogStore, Option<OpenError>> {
+    let mut store = open_scripted(path, script)?;
+    match catch_unwind(AssertUnwindSafe(|| store.compact())) {
+        Ok(done) => done.map(|()| store).map_err(Some),
         Err(payload) if is_crash(payload.as_ref()) => Err(None),
         Err(payload) => std::panic::resume_unwind(payload),
     }
@@ -643,21 +650,27 @@ impl Crashed {
         open_log(&self.path, StoreIncarnation::new(9), limits(), None, true)
     }
 
-    /// Opens, checks the state, writes once more and checks the reopen.
+    /// Opens, checks the state, writes once more and checks the reopen, then
+    /// that of the rotation completed.
     fn recovers(&self, what: &str) {
         let mut store = self.open().unwrap_or_else(|e| panic!("{what}: {e:?}"));
         assert_eq!(store.snapshot().unwrap(), self.expected, "{what}");
-        assert!(!self.next().exists(), "{what}: the rotation is completed");
         let more = AdminCommand::CreateSession {
             client_id: b"after-recovery".to_vec(),
         };
         store.admin(more).expect("a write after recovery");
         let after = store.snapshot().unwrap();
         drop(store);
-        let again = self
-            .open()
-            .unwrap_or_else(|e| panic!("{what}, again: {e:?}"));
-        assert_eq!(again.snapshot().unwrap(), after, "{what}, again");
+        for again in ["again", "completed"] {
+            let mut store = self
+                .open()
+                .unwrap_or_else(|e| panic!("{what}, {again}: {e:?}"));
+            assert_eq!(store.snapshot().unwrap(), after, "{what}, {again}");
+            store
+                .compact()
+                .unwrap_or_else(|e| panic!("{what}, {again}: {e:?}"));
+            assert!(!self.next().exists(), "{what}, {again}");
+        }
     }
 
     /// The broker started in another mode finds the state, once the log is
@@ -794,7 +807,7 @@ fn crash_at(
 fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_acknowledged_state() {
     let recovery_points = [None]
         .into_iter()
-        .chain(RECOVERY.into_iter().map(Some))
+        .chain(START.into_iter().chain(LATE).map(Some))
         .collect::<Vec<_>>();
     for point in EARLY.into_iter().chain(LATE) {
         let crashed = crash_at(point, |_| Vec::new());
@@ -806,19 +819,8 @@ fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_ack
                     crash_at: Some((second, 0)),
                     ..Script::default()
                 }));
-                let opened = catch_unwind(AssertUnwindSafe(|| {
-                    open_log_hooked(
-                        &copy.path,
-                        StoreIncarnation::new(9),
-                        limits(),
-                        None,
-                        true,
-                        hook(&script),
-                    )
-                }));
-                match opened {
-                    Ok(store) => drop(store.unwrap_or_else(|e| panic!("{what}: {e:?}"))),
-                    Err(payload) => assert!(is_crash(payload.as_ref()), "{what}"),
+                if let Err(Some(e)) = complete_scripted(&copy.path, &script) {
+                    panic!("{what}: {e:?}");
                 }
             }
             copy.recovers(&what);
@@ -922,11 +924,14 @@ fn another_mode_makes_the_name_of_the_log_durable_before_it_writes() {
     let crashed = crash_at(StorePoint::NextRenamed, |_| Vec::new());
     let sealed = suffixed(&crashed.path, ".sealed");
     let script = Arc::new(Mutex::new(Script {
-        crash_at: Some((StorePoint::RecoveryPromoted, 0)),
-        copy_at: vec![(StorePoint::RecoveryPromoting, crashed.wal(), sealed.clone())],
+        crash_at: Some((StorePoint::PromotedRenamed, 0)),
+        copy_at: vec![(StorePoint::Promoting, crashed.wal(), sealed.clone())],
         ..Script::default()
     }));
-    assert!(matches!(open_scripted(&crashed.path, &script), Err(None)));
+    assert!(matches!(
+        complete_scripted(&crashed.path, &script),
+        Err(None)
+    ));
     assert!(!crashed.next().exists());
     assert!(
         !take_in(&crashed.path, limits()).unwrap(),
@@ -1528,55 +1533,24 @@ fn promotion_whose_name_is_replaced(at_the_cap: bool) {
     .recovers("a promotion whose name was replaced");
 }
 
-/// Recovery hands over `.mlog.next` by its synced descriptor: a file put at
-/// `.mlog.next` before the promotion's rename, or at `.mlog` just after
-/// it, is not what recovery replayed and synced. The open either refuses,
-/// or every write it acknowledges afterwards is in the file `.mlog` names
-/// and a reopen gives it back; a refused open leaves a set the next open
-/// recovers.
+/// A start hands over `.mlog.next` by its synced descriptor: a file put at
+/// that name meanwhile is not what it replayed and synced, and the writes that
+/// follow would be in a file without a name. The open is refused, and the next
+/// one recovers.
 #[test]
-fn recovery_promotes_the_segment_it_replayed_and_appends_only_to_it() {
-    for (point, replaced) in [
-        (StorePoint::RecoveryPromoting, ".mlog.next"),
-        (StorePoint::RecoveryPromoted, ".mlog"),
-    ] {
+fn a_start_appends_only_to_the_segment_that_its_name_leads_to() {
+    for point in START {
         let crashed = crash_at(StorePoint::Promoting, |_| Vec::new());
         let script = Arc::new(Mutex::new(Script {
-            replace_at: vec![(point, suffixed(&crashed.path, replaced))],
+            replace_at: vec![(point, crashed.next())],
             ..Script::default()
         }));
-        match open_scripted(&crashed.path, &script) {
-            Ok(mut store) => {
-                script.lock().unwrap().replace_at.clear();
-                store
-                    .admin(AdminCommand::CreateSession {
-                        client_id: b"after-promotion".to_vec(),
-                    })
-                    .expect("acknowledged");
-                let after = store.snapshot().unwrap();
-                drop(store);
-                let again = crashed
-                    .open()
-                    .unwrap_or_else(|e| panic!("{point:?}: {e:?}"));
-                assert_eq!(
-                    again.snapshot().unwrap(),
-                    after,
-                    "{point:?}: a write acknowledged after recovery is lost"
-                );
-            }
-            Err(None) => panic!("{point:?}: no crash scripted"),
-            Err(Some(error)) => {
-                assert!(
-                    matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_segment_replaced"),
-                    "{point:?}: {error:?}"
-                );
-                crashed.recovers(&format!("refused at {point:?}"));
-            }
-        }
+        let error = open_scripted(&crashed.path, &script).expect_err("another file");
         assert!(
-            script.lock().unwrap().seen.contains(&point),
-            "{point:?}: the replacement is made"
+            matches!(&error, Some(OpenError::WriterLock(e)) if e.to_string() == "log_segment_replaced"),
+            "{point:?}: {error:?}"
         );
+        crashed.recovers(&format!("refused at {point:?}"));
     }
 }
 
@@ -1812,85 +1786,144 @@ fn a_rotation_that_cannot_begin_is_reported_at_once() {
     }
 }
 
-/// A crash at any point of a rotation, then at any point of the recovery:
-/// the next opening finds every acknowledged frame.
+/// A step that fails refuses the open where nothing is served yet, and
+/// afterwards only the checkpoint: every acknowledged frame is kept, and the
+/// next open recovers. With the checkpoint at `R0` and at `R1`.
 #[test]
-fn a_crash_during_a_recovery_is_recovered() {
-    for point in EARLY.into_iter().chain(LATE) {
-        let crashed = crash_at(point, |_| Vec::new());
-        for second in RECOVERY {
-            let copy = crashed.copy("crashed-twice");
-            let script = Arc::new(Mutex::new(Script {
-                crash_at: Some((second, 0)),
-                ..Script::default()
-            }));
-            // A recovery that does not reach `second` ends by itself.
-            drop(open_scripted(&copy.path, &script));
-            copy.recovers(&format!("{point:?}, then {second:?}"));
-        }
-    }
-}
-
-/// A step of recovery that fails (its checkpoint's rename, a directory
-/// sync, the promotion) fails the open with every acknowledged frame kept:
-/// the next open recovers. With the checkpoint at `R0` and at `R1`.
-#[test]
-fn a_failed_step_of_recovery_fails_the_open_and_the_next_one_recovers() {
+fn a_failed_step_of_a_rotation_taken_up_loses_nothing() {
     for (crash, at) in [
         (StorePoint::ImageWritten, "R0"),
         (StorePoint::Promoting, "R1"),
     ] {
         let crashed = crash_at(crash, |_| Vec::new());
-        for point in RECOVERY {
+        for point in START.into_iter().chain(LATE) {
             let copy = crashed.copy("recovery-fails");
             let script = Arc::new(Mutex::new(Script {
                 fail: vec![point],
                 ..Script::default()
             }));
             let opened = open_scripted(&copy.path, &script);
-            let passed = script.lock().unwrap().fail.is_empty();
-            match opened {
-                Ok(store) => {
-                    assert!(!passed, "{at} {point:?}: a failed step opened");
-                    drop(store);
-                }
-                Err(error) => assert!(passed && error.is_some(), "{at} {point:?}: {error:?}"),
+            assert_eq!(opened.is_err(), START.contains(&point), "{at} {point:?}");
+            if let Ok(mut store) = opened {
+                let _ = store.compact();
+                assert_eq!(store.snapshot().unwrap(), crashed.expected);
             }
+            assert!(script.lock().unwrap().fail.is_empty(), "{at} {point:?}");
             copy.recovers(&format!("{at}, {point:?} failed"));
         }
     }
 }
 
-/// A second process that opens the store while recovery runs finds the
-/// writer alive at every recovery point, the checkpoint save included.
+/// A second process that opens the store while a start takes a rotation up, or
+/// while it is completed, finds the writer alive at every point.
 #[test]
-fn a_second_process_cannot_open_the_store_during_recovery() {
+fn a_second_process_cannot_open_the_store_while_a_rotation_is_taken_up() {
     let crashed = crash_at(StorePoint::ImageWritten, |_| Vec::new());
+    let points = || START.into_iter().chain(LATE);
     let script = Arc::new(Mutex::new(Script {
-        probe_at: RECOVERY
-            .into_iter()
-            .map(|p| (p, crashed.path.clone()))
-            .collect(),
+        probe_at: points().map(|p| (p, crashed.path.clone())).collect(),
         ..Script::default()
     }));
-    let store = open_scripted(&crashed.path, &script).expect("recovered");
+    let store = complete_scripted(&crashed.path, &script).expect("recovered");
     drop(store);
     let probes = std::mem::take(&mut script.lock().unwrap().probes);
-    let probed: Vec<StorePoint> = probes.iter().map(|(p, _)| *p).collect();
-    assert_eq!(
-        probed,
-        vec![
-            StorePoint::RecoveryCheckpointing,
-            StorePoint::RecoveryImageWritten,
-            StorePoint::RecoveryCheckpointRenamed,
-            StorePoint::RecoveryPromoting,
-            StorePoint::RecoveryPromoted,
-        ]
-    );
+    for point in points() {
+        assert!(probes.iter().any(|(at, _)| *at == point), "{point:?}");
+    }
     for (point, answer) in probes {
         assert_eq!(answer, "WriterAlive", "{point:?}");
     }
     crashed.recovers("after recovery probed by a second process");
+}
+
+/// A start under other limits writes a checkpoint of its own, later than both
+/// segments of a rotation. No step of it begins before the promotion is
+/// durable: a power loss that gave the pair its names back would leave files
+/// that no start takes.
+#[test]
+fn a_change_of_limits_waits_for_the_names_of_the_rotation_it_takes_up() {
+    let crashed = crash_at(StorePoint::Promoting, |_| Vec::new());
+    let sealed = suffixed(&crashed.path, ".sealed");
+    let script = Arc::new(Mutex::new(Script {
+        break_at: Some(StorePoint::PromotedRenamed),
+        fail_while_broken: vec![StorePoint::PromotedDirSync, StorePoint::DirectorySync],
+        copy_at: vec![(StorePoint::Promoting, crashed.wal(), sealed.clone())],
+        ..Script::default()
+    }));
+    let roomier = Limits {
+        max_sessions: limits().max_sessions + 1,
+        ..limits()
+    };
+    let open = |hook| {
+        let incarnation = StoreIncarnation::new(9);
+        open_log_hooked(&crashed.path, incarnation, roomier, None, true, hook)
+    };
+    let refused = open(hook(&script)).map(drop);
+    assert!(
+        matches!(refused, Err(OpenError::WriterLock(_))),
+        "{refused:?}"
+    );
+    std::fs::rename(crashed.wal(), crashed.next()).expect("promoted");
+    std::fs::rename(sealed, crashed.wal()).expect("the promotion undone");
+    let store = open(Box::new(|_| Ok(()))).expect("the pair is as it was");
+    let expected = DurableState {
+        limits: roomier,
+        revision: crashed.expected.revision + 1,
+        ..crashed.expected.clone()
+    };
+    assert_eq!(store.snapshot().unwrap(), expected);
+}
+
+/// A rotation taken up is left to the writes that follow, unless the log after
+/// it is itself due for a checkpoint: the first frames of a run could find it at
+/// its cap. Without room for that checkpoint the store opens all the same.
+#[test]
+fn a_start_completes_a_rotation_only_where_its_first_frames_need_it() {
+    let crashed = crash_at(StorePoint::ImageWritten, |_| Vec::new());
+    let len = logical_len(&crashed.next());
+    for (bytes, full, completed) in [
+        // The last bytes of a frame may be zeros, which `len` leaves out.
+        (len + 16, false, false),
+        (len, false, true),
+        (len, true, false),
+    ] {
+        let what = format!("{len} of {bytes}, full: {full}");
+        let copy = crashed.copy("room");
+        let run = RunLimits {
+            log_checkpoint_bytes: Some(bytes),
+            ..limits().into()
+        };
+        let script = Arc::new(Mutex::new(Script {
+            fail_while_broken: vec![StorePoint::ImageWritten],
+            broken: full,
+            ..Script::default()
+        }));
+        settle();
+        let incarnation = StoreIncarnation::new(9);
+        let hook = hook(&script);
+        let mut store = LogStore::open_or_create_with_store_hook(
+            &copy.path,
+            incarnation,
+            run,
+            None,
+            true,
+            hook,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(store.checkpoint_bytes(), bytes);
+        assert_eq!(!copy.next().exists(), completed, "{what}");
+        let notice = store.take_checkpoint_failure_notice();
+        assert_eq!(notice.is_some(), full, "{what}: {notice:?}");
+        for client in ["the-clock", "the-epoch"] {
+            let client_id = client.as_bytes().to_vec();
+            store
+                .admin(AdminCommand::CreateSession { client_id })
+                .unwrap_or_else(|e| panic!("{what}, {client}: {e:?}"));
+        }
+        let expected = store.snapshot().unwrap();
+        drop(store);
+        assert_eq!(copy.open().unwrap().snapshot().unwrap(), expected, "{what}");
+    }
 }
 
 /// A creator that found no store and is delayed before it takes the lease:
@@ -2591,6 +2624,36 @@ fn drop_joins_the_worker_and_leaves_a_recoverable_pair() {
     run.world.store.compact().expect("joins and completes");
     assert!(!run.next().exists());
     assert_eq!(run.world.store.wal_len(), HEADER);
+}
+
+/// A start that completes a rotation waits for its worker, and may be told to
+/// give up: the worker is told so too, and its checkpoint is not installed.
+#[test]
+fn a_worker_waited_for_gives_up_with_the_one_that_waits() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("gives-up", &script);
+    assert_eq!(run.step(), Ok(true));
+    let stop = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&stop);
+    let told = Arc::new(AtomicBool::new(false));
+    let gives_up = Arc::clone(&told);
+    run.world.store.set_image_gate(Some(Arc::new(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while advance() {
+            asked.store(true, Ordering::Relaxed);
+            assert!(Instant::now() < deadline, "the worker is told to give up");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        gives_up.store(true, Ordering::Relaxed);
+    })));
+    let start = Progress::until(stop);
+    assert!(start.watch(|| run.world.store.rotate()).is_err());
+    assert!(told.load(Ordering::Relaxed));
+    assert!(run.next().exists(), "the rotation stays");
+    run.world.store.set_image_gate(None);
+    let expected = run.world.store.snapshot().unwrap();
+    run.world.store.compact().expect("no one gives up");
+    assert_eq!(run.world.store.snapshot().unwrap(), expected);
 }
 
 /// A panic of the writer inside a rotation step while the worker writes
@@ -3591,31 +3654,51 @@ fn a_promotion_whose_directory_sync_keeps_failing_is_reported_once() {
     );
 }
 
-/// A store left at the cap of its second segment, its checkpoint not yet
-/// installed (`C = R0`), reopened while no image can be written in the
-/// temporary directory (here: the directory made read-only, as a full file
-/// system refuses the file): recovery needs that image before it promotes,
-/// so the open is refused, with both segments kept; once an image can be
-/// written again, the open recovers every acknowledged write.
+/// A store left with a second segment, its checkpoint not yet installed
+/// (`C = R0`), reopened while no image can be written in the temporary
+/// directory (here: the directory made read-only, as a full file system refuses
+/// the file). It opens and takes writes, unless the segment is at its cap: no
+/// frame fits, and the open is refused with the cause, both segments kept.
 #[test]
-fn a_reopen_at_the_cap_while_no_image_can_be_written_is_refused_then_recovers() {
+fn a_reopen_while_no_image_can_be_written_is_refused_only_at_the_cap() {
     use std::os::unix::fs::PermissionsExt;
     let crashed = crash_at(StorePoint::ImageWritten, |_| Vec::new());
-    assert!(crashed.next().exists());
     let temps = suffixed(&crashed.path, ".mqttiumd-tmp");
-    std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(0o500)).unwrap();
     let before = crashed.files();
-    let script = Arc::new(Mutex::new(Script::default()));
-    let refused = open_scripted(&crashed.path, &script).map_err(|error| error.expect("no crash"));
-    std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let error = refused.expect_err("the open is refused while no image can be written");
+    let open = |log_checkpoint_bytes| {
+        let run = RunLimits {
+            log_checkpoint_bytes,
+            ..limits().into()
+        };
+        let hook = hook(&Arc::new(Mutex::new(Script::default())));
+        let incarnation = StoreIncarnation::new(9);
+        settle();
+        LogStore::open_or_create_with_store_hook(&crashed.path, incarnation, run, None, true, hook)
+    };
+    drop(open(None).expect("the directory is made"));
+    let mode = |mode| std::fs::set_permissions(&temps, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o500);
+    let refused = open(Some(logical_len(&crashed.next()) / 2)).map(drop);
+    let kept = crashed.files() == before;
+    let written = open(None).map(|mut store| {
+        let client_id = b"meanwhile".to_vec();
+        let written = store.admin(AdminCommand::CreateSession { client_id });
+        (written, store.snapshot().unwrap())
+    });
+    mode(0o700);
     let named = temps.display().to_string();
     assert!(
-        matches!(&error, OpenError::WriterLock(e) if e.to_string().contains(&named)),
-        "the error names the temporary directory: {error:?}"
+        matches!(&refused, Err(OpenError::WriterLock(e)) if e.to_string().contains(&named)),
+        "the error names the temporary directory: {refused:?}"
     );
-    assert_eq!(crashed.files(), before, "both segments are kept");
-    crashed.recovers("once an image can be written again");
+    assert!(kept, "both segments are kept");
+    let (written, expected) = written.expect("there is a place for a frame");
+    written.expect("acknowledged");
+    Crashed {
+        expected,
+        ..crashed
+    }
+    .recovers("once an image can be written again");
 }
 
 /// A promotion that keeps failing at the cap (the checkpoint installed,

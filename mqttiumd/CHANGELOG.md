@@ -9,6 +9,9 @@
 - With `mqttiumd_storage_mode log`, a start refused because the disk is full says so,
   and what to do.
 - A message at QoS 1 costs less processor.
+- With `mqttiumd_storage_mode log` or `durable`, a broker killed during a checkpoint
+  starts without writing it first: it serves at once, even when the disk has no room
+  for the checkpoint, and completes it meanwhile.
 - A client that sends a packet the broker refuses, then a DISCONNECT, while an
   earlier message waits for its place: the refusal always decides now, with its own
   reason. When the refusal was that of a SUBSCRIBE or an UNSUBSCRIBE whose answer is

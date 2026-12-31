@@ -858,6 +858,8 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
     }
     let mut store_limits = stored.limits(limits.capacities());
     store_limits.calculated_count = config.settings.capacities.lowered().is_some();
+    store_limits.log_checkpoint_bytes =
+        Some((config.settings).log_checkpoint_bytes_in(config.storage_mode));
     let clean =
         crate::stored_memory::CleanSessions::at_start(config.settings.clean_session_messages_limit)
             .map_err(|cause| {
@@ -973,7 +975,6 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
         config.require_existing_db,
         config.storage_mode,
         store_access,
-        (config.settings).log_checkpoint_bytes_in(config.storage_mode),
         store_limits,
         limits.settings.bounds.clock,
     )

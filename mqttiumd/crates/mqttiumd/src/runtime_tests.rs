@@ -425,7 +425,6 @@ fn run_runtime_at(
                 false,
                 crate::stored_memory::StorageMode::Durable,
                 None,
-                mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
                 crate::capacities::run_limits(crate::writer::STORED_BYTES, &capacities).into(),
                 crate::session_time::ClockStart::DEFAULT,
             )

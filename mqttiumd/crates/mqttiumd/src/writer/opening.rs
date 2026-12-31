@@ -194,8 +194,15 @@ fn open_store_and_epoch(
                 return Err(Failure::plain("existing_database_missing"));
             }
             let incarnation = new_incarnation()?;
-            #[cfg_attr(not(feature = "bench-stats"), allow(unused_mut))]
-            let mut log_store = LogStore::open_with_contents(
+            #[cfg(feature = "bench-stats")]
+            let limits = RunLimits {
+                log_checkpoint_bytes: std::env::var("MQTTIUMD_BENCH_CHECKPOINT_BYTES")
+                    .ok()
+                    .and_then(|bytes| bytes.parse().ok())
+                    .or(limits.log_checkpoint_bytes),
+                ..limits
+            };
+            let log_store = LogStore::open_with_contents(
                 path,
                 incarnation,
                 limits,
@@ -208,12 +215,6 @@ fn open_store_and_epoch(
                 },
             )
             .map_err(database_open_error)?;
-            #[cfg(feature = "bench-stats")]
-            if let Ok(raw) = std::env::var("MQTTIUMD_BENCH_CHECKPOINT_BYTES")
-                && let Ok(bytes) = raw.parse::<u64>()
-            {
-                log_store.set_checkpoint_bytes(bytes);
-            }
             StoreBackend::Log(log_store)
         }
         StorageMode::Volatile {

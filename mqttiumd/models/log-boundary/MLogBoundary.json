@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The files of a store in log mode across a rotation: the state file moves from the base of one log to the base of the next, by one commit in it or by a rename that replaces it, or at a stop is saved before its log is replaced, while power fails and the process is killed at any step, those of the starts that follow among them; nothing answered is lost, nothing is served twice, and no start refuses the store.",
+  "summary": "The files of a store in log mode across a rotation: the state file moves from the base of one log to the base of the next, by one commit in it or by a rename that replaces it, or at a stop is saved before its log is replaced, while power fails and the process is killed at any step, those of the starts that follow among them, and a start takes a rotation up where it stands; nothing answered is lost, nothing is served twice, and no start refuses the store.",
   "issues": [
     648
   ],
@@ -12,9 +12,6 @@
     "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/log_rotation.rs"
   ],
-  "mutant_actions": {
-    "CommitPiece": "a start commits the whole log or nothing: this action exists for the comparison"
-  },
   "configs": [
     {
       "config": "MLogBoundary-repaired-cuts.cfg",
@@ -115,13 +112,6 @@
           "test": "a_promotion_reported_done_is_verified_by_the_identity_of_the_file"
         }
       ]
-    },
-    {
-      "config": "MLogBoundary-comparison-commit-in-pieces.cfg",
-      "kind": "comparison",
-      "expect": "violation",
-      "invariant": "NeverRefusesItsStore",
-      "non_product": "a start that commits a long log by parts, so as to hold less of it in memory, was considered and is not built"
     }
   ]
 }

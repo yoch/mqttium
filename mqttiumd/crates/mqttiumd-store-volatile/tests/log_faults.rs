@@ -194,54 +194,63 @@ fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
     }
 }
 
-/// A stop whose checkpoint finds no room, in the file or for another, leaves
-/// the log it had: the next start reads that log without a checkpoint, and
+/// A checkpoint that finds no room, in the file or for another, leaves the logs
+/// it had, one or two: the next start reads them without a checkpoint, and
 /// serves while the room is still short.
 #[test]
 fn a_store_stopped_without_room_for_its_checkpoint_starts_without_one() {
-    const TAKE_ROOM: [StorePoint; 4] = [
-        StorePoint::ChangesOpened,
-        StorePoint::ImageWritten,
-        StorePoint::RecoveryCheckpointing,
-        StorePoint::RecoveryImageWritten,
-    ];
-    for contents in [Contents::InMemory, Contents::OnFile] {
+    const TAKE_ROOM: [StorePoint; 2] = [StorePoint::ChangesOpened, StorePoint::ImageWritten];
+    for ((way, save), contents) in WAYS
+        .into_iter()
+        .flat_map(|way| [Contents::InMemory, Contents::OnFile].map(|contents| (way, contents)))
+    {
+        let what = format!("{way}, {contents:?}");
         let dir = temp_dir("stop-without-room");
         let path = dir.join("store.sqlite");
         let full = Arc::new(Mutex::new(false));
         let open = || {
-            LogStore::open_with_contents_and_store_hook(
+            let mut store = LogStore::open_with_contents_and_store_hook(
                 &path,
                 StoreIncarnation::new(9),
                 limits(),
                 contents,
                 failing_any(&TAKE_ROOM, &full),
             )
+            .unwrap_or_else(|e| panic!("{what}: refused: {e:?}"));
+            let worker = Mutex::new(failing_any(&TAKE_ROOM, &full));
+            store.set_changes_gate(Some(Arc::new(move |point| worker.lock().unwrap()(point))));
+            store
         };
-        let mut store = open().expect("created");
+        let mut store = open();
         store.admin(session("saved")).expect("acknowledged");
         store.compact().expect("the room is there");
         store.admin(session("in-the-log")).expect("acknowledged");
         *full.lock().unwrap() = true;
         for _ in 0..2 {
-            assert!(store.compact().is_err(), "{contents:?}: no room");
+            assert!(save(&mut store).is_err(), "{what}: no room");
         }
+        // An explicit checkpoint is made before the next frame.
+        let after = store.admin(session("after-it"));
+        assert_eq!(after.is_ok(), way == "rotation", "{what}");
         let expected = store.snapshot().unwrap();
         drop(store);
 
-        let mut store = open().unwrap_or_else(|e| panic!("{contents:?}: refused: {e:?}"));
-        assert_eq!(store.snapshot().unwrap(), expected, "{contents:?}");
-        store.admin(session("while-short")).expect("acknowledged");
+        for start in ["while-short", "still-short"] {
+            let mut store = open();
+            store.admin(session(start)).expect("acknowledged");
+            assert!(store.compact().is_err(), "{what}: no room");
+            let sessions = expected.sessions.len();
+            assert!(store.snapshot().unwrap().sessions.len() > sessions);
+        }
+        let mut store = open();
         let expected = store.snapshot().unwrap();
         *full.lock().unwrap() = false;
         store.compact().expect("the room is back");
         store.admin(session("after")).expect("acknowledged");
-        assert_ne!(store.snapshot().unwrap(), expected, "{contents:?}");
+        assert_ne!(store.snapshot().unwrap(), expected, "{what}");
         let expected = store.snapshot().unwrap();
         drop(store);
-        let store = open().expect("reopen");
-        assert_eq!(store.snapshot().unwrap(), expected, "{contents:?}");
-        drop(store);
+        assert_eq!(open().snapshot().unwrap(), expected, "{what}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -315,10 +324,7 @@ fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
             limits(),
             None,
             true,
-            failing_any(
-                &[StorePoint::DirectorySync, StorePoint::RecoveryDirSync],
-                &broken,
-            ),
+            failing(StorePoint::DirectorySync, &broken),
         );
         assert_eq!(
             std::fs::read(&log_path).expect("the log"),
@@ -551,7 +557,7 @@ fn a_recovery_syncs_a_replayed_frame_of_the_second_segment_before_exposing_it() 
         Box::new(move |point| {
             match point {
                 StorePoint::LogSync => seen.lock().unwrap().push("log sync"),
-                StorePoint::RecoveryCheckpointing => seen.lock().unwrap().push("names change"),
+                StorePoint::DirectorySync => seen.lock().unwrap().push("directory sync"),
                 _ => {}
             }
             Ok(())
@@ -562,7 +568,7 @@ fn a_recovery_syncs_a_replayed_frame_of_the_second_segment_before_exposing_it() 
     assert_ne!(store.snapshot().unwrap(), held, "the frame is replayed");
     assert_eq!(
         *events.lock().unwrap(),
-        ["log sync", "names change", "recovered state visible"]
+        ["log sync", "directory sync", "recovered state visible"]
     );
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
@@ -973,13 +979,13 @@ fn stopped_at(
         .operations
         .get(&refused.recipe.operation())
         .map(|receipt| receipt.decision);
+    let lower = Limits {
+        budget: Budget::of(1),
+        ..before.limits
+    };
     let lower = RunLimits {
-        limits: Limits {
-            budget: Budget::of(1),
-            ..before.limits
-        },
         calculated: true,
-        calculated_count: false,
+        ..lower.into()
     };
     let next = [before.limits.into(), roomier.into(), lower][other];
 

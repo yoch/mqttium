@@ -261,9 +261,8 @@ pub fn a_calculated_budget_refuses_no_start<S: DurableStore>(
         ..before.limits
     };
     let calculated = RunLimits {
-        limits,
         calculated: true,
-        calculated_count: false,
+        ..limits.into()
     };
     let full = RejectReason::CapacityExceeded(Resource::PayloadBytes);
     let content = |state: DurableState| (state.payloads, state.obligations, state.outbound);
