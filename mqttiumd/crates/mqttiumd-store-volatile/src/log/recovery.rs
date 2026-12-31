@@ -236,7 +236,10 @@ pub(super) fn take_up(
         sealed_len: read.sealed_len,
         next_id: read.next_id,
         checkpoint: match read.state_at_next {
-            Some(state) => Checkpoint::Pending { state, retry: None },
+            Some(state) => Checkpoint::Pending {
+                unsaved: Unsaved::of(state),
+                retry: None,
+            },
             None => Checkpoint::Installed,
         },
     };

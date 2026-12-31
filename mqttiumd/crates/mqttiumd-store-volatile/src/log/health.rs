@@ -44,16 +44,19 @@ enum State {
     Failing {
         /// Each told, in the order they came.
         causes: Vec<&'static str>,
-        refusal: Refusal,
     },
     /// The names of the store are not what it left: nothing more is written.
     Stalled,
 }
 
-/// Whether frames are refused at the cap until an image can be made.
-#[derive(Clone, Copy)]
-enum Refusal {
+/// Whether frames are refused at the cap until a state is saved. It is kept with
+/// that state, and leaves with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refused {
     None,
+    /// While it was being written, no attempt having failed: told once.
+    Late,
+    /// Behind an attempt that failed.
     Untold,
     /// On the clock of the writer.
     Told {
@@ -76,12 +79,9 @@ impl Health {
 
     pub(super) fn failed(&mut self, cause: &'static str) {
         if matches!(self.state, State::Sound) {
-            self.state = State::Failing {
-                causes: Vec::new(),
-                refusal: Refusal::None,
-            };
+            self.state = State::Failing { causes: Vec::new() };
         }
-        if let State::Failing { causes, .. } = &mut self.state
+        if let State::Failing { causes } = &mut self.state
             && !causes.contains(&cause)
         {
             causes.push(cause);
@@ -97,25 +97,16 @@ impl Health {
         }
     }
 
-    /// A frame is refused at the cap that a later one can pass with nothing else
-    /// done. `late`: the first that the image being written holds back.
-    pub(super) fn refused_for_now(&mut self, late: bool) {
-        match &mut self.state {
-            State::Failing { refusal, .. } => {
-                if matches!(refusal, Refusal::None) {
-                    *refusal = Refusal::Untold;
-                }
+    /// A frame is refused at the cap until the state that `refused` is kept with
+    /// is saved.
+    pub(super) fn refuses(&mut self, refused: &mut Refused) {
+        match (&self.state, *refused) {
+            (State::Sound, Refused::None) => {
+                *refused = Refused::Late;
+                self.untold.push_back(Report::Late);
             }
-            State::Sound if late => self.untold.push_back(Report::Late),
-            State::Sound | State::Stalled => {}
-        }
-    }
-
-    /// A frame is refused at the cap for another cause, which is told as the
-    /// failure that it is.
-    pub(super) fn refused_by_a_failure(&mut self) {
-        if let State::Failing { refusal, .. } = &mut self.state {
-            *refusal = Refusal::None;
+            (State::Failing { .. }, Refused::None | Refused::Late) => *refused = Refused::Untold,
+            _ => {}
         }
     }
 
@@ -125,19 +116,25 @@ impl Health {
         }
     }
 
-    pub(super) fn take_report(&mut self, now: Instant) -> Option<Report> {
+    /// `refused` is that of the state to save, if there is one.
+    pub(super) fn take_report(
+        &mut self,
+        refused: Option<&mut Refused>,
+        now: Instant,
+    ) -> Option<Report> {
         if let Some(report) = self.untold.pop_front() {
             return Some(report);
         }
-        let State::Failing { causes, refusal } = &mut self.state else {
+        let State::Failing { causes } = &self.state else {
             return None;
         };
-        let since = match *refusal {
-            Refusal::Untold => now,
-            Refusal::Told { since, again_at } if now >= again_at => since,
-            Refusal::None | Refusal::Told { .. } => return None,
+        let refused = refused?;
+        let since = match *refused {
+            Refused::Untold => now,
+            Refused::Told { since, again_at } if now >= again_at => since,
+            _ => return None,
         };
-        *refusal = Refusal::Told {
+        *refused = Refused::Told {
             since,
             again_at: now + REFUSAL_REPORT_EVERY,
         };
@@ -149,12 +146,9 @@ impl Health {
     }
 
     /// When a report is due that no event brings.
-    pub(super) fn report_due(&self) -> Option<Instant> {
-        match self.state {
-            State::Failing {
-                refusal: Refusal::Told { again_at, .. },
-                ..
-            } => Some(again_at),
+    pub(super) fn report_due(&self, refused: &Refused) -> Option<Instant> {
+        match (&self.state, refused) {
+            (State::Failing { .. }, Refused::Told { again_at, .. }) => Some(*again_at),
             _ => None,
         }
     }
@@ -162,11 +156,11 @@ impl Health {
 
 #[cfg(test)]
 mod tests {
-    use super::{Health, Report};
+    use super::{Health, Refused, Report};
     use std::time::Instant;
 
-    fn told(health: &mut Health, now: Instant) -> Vec<Report> {
-        std::iter::from_fn(|| health.take_report(now)).collect()
+    fn told(health: &mut Health, refused: &mut Refused, now: Instant) -> Vec<Report> {
+        std::iter::from_fn(|| health.take_report(Some(refused), now)).collect()
     }
 
     /// What happens between two looks of the writer is told in its order: a
@@ -186,35 +180,35 @@ mod tests {
             Report::Recovered,
             Report::Failed("Io"),
         ];
-        assert_eq!(told(&mut health, now), expected);
+        assert_eq!(told(&mut health, &mut Refused::None, now), expected);
     }
 
-    /// A refusal at the cap is told behind the failure that makes it, no longer
-    /// once frames are refused for another cause, and a stall ends all of it.
+    /// A refusal at the cap is told behind the failure that makes it, for the
+    /// state that it is kept with, and a stall ends all of it.
     #[test]
     fn a_refusal_is_told_while_it_lasts() {
         let (mut health, now) = (Health::default(), Instant::now());
-        let refusing = Report::Refusing {
-            cause: "NoSpace",
-            since_ms: 0,
-        };
-        health.refused_for_now(true);
-        assert_eq!(told(&mut health, now), [Report::Late]);
+        let mut refused = Refused::None;
+        health.refuses(&mut refused);
+        health.refuses(&mut refused);
+        assert_eq!(told(&mut health, &mut refused, now), [Report::Late]);
         health.failed("NoSpace");
-        health.refused_for_now(true);
-        assert_eq!(
-            told(&mut health, now),
-            [Report::Failed("NoSpace"), refusing]
-        );
-        assert!(health.report_due().is_some());
-        health.refused_by_a_failure();
-        assert_eq!(health.report_due(), None);
-        health.refused_for_now(false);
-        assert_eq!(told(&mut health, now), [refusing]);
+        health.refuses(&mut refused);
+        let refusing = |since_ms| Report::Refusing {
+            cause: "NoSpace",
+            since_ms,
+        };
+        let first = [Report::Failed("NoSpace"), refusing(0)];
+        assert_eq!(told(&mut health, &mut refused, now), first);
+        let again = health.report_due(&refused).expect("told again");
+        health.refuses(&mut refused);
+        assert_eq!(told(&mut health, &mut refused, now), []);
+        assert_eq!(told(&mut health, &mut refused, again), [refusing(30_000)]);
+        assert_eq!(health.take_report(None, again + (again - now)), None);
         health.stall();
         health.failed("Io");
         health.checkpoint_made();
-        assert_eq!(told(&mut health, now), [Report::Stalled]);
-        assert_eq!(health.report_due(), None);
+        assert_eq!(told(&mut health, &mut refused, again), [Report::Stalled]);
+        assert_eq!(health.report_due(&refused), None);
     }
 }

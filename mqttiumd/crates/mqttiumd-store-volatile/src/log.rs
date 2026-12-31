@@ -92,7 +92,7 @@ mod recovery;
 mod rotation;
 mod segment;
 mod state_file;
-use health::Health;
+use health::{Health, Refused};
 pub use health::{REFUSAL_REPORT_EVERY, Report};
 #[cfg(feature = "log-write-points")]
 pub use names::advance_temporary_names_to;
@@ -924,7 +924,7 @@ impl LogStore {
     /// The next of what the store has to tell the operator, in the order it
     /// happened, `now` being the clock of the writer.
     pub fn take_report(&mut self, now: Instant) -> Option<Report> {
-        self.health.take_report(now)
+        self.health.take_report(self.stage.refused(), now)
     }
 
     /// When [`take_report`](Self::take_report) has one that no write brings,
@@ -932,7 +932,12 @@ impl LogStore {
     /// refused at the cap.
     #[must_use]
     pub fn report_due(&self) -> Option<Instant> {
-        self.health.report_due()
+        match self.stage.checkpoint()? {
+            Checkpoint::Pending { unsaved, .. } | Checkpoint::Writing { unsaved, .. } => {
+                self.health.report_due(&unsaved.refused)
+            }
+            Checkpoint::Installed => None,
+        }
     }
 
     /// Nothing is written any more: what the names of the store lead to is not
@@ -952,15 +957,15 @@ impl LogStore {
         )
     }
 
-    /// Whether a frame was refused at the cap of `.mlog.next` because the worker
-    /// is still writing the image: until its result is read, which the first
-    /// write after it finished does, at once. A worker that never finishes
-    /// holds the store's lease.
+    /// Whether frames are refused at the cap of `.mlog.next` while the worker
+    /// writes the image: until its result is read, which the first write after it
+    /// finished does, at once. A worker that never finishes holds the store's
+    /// lease.
     #[must_use]
     pub fn is_checkpoint_stalled(&self) -> bool {
         matches!(
             self.stage.checkpoint(),
-            Some(Checkpoint::Writing { late: true, .. })
+            Some(Checkpoint::Writing { unsaved, .. }) if unsaved.refused != Refused::None
         )
     }
 

@@ -3951,29 +3951,52 @@ fn the_end_of_the_failures_is_reported_when_none_is_left() {
     assert_eq!(reports(&mut run.world.store), [Report::Recovered], "over");
 }
 
-/// The repeated report of a refusal at the cap during a run of failed
-/// images stops when the store stalls: the stall has its own report, and
-/// the refusal is no longer the recoverable one reported.
-#[test]
-fn the_refusal_report_stops_when_the_store_stalls() {
+/// A run whose frames are refused at the cap behind an image that fails.
+fn refused_behind_a_failed_image(name: &str) -> (Run, Arc<Mutex<Script>>) {
     let script = Arc::new(Mutex::new(Script {
         fail_while_broken: vec![StorePoint::ImageWritten],
         broken: true,
         ..Script::default()
     }));
-    let mut run = Run::new("refusal-stall", &script);
+    let mut run = Run::new(name, &script);
     run.step_until(|r| r.next().exists());
-    let mut refused = false;
-    for _ in 0..64 {
-        // A frame refused while the worker still writes the image is
-        // submitted again once it ended (`step`): the refusal looked for
-        // is the one behind the image that failed.
-        if run.step() == Ok(false) {
-            refused = true;
-            break;
-        }
-    }
+    // A frame refused while the worker still writes the image is submitted
+    // again once it ended (`step`): the refusal looked for is the one behind
+    // the image that failed.
+    let refused = (0..64).any(|_| run.step() == Ok(false));
     assert!(refused, "refused at the cap behind a failed image");
+    (run, script)
+}
+
+/// Frames wait for an image no longer once it is installed: their refusal is
+/// told no more, even while the names of the checkpoint are not durable. The
+/// run of failures lasts until they are.
+#[test]
+fn the_refusal_report_stops_with_the_image_it_is_about() {
+    let (mut run, script) = refused_behind_a_failed_image("refusal-installed");
+    let t0 = std::time::Instant::now();
+    let store = &mut run.world.store;
+    let told = std::iter::from_fn(|| store.take_report(t0)).last();
+    assert!(matches!(told, Some(Report::Refusing { since_ms: 0, .. })));
+    script.lock().unwrap().fail_while_broken =
+        vec![StorePoint::PromotedDirSync, StorePoint::DirectorySync];
+    assert!(store.compact().is_err(), "no name is durable");
+    assert!(!run.next().exists(), "the image is installed");
+    assert_eq!(run.step_once(), Ok(false));
+    let store = &mut run.world.store;
+    assert_eq!(store.report_due(), None, "the writer still woken for it");
+    assert_eq!(store.take_report(t0 + Duration::from_secs(31)), None);
+    script.lock().unwrap().broken = false;
+    assert_eq!(run.step_once(), Ok(true));
+    assert_eq!(reports(&mut run.world.store), [Report::Recovered]);
+}
+
+/// The repeated report of a refusal at the cap during a run of failed
+/// images stops when the store stalls: the stall has its own report, and
+/// the refusal is no longer the recoverable one reported.
+#[test]
+fn the_refusal_report_stops_when_the_store_stalls() {
+    let (mut run, script) = refused_behind_a_failed_image("refusal-stall");
     let t0 = std::time::Instant::now();
     let store = &mut run.world.store;
     let refusing = |since_ms| Report::Refusing {
