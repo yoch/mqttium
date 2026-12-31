@@ -100,10 +100,10 @@ impl Runtime<'_> {
                                     consume_control(&dir.join("hold-next-outgoing-written"))
                                 })
                             {
-                                if self.deferred_outgoing_written.is_some() {
+                                if self.held_for_hooks.deferred_outgoing_written.is_some() {
                                     return Err(Failure::plain("outgoing_written_hold_overlap"));
                                 }
-                                self.copied_outgoing_frame = Some((
+                                self.held_for_hooks.copied_outgoing_frame = Some((
                                     effect,
                                     connection,
                                     FrameProgress::Written {
@@ -111,7 +111,7 @@ impl Runtime<'_> {
                                         total: bytes as u64,
                                     },
                                 ));
-                                self.deferred_outgoing_written =
+                                self.held_for_hooks.deferred_outgoing_written =
                                     Some((effect, connection, bytes, crate::mono::now()));
                                 self.events
                                     .emit(
@@ -129,7 +129,7 @@ impl Runtime<'_> {
                                 continue;
                             }
                             #[cfg(feature = "test-hooks")]
-                            if !self.deferred_ack_used
+                            if !self.held_for_hooks.deferred_ack_used
                                 && self.hooks.pause.iter().any(|p| p == "ack.receipt")
                                 && let Some(pending) = self.frames.get(&effect)
                                 && pending.kind == FrameKind::Puback
@@ -145,8 +145,8 @@ impl Runtime<'_> {
                                         "socket_write_complete": true,
                                     },
                                 })).map_err(event_failure)?;
-                                self.deferred_ack_used = true;
-                                self.deferred_ack =
+                                self.held_for_hooks.deferred_ack_used = true;
+                                self.held_for_hooks.deferred_ack =
                                     Some((effect, connection, bytes, crate::mono::now()));
                                 continue;
                             }
@@ -509,7 +509,7 @@ impl Runtime<'_> {
                 .as_ref()
                 .is_some_and(|dir| consume_control(&dir.join("copy-next-outgoing-frame-result")))
         {
-            self.copied_outgoing_frame = Some((
+            self.held_for_hooks.copied_outgoing_frame = Some((
                 effect,
                 connection,
                 FrameProgress::Written {

@@ -269,7 +269,8 @@ impl Runtime<'_> {
                                 CommitFacts::DeliveryConsumed { .. }
                             ))
                         ) {
-                            self.last_consume_result = Some((effect, operation, reply));
+                            self.held_for_hooks.last_consume_result =
+                                Some((effect, operation, reply));
                         }
                         #[cfg(feature = "test-hooks")]
                         if let StoreReply::Outcome(StoreOutcome::Committed(
@@ -277,7 +278,7 @@ impl Runtime<'_> {
                             | CommitFacts::DeliveryConsumed { delivery, .. },
                         )) = reply
                         {
-                            self.work_cache.remove(&delivery);
+                            self.held_for_hooks.work_cache.remove(&delivery);
                         }
                         #[cfg(feature = "test-hooks")]
                         if matches!(
@@ -286,7 +287,8 @@ impl Runtime<'_> {
                                 CommitFacts::DeliveryFinished { .. }
                             ))
                         ) {
-                            self.last_finish_result = Some((effect, operation, reply));
+                            self.held_for_hooks.last_finish_result =
+                                Some((effect, operation, reply));
                         }
                         self.queue(Input::StoreResult {
                             effect,
@@ -319,10 +321,10 @@ impl Runtime<'_> {
                                 .as_ref()
                                 .is_some_and(|d| d.join("hold-work-pages").exists())
                         {
-                            if self.deferred_work.len() >= IN_FLIGHT {
+                            if self.held_for_hooks.deferred_work.len() >= IN_FLIGHT {
                                 return Err(Failure::plain("held_work_budget"));
                             }
-                            self.deferred_work.push_back(Response::Work {
+                            self.held_for_hooks.deferred_work.push_back(Response::Work {
                                 effect,
                                 session,
                                 result,

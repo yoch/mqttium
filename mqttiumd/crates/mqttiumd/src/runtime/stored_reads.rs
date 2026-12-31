@@ -142,12 +142,14 @@ impl Runtime<'_> {
         }
         #[cfg(feature = "test-hooks")]
         for item in page.items.as_slice() {
-            if self.work_cache.len() >= self.limits.capacities().delivery_rows()
-                && !self.work_cache.contains_key(&item.delivery)
+            if self.held_for_hooks.work_cache.len() >= self.limits.capacities().delivery_rows()
+                && !self.held_for_hooks.work_cache.contains_key(&item.delivery)
             {
                 return Err(Failure::plain("work_cache_budget"));
             }
-            self.work_cache.insert(item.delivery, item.clone());
+            self.held_for_hooks
+                .work_cache
+                .insert(item.delivery, item.clone());
         }
         self.queue(Input::WorkPage {
             effect,
@@ -241,6 +243,7 @@ impl Runtime<'_> {
             .collect();
         #[cfg(feature = "test-hooks")]
         let held: Vec<EffectId> = self
+            .held_for_hooks
             .deferred_work
             .iter()
             .filter_map(|response| match response {

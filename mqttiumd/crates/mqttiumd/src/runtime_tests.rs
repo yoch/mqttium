@@ -590,38 +590,14 @@ fn run_runtime_at(
         last_maintenance_flush: Instant::now(),
         maintenance_needed: false,
         maintenance_asked: None,
-        #[cfg(feature = "test-hooks")]
-        work_cache: BTreeMap::new(),
-        #[cfg(feature = "test-hooks")]
-        deferred_work: VecDeque::new(),
-        #[cfg(feature = "test-hooks")]
-        emission_barriers: VecDeque::new(),
-        #[cfg(feature = "test-hooks")]
-        last_consume_result: None,
         started: Instant::now(),
-        #[cfg(feature = "test-hooks")]
-        captured: None,
         #[cfg(feature = "test-hooks")]
         hooks,
         #[cfg(feature = "test-hooks")]
-        deferred_ack: None,
-        #[cfg(feature = "test-hooks")]
-        deferred_ack_used: false,
+        held_for_hooks: HeldForHooks::default(),
         retained_output: Default::default(),
         frames: ScopedSeqMap::new(),
         puback_observation: 0,
-        #[cfg(feature = "test-hooks")]
-        copied_puback: None,
-        #[cfg(feature = "test-hooks")]
-        deferred_outgoing_written: None,
-        #[cfg(feature = "test-hooks")]
-        copied_outgoing_frame: None,
-        #[cfg(feature = "test-hooks")]
-        last_finish_result: None,
-        #[cfg(feature = "test-hooks")]
-        copied_session_change: None,
-        #[cfg(feature = "test-hooks")]
-        copied_session_close: None,
     };
     runtime.events.notify(&runtime.wake);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4259,7 +4235,7 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
         runtime
             .packet(generation, 0x32, publish_body(LAST))
             .unwrap();
-        until(runtime, |r| r.deferred_ack.is_some());
+        until(runtime, |r| r.held_for_hooks.deferred_ack.is_some());
         assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
         let mut bytes = vec![0x32, 7];
         bytes.extend_from_slice(&publish_body(OVER));
@@ -4287,7 +4263,7 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
         );
         assert_eq!(read_frame(&mut client), (0x40, unmatched(OVER)));
         assert!(
-            runtime.deferred_ack.is_some(),
+            runtime.held_for_hooks.deferred_ack.is_some(),
             "the old core receipt was not released to make this pass"
         );
     });
@@ -8374,6 +8350,7 @@ fn copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut old_client).0, 0x20);
         let copied = runtime
+            .held_for_hooks
             .copied_session_change
             .as_ref()
             .expect("captured from actual SessionChanged sink effect");
@@ -8383,6 +8360,7 @@ fn copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_
         runtime.close(old, "test_end_old_transport").unwrap();
         runtime.drain_inputs().unwrap();
         let close = runtime
+            .held_for_hooks
             .copied_session_close
             .expect("captured from actual transport close");
         assert_eq!((close.session, close.generation), (old_sid, old));
@@ -9000,7 +8978,7 @@ fn an_actual_held_work_page_cannot_repopulate_a_retired_session_cache() {
         assert_eq!(read_frame(&mut publisher).0, 0x20);
         runtime.packet(source, 0x32, publish_body(1)).unwrap();
         until(runtime, |r| {
-            r.deferred_work.iter().any(|response| matches!(response,Response::Work { session,result:Ok(page),.. } if *session==old_sid&&!page.items.is_empty()))
+            r.held_for_hooks.deferred_work.iter().any(|response| matches!(response,Response::Work { session,result:Ok(page),.. } if *session==old_sid&&!page.items.is_empty()))
         });
         assert_eq!(read_frame(&mut publisher).0, 0x40);
         let before =
@@ -9030,6 +9008,7 @@ fn an_actual_held_work_page_cannot_repopulate_a_retired_session_cache() {
         runtime.drain_inputs().unwrap();
         assert!(
             runtime
+                .held_for_hooks
                 .work_cache
                 .values()
                 .all(|item| item.target != old_sid),
@@ -11653,38 +11632,14 @@ fn direct_runtime<'a>(
         last_maintenance_flush: Instant::now(),
         maintenance_needed: false,
         maintenance_asked: None,
-        #[cfg(feature = "test-hooks")]
-        work_cache: BTreeMap::new(),
-        #[cfg(feature = "test-hooks")]
-        deferred_work: VecDeque::new(),
-        #[cfg(feature = "test-hooks")]
-        emission_barriers: VecDeque::new(),
-        #[cfg(feature = "test-hooks")]
-        last_consume_result: None,
         started: Instant::now(),
-        #[cfg(feature = "test-hooks")]
-        captured: None,
         #[cfg(feature = "test-hooks")]
         hooks: Hooks::default(),
         #[cfg(feature = "test-hooks")]
-        deferred_ack: None,
-        #[cfg(feature = "test-hooks")]
-        deferred_ack_used: false,
+        held_for_hooks: HeldForHooks::default(),
         retained_output: Default::default(),
         frames: ScopedSeqMap::new(),
         puback_observation: 0,
-        #[cfg(feature = "test-hooks")]
-        copied_puback: None,
-        #[cfg(feature = "test-hooks")]
-        deferred_outgoing_written: None,
-        #[cfg(feature = "test-hooks")]
-        copied_outgoing_frame: None,
-        #[cfg(feature = "test-hooks")]
-        last_finish_result: None,
-        #[cfg(feature = "test-hooks")]
-        copied_session_change: None,
-        #[cfg(feature = "test-hooks")]
-        copied_session_close: None,
     };
     runtime.events.notify(&runtime.wake);
     let mut cursor = None;

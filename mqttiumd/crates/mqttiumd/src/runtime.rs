@@ -2383,38 +2383,14 @@ struct Runtime<'a> {
     /// What a receipt collection could do when a refusal last asked for
     /// maintenance (`collection_eligibility`).
     maintenance_asked: Option<(u64, Option<(usize, usize)>)>,
-    #[cfg(feature = "test-hooks")]
-    work_cache: BTreeMap<DeliveryId, WorkItem>,
-    #[cfg(feature = "test-hooks")]
-    deferred_work: VecDeque<Response>,
-    #[cfg(feature = "test-hooks")]
-    emission_barriers: VecDeque<HeldEmission>,
-    #[cfg(feature = "test-hooks")]
-    last_consume_result: Option<(EffectId, OperationId, StoreReply)>,
     started: Instant,
-    #[cfg(feature = "test-hooks")]
-    captured: Option<(ConnectionGeneration, codec::Connect)>,
     #[cfg(feature = "test-hooks")]
     hooks: Hooks,
     #[cfg(feature = "test-hooks")]
-    deferred_ack: Option<(EffectId, ConnectionKey, usize, Instant)>,
-    #[cfg(feature = "test-hooks")]
-    deferred_ack_used: bool,
+    held_for_hooks: HeldForHooks,
     retained_output: crate::retained_output::RetainedOutput,
     frames: ScopedSeqMap<EffectId, PendingFrame>,
     puback_observation: u64,
-    #[cfg(feature = "test-hooks")]
-    copied_puback: Option<CopiedPuback>,
-    #[cfg(feature = "test-hooks")]
-    deferred_outgoing_written: Option<(EffectId, ConnectionKey, usize, Instant)>,
-    #[cfg(feature = "test-hooks")]
-    copied_outgoing_frame: Option<(EffectId, ConnectionKey, FrameProgress)>,
-    #[cfg(feature = "test-hooks")]
-    last_finish_result: Option<(EffectId, OperationId, StoreReply)>,
-    #[cfg(feature = "test-hooks")]
-    copied_session_change: Option<AppliedSessionChange>,
-    #[cfg(feature = "test-hooks")]
-    copied_session_close: Option<SessionCloseObservation>,
     #[cfg(test)]
     test_controls: TestControls,
 }
@@ -6993,9 +6969,12 @@ impl Runtime<'_> {
         // A report a hook holds back leaves its frame waiting behind those
         // reported since.
         #[cfg(feature = "test-hooks")]
-        for (id, connection, ..) in [self.deferred_outgoing_written, self.deferred_ack]
-            .into_iter()
-            .flatten()
+        for (id, connection, ..) in [
+            self.held_for_hooks.deferred_outgoing_written,
+            self.held_for_hooks.deferred_ack,
+        ]
+        .into_iter()
+        .flatten()
         {
             if connection.generation == generation
                 && self.frames.contains_key(&id)
@@ -7083,7 +7062,7 @@ impl Runtime<'_> {
                 self.events
                     .emit("session_close_copied", observation.fields())
                     .map_err(event_failure)?;
-                self.copied_session_close = Some(observation);
+                self.held_for_hooks.copied_session_close = Some(observation);
             }
             // Freeze the observation before any delayed Open/COMMIT result.
             let observed_at = match close_observed_at {
@@ -7490,7 +7469,7 @@ impl Runtime<'_> {
             self.events
                 .emit("session_change_copied", copied.fields())
                 .map_err(event_failure)?;
-            self.copied_session_change = Some(copied);
+            self.held_for_hooks.copied_session_change = Some(copied);
         }
         match change {
             SessionChange::Opened {
@@ -7779,7 +7758,9 @@ impl Runtime<'_> {
             "a work turn outlived its session"
         );
         #[cfg(feature = "test-hooks")]
-        self.work_cache.retain(|_, item| item.target != retired);
+        self.held_for_hooks
+            .work_cache
+            .retain(|_, item| item.target != retired);
         // Accepted reads retain their bounded effect correlation until their
         // reply arrives. SessionId is never reused, so that reply can then be
         // disposed without resurrecting work or retaining a tombstone.
@@ -9013,7 +8994,7 @@ impl Runtime<'_> {
                 continue;
             }
             #[cfg(feature = "test-hooks")]
-            let held_page = self.deferred_work.iter().any(
+            let held_page = self.held_for_hooks.deferred_work.iter().any(
                 |r| matches!(r, Response::Work { session: s, .. } if s.get() == session.get()),
             );
             #[cfg(not(feature = "test-hooks"))]
@@ -9900,7 +9881,7 @@ impl Runtime<'_> {
                 .arm(generation, p, self.started, self.progress_at);
         }
         #[cfg(feature = "test-hooks")]
-        if self.captured.is_none() {
+        if self.held_for_hooks.captured.is_none() {
             self.events
                 .emit(
                     "input_captured",
@@ -9910,7 +9891,7 @@ impl Runtime<'_> {
                     }),
                 )
                 .map_err(event_failure)?;
-            self.captured = Some((generation, connect.clone()));
+            self.held_for_hooks.captured = Some((generation, connect.clone()));
         }
         self.queue(Input::ConnectionSettings {
             connection: generation,
@@ -11040,6 +11021,7 @@ impl Runtime<'_> {
         let target = self.owner.sent_ack_target(connection, packet_id)?;
         #[cfg(feature = "test-hooks")]
         if self
+            .held_for_hooks
             .emission_barriers
             .iter()
             .any(|held| held.effect.id() == target.frame)
@@ -11446,7 +11428,7 @@ impl Runtime<'_> {
                         self.events
                             .emit("puback_observation_copied", copied.fields("copied"))
                             .map_err(event_failure)?;
-                        self.copied_puback = Some(copied);
+                        self.held_for_hooks.copied_puback = Some(copied);
                     }
                     return self.queue(Input::ObservedPuback {
                         connection,
@@ -11752,186 +11734,6 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    #[cfg(feature = "test-hooks")]
-    fn controls(&mut self) -> Result<(), Failure> {
-        if let Some(dir) = self.hooks.directory.clone() {
-            if consume_control(&dir.join("replay-copied-puback-observation")) {
-                let copied = self
-                    .copied_puback
-                    .ok_or_else(|| Failure::plain("puback_copy_missing"))?;
-                self.events
-                    .emit("puback_observation_replayed", copied.fields("replayed"))
-                    .map_err(event_failure)?;
-                self.queue(copied.input())?;
-            }
-            if let Some((effect, connection, bytes, since)) = self.deferred_outgoing_written {
-                if !self.frames.contains_key(&effect) {
-                    self.deferred_outgoing_written = None;
-                    self.events.emit("outgoing_written_discarded",json!({
-                        "connection": connection.generation.get().to_string(),
-                        "details": {"effect": effect_text(effect), "code": "connection_closed"},
-                    })).map_err(event_failure)?;
-                } else if crate::mono::since(since) > Duration::from_secs(30) {
-                    return Err(Failure::plain("outgoing_written_deadline"));
-                } else if consume_control(&dir.join("release-outgoing-written")) {
-                    self.deferred_outgoing_written = None;
-                    self.written_complete(effect, connection, bytes)?;
-                    self.events
-                        .emit(
-                            "outgoing_written_released",
-                            json!({
-                                "connection": connection.generation.get().to_string(),
-                                "details": {"effect": effect_text(effect)},
-                            }),
-                        )
-                        .map_err(event_failure)?;
-                }
-            }
-            if consume_control(&dir.join("replay-last-outgoing-frame-result")) {
-                let (effect, connection, progress) = self
-                    .copied_outgoing_frame
-                    .ok_or_else(|| Failure::plain("outgoing_frame_copy_missing"))?;
-                self.queue(Input::FrameResult {
-                    effect,
-                    connection,
-                    progress,
-                })?;
-                self.events
-                    .emit(
-                        "outgoing_frame_result_replayed",
-                        json!({
-                            "connection": connection.generation.get().to_string(),
-                            "details": {"effect": effect_text(effect)},
-                        }),
-                    )
-                    .map_err(event_failure)?;
-            }
-            if consume_control(&dir.join("replay-last-finish-result")) {
-                let (effect, operation_id, reply) = self
-                    .last_finish_result
-                    .ok_or_else(|| Failure::plain("finish_result_copy_missing"))?;
-                self.queue(Input::StoreResult {
-                    effect,
-                    operation: operation_id,
-                    reply,
-                })?;
-                self.events
-                    .emit(
-                        "finish_result_replayed",
-                        json!({
-                            "operation": operation(operation_id),
-                            "command_kind": "Finish",
-                            "details": {"effect": effect_text(effect)},
-                        }),
-                    )
-                    .map_err(event_failure)?;
-            }
-        }
-        if self
-            .hooks
-            .directory
-            .as_ref()
-            .is_none_or(|d| !d.join("hold-work-pages").exists())
-        {
-            while let Some(response) = self.deferred_work.pop_front() {
-                let Response::Work {
-                    effect,
-                    session,
-                    result,
-                } = response
-                else {
-                    return Err(Failure::plain("held_work_kind"));
-                };
-                self.work_page(effect, session, result)?;
-            }
-        }
-        if let Some(dir) = &self.hooks.directory {
-            let replay = dir.join("replay-last-consume-result");
-            if replay.exists() {
-                std::fs::remove_file(replay).map_err(|_| Failure::plain("hook_release"))?;
-                let (effect, operation, reply) = self
-                    .last_consume_result
-                    .ok_or_else(|| Failure::plain("no_consume_result"))?;
-                self.queue(Input::StoreResult {
-                    effect,
-                    operation,
-                    reply,
-                })?;
-                self.events
-                    .emit(
-                        "consume_result_replayed",
-                        json!({"operation":crate::events::operation(operation)}),
-                    )
-                    .map_err(event_failure)?;
-            }
-        }
-        if let Some((effect, connection, bytes, since)) = self.deferred_ack {
-            if !self.frames.contains_key(&effect) {
-                self.deferred_ack = None;
-            } else if crate::mono::since(since) > Duration::from_secs(30) {
-                return Err(Failure::plain("ack_receipt_deadline"));
-            } else if let Some(dir) = &self.hooks.directory {
-                let release = dir.join("release-ack.receipt");
-                if release
-                    .try_exists()
-                    .map_err(|_| Failure::plain("hook_release"))?
-                {
-                    std::fs::remove_file(release).map_err(|_| Failure::plain("hook_release"))?;
-                    self.deferred_ack = None;
-                    self.written_complete(effect, connection, bytes)?;
-                    self.events
-                        .emit(
-                            "barrier_released",
-                            json!({
-                                "point": "ack.receipt",
-                                "connection": connection.generation.get().to_string(),
-                                "details": {"effect": effect_text(effect)},
-                            }),
-                        )
-                        .map_err(event_failure)?;
-                }
-            }
-        }
-        if let Some(dir) = &self.hooks.directory
-            && consume_control(&dir.join("replay-session-close"))
-        {
-            let copied = self
-                .copied_session_close
-                .ok_or_else(|| Failure::plain("no_copied_session_close"))?;
-            self.events
-                .emit("session_close_replayed", copied.fields())
-                .map_err(event_failure)?;
-            self.queue(Input::ConnectionClosed {
-                connection: copied.generation,
-            })?;
-        }
-        if let Some(dir) = &self.hooks.directory
-            && consume_control(&dir.join("replay-session-change"))
-        {
-            let copied = self
-                .copied_session_change
-                .clone()
-                .ok_or_else(|| Failure::plain("no_copied_session_change"))?;
-            self.events
-                .emit("session_change_replayed", copied.fields())
-                .map_err(event_failure)?;
-            self.session_changed(copied)?;
-        }
-        if let Some(dir) = &self.hooks.directory {
-            let replay = dir.join("replay-captured");
-            if replay.exists() {
-                std::fs::remove_file(replay).map_err(|_| Failure::plain("hook_release"))?;
-                let (generation, connect) = self
-                    .captured
-                    .clone()
-                    .ok_or_else(|| Failure::plain("no_captured_input"))?;
-                if self.admit_generation(generation)? {
-                    self.connect(generation, connect)?;
-                }
-            }
-        }
-        Ok(())
-    }
     fn retained_write_failed(
         &self,
         effect: EffectId,
@@ -11949,85 +11751,6 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-}
-#[cfg(feature = "test-hooks")]
-impl AppliedSessionChange {
-    fn fields(&self) -> serde_json::Value {
-        let (action, session) = match self.change {
-            SessionChange::Opened { session, .. } => ("Opened", session),
-            SessionChange::Closed { session, .. } => ("Closed", session),
-            SessionChange::Detached { session, .. } => ("Detached", session),
-        };
-        let mut fields = json!({
-            "operation": operation(self.operation),
-            "details": {"action": action, "session": session.get().to_string()},
-        });
-        if let Some(connection) = self.connection {
-            fields["connection"] = json!(connection.get().to_string());
-        }
-        fields
-    }
-}
-#[cfg(feature = "test-hooks")]
-#[derive(Clone, Copy)]
-struct SessionCloseObservation {
-    generation: ConnectionGeneration,
-    session: SessionId,
-    opened_by: Option<OperationId>,
-}
-#[cfg(feature = "test-hooks")]
-impl SessionCloseObservation {
-    fn fields(self) -> serde_json::Value {
-        let mut fields = json!({
-            "connection": self.generation.get().to_string(),
-            "details": {"session": self.session.get().to_string()},
-        });
-        if let Some(token) = self.opened_by {
-            fields["operation"] = operation(token);
-        }
-        fields
-    }
-}
-#[cfg(feature = "test-hooks")]
-#[derive(Clone, Copy)]
-struct CopiedPuback {
-    connection: ConnectionKey,
-    packet_id: OutboundPacketId,
-    reason: u8,
-    target: Option<PubackTarget>,
-    observation: u64,
-}
-#[cfg(feature = "test-hooks")]
-impl CopiedPuback {
-    fn input(self) -> Input {
-        Input::ObservedPuback {
-            connection: self.connection,
-            packet_id: self.packet_id,
-            reason: self.reason,
-            target: self.target,
-        }
-    }
-    fn fields(self, code: &str) -> serde_json::Value {
-        puback_fields(
-            self.connection,
-            self.packet_id,
-            self.reason,
-            self.target,
-            Some(self.observation),
-            code,
-        )
-    }
-}
-#[cfg(feature = "test-hooks")]
-fn consume_control(path: &std::path::Path) -> bool {
-    path.exists() && std::fs::remove_file(path).is_ok()
-}
-#[cfg(feature = "test-hooks")]
-struct HeldEmission {
-    point: &'static str,
-    effect: OwnedEffect,
-    since: Instant,
-    released: bool,
 }
 /// What the step loop reads of the input it steps, classified once before
 /// the step: by `Runtime::classify_input` on the data plane (a packet, a
@@ -12472,6 +12195,8 @@ mod connection_limit;
 mod dispatch;
 mod drain;
 mod given;
+#[cfg(feature = "test-hooks")]
+mod hook_controls;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
 // check of every test build recomputes each decision with them, and the
@@ -12515,6 +12240,8 @@ mod wide_line;
 mod writer_results;
 mod written;
 use dispatch::sink_of;
+#[cfg(feature = "test-hooks")]
+use hook_controls::*;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use listener::ListenerRuntime;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};

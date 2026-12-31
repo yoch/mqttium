@@ -3361,41 +3361,17 @@ pub(super) fn runtime_on_boot<'a>(
         last_maintenance_flush: crate::mono::now(),
         maintenance_needed: false,
         maintenance_asked: None,
-        #[cfg(feature = "test-hooks")]
-        work_cache: BTreeMap::new(),
-        #[cfg(feature = "test-hooks")]
-        deferred_work: VecDeque::new(),
-        #[cfg(feature = "test-hooks")]
-        emission_barriers: VecDeque::new(),
-        #[cfg(feature = "test-hooks")]
-        last_consume_result: None,
         started: crate::mono::now(),
-        #[cfg(feature = "test-hooks")]
-        captured: None,
         #[cfg(feature = "test-hooks")]
         hooks,
         #[cfg(feature = "test-hooks")]
-        deferred_ack: None,
-        #[cfg(feature = "test-hooks")]
-        deferred_ack_used: false,
+        held_for_hooks: HeldForHooks::default(),
         retained_output: Default::default(),
         frames: ScopedSeqMap::with_scope(
             (epoch, LogicalOwnerId::new(0)),
             capacities.delivery_rows(),
         ),
         puback_observation: 0,
-        #[cfg(feature = "test-hooks")]
-        copied_puback: None,
-        #[cfg(feature = "test-hooks")]
-        deferred_outgoing_written: None,
-        #[cfg(feature = "test-hooks")]
-        copied_outgoing_frame: None,
-        #[cfg(feature = "test-hooks")]
-        last_finish_result: None,
-        #[cfg(feature = "test-hooks")]
-        copied_session_change: None,
-        #[cfg(feature = "test-hooks")]
-        copied_session_close: None,
     })
 }
 
