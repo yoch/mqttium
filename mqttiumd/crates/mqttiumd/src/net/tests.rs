@@ -5766,7 +5766,7 @@ mod credit_trace {
         let mut opened: Vec<(Connection, TcpStream)> = Vec::new();
         let (first, second) = loop {
             let (server, peer) = socket_pair();
-            let connection = spawn_with_wake(server, clock.clone(), wake.clone()).unwrap();
+            let connection = open::spawn_with_wake(server, clock.clone(), wake.clone()).unwrap();
             if let Some(index) = opened
                 .iter()
                 .position(|(other, _)| other.core.link.same_reactor(&connection.core.link))
