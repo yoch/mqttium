@@ -197,6 +197,13 @@ fn in_the_background_the_broker_outlives_its_command() {
         assert!(Instant::now() < deadline, "the broker is not ready");
         std::thread::sleep(Duration::from_millis(10));
     };
+    // A journal kept after an upgrade says which version wrote each run.
+    let starting = journal::journal_file_text(&log)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["kind"] == "starting")
+        .expect("a run says that it starts");
+    assert_eq!(starting["details"]["version"], env!("CARGO_PKG_VERSION"));
     let address = ready["details"]["address"].as_str().expect("its address");
     let _client = TcpStream::connect(address.parse::<SocketAddr>().unwrap()).expect("served");
     let pid = std::fs::read_to_string(&pid_file).unwrap();

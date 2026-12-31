@@ -828,6 +828,7 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
             "starting",
             json!({
                 "details": {
+                    "version": env!("CARGO_PKG_VERSION"),
                     "test_hooks": cfg!(feature="test-hooks"),
                 },
             }),

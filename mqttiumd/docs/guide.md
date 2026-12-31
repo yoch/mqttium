@@ -106,7 +106,8 @@ The package sends them to the journal of the system: `journalctl -u mqttiumd`.
 
 - **To a file** (`log_dest file PATH`), each start begins a new one. The runs before
   it are in `PATH.previous`, the oldest first, up to 16 MiB: after a start refused
-  again and again, look there for the first reason.
+  again and again, look there for the first reason. The record `starting` of each run
+  names the version of the broker.
 - **A configuration that is refused is told on standard error only**, with its file
   and its line, since the journal is not open yet: under systemd, `journalctl -u
   mqttiumd` has it, a file of `log_dest` does not.
