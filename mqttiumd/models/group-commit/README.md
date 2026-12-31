@@ -41,7 +41,7 @@ The writer tests are in `crates/mqttiumd/tests/writer_group_kill.rs`.
 | --- | --- | --- |
 | `WorkerStep`, `Begin`, `Encode` | Enter apply_group and filter with command_needs_no_write on the incoming state | group.rs, `an_operation_presented_twice_in_one_group_is_decided_once` |
 | `WriteFrame`, `SyncFrame` | flush_prepared_frame writes and syncs before the first live decision | kills.rs, `a_killed_process_leaves_all_of_a_command_or_nothing` |
-| `SyncFails`, `CutFrame` | rollback_wal_to and the failing-medium probe | faults.rs, `messages_are_decided_once`, `openings_are_decided_once` |
+| `SyncFails`, `CutFrame` | `Segment::end_at` and the failing-medium probe | faults.rs, `messages_are_decided_once`, `openings_are_decided_once` |
 | `Member` | apply or apply_ruled in order, compared with replay_frame_body | group.rs, `a_refused_member_is_recorded_and_its_neighbours_still_apply`, `claims_finishes_and_subscription_changes_see_the_earlier_members` |
 | `Decide` | Cut a no-write frame, continue a split or return all results | group.rs, `a_member_without_a_receipt_slot_is_unknown_inside_a_group_too` covers an undecided member. The split kill is model only. |
 | `Release`, `Finish` | Writer publishes in lane order after the call | writer, `a_worker_killed_after_one_answer_of_its_group_left_every_member` |

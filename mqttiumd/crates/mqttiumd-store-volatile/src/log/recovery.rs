@@ -9,19 +9,11 @@ pub(super) struct LogPaths<'a> {
     pub(super) next_path: &'a Path,
 }
 
-/// A segment open for writing: the log of the store.
-pub(super) struct Segment {
-    pub(super) file: File,
-    pub(super) key: FooterKey,
-    pub(super) len: u64,
-    pub(super) alloc_len: u64,
-}
-
 /// A segment replayed, and nothing of it written yet.
 pub(super) struct ReadSegment {
     file: File,
     key: FooterKey,
-    pub(super) base_revision: u64,
+    base_revision: u64,
     valid_len: u64,
     file_len: u64,
     /// A torn frame follows the last whole one.
@@ -47,16 +39,19 @@ impl ReadSegment {
             }
             .map_err(OpenError::WriterLock)
         })?;
-        Ok(Segment {
-            file: self.file,
-            key: self.key,
-            len: self.valid_len,
-            alloc_len: if self.torn {
-                self.valid_len
-            } else {
-                self.file_len
-            },
-        })
+        let until = if self.torn {
+            self.valid_len
+        } else {
+            self.file_len
+        };
+        let Self {
+            file,
+            key,
+            base_revision,
+            valid_len,
+            ..
+        } = self;
+        Ok(Segment::of(file, key, base_revision, valid_len, until))
     }
 }
 

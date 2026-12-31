@@ -293,6 +293,58 @@ fn a_frame_is_refused_for_want_of_its_own_room_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A group whose sync and cut both fail leaves its bytes past the end of the
+/// log, and a shorter one goes at the same place: the commands about sessions,
+/// presented again alone. What a kill leaves then holds the shorter group and
+/// nothing of the longer, whether or not its bytes could be cut meanwhile.
+#[test]
+fn a_shorter_group_replaces_the_whole_of_one_that_could_not_be_cut() {
+    let dir = temp_dir("shorter-group");
+    let path = dir.join("store.sqlite");
+    let broken = Arc::new(Mutex::new(false));
+    let faults = [StorePoint::FrameSynced, StorePoint::FrameCut];
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            let hook = failing_any(&faults, &broken);
+            LogStore::open_or_create_with_store_hook(&path, incarnation, limits, None, false, hook)
+                .expect("created")
+        },
+        fixture_limits(),
+    );
+    let killed = |store: &LogStore| {
+        let copy = temp_dir("shorter-group-killed");
+        let at = copy.join("store.sqlite");
+        std::fs::copy(&path, &at).expect("the checkpoint");
+        std::fs::copy(suffixed(&path, ".mlog"), suffixed(&at, ".mlog")).expect("the log");
+        let found =
+            LogStore::open_or_create(&at, StoreIncarnation::new(9), fixture_limits(), None, true)
+                .expect("what a kill leaves opens");
+        assert_eq!(found.snapshot().unwrap(), store.snapshot().unwrap());
+        drop(found);
+        let _ = std::fs::remove_dir_all(&copy);
+    };
+    let short = world.admission(1, 7, b"short", &[world.b]);
+    let long = world.admission(2, 8, &[0x5a; 1000], &[world.b, world.c]);
+    let end = world.store.wal_len();
+    *broken.lock().unwrap() = true;
+    let both = world.store.apply_group(&[&short, &long]).expect("a group");
+    assert_eq!(both, [Applied::unknown(UnknownCause::Commit); 2]);
+    *broken.lock().unwrap() = false;
+    assert_eq!(world.store.wal_len(), end);
+    let log = std::fs::read(suffixed(&path, ".mlog")).unwrap();
+    let left = log[end as usize..].iter().any(|byte| *byte != 0);
+    assert!(left, "the group lies past the end of the log");
+
+    let alone = world.store.apply_group(&[&short]).expect("a group");
+    assert!(alone[0].committed_now(), "{alone:?}");
+    killed(&world.store);
+    let other = world.store.apply_group(&[&long]).expect("a group");
+    assert!(other[0].committed_now(), "{other:?}");
+    killed(&world.store);
+    drop(world);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file that is not of the store at `.mlog.next`, beside the log: no open
 /// takes the two together. A stop says so, and replaces neither.
 #[test]

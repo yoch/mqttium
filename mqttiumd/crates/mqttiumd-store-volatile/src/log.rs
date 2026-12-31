@@ -87,9 +87,11 @@ use crate::{GroupRefused, Owners, Ruling, VolatileStore};
 mod handover;
 mod health;
 mod recovery;
+mod segment;
 use health::Health;
 pub use health::{REFUSAL_REPORT_EVERY, Report};
-use recovery::{LogPaths, LogRead, Segment, read_log, take_up};
+use recovery::{LogPaths, LogRead, read_log, take_up};
+use segment::Segment;
 
 /// Exact I/O boundaries of one prepared journal frame in instrumented builds.
 #[cfg(feature = "log-write-points")]
@@ -326,8 +328,6 @@ fn threshold(bytes: Option<u64>) -> u64 {
         .max(WAL_HEADER_LEN)
 }
 
-const MIN_PREALLOC_CHUNK: u64 = 256 * 1024;
-const MAX_PREALLOC_CHUNK: u64 = 4 * 1024 * 1024;
 const ENCODE_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
 
 const TAG_COMMAND: u8 = 1;
@@ -1060,7 +1060,7 @@ fn write_fresh_wal_atomic(
     wal_path: &Path,
     incarnation: StoreIncarnation,
     base_revision: u64,
-) -> Result<(File, FooterKey), OpenError> {
+) -> Result<Segment, OpenError> {
     let key = fresh_footer_key()?;
     let tmp = wal_temp_path(temp_dir);
     let mut opts = OpenOptions::new();
@@ -1106,8 +1106,7 @@ fn write_fresh_wal_atomic(
         return Err(segment_replaced());
     }
     sync_parent_dir(wal_path)?;
-    file.seek(SeekFrom::End(0)).map_err(OpenError::WriterLock)?;
-    Ok((file, FooterKey::new(&key)))
+    Ok(Segment::fresh(file, FooterKey::new(&key), base_revision))
 }
 
 /// A rotation in progress: `.mlog` is sealed at its base `R0` and ends at
@@ -1247,8 +1246,7 @@ enum Install {
 
 /// A segment created under the name `.mlog.next`.
 struct NextSegment {
-    file: File,
-    key: FooterKey,
+    segment: Segment,
     id: Option<FileId>,
     /// Whether the directory entry of the name was made durable.
     synced: bool,
@@ -1269,24 +1267,14 @@ pub struct LogStore {
     store: VolatileStore,
     at: StateAt,
     wal_path: PathBuf,
-    wal: File,
-    /// The keyed check of the footers of the current `.mlog`.
-    footer_key: FooterKey,
-    wal_len: u64,
-    wal_alloc_len: u64,
-    /// The cut of the file back to `wal_len` failed: bytes of a frame that
-    /// was not committed may lie past it. Cleared once the file is cut, or
-    /// zero-filled from `wal_len` by `ensure_preallocated`.
-    cut_pending: bool,
+    /// The segment appended to.
+    log: Segment,
     checkpoint_bytes: u64,
     durability: Durability,
     /// Length of the segment appended to at which the next rotation starts.
     compact_at: u64,
     /// `<path>.mlog.next`.
     next_path: PathBuf,
-    /// The base revision of the segment appended to: every frame in it
-    /// follows the state at that revision.
-    wal_base_rev: u64,
     rotation: Option<Rotation>,
     /// Set while the log must be repaired before anything is appended.
     repair: Option<Repair>,
@@ -1317,7 +1305,7 @@ impl std::fmt::Debug for LogStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogStore")
             .field("path", &self.at.path)
-            .field("wal_len", &self.wal_len)
+            .field("wal_len", &self.log.len())
             .field("secured", &self.at.policy.is_some())
             .finish_non_exhaustive()
     }
@@ -1653,22 +1641,9 @@ impl LogStore {
                     contents,
                 };
                 save_state_in(&mut points, &mut at, &store.share_for_file())?;
-                let (file, key) =
+                let log =
                     write_fresh_wal_atomic(&mut points, &at.temp_dir, &wal_path, incarnation, 0)?;
-                let segment = Segment {
-                    file,
-                    key,
-                    len: WAL_HEADER_LEN,
-                    alloc_len: WAL_HEADER_LEN,
-                };
-                return Ok(Self::on(
-                    store,
-                    at,
-                    (segment, 0),
-                    None,
-                    checkpoint_bytes,
-                    points,
-                ));
+                return Ok(Self::on(store, at, log, None, checkpoint_bytes, points));
             }
         }
 
@@ -1727,12 +1702,11 @@ impl LogStore {
             contents,
         };
         let mut rotation = None;
-        let (segment, wal_base_rev) = match read {
+        let log = match read {
             LogRead::Rotation(read) => {
-                let base = read.next.base_revision;
                 let (segment, left) = take_up(&paths, read, &mut points)?;
                 rotation = Some(left);
-                (segment, base)
+                segment
             }
             LogRead::Log(log) => {
                 let segment = log.kept(&mut points)?;
@@ -1748,7 +1722,7 @@ impl LogStore {
                 // this log. Every kept log is opened only once the directory
                 // is synced, frames or none.
                 points.sync(StorePoint::DirectorySync, || sync_parent_dir(&wal_path))?;
-                (segment, checkpoint_rev)
+                segment
             }
             LogRead::Replaced { stale } => {
                 if stale {
@@ -1759,37 +1733,22 @@ impl LogStore {
                     // that one.
                     points.sync(StorePoint::DirectorySync, || sync_parent_dir(path))?;
                 }
-                let (file, key) = write_fresh_wal_atomic(
+                write_fresh_wal_atomic(
                     &mut points,
                     &at.temp_dir,
                     &wal_path,
                     incarnation,
                     checkpoint_rev,
-                )?;
-                let segment = Segment {
-                    file,
-                    key,
-                    len: WAL_HEADER_LEN,
-                    alloc_len: WAL_HEADER_LEN,
-                };
-                (segment, checkpoint_rev)
+                )?
             }
         };
-        Ok(Self::on(
-            store,
-            at,
-            (segment, wal_base_rev),
-            rotation,
-            checkpoint_bytes,
-            points,
-        ))
+        Ok(Self::on(store, at, log, rotation, checkpoint_bytes, points))
     }
 
-    /// A store on the `segment` that follows the state at its base revision.
     fn on(
         store: VolatileStore,
         at: StateAt,
-        (segment, wal_base_rev): (Segment, u64),
+        log: Segment,
         rotation: Option<Rotation>,
         checkpoint_bytes: u64,
         points: Points,
@@ -1801,15 +1760,10 @@ impl LogStore {
             wal_path: wal_path_for(&at.path),
             next_path: next_path_for(&at.path),
             at,
-            wal: segment.file,
-            footer_key: segment.key,
-            wal_len: segment.len,
-            wal_alloc_len: segment.alloc_len,
-            cut_pending: false,
+            log,
             checkpoint_bytes,
             durability: Durability::Available,
             compact_at: checkpoint_bytes,
-            wal_base_rev,
             rotation,
             repair: None,
             ended_workers: Vec::new(),
@@ -1857,16 +1811,13 @@ impl LogStore {
                 self.store.file_holds(brought);
             }
         }
-        (self.wal, self.footer_key) = write_fresh_wal_atomic(
+        self.log = write_fresh_wal_atomic(
             &mut self.points,
             &self.at.temp_dir,
             &self.wal_path,
             self.store.ledger.incarnation(),
             self.store.revision,
         )?;
-        self.wal_len = WAL_HEADER_LEN;
-        self.wal_alloc_len = WAL_HEADER_LEN;
-        self.wal_base_rev = self.store.revision;
         Ok(())
     }
 
@@ -1880,14 +1831,14 @@ impl LogStore {
             None => return Ok(()),
             Some(rotation) => {
                 let promotion = matches!(rotation.checkpoint, Checkpoint::Installed);
-                if !promotion && self.wal_len < self.checkpoint_bytes {
+                if !promotion && self.log.len() < self.checkpoint_bytes {
                     return Ok(());
                 }
             }
         }
         match self.advance_rotation(Advance::Join) {
             // Kept for the report of a failed checkpoint.
-            Err(_) if !self.is_stalled() && self.wal_len < self.cap() => Ok(()),
+            Err(_) if !self.is_stalled() && self.log.len() < self.cap() => Ok(()),
             done => done,
         }
     }
@@ -2038,7 +1989,8 @@ impl LogStore {
     /// and `.mlog.next` while a rotation is in progress.
     #[must_use]
     pub fn wal_len(&self) -> u64 {
-        self.wal_len
+        self.log
+            .len()
             .saturating_add(self.rotation.as_ref().map_or(0, |r| r.sealed_len))
     }
 
@@ -2068,15 +2020,15 @@ impl LogStore {
     /// checkpoint.
     pub fn compact(&mut self) -> Result<(), OpenError> {
         self.settle_log()?;
-        if self.store.revision > self.wal_base_rev {
+        if self.store.revision > self.log.base_revision() {
             self.next_name_is_free()?;
             self.repair = Some(Repair::WHOLE);
             self.repair_now()?;
         }
         // Frames that wrote nothing, which a crash left before their cut: they
         // moved no revision, and a clean stop leaves a log without a frame.
-        if self.store.revision == self.wal_base_rev && self.wal_len > WAL_HEADER_LEN {
-            self.rollback_wal_to(WAL_HEADER_LEN);
+        if self.store.revision == self.log.base_revision() && self.log.has_frames() {
+            self.log.end_at(&mut self.points, WAL_HEADER_LEN);
         }
         // A checkpoint is reported done only once the log holds nothing
         // past its end (a frame that was not committed and whose cut
@@ -2084,7 +2036,7 @@ impl LogStore {
         // no write moved the revision and no rotation was made, and once
         // every rename it made is durable: a promotion whose directory sync
         // failed is not.
-        self.settle_cut()?;
+        self.clean_log()?;
         self.settle_names()?;
         self.store.let_go(usize::MAX);
         Ok(())
@@ -2117,6 +2069,12 @@ impl LogStore {
         self.advance_rotation(Advance::Join)
     }
 
+    fn clean_log(&mut self) -> Result<(), OpenError> {
+        self.log
+            .clean(&mut self.points)
+            .map_err(OpenError::WriterLock)
+    }
+
     /// Without a rotation nothing of the store is at `.mlog.next`: a file
     /// there is someone else's, and no open takes it beside the log.
     fn next_name_is_free(&mut self) -> Result<(), OpenError> {
@@ -2124,22 +2082,6 @@ impl LogStore {
             Named::Missing => Ok(()),
             Named::File(_) | Named::Other => Err(self.stall()),
         }
-    }
-
-    /// Cuts the log appended to back to its end, durably, if a failed cut
-    /// left a frame that was not committed past it.
-    fn settle_cut(&mut self) -> Result<(), OpenError> {
-        if !self.cut_pending {
-            return Ok(());
-        }
-        self.points
-            .pass(StorePoint::FrameCut)
-            .and_then(|()| self.wal.set_len(self.wal_len))
-            .and_then(|()| self.wal.sync_all())
-            .map_err(OpenError::WriterLock)?;
-        self.cut_pending = false;
-        self.wal_alloc_len = self.wal_len;
-        Ok(())
     }
 
     /// Syncs the directory of the store if a failed sync left it due.
@@ -2181,7 +2123,7 @@ impl LogStore {
     /// what recovery requires).
     fn start_rotation(&mut self) -> Result<(), OpenError> {
         debug_assert!(self.rotation.is_none() && self.repair.is_none());
-        if self.store.revision <= self.wal_base_rev {
+        if self.store.revision <= self.log.base_revision() {
             return Ok(());
         }
         self.settle_names()?;
@@ -2189,7 +2131,7 @@ impl LogStore {
             .points
             .pass(StorePoint::Identifying)
             .ok()
-            .and_then(|()| self.wal.metadata().ok())
+            .and_then(|()| self.log.file.metadata().ok())
             .as_ref()
             .and_then(file_id);
         if !names(&self.wal_path, own) {
@@ -2202,13 +2144,13 @@ impl LogStore {
         // The sealed segment must end at `R1` for recovery: a frame that was
         // not committed and that a failed cut left past the end is cut
         // first, durably, or the rotation is refused.
-        self.settle_cut()?;
+        self.clean_log()?;
         self.points
             .pass(StorePoint::Sealing)
             .map_err(OpenError::WriterLock)?;
         // A failed seal leaves either header, both valid: the log stays
         // the one appended to.
-        seal_segment(&self.wal).map_err(OpenError::WriterLock)?;
+        seal_segment(&self.log.file).map_err(OpenError::WriterLock)?;
         let next_base = self.store.revision;
         let next = match self.create_next_segment(self.store.ledger.incarnation(), next_base) {
             Ok(next) => next,
@@ -2218,12 +2160,8 @@ impl LogStore {
         // From here every frame goes to `.mlog.next`: `.mlog` must reach
         // `R1` exactly for recovery, so nothing is appended to it again.
         self.dir_sync_due |= !next.synced;
-        let sealed_len = self.wal_len;
-        self.wal = next.file;
-        self.footer_key = next.key;
-        self.wal_len = WAL_HEADER_LEN;
-        self.wal_alloc_len = WAL_HEADER_LEN;
-        self.wal_base_rev = next_base;
+        let sealed_len = self.log.len();
+        self.log = next.segment;
         self.rotation = Some(Rotation {
             sealed_len,
             next_id: next.id,
@@ -2297,8 +2235,7 @@ impl LogStore {
         let synced = self.points.pass(StorePoint::NextDirSync).is_ok()
             && sync_parent_dir(&self.next_path).is_ok();
         Ok(NextSegment {
-            file,
-            key: FooterKey::new(&key),
+            segment: Segment::fresh(file, FooterKey::new(&key), base_revision),
             id,
             synced,
         })
@@ -2651,7 +2588,7 @@ impl LogStore {
     /// one image and the sort of one of its indexes.
     fn within_cap(&mut self, needed_end: u64) -> Result<(), ReadError> {
         let cap = self.cap();
-        if self.wal_len < cap || needed_end <= cap {
+        if self.log.len() < cap || needed_end <= cap {
             return Ok(());
         }
         let Some(rotation) = self.rotation.as_ref() else {
@@ -2836,69 +2773,16 @@ impl LogStore {
             self.settle_directory()?;
             let revision = self.store.revision;
             let incarnation = self.store.ledger.incarnation();
-            let (wal, footer_key) = write_fresh_wal_atomic(
+            self.log = write_fresh_wal_atomic(
                 &mut self.points,
                 &self.at.temp_dir,
                 &self.wal_path,
                 incarnation,
                 revision,
             )?;
-            self.wal = wal;
-            self.footer_key = footer_key;
-            self.wal_len = WAL_HEADER_LEN;
-            self.wal_alloc_len = WAL_HEADER_LEN;
-            self.cut_pending = false;
-            self.wal_base_rev = revision;
             self.compact_at = self.checkpoint_bytes;
             self.repair = None;
             self.health.checkpoint_made();
-        }
-        Ok(())
-    }
-
-    fn ensure_preallocated(&mut self, needed_end: u64) -> std::io::Result<()> {
-        let required = needed_end.saturating_add(4);
-        if required <= self.wal_alloc_len {
-            return Ok(());
-        }
-        let chunk = self
-            .wal_alloc_len
-            .clamp(MIN_PREALLOC_CHUNK, MAX_PREALLOC_CHUNK);
-        let cap = self.checkpoint_bytes.max(required);
-        // The file is longer than its allocated length only when a cut
-        // failed: the bytes it left are zero-filled with the rest.
-        let target = required
-            .max(self.wal_alloc_len.saturating_add(chunk).min(cap))
-            .max(self.wal.metadata()?.len());
-        let ahead = self
-            .points
-            .pass(StorePoint::ZerosAhead)
-            .and_then(|()| self.fill_to(target));
-        let target = match ahead {
-            // They are for the speed of the frames that follow: this one is
-            // refused only if it finds no room itself.
-            Err(error) if error.kind() == std::io::ErrorKind::StorageFull && target > required => {
-                self.wal.set_len(self.wal_alloc_len)?;
-                self.fill_to(required)?;
-                required
-            }
-            ahead => ahead.map(|()| target)?,
-        };
-        self.wal.sync_all()?;
-        self.wal_alloc_len = target;
-        self.cut_pending = false;
-        Ok(())
-    }
-
-    /// Writes zeros from the allocated length to `end`.
-    fn fill_to(&mut self, end: u64) -> std::io::Result<()> {
-        self.wal.seek(SeekFrom::Start(self.wal_alloc_len))?;
-        let zeros = [0u8; 65_536];
-        let mut written = self.wal_alloc_len;
-        while written < end {
-            let n = usize::try_from((end - written).min(zeros.len() as u64)).unwrap_or(65_536);
-            self.wal.write_all(&zeros[..n])?;
-            written += n as u64;
         }
         Ok(())
     }
@@ -2927,7 +2811,7 @@ impl LogStore {
             }
             return;
         }
-        if self.wal_len < self.compact_at {
+        if self.log.len() < self.compact_at {
             return;
         }
         let started = Instant::now();
@@ -2950,7 +2834,7 @@ impl LogStore {
         }
         if rotated.is_err() || self.rotation.is_none() {
             // A rotation that could not start waits for as much log again.
-            self.compact_at = self.wal_len.saturating_add(self.checkpoint_bytes);
+            self.compact_at = self.log.len().saturating_add(self.checkpoint_bytes);
             return;
         }
         // The worker writes the image; the writer goes on committing.
@@ -2963,8 +2847,7 @@ impl LogStore {
         self.encode_buf
             .extend_from_slice(&record_count.to_be_bytes());
         write_body(&mut self.encode_buf);
-        // Finalized in `flush_prepared_frame` once `self.wal_len` is settled
-        // after any pending WAL rotation.
+        // Finalized in `flush_frame`, where its place is known.
         finish_frame_with(&mut self.encode_buf, crc32c);
     }
 
@@ -3002,9 +2885,9 @@ impl LogStore {
         {
             return Err(ReadError::Io);
         }
-        let prev_len = self.wal_len;
+        let prev_len = self.log.len();
         stamp_frame_tag(&mut self.encode_buf, prev_len, |pos, body_len| {
-            self.footer_key.footer_tag(pos, body_len)
+            self.log.key.footer_tag(pos, body_len)
         });
         let frame_len = self.encode_buf.len() as u64;
         let needed_end = prev_len.saturating_add(frame_len);
@@ -3031,15 +2914,15 @@ impl LogStore {
             hook(LogWritePoint::BeforeAppend);
         }
         let write_ok = self
-            .ensure_preallocated(needed_end)
-            .and_then(|()| self.wal.seek(SeekFrom::Start(prev_len)))
-            .and_then(|_| self.wal.write_all(&self.encode_buf))
+            .log
+            .reserve(&mut self.points, needed_end, self.checkpoint_bytes)
+            .and_then(|()| self.log.write(&self.encode_buf))
             .and_then(|()| {
                 #[cfg(feature = "log-write-points")]
                 if let Some(hook) = self.write_hook.as_mut() {
                     hook(LogWritePoint::BeforeSync);
                 }
-                self.wal.sync_data()
+                self.log.file.sync_data()
             })
             .and_then(|()| self.points.pass(StorePoint::FrameSynced));
         #[cfg(feature = "log-write-points")]
@@ -3055,34 +2938,19 @@ impl LogStore {
         }
         match write_ok {
             Ok(()) => {
-                self.wal_len = needed_end;
+                self.log.committed(needed_end);
                 Ok(prev_len)
             }
             Err(error) => {
-                self.rollback_wal_to(prev_len);
+                self.log.end_at(&mut self.points, prev_len);
                 let no_room = error.kind() == std::io::ErrorKind::StorageFull;
-                Err(if no_room && !self.cut_pending {
+                Err(if no_room && self.log.is_clean() {
                     ReadError::Unavailable
                 } else {
                     ReadError::Io
                 })
             }
         }
-    }
-
-    /// Ends the log at `prev_len`. The cut of the file is an attempt: what
-    /// it leaves is beyond the allocated length, and `ensure_preallocated`
-    /// zero-fills it before another frame is written; a rotation cuts it
-    /// again before the seal (`cut_pending`).
-    fn rollback_wal_to(&mut self, prev_len: u64) {
-        self.cut_pending = self
-            .points
-            .pass(StorePoint::FrameCut)
-            .and_then(|()| self.wal.set_len(prev_len))
-            .and_then(|()| self.wal.sync_all())
-            .is_err();
-        self.wal_len = prev_len;
-        self.wal_alloc_len = prev_len;
     }
 
     /// What the store answers to `commands`, in turn, while the medium
@@ -3213,7 +3081,7 @@ impl LogStore {
             })
             .collect();
         if !any_wrote {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3318,7 +3186,7 @@ impl DurableStore for LogStore {
         let rev_before = self.store.revision;
         let res = self.store.expire_messages(now, after, limit);
         if self.store.revision == rev_before {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3343,7 +3211,7 @@ impl DurableStore for LogStore {
         let prev_len = self.flush_prepared_frame()?;
         let res = self.store.checkpoint_session_clock(expected, reading);
         if res.is_err() {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3373,7 +3241,7 @@ impl DurableStore for LogStore {
         let rev_before = self.store.revision;
         let res = self.store.collect_receipts(collection);
         if self.store.revision == rev_before {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3407,7 +3275,7 @@ impl DurableStore for LogStore {
         let rev_before = self.store.revision;
         let res = self.store.collect_closed_receipts(collection);
         if self.store.revision == rev_before {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3442,7 +3310,7 @@ impl DurableStore for LogStore {
         let rev_before = self.store.revision;
         let res = self.store.open_epoch(command);
         if self.store.revision == rev_before {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3475,7 +3343,7 @@ impl DurableStore for LogStore {
         };
         let res = self.store.apply_ruled(command, ruling);
         if !res.wrote() {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3511,7 +3379,7 @@ impl DurableStore for LogStore {
         };
         let res = self.store.resolve_and_fence(operation);
         if !res.fenced_now {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3537,7 +3405,7 @@ impl DurableStore for LogStore {
         };
         let res = self.store.admin(command);
         if res.is_err() {
-            self.rollback_wal_to(prev_len);
+            self.log.end_at(&mut self.points, prev_len);
         } else {
             self.maybe_compact();
         }
@@ -3596,7 +3464,7 @@ impl DurableStore for LogStore {
                 self.fenced_until_last(crate::policy_purge::page(selection))
             }
             Err(error) => {
-                self.rollback_wal_to(prev_len);
+                self.log.end_at(&mut self.points, prev_len);
                 Err(error)
             }
         }

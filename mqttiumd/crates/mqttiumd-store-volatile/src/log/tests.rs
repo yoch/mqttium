@@ -416,9 +416,9 @@ fn frames(
     let frames = commands
         .iter()
         .map(|command| {
-            let start = (world.store.wal_len + FRAME_HEADER_LEN) as usize;
+            let start = (world.store.log.len() + FRAME_HEADER_LEN) as usize;
             assert!(world.store.apply(command).wrote());
-            let end = (world.store.wal_len - FRAME_FOOTER_LEN) as usize;
+            let end = (world.store.log.len() - FRAME_FOOTER_LEN) as usize;
             std::fs::read(&world.store.wal_path).unwrap()[start..end].to_vec()
         })
         .collect();
@@ -473,14 +473,14 @@ fn the_replays_of_a_mass_of_sessions_share_one_frame() {
         })
         .collect();
     let one_frame = |world: &mut World<LogStore>, commands: &[Command]| {
-        let start = world.store.wal_len;
+        let start = world.store.log.len();
         let replies = world
             .store
             .apply_group(&commands.iter().collect::<Vec<_>>());
         let replies = replies.unwrap();
         assert!(replies.iter().all(Applied::committed_now), "{replies:?}");
         let log = std::fs::read(&world.store.wal_path).unwrap();
-        let frame = &log[start as usize..world.store.wal_len as usize];
+        let frame = &log[start as usize..world.store.log.len() as usize];
         let length = u32::from_be_bytes(frame[..4].try_into().unwrap());
         assert_eq!(
             u64::from(length) + FRAME_HEADER_LEN + FRAME_FOOTER_LEN,
@@ -943,19 +943,19 @@ fn frame_failure_does_not_mask_no_write_answers_at_max_revision() {
 
     // Inject a deterministic WAL frame write failure (read-only fd) at u64::MAX.
     world.store.store.revision = u64::MAX;
-    world.store.wal = File::open(&world.store.wal_path).expect("read-only wal");
-    let wal_len_before = world.store.wal_len;
+    world.store.log.file = File::open(&world.store.wal_path).expect("read-only wal");
+    let wal_len_before = world.store.log.len();
 
     let got_group = world
         .store
         .apply_group(&[&committed, &fresh])
         .expect("log group");
     assert_eq!(got_group, expected_group);
-    assert_eq!(world.store.wal_len, wal_len_before);
+    assert_eq!(world.store.log.len(), wal_len_before);
 
     let got_single = world.store.apply(&fresh);
     assert_eq!(got_single, expected_single);
-    assert_eq!(world.store.wal_len, wal_len_before);
+    assert_eq!(world.store.log.len(), wal_len_before);
 
     // With revision room restored, the same broken WAL fails writes with Commit.
     world.store.store.revision = saved_revision;
