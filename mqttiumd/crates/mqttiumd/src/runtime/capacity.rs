@@ -2,6 +2,63 @@
 //! and what has it tried again.
 use super::*;
 
+/// The places left in the ordinary lane, `reservations` counted as taken.
+#[inline]
+pub(super) fn ordinary_room(inputs: &Ordered, reservations: usize, limit: usize) -> usize {
+    limit.saturating_sub(inputs.ordinary() + reservations)
+}
+
+/// The most work turns in the ordinary lane, those refused and set aside
+/// included; the other sessions wait in `pending_work`. The packet of another
+/// client finds so many before it at most, and a release is offered to so many,
+/// however many sessions one message made ready. A session that has more to
+/// send takes its next turn at the front, for as long as its window lets it.
+pub(super) const LANE_TURNS: usize = 64;
+
+/// Whether the ordinary lane, with `room` places free, takes one more of the
+/// `turns`.
+#[inline]
+pub(super) fn turn_room(room: usize, turns: &SegmentedSet<SessionId>) -> bool {
+    room != 0 && turns.len() < LANE_TURNS
+}
+
+/// Whether what `park` waits for was released since its refusal, as the
+/// need's wake names it: an effect handed on by a dispatch (or more free
+/// slots in the outbox than at the refusal, a purge included), a receipt
+/// collection for the receipt window, any applied step for the results
+/// and session predicates, a credit returned or bytes evicted for the
+/// other resources. No reservation outlives the step that takes it
+/// (`Runtime::drain_inputs` asserts it), so the reservation half of a
+/// wake has already come when the input parks: what remains is its
+/// effect half or a later resource release. A larger work grant is never
+/// waited for (`Runtime::work_grant_exceeded`).
+#[inline]
+pub(super) fn park_released(releases: &Releases, free: usize, park: &Park) -> bool {
+    let seen = &park.seen;
+    match park.need.wake {
+        WakeCondition::EffectAccepted => free > park.free || releases.effects > seen.effects,
+        WakeCondition::EffectAcceptedOrResourceReleased => {
+            free > park.free
+                || releases.effects > seen.effects
+                || releases.resources > seen.resources
+        }
+        WakeCondition::ResultDelivered if park.need.resource == Resource::ReceiptSlots => {
+            releases.receipts > seen.receipts
+        }
+        WakeCondition::ResultDelivered => releases.results > seen.results,
+        // A reservation table entry: the reservation that held it has
+        // ended (see above); its effects, handed on, are the release.
+        WakeCondition::ResourceReleased if park.need.resource == Resource::Reservations => {
+            releases.resources > seen.resources || releases.effects > seen.effects
+        }
+        WakeCondition::ResourceReleased | WakeCondition::WidePlaceFree => {
+            releases.resources > seen.resources
+        }
+        // The core names the publisher (`Owner::next_woken_publisher`).
+        WakeCondition::ReceiversReady | WakeCondition::TurnGranted => false,
+    }
+}
+
 impl Runtime<'_> {
     /// The inputs of the core's lanes a pass would take: none of them may
     /// be left after a pass that made no progress unless an attempt since

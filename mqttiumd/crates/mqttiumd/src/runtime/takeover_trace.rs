@@ -1,6 +1,116 @@
 //! The records of a take-over, for the check of its model.
 use super::*;
 
+/// `model-trace`: the session and the generations of a `takeover` run
+/// (`models/takeover/README.md`, "Trace check"), and the binding its last
+/// record observed.
+pub(super) struct TakeoverTrace {
+    pub(super) session: SessionId,
+    pub(super) old: ConnectionGeneration,
+    pub(super) new: ConnectionGeneration,
+    pub(super) bound: Option<ConnectionGeneration>,
+    /// The connections' handles, the old one's first: each says whether
+    /// `finish_close` removed its peer (`ConnCore::trace_removed`).
+    pub(super) handles: [net::TakeoverHandle; 2],
+    /// The frames whose Failed `finish_close` queued since it removed a
+    /// peer of the run.
+    pub(super) failed: Vec<String>,
+    /// Whether the core's load of each task's `finished` returned true.
+    pub(super) seen: [bool; 2],
+}
+
+#[cfg(test)]
+impl TakeoverTrace {
+    pub(super) fn new(
+        session: SessionId,
+        old: ConnectionGeneration,
+        new: ConnectionGeneration,
+        handles: [net::TakeoverHandle; 2],
+    ) -> Self {
+        Self {
+            session,
+            old,
+            new,
+            bound: Some(old),
+            handles,
+            failed: Vec::new(),
+            seen: [false; 2],
+        }
+    }
+}
+
+/// `model-trace`: a frame of `connection` as a `takeover` record names it,
+/// `<effect>@<session>:<generation>`.
+pub(super) fn takeover_frame(effect: EffectId, connection: ConnectionKey) -> String {
+    format!(
+        "{}@{}:{}",
+        crate::model_trace::effect(effect),
+        connection.session.get(),
+        connection.generation.get()
+    )
+}
+
+/// `model-trace`: an input of a `takeover` run the owner is about to step.
+#[derive(Clone, Copy)]
+pub(super) enum TakeoverInput {
+    Frame(&'static str, EffectId, ConnectionKey, &'static str),
+    Closed(&'static str),
+}
+
+/// The operation and the reply of a store result the owner is about to
+/// step, when it answers a session open the owner holds, for the trace
+/// check of `models/session-open-batch` (ADR 0072 §4). The reply is the one
+/// the owner steps: after the runtime received it.
+pub(super) fn trace_open_result(
+    owner: &Owner,
+    input: &Input,
+) -> Option<(OperationId, &'static str)> {
+    let Input::StoreResult {
+        operation, reply, ..
+    } = input
+    else {
+        return None;
+    };
+    if !matches!(
+        owner.lifecycle_action_of(*operation),
+        Some(
+            SessionAction::Open { .. }
+                | SessionAction::OpenAt { .. }
+                | SessionAction::OpenWillAt { .. }
+        )
+    ) {
+        return None;
+    }
+    let reply = match reply {
+        StoreReply::Outcome(StoreOutcome::Committed(_)) => "committed",
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "refused",
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
+        _ => "other",
+    };
+    Some((*operation, reply))
+}
+
+/// The record of the owner's step of that result (`OwnerResult`): the reply
+/// it stepped, whether the operation is still in flight after the step,
+/// and the number of sessions the owner holds.
+pub(super) fn trace_owner_result(
+    owner: &Owner,
+    traced: Option<(OperationId, &'static str)>,
+) -> Option<crate::model_trace::Record> {
+    let (id, reply) = traced?;
+    let obs = json!({
+        "op": crate::model_trace::operation(id),
+        "reply": reply,
+        "live": owner.lifecycle_operation_is_live(id),
+        "sessions": owner.session_status().sessions,
+    });
+    Some(crate::model_trace::Record::new(
+        crate::model_trace::Actor::Coord,
+        "OwnerResult",
+        obs,
+    ))
+}
+
 impl Runtime<'_> {
     fn takeover_role(&self, generation: ConnectionGeneration) -> Option<&'static str> {
         let trace = self.takeover_trace.as_ref()?;

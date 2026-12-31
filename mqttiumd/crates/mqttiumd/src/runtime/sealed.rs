@@ -1,6 +1,107 @@
 //! The inputs of a connection that ends: which are still taken, and which not.
 use super::*;
 
+/// A generation between the loss of its transport (its seal, at
+/// `finish_close`) and its logical retirement (its last closing fact
+/// applied): what its close and a takeover of its session wait for, read
+/// from here and never inferred from the owner's binding, which a protocol
+/// close drops early.
+pub(super) struct ClosingGeneration {
+    /// The session it was opened on, fixed at the seal, or at the open's
+    /// commit when it was sealed while its open was outstanding.
+    pub(super) session: Option<SessionId>,
+    /// What its close ends or detaches, fixed at the seal.
+    pub(super) close_intent: Option<CloseIntent>,
+    /// Its inputs in `inputs` and `ack_inputs` not yet disposed of: none
+    /// of it is ever deferred once sealed.
+    pub(super) undisposed_inputs: u32,
+    /// The packet identifiers of fresh publications of it that were
+    /// discarded, sealed, each with the ingress order of the earliest one:
+    /// a PUBREL of one received after it is discarded too, one received
+    /// before it is not, whenever either is taken.
+    pub(super) suppressed_pubrels: BTreeMap<mqttiumd_contract::ids::InboundPacketId, u64>,
+    /// Its session open was outstanding at the seal and is not yet
+    /// resolved: its commit queues its closing facts then.
+    pub(super) opening: bool,
+    /// Its close intent, an end of its session or a detach other than one
+    /// from Never to Never (`intent_gates_successor`), is queued and has not
+    /// yet been taken into the lifecycle order: until then a
+    /// successor of its Client Identifier waits, settled or not
+    /// (`takeover_blocked_by`). Its transport's close, applied meanwhile,
+    /// unbinds the session in the owner, which then still holds neither
+    /// the end nor the deadline of a finite expiry: a successor's open
+    /// would resume a session this generation ended or that has expired.
+    pub(super) intent_queued: bool,
+    /// The close condition was found to hold: it holds from then on
+    /// (`is_settled`).
+    pub(super) settled: std::cell::Cell<bool>,
+}
+
+impl ClosingGeneration {
+    /// The close condition: every accepted input of the generation is
+    /// disposed of, and no release of its session is unresolved (none
+    /// recorded and not submitted, none submitted and unanswered, none
+    /// fenced and owed again). The release's `Persist` goes to the
+    /// writer's ordinary lane and the close's detach or end to its control
+    /// lane, which the writer serves first: only the answer proves the
+    /// release committed.
+    ///
+    /// Once found to hold, it holds until the record retires: nothing of
+    /// the generation is left to dispose of or release, and a release of
+    /// the session started later belongs to a successor that resumed it,
+    /// whose own close waits for it. Read again, it would let that
+    /// successor's release hold this generation's last closing fact, and
+    /// with it the record's retirement, for as long as the release lasts.
+    #[inline]
+    pub(super) fn is_settled(&self, owner: &Owner) -> bool {
+        if self.settled.get() {
+            return true;
+        }
+        let settled = self.undisposed_inputs == 0
+            && self
+                .session
+                .is_none_or(|session| !owner.releases_unresolved(session));
+        // An open outstanding at the seal has not told the session yet.
+        self.settled.set(settled && !self.opening);
+        settled
+    }
+
+    /// A fresh publication of `packet_id`, received at `ingress_order`,
+    /// is discarded: a later PUBREL of its identifier goes with it.
+    pub(super) fn suppress(
+        &mut self,
+        packet_id: mqttiumd_contract::ids::InboundPacketId,
+        ingress_order: u64,
+    ) {
+        let earliest = self
+            .suppressed_pubrels
+            .entry(packet_id)
+            .or_insert(ingress_order);
+        *earliest = (*earliest).min(ingress_order);
+    }
+
+    /// Whether a PUBREL of `packet_id` received at `ingress_order` follows
+    /// a discarded fresh publication of its identifier: in ingress order,
+    /// whatever the order in which the lanes give them.
+    pub(super) fn suppresses(
+        &self,
+        packet_id: mqttiumd_contract::ids::InboundPacketId,
+        ingress_order: u64,
+    ) -> bool {
+        self.suppressed_pubrels
+            .get(&packet_id)
+            .is_some_and(|discarded| *discarded < ingress_order)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CloseIntent {
+    pub(super) expiry: SessionExpiry,
+    pub(super) observed_at: u64,
+    pub(super) explicit: bool,
+    pub(super) will: Option<bool>,
+}
+
 impl Runtime<'_> {
     /// The close condition of `generation` (`ClosingGeneration::is_settled`),
     /// which holds for a generation not sealed or already retired. Tests.

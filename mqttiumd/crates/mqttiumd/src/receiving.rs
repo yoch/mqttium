@@ -188,7 +188,7 @@ impl Window {
         self.find(id).is_some()
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn serial(&self, id: u16) -> Option<u64> {
         self.find(id).map(|at| self.open[at].serial)
     }

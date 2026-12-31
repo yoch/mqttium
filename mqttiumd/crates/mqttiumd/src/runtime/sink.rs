@@ -6,6 +6,62 @@ use super::*;
 use crate::emission::{Lent, Taken};
 use mqttiumd_contract::live::{Line, Qos0Frame};
 
+pub(super) struct Sink<'a, 'b> {
+    pub(super) writer: &'a mut StoreHandle<'b>,
+    pub(super) peers: &'a mut PeerTable,
+    /// `Runtime::incumbents`.
+    pub(super) incumbents: &'a SegmentedMap<SessionId, ConnectionGeneration>,
+    pub(super) events: crate::events::Counted<'a>,
+    pub(super) inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
+    pub(super) lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
+    pub(super) reply_pools: &'a Arc<crate::writer::permits::ReplyPools>,
+    pub(super) lifecycle_ops: &'a [OperationId],
+    pub(super) outbox_lifecycle_resolves: &'a mut BTreeSet<EffectId>,
+    pub(super) will_reads: &'a mut Option<EffectId>,
+    pub(super) work_reads: &'a mut ScopedSeqMap<EffectId, SessionId>,
+    /// `Runtime::writer_pending`, kept as the sink submits requests.
+    pub(super) writer_pending: &'a mut usize,
+    #[cfg(feature = "model-trace")]
+    pub(super) sessions: &'a Sessions,
+    pub(super) bindings: &'a SegmentedMap<SessionId, ConnectionGeneration>,
+    #[cfg(feature = "test-hooks")]
+    pub(super) hooks: &'a Hooks,
+    #[cfg(feature = "test-hooks")]
+    pub(super) emission_barriers: &'a mut VecDeque<HeldEmission>,
+    #[cfg(feature = "test-hooks")]
+    pub(super) releasing_qos0: bool,
+    pub(super) timers: &'a mut timers::Timers,
+    pub(super) inputs: &'a mut Ordered,
+    pub(super) queued_work_sessions: &'a mut SegmentedSet<SessionId>,
+    /// The work notifications that wait for an ordinary place
+    /// (`Runtime::queue_work`): a CONNACK's, when the lane has none.
+    pub(super) pending_work: &'a mut Turns,
+    pub(super) terminal_inputs: &'a mut Results,
+    pub(super) terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
+    pub(super) ordinary_reserved: usize,
+    /// The page of a Will waits in the common line, with the room of an answer.
+    pub(super) will_page_waits: bool,
+    pub(super) frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
+    /// What the live messages give back.
+    pub(super) live: &'a net::LiveTotals,
+    /// Read, never copied: the sink is built at every step.
+    pub(super) limits: &'a Limits,
+    pub(super) close: &'a mut Vec<(ConnectionGeneration, &'static str)>,
+    pub(super) output_ended: &'a mut Vec<ConnectionGeneration>,
+    pub(super) mark_pending_peers: &'a mut Vec<ConnectionGeneration>,
+    /// The session clock: that of a closing reply it queues.
+    pub(super) clock: &'a BrokerClock,
+    pub(super) pending_work_targets: &'a mut Vec<SessionId>,
+    pub(super) wake_control: bool,
+    pub(super) session_change: Option<AppliedSessionChange>,
+    pub(super) error: Option<Failure>,
+    /// Debug builds: the turn's clock, the run's start and the CONNECT
+    /// budget, for the assertion that no answer enters the output of a
+    /// CONNECT past its budget (`Runtime::assert_within_budget`).
+    #[cfg(debug_assertions)]
+    pub(super) budget: Option<(Instant, Instant, Duration)>,
+}
+
 impl Sink<'_, '_> {
     /// Whether the lane of the frames' ends has room for one more.
     fn terminal_room(&self) -> bool {

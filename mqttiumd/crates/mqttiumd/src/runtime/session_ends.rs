@@ -204,10 +204,6 @@ impl Runtime<'_> {
             ),
             "a work turn outlived its session"
         );
-        #[cfg(feature = "test-hooks")]
-        self.held_for_hooks
-            .work_cache
-            .retain(|_, item| item.target != retired);
         // Accepted reads retain their bounded effect correlation until their
         // reply arrives. SessionId is never reused, so that reply can then be
         // disposed without resurrecting work or retaining a tombstone.

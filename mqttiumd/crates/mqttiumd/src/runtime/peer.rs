@@ -944,8 +944,7 @@ impl Peer {
         self.receiving.as_ref().is_some_and(|w| w.contains(id))
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[inline]
+    #[cfg(test)]
     pub(super) fn receiving_serial(&self, id: u16) -> Option<u64> {
         self.receiving.as_ref().and_then(|w| w.serial(id))
     }

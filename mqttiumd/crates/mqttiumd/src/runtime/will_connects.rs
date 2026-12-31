@@ -1,6 +1,19 @@
 //! The CONNECTs that wait until the Will that their session left is settled.
 use super::*;
 
+pub(super) struct PendingWillConnect {
+    pub(super) connect: codec::Connect,
+    pub(super) awaiting: bool,
+    /// The store answered that nothing keeps the session from opening, and the
+    /// core does not know the connection yet: it awaits its settings.
+    pub(super) answered: bool,
+    pub(super) reported_pending: bool,
+    /// When it asks the store, not before, whether its client still has a
+    /// Will. None once it asked, until that Will goes or has its last answer
+    /// (`will_went`).
+    pub(super) retry_at: Option<Instant>,
+}
+
 impl Runtime<'_> {
     /// The CONNECT of `generation` waits until the Will that its session left
     /// is settled (`pump_will_connects`). To close the incumbent of that

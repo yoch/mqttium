@@ -703,3 +703,69 @@ impl Peer {
         true
     }
 }
+
+impl Runtime<'_> {
+    /// The cold state of an active connection before its input is read:
+    /// a blocked output still waiting, deferred publications, requests, a
+    /// held prefix and a held packet answered with a frame while its output
+    /// refused one and a frame of it is still owed (`answer_waits`).
+    /// `Some(backpressured)`, or `None` when it closed (cold: a plain
+    /// connection has no cold state).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn cold_peer_prelude(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<Option<bool>, Failure> {
+        let backpressured = {
+            self.peers.get_mut(&generation).is_some_and(|peer| {
+                if let Some(effect) = peer.blocked_output()
+                    && self
+                        .owner
+                        .outbox()
+                        .pending()
+                        .any(|pending| pending.id() == effect)
+                {
+                    peer.output_awaited()
+                } else {
+                    if let Some(c) = peer.cold.as_mut() {
+                        c.blocked_output = None;
+                    }
+                    peer.gc_cold();
+                    false
+                }
+            })
+        };
+        if !backpressured {
+            self.retry_deferred_publish(generation)?;
+        }
+        self.serve_requests(generation)?;
+        // A held packet that cannot fit keeps its place. Repeated
+        // polls of the same retained packet are not reader progress.
+        let blocked_prefix = self
+            .peers
+            .get(&generation)
+            .is_some_and(Peer::lookahead_blocked);
+        // After the end of the input, its turn gives up the publication that
+        // waits (`input_end_turn`).
+        if blocked_prefix
+            && self
+                .peers
+                .get(&generation)
+                .filter(|peer| !peer.io.input_ended())
+                .and_then(|peer| peer.receiving.as_ref())
+                .is_some_and(|window| window.all_wait_for_remote_pubrel())
+        {
+            // What is kept behind, then the held packet, came first.
+            self.close_decided(generation, "receive_lookahead_capacity")?;
+            return Ok(None);
+        }
+        let answer_held = self
+            .peers
+            .get(&generation)
+            .and_then(|peer| peer.cold.as_deref())
+            .and_then(|cold| cold.held_packet.as_ref())
+            .is_some_and(|&(first, ..)| self.answer_held(generation, first, 0, &mut None));
+        Ok(Some(backpressured || blocked_prefix || answer_held))
+    }
+}

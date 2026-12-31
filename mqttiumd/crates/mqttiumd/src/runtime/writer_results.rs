@@ -273,14 +273,6 @@ impl Runtime<'_> {
                                 Some((effect, operation, reply));
                         }
                         #[cfg(feature = "test-hooks")]
-                        if let StoreReply::Outcome(StoreOutcome::Committed(
-                            CommitFacts::DeliveryFinished { delivery, .. }
-                            | CommitFacts::DeliveryConsumed { delivery, .. },
-                        )) = reply
-                        {
-                            self.held_for_hooks.work_cache.remove(&delivery);
-                        }
-                        #[cfg(feature = "test-hooks")]
                         if matches!(
                             reply,
                             StoreReply::Outcome(StoreOutcome::Committed(

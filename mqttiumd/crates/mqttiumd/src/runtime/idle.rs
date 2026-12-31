@@ -1,6 +1,15 @@
 //! How long the coordinator may wait once nothing is left to do.
 use super::*;
 
+/// The periodic wait cap restored by comparison tests.
+pub(super) const IDLE_TICK: Duration = Duration::from_millis(20);
+
+/// Upper bound of a wait while a session deadline owed on
+/// `CLOCK_BOOTTIME` has no live boot-time timer armed at it
+/// (`SessionDeadlines::fallback`): a suspend may bring it forward with
+/// nothing to signal the coordinator, which then checks it this often.
+pub(super) const TIMER_FALLBACK_RECHECK: Duration = Duration::from_millis(20);
+
 impl Runtime<'_> {
     /// The earliest instant of a core deadline a pass can queue: a token
     /// already due at `now` whose lane has no room for it stays among the

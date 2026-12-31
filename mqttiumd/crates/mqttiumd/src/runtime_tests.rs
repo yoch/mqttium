@@ -9008,14 +9008,6 @@ fn an_actual_held_work_page_cannot_repopulate_a_retired_session_cache() {
         runtime.drain_inputs().unwrap();
         assert!(
             runtime
-                .held_for_hooks
-                .work_cache
-                .values()
-                .all(|item| item.target != old_sid),
-            "retired_work_page_repopulated_cache"
-        );
-        assert!(
-            runtime
                 .stored_reads
                 .in_flight
                 .values()

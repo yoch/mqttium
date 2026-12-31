@@ -232,7 +232,7 @@ mod harnesses {
         let ack = closure();
         let boundary = closure();
         let mut selected = None;
-        let result = collection(registered, sweep, pressure, len, count, ack, |i| {
+        let result = collection(registered, sweep, pressure, count, ack, |i| {
             selected = Some(i);
             boundary
         });

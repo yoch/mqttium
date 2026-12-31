@@ -1,6 +1,39 @@
 //! The places for the answers of the store: a request leaves only with one.
 use super::*;
 
+/// A resource whose answer the owner disposes of, reserved before the
+/// effect that asks for it is emitted (`Runtime::check_reservations`).
+/// Tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Reserved {
+    /// The answer of a lifecycle `Persist`.
+    Persist,
+    /// The answer of a business `Persist`, of a business resolution or of
+    /// a Will read: a place of the writer's reply storage.
+    Reply,
+    /// A continuation of the core: not reserved, bounded. It takes no
+    /// ordinary place (`ordinary_room`); the core runs one QoS 0
+    /// continuation and one release wake at a time, each with one
+    /// `Continue` in the box or in the lane.
+    Continuation,
+}
+
+#[cfg(test)]
+impl Reserved {
+    pub(super) const ALL: [Self; 3] = [Self::Persist, Self::Reply, Self::Continuation];
+}
+
+/// One quota of a `Reserved` resource: the effects queued in the box that
+/// will take a charge, the charges held, and their bound. Tests.
+#[cfg(test)]
+pub(super) struct Quota {
+    pub(super) name: &'static str,
+    pub(super) queued: usize,
+    pub(super) held: usize,
+    pub(super) total: usize,
+}
+
 impl Runtime<'_> {
     /// The control inputs that may still be queued. The bound applies to
     /// the inputs no attempt refused: one the core refused waits for a

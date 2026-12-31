@@ -2,6 +2,14 @@
 //! connection, its timers and its counts.
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct AppliedSessionChange {
+    pub(super) operation: OperationId,
+    pub(super) connection: Option<ConnectionGeneration>,
+    pub(super) client_id: mqttiumd_contract::packet::SharedBytes,
+    pub(super) change: SessionChange,
+}
+
 impl Runtime<'_> {
     /// Apply the adapter responsibility before any following network effect
     /// can leave the outbox. The pure owner has already applied this exact

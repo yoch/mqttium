@@ -838,6 +838,7 @@ impl Deliveries {
         &self.rows
     }
 
+    #[cfg(test)]
     pub(super) fn iter(&self) -> impl Iterator<Item = (usize, &Delivery)> {
         self.rows.iter()
     }

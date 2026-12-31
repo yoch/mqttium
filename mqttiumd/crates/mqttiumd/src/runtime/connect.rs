@@ -2,6 +2,61 @@
 //! refusals, until its session is asked for.
 use super::*;
 
+pub(super) struct PendingSession {
+    pub(super) client_id: mqttiumd_contract::packet::SharedBytes,
+    pub(super) connection: ConnectionGeneration,
+    pub(super) operation: Option<OperationId>,
+    pub(super) close_intent: Option<CloseIntent>,
+    /// The time at which the Will that its open takes back would be published.
+    pub(super) takes_back_before: Option<u64>,
+}
+
+/// What `Runtime::admit_connect` decided for a CONNECT.
+pub enum ConnectAdmission {
+    /// Served now by `Runtime::connect`.
+    Ready,
+    /// Waits for the verdict on its credentials.
+    Pending,
+    /// Refused by its ClientID's own rules, before any credential.
+    Answered,
+}
+
+/// An assigned ClientID: `prefix`, then 128 random bits written as
+/// Mosquitto writes them (8-4-4-4-12 uppercase hexadecimal digits).
+pub(super) fn assigned_client_id(prefix: &str) -> Result<String, Failure> {
+    use std::fmt::Write as _;
+    let mut bits = [0u8; 16];
+    #[cfg(test)]
+    let drawn =
+        ASSIGNED_ID_BITS.with(|seam| seam.borrow_mut().as_mut().map(|draw| draw(&mut bits)));
+    #[cfg(not(test))]
+    let drawn: Option<()> = None;
+    if drawn.is_none() {
+        getrandom::fill(&mut bits).map_err(|_| Failure::plain("random_unavailable"))?;
+    }
+    let mut id = String::with_capacity(prefix.len() + 36);
+    id.push_str(prefix);
+    for (index, byte) in bits.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        let _ = write!(id, "{byte:02X}");
+    }
+    Ok(id)
+}
+
+/// A draw of the bits of an assigned ClientID (tests of collisions).
+#[cfg(test)]
+pub(crate) type AssignedIdDraw = Box<dyn FnMut(&mut [u8; 16])>;
+
+#[cfg(test)]
+thread_local! {
+    /// Draws the bits of the next assigned ClientIDs in place of the
+    /// system's random source (tests of collisions).
+    pub(crate) static ASSIGNED_ID_BITS: std::cell::RefCell<Option<AssignedIdDraw>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Runtime<'_> {
     /// Whether a CONNECT can be served now, before `connect`: `Pending`
     /// when its password must be checked off the coordinator (the verdict

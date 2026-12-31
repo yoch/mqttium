@@ -1,6 +1,88 @@
 //! A turn of the coordinator: its phases in their order, and how it ends.
 use super::*;
 
+/// How a pass of the coordinator's served loop ends (`Runtime::after_pass`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassEnd {
+    /// Something runnable is left: another pass at once.
+    Again(Runnable),
+    /// Every input left waits for a resource whose release signals the
+    /// coordinator's `Wake`, the first named; the wait ends at a signal or
+    /// at the instant, if any. Named only by the tests of the decision
+    /// (`after_pass`): the served loop's wait ends the same way.
+    #[cfg(test)]
+    WaitFor(Blocked, Option<Instant>),
+    /// Nothing is left: the wait ends at a signal or at the instant.
+    WaitUntil(Option<Instant>),
+}
+
+impl PassEnd {
+    /// The wait from `now`: `None` for another pass at once,
+    /// `Duration::MAX` for a wait only a signal ends. Tests.
+    #[cfg(test)]
+    pub(crate) fn timeout(self, now: Instant) -> Option<Duration> {
+        self.wait_until()
+            .map(|until| crate::wake::wait_left(until, now))
+    }
+
+    /// The wait: `None` for another pass at once, `Some(None)` for a wait
+    /// only a signal ends, `Some(Some(instant))` for a wait that ends at the
+    /// instant at the latest. The served loop and the replay harness both
+    /// measure the time left from it (`wake::wait_left`).
+    pub(crate) fn wait_until(self) -> Option<Option<Instant>> {
+        match self {
+            Self::Again(_) => None,
+            #[cfg(test)]
+            Self::WaitFor(_, until) => Some(until),
+            Self::WaitUntil(until) => Some(until),
+        }
+    }
+}
+
+/// Why a pass is followed by another at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Runnable {
+    /// A message-expiry page or a session-expiry batch can go on, or a
+    /// policy reload's step can act (`Runtime::reload_immediate_work`).
+    ScanLeft,
+    /// The pass made progress and left work, or a report came that woke
+    /// nobody (`Runtime::tell_if_room_waits`).
+    Progress,
+    /// An input no attempt refused since the last productive pass.
+    Untried,
+}
+
+/// What the work a waiting pass left waits for, the first found (tests).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Blocked {
+    /// The core refused an input for this resource.
+    Core(Resource),
+    /// Inputs behind one refused, or packets deferred for a credit.
+    Inputs,
+    /// Replies of the store readable in the writer's lanes, for which the
+    /// coordinator's lanes have no admission room: the coordinator's own
+    /// steps free it.
+    WriterReplies,
+    /// Effects an adapter refused (a writer lane, an output queue, a limit
+    /// of requests in flight).
+    Submission,
+    /// Retained output waiting for its connection's output queue.
+    Output,
+    /// Work turns waiting for room in the ordinary lane.
+    OrdinaryRoom,
+    /// Connections with input or work left (`pending_peers`).
+    Peers,
+    /// CONNECTs waiting for their Will barrier.
+    WillBarrier,
+    /// A message-expiry sweep the writer's control lane refused.
+    WriterControlLane,
+}
+
+/// A summary of the observations counted is written this long after the
+/// first pass that found one unwritten.
+pub(super) const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
+
 impl Runtime<'_> {
     /// One pass over every source, in the fixed order of the reactor, at
     /// `now`, read once by the caller for the whole pass: the served loop

@@ -140,17 +140,6 @@ impl Runtime<'_> {
                 .map_err(event_failure)?;
             return Ok(());
         }
-        #[cfg(feature = "test-hooks")]
-        for item in page.items.as_slice() {
-            if self.held_for_hooks.work_cache.len() >= self.limits.capacities().delivery_rows()
-                && !self.held_for_hooks.work_cache.contains_key(&item.delivery)
-            {
-                return Err(Failure::plain("work_cache_budget"));
-            }
-            self.held_for_hooks
-                .work_cache
-                .insert(item.delivery, item.clone());
-        }
         self.queue(Input::WorkPage {
             effect,
             session,

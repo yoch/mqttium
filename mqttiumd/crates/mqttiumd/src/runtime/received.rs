@@ -467,3 +467,89 @@ impl Runtime<'_> {
         })
     }
 }
+
+impl Runtime<'_> {
+    /// A PUBACK the owner ignored, journalled (cold).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn journal_puback_ignored(
+        &self,
+        connection: ConnectionKey,
+        packet_id: OutboundPacketId,
+        reason: u8,
+        target: Option<PubackTarget>,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        self.counted()
+            .emit(
+                "puback_ignored",
+                puback_fields(connection, packet_id, reason, target, None, code),
+            )
+            .map_err(event_failure)
+    }
+
+    /// The deliveries that an acknowledgement read now would name (tests).
+    #[cfg(test)]
+    pub(super) fn awaited_acks(&self) -> Vec<(ConnectionKey, OutboundPacketId)> {
+        self.peers
+            .iter()
+            .filter_map(|(&generation, peer)| {
+                let session = peer.session?;
+                Some(ConnectionKey {
+                    session,
+                    generation,
+                })
+            })
+            .flat_map(|connection| {
+                self.owner
+                    .outgoing_packet_ids(connection.session)
+                    .filter(move |&packet_id| self.ack_target(connection, packet_id).is_some())
+                    .map(move |packet_id| (connection, packet_id))
+            })
+            .collect()
+    }
+
+    /// The delivery that an acknowledgement read now names
+    /// (`Owner::sent_ack_target`), unless its frame was given up.
+    pub(super) fn ack_target(
+        &self,
+        connection: ConnectionKey,
+        packet_id: OutboundPacketId,
+    ) -> Option<PubackTarget> {
+        let target = self.owner.sent_ack_target(connection, packet_id)?;
+        #[cfg(feature = "test-hooks")]
+        if self
+            .held_for_hooks
+            .emission_barriers
+            .iter()
+            .any(|held| held.effect.id() == target.frame)
+        {
+            return None;
+        }
+        let unsent_from = self
+            .peers
+            .get(&connection.generation)?
+            .cold
+            .as_deref()
+            .and_then(|cold| cold.unsent_from);
+        unsent_from
+            .is_none_or(|first| target.frame.sequence < first)
+            .then_some(target)
+    }
+
+    pub(super) fn admit_generation(
+        &self,
+        generation: ConnectionGeneration,
+    ) -> Result<bool, Failure> {
+        if self.peers.contains_key(&generation) {
+            return Ok(true);
+        }
+        self.events
+            .emit(
+                "stale_generation_ignored",
+                json!({"connection":generation.get().to_string()}),
+            )
+            .map_err(event_failure)?;
+        Ok(false)
+    }
+}

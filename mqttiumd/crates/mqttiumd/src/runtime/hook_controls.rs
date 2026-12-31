@@ -4,7 +4,6 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct HeldForHooks {
-    pub(super) work_cache: BTreeMap<DeliveryId, WorkItem>,
     pub(super) deferred_work: VecDeque<Response>,
     pub(super) emission_barriers: VecDeque<HeldEmission>,
     pub(super) last_consume_result: Option<(EffectId, OperationId, StoreReply)>,

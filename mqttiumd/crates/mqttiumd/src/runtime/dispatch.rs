@@ -85,8 +85,6 @@ macro_rules! sink_of {
             sessions: &$runtime.sessions,
             bindings: $runtime.sessions.bindings(),
             #[cfg(feature = "test-hooks")]
-            work_cache: &$runtime.held_for_hooks.work_cache,
-            #[cfg(feature = "test-hooks")]
             hooks: &$runtime.hooks,
             #[cfg(feature = "test-hooks")]
             emission_barriers: &mut $runtime.held_for_hooks.emission_barriers,

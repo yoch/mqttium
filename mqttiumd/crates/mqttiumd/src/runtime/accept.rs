@@ -1,6 +1,26 @@
 //! The transports that come in: the room there is for each, and its connection.
 use super::*;
 
+/// A transport accepted when there was no room for it: it waits
+/// (`Runtime::next_newcomer`), and those of its listener behind it.
+pub(super) struct Newcomer {
+    pub(super) listener: ListenerId,
+    pub(super) stream: std::net::TcpStream,
+    /// The late connection whose room it took, if any: the room is for it.
+    pub(super) room_of: Option<ConnectionGeneration>,
+}
+
+/// What there is for the next transport of a listener (`Runtime::room`).
+pub(super) enum Room {
+    Free,
+    /// That of a late connection of this listener.
+    Late(ListenerId),
+    /// None before a TLS handshake ends, or a silent client is late.
+    Later,
+    /// None: it is refused.
+    None,
+}
+
 impl Runtime<'_> {
     /// The open connections `listener` accepted.
     fn connections_of(&self, listener: ListenerId) -> usize {
@@ -344,5 +364,34 @@ impl Runtime<'_> {
             return Ok(false);
         }
         self.enter(listener, stream)
+    }
+}
+
+impl Runtime<'_> {
+    /// The handshake of `generation` ended at `at`, after `elapsed`. The time
+    /// of its CONNECT starts there: that of the handshake was its own.
+    pub(super) fn authenticated(
+        &mut self,
+        generation: ConnectionGeneration,
+        at: Instant,
+        elapsed: Duration,
+    ) -> Result<(), Failure> {
+        let at = self.elapsed_ns(at);
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            if peer.is_arriving()
+                && let Some(on) = self.listeners.get_mut(peer.listener.index())
+            {
+                on.arriving -= 1;
+            }
+            peer.created_ns = at;
+            self.peer_deadlines
+                .arm(generation, peer, self.started, self.progress_at);
+        }
+        crate::events::lifecycle::tls_authenticated(
+            &self.events,
+            generation,
+            elapsed.as_micros() as u64,
+        )
+        .map_err(event_failure)
     }
 }

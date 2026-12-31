@@ -3,6 +3,18 @@
 //! the order of the frames, and gives back what the frame held.
 use super::*;
 
+pub(super) struct PendingFrame {
+    pub(super) connection: ConnectionKey,
+    pub(super) kind: FrameKind,
+    pub(super) packet_id: Option<u16>,
+    pub(super) receive_serial: Option<u64>,
+    pub(super) terminal: Option<Terminal>,
+    pub(super) wire_released: bool,
+    pub(super) was_retained: bool,
+    /// The frame recorded before it on its connection (`Peer::last_frame`).
+    pub(super) before: FrameLink,
+}
+
 impl Runtime<'_> {
     /// Collect exact frame facts independently of whether transport retirement
     /// was requested. A terminal task does not order the other input channel.
@@ -529,5 +541,25 @@ impl Runtime<'_> {
                 total: bytes as u64,
             },
         })
+    }
+}
+
+impl Runtime<'_> {
+    pub(super) fn retained_write_failed(
+        &self,
+        effect: EffectId,
+        frame: &PendingFrame,
+        code: &str,
+    ) -> Result<(), Failure> {
+        if frame.was_retained {
+            self.counted()
+                .emit(
+                    "frame_failed",
+                    json!({"connection":frame.connection.generation.get().to_string(),
+                "details":{"effect":effect_text(effect),"packet_kind":frame.kind.as_str(),"code":code}}),
+                )
+                .map_err(event_failure)?;
+        }
+        Ok(())
     }
 }
