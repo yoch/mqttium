@@ -81,8 +81,8 @@ pub(super) fn answer_flush() -> (&'static str, u32) {
     wake_site(
         "src/writer/turns.rs",
         include_str!("../writer/turns.rs"),
-        "            if woke {\n                #[cfg(test)]\n                crate::wake::announce_answers_for_test(answers);\n                lane.wake.wake();\n            }\n            if !lane.pending_control.is_empty()",
-        "lane.wake.wake();",
+        "            crate::wake::announce_answers_for_test(answers);\n            self.answers_left();",
+        "self.answers_left();",
     )
 }
 

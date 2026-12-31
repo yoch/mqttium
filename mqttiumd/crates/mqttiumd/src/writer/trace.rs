@@ -364,7 +364,7 @@ pub(super) fn trace_page_run(
 pub(super) fn trace_lifecycle_served(
     store: &StoreBackend,
     traced: Option<TracedLifecycle>,
-    response: &Response,
+    reply: StoreReply,
 ) -> Option<crate::model_trace::Record> {
     use mqttiumd_contract::outcome::{RejectReason, StoreOutcome};
     match traced? {
@@ -374,16 +374,13 @@ pub(super) fn trace_lifecycle_served(
             true,
         )),
         TracedLifecycle::Resolve(operation, before) => {
-            let outcome = match response {
-                Response::Store { reply, .. } => match reply {
-                    StoreReply::Outcome(StoreOutcome::Committed(_)) => "committed",
-                    StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)) => {
-                        "fenced"
-                    }
-                    StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "refused",
-                    StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
-                    _ => "other",
-                },
+            let outcome = match reply {
+                StoreReply::Outcome(StoreOutcome::Committed(_)) => "committed",
+                StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)) => {
+                    "fenced"
+                }
+                StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "refused",
+                StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
                 _ => "other",
             };
             let obs = json!({

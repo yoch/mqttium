@@ -990,7 +990,7 @@ impl GroupRun {
     fn established(&self, group: usize) -> Vec<String> {
         let mut wrong = Vec::new();
         for &(_, operation) in &self.observed.borrow().formed[group] {
-            match self.writer_loop.store.established(operation) {
+            match self.writer_loop.service.store.established(operation) {
                 Ok(Some(StoreOutcome::Committed(_))) => {}
                 other => wrong.push(format!(
                     "{operation:?} of group {group} is not established: {other:?}"
@@ -1187,13 +1187,15 @@ fn a_cancel_the_writer_sets_signals_the_coordinator() {
         WriterTurn::Wait { stalled: false, .. }
     ));
     run.writer_loop
+        .service
+        .teller
         .events
         .fail_next_write_for_test("store_result");
     run.submit(0, 1);
     let _ = run.writer.wake.take();
     assert!(matches!(run.turn(), WriterTurn::Again));
     assert!(
-        run.writer_loop.cancel.load(Ordering::SeqCst),
+        run.writer_loop.service.teller.cancel.load(Ordering::SeqCst),
         "the refused journal record cancelled the run"
     );
     assert!(
@@ -1966,7 +1968,10 @@ fn a_medium_that_takes_nothing_leaves_both_lanes_without_a_decision() {
             LogicalOwnerId::new(0),
             OperationSeq::new(operation),
         );
-        assert!(matches!(writer_loop.store.established(operation), Ok(None)));
+        assert!(matches!(
+            writer_loop.service.store.established(operation),
+            Ok(None)
+        ));
     }
     drop(writer_loop);
     let _ = std::fs::remove_dir_all(dir);
@@ -2257,7 +2262,7 @@ fn a_refusal_of_the_store_is_a_step_of_a_stop() {
     let dir = directory("refusal");
     let (writer, mut writer_loop, boot) = booted(&dir);
     writer_loop.refuse_writes(true);
-    let cancel = Arc::clone(&writer_loop.cancel);
+    let cancel = Arc::clone(&writer_loop.service.teller.cancel);
     let mut steps_of_an_open = |sequence| {
         let before = writer.ending.steps();
         let open = lifecycle_open(&boot, sequence, b"refused");
@@ -2282,12 +2287,12 @@ fn a_limit_that_refused_ends_the_wait_of_the_writer() {
     let dir = directory("refusals");
     let clock = crate::mono::Frozen::at(Instant::now());
     let (_writer, mut writer_loop, _boot) = booted(&dir);
-    writer_loop.state.refusals.refused(
+    let service = &mut writer_loop.service;
+    service.refusals.refused(
         Adds::Will,
         None,
-        &writer_loop.store,
-        &writer_loop.events,
-        &writer_loop.cancel,
+        &service.store,
+        &service.teller,
         clock.now(),
     );
     let half = refusals::QUIET / 2;

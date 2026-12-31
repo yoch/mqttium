@@ -542,11 +542,8 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir(&dir).unwrap();
-    let (mut store, boot) = bootstrap(&dir.join("store.sqlite")).unwrap();
+    let (store, boot) = bootstrap(&dir.join("store.sqlite")).unwrap();
     let events = Events::open(&dir.join("events.jsonl")).unwrap();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let hooks = Hooks::default();
-    let mut state = BusinessState::default();
     let connection = ConnectionGeneration::new(7);
     let client = SharedBytes::copy_from(b"sensor", MAX_CLIENT).unwrap();
     let operation = |n| {
@@ -594,17 +591,11 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         now: 0,
         will: Some(spec),
     };
-    let first = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(
-            lifecycle(1, open(spec.clone())),
-            crate::writer::ReplyPermit::none(),
-        ),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+    let mut service = Service::new(store, events.clone(), Hooks::default(), Arc::default());
+    let first = service.control(ControlRequest::Lifecycle(
+        lifecycle(1, open(spec.clone())),
+        crate::writer::ReplyPermit::none(),
+    ));
     let session = match first {
         ControlResponse::Lifecycle {
             operation: id,
@@ -616,17 +607,10 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         } if id == operation(1) => session,
         _ => panic!("real Will Open did not commit"),
     };
-    let barrier = control_response(
-        &mut store,
-        ControlRequest::WillBarrier {
-            connection,
-            client: client.clone(),
-        },
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+    let barrier = service.control(ControlRequest::WillBarrier {
+        connection,
+        client: client.clone(),
+    });
     assert!(
         matches!(barrier,ControlResponse::WillBarrier {connection:c,result:Ok(Some(_))} if c==connection),
         "installed Will must hold successor Open barrier"
@@ -637,26 +621,19 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         observed_at: 1,
         publish,
     };
-    let normal = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(
-            lifecycle(
-                2,
-                end(
-                    SessionGuard {
-                        session,
-                        opened_by: Some(operation(1)),
-                    },
-                    false,
-                ),
+    let normal = service.control(ControlRequest::Lifecycle(
+        lifecycle(
+            2,
+            end(
+                SessionGuard {
+                    session,
+                    opened_by: Some(operation(1)),
+                },
+                false,
             ),
-            crate::writer::ReplyPermit::none(),
         ),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+        crate::writer::ReplyPermit::none(),
+    ));
     assert!(
         matches!(
             normal,
@@ -671,17 +648,10 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
     );
     assert!(
         matches!(
-            control_response(
-                &mut store,
-                ControlRequest::WillBarrier {
-                    connection,
-                    client: client.clone()
-                },
-                &events,
-                &hooks,
-                &cancel,
-                &mut state
-            ),
+            service.control(ControlRequest::WillBarrier {
+                connection,
+                client: client.clone()
+            }),
             ControlResponse::WillBarrier {
                 result: Ok(None),
                 ..
@@ -689,14 +659,10 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         ),
         "cancelled intention must release successor barrier"
     );
-    let second = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(lifecycle(3, open(spec)), crate::writer::ReplyPermit::none()),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+    let second = service.control(ControlRequest::Lifecycle(
+        lifecycle(3, open(spec)),
+        crate::writer::ReplyPermit::none(),
+    ));
     let next_session = match second {
         ControlResponse::Lifecycle {
             reply:
@@ -711,39 +677,25 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         session, next_session,
         "ClientID reuse must not reuse durable incarnation"
     );
-    let _ = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(
-            lifecycle(
-                4,
-                end(
-                    SessionGuard {
-                        session: next_session,
-                        opened_by: Some(operation(3)),
-                    },
-                    true,
-                ),
+    let _ = service.control(ControlRequest::Lifecycle(
+        lifecycle(
+            4,
+            end(
+                SessionGuard {
+                    session: next_session,
+                    opened_by: Some(operation(3)),
+                },
+                true,
             ),
-            crate::writer::ReplyPermit::none(),
         ),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
-    let pending = control_response(
-        &mut store,
-        ControlRequest::Wills {
-            effect: effect(5),
-            after: None,
-            limit: 1,
-            now: 1,
-        },
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+        crate::writer::ReplyPermit::none(),
+    ));
+    let pending = service.control(ControlRequest::Wills {
+        effect: effect(5),
+        after: None,
+        limit: 1,
+        now: 1,
+    });
     let ControlResponse::Wills {
         effect: read,
         result: Ok(page),
@@ -758,7 +710,8 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
     assert_eq!(intent.state, WillState::Due(0));
     assert_eq!(intent.session, next_session);
     assert!(
-        !store
+        !service
+            .store
             .snapshot()
             .unwrap()
             .sessions
@@ -766,28 +719,22 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         "pending Will must survive source expiry0"
     );
     // Old normal close cannot cancel the newer occurrence.
-    let _ = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(
-            lifecycle(
-                6,
-                end(
-                    SessionGuard {
-                        session,
-                        opened_by: Some(operation(1)),
-                    },
-                    false,
-                ),
+    let _ = service.control(ControlRequest::Lifecycle(
+        lifecycle(
+            6,
+            end(
+                SessionGuard {
+                    session,
+                    opened_by: Some(operation(1)),
+                },
+                false,
             ),
-            crate::writer::ReplyPermit::none(),
         ),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+        crate::writer::ReplyPermit::none(),
+    ));
     assert_eq!(
-        store
+        service
+            .store
             .read_wills(None, 1, 1, ReadBudget::PAGE)
             .unwrap()
             .items
@@ -796,14 +743,7 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         operation(3)
     );
     assert!(matches!(
-        control_response(
-            &mut store,
-            ControlRequest::WillBarrier { connection, client },
-            &events,
-            &hooks,
-            &cancel,
-            &mut state
-        ),
+        service.control(ControlRequest::WillBarrier { connection, client }),
         ControlResponse::WillBarrier {
             result: Ok(Some(_)),
             ..
@@ -822,7 +762,7 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
                 operation: operation(7),
                 will: operation(3),
                 publication,
-                route_revision: store.snapshot().unwrap().route_revision,
+                route_revision: service.store.snapshot().unwrap().route_revision,
                 topic: intent.spec.topic.clone(),
                 payload: mqttiumd_contract::command::PayloadRef {
                     id: mqttiumd_contract::ids::PayloadId::new(
@@ -847,61 +787,48 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         payload: Some(intent.spec.payload.clone()),
         digest: None,
     };
-    let admission = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(
-            OwnedEffect::new(
-                effect(7),
-                Effect::Persist {
-                    command: frozen.clone(),
-                },
-            ),
-            crate::writer::ReplyPermit::none(),
+    let admission = service.control(ControlRequest::Lifecycle(
+        OwnedEffect::new(
+            effect(7),
+            Effect::Persist {
+                command: frozen.clone(),
+            },
         ),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+        crate::writer::ReplyPermit::none(),
+    ));
     assert!(
         matches!(admission,ControlResponse::Lifecycle {operation:id,reply:StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished {will,publication:p})),..} if id==operation(7) && will==operation(3) && p==publication),
         "Will must admit through reserved control lane without source session"
     );
     assert!(
-        store
+        service
+            .store
             .read_wills(None, 1, 1, ReadBudget::PAGE)
             .unwrap()
             .items
             .is_empty()
     );
-    let resolved = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(
-            OwnedEffect::new(
-                effect(8),
-                Effect::ResolveAndFence {
-                    operation: operation(7),
-                },
-            ),
-            crate::writer::ReplyPermit::none(),
+    let resolved = service.control(ControlRequest::Lifecycle(
+        OwnedEffect::new(
+            effect(8),
+            Effect::ResolveAndFence {
+                operation: operation(7),
+            },
         ),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+        crate::writer::ReplyPermit::none(),
+    ));
     assert!(
         matches!(resolved,ControlResponse::Lifecycle {reply:StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished {will,publication:p})),..} if will==operation(3) && p==publication),
         "resolution must retain same admitted occurrence after intent removal"
     );
-    let before = store.snapshot().unwrap();
-    let duplicate = store.apply(&frozen);
+    let before = service.store.snapshot().unwrap();
+    let duplicate = service.store.apply(&frozen);
     assert!(
         !duplicate.committed_now(),
         "same operation must never repeat Will mutation"
     );
     assert_eq!(
-        store.snapshot().unwrap(),
+        service.store.snapshot().unwrap(),
         before,
         "repeated Will command must preserve exact durable state"
     );
@@ -913,7 +840,7 @@ fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
     assert!(diagnostics.contains("will_installed"));
     assert!(diagnostics.contains("will_decided"));
     assert_eq!(boot.grant.epoch(), RunEpoch::new(1));
-    drop(store);
+    drop(service);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -935,12 +862,9 @@ fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir(&dir).unwrap();
-    let (mut store, boot) = bootstrap(&dir.join("store.sqlite")).unwrap();
+    let (store, boot) = bootstrap(&dir.join("store.sqlite")).unwrap();
     let path = dir.join("events.jsonl");
     let events = Events::open_at(&path, Level::Ops).unwrap();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let hooks = Hooks::default();
-    let mut state = BusinessState::default();
     let operation_of = |n| {
         OperationId::new(
             boot.grant.incarnation(),
@@ -976,23 +900,17 @@ fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
         _ => panic!("the durable store"),
     };
 
-    medium(&mut store, Durability::Failing);
-    let alone = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(
-            OwnedEffect::new(
-                effect(1),
-                Effect::Persist {
-                    command: open(1, b"alone"),
-                },
-            ),
-            crate::writer::ReplyPermit::none(),
+    let mut service = Service::new(store, events.clone(), Hooks::default(), Arc::default());
+    medium(&mut service.store, Durability::Failing);
+    let alone = service.control(ControlRequest::Lifecycle(
+        OwnedEffect::new(
+            effect(1),
+            Effect::Persist {
+                command: open(1, b"alone"),
+            },
         ),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+        crate::writer::ReplyPermit::none(),
+    ));
     assert!(matches!(
         alone,
         ControlResponse::Lifecycle {
@@ -1012,15 +930,7 @@ fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
     let (rtx, _rrx) = crate::wake::bounded_with_space(1, &wake);
     let (cctx, _ccrx) = crate::wake::bounded_with_space(1, &wake);
     let mut lane = OwnerLane::new(rx, rtx, crx, cctx, wake);
-    commit_pass(
-        &mut store,
-        &mut Refusals::default(),
-        &mut session,
-        &[],
-        &events,
-        &cancel,
-        &mut lane,
-    );
+    service.commit(&mut session, &[], &mut lane);
     let out = &lane.pending_control;
     assert_eq!(out.len(), 2);
     assert!(out.iter().all(|reply| matches!(
@@ -1031,23 +941,16 @@ fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
         }
     )));
 
-    medium(&mut store, Durability::Available);
-    let healthy = control_response(
-        &mut store,
-        ControlRequest::Lifecycle(
-            OwnedEffect::new(
-                effect(4),
-                Effect::Persist {
-                    command: open(4, b"healthy"),
-                },
-            ),
-            crate::writer::ReplyPermit::none(),
+    medium(&mut service.store, Durability::Available);
+    let healthy = service.control(ControlRequest::Lifecycle(
+        OwnedEffect::new(
+            effect(4),
+            Effect::Persist {
+                command: open(4, b"healthy"),
+            },
         ),
-        &events,
-        &hooks,
-        &cancel,
-        &mut state,
-    );
+        crate::writer::ReplyPermit::none(),
+    ));
     assert!(matches!(
         healthy,
         ControlResponse::Lifecycle {
@@ -1055,7 +958,7 @@ fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
             ..
         }
     ));
-    assert!(!cancel.load(Ordering::Relaxed));
+    assert!(!service.teller.cancel.load(Ordering::Relaxed));
     events.flush_tallies().unwrap();
     assert!(!events.lost_records());
 
@@ -1086,7 +989,7 @@ fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
         counters["details"]["counts"]["store_result_undecided_suppressed"], "2",
         "both opens of the group counted"
     );
-    drop(store);
+    drop(service);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1094,11 +997,8 @@ fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
 /// undecided records below.
 struct Undecided {
     dir: PathBuf,
-    store: StoreBackend,
-    events: Events,
+    service: Service,
     path: PathBuf,
-    cancel: Arc<AtomicBool>,
-    state: BusinessState,
     grant: (StoreIncarnation, mqttiumd_contract::ids::RunEpoch),
 }
 
@@ -1115,11 +1015,8 @@ impl Undecided {
         let events = Events::open_at(&path, crate::events::Level::Ops).unwrap();
         Self {
             dir,
-            store,
-            events,
+            service: Service::new(store, events, Hooks::default(), Arc::default()),
             path,
-            cancel: Arc::new(AtomicBool::new(false)),
-            state: BusinessState::default(),
             grant: (boot.grant.incarnation(), boot.grant.epoch()),
         }
     }
@@ -1174,15 +1071,8 @@ impl Undecided {
         self.request(100 + n, Effect::ResolveAndFence { operation })
     }
 
-    fn answer(&mut self, request: ControlRequest, hooks: &Hooks) -> StoreReply {
-        let response = control_response(
-            &mut self.store,
-            request,
-            &self.events,
-            hooks,
-            &self.cancel,
-            &mut self.state,
-        );
+    fn answer(&mut self, request: ControlRequest) -> StoreReply {
+        let response = self.service.control(request);
         let ControlResponse::Lifecycle { reply, .. } = response else {
             panic!("a lifecycle answer");
         };
@@ -1190,7 +1080,7 @@ impl Undecided {
     }
 
     fn failing(&mut self, failing: bool) {
-        let StoreBackend::Log(log) = &mut self.store else {
+        let StoreBackend::Log(log) = &mut self.service.store else {
             panic!("the durable store");
         };
         log.set_durability(if failing {
@@ -1203,11 +1093,11 @@ impl Undecided {
     /// The `store_result_undecided` records and the `counters` record
     /// written last.
     fn records(&self) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
-        self.events.flush_tallies().unwrap();
-        assert!(!self.events.lost_records());
-        assert!(!self.cancel.load(Ordering::Relaxed));
-        let rows: Vec<serde_json::Value> = self
-            .events
+        let Teller { events, .. } = &self.service.teller;
+        events.flush_tallies().unwrap();
+        assert!(!events.lost_records());
+        assert!(!self.service.teller.stopped());
+        let rows: Vec<serde_json::Value> = events
             .filed_for_test(&self.path)
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -1231,9 +1121,6 @@ impl Drop for Undecided {
     }
 }
 
-const UNDECIDED: StoreReply =
-    StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown);
-
 /// A resolution the store leaves undecided is recorded at the ops
 /// level under the finite kind `Resolve`, bounded like every other
 /// undecided answer: a storm of resolutions on a failing medium writes
@@ -1241,16 +1128,15 @@ const UNDECIDED: StoreReply =
 #[test]
 fn an_undecided_resolution_is_recorded_under_its_own_bounded_kind() {
     let mut t = Undecided::new("resolve");
-    let hooks = Hooks::default();
     t.failing(true);
     for n in 1..=3 {
-        assert_eq!(t.answer(t.open(n), &hooks), UNDECIDED);
+        assert_eq!(t.answer(t.open(n)), UNDECIDED);
     }
     for n in 1..=3 {
-        assert_eq!(t.answer(t.resolve(n), &hooks), UNDECIDED);
+        assert_eq!(t.answer(t.resolve(n)), UNDECIDED);
     }
     t.failing(false);
-    let fenced = t.answer(t.resolve(1), &hooks);
+    let fenced = t.answer(t.resolve(1));
     assert_eq!(
         fenced,
         StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::RejectedCertain(
@@ -1287,13 +1173,13 @@ fn an_undecided_resolution_is_recorded_under_its_own_bounded_kind() {
 #[test]
 fn a_withheld_answer_says_its_attempt_may_have_committed() {
     let mut t = Undecided::new("withheld");
-    let hooks = Hooks {
+    t.service.teller.hooks = Hooks {
         directory: Some(t.dir.clone()),
         pause: Vec::new(),
     };
     std::fs::write(t.dir.join("hold-session-open-result"), b"").unwrap();
-    assert_eq!(t.answer(t.open(1), &hooks), UNDECIDED);
-    assert_eq!(t.answer(t.resolve(1), &hooks), UNDECIDED);
+    assert_eq!(t.answer(t.open(1)), UNDECIDED);
+    assert_eq!(t.answer(t.resolve(1)), UNDECIDED);
     let (rows, _) = t.records();
     assert_eq!(rows.len(), 2, "{rows:?}");
     for (row, kind) in rows.iter().zip(["SessionOpen", "Resolve"]) {
@@ -1836,18 +1722,12 @@ fn collection_observation_reports_actual_absolute_frontier_after_reordered_reque
         owner: origin.owner,
         sequence: EffectSeq::new(1),
     };
-    let response = control_response(
-        &mut store,
-        ControlRequest::Collect {
-            effect,
-            collection: request,
-            permit: crate::writer::ReplyPermit::none(),
-        },
-        &events,
-        &Hooks::default(),
-        &Arc::new(AtomicBool::new(false)),
-        &mut BusinessState::default(),
-    );
+    let mut service = Service::new(store, events.clone(), Hooks::default(), Arc::default());
+    let response = service.control(ControlRequest::Collect {
+        effect,
+        collection: request,
+        permit: crate::writer::ReplyPermit::none(),
+    });
     assert!(
         matches!(response,ControlResponse::Collected {result:Ok(ReceiptCollectionReply::Applied {closure,..}),..} if closure==closed)
     );
@@ -1858,7 +1738,7 @@ fn collection_observation_reports_actual_absolute_frontier_after_reordered_reque
         event["details"]["returned_through"], "64",
         "observation must preserve returned absolute knowledge rather than relabel the old request"
     );
-    drop(store);
+    drop(service);
     let _ = std::fs::remove_dir_all(path);
 }
 
@@ -2154,8 +2034,7 @@ fn a_transient_image_failure_at_the_cap_defers_maintenance_and_is_recovered() {
             std::thread::sleep(Duration::from_millis(2));
         }
     };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut state = BusinessState::default();
+    let mut service = Service::new(store, events.clone(), Hooks::default(), Arc::default());
     let (mut tick, mut n, mut completed_after) = (2u64, 0u8, false);
     let (mut deferred, mut held_passes) = (0u32, 0u32);
     // A guard against a hang only: a commit can wait seconds for a
@@ -2163,7 +2042,7 @@ fn a_transient_image_failure_at_the_cap_defers_maintenance_and_is_recovered() {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         assert!(Instant::now() < deadline, "the clock checkpoint completes");
-        if hold.load(Ordering::SeqCst) && cap_stalls(&store) > 0 {
+        if hold.load(Ordering::SeqCst) && cap_stalls(&service.store) > 0 {
             // Writes met the held retry: a few passes of the report,
             // then the failure ends and the retry is let go.
             held_passes += 1;
@@ -2172,23 +2051,18 @@ fn a_transient_image_failure_at_the_cap_defers_maintenance_and_is_recovered() {
                 hold.store(false, Ordering::SeqCst);
             }
         }
-        settle(&store, &hold);
+        settle(&service.store, &hold);
         n = n.wrapping_add(1);
-        let _ = store.admin(mqttiumd_store_api::AdminCommand::CreateSession {
-            client_id: vec![b't', n],
+        let _ = service
+            .store
+            .admin(mqttiumd_store_api::AdminCommand::CreateSession {
+                client_id: vec![b't', n],
+            });
+        settle(&service.store, &hold);
+        let reply = service.control(ControlRequest::ClockCheckpoint {
+            expected: anchor,
+            reading: clock_reading(tick),
         });
-        settle(&store, &hold);
-        let reply = control_response(
-            &mut store,
-            ControlRequest::ClockCheckpoint {
-                expected: anchor,
-                reading: clock_reading(tick),
-            },
-            &events,
-            &Hooks::default(),
-            &cancel,
-            &mut state,
-        );
         tick += 1;
         match reply {
             ControlResponse::ClockCheckpoint {
@@ -2203,7 +2077,12 @@ fn a_transient_image_failure_at_the_cap_defers_maintenance_and_is_recovered() {
             ControlResponse::ClockCheckpointDeferred { .. } => deferred += 1,
             _ => {}
         }
-        assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
+        assert!(
+            service
+                .store
+                .maybe_snapshot(&events, false, Instant::now())
+                .is_ok()
+        );
         let rows = journal_rows(&events, &journal);
         if failing.load(Ordering::SeqCst)
             && rows.iter().any(|r| r["kind"] == "log_checkpoint_failed")
@@ -2220,7 +2099,7 @@ fn a_transient_image_failure_at_the_cap_defers_maintenance_and_is_recovered() {
     let count = |kind: &str| rows.iter().filter(|row| row["kind"] == kind).count();
     assert!(deferred >= 1, "a clock checkpoint at the cap is deferred");
     assert!(
-        cap_stalls(&store) >= 1,
+        cap_stalls(&service.store) >= 1,
         "writes at the cap met the retry's image being written"
     );
     assert!(count("log_checkpoint_failed") >= 1, "the failure reported");
@@ -2242,8 +2121,12 @@ fn a_transient_image_failure_at_the_cap_defers_maintenance_and_is_recovered() {
         Some(json!({"forced": false}))
     );
     assert_eq!(count("log_checkpoint_stalled"), 0, "{rows:?}");
-    assert_eq!(store.snapshot_due(), None, "no deadline once recovered");
-    drop(store);
+    assert_eq!(
+        service.store.snapshot_due(),
+        None,
+        "no deadline once recovered"
+    );
+    drop(service);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2256,11 +2139,10 @@ fn a_transient_image_failure_at_the_cap_defers_maintenance_and_is_recovered() {
 #[test]
 fn a_lasting_image_failure_at_the_cap_is_reported_every_thirty_seconds() {
     let failing = Arc::new(AtomicBool::new(true));
-    let (dir, journal, events, mut store, anchor) =
+    let (dir, journal, events, store, anchor) =
         failing_image_store("cap-lasting", Arc::clone(&failing));
     assert_eq!(store.snapshot_due(), None, "no wake-up without a run");
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut state = BusinessState::default();
+    let mut service = Service::new(store, events.clone(), Hooks::default(), Arc::default());
     // Writes until one is refused at the cap behind a failed image.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut n = 0u8;
@@ -2270,7 +2152,8 @@ fn a_lasting_image_failure_at_the_cap_is_reported_every_thirty_seconds() {
             "a write refused behind a failed image"
         );
         n = n.wrapping_add(1);
-        let refused = store
+        let refused = service
+            .store
             .admin(mqttiumd_store_api::AdminCommand::CreateSession {
                 client_id: vec![b'l', n],
             })
@@ -2281,20 +2164,18 @@ fn a_lasting_image_failure_at_the_cap_is_reported_every_thirty_seconds() {
         if refused && failed {
             break;
         }
-        assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
+        assert!(
+            service
+                .store
+                .maybe_snapshot(&events, false, Instant::now())
+                .is_ok()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let reply = control_response(
-        &mut store,
-        ControlRequest::ClockCheckpoint {
-            expected: anchor,
-            reading: clock_reading(2),
-        },
-        &events,
-        &Hooks::default(),
-        &cancel,
-        &mut state,
-    );
+    let reply = service.control(ControlRequest::ClockCheckpoint {
+        expected: anchor,
+        reading: clock_reading(2),
+    });
     assert!(
         matches!(reply, ControlResponse::ClockCheckpointDeferred { .. }),
         "a clock checkpoint at the cap behind a failed image is not deferred"
@@ -2305,19 +2186,32 @@ fn a_lasting_image_failure_at_the_cap_is_reported_every_thirty_seconds() {
             .filter_map(|row| row["details"]["refusing_since_ms"].as_u64())
             .collect()
     };
-    assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
+    assert!(
+        service
+            .store
+            .maybe_snapshot(&events, false, Instant::now())
+            .is_ok()
+    );
     assert_eq!(
         refusals(&journal_rows(&events, &journal)),
         [0],
         "the entry is reported"
     );
     // The entry's report set the next one 30 s later.
-    let first = store.snapshot_due().expect("a deadline while refusing");
+    let first = service
+        .store
+        .snapshot_due()
+        .expect("a deadline while refusing");
     for k in 1..=10u64 {
         let at = first + Duration::from_secs(30 * (k - 1));
-        assert_eq!(store.snapshot_due(), Some(at), "the writer's deadline");
+        assert_eq!(
+            service.store.snapshot_due(),
+            Some(at),
+            "the writer's deadline"
+        );
         assert!(
-            store
+            service
+                .store
                 .maybe_snapshot(&events, false, at - Duration::from_millis(1))
                 .is_ok()
         );
@@ -2326,7 +2220,7 @@ fn a_lasting_image_failure_at_the_cap_is_reported_every_thirty_seconds() {
             k as usize,
             "early"
         );
-        assert!(store.maybe_snapshot(&events, false, at).is_ok());
+        assert!(service.store.maybe_snapshot(&events, false, at).is_ok());
         assert_eq!(
             refusals(&journal_rows(&events, &journal)).last(),
             Some(&(30_000 * k)),
@@ -2340,7 +2234,7 @@ fn a_lasting_image_failure_at_the_cap_is_reported_every_thirty_seconds() {
             .count(),
         0
     );
-    drop(store);
+    drop(service);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -4,8 +4,7 @@
 //! counted, and never written message by message. And that of the former values
 //! that left while a new subscriber was still to read them (`replay_overtaken`).
 
-use super::StoreBackend;
-use crate::events::Events;
+use super::{StoreBackend, Teller};
 use mqttiumd_contract::capacity::Resource;
 use mqttiumd_contract::command::Recipe;
 use mqttiumd_contract::message_expiry::ExpiringAdmission;
@@ -13,7 +12,6 @@ use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreR
 use mqttiumd_contract::session::SessionAction;
 use mqttiumd_store_api::{Accounts, Applied, Limits};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a limit refuses nothing before the store is looked at, and the
@@ -175,11 +173,11 @@ impl Overtaken {
         Some(values)
     }
 
-    fn look(&mut self, store: &StoreBackend, events: &Events, cancel: &AtomicBool, now: Instant) {
+    fn look(&mut self, store: &StoreBackend, teller: &Teller, now: Instant) {
         let total = store.values_given_up();
         if let Some(values) = self.untold(total, now) {
             let details = json!({"values": values.to_string(), "total": total.to_string()});
-            emit("replay_overtaken", details, events, cancel);
+            teller.tell("replay_overtaken", || json!({ "details": details }));
         }
     }
 
@@ -198,8 +196,7 @@ impl Refusals {
         adds: impl FnOnce() -> Option<Adds>,
         applied: &Applied,
         store: &StoreBackend,
-        events: &Events,
-        cancel: &AtomicBool,
+        teller: &Teller,
     ) {
         let short = match applied.reply() {
             StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(
@@ -213,7 +210,7 @@ impl Refusals {
         if applied.wrote()
             && let Some(adds) = adds()
         {
-            self.refused(adds, short, store, events, cancel, crate::mono::now());
+            self.refused(adds, short, store, teller, crate::mono::now());
         }
     }
 
@@ -225,8 +222,7 @@ impl Refusals {
         adds: Adds,
         short: Option<Resource>,
         store: &StoreBackend,
-        events: &Events,
-        cancel: &AtomicBool,
+        teller: &Teller,
         now: Instant,
     ) {
         let Ok((held, limits)) = store.usage() else {
@@ -255,7 +251,7 @@ impl Refusals {
             "held": held.to_string(),
             "allowed": allowed.to_string(),
         });
-        record(details, events, cancel);
+        record(details, teller);
     }
 
     /// When a limit is to be looked at, or values given up are to be told.
@@ -271,27 +267,15 @@ impl Refusals {
     /// Looks at `now` at each limit that refused nothing for `QUIET`, whether
     /// it has room again.
     #[inline]
-    pub(super) fn look(
-        &mut self,
-        store: &StoreBackend,
-        events: &Events,
-        cancel: &AtomicBool,
-        now: Instant,
-    ) {
-        self.1.look(store, events, cancel, now);
+    pub(super) fn look(&mut self, store: &StoreBackend, teller: &Teller, now: Instant) {
+        self.1.look(store, teller, now);
         if self.limits_due().is_some_and(|due| due <= now) {
-            self.look_at_each(store, events, cancel, now);
+            self.look_at_each(store, teller, now);
         }
     }
 
     #[cold]
-    fn look_at_each(
-        &mut self,
-        store: &StoreBackend,
-        events: &Events,
-        cancel: &AtomicBool,
-        now: Instant,
-    ) {
+    fn look_at_each(&mut self, store: &StoreBackend, teller: &Teller, now: Instant) {
         let usage = store.usage();
         self.0.retain_mut(|refusing| {
             if refusing.look_at > now {
@@ -315,25 +299,20 @@ impl Refusals {
                 "refused": refusing.refused.to_string(),
                 "since_ms": u64::try_from(since).unwrap_or(u64::MAX),
             });
-            record(details, events, cancel);
+            record(details, teller);
             false
         });
     }
 }
 
-fn record(details: serde_json::Value, events: &Events, cancel: &AtomicBool) {
-    emit("stored_messages_refused", details, events, cancel);
-}
-
-fn emit(kind: &str, details: serde_json::Value, events: &Events, cancel: &AtomicBool) {
-    if events.emit(kind, json!({ "details": details })).is_err() {
-        cancel.store(true, Ordering::Relaxed);
-    }
+fn record(details: serde_json::Value, teller: &Teller) {
+    teller.tell("stored_messages_refused", || json!({ "details": details }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::Events;
     use crate::mono::Frozen;
     use crate::stored_memory::StorageMode;
     use crate::writer::{DirectWriter, Hooks};
@@ -355,6 +334,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::slice::from_ref;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     /// The Wills that fill their part, each of 1,293 bytes: 1,280, a topic of
     /// 6, a payload of 4 and a ClientID of 3.

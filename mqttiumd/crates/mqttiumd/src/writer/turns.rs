@@ -212,20 +212,15 @@ impl WriterStart {
             GROUP
         };
         Some(WriterLoop {
-            store,
+            service: Service::new(store, events, hooks, cancel),
             lane,
             requests,
             save,
-            events,
-            hooks,
-            cancel,
             worker_mirror,
             worker_resolve_pending,
             idle,
             group,
-            stopping: false,
-            stop_result: Ok(()),
-            state: BusinessState::default(),
+            stopped: None,
             members: Vec::with_capacity(group),
             deferred_reads: VecDeque::new(),
             replay_pages: VecDeque::new(),
@@ -364,24 +359,20 @@ impl WriterTurn {
 /// The writer thread's state from one pass of its loop to the next: what the
 /// thread owned once its store was open.
 pub(crate) struct WriterLoop {
-    pub(super) store: StoreBackend,
+    pub(super) service: Service,
     pub(super) lane: OwnerLane,
     /// Signalled by every request lane; the writer waits on it.
     pub(super) requests: crate::wake::Wake,
     /// Raised for an image now (`Writer::save`).
     pub(super) save: crate::signals::Request,
-    pub(super) events: Events,
-    pub(super) hooks: Hooks,
-    pub(super) cancel: Arc<AtomicBool>,
     pub(super) worker_mirror: Arc<Mirror>,
     pub(super) worker_resolve_pending: Arc<AtomicUsize>,
     /// The bound of a wait with no store deadline: the hooks directory's
     /// 1 ms poll, or none.
     pub(super) idle: Option<Duration>,
     pub(super) group: usize,
-    pub(super) stopping: bool,
-    stop_result: Result<(), Failure>,
-    pub(super) state: BusinessState,
+    /// The result of the stop, once `Request::Stop` is taken.
+    stopped: Option<Result<(), Failure>>,
     pub(super) members: Vec<Member>,
     /// The pages asked for and not read yet, in order. The core has one page
     /// at most on its way for each session (`permits::Pool::Page`).
@@ -419,13 +410,13 @@ impl WriterLoop {
     /// Whether the writer has taken `Request::Stop`.
     #[cfg(test)]
     pub(crate) fn stopping(&self) -> bool {
-        self.stopping
+        self.stopped.is_some()
     }
 
     /// The checkpoint threshold of the writer's store when it is a log store.
     #[cfg(test)]
     pub(crate) fn log_checkpoint_bytes_for_test(&self) -> Option<u64> {
-        match &self.store {
+        match &self.service.store {
             StoreBackend::Log(log) => Some(log.checkpoint_bytes()),
             _ => None,
         }
@@ -434,7 +425,7 @@ impl WriterLoop {
     /// The writer's store when it is a log store, as a test instruments it.
     #[cfg(all(test, feature = "test-hooks"))]
     pub(crate) fn log_store_for_test(&mut self) -> Option<&mut mqttiumd_store_volatile::LogStore> {
-        match &mut self.store {
+        match &mut self.service.store {
             StoreBackend::Log(log) => Some(log),
             _ => None,
         }
@@ -443,7 +434,7 @@ impl WriterLoop {
     /// Whether the medium of the durable store takes no write.
     #[cfg(test)]
     pub(crate) fn refuse_writes(&mut self, refused: bool) {
-        self.store.refuse_writes(refused);
+        self.service.store.refuse_writes(refused);
     }
 
     /// An administrative command applied to the writer's store between two
@@ -453,7 +444,7 @@ impl WriterLoop {
         &mut self,
         command: mqttiumd_store_api::AdminCommand,
     ) -> Result<mqttiumd_store_api::AdminDone, mqttiumd_store_api::AdminRefused> {
-        self.store.admin(command)
+        self.service.store.admin(command)
     }
 
     /// After a pass: a cancel flag this writer finds set for the first
@@ -461,7 +452,7 @@ impl WriterLoop {
     /// coordinator, which reads the flag only once awake. A flag the
     /// coordinator set costs it one spurious wake-up.
     pub(crate) fn announce_cancel(&mut self) {
-        if !self.cancel_announced && self.cancel.load(Ordering::Relaxed) {
+        if !self.cancel_announced && self.service.teller.stopped() {
             self.cancel_announced = true;
             self.lane.wake.wake();
         }
@@ -470,514 +461,377 @@ impl WriterLoop {
     /// One pass of the writer's loop. It never blocks on its lanes: where
     /// the loop waited, the pass returns `Wait` and the caller waits.
     pub(crate) fn turn(&mut self) -> WriterTurn {
-        let WriterLoop {
-            store,
-            lane,
-            save,
-            events,
-            hooks,
-            cancel,
-            worker_mirror,
-            worker_resolve_pending,
-            idle,
-            group,
-            stopping,
-            stop_result,
-            state,
-            members,
-            deferred_reads,
-            replay_pages,
-            pages_time,
-            rx_buf,
-            ending,
-            #[cfg(feature = "test-hooks")]
-            duplicate_control,
-            #[cfg(feature = "bench-stats")]
-            bench_stats,
-            ..
-        } = self;
+        match self.pass() {
+            Ok(turn) => turn,
+            Err(OwnerGone) => WriterTurn::Exit(self.leave()),
+        }
+    }
+
+    /// The end of the writer: what its stop returned, or its last image when
+    /// its owner left without one.
+    fn leave(&mut self) -> Result<(), Failure> {
+        let stopped = self.stopped.take();
+        stopped.unwrap_or_else(|| self.service.last_image(&self.ending))
+    }
+
+    fn pass(&mut self) -> Result<WriterTurn, OwnerGone> {
         #[cfg(feature = "bench-stats")]
         {
-            bench_stats.turns += 1;
+            self.bench_stats.turns += 1;
         }
-        let (idle, group) = (*idle, *group);
         #[cfg(feature = "test-hooks")]
-        if replay_controls(store, state, hooks, events).is_err() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        // A reply lane an owner has not drained is retried once the
-        // owner frees a place (the lane signals `requests`); a dirty
-        // volatile store's snapshot bounds the wait; nothing else here
-        // waits on a timer.
-        let mut stalled = false;
-        let mut bound = idle;
-        let mut any_control_pending = false;
-        // A budget of this pass ended with work perhaps still queued:
-        // its signal may be spent, so another pass follows, never a wait.
-        let mut more = false;
-        // An answer left: from the stop on, a step of the store, whether it
-        // is a commit or a refusal (`Writer::ending`).
-        let mut answered = false;
-        {
-            // Tests: the effects whose answers this flush transferred.
-            #[cfg(test)]
-            let mut answers: Vec<_> = lane
-                .pending_control
-                .iter()
-                .map(control_answer_for_test)
-                .collect();
-            let mut woke = match hand_over_control(lane) {
-                Ok(woke) => woke,
-                Err(OwnerGone) => {
-                    return WriterTurn::Exit(if *stopping {
-                        std::mem::replace(stop_result, Ok(()))
-                    } else {
-                        store.last_image(events, ending)
-                    });
-                }
-            };
-            stalled |= !lane.pending_control.is_empty();
-            #[cfg(test)]
-            let mut answers: Vec<_> = {
-                answers.truncate(answers.len() - lane.pending_control.len());
-                answers.into_iter().flatten().collect()
-            };
-            // Replies leave in the order of their owner's requests,
-            // transferred in one batch lock per owner.
-            if !lane.pending.is_empty() {
-                #[cfg(feature = "model-trace")]
-                let traced = trace_releases(0, &lane.pending);
-                #[cfg(test)]
-                let answering: Vec<_> = lane.pending.iter().map(answer_for_test).collect();
-                match lane.rtx.try_send_drain(&mut lane.pending) {
-                    Some(moved) => {
-                        #[cfg(feature = "model-trace")]
-                        for traced in traced.into_iter().take(moved) {
-                            crate::model_trace::emit(|| traced);
-                        }
-                        #[cfg(test)]
-                        answers.extend(answering.into_iter().take(moved).flatten());
-                        if moved > 0 {
-                            woke = true;
-                        }
-                        if !lane.pending.is_empty() {
-                            stalled = true;
-                        }
-                    }
-                    None => {
-                        return WriterTurn::Exit(if *stopping {
-                            std::mem::replace(stop_result, Ok(()))
-                        } else {
-                            store.last_image(events, ending)
-                        });
-                    }
-                }
-            }
-            answered |= woke;
-            if woke {
-                #[cfg(test)]
-                crate::wake::announce_answers_for_test(answers);
-                lane.wake.wake();
-            }
-            if !lane.pending_control.is_empty() {
-                any_control_pending = true;
-            }
-        }
-        if std::mem::take(&mut answered) && cancel.load(Ordering::Relaxed) {
-            ending.completed();
-        }
-        if *stopping && lane.pending.is_empty() {
-            return WriterTurn::Exit(std::mem::replace(stop_result, Ok(())));
+        self.service.replay_captured();
+        let stalled = self.hand_over_answers()?;
+        if self.stopped.is_some() && self.lane.pending.is_empty() {
+            return Ok(WriterTurn::Exit(self.leave()));
         }
         // Even a completely unread ordinary result lane cannot prevent
         // a reserved receipt closure from committing and replying.
         #[cfg(feature = "test-hooks")]
-        if lane.pending_control.is_empty()
-            && let Some(dup) = duplicate_control.take()
-        {
-            lane.pending_control.push_back(dup);
+        if self.lane.pending_control.is_empty() {
+            let duplicate = self.duplicate_control.take();
+            self.lane.pending_control.extend(duplicate);
         }
-        // The reserved lane does not wait for the business lane:
-        // every control request queued now is served in this pass
-        // and its answer handed over at once. The session commands that
-        // follow each other on owner 0 are committed together, with the
-        // ordinary commands of the pass (`commit_pass`); the requests
-        // behind them are served in the next pass. An answer the owner
-        // has no room for waits in `pending_control` and stops the
-        // lane until the next pass. A lane that spends its budget asks
-        // for another pass: what it left queued may have spent its
-        // signal before this pass.
-        let mut session = SessionCommands::default();
-        {
-            let mut budget = CONTROL_QUEUE;
-            loop {
-                if !lane.pending_control.is_empty() {
-                    break;
-                }
-                if budget == 0 {
-                    any_control_pending = true;
-                    more = true;
-                    break;
-                }
-                budget -= 1;
-                let next_req = if let Some(staged) = lane.staged_control.take() {
-                    Ok(staged)
-                } else {
-                    lane.crx.try_recv()
-                };
-                match next_req {
-                    Ok(ControlRequest::Lifecycle(effect, permit))
-                        if group > 1 && joins_a_group(effect.effect()) =>
-                    {
-                        // The ordinary commands keep half of each commit.
-                        more |= session.take(effect, permit, lane, group / 2);
-                        break;
-                    }
-                    Ok(request) => {
-                        let _resolve_done = matches!(
-                            &request,
-                            ControlRequest::Lifecycle(e, _)
-                                if matches!(
-                                    e.effect(),
-                                    Effect::ResolveAndFence { .. }
-                                )
-                        )
-                        .then(|| ResolveCreditRelease {
-                            pending: worker_resolve_pending,
-                            wake: &lane.wake,
-                        });
-                        let reply = control_response(store, request, events, hooks, cancel, state);
-                        drop(_resolve_done);
-                        worker_mirror.follow(store);
-                        #[cfg(feature = "test-hooks")]
-                        {
-                            if let ControlResponse::Collected {
-                                collection,
-                                result: Ok(ReceiptCollectionReply::Applied { .. }),
-                                ..
-                            } = &reply
-                                && hooks.directory.as_ref().is_some_and(|d| {
-                                    consume_file(&d.join("duplicate-close-result"))
-                                })
-                            {
-                                let _ = events.emit(
-                                    "receipt_collection_result_duplicated",
-                                    json!({
-                                        "command_kind": "ReceiptCollection",
-                                        "details": collection_details(*collection),
-                                    }),
-                                );
-                                *duplicate_control = Some(reply.clone());
-                            }
-                            if let ControlResponse::MessageExpiry {
-                                now,
-                                after,
-                                result: Ok(_),
-                                ..
-                            } = &reply
-                                && hooks.directory.as_ref().is_some_and(|d| {
-                                    consume_file(&d.join("duplicate-next-message-expire-result"))
-                                })
-                            {
-                                let _ = events.emit(
-                                    "message_expiry_result_duplicated",
-                                    json!({
-                                        "details": message_expiry_details(*now,*after),
-                                    }),
-                                );
-                                *duplicate_control = Some(reply.clone());
-                            }
-                        }
-                        #[cfg(feature = "model-trace")]
-                        let traced = trace_transfer(&reply);
-                        match lane.cctx.try_send(reply) {
-                            Ok(()) => {
-                                #[cfg(feature = "model-trace")]
-                                crate::model_trace::emit(|| traced);
-                                lane.wake.wake();
-                                answered = true;
-                                control_answered();
-                            }
-                            Err(TrySendError::Full(reply)) => {
-                                lane.pending_control.push_back(reply);
-                                any_control_pending = true;
-                            }
-                            Err(TrySendError::Disconnected(_)) => {
-                                return WriterTurn::Exit(if *stopping {
-                                    std::mem::replace(stop_result, Ok(()))
-                                } else {
-                                    store.last_image(events, ending)
-                                });
-                            }
-                        }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        return WriterTurn::Exit(if *stopping {
-                            std::mem::replace(stop_result, Ok(()))
-                        } else {
-                            store.last_image(events, ending)
-                        });
-                    }
-                }
-            }
-            if lane.staged_control.is_some() {
-                any_control_pending = true;
-            }
-        }
-        if answered && cancel.load(Ordering::Relaxed) {
-            ending.completed();
-        }
-        members.clear();
-        type NonGroupItem = Result<(EffectId, Effect), Request>;
-        let mut other: Option<NonGroupItem> = None;
-        let mut wide = None;
-        let mut coord_closed = false;
-        let mut waits = false;
+        let (mut session, more) = self.serve_controls()?;
         // Answers that the coordinator does not read, and a stop, hold the
         // ordinary commands only.
-        let ordinary = !*stopping && (lane.pending.is_empty());
-        if ordinary {
-            // Consecutive Persist commands across all owners commit
-            // as one group transaction, behind the session commands of the
-            // pass. Read-only LoadWork requests
-            // run immediately after the group commit so they see all
-            // newly committed rows without shattering the batch.
-            let room = group - session.commands.len();
-            if lane.pending.is_empty()
-                && let Some(Request::Effect(effect)) =
-                    rx_buf.pop_front_if(|request| is_wide_request(request))
-            {
-                // Found behind others in the last pass, whose answers have
-                // left since. It is the commit of this pass, behind that of the
-                // session commands, as a group is of another: the pages not
-                // read yet come after it.
-                wide = Some(effect.into_parts());
-            } else {
-                if rx_buf.len() < room {
-                    let want = room - rx_buf.len();
-                    let (_, disconnected) = lane.rx.drain_into_deque(rx_buf, want);
-                    if disconnected && rx_buf.is_empty() {
-                        coord_closed = true;
-                    }
-                }
-                members.extend(replay_pages.drain(..replay_pages.len().min(REPLAY_PAGES)));
-                let mut pages = members.len();
-                while members.len() < room
-                    && deferred_reads.len() < QUEUE
-                    && replay_pages.len() < QUEUE
-                {
-                    let Some(request) = rx_buf.pop_front() else {
-                        let (taken, disconnected) =
-                            lane.rx.drain_into_deque(rx_buf, room - members.len());
-                        if taken == 0 {
-                            if disconnected {
-                                coord_closed = true;
-                            }
-                            break;
-                        }
-                        continue;
-                    };
-                    if is_wide_request(&request)
-                        && !(members.is_empty() && deferred_reads.is_empty())
-                    {
-                        rx_buf.push_front(request);
-                        break;
-                    }
-                    if !(replay_pages.is_empty() || is_grouped(&request)) {
-                        rx_buf.push_front(request);
-                        break;
-                    }
-                    match request {
-                        Request::Effect(effect) => match effect.into_parts() {
-                            (effect, Effect::Persist { command })
-                                if group > 1 && !command.recipe.get().is_wide() =>
-                            {
-                                let member = Member { effect, command };
-                                if !matches!(member.command.recipe.get(), Recipe::ReplayPage(_)) {
-                                    members.push(member);
-                                } else if pages < REPLAY_PAGES {
-                                    pages += 1;
-                                    members.push(member);
-                                } else {
-                                    replay_pages.push_back(member);
-                                }
-                            }
-                            (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                deferred_reads.push_back((effect, work));
-                            }
-                            (effect, work) => {
-                                other = Some(Ok((effect, work)));
-                                break;
-                            }
-                        },
-                        request => {
-                            other = Some(Err(request));
-                            break;
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "test-hooks")]
-            if !members.is_empty()
-                || !deferred_reads.is_empty()
-                || wide.is_some()
-                || other.is_some()
-            {
-                hold_ordinary(hooks);
-            }
-            #[cfg(test)]
-            if STOP_BEFORE_COMMIT.with(std::cell::Cell::get)
-                && !members.is_empty()
-                && matches!(other, Some(Err(Request::Stop)))
-            {
-                // The planted defect: the coordinator's Stop is handled
-                // before the commit of the group formed in the same pass.
-                other = None;
-                *stop_result = store.last_image(events, ending);
-                lane.pending.push_back(Response::Stopped);
-                *stopping = true;
-                writer_step(WriterStep::StopTaken);
-            }
-        }
+        let ordinary = self.stopped.is_none() && self.lane.pending.is_empty();
+        let asked = if ordinary {
+            self.gather(self.group - session.commands.len())
+        } else {
+            Asked::default()
+        };
         // The answers of the session commands leave in this pass.
-        let idle_turn = !ordinary
-            || members.is_empty() && deferred_reads.is_empty() && wide.is_none() && other.is_none();
-        let to_group = !session.commands.is_empty() || !members.is_empty();
-        let commit_start = (to_group || wide.is_some()).then(crate::mono::now);
-        if to_group {
-            #[cfg(feature = "bench-stats")]
-            let (bench_len, bench_wal_before) =
-                (session.commands.len() + members.len(), store.log_wal_len());
-            commit_pass(
-                store,
-                &mut state.refusals,
-                &mut session,
-                members,
-                events,
-                cancel,
-                lane,
-            );
-            #[cfg(feature = "bench-stats")]
-            bench_stats.record_group(
-                bench_len,
-                commit_start.map_or(Duration::ZERO, crate::mono::since),
-                bench_wal_before,
-                store.log_wal_len(),
-            );
-            members.clear();
-            for question in session.questions.drain(..) {
-                let answer = control_response(store, question, events, hooks, cancel, state);
-                lane.pending_control.push_back(answer);
-            }
-            worker_mirror.follow(store);
-            // The answers of the session commands do not wait for the reads
-            // behind the group.
-            match hand_over_control(lane) {
-                Ok(woke) => {
-                    if woke {
-                        lane.wake.wake();
-                        if cancel.load(Ordering::Relaxed) {
-                            ending.completed();
-                        }
-                    }
-                    any_control_pending |= !lane.pending_control.is_empty();
-                }
-                Err(OwnerGone) => {
-                    return WriterTurn::Exit(if *stopping {
-                        std::mem::replace(stop_result, Ok(()))
-                    } else {
-                        store.last_image(events, ending)
-                    });
-                }
-            }
-        }
-        if let Some((effect, work)) = wide {
-            let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-            lane.pending.push_back(resp);
-            worker_mirror.follow(store);
-        }
-        if let Some(start) = commit_start {
-            let took = crate::mono::since(start);
-            #[cfg(test)]
-            let took = COMMIT_TAKES.with(std::cell::Cell::get).unwrap_or(took);
-            *pages_time = took.min(PAGES_MOST);
-        }
+        let idle = self.members.is_empty()
+            && (!ordinary || self.deferred_reads.is_empty())
+            && asked.wide.is_none()
+            && asked.other.is_none();
+        self.commit(&mut session, asked.wide)?;
         if ordinary {
-            // One page at least, then others for as long as the last commit
-            // took: the commands that came meanwhile wait no longer. A request
-            // that no group takes comes after the pages asked for before it.
-            if !deferred_reads.is_empty() {
-                let pages_start = crate::mono::now();
-                while let Some((effect, work)) = deferred_reads.pop_front() {
-                    let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-                    lane.pending.push_back(resp);
-                    if other.is_none() && crate::mono::since(pages_start) >= *pages_time {
-                        break;
-                    }
-                }
-            }
-            match other {
-                Some(Err(Request::Stop)) => {
-                    *stop_result = store.last_image(events, ending);
-                    lane.pending.push_back(Response::Stopped);
-                    *stopping = true;
-                    writer_step(WriterStep::StopTaken);
-                }
-                Some(Err(request)) => {
-                    let resp = business_response(store, request, events, hooks, cancel, state);
-                    lane.pending.push_back(resp);
-                    worker_mirror.follow(store);
-                }
-                Some(Ok((effect, work))) => {
-                    let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-                    lane.pending.push_back(resp);
-                    worker_mirror.follow(store);
+            self.read_pages(asked.other.is_some());
+            match asked.other {
+                Some(Request::Stop) => self.take_stop(),
+                Some(request) => {
+                    let answer = self.service.business(request);
+                    self.lane.pending.push_back(answer);
+                    self.worker_mirror.follow(&self.service.store);
                 }
                 None => {}
             }
-            if coord_closed && lane.pending.is_empty() {
-                return WriterTurn::Exit(store.last_image(events, ending));
+            if asked.closed && self.lane.pending.is_empty() {
+                return Err(OwnerGone);
             }
-            // All request lanes signal `requests`. Any reply produced
-            // in this turn is published on the next loop pass before waiting.
-            waits = idle_turn && !more && !coord_closed && !any_control_pending && !stalled;
         }
-        // The snapshot is scheduled whether or not the ordinary lanes
-        // were served: a parked answer does not postpone it.
-        if !*stopping {
-            // Owed later, if at all: this pass took what was due.
-            let now = crate::mono::now();
-            state.refusals.look(store, events, cancel, now);
-            let owed = store
-                .periodic_image(events, cancel, save.take(), now, || {
-                    Progress::until(Arc::clone(cancel))
-                })
-                .into_iter()
-                .chain(state.refusals.due(store))
-                .min()
-                .map(|due| due.saturating_duration_since(crate::mono::now()));
-            bound = match (bound, owed) {
-                (Some(bound), Some(owed)) => Some(bound.min(owed)),
-                (bound, owed) => bound.or(owed),
-            };
-        }
-        if waits {
-            return WriterTurn::Wait {
-                timeout: bound,
-                stalled: false,
-            };
-        }
-        if stalled && idle_turn && !more {
-            // A request of another, unblocked owner wakes the writer at
-            // once (D8), and so does the place the stalled owner frees.
-            return WriterTurn::Wait {
-                timeout: bound,
-                stalled: true,
-            };
-        }
-        WriterTurn::Again
+        let timeout = self.take_timers();
+        // An answer of this pass is published by the next one, before any
+        // wait. An owner that has no room for its answers wakes the writer by
+        // the place it frees, and so does a request of its other lane.
+        let controls = self.lane.pending_control.is_empty() && self.lane.staged_control.is_none();
+        Ok(if idle && !more && (stalled || controls) {
+            WriterTurn::Wait { timeout, stalled }
+        } else {
+            WriterTurn::Again
+        })
     }
+
+    /// An answer left: the coordinator reads it, and from the stop on it is a
+    /// step of the store, a commit or a refusal (`Writer::ending`).
+    #[cfg_attr(test, track_caller)]
+    fn answers_left(&self) {
+        self.lane.wake.wake();
+        if self.service.teller.stopped() {
+            self.ending.completed();
+        }
+    }
+
+    /// Hands over the answers of the last pass, in the order of the requests.
+    /// Whether some stay, for which the owner has no room: it signals
+    /// `requests` once it frees a place.
+    fn hand_over_answers(&mut self) -> Result<bool, OwnerGone> {
+        let lane = &mut self.lane;
+        // Tests: the effects whose answers this flush transferred.
+        #[cfg(test)]
+        let mut answers: Vec<_> = lane
+            .pending_control
+            .iter()
+            .map(control_answer_for_test)
+            .collect();
+        let mut left = hand_over_control(lane)?;
+        #[cfg(test)]
+        let mut answers: Vec<_> = {
+            answers.truncate(answers.len() - lane.pending_control.len());
+            answers.into_iter().flatten().collect()
+        };
+        if !lane.pending.is_empty() {
+            #[cfg(feature = "model-trace")]
+            let traced = trace_releases(0, &lane.pending);
+            #[cfg(test)]
+            let answering: Vec<_> = lane.pending.iter().map(answer_for_test).collect();
+            let moved = lane
+                .rtx
+                .try_send_drain(&mut lane.pending)
+                .ok_or(OwnerGone)?;
+            #[cfg(feature = "model-trace")]
+            for traced in traced.into_iter().take(moved) {
+                crate::model_trace::emit(|| traced);
+            }
+            #[cfg(test)]
+            answers.extend(answering.into_iter().take(moved).flatten());
+            left |= moved > 0;
+        }
+        let stalled = !(lane.pending_control.is_empty() && lane.pending.is_empty());
+        if left {
+            #[cfg(test)]
+            crate::wake::announce_answers_for_test(answers);
+            self.answers_left();
+        }
+        Ok(stalled)
+    }
+
+    /// Serves the reserved lane, which does not wait for the business lane:
+    /// every control request queued now is served in this pass and its answer
+    /// handed over at once. The session commands that follow each other are
+    /// returned, to be committed together with the ordinary commands of the
+    /// pass; the requests behind them are served in the next pass. An answer
+    /// the owner has no room for waits in `pending_control` and stops the
+    /// lane until the next pass. Whether requests may still be queued: their
+    /// signal may be spent, so another pass follows, never a wait.
+    fn serve_controls(&mut self) -> Result<(SessionCommands, bool), OwnerGone> {
+        let mut session = SessionCommands::default();
+        for _ in 0..CONTROL_QUEUE {
+            if !self.lane.pending_control.is_empty() {
+                return Ok((session, false));
+            }
+            let request = match self.lane.staged_control.take() {
+                Some(staged) => staged,
+                None => match self.lane.crx.try_recv() {
+                    Ok(request) => request,
+                    Err(TryRecvError::Empty) => return Ok((session, false)),
+                    Err(TryRecvError::Disconnected) => return Err(OwnerGone),
+                },
+            };
+            match request {
+                ControlRequest::Lifecycle(effect, permit)
+                    if self.group > 1 && joins_a_group(effect.effect()) =>
+                {
+                    // The ordinary commands keep half of each commit.
+                    let more = session.take(effect, permit, &mut self.lane, self.group / 2);
+                    return Ok((session, more));
+                }
+                request => self.serve_control(request)?,
+            }
+        }
+        Ok((session, true))
+    }
+
+    fn serve_control(&mut self, request: ControlRequest) -> Result<(), OwnerGone> {
+        let resolves = matches!(
+            &request,
+            ControlRequest::Lifecycle(e, _) if matches!(e.effect(), Effect::ResolveAndFence { .. })
+        );
+        let credit = resolves.then(|| ResolveCreditRelease {
+            pending: &self.worker_resolve_pending,
+            wake: &self.lane.wake,
+        });
+        let reply = self.service.control(request);
+        drop(credit);
+        self.worker_mirror.follow(&self.service.store);
+        #[cfg(feature = "test-hooks")]
+        if let Some(duplicate) = self.service.duplicate(&reply) {
+            self.duplicate_control = Some(duplicate);
+        }
+        self.lane.pending_control.push_back(reply);
+        if hand_over_control(&mut self.lane)? {
+            self.answers_left();
+            control_answered();
+        }
+        Ok(())
+    }
+
+    /// Takes the ordinary requests of the pass: the consecutive commands
+    /// that commit as one group with the session commands, `room` at most,
+    /// and the reads behind them, which so see all newly committed rows
+    /// without shattering the batch.
+    fn gather(&mut self, room: usize) -> Asked {
+        if let Some(Request::Effect(effect)) =
+            self.rx_buf.pop_front_if(|next| is_wide_request(next))
+        {
+            // Found behind others in the last pass, whose answers have
+            // left since. It is the commit of this pass, behind that of the
+            // session commands, as a group is of another: the pages not
+            // read yet come after it.
+            #[cfg(feature = "test-hooks")]
+            self.service.teller.hooks.hold_ordinary();
+            return Asked {
+                wide: Some(effect.into_parts()),
+                ..Asked::default()
+            };
+        }
+        let mut asked = Asked::default();
+        let pages = self.replay_pages.len().min(REPLAY_PAGES);
+        self.members.extend(self.replay_pages.drain(..pages));
+        let mut pages = self.members.len();
+        while self.members.len() < room
+            && self.deferred_reads.len() < QUEUE
+            && self.replay_pages.len() < QUEUE
+        {
+            let Some(request) = self.rx_buf.pop_front() else {
+                let want = room - self.members.len();
+                let (taken, disconnected) = self.lane.rx.drain_into_deque(&mut self.rx_buf, want);
+                if taken == 0 {
+                    asked.closed = disconnected;
+                    break;
+                }
+                continue;
+            };
+            let grouped =
+                matches!(&request, Request::Effect(effect) if is_grouped(effect.effect()));
+            let first = self.members.is_empty() && self.deferred_reads.is_empty();
+            let held =
+                !(grouped || self.replay_pages.is_empty()) || (is_wide_request(&request) && !first);
+            if held {
+                self.rx_buf.push_front(request);
+                break;
+            }
+            match request {
+                Request::Effect(effect) if grouped && self.group > 1 => match effect.into_parts() {
+                    (effect, Effect::Persist { command }) => {
+                        let page = matches!(command.recipe.get(), Recipe::ReplayPage(_));
+                        let member = Member { effect, command };
+                        if page && pages == REPLAY_PAGES {
+                            self.replay_pages.push_back(member);
+                        } else {
+                            pages += usize::from(page);
+                            self.members.push(member);
+                        }
+                    }
+                    read => self.deferred_reads.push_back(read),
+                },
+                request => {
+                    asked.other = Some(request);
+                    break;
+                }
+            }
+        }
+        #[cfg(feature = "test-hooks")]
+        if !(self.members.is_empty() && self.deferred_reads.is_empty() && asked.other.is_none()) {
+            self.service.teller.hooks.hold_ordinary();
+        }
+        #[cfg(test)]
+        if STOP_BEFORE_COMMIT.with(std::cell::Cell::get)
+            && !self.members.is_empty()
+            && matches!(asked.other, Some(Request::Stop))
+        {
+            // The planted defect: the coordinator's Stop is handled
+            // before the commit of the group formed in the same pass.
+            asked.other = None;
+            self.take_stop();
+        }
+        asked
+    }
+
+    /// The commit of the pass: its session commands and its group together,
+    /// or the long command alone. The answers of the session commands leave at
+    /// once: they do not wait for the reads behind the group.
+    fn commit(
+        &mut self,
+        session: &mut SessionCommands,
+        wide: Option<(EffectId, Effect)>,
+    ) -> Result<(), OwnerGone> {
+        let groups = !session.commands.is_empty() || !self.members.is_empty();
+        if !groups && wide.is_none() {
+            return Ok(());
+        }
+        let start = crate::mono::now();
+        if groups {
+            #[cfg(feature = "bench-stats")]
+            let (count, before) = (
+                session.commands.len() + self.members.len(),
+                self.service.store.log_wal_len(),
+            );
+            self.service.commit(session, &self.members, &mut self.lane);
+            #[cfg(feature = "bench-stats")]
+            self.bench_stats.record_group(
+                count,
+                crate::mono::since(start),
+                before,
+                self.service.store.log_wal_len(),
+            );
+            self.members.clear();
+            for question in session.questions.drain(..) {
+                let answer = self.service.control(question);
+                self.lane.pending_control.push_back(answer);
+            }
+            self.worker_mirror.follow(&self.service.store);
+            if hand_over_control(&mut self.lane)? {
+                self.answers_left();
+            }
+        }
+        if let Some((effect, work)) = wide {
+            let answer = self.service.effect(effect, work);
+            self.lane.pending.push_back(answer);
+            self.worker_mirror.follow(&self.service.store);
+        }
+        let took = crate::mono::since(start);
+        #[cfg(test)]
+        let took = COMMIT_TAKES.with(std::cell::Cell::get).unwrap_or(took);
+        self.pages_time = took.min(PAGES_MOST);
+        Ok(())
+    }
+
+    /// Reads one page at least, then others for as long as the last commit
+    /// took: the commands that came meanwhile wait no longer. `all` of them
+    /// before a request that no group takes, which came after.
+    fn read_pages(&mut self, all: bool) {
+        if self.deferred_reads.is_empty() {
+            return;
+        }
+        let start = crate::mono::now();
+        while let Some((effect, work)) = self.deferred_reads.pop_front() {
+            let answer = self.service.effect(effect, work);
+            self.lane.pending.push_back(answer);
+            if !all && crate::mono::since(start) >= self.pages_time {
+                break;
+            }
+        }
+    }
+
+    fn take_stop(&mut self) {
+        self.stopped = Some(self.service.last_image(&self.ending));
+        self.lane.pending.push_back(Response::Stopped);
+        writer_step(WriterStep::StopTaken);
+    }
+
+    /// Does what the store owes at this time, and how long the writer may
+    /// wait. A parked answer does not postpone the snapshot.
+    fn take_timers(&mut self) -> Option<Duration> {
+        if self.stopped.is_some() {
+            return self.idle;
+        }
+        let now = crate::mono::now();
+        self.service.look(now);
+        let image = self
+            .service
+            .periodic_image(self.save.take(), now, |stop| Progress::until(stop.clone()));
+        let looks = self.service.refusals.due(&self.service.store);
+        let owed = image
+            .into_iter()
+            .chain(looks)
+            .min()
+            .map(|due| due.saturating_duration_since(crate::mono::now()));
+        self.idle.into_iter().chain(owed).min()
+    }
+}
+
+/// What a pass took from the ordinary lane besides its group and the reads.
+#[derive(Default)]
+struct Asked {
+    /// A command committed alone, before the reads.
+    wide: Option<(EffectId, Effect)>,
+    /// A request served last.
+    other: Option<Request>,
+    /// The owner sends nothing more.
+    closed: bool,
 }
 
 /// A control answer was handed to its owner (`CONTROL_ANSWERED`).
@@ -997,7 +851,7 @@ fn control_answered() {}
 /// The owner no longer reads its answers.
 pub(super) struct OwnerGone;
 
-/// Hands its control answers to the owner of lane `idx`, as many as the lane
+/// Hands its control answers to the owner of `lane`, as many as the lane
 /// has room for; the others stay in `pending_control`. Whether one left.
 #[cfg_attr(not(feature = "model-trace"), allow(unused_variables))]
 fn hand_over_control(lane: &mut OwnerLane) -> Result<bool, OwnerGone> {

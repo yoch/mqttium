@@ -3,7 +3,7 @@
 //! coordinator's pass in its three parts (`Head`: the writer's answers,
 //! `reload_if_asked`, `dispatch`; `Step`: `reload_progress`; `Drain`: the
 //! rest of the pass and its end), each with what the event holds after
-//! it; the writer's run of a page (`Exec`, in `writer.rs`) and the hand-over
+//! it; the writer's run of a page (`Exec`, in `writer/answers.rs`) and the hand-over
 //! of its answer (`Deliver`). They record only in a recording of this
 //! family.
 use std::cell::Cell;

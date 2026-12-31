@@ -3,7 +3,7 @@
 use super::*;
 
 thread_local! {
-    /// What a test does in `commit_pass` of its thread at the last
+    /// What a test does in `Service::commit` of its thread at the last
     /// point before the group's store call, given the group's members.
     pub(crate) static BEFORE_GROUP_COMMIT: std::cell::RefCell<Option<GroupCommitSeam>> =
         const { std::cell::RefCell::new(None) };
@@ -140,7 +140,6 @@ pub(super) fn lost_open_answers(
     batch: &[(EffectId, mqttiumd_contract::command::Command)],
     out: &mut VecDeque<ControlResponse>,
 ) {
-    use mqttiumd_contract::outcome::StoreOutcome;
     let Some(first) = out.len().checked_sub(batch.len()) else {
         return;
     };
@@ -148,7 +147,7 @@ pub(super) fn lost_open_answers(
         if lost_open_answer(command.recipe.get())
             && let Some(ControlResponse::Lifecycle { reply, .. }) = out.get_mut(first + index)
         {
-            *reply = StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
+            *reply = UNDECIDED;
         }
     }
 }
@@ -286,7 +285,7 @@ pub(super) fn store_fault_resolution(operation: OperationId, reply: StoreReply) 
         if *late > 0 {
             *late -= 1;
             record.resolutions.push("lost");
-            return StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown);
+            return UNDECIDED;
         }
         reply
     })
@@ -311,35 +310,33 @@ pub(super) fn store_fault_lifecycle(
 /// `StoreFault` loses is `PendingOrUnknown`, and a member it withheld is
 /// answered so in its place; both are recorded undecided.
 pub(super) fn store_fault_answered(
+    teller: &Teller,
     batch: &[(EffectId, mqttiumd_contract::command::Command)],
     withheld: Option<Withheld>,
     lost: Option<usize>,
     out: &mut VecDeque<ControlResponse>,
-    events: &Events,
-    cancel: &AtomicBool,
 ) {
-    use mqttiumd_contract::outcome::StoreOutcome;
     let first = out.len() - batch.len();
     if let Some((index, effect, command)) = withheld {
         let recipe = command.recipe.get();
-        let kind = Some(CommandKind::of(recipe));
-        record_undecided(events, cancel, recipe.operation(), kind, WITHHELD, true);
+        let kind = CommandKind::of(recipe);
+        teller.undecided(recipe.operation(), kind, WITHHELD, true);
         out.insert(
             first + index,
             ControlResponse::Lifecycle {
                 effect,
                 operation: recipe.operation(),
-                reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+                reply: UNDECIDED,
                 permit: ReplyPermit::none(),
             },
         );
     }
     if let Some(index) = lost {
         let recipe = batch[index].1.recipe.get();
-        let kind = Some(CommandKind::of(recipe));
-        record_undecided(events, cancel, recipe.operation(), kind, WITHHELD, true);
+        let kind = CommandKind::of(recipe);
+        teller.undecided(recipe.operation(), kind, WITHHELD, true);
         if let Some(ControlResponse::Lifecycle { reply, .. }) = out.get_mut(first + index) {
-            *reply = StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
+            *reply = UNDECIDED;
         }
     }
 }
@@ -399,30 +396,22 @@ pub(super) fn lifecycle_withheld(
 /// A withheld member's answer is a trace record of its own (`Withheld`),
 /// with the receipt the store holds of it: none.
 pub(super) fn lifecycle_answered(
-    store: &StoreBackend,
+    service: &Service,
     batch: &[(EffectId, mqttiumd_contract::command::Command)],
     withheld: Option<Withheld>,
     out: &mut VecDeque<ControlResponse>,
-    events: &Events,
-    cancel: &AtomicBool,
 ) {
-    use mqttiumd_contract::outcome::StoreOutcome;
     let first = out.len() - batch.len();
     if let Some((index, effect, command)) = withheld {
         let recipe = command.recipe.get();
-        record_undecided(
-            events,
-            cancel,
-            recipe.operation(),
-            Some(CommandKind::of(recipe)),
-            WITHHELD,
-            true,
-        );
+        service
+            .teller
+            .undecided(recipe.operation(), CommandKind::of(recipe), WITHHELD, true);
         #[cfg(feature = "model-trace")]
         crate::model_trace::emit(|| {
             let obs = json!({
                 "op": crate::model_trace::operation(recipe.operation()),
-                "receipt": trace_receipt(store, recipe.operation()),
+                "receipt": trace_receipt(&service.store, recipe.operation()),
             });
             Some(crate::model_trace::Record::new(
                 crate::model_trace::Actor::Writer,
@@ -430,14 +419,12 @@ pub(super) fn lifecycle_answered(
                 obs,
             ))
         });
-        #[cfg(not(feature = "model-trace"))]
-        let _ = store;
         out.insert(
             first + index,
             ControlResponse::Lifecycle {
                 effect,
                 operation: recipe.operation(),
-                reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+                reply: UNDECIDED,
                 permit: ReplyPermit::none(),
             },
         );
@@ -447,16 +434,11 @@ pub(super) fn lifecycle_answered(
         return;
     };
     let recipe = batch[index].1.recipe.get();
-    record_undecided(
-        events,
-        cancel,
-        recipe.operation(),
-        Some(CommandKind::of(recipe)),
-        WITHHELD,
-        true,
-    );
+    service
+        .teller
+        .undecided(recipe.operation(), CommandKind::of(recipe), WITHHELD, true);
     if let Some(ControlResponse::Lifecycle { reply, .. }) = out.get_mut(first + index) {
-        *reply = StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
+        *reply = UNDECIDED;
     }
 }
 

@@ -71,8 +71,8 @@ pub enum Request {
     Stop,
 }
 
-/// One page of the reconcile event. The writer installs `policy` (its one
-/// swap entry point, `swap_access`), then purges.
+/// One page of the reconcile event. The writer installs `policy`,
+/// then purges.
 pub struct PolicyReconcile {
     /// The policy generation the event installs.
     pub generation: u64,

@@ -859,7 +859,7 @@ struct Outputs {
     pid: u32,
     /// Keyed by cause and command kind, both finite types: the map holds at
     /// most one entry for each pair.
-    undecided: Mutex<BTreeMap<(UndecidedCause, Option<CommandKind>), Coalesced>>,
+    undecided: Mutex<BTreeMap<(UndecidedCause, CommandKind), Coalesced>>,
 }
 
 /// The journal's file, and what its own thread and the stop wait on.
@@ -1217,7 +1217,7 @@ impl Events {
     pub(crate) fn emit_undecided(
         &self,
         cause: UndecidedCause,
-        kind: Option<CommandKind>,
+        kind: CommandKind,
         now: Instant,
         fields: impl FnOnce(u64) -> Value,
     ) -> io::Result<()> {
@@ -2443,7 +2443,7 @@ mod tests {
             events
                 .emit_undecided(
                     cause,
-                    Some(kind),
+                    kind,
                     start + Duration::from_millis(ms),
                     |suppressed| {
                         json!({

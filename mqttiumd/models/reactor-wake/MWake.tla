@@ -3,7 +3,7 @@
 (* MWake: the wake-up signal of a thread that waits for work, as written   *)
 (* in crates/mqttiumd/src/wake.rs. Two loops of the default runtime wait   *)
 (* on one: the core thread (runtime/, `runtime.wake`) and the store        *)
-(* worker (writer.rs, `requests`). With delivery shards each shard worker  *)
+(* worker (writer/, `requests`). With delivery shards each shard worker    *)
 (* waits on one more (delivery_shard.rs, `store.wake`), with the same loop *)
 (* and other producers; that loop was read and is not replayed.            *)
 (*                                                                         *)

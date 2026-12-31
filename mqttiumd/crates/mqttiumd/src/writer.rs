@@ -24,9 +24,9 @@ use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry
 use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    Accounts, AdminCommand, AdminDone, DurableStore, ExpiryCursor, Limits, OpenReceipts, OverLimit,
-    POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
+    Accounts, AdminCommand, AdminDone, Applied, DurableStore, ExpiryCursor, Limits, OpenReceipts,
+    OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError,
+    ReadPhase, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
     SessionClockReading, SessionState, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{OpenError, StateRows};
@@ -55,10 +55,7 @@ mod planted;
 mod records;
 mod refusals;
 
-use answers::{
-    BusinessState, ResolveCreditRelease, business_response, control_response, effect_response,
-    has_targets, move_permits, push_targets_of, targets_of,
-};
+use answers::{ResolveCreditRelease, has_targets, move_permits, push_targets_of, targets_of};
 use backend::StoreBackend;
 #[cfg(feature = "test-hooks")]
 use backend::log_test_controls;
@@ -70,16 +67,11 @@ use group::writer_step;
 #[cfg(test)]
 use group::writer_step;
 pub(crate) use group::{Member, WriterStep};
-use group::{
-    SessionCommands, commit_pass, group_of_one_for_test, is_grouped, is_wide_request, joins_a_group,
-};
+use group::{SessionCommands, group_of_one_for_test, is_grouped, is_wide_request, joins_a_group};
 #[cfg(all(test, feature = "test-hooks"))]
 use held::recipe_identity_highwater;
 #[cfg(feature = "test-hooks")]
-use held::{
-    consume_file, fail_lifecycle_medium, hold_business_reply, hold_lifecycle_resolve,
-    hold_ordinary, identity_text, replay_controls,
-};
+use held::{Held, fail_lifecycle_medium};
 pub use opening::initialize_secured;
 use opening::{ClockWait, bootstrap_bound};
 #[cfg(test)]
@@ -102,13 +94,14 @@ use planted::{
 #[cfg(any(test, feature = "test-hooks"))]
 use records::WITHHELD;
 pub use records::recipe_kind;
-use records::{outcome_name, record_applied, record_result, record_undecided};
+use records::{UNDECIDED, outcome_name};
 use refusals::{Adds, Refusals};
 use requests::collection_result_details;
 pub use requests::{
     Boot, ControlRequest, ControlResponse, PolicyReconcile, Request, Response, Session,
     collection_details, message_expiry_details, returned_closure_details,
 };
+use service::{Service, Teller};
 #[cfg(feature = "model-trace")]
 pub(crate) use trace::POLICY_RELOAD;
 #[cfg(all(test, feature = "model-trace"))]
@@ -345,48 +338,9 @@ impl Hooks {
     }
 
     #[cfg(feature = "test-hooks")]
-    fn before_volatile_apply(
-        &self,
-        command: &mqttiumd_contract::command::Command,
-        events: &Events,
-        cancel: &AtomicBool,
-    ) {
-        if self.directory.is_some()
-            && recipe_kind(command.recipe.get()) == "WillEnd"
-            && self
-                .barrier(
-                    "volatile.will.end.before_apply",
-                    "WillEnd",
-                    command.recipe.operation(),
-                    events,
-                    cancel,
-                )
-                .is_err()
-        {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(feature = "test-hooks")]
-    fn barrier(
-        &self,
-        point: &'static str,
-        kind: &'static str,
-        id: OperationId,
-        events: &Events,
-        cancel: &AtomicBool,
-    ) -> Result<(), Failure> {
-        self.barrier_fields(
-            point,
-            json!({"point":point,"command_kind":kind,"operation":operation(id)}),
-            events,
-            cancel,
-        )
-    }
-    #[cfg(feature = "test-hooks")]
     pub(crate) fn barrier_fields(
         &self,
-        point: &'static str,
+        point: &str,
         fields: serde_json::Value,
         events: &Events,
         cancel: &AtomicBool,
@@ -780,6 +734,7 @@ impl Writer {
 }
 
 mod requests;
+mod service;
 #[cfg(test)]
 mod tests;
 

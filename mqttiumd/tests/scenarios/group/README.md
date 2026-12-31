@@ -29,7 +29,7 @@ fixture allows two commands in flight, so a group here has two members.
 
 Limits. A group has two members: the fixture allows no more in flight. The
 group is formed by the store adapter of the bench, from its transit, not
-by the store worker of the product (`crates/mqttiumd/src/writer.rs`),
+by the store worker of the product (`crates/mqttiumd/src/writer/group.rs`),
 whose group formation the bench does not run. A crash is simulated in the
 process of the bench; `--process child` is refused in this mode. The trace
 has no record of a group: it shows one by the commits of its members

@@ -94,7 +94,7 @@ and the messages that came meanwhile wait for it.
 | `TryThePacket` | `Runtime::retry_deferred`, then the plan of the packet | `a_client_comes_and_one_leaves_beside_a_message_and_a_subscription` |
 | `Send` | `Owner::dispatch`: a command that changes routes leaves once the store has answered every message | `an_end_with_subscriptions_waits_for_a_message_and_holds_the_next` |
 | `Take` | `WriterLoop::turn`: one group from both lanes | `the_session_commands_and_the_ordinary_ones_are_in_one_commit` |
-| `Commit` | `commit_pass` and its answers | `a_message_that_cannot_be_written_does_not_hold_the_session_commands` |
+| `Commit` | `Service::commit` and its answers | `a_message_that_cannot_be_written_does_not_hold_the_session_commands` |
 
 ## What the model leaves out
 

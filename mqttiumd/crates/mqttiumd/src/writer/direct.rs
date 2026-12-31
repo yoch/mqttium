@@ -8,11 +8,7 @@ use super::*;
 /// command while preserving the exact `VolatileStore`, `DurableStore`, and
 /// atomic SQLite snapshot semantics.
 pub(crate) struct DirectWriter {
-    pub(super) store: StoreBackend,
-    pub(super) events: Events,
-    pub(super) hooks: Hooks,
-    pub(super) cancel: Arc<AtomicBool>,
-    pub(super) state: BusinessState,
+    pub(super) service: Service,
     /// An image is asked for, whatever the interval (`save_now`).
     save_asked: bool,
     responses: VecDeque<Response>,
@@ -59,7 +55,7 @@ impl DirectWriter {
     /// Installs the access policy its store's retained replay serves under,
     /// before the first command.
     pub(crate) fn set_access(&mut self, access: mqttiumd_contract::access::SharedAccess) {
-        self.store.set_access_policy(access);
+        self.service.store.set_access_policy(access);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -107,11 +103,7 @@ impl DirectWriter {
         )?;
         Ok((
             Self {
-                store,
-                events,
-                hooks,
-                cancel,
-                state: BusinessState::default(),
+                service: Service::new(store, events, hooks, cancel),
                 save_asked: false,
                 responses: VecDeque::new(),
                 control_responses: VecDeque::new(),
@@ -142,12 +134,10 @@ impl DirectWriter {
             match self.script.as_mut().map(|script| script(recipe)) {
                 Some(ScriptedReply::Answer(reply)) => {
                     self.executions.push((operation, false));
-                    if matches!(reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown)) {
-                        record_undecided(
-                            &self.events,
-                            &self.cancel,
+                    if reply == UNDECIDED {
+                        self.service.teller.undecided(
                             operation,
-                            Some(CommandKind::of(recipe)),
+                            CommandKind::of(recipe),
                             WITHHELD,
                             false,
                         );
@@ -164,42 +154,26 @@ impl DirectWriter {
                 }
             }
         };
-        let command_kind = CommandKind::of(command.recipe.get());
+        let kind = CommandKind::of(command.recipe.get());
         let adds = Adds::of(command.recipe.get());
-        let is_will = command.recipe.get().is_will();
-        let needs_result_record = is_will
+        // A session command and a Will are told at each level.
+        let told = command.recipe.get().is_will()
             || matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
-            || self.events.records("store_result");
+            || self.service.teller.events.records("store_result");
         let pushes_targets = has_targets(command.recipe.get());
-        let recipe_for_post = if is_will || needs_result_record || pushes_targets {
-            Some(command.recipe.clone())
-        } else {
-            None
-        };
+        let kept = (told || pushes_targets).then(|| command.recipe.clone());
         #[cfg(feature = "test-hooks")]
-        self.hooks
-            .before_volatile_apply(&command, &self.events, &self.cancel);
-        let applied = self.store.apply_owned(command);
-        self.state
-            .refusals
-            .count(|| adds, &applied, &self.store, &self.events, &self.cancel);
-        if let Some(cause) = applied.unknown_cause() {
-            record_undecided(
-                &self.events,
-                &self.cancel,
-                operation,
-                Some(command_kind),
-                UndecidedCause::Store(cause),
-                false,
-            );
-        }
-        if let Some(frozen) = recipe_for_post {
-            let recipe = frozen.get();
-            if is_will {
-                record_applied(recipe, &applied, &self.events, &self.cancel);
-            }
-            if needs_result_record {
-                record_result(recipe, &applied, &self.events, &self.cancel);
+        self.service
+            .teller
+            .pause_before_memory(command.recipe.get());
+        let applied = self.service.store.apply_owned(command);
+        self.service
+            .count((operation, kind), || adds, &applied, false);
+        if let Some(recipe) = &kept {
+            let recipe = recipe.get();
+            if told {
+                self.service.teller.applied(recipe, &applied);
+                self.service.teller.result(recipe, &applied);
             }
             if pushes_targets
                 && matches!(
@@ -217,41 +191,22 @@ impl DirectWriter {
         #[cfg(test)]
         if lose_answer {
             if applied.unknown_cause().is_none() {
-                record_undecided(
-                    &self.events,
-                    &self.cancel,
-                    operation,
-                    Some(command_kind),
-                    WITHHELD,
-                    false,
-                );
+                self.service
+                    .teller
+                    .undecided(operation, kind, WITHHELD, false);
             }
-            return StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
+            return UNDECIDED;
         }
         applied.reply()
     }
 
     pub(crate) fn exec_request(&mut self, request: Request) {
-        let reply = business_response(
-            &mut self.store,
-            request,
-            &self.events,
-            &self.hooks,
-            &self.cancel,
-            &mut self.state,
-        );
+        let reply = self.service.business(request);
         self.responses.push_back(reply);
     }
 
     pub(crate) fn exec_control(&mut self, request: ControlRequest) {
-        let reply = control_response(
-            &mut self.store,
-            request,
-            &self.events,
-            &self.hooks,
-            &self.cancel,
-            &mut self.state,
-        );
+        let reply = self.service.control(request);
         self.control_responses.push_back(reply);
     }
 
@@ -274,39 +229,32 @@ impl DirectWriter {
         let asked = std::mem::take(&mut self.save_asked);
         // The coordinator's own thread writes it, for as long as the store
         // is large: each step says that the broker is alive.
-        self.store
-            .periodic_image(&self.events, &self.cancel, asked, now, || {
-                self.manager.working(Arc::clone(&self.cancel))
-            });
+        let manager = &mut self.manager;
+        self.service
+            .periodic_image(asked, now, |stop| manager.working(Arc::clone(stop)));
     }
 
     /// What the store owes at `now` without a command: the periodic snapshot,
     /// and the look at the limits that refuse messages.
     pub(crate) fn on_timer(&mut self, now: Instant) {
         self.maybe_periodic_snapshot(now);
-        self.state
-            .refusals
-            .look(&self.store, &self.events, &self.cancel, now);
+        self.service.look(now);
     }
 
     /// The first instant at which `on_timer` has something to do.
     pub(crate) fn timer_due(&self) -> Option<Instant> {
-        let looks = self.state.refusals.due(&self.store);
-        self.store.snapshot_due().into_iter().chain(looks).min()
+        self.service.due()
     }
 
     /// As if the store had refused a message now (tests).
     #[cfg(test)]
     pub(crate) fn refuse_a_message(&mut self) {
         let adds = Adds::Message { retained: false };
-        self.state.refusals.refused(
-            adds,
-            None,
-            &self.store,
-            &self.events,
-            &self.cancel,
-            crate::mono::now(),
-        );
+        let service = &mut self.service;
+        let now = crate::mono::now();
+        service
+            .refusals
+            .refused(adds, None, &service.store, &service.teller, now);
     }
 
     /// An administration command given to the store outside of the runtime.
@@ -315,29 +263,33 @@ impl DirectWriter {
         &mut self,
         command: AdminCommand,
     ) -> Result<AdminDone, mqttiumd_store_api::AdminRefused> {
-        self.store.admin(command)
+        self.service.store.admin(command)
     }
 
     /// The end of the store, its last image counted in `ending`.
     pub(crate) fn finish(mut self, ending: &Progress) -> Result<(), Failure> {
-        self.store.last_image(&self.events, ending)
+        self.service.last_image(ending)
     }
 
     /// The messages the store holds.
     pub(crate) fn stored(&self) -> StoredMessages {
-        self.store.held().map(Into::into).unwrap_or_default()
+        self.service
+            .store
+            .held()
+            .map(Into::into)
+            .unwrap_or_default()
     }
 
     /// Whether the medium of the durable store takes no write (tests).
     #[cfg(test)]
     pub(crate) fn refuse_writes(&mut self, refused: bool) {
-        self.store.refuse_writes(refused);
+        self.service.store.refuse_writes(refused);
     }
 
     /// The whole in-memory store, for differential runtime tests.
     #[cfg(test)]
     pub(crate) fn store_debug(&self) -> String {
-        match &self.store {
+        match &self.service.store {
             StoreBackend::Volatile { handle, dirty, .. } => format!("{:?} dirty={dirty}", **handle),
             _ => String::from("not volatile"),
         }
@@ -382,7 +334,7 @@ impl StoreHandle<'_> {
     pub(crate) fn skip_empty_message_expiry_sweep(&self) -> bool {
         match self {
             Self::Threaded(writer) => !writer.mirror.expiring.load(Ordering::Acquire),
-            Self::Direct(direct) => !direct.store.has_expiring_publications(),
+            Self::Direct(direct) => !direct.service.store.has_expiring_publications(),
         }
     }
 
@@ -460,32 +412,13 @@ impl StoreHandle<'_> {
         &mut self,
         request: ControlRequest,
     ) -> Result<(), TrySendError<ControlRequest>> {
-        match self {
-            Self::Threaded(writer) => {
-                let is_resolve = matches!(
-                    &request,
-                    ControlRequest::Lifecycle(e, _) if matches!(e.effect(), Effect::ResolveAndFence { .. })
-                );
-                if is_resolve {
-                    writer
-                        .lifecycle_resolve_pending
-                        .fetch_add(1, Ordering::AcqRel);
-                }
-                let res = writer.control_sender.try_send(request);
-                if res.is_err() && is_resolve {
-                    writer
-                        .lifecycle_resolve_pending
-                        .fetch_sub(1, Ordering::AcqRel);
-                }
-                res
-            }
-            Self::Direct(direct) => {
-                direct.exec_control(request);
-                Ok(())
-            }
-        }
+        self.try_send_control_quiet(request)?;
+        self.wake_control();
+        Ok(())
     }
 
+    /// As [`Self::try_send_control`], the writer not awakened: the caller
+    /// calls [`Self::wake_control`] once it has sent all it had.
     pub(crate) fn try_send_control_quiet(
         &mut self,
         request: ControlRequest,
@@ -600,7 +533,7 @@ impl StoreHandle<'_> {
     #[cfg(test)]
     pub(crate) fn refusals_due(&self) -> Option<Instant> {
         match self {
-            Self::Direct(direct) => direct.state.refusals.due(&direct.store),
+            Self::Direct(direct) => direct.service.refusals.due(&direct.service.store),
             Self::Threaded(_) => None,
         }
     }
@@ -609,7 +542,7 @@ impl StoreHandle<'_> {
     #[cfg(test)]
     pub(crate) fn snapshot_state(&self) -> Option<(Instant, Duration, bool)> {
         match self {
-            Self::Direct(direct) => direct.store.snapshot_state(),
+            Self::Direct(direct) => direct.service.store.snapshot_state(),
             Self::Threaded(_) => None,
         }
     }

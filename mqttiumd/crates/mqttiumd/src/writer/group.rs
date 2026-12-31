@@ -15,12 +15,9 @@ pub(super) fn is_wide_request(request: &Request) -> bool {
         if matches!(effect.effect(), Effect::Persist { command } if command.recipe.get().is_wide()))
 }
 
-/// Whether a group takes `request`, or the reads behind it.
-pub(super) fn is_grouped(request: &Request) -> bool {
-    matches!(request, Request::Effect(effect) if match effect.effect() {
-        Effect::Persist { command } => !command.recipe.get().is_wide(),
-        effect => matches!(effect, Effect::LoadWork { .. }),
-    })
+/// Whether a group takes `effect`, or the reads behind it.
+pub(super) fn is_grouped(effect: &Effect) -> bool {
+    joins_a_group(effect) || matches!(effect, Effect::LoadWork { .. })
 }
 
 /// Runs the planted defect, then the seam of `BEFORE_GROUP_COMMIT`, if a
@@ -34,7 +31,7 @@ fn before_group_commit(members: &[Member], lane: &mut OwnerLane) {
         let early = Response::Store {
             effect: member.effect,
             operation: member.command.recipe.get().operation(),
-            reply: StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown),
+            reply: UNDECIDED,
             targets: Vec::new(),
         };
         #[cfg(feature = "model-trace")]
@@ -184,7 +181,7 @@ impl Member {
 fn apply_together(
     store: &mut StoreBackend,
     commands: &[&mqttiumd_contract::command::Command],
-) -> (Vec<mqttiumd_store_api::Applied>, bool) {
+) -> (Vec<Applied>, bool) {
     if commands.is_empty() {
         return (Vec::new(), true);
     }
@@ -215,191 +212,153 @@ fn apply_together(
     applied
 }
 
-/// Commits the session commands of a pass and its ordinary commands together,
-/// the session commands first, and queues each answer for its owner. No
-/// answer exists before the commit returned.
-///
-/// A group that is not committed is presented again at once, the session
-/// commands alone and then the others: a message that the store cannot write
-/// does not hold the end of a session, which gives room back. A command that
-/// was committed all the same is recognised by its identity.
-pub(super) fn commit_pass(
-    store: &mut StoreBackend,
-    refusals: &mut Refusals,
-    session: &mut SessionCommands,
-    members: &[Member],
-    events: &Events,
-    cancel: &AtomicBool,
-    lane: &mut OwnerLane,
-) {
-    #[cfg(test)]
-    let withheld = lifecycle_withheld(&mut session.commands);
-    #[cfg(test)]
-    let (fault_withheld, fault_lost) = store_fault_lifecycle(&mut session.commands);
-    // A test's planted fault: the member it withholds is not executed, the
-    // one whose answer it loses is, both answered `PendingOrUnknown`.
-    #[cfg(test)]
-    let fault = store_fault_in(members.iter().map(|member| member.command.recipe.get()));
-    let of_sessions = session.commands.len();
-    #[cfg_attr(not(test), allow(unused_mut))]
-    let mut commands: Vec<_> = session
-        .commands
-        .iter()
-        .map(|(_, command)| command)
-        .chain(members.iter().map(|member| &member.command))
-        .collect();
-    #[cfg(test)]
-    if let Some((index, LifecycleFault::Withhold)) = fault {
-        commands.remove(of_sessions + index);
-    }
-    let count = commands.len();
-    if (count > 1 || !members.is_empty())
-        && events
-            .emit_with("store_group", || json!({"details":{"commands":count}}))
-            .is_err()
-    {
-        cancel.store(true, Ordering::Relaxed);
-    }
-    if !members.is_empty() {
-        #[cfg(feature = "model-trace")]
-        crate::model_trace::emit(|| trace_group_formed(members));
-        before_group_commit(members, lane);
-        #[cfg(feature = "model-trace")]
-        crate::model_trace::emit(|| trace_group_call("StoreCall"));
-    }
-    let (mut applied, mut together) = apply_together(store, &commands);
-    // Whether others were presented with a session command, and with an
-    // ordinary one.
-    let mut shared = (together && count > 1, together && count > 1);
-    if of_sessions > 0
-        && count > of_sessions
-        && applied
-            .iter()
-            .all(|applied| applied.unknown_cause().is_some())
-    {
-        let (alone, others) = commands.split_at(of_sessions);
-        let (first, first_together) = apply_together(store, alone);
-        let (second, second_together) = apply_together(store, others);
-        applied = first;
-        applied.extend(second);
-        together = first_together && second_together;
-        shared = (
-            first_together && alone.len() > 1,
-            second_together && others.len() > 1,
-        );
-    }
-    let ordinary = applied.split_off(of_sessions);
-    if !members.is_empty() {
-        if together {
-            #[cfg(feature = "model-trace")]
-            crate::model_trace::emit(|| trace_group_returned(store, members, &ordinary));
-            writer_step(WriterStep::Answered(members));
-        } else {
-            #[cfg(feature = "model-trace")]
-            crate::model_trace::emit(|| trace_group_call("GroupAppliedApart"));
-        }
-    }
-
-    let out = &mut lane.pending_control;
-    let first = out.len();
-    for ((effect, command), applied) in session.commands.iter().zip(&applied) {
-        let recipe = command.recipe.get();
-        out.push_back(ControlResponse::Lifecycle {
-            effect: *effect,
-            operation: recipe.operation(),
-            reply: record_member(store, refusals, recipe, applied, shared.0, events, cancel),
-            // `move_permits` moves the command's own permit in.
-            permit: ReplyPermit::none(),
-        });
-    }
-    #[cfg(feature = "model-trace")]
-    if of_sessions > 0 {
-        crate::model_trace::emit(|| {
-            Some(trace_lifecycle_commit(
-                store,
-                session.commands.iter().map(|(_, command)| {
-                    let recipe = command.recipe.get();
-                    (recipe.operation(), trace_is_open(recipe))
-                }),
-                together,
-            ))
-        });
-    }
-    #[cfg(test)]
-    {
-        lifecycle_answered(store, &session.commands, withheld, out, events, cancel);
-        store_fault_answered(
-            &session.commands,
-            fault_withheld,
-            fault_lost,
-            out,
-            events,
-            cancel,
-        );
-        lost_open_answers(&session.commands, out);
-    }
-    move_permits(&mut session.permits, out, first);
-
-    let mut ordinary = ordinary.iter();
-    #[cfg(test)]
-    let fault = fault.map(|(index, fault)| (members[index].effect, fault));
-    for member in members {
-        let recipe = member.command.recipe.get();
+impl Service {
+    /// Commits the session commands of a pass and its ordinary commands
+    /// together, the session commands first, and queues each answer for its
+    /// owner. No answer exists before the commit returned.
+    ///
+    /// A group that is not committed is presented again at once, the session
+    /// commands alone and then the others: a message that the store cannot
+    /// write does not hold the end of a session, which gives room back. A
+    /// command that was committed all the same is recognised by its identity.
+    pub(super) fn commit(
+        &mut self,
+        session: &mut SessionCommands,
+        members: &[Member],
+        lane: &mut OwnerLane,
+    ) {
         #[cfg(test)]
-        if let Some((effect, fault)) = fault
-            && effect == member.effect
+        let withheld = lifecycle_withheld(&mut session.commands);
+        #[cfg(test)]
+        let (fault_withheld, fault_lost) = store_fault_lifecycle(&mut session.commands);
+        // A test's planted fault: the member it withholds is not executed, the
+        // one whose answer it loses is, both answered `PendingOrUnknown`.
+        #[cfg(test)]
+        let fault = store_fault_in(members.iter().map(|member| member.command.recipe.get()));
+        let of_sessions = session.commands.len();
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut commands: Vec<_> = session
+            .commands
+            .iter()
+            .map(|(_, command)| command)
+            .chain(members.iter().map(|member| &member.command))
+            .collect();
+        #[cfg(test)]
+        if let Some((index, LifecycleFault::Withhold)) = fault {
+            commands.remove(of_sessions + index);
+        }
+        let count = commands.len();
+        if count > 1 || !members.is_empty() {
+            self.teller
+                .tell("store_group", || json!({"details":{"commands":count}}));
+        }
+        if !members.is_empty() {
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| trace_group_formed(members));
+            before_group_commit(members, lane);
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| trace_group_call("StoreCall"));
+        }
+        let store = &mut self.store;
+        let (mut applied, mut together) = apply_together(store, &commands);
+        // Whether others were presented with a session command, and with an
+        // ordinary one.
+        let mut shared = (together && count > 1, together && count > 1);
+        if of_sessions > 0
+            && count > of_sessions
+            && applied
+                .iter()
+                .all(|applied| applied.unknown_cause().is_some())
         {
-            let operation = recipe.operation();
-            let kind = Some(CommandKind::of(recipe));
-            if fault == LifecycleFault::LoseAnswer {
-                let _ = ordinary.next();
+            let (alone, others) = commands.split_at(of_sessions);
+            let (first, first_together) = apply_together(store, alone);
+            let (second, second_together) = apply_together(store, others);
+            applied = first;
+            applied.extend(second);
+            together = first_together && second_together;
+            shared = (
+                first_together && alone.len() > 1,
+                second_together && others.len() > 1,
+            );
+        }
+        let ordinary = applied.split_off(of_sessions);
+        if !members.is_empty() {
+            if together {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit(|| trace_group_returned(&self.store, members, &ordinary));
+                writer_step(WriterStep::Answered(members));
+            } else {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit(|| trace_group_call("GroupAppliedApart"));
             }
-            record_undecided(events, cancel, operation, kind, WITHHELD, shared.1);
+        }
+
+        let out = &mut lane.pending_control;
+        let first = out.len();
+        for ((effect, command), applied) in session.commands.iter().zip(&applied) {
+            let recipe = command.recipe.get();
+            out.push_back(ControlResponse::Lifecycle {
+                effect: *effect,
+                operation: recipe.operation(),
+                reply: self.said(recipe, applied, shared.0),
+                // `move_permits` moves the command's own permit in.
+                permit: ReplyPermit::none(),
+            });
+        }
+        #[cfg(feature = "model-trace")]
+        if of_sessions > 0 {
+            crate::model_trace::emit(|| {
+                Some(trace_lifecycle_commit(
+                    &self.store,
+                    session.commands.iter().map(|(_, command)| {
+                        let recipe = command.recipe.get();
+                        (recipe.operation(), trace_is_open(recipe))
+                    }),
+                    together,
+                ))
+            });
+        }
+        #[cfg(test)]
+        {
+            lifecycle_answered(self, &session.commands, withheld, out);
+            let (withheld, lost) = (fault_withheld, fault_lost);
+            store_fault_answered(&self.teller, &session.commands, withheld, lost, out);
+            lost_open_answers(&session.commands, out);
+        }
+        move_permits(&mut session.permits, out, first);
+
+        let mut ordinary = ordinary.iter();
+        #[cfg(test)]
+        let fault = fault.map(|(index, fault)| (members[index].effect, fault));
+        for member in members {
+            let recipe = member.command.recipe.get();
+            let operation = recipe.operation();
+            #[cfg(test)]
+            if let Some((effect, fault)) = fault
+                && effect == member.effect
+            {
+                if fault == LifecycleFault::LoseAnswer {
+                    let _ = ordinary.next();
+                }
+                let kind = CommandKind::of(recipe);
+                self.teller.undecided(operation, kind, WITHHELD, shared.1);
+                lane.pending.push_back(Response::Store {
+                    effect: member.effect,
+                    operation,
+                    reply: UNDECIDED,
+                    targets: targets_of(recipe),
+                });
+                continue;
+            }
+            let Some(applied) = ordinary.next() else {
+                break;
+            };
             lane.pending.push_back(Response::Store {
                 effect: member.effect,
                 operation,
-                reply: StoreReply::Outcome(
-                    mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown,
-                ),
+                reply: self.said(recipe, applied, shared.1),
                 targets: targets_of(recipe),
             });
-            continue;
         }
-        let Some(applied) = ordinary.next() else {
-            break;
-        };
-        lane.pending.push_back(Response::Store {
-            effect: member.effect,
-            operation: recipe.operation(),
-            reply: record_member(store, refusals, recipe, applied, shared.1, events, cancel),
-            targets: targets_of(recipe),
-        });
     }
-}
-
-/// Records what the store answered to one command of a group, and returns
-/// that answer.
-fn record_member(
-    store: &StoreBackend,
-    refusals: &mut Refusals,
-    recipe: &Recipe,
-    applied: &mqttiumd_store_api::Applied,
-    group: bool,
-    events: &Events,
-    cancel: &AtomicBool,
-) -> StoreReply {
-    record_applied(recipe, applied, events, cancel);
-    record_result(recipe, applied, events, cancel);
-    refusals.count(|| Adds::of(recipe), applied, store, events, cancel);
-    if let Some(cause) = applied.unknown_cause() {
-        record_undecided(
-            events,
-            cancel,
-            recipe.operation(),
-            Some(CommandKind::of(recipe)),
-            UndecidedCause::Store(cause),
-            group,
-        );
-    }
-    applied.reply()
 }
