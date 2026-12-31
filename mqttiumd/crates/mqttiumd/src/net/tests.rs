@@ -1828,6 +1828,41 @@ fn a_write_that_waits_is_tried_again_when_asked() {
     assert_eq!(received, [0xd0, 0]);
 }
 
+/// A socket that is full ends the turn that begins a write, whatever is
+/// written: a frame alone, one that may expire, two together. Nothing tells
+/// that a further attempt would do better. What was begun leaves once, when
+/// the socket takes it.
+#[test]
+fn a_full_socket_ends_the_turn_that_begins_a_write() {
+    let (bytes, expiry) = timed_frame();
+    let timed = |sequence| Write {
+        expiry: Some(Box::new(expiry)),
+        ..tracked(sequence, &bytes)
+    };
+    let plain = |sequence| tracked(sequence, &[0xd0, 0]);
+    for (case, frames) in [
+        ("alone", vec![plain(1)]),
+        ("may expire", vec![timed(1)]),
+        ("together", vec![plain(1), plain(2)]),
+    ] {
+        let (connection, _peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        let count = frames.len();
+        for frame in frames {
+            connection.try_send_outgoing(frame).unwrap();
+        }
+        connection.script_writes(&[ScriptedWrite::WouldBlock]);
+        assert!(!task.output_turn(&mut scratch).unwrap(), "{case}");
+        assert_eq!(task.active.as_ref().map(|a| a.offset), Some(0), "{case}");
+        assert!(task.output_turn(&mut scratch).unwrap(), "{case}");
+        assert!(task.active.is_none(), "{case}");
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, 8);
+        assert_eq!(written.len(), count, "{case}: {written:?}");
+    }
+}
+
 /// The progress of an output counts the frames queued, those that left
 /// and the bytes the socket took, of whole writes and of parts. A
 /// connection ends for its room if one of the frames named has not left,
