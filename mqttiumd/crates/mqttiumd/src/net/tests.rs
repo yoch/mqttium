@@ -5505,7 +5505,8 @@ mod credit_trace {
             },
             Plain,
         )
-        .unwrap();
+        .unwrap()
+        .opened();
         connection.core.trace_run.store(run, Ordering::Relaxed);
         connection
             .core
