@@ -38,13 +38,13 @@ start syncs it before it relies on it.
 | Model action | In the broker | Replay |
 | --- | --- | --- |
 | `WriteFrame`, `SyncFrame` | A group is appended, synced, applied in memory and answered (`LogStore::apply_group`), once no sync of the directory is owed (`LogStore::settle_directory`). | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
-| `FrameFails`, `CutFrame` | A frame whose sync failed is not committed: it is cut before the next frame or the seal (`LogStore::settle_cut`). | `a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal` |
+| `FrameFails`, `CutFrame` | A frame whose sync failed is not committed: it is cut before the next frame or the seal (`Segment::reserve`, `Segment::clean`). | `a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal`, `a_shorter_group_replaces_the_whole_of_one_that_could_not_be_cut` |
 | `SyncDirectory` | `LogStore::settle_directory` | `a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds` |
 | `Seal`, `NameNext`, `NextNotNamed` | `LogStore::start_rotation` and `LogStore::create_next_segment` | `a_rotation_that_does_not_start_keeps_the_changes` |
 | `CommitChanges` | The worker commits what changed (`StateAt::take_changes`), then syncs the directory, and the write-ahead log if it has one (`StateFile::settle`). An attempt that follows one reported failed reads which state the file holds. | `a_checkpoint_whose_changes_fail_at_any_step_writes_an_image` |
 | `ReplaceFile` | An image of the state takes the name of the file (`LogStore::install_prepared`). | `a_reader_that_stays_in_the_file_delays_no_checkpoint` |
 | `Promote` | `LogStore::promote`, and the repair due where `.mlog` cannot be told to name the file appended to | `a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds`, `a_promotion_reported_done_is_verified_by_the_identity_of_the_file` |
-| `Save`, `ReplaceLog` | A checkpoint that is asked for, at a stop, saves the state (`LogStore::write_checkpoint`), then an empty log takes the place of the one that led to it (`LogStore::repair_steps`). One that failed is made again before the next frame. | `a_store_stopped_without_room_for_its_checkpoint_starts_without_one` |
+| `Save`, `ReplaceLog` | A checkpoint that is asked for, at a stop, saves the state (`LogStore::save`), then an empty log takes the place of the one that led to it (`LogStore::repair_steps`). One that failed is made again before the next frame. | `a_store_stopped_without_room_for_its_checkpoint_starts_without_one` |
 | `PowerCut` | Everything not synced may be lost, or not. | `a_commit_undone_by_a_power_cut_is_made_again` |
 | `Kill` | The process ends at any step. | `a_process_killed_at_any_step_and_twice_in_the_starts_that_follow_loses_nothing` |
 | `Read` | A start reads the file and the logs, and syncs the end of a log, that of the write-ahead log of the file and the directory. | `a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames`, `a_start_makes_the_commit_it_finds_durable_first` |

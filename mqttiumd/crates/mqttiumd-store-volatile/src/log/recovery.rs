@@ -242,3 +242,176 @@ pub(super) fn take_up(
     };
     Ok((segment, rotation))
 }
+
+/// Whether the file holds only zeros from `from` to `file_len`.
+pub(super) fn remaining_is_all_zero(
+    file: &mut File,
+    from: u64,
+    file_len: u64,
+) -> Result<bool, OpenError> {
+    if from >= file_len {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::Start(from))
+        .map_err(OpenError::WriterLock)?;
+    let mut buf = [0u8; 16_384];
+    let mut left = file_len - from;
+    while left > 0 {
+        let want = usize::try_from(left.min(buf.len() as u64)).unwrap_or(16_384);
+        file.read_exact(&mut buf[..want])
+            .map_err(OpenError::WriterLock)?;
+        if buf[..want].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        left -= want as u64;
+    }
+    Ok(true)
+}
+
+/// Returns the byte offset strictly after the last non-zero byte in
+/// `[start, end)`, or `start` if the range is all zeros.
+fn last_nonzero_end(file: &mut File, start: u64, end: u64) -> Result<u64, OpenError> {
+    if start >= end {
+        return Ok(start);
+    }
+    let mut buf = [0u8; 16_384];
+    let mut cursor = end;
+    while cursor > start {
+        let want = usize::try_from((cursor - start).min(buf.len() as u64)).unwrap_or(16_384);
+        let chunk_start = cursor - want as u64;
+        file.seek(SeekFrom::Start(chunk_start))
+            .map_err(OpenError::WriterLock)?;
+        file.read_exact(&mut buf[..want])
+            .map_err(OpenError::WriterLock)?;
+        if let Some(rel) = buf[..want].iter().rposition(|&b| b != 0) {
+            return Ok(chunk_start + rel as u64 + 1);
+        }
+        cursor = chunk_start;
+    }
+    Ok(start)
+}
+
+/// Scans `[scan_start, scan_end)` for any self-authenticating frame footer
+/// proving committed frame damage at or after `pos`:
+/// - any valid footer with `computed_start > pos` proves a subsequent frame was
+///   written past `pos`;
+/// - a valid footer with `computed_start == pos` is that of the frame itself:
+///   its `body_len` must be the `length` read there, but for the bits of a
+///   `lost` sector, and nothing follows it.
+fn has_conflicting_frame_footer(
+    file: &mut File,
+    key: &FooterKey,
+    pos: u64,
+    (length, lost): (u32, u32),
+    scan_end: u64,
+) -> Result<bool, OpenError> {
+    let scan_start = pos + FRAME_HEADER_LEN;
+    let last_nz = last_nonzero_end(file, scan_start, scan_end)?;
+    if last_nz < scan_start.saturating_add(4) {
+        return Ok(false);
+    }
+    let read_start = scan_start.saturating_sub(BEFORE_MAGIC as u64).max(pos);
+    const CHUNK: usize = 65_536;
+    const OVERLAP: usize = BEFORE_MAGIC + 4;
+    let mut buf = vec![0u8; CHUNK + OVERLAP];
+    let mut offset = read_start;
+    while offset < last_nz {
+        let want = usize::try_from((last_nz - offset).min(CHUNK as u64)).unwrap_or(CHUNK);
+        let prefix = if offset > read_start { OVERLAP } else { 0 };
+        let read_from = offset - prefix as u64;
+        let total = prefix + want;
+        file.seek(SeekFrom::Start(read_from))
+            .map_err(OpenError::WriterLock)?;
+        file.read_exact(&mut buf[..total])
+            .map_err(OpenError::WriterLock)?;
+        if window_has_conflicting_footer(
+            &buf[..total],
+            read_from,
+            pos,
+            scan_start,
+            last_nz,
+            (length, lost),
+            &|start, body_len| key.footer_tag(start, body_len),
+        ) {
+            return Ok(true);
+        }
+        offset += want as u64;
+    }
+    Ok(false)
+}
+
+/// Whether the frame at `pos`, which is not whole, can be the last write, cut
+/// by a power loss before its sync: nobody had an answer for it. Anything else
+/// is damage, which may hide frames that were answered. A cut write has:
+/// - in each sector what was written, or the zeros that were there before. The
+///   length may lie on two sectors: the bits of one that is all zeros are not
+///   known;
+/// - only zeros past the farthest end that its length allows;
+/// - no footer that proves another frame behind it, or another length.
+///
+/// What the sectors of the body held is not known, so some damage is taken for
+/// a cut write: most of what can reach the last frame, any that leaves its
+/// length and some that changes it where the footer is damaged too. And, where
+/// the length lies on two sectors, one bad sector that holds the footers of the
+/// last two frames. A file that ends inside a frame passes too: no cut write
+/// leaves one, since the space is allocated first, but a copy that stopped
+/// half-way does. One that stopped between two frames cannot be seen either.
+pub(super) fn is_cut_write(
+    file: &mut File,
+    key: &FooterKey,
+    pos: u64,
+    length: u32,
+    file_len: u64,
+) -> Result<bool, OpenError> {
+    let sector_end = (pos / SECTOR_BYTES + 1) * SECTOR_BYTES;
+    let next_sector_end = sector_end + SECTOR_BYTES;
+    let first_zero = remaining_is_all_zero(file, pos, sector_end.min(file_len))?;
+    let next_zero = sector_end - pos < FRAME_HEADER_LEN
+        && remaining_is_all_zero(file, sector_end, next_sector_end.min(file_len))?;
+    let Some((lost, end)) = cut_write_span(pos, length, first_zero, next_zero) else {
+        return Ok(false);
+    };
+    Ok(remaining_is_all_zero(file, end, file_len)?
+        && !has_conflicting_frame_footer(file, key, pos, (length, lost), end.min(file_len))?)
+}
+
+fn replay_wal(
+    file: &mut File,
+    file_len: u64,
+    store: &mut VolatileStore,
+    key: &FooterKey,
+) -> Result<(u64, bool), OpenError> {
+    let mut pos = WAL_HEADER_LEN;
+    let mut frame_buf = Vec::new();
+    while pos < file_len {
+        if !mqttiumd_store_api::progress::advance() {
+            return Err(OpenError::Read(ReadError::Unavailable));
+        }
+        match read_frame_step(
+            file,
+            pos..file_len,
+            &mut frame_buf,
+            |f, buf| f.read_exact(buf).map_err(OpenError::WriterLock),
+            |f, from| remaining_is_all_zero(f, from, file_len),
+            &crc32c,
+            &|start, body_len| key.footer_tag(start, body_len),
+        ) {
+            Ok(FrameStep::Tail { clean }) => return Ok((pos, clean)),
+            Ok(FrameStep::NotWhole { length }) => {
+                if is_cut_write(file, key, pos, length, file_len)? {
+                    return Ok((pos, false));
+                }
+                return Err(OpenError::Corrupt);
+            }
+            Ok(FrameStep::Whole { total_frame }) => {
+                replay_frame_body(&frame_buf[4..], store)?;
+                pos += total_frame;
+            }
+            Err(FrameStepError::Io(err)) => return Err(err),
+            Err(FrameStepError::AllocationFailed) => {
+                return Err(OpenError::Read(ReadError::AllocationFailed));
+            }
+        }
+    }
+    Ok((pos, true))
+}
