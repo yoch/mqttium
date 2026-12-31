@@ -195,12 +195,6 @@ impl Sessions {
         Some(held)
     }
 
-    /// Whether every session is settled.
-    #[inline]
-    pub(super) fn all_settled(&self) -> bool {
-        self.unsettled() == 0
-    }
-
     /// The sessions not settled yet.
     pub(super) fn unsettled(&self) -> usize {
         #[cfg(test)]

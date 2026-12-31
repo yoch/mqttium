@@ -4768,34 +4768,11 @@ impl Runtime<'_> {
             self.due_deadlines()?;
             self.drain_inputs()?;
             self.dispatch()?;
-            let status = self.owner.session_status();
             // A peer still in the table has not finished its close: its
             // session end (a DISCONNECT's expiry override included) is
             // queued only when it does. Completion waits for it.
-            let settled = !status.lifecycle_pending
-                && status.retired_flights == 0
-                && self.sessions.all_settled()
-                && self.inputs.total() == 0
-                && self.pending_work.is_empty()
-                && self.ack_inputs.is_empty()
-                && self.deferred_packets() == 0
-                && self.owner.releases_requested() == 0
-                && self.control_inputs.is_empty()
-                && !self.anchor.asked()
-                && self.lifecycle.is_empty()
-                && self.closing_inputs.is_empty()
-                && self.terminal_inputs.is_empty()
-                && self.session_requests.is_empty()
-                && self.lifecycle_inflight.is_empty()
-                && self.inflight.is_empty()
-                && self.stored_reads.in_flight.is_empty()
-                && self.will_reads.is_none()
-                && self.frames.is_empty()
-                && self
-                    .timers
-                    .iter()
-                    .all(|(token, _)| self.owner.will_retry() == Some(token))
-                && self.owner.outbox().is_empty();
+            let left = self.left_at_stop();
+            let settled = left.work == 0;
             if settled && !self.peers.is_empty() && !peers_reported {
                 peers_reported = true;
                 self.events
@@ -4805,7 +4782,7 @@ impl Runtime<'_> {
                     )
                     .map_err(event_failure)?;
             }
-            let complete = settled && self.peers.is_empty();
+            let complete = settled && left.peers == 0;
             let answered =
                 barrier.is_some_and(|(target, _)| self.control_barriers_answered >= target);
             let mut barrier_holds = false;
@@ -4857,15 +4834,14 @@ impl Runtime<'_> {
                                     .values()
                                     .filter(|held| held.expiry != SessionExpiry::OnDisconnect)
                                     .count(),
-                                "owner_bindings": status.bindings,
+                                "owner_bindings": self.owner.session_status().bindings,
                             },
                         }),
                     )
                     .map_err(event_failure)?;
                 return Ok(());
             }
-            let left = self.left_at_stop();
-            if !wait.goes_on(fewest.steps(left), left[1]) {
+            if !wait.goes_on(fewest.steps(left.steps()), left.peers + left.work) {
                 // The store of this thread answers when it is asked.
                 if !self.writer.is_direct()
                     && (barrier.is_some()
@@ -4877,6 +4853,7 @@ impl Runtime<'_> {
                 {
                     wait.store_is_silent();
                 }
+                let status = self.owner.session_status();
                 let mut fields = json!({
                     "details": {
                         "code": "pending_or_unknown",
@@ -4917,13 +4894,21 @@ impl Runtime<'_> {
         stop
     }
 
-    /// What the stop waits for from the clients: the connections still in
-    /// the table, then with them everything their closes left to do. One
-    /// thing becomes another on its way (a connection an end, an end a
-    /// command), so only the sum tells what is done.
-    fn left_at_stop(&self) -> [usize; 2] {
-        let peers = self.peers.len();
+    /// What the stop waits for from the clients: it is done once nothing is
+    /// left.
+    fn left_at_stop(&self) -> LeftAtStop {
+        let status = self.owner.session_status();
+        // The Wills that wait to be read again are the next start's.
+        let retry = self.owner.will_retry();
+        let timers = self
+            .timers
+            .iter()
+            .filter(|(token, _)| Some(*token) != retry);
         let work = self.sessions.unsettled()
+            + usize::from(status.lifecycle_pending)
+            + status.retired_flights
+            + self.owner.releases_requested()
+            + self.owner.outbox().len()
             + self.inputs.total()
             + self.pending_work.len()
             + self.ack_inputs.len()
@@ -4933,12 +4918,17 @@ impl Runtime<'_> {
             + self.control_inputs.len()
             + self.lifecycle.len()
             + self.lifecycle_inflight.len()
+            + self.session_requests.len()
             + self.inflight.len()
             + self.stored_reads.in_flight.len()
             + usize::from(self.will_reads.is_some())
             + usize::from(self.anchor.asked())
-            + self.frames.len();
-        [peers, peers + work]
+            + self.frames.len()
+            + timers.count();
+        LeftAtStop {
+            peers: self.peers.len(),
+            work,
+        }
     }
 
     /// Apply the adapter responsibility before any following network effect
@@ -8616,7 +8606,7 @@ use session_deadlines::{ExpiryTimer, SessionDeadlines};
 use session_requests::SessionRequests;
 use sessions::Sessions;
 pub use start::run;
-pub(crate) use stop::{Fewest, StopPhase, StopWait};
+pub(crate) use stop::{Fewest, LeftAtStop, StopPhase, StopWait};
 use stored_reads::StoredReads;
 #[cfg(test)]
 use test_controls::TestControls;

@@ -267,11 +267,11 @@ fn a_stop_advances_with_each_load_of_turns() {
             runtime.queue_work(session);
         }
         let mut fewest = Fewest::new();
-        let mut steps = fewest.steps(runtime.left_at_stop());
+        let mut steps = fewest.steps(runtime.left_at_stop().steps());
         for _ in 0..2 {
             assert!(!runtime.inputs.is_empty());
             runtime.drain_inputs().unwrap();
-            let now = fewest.steps(runtime.left_at_stop());
+            let now = fewest.steps(runtime.left_at_stop().steps());
             assert!(now > steps, "no step: {:?}", runtime.left_at_stop());
             steps = now;
         }

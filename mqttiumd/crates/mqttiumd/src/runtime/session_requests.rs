@@ -55,7 +55,7 @@ impl SessionRequests {
         self.by_sequence.len()
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.by_sequence.is_empty()
     }

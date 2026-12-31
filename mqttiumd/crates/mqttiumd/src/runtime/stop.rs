@@ -244,6 +244,23 @@ impl StopWait {
     }
 }
 
+/// What a stop still waits for from the clients: the connections in the
+/// table, and everything their closes left to do.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeftAtStop {
+    pub(crate) peers: usize,
+    pub(crate) work: usize,
+}
+
+impl LeftAtStop {
+    /// What a step makes fewer. One thing becomes another on its way (a
+    /// connection an end, an end a command), so only the sum tells what is
+    /// done.
+    pub(crate) fn steps(self) -> [usize; 2] {
+        [self.peers, self.peers + self.work]
+    }
+}
+
 /// The steps of a phase counted by what is left of each thing it waits for:
 /// one when there is less of any of them than there ever was. What comes
 /// back (an end refused and issued again) counts at most once.
