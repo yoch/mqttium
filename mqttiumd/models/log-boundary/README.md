@@ -26,6 +26,10 @@ start syncs it before it relies on it.
 - Where the contents of the messages are kept: `contents-on-file` has it.
 - Files changed by another program.
 - The size of a log: a rotation may start after any frame.
+- Room and memory: that a start "never refuses the store" is said of the files it
+  finds. What it does without room is in
+  `a_start_completes_a_rotation_only_where_its_first_frames_need_it` and
+  `a_reopen_while_no_image_can_be_written_is_refused_only_at_the_cap`.
 
 ## Correspondence
 

@@ -26,7 +26,9 @@ use mqttiumd_contract::command::{
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
-use mqttiumd_lab::store::conformance::{World, fixture_limits, operation_id, publication_id};
+use mqttiumd_lab::store::conformance::{
+    World, fixture_limits, open as open_epoch, operation_id, publication_id,
+};
 use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::progress::{Progress, advance};
 use mqttiumd_store_api::{
@@ -1876,9 +1878,11 @@ fn a_change_of_limits_waits_for_the_names_of_the_rotation_it_takes_up() {
 
 /// A rotation taken up is left to the writes that follow, unless the log after
 /// it is itself due for a checkpoint: the first frames of a run could find it at
-/// its cap. Without room for that checkpoint the store opens all the same.
+/// its cap. Without room for that checkpoint the store opens all the same, and
+/// takes the two frames that a start writes, though the first reaches the cap.
 #[test]
 fn a_start_completes_a_rotation_only_where_its_first_frames_need_it() {
+    use mqttiumd_lab::store::retained_conformance::expiry::{at, reading};
     let crashed = crash_at(StorePoint::ImageWritten, |_| Vec::new());
     let len = logical_len(&crashed.next());
     for (bytes, full, completed) in [
@@ -1886,6 +1890,7 @@ fn a_start_completes_a_rotation_only_where_its_first_frames_need_it() {
         (len + 16, false, false),
         (len, false, true),
         (len, true, false),
+        (len / 2 + 8, true, false),
     ] {
         let what = format!("{len} of {bytes}, full: {full}");
         let copy = crashed.copy("room");
@@ -1914,12 +1919,11 @@ fn a_start_completes_a_rotation_only_where_its_first_frames_need_it() {
         assert_eq!(!copy.next().exists(), completed, "{what}");
         let notice = store.take_checkpoint_failure_notice();
         assert_eq!(notice.is_some(), full, "{what}: {notice:?}");
-        for client in ["the-clock", "the-epoch"] {
-            let client_id = client.as_bytes().to_vec();
-            store
-                .admin(AdminCommand::CreateSession { client_id })
-                .unwrap_or_else(|e| panic!("{what}, {client}: {e:?}"));
-        }
+        let clock = store.snapshot().unwrap().session_clock;
+        store
+            .checkpoint_session_clock(clock, reading(at(1)))
+            .unwrap_or_else(|e| panic!("{what}, the clock: {e:?}"));
+        open_epoch(&mut store);
         let expected = store.snapshot().unwrap();
         drop(store);
         assert_eq!(copy.open().unwrap().snapshot().unwrap(), expected, "{what}");
@@ -2654,6 +2658,19 @@ fn a_worker_waited_for_gives_up_with_the_one_that_waits() {
     let expected = run.world.store.snapshot().unwrap();
     run.world.store.compact().expect("no one gives up");
     assert_eq!(run.world.store.snapshot().unwrap(), expected);
+}
+
+/// A rotation whose checkpoint is in the file ends at the start, whatever the
+/// size of its logs: it takes no room, and gives back that of the log before.
+#[test]
+fn a_start_promotes_at_once_where_only_that_is_left() {
+    let crashed = crash_at(StorePoint::Promoting, |_| Vec::new());
+    let script = Arc::new(Mutex::new(Script::default()));
+    let store = open_scripted(&crashed.path, &script).expect("opened");
+    assert!(!crashed.next().exists(), "the log before is gone");
+    let seen = &script.lock().unwrap().seen;
+    assert!(!seen.contains(&StorePoint::WorkerStarted), "{seen:?}");
+    assert_eq!(store.snapshot().unwrap(), crashed.expected);
 }
 
 /// A panic of the writer inside a rotation step while the worker writes

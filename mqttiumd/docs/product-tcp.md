@@ -2216,8 +2216,10 @@ files, each at the `ops` level and once per occurrence
 The checkpoint of a clean stop that fails is reported as
 `log_checkpoint_failed` with its `cause` and `forced: true`, and the stop
 reports the failure. Its log is kept as it was and the next start reads it.
-That start needs no room for a checkpoint. One that was already under way when
-the broker stopped is taken up again while the broker serves.
+That start needs no room for a checkpoint: one that was already under way when
+the broker stopped is taken up again while the broker serves. Two starts complete
+it first: one under other limits, and one where the log written during that
+checkpoint has itself reached twice the checkpoint size.
 
 A store in these modes keeps its temporary files in a directory beside the
 database, `<db>.mqttiumd-tmp`, mode `0o700`, marked by a file `owner`. Two

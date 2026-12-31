@@ -255,6 +255,44 @@ fn a_store_stopped_without_room_for_its_checkpoint_starts_without_one() {
     }
 }
 
+/// The zeros written ahead of the frames are for their speed. Where only they
+/// find no room, the frames are written without them.
+#[test]
+fn a_frame_is_refused_for_want_of_its_own_room_only() {
+    let dir = temp_dir("no-room-ahead");
+    let path = dir.join("store.sqlite");
+    let short = Arc::new(Mutex::new(true));
+    let refused = Arc::clone(&short);
+    let hook: StoreHook = Box::new(move |point| match point {
+        StorePoint::ZerosAhead if *refused.lock().unwrap() => {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        _ => Ok(()),
+    });
+    let mut store = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        false,
+        hook,
+    )
+    .expect("created");
+    let len = || std::fs::metadata(suffixed(&path, ".mlog")).unwrap().len();
+    for n in 0..3 {
+        store.admin(session(&format!("short-{n}"))).expect("room");
+        assert!(len() < store.wal_len() + 8, "nothing else is taken");
+    }
+    *short.lock().unwrap() = false;
+    store.admin(session("room-again")).expect("acknowledged");
+    assert!(len() > store.wal_len() + 1024, "zeros are ahead again");
+    let expected = store.snapshot().unwrap();
+    drop(store);
+    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true);
+    assert_eq!(again.expect("reopen").snapshot().unwrap(), expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file that is not of the store at `.mlog.next`, beside the log: no open
 /// takes the two together. A stop says so, and replaces neither.
 #[test]

@@ -372,7 +372,7 @@ fn killed_again(files: &Files, expected: &DurableState, kills: u32, what: &str) 
         let what = format!("{what}, then {start}");
         let mut started = files.copy();
         started.1 = contents;
-        // What is left at each step, and the writes begun before it.
+        // What is left at each step, and the writes it holds.
         let left = Arc::new(Mutex::new(Vec::new()));
         let writes = Arc::new(AtomicUsize::new(0));
         let (copy, taken) = (Mutex::new(started.copier()), Arc::clone(&left));
@@ -385,7 +385,10 @@ fn killed_again(files: &Files, expected: &DurableState, kills: u32, what: &str) 
                 // Where the step before changed no file, this start is played.
                 let same = |(.., last): &(_, _, Files)| last.contents() == files.contents();
                 if !left.last().is_some_and(same) {
-                    left.push((point, begun.load(Ordering::Relaxed), files));
+                    // The frame of a write follows the zeros ahead of it.
+                    let begun = begun.load(Ordering::Relaxed);
+                    let held = begun - usize::from(point == StorePoint::ZerosAhead && begun > 0);
+                    left.push((point, held, files));
                 }
             }
             match point {

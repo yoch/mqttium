@@ -200,6 +200,9 @@ pub enum StorePoint {
     /// That image was renamed over `<path>`, before the directory sync and the
     /// log that starts there. An error: the open stops.
     StateRenamed,
+    /// Before zeros are written ahead of the frames, beyond the next one. An
+    /// error: they are not written.
+    ZerosAhead,
     /// The bytes of a frame are written and synced. An error: the sync is
     /// reported failed, and the bytes stay in the file.
     FrameSynced,
@@ -379,7 +382,7 @@ fn file_id(meta: &std::fs::Metadata) -> Option<FileId> {
 /// rename is then an unexplained state, and every rotation finds the
 /// identity of the log unproven and takes the repair (the whole state
 /// checkpointed inline on the writer, the pause the rotation removes on
-/// Unix); promotion is never reached.
+/// Unix); no rotation of its own reaches the promotion.
 #[cfg(not(unix))]
 fn file_id(_meta: &std::fs::Metadata) -> Option<FileId> {
     None
@@ -1943,13 +1946,20 @@ impl LogStore {
         Ok(())
     }
 
-    /// Completes the rotation that the last run left if the log after it is
-    /// itself due for a checkpoint: the frames of an opening could reach its
-    /// cap, where a write waits for no worker. Without room for the checkpoint
-    /// the log is as it was: the store opens if it takes a frame.
+    /// Completes the rotation that the last run left where only its promotion is
+    /// due, which takes no room and frees that of a log, or where the log after
+    /// it is itself due for a checkpoint: near its cap, where a write waits for no
+    /// worker. If that fails the log is as it was: the store opens if it takes a
+    /// frame, that of the clock, since the one that opens the epoch passes the cap.
     fn make_room(&mut self) -> Result<(), OpenError> {
-        if self.rotation.is_none() || self.wal_len < self.checkpoint_bytes {
-            return Ok(());
+        match &self.rotation {
+            None => return Ok(()),
+            Some(rotation) => {
+                let promotion = matches!(rotation.checkpoint, Checkpoint::Installed);
+                if !promotion && self.wal_len < self.checkpoint_bytes {
+                    return Ok(());
+                }
+            }
         }
         match self.advance_rotation(Advance::Join) {
             // Kept for the report of a failed checkpoint.
@@ -3115,17 +3125,36 @@ impl LogStore {
         let target = required
             .max(self.wal_alloc_len.saturating_add(chunk).min(cap))
             .max(self.wal.metadata()?.len());
-        self.wal.seek(SeekFrom::Start(self.wal_alloc_len))?;
-        let zeros = [0u8; 65_536];
-        let mut written = self.wal_alloc_len;
-        while written < target {
-            let n = usize::try_from((target - written).min(zeros.len() as u64)).unwrap_or(65_536);
-            self.wal.write_all(&zeros[..n])?;
-            written += n as u64;
-        }
+        let ahead = self
+            .points
+            .pass(StorePoint::ZerosAhead)
+            .and_then(|()| self.fill_to(target));
+        let target = match ahead {
+            // They are for the speed of the frames that follow: this one is
+            // refused only if it finds no room itself.
+            Err(error) if error.kind() == std::io::ErrorKind::StorageFull && target > required => {
+                self.wal.set_len(self.wal_alloc_len)?;
+                self.fill_to(required)?;
+                required
+            }
+            ahead => ahead.map(|()| target)?,
+        };
         self.wal.sync_all()?;
         self.wal_alloc_len = target;
         self.cut_pending = false;
+        Ok(())
+    }
+
+    /// Writes zeros from the allocated length to `end`.
+    fn fill_to(&mut self, end: u64) -> std::io::Result<()> {
+        self.wal.seek(SeekFrom::Start(self.wal_alloc_len))?;
+        let zeros = [0u8; 65_536];
+        let mut written = self.wal_alloc_len;
+        while written < end {
+            let n = usize::try_from((end - written).min(zeros.len() as u64)).unwrap_or(65_536);
+            self.wal.write_all(&zeros[..n])?;
+            written += n as u64;
+        }
         Ok(())
     }
 
@@ -3215,6 +3244,12 @@ impl LogStore {
     /// the file, when the medium failed otherwise, and for a stall, a repair
     /// or a directory sync owed.
     fn flush_prepared_frame(&mut self) -> Result<u64, ReadError> {
+        self.flush_frame(true)
+    }
+
+    /// The same, `capped` or not: the cap of `.mlog.next` bounds what a run
+    /// writes, not the one frame without which none starts.
+    fn flush_frame(&mut self, capped: bool) -> Result<u64, ReadError> {
         self.cap_refused = false;
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
@@ -3234,7 +3269,7 @@ impl LogStore {
         // frame, prepared for the file before it, is not written) or the
         // directory sync of the promotion due (settled first, as above).
         if self.rotation.is_some() {
-            let within = self.within_cap(needed_end);
+            let within = !capped || self.within_cap(needed_end);
             if !within || self.repair.is_some() || self.settle_directory().is_err() {
                 // Temporary only when the cap was the cause: a stall or a
                 // repair met on the way is not.
@@ -3670,7 +3705,7 @@ impl DurableStore for LogStore {
         self.prepare_frame(1, |buf| {
             encode_open_epoch_record(buf, command);
         });
-        let Ok(prev_len) = self.flush_prepared_frame() else {
+        let Ok(prev_len) = self.flush_frame(false) else {
             return Ok(OpeningOutcome::read(&self.store.ledger, command));
         };
         let rev_before = self.store.revision;
