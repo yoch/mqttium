@@ -12,9 +12,11 @@ def audit(path):
     rows, files = 0, []
     previous = None
     first_kind = last_kind = None
-    for part in (path.with_name(path.name + ".previous"), path):
-        if not part.exists() and part != path:
-            continue
+    # The file before is of this run only if this one goes on from it; the runs
+    # before are there otherwise.
+    with path.open("rb") as stream:
+        goes_on = json.loads(stream.readline() or b"{}").get("kind") == "log_rotated"
+    for part in ([path.with_name(path.name + ".previous")] if goes_on else []) + [path]:
         count = 0
         digest = hashlib.sha256()
         with part.open("rb") as stream:

@@ -1,12 +1,14 @@
 //! The journal's file, one segment of it at a time: the calls on it, and
 //! what brings it back to whole lines after one it refused.
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 pub(crate) mod faults;
+#[cfg(test)]
+mod tests;
 
 /// The mode of a journal file: the broker's records are its own.
 const FILE_MODE: u32 = 0o600;
@@ -45,10 +47,86 @@ fn regular(path: &Path, refusal: &'static str) -> io::Result<Option<Metadata>> {
     }
 }
 
+/// Puts the lines of `prior`, the locked file at `path`, at the end of
+/// `previous`, and removes it. Whether it did: it does so only between two
+/// whole journals that the broker alone can read, `max_bytes` long together
+/// at most. Otherwise, and after an error, both files are as they were.
+fn gathered(path: &Path, prior: &File, previous: &Path, max_bytes: usize) -> io::Result<bool> {
+    let (from, there) = (prior.metadata()?, std::fs::symlink_metadata(previous)?);
+    let own = |file: &Metadata| {
+        file.is_file() && file.nlink() == 1 && file.mode() & 0o077 == 0 && file.uid() == from.uid()
+    };
+    let room = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let fit = from
+        .len()
+        .checked_add(there.len())
+        .is_some_and(|both| both <= room);
+    if !own(&from) || !own(&there) || !fit {
+        return Ok(false);
+    }
+    let into = OpenOptions::new().read(true).append(true).open(previous)?;
+    let mut lines = File::open(path)?;
+    if into.try_lock().is_err()
+        || !same_file(&into.metadata()?, &there)
+        || !same_file(&lines.metadata()?, &from)
+        || !whole_journal(&into, there.len())?
+        || !whole_journal(&lines, from.len())?
+    {
+        return Ok(false);
+    }
+    add_lines(&into, there.len(), &mut lines, from.len(), || {
+        if !same_file(&std::fs::symlink_metadata(path)?, &from) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        std::fs::remove_file(path)
+    })?;
+    Ok(true)
+}
+
+/// Adds `bytes` of `lines` at the end of `into`, `before` long, then calls
+/// `removed`, once they would outlive the machine: after an error `into` is
+/// as it was.
+fn add_lines(
+    into: &File,
+    before: u64,
+    lines: &mut impl io::Read,
+    bytes: u64,
+    removed: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let added = (|| {
+        if io::copy(&mut lines.take(bytes), &mut &*into)? != bytes {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        into.sync_data()?;
+        removed()
+    })();
+    if added.is_err() {
+        into.set_len(before)?;
+    }
+    added
+}
+
+fn same_file(one: &Metadata, other: &Metadata) -> bool {
+    (one.dev(), one.ino()) == (other.dev(), other.ino())
+}
+
+/// Whether `file`, `bytes` long, begins as a record and ends with a line.
+fn whole_journal(file: &File, bytes: u64) -> io::Result<bool> {
+    let Some(end) = bytes.checked_sub(1) else {
+        return Ok(true);
+    };
+    let (mut first, mut last) = ([0], [0]);
+    file.read_exact_at(&mut first, 0)?;
+    file.read_exact_at(&mut last, end)?;
+    Ok((first, last) == (*b"{", *b"\n"))
+}
+
 impl Segment {
-    /// Opens the first segment of a run at `path`, the file a prior run left
-    /// there becoming the previous one.
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
+    /// Opens the first segment of a run at `path`. The file a prior run left
+    /// there goes at the end of the previous one, or takes its place when the
+    /// two are over `max_bytes`: a service started again and again keeps the
+    /// journal of the run that failed first.
+    pub(super) fn open(path: &Path, max_bytes: usize) -> io::Result<Self> {
         let mut name = path.as_os_str().to_owned();
         name.push(".previous");
         let previous = PathBuf::from(name);
@@ -59,7 +137,9 @@ impl Segment {
         let held_prior = if regular(path, NOT_REGULAR)?.is_some() {
             let existing = OpenOptions::new().write(true).open(path)?;
             existing.try_lock().map_err(locked_elsewhere)?;
-            std::fs::rename(path, &previous)?;
+            if !gathered(path, &existing, &previous, max_bytes).unwrap_or(false) {
+                std::fs::rename(path, &previous)?;
+            }
             Some(existing)
         } else {
             None
@@ -215,8 +295,7 @@ impl Segment {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        let own = self.file.metadata()?;
-        Ok((there.dev(), there.ino()) == (own.dev(), own.ino()))
+        Ok(same_file(&there, &self.file.metadata()?))
     }
 
     /// Leaves whole lines alone in a file nobody shortened, as far as it

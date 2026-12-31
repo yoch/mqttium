@@ -1427,9 +1427,9 @@ impl Events {
         self.mute_connections && CONNECTION_KINDS.contains(&kind)
     }
 
-    /// The file at `path`, once a prior run's is the previous segment.
+    /// The file at `path`, once a prior run's is with those before it.
     fn open_file(path: &Path, max_bytes: usize) -> io::Result<Log> {
-        Ok(Log::new(Segment::open(path)?, max_bytes))
+        Ok(Log::new(Segment::open(path, max_bytes)?, max_bytes))
     }
 
     #[inline]
@@ -2528,7 +2528,7 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_startups_rotate_prior_journal_while_concurrent_open_is_refused() {
+    fn consecutive_starts_keep_the_prior_journals_and_a_concurrent_one_is_refused() {
         let directory = Directory::new();
         let path = directory.0.join("events.jsonl");
         let previous = directory.0.join("events.jsonl.previous");
@@ -2552,7 +2552,7 @@ mod tests {
         // its `exec` (`crate::child_spawns`).
         crate::child_spawns::settle();
 
-        // Second consecutive startup on the same journal rotates run 1 to `.previous`.
+        // The second start on the same journal moves run 1 to `.previous`.
         let second = Events::open(&path).unwrap();
         second
             .emit("starting", json!({"details":{"run":2}}))
@@ -2568,13 +2568,15 @@ mod tests {
         drop(second);
         crate::child_spawns::settle();
 
-        // Third consecutive startup replaces `.previous` with run 2 cleanly.
+        // The third keeps both runs, in their order.
         let third = Events::open(&path).unwrap();
         third
             .emit("starting", json!({"details":{"run":3}}))
             .unwrap();
         let prev_rows = read(&previous);
-        assert_eq!(prev_rows[0]["details"]["run"], 2);
+        assert_eq!(prev_rows.len(), 2);
+        assert_eq!(prev_rows[0]["details"]["run"], 1);
+        assert_eq!(prev_rows[1]["details"]["run"], 2);
         let cur_rows = read(&path);
         assert_eq!(cur_rows[0]["details"]["run"], 3);
     }

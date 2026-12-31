@@ -104,9 +104,9 @@ Each record is one line of JSON: `kind`, `time`, `details`, and `connection`, th
 number that all the records of one connection have. `log_dest` says where they go.
 The package sends them to the journal of the system: `journalctl -u mqttiumd`.
 
-- **To a file** (`log_dest file PATH`), each start begins a new one and keeps only
-  the one before, as `PATH.previous`. After several starts in a row, the first
-  reasons are gone: `log_dest syslog` keeps them all.
+- **To a file** (`log_dest file PATH`), each start begins a new one. The runs before
+  it are in `PATH.previous`, the oldest first, up to 16 MiB: after a start refused
+  again and again, look there for the first reason.
 - **A configuration that is refused is told on standard error only**, with its file
   and its line, since the journal is not open yet: under systemd, `journalctl -u
   mqttiumd` has it, a file of `log_dest` does not.

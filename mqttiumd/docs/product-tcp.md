@@ -2057,7 +2057,13 @@ remain outside this live-origin protocol. No incompatible database is reset.
 The optional product event log retains at most a 16 MiB active segment and one
 16 MiB `.previous` segment (`mqttiumd_events_max_bytes` sets the size of
 each), with continuous sequence numbers and explicit
-rotation. The sequence number `seq` is the order of the records. Unless
+rotation. The active segment is of one run. A start adds the one it finds at the
+end of `.previous`, as long as both together have that size at most, and puts it
+in its place otherwise: when they are too long, when one ends within a line, is
+not a journal, is another user's, has another name or can be read by others, or when
+the lines cannot all be added. So `.previous` can hold several runs, the oldest
+first; the numbers of each begin at 1. A broker killed while it adds them leaves
+the segment it was adding, whole, and perhaps those lines twice. The sequence number `seq` is the order of the records. Unless
 `log_timestamp false`, each record also carries `time`, the wall clock read
 once for it, under the lock that gives it its sequence number (a rotation
 marker reads none: it carries the time of the record that caused it):
@@ -2160,8 +2166,8 @@ leaves that file, whose last line is whole, and opens the path again, and the
 sequence goes on. It does so within moments of the signal, and what it writes
 in between is still in the moved file: compress that one at the next rotation
 (`delaycompress`). An empty file which the program put at the path is used as
-it is, with its owner and its mode; any other becomes the `.previous` segment,
-as at a start, unless another run writes it. When the path cannot be opened,
+it is, with its owner and its mode; any other takes the place of the `.previous`
+segment, unless another run writes it. When the path cannot be opened,
 the file in use stays in use, and a `log_reopen_failed` record gives the
 `cause`; the next signal tries again. Without a signal the broker writes to the
 moved file until its next change of segment, which opens a new one at the path.
