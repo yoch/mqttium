@@ -1,5 +1,15 @@
 # Changes
 
+## After 0.1.0, not published yet
+
+- With `log_dest file PATH`, the journals of the runs before the last one are kept
+  in `PATH.previous`, up to 16 MiB: a service started again several times no longer
+  loses the run that failed first. The record `starting` of each run names the
+  version of the broker.
+- With `mqttiumd_storage_mode log`, a start refused because the disk is full says so,
+  and what to do.
+- A message at QoS 1 costs less processor.
+
 ## 0.1.0
 
 The first version: an MQTT 5.0 and 3.1.1 broker for one machine, which starts from
