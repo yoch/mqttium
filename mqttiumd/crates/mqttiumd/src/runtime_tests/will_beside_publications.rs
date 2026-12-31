@@ -121,11 +121,11 @@ fn the_read_of_the_wills_waits_in_the_line() {
         until(runtime, |r| r.will_read_asked());
         assert!(
             matches!(
-                runtime.deferred_inputs.make_contiguous(),
+                runtime.deferred_inputs.iter().collect::<Vec<_>>()[..],
                 [Input::Packet { .. }, Input::DiscoverWills]
             ),
             "{:?}",
-            runtime.deferred_inputs
+            *runtime.deferred_inputs
         );
         room(runtime, None);
         assert_eq!(served_frame(runtime, &mut sending).0, 0x40);
@@ -168,7 +168,7 @@ fn the_read_of_the_wills_goes_past_a_message_that_waits_for_an_exchange() {
             }
             assert_eq!(runtime.capacity_waiters, 1);
             assert!(matches!(
-                runtime.deferred_inputs.make_contiguous(),
+                runtime.deferred_inputs.iter().collect::<Vec<_>>()[..],
                 [Input::Packet { connection, .. }] if *connection == sender
             ));
         });
@@ -197,7 +197,10 @@ fn a_page_of_wills_goes_before_the_line() {
         runtime.inputs.push_back(page);
         pump(runtime);
         assert_eq!(runtime.deferred_inputs.len(), 3);
-        assert!(runtime.will_page_waits(), "it waits behind the messages");
+        assert!(
+            runtime.deferred_inputs.holds_will_page(),
+            "it waits behind the messages"
+        );
         room(runtime, None);
         until(runtime, |r| r.inflight.len() == 3);
         assert_eq!(commands(runtime), [true, false, false]);

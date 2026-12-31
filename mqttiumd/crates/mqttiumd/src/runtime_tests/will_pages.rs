@@ -154,7 +154,7 @@ fn a_page_goes_on_as_the_places_come_back() {
             pump(runtime);
         }
         assert_eq!(commands(runtime), [true; 2]);
-        assert!(runtime.will_page_waits());
+        assert!(runtime.deferred_inputs.holds_will_page());
         gate.free();
         until(runtime, answered);
         REPLY_STORAGE_TAKEN.with(|taken| taken.set(0));
@@ -176,7 +176,7 @@ fn session_commands_go_before_the_next_read() {
         assert_eq!(served_frame(runtime, &mut left).0, 0x90);
         read(runtime, gate, |_| {});
         until(runtime, |r| {
-            r.inflight.len() == MAX_WILLS_READ as usize && !r.will_page_waits()
+            r.inflight.len() == MAX_WILLS_READ as usize && !r.deferred_inputs.holds_will_page()
         });
         runtime.close(leaving, "test_close").unwrap();
         until(runtime, |r| {

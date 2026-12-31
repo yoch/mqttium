@@ -54,7 +54,7 @@ fn a_held_publication_whose_expiry_passed_is_not_delivered_by_its_retry() {
         assert!(runtime.inputs.is_empty() && runtime.control_inputs.is_empty());
         session_clock.set(sample(3_000_000_000));
         // The release: its retry is the only work.
-        runtime.deferred_retries = runtime.deferred_inputs.len();
+        runtime.deferred_inputs.retry();
         let clock = crate::mono::Frozen::at(Instant::now() + Duration::from_secs(2));
         // Nothing else is queued: a pass's other sources (timers, scans)
         // would read the clock for their own inputs.
@@ -145,7 +145,7 @@ fn a_retry_granted_by_the_drains_own_dispatch_steps_on_a_fresh_message_clock() {
         assert!(
             runtime.queued_inputs() == 0
                 && runtime.control_inputs.is_empty()
-                && runtime.deferred_retries == 0
+                && runtime.deferred_inputs.retries() == 0
                 && runtime.deferred_inputs.len() == 1,
             "the drain does not start with every lane empty and no retry granted"
         );

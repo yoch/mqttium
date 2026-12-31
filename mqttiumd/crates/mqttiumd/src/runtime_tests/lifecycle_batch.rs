@@ -238,11 +238,11 @@ fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_
                 runtime.owner.lifecycle_count(),
                 runtime.rest_report()
             );
-            let held = runtime.will_page_waits();
+            let held = runtime.deferred_inputs.holds_will_page();
             page_waited |= held;
             runtime.owner.copy_lifecycle_ops(&mut before);
             pump(runtime);
-            if held && runtime.will_page_waits() {
+            if held && runtime.deferred_inputs.holds_will_page() {
                 runtime.owner.copy_lifecycle_ops(&mut after);
                 assert!(
                     after.iter().all(|op| before.contains(op)),

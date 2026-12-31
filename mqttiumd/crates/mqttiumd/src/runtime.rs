@@ -2343,36 +2343,18 @@ struct Runtime<'a> {
     closing_inputs: Closes,
     terminal_inputs: Results,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
-    deferred_inputs: VecDeque<Input>,
-    /// How many packets each connection has there and in `wide`.
+    /// The inputs that the core could not take yet.
+    deferred_inputs: line::Line,
+    /// How many packets each connection has there, in `wide` and in
+    /// `publishers`.
     deferred_by_conn: SegmentedMap<ConnectionGeneration, usize>,
     /// The places of the ordinary lane a business packet leaves free
     /// (`business_waits`): the profile's control reserve, or every place
     /// while a policy reload has not swapped, so that no business packet
     /// is read between its flush and its request (`reload_progress`).
     business_reserve: usize,
-    /// The read of the Wills is asked for and waits in `deferred_inputs`.
-    will_read_waits: bool,
-    /// The PUBLISH, SUBSCRIBE and UNSUBSCRIBE packets, and the deadline of
-    /// a fenced retained PUBLISH, among `deferred_inputs`, counted where
-    /// they are deferred and taken back (`route_admission_deferred`).
-    deferred_route_packets: usize,
     /// A packet waits in `deferred_inputs` for room in the effect box.
     effects_awaited: bool,
-    /// How many deferred packets may be tried again, from the oldest,
-    /// because what they wait for may be there: an answer of the store, the
-    /// terminal receipt of a frame or a closed connection (each can end an
-    /// exchange and return its credit), or effects the adapters accepted.
-    /// The head of `deferred_inputs` is served ahead of everything else;
-    /// when it still cannot be served it keeps its place and the retries
-    /// stop, so a wake costs one failed attempt whatever the number of
-    /// packets that wait, and nothing behind the head overtakes it.
-    deferred_retries: usize,
-    /// The refusal of the head of `deferred_inputs`. If it lacks a receipt,
-    /// only a collection brings one back, so no other wake grants a retry. If
-    /// it waits for a client, the read of the Wills goes past it
-    /// (`head_waits_for_a_client`).
-    deferred_refusal: Option<Park>,
     /// The messages that wait for the wide command in flight, and the later
     /// packets of their connections.
     wide: wide_line::WideLine,
@@ -3206,7 +3188,7 @@ impl Runtime<'_> {
             && self.lifecycle.is_empty()
             && self.message_expiry_input.is_none()
             && !self.reload_immediate_work()
-            && self.deferred_retries == 0
+            && self.deferred_inputs.retries() == 0
             && self.deferred_packets() == 0
             && self.pending_work.is_empty()
             && self.will_connects.is_empty()
@@ -3360,7 +3342,7 @@ impl Runtime<'_> {
             + self.terminal_inputs.untried()
             + self.lifecycle_untried()
             + usize::from(self.message_expiry_input.is_some() && !self.message_expiry_refused)
-            + self.deferred_retries.min(self.deferred_inputs.len())
+            + self.deferred_inputs.retries()
     }
 
     /// Every input of the core's lanes, tried or not.
@@ -3567,7 +3549,7 @@ impl Runtime<'_> {
     /// The read of the Wills does so each time: the page that it brings
     /// holds the operations that come meanwhile, and would hold these too.
     fn head_lets_others_go(&self) -> bool {
-        self.deferred_retries > 0
+        self.deferred_inputs.retries() > 0
             && match self.deferred_inputs.front() {
                 Some(Input::DiscoverWills) => true,
                 Some(head) => {
@@ -3607,16 +3589,7 @@ impl Runtime<'_> {
     /// place, and it waits for these operations as soon as it has one. Read
     /// from the count kept where packets are deferred and taken back.
     fn route_admission_deferred(&self) -> bool {
-        #[cfg(test)]
-        assert_eq!(
-            self.deferred_route_packets,
-            self.deferred_inputs
-                .iter()
-                .filter(|input| Self::is_route_packet(input))
-                .count(),
-            "deferred_route_packets_out_of_step"
-        );
-        self.deferred_route_packets != 0
+        self.deferred_inputs.holds_routes()
     }
     /// The answers the writer's business lane can still admit
     /// (`Owner::set_reply_room`): its reply storage (`WRITER_INPUTS`) less
@@ -3638,16 +3611,10 @@ impl Runtime<'_> {
         WRITER_INPUTS.saturating_sub(
             self.writer_pending
                 + held
-                + usize::from(self.will_page_waits())
+                + usize::from(self.deferred_inputs.holds_will_page())
                 + reply_storage_taken()
                 + self.inputs.replies(),
         )
-    }
-
-    /// Whether the page of a Will waits in `deferred_inputs`, where it
-    /// keeps the room of an answer (`defer_will_page`).
-    fn will_page_waits(&self) -> bool {
-        matches!(self.deferred_inputs.front(), Some(Input::WillPage { .. }))
     }
 
     #[cfg(test)]
@@ -3964,7 +3931,7 @@ impl Runtime<'_> {
                     queued: self.owner.waiting_business_replies(),
                     held: self.inflight.len()
                         + usize::from(self.will_reads.is_some())
-                        + usize::from(self.will_page_waits())
+                        + usize::from(self.deferred_inputs.holds_will_page())
                         + queued_answers,
                     total: WRITER_INPUTS
                         .saturating_sub(page_quota(self.limits.in_flight) + reply_storage_taken()),
@@ -4273,8 +4240,7 @@ impl Runtime<'_> {
         let outbox_ops = self.owner.outbox().free_slots() / LIFECYCLE_STEP_EFFECTS;
         lifecycle_queue::External {
             route_deferred: holds,
-            route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0
-                && !self.head_lets_others_go(),
+            route_retry_ready: self.deferred_inputs.retries() > 0 && !self.head_lets_others_go(),
             changes_in_flight: room.changes != ChangesInFlight::None,
             persist_room: persist > 0,
             // No count beyond a whole set changes a decision: it must not
@@ -5227,12 +5193,12 @@ impl Runtime<'_> {
             self.terminal_inputs,
             self.lifecycle.all().map(|w| &w.input).collect::<Vec<_>>(),
             self.message_expiry_input,
-            self.deferred_inputs,
+            *self.deferred_inputs,
             self.wide
                 .iter()
                 .chain(self.publishers.iter())
                 .collect::<Vec<_>>(),
-            self.deferred_retries,
+            self.deferred_inputs.retries(),
             self.owner.releases_requested(),
             self.pending_work,
             self.owner.outbox().len(),
@@ -5877,10 +5843,6 @@ impl Runtime<'_> {
         if let Some(conn) = deferral_connection(input) {
             *self.deferred_by_conn.get_or_insert_default(conn) += 1;
         }
-        if Self::is_route_packet(input) {
-            self.deferred_route_packets += 1;
-        }
-        self.will_read_waits |= matches!(input, Input::DiscoverWills);
     }
 
     fn note_deferred_pop_of(&mut self, conn: ConnectionGeneration) {
@@ -5940,7 +5902,7 @@ impl Runtime<'_> {
     /// deadlines of the retained messages kept go in their order.
     fn push_deferred_front(&mut self, input: Input) {
         self.note_deferred_push(&input);
-        let page = usize::from(self.will_page_waits());
+        let page = usize::from(self.deferred_inputs.holds_will_page());
         let earlier = if let Input::Deadline { token, .. } = &input {
             (self.deferred_inputs.iter().skip(page))
                 .take_while(|other| matches!(other, Input::Deadline { token: t, .. } if t < token))
@@ -5954,16 +5916,11 @@ impl Runtime<'_> {
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
-        self.deferred_refusal = None;
-        let front = self.deferred_inputs.front()?;
-        if Self::is_route_packet(front) {
-            self.deferred_route_packets -= 1;
-        }
-        self.will_read_waits &= !matches!(front, Input::DiscoverWills);
-        if let Some(conn) = deferral_connection(front) {
+        let head = self.deferred_inputs.pop_front()?;
+        if let Some(conn) = deferral_connection(&head) {
             self.note_deferred_pop_of(conn);
         }
-        self.deferred_inputs.pop_front()
+        Some(head)
     }
 
     /// The next ordinary input: an observed acknowledgement first, at most
@@ -6028,20 +5985,18 @@ impl Runtime<'_> {
             return Ok(self.lifecycle.take_planned());
         }
         if self.gives_way_to_live() {
-            self.deferred_retries = 0;
+            self.deferred_inputs.rest();
         }
-        if self.deferred_retries > 0 {
-            if let Some(head) = self.deferred_inputs.front() {
-                self.others_went &= !Self::is_subscription_change(head);
-                *from_retry = true;
-                let head = self.pop_deferred_front();
-                // All of those behind it, whenever they came: if it needs no
-                // command, no answer comes after it that would wake them.
-                self.deferred_retries = self.deferred_inputs.len();
-                self.line_packet_taken(head.as_ref().and_then(deferral_connection));
-                return Ok(head);
-            }
-            self.deferred_retries = 0;
+        if self.deferred_inputs.retries() > 0
+            && let Some(head) = self.pop_deferred_front()
+        {
+            self.others_went &= !Self::is_subscription_change(&head);
+            *from_retry = true;
+            // All of those behind it, whenever they came: if it needs no
+            // command, no answer comes after it that would wake them.
+            self.deferred_inputs.retry();
+            self.line_packet_taken(deferral_connection(&head));
+            return Ok(Some(head));
         }
         if *control_budget > 0 && !self.control_inputs.is_empty() {
             // As at the head of that line.
@@ -6203,7 +6158,8 @@ impl Runtime<'_> {
         retried: bool,
     ) {
         if retried || self.deferred_inputs.is_empty() {
-            self.deferred_refusal = Some(self.park(need));
+            let park = self.park(need);
+            self.deferred_inputs.refused(Some(park));
         }
         // A change that waits for operations that change the routes has let
         // them go before it.
@@ -6217,9 +6173,9 @@ impl Runtime<'_> {
             // The place stays kept for it if it was.
             #[cfg(test)]
             DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(refused.get() + 1));
-            self.deferred_retries = 0;
+            self.deferred_inputs.rest();
             self.push_deferred_front(packet);
-            if self.will_read_waits && self.head_waits_for_a_client() {
+            if self.deferred_inputs.holds_read_of_wills() && self.head_waits_for_a_client() {
                 self.will_read_goes_past();
             }
         } else {
@@ -6230,13 +6186,13 @@ impl Runtime<'_> {
     /// as long as it likes, and a Will takes none. The room of a content comes
     /// back with the answer of the store.
     fn head_waits_for_a_client(&self) -> bool {
-        (self.deferred_refusal).is_some_and(|park| park.need.resource == Resource::ExchangeSlots)
+        (self.deferred_inputs.refusal())
+            .is_some_and(|park| park.need.resource == Resource::ExchangeSlots)
     }
     /// The read of the Wills leaves the line, whose head waits for a client.
     #[cold]
     fn will_read_goes_past(&mut self) {
-        self.will_read_waits = false;
-        (self.deferred_inputs).retain(|input| !matches!(input, Input::DiscoverWills));
+        (self.deferred_inputs).drop_read_of_wills();
         self.control_inputs.push_back(Input::DiscoverWills);
     }
     /// The page of Wills that waits for the subscription changes, for a
@@ -6244,8 +6200,8 @@ impl Runtime<'_> {
     /// a PUBLISH does, at the head: the next page is read only once this one
     /// is answered, so at most one passes each packet.
     fn defer_will_page(&mut self, page: Input) {
-        self.deferred_retries = 0;
-        self.deferred_refusal = None;
+        self.deferred_inputs.rest();
+        self.deferred_inputs.refused(None);
         self.push_deferred_front(page);
     }
 
@@ -6256,7 +6212,7 @@ impl Runtime<'_> {
     #[inline(never)]
     fn will_page_goes_on(&mut self, page: Input) -> Result<(), Failure> {
         self.defer_will_page(page);
-        self.deferred_retries = self.deferred_inputs.len();
+        self.deferred_inputs.retry();
         self.tell_will_deferred()
     }
 
@@ -6440,20 +6396,11 @@ impl Runtime<'_> {
         self.back_to_line(generation);
         if !self.deferred_inputs.is_empty() {
             let mut releases = Vec::new();
-            let mut index = 0;
-            let mut head_removed = false;
-            while index < self.deferred_inputs.len() {
-                if input_connection(&self.deferred_inputs[index]) != Some(generation) {
-                    index += 1;
-                    continue;
-                }
-                head_removed |= index == 0;
-                let input = self.deferred_inputs.remove(index).expect("indexed");
+            let (sealed, head) =
+                (self.deferred_inputs).take(|input| input_connection(input) == Some(generation));
+            for input in sealed {
                 if deferral_connection(&input).is_some() {
                     self.note_deferred_pop_of(generation);
-                }
-                if Self::is_route_packet(&input) {
-                    self.deferred_route_packets -= 1;
                 }
                 match &input {
                     Input::Packet {
@@ -6484,9 +6431,9 @@ impl Runtime<'_> {
                     _ => {}
                 }
             }
-            if head_removed {
+            if head {
                 self.others_went = false;
-                self.deferred_retries = self.deferred_inputs.len();
+                self.deferred_inputs.retry();
                 self.progress_at.line = crate::mono::now();
             }
             for release in releases.into_iter().rev() {
@@ -6589,11 +6536,11 @@ impl Runtime<'_> {
                 .deferred_inputs
                 .front()
                 .is_some_and(Self::is_route_packet))
-            && self.deferred_refusal.is_none_or(|park| {
+            && self.deferred_inputs.refusal().is_none_or(|park| {
                 park.need.resource != Resource::ReceiptSlots || self.released(&park)
             })
         {
-            self.deferred_retries = self.deferred_inputs.len();
+            self.deferred_inputs.retry();
         }
         if self.owner.release_wake_owed() {
             self.wake_requested_releases();
@@ -8628,7 +8575,7 @@ impl Runtime<'_> {
             && self.lifecycle.is_empty()
             && self.message_expiry_input.is_none()
             && !self.reload_expired_ready()
-            && self.deferred_retries.min(self.deferred_inputs.len()) == 0)
+            && self.deferred_inputs.retries() == 0)
         {
             clock_read = true;
             self.refresh_message_clock()?;
@@ -8664,8 +8611,8 @@ impl Runtime<'_> {
             + usize::from(!self.lifecycle.is_empty())
             + usize::from(self.message_expiry_input.is_some())
             + usize::from(self.reload_expired_ready())
-            + self.deferred_retries)
-            .min(self.limits.drain_steps);
+            + self.deferred_inputs.retries())
+        .min(self.limits.drain_steps);
         #[cfg(test)]
         let first_budget = step_budget;
         let mut steps_taken = 0usize;
@@ -8692,7 +8639,7 @@ impl Runtime<'_> {
                 // The input is popped once, straight into the slot the core
                 // steps in place: every check below borrows it there.
                 let mut from_retry = false;
-                let mut input_slot = if self.deferred_retries == 0
+                let mut input_slot = if self.deferred_inputs.retries() == 0
                     && self.control_inputs.is_empty()
                     && self.closing_inputs.is_empty()
                     && self.terminal_inputs.is_empty()
@@ -8990,6 +8937,7 @@ impl Runtime<'_> {
                             pending_work: &mut self.pending_work,
                             terminal_inputs: &mut self.terminal_inputs,
                             terminal_effects: &mut self.terminal_effects,
+                            will_page_waits: self.deferred_inputs.holds_will_page(),
                             ordinary_reserved: self.deferred_inputs.len()
                                 + self.wide.len()
                                 + self.will_connects.len()
@@ -9342,7 +9290,7 @@ impl Runtime<'_> {
                 + self.closing_inputs.len().min(self.limits.pass_facts)
                 + self.terminal_inputs.len().min(self.limits.pass_facts)
                 + self.lifecycle_untried()
-                + self.deferred_retries;
+                + self.deferred_inputs.retries();
             if extra == 0 || steps_taken >= self.limits.drain_steps {
                 break;
             }
@@ -9372,9 +9320,6 @@ impl Runtime<'_> {
         }
         if self.terminal_inputs.is_empty() {
             self.terminal_inputs.clear();
-        }
-        if self.deferred_inputs.is_empty() {
-            self.deferred_inputs.clear();
         }
         self.schedule_maintenance();
         self.tell_will_deferred()?;
@@ -10399,7 +10344,7 @@ impl Runtime<'_> {
                         .suppress(*id, *ingress_order);
                 }
                 if from_retry {
-                    self.deferred_retries = self.deferred_inputs.len();
+                    self.deferred_inputs.retry();
                 }
                 self.closes_may_settle();
                 return Ok(());
@@ -10750,6 +10695,7 @@ impl Runtime<'_> {
             pending_work: &mut self.pending_work,
             terminal_inputs: &mut self.terminal_inputs,
             terminal_effects: &mut self.terminal_effects,
+            will_page_waits: self.deferred_inputs.holds_will_page(),
             ordinary_reserved: self.deferred_inputs.len()
                 + self.wide.len()
                 + self.will_connects.len()
@@ -11027,12 +10973,11 @@ impl Runtime<'_> {
             .filter(|(_, input)| Self::is_subscription_change(input))
             .nth(1);
         let place = second.map_or(self.deferred_inputs.len(), |(place, _)| place);
-        self.note_deferred_push(&read);
         self.deferred_inputs.insert(place, read);
     }
     /// Whether the read of the Wills is asked for and has not gone.
     fn will_read_asked(&self) -> bool {
-        self.will_read_waits
+        self.deferred_inputs.holds_read_of_wills()
             || (self.control_inputs.iter())
                 .chain(self.inputs.all())
                 .any(|input| matches!(input, Input::DiscoverWills))
@@ -14837,6 +14782,8 @@ struct Sink<'a, 'b> {
     terminal_inputs: &'a mut Results,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
+    /// The page of a Will waits in the common line, with the room of an answer.
+    will_page_waits: bool,
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
     /// What the live messages give back.
     live: &'a net::LiveTotals,
@@ -15192,6 +15139,7 @@ mod lane;
 // builds use the queue, the kept bits and the conditions only.
 #[allow(dead_code)]
 mod lifecycle_queue;
+mod line;
 mod listener;
 mod peer_deadlines;
 mod prefix;

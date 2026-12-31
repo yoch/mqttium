@@ -119,11 +119,18 @@ fn a_will_without_room_in_the_box_goes_once_it_empties() {
         requested_release_wake::fill_the_box(runtime, filler);
         runtime.hold_effects = true;
         runtime.drain_inputs().unwrap();
-        assert!(runtime.will_page_waits(), "there was room in the box");
-        assert_eq!(runtime.deferred_retries, 0);
+        assert!(
+            runtime.deferred_inputs.holds_will_page(),
+            "there was room in the box"
+        );
+        assert_eq!(runtime.deferred_inputs.retries(), 0);
         runtime.hold_effects = false;
         assert_ne!(runtime.dispatch_returning_accepted().unwrap(), 0);
-        assert_eq!(runtime.deferred_retries, 1, "nothing tries it again");
+        assert_eq!(
+            runtime.deferred_inputs.retries(),
+            1,
+            "nothing tries it again"
+        );
         until(runtime, |r| {
             let status = r.owner.will_status();
             !r.owner.will_discovery_owed() && !status.reading && !status.admission_pending
@@ -189,7 +196,7 @@ fn no_change_joins_a_group_that_a_page_waits_for() {
         until(runtime, |r| !r.inflight.is_empty());
         let page = runtime.held_results.pop().unwrap();
         runtime.inputs.push_back(page);
-        until(runtime, |r| r.will_page_waits());
+        until(runtime, |r| r.deferred_inputs.holds_will_page());
         runtime.packet(clients[1].0, 0x82, subscribe(1)).unwrap();
         until(runtime, |r| r.inputs.is_empty());
         assert_eq!(left(runtime), 1, "it joined the first");
@@ -209,7 +216,7 @@ fn no_change_joins_a_group_that_a_page_waits_for() {
 
 /// The SUBSCRIBE packets that wait.
 fn left(runtime: &Runtime<'_>) -> usize {
-    (runtime.inputs.all().chain(&runtime.deferred_inputs))
+    (runtime.inputs.all().chain(runtime.deferred_inputs.iter()))
         .filter(|input| {
             matches!(
                 input,
@@ -456,14 +463,14 @@ fn a_change_goes_after_a_page_whose_will_does_not() {
         until(runtime, |r| !r.inflight.is_empty());
         let page = runtime.held_results.pop().unwrap();
         runtime.inputs.push_back(page);
-        until(runtime, |r| r.will_page_waits());
+        until(runtime, |r| r.deferred_inputs.holds_will_page());
         runtime.packet(two, 0x82, subscribe(1)).unwrap();
         until(runtime, |r| r.inputs.is_empty());
         assert_eq!(left(runtime), 1, "it joined the first");
         runtime.owner.set_will_gated(true);
         gate.free();
         until(runtime, |r| {
-            !r.will_page_waits() && r.inputs.is_empty() && r.inflight.is_empty()
+            !r.deferred_inputs.holds_will_page() && r.inputs.is_empty() && r.inflight.is_empty()
         });
         assert!(!runtime.owner.will_status().admission_pending);
         assert_eq!(left(runtime), 0, "nothing tries the change again");
@@ -687,7 +694,7 @@ fn a_read_without_room_stops_the_line_of_subscriptions_until_room_returns() {
             pump(runtime);
         }
         let reads = |r: &Runtime<'_>| {
-            let asked = r.control_inputs.iter().chain(&r.deferred_inputs);
+            let asked = r.control_inputs.iter().chain(r.deferred_inputs.iter());
             asked.filter(|i| matches!(i, Input::DiscoverWills)).count()
         };
         assert_eq!((reads(runtime), left(runtime)), (1, 1));
@@ -767,7 +774,7 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         runtime.hold_effects = true;
         let steps = std::mem::replace(&mut runtime.limits.drain_steps, 1);
         let deadline = Instant::now() + PATIENCE;
-        while runtime.deferred_retries == 0 {
+        while runtime.deferred_inputs.retries() == 0 {
             assert!(Instant::now() < deadline, "the answer wakes the line");
             runtime.drain_inputs().unwrap();
         }

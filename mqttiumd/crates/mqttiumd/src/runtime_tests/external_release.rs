@@ -326,7 +326,7 @@ pub(super) fn released_from_a_wait(
             .pending()
             .map(|effect| effect.effect().clone())
             .collect::<Vec<_>>(),
-        runtime.deferred_retries,
+        runtime.deferred_inputs.retries(),
         runtime.rest_report()
     );
 }

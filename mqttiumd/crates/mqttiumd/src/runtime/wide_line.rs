@@ -133,20 +133,10 @@ impl Runtime<'_> {
         }
         let of = |input: &Input| deferral_connection(input) == Some(connection);
         if in_line {
-            if self.deferred_inputs.front().is_some_and(of) {
-                self.others_went = false;
-                self.deferred_refusal = None;
-            }
-            for input in std::mem::take(&mut self.deferred_inputs) {
-                if of(&input) {
-                    packets.push_back(input);
-                } else {
-                    self.deferred_inputs.push_back(input);
-                }
-            }
-            self.deferred_retries = self.deferred_retries.min(self.deferred_inputs.len());
+            let (taken, head) = self.deferred_inputs.take(of);
+            packets.extend(taken);
+            self.others_went &= !head;
         }
-        self.deferred_route_packets -= routes(&packets);
         packets
     }
 
@@ -156,7 +146,6 @@ impl Runtime<'_> {
         let Some(connection) = deferral_connection(&input) else {
             return Some(input);
         };
-        let route = usize::from(Self::is_route_packet(&input));
         if let Some(before) = self.publishers.of.get_mut(&connection) {
             before.push_back(input);
             self.publishers.packets += 1;
@@ -166,14 +155,12 @@ impl Runtime<'_> {
         } else {
             return Some(input);
         }
-        self.deferred_route_packets -= route;
         None
     }
 
     /// Puts what `connection` has elsewhere back behind the common line.
     pub(super) fn back_to_line(&mut self, connection: ConnectionGeneration) {
         if let Some(packets) = self.publishers.take(connection) {
-            self.deferred_route_packets += routes(&packets);
             self.deferred_inputs.extend(packets);
             return;
         }
@@ -183,7 +170,6 @@ impl Runtime<'_> {
         };
         let (_, packets) = self.wide.aside.remove(at).expect("found");
         self.wide.packets -= packets.len();
-        self.deferred_route_packets += routes(&packets);
         self.deferred_inputs.extend(packets);
     }
 
@@ -384,11 +370,4 @@ impl Runtime<'_> {
             );
         }
     }
-}
-
-fn routes(packets: &VecDeque<Input>) -> usize {
-    let routes = packets
-        .iter()
-        .filter(|input| Runtime::is_route_packet(input));
-    routes.count()
 }

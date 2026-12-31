@@ -36,7 +36,8 @@ impl Sink<'_, '_> {
             ),
             "writer_pending_out_of_step"
         );
-        let pending = *self.writer_pending + super::reply_storage_taken();
+        let pending =
+            *self.writer_pending + usize::from(self.will_page_waits) + super::reply_storage_taken();
         if self.inputs.total() + pending < WRITER_INPUTS {
             return true;
         }

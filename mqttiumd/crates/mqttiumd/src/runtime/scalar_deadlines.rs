@@ -412,7 +412,7 @@ impl Runtime<'_> {
         // The Will discovery: `discover_work_at`.
         let discovery_queued = (self.control_inputs.iter())
             .chain(self.inputs.all())
-            .chain(&self.deferred_inputs)
+            .chain(self.deferred_inputs.iter())
             .any(|input| matches!(input, Input::DiscoverWills));
         if self.will_discovery_startable()
             && !discovery_queued

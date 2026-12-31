@@ -1655,7 +1655,7 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
             next_held_answer(runtime, &mut held);
         }
         until(runtime, |r| {
-            r.control_inputs.is_empty() && r.deferred_retries == 0 && r.inflight.is_empty()
+            r.control_inputs.is_empty() && r.deferred_inputs.retries() == 0 && r.inflight.is_empty()
         });
         assert!(runtime.owner.lifecycle_operation_is_live(operation));
         assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
@@ -1674,7 +1674,11 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
             "the third resolution is no longer retained: its answer is absorbed"
         );
         assert_eq!(runtime.progress_at.credit, credit, "no credit progress");
-        assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
+        assert_eq!(
+            runtime.deferred_inputs.retries(),
+            0,
+            "no deferred packet retried"
+        );
         assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
         assert_eq!(runtime.capacity_waiters, 1);
         assert_eq!(work_wakes(runtime), wakes, "no session woken");
@@ -1686,7 +1690,7 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
         runtime.dispatch().unwrap();
         assert!(!runtime.owner.lifecycle_operation_is_live(operation));
         until(runtime, |r| {
-            r.control_inputs.is_empty() && r.deferred_retries == 0 && r.inflight.is_empty()
+            r.control_inputs.is_empty() && r.deferred_inputs.retries() == 0 && r.inflight.is_empty()
         });
         thread::sleep(Duration::from_millis(2));
         let credit = runtime.progress_at.credit;
@@ -1694,7 +1698,11 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
         relay_control_reply(runtime, lost);
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.progress_at.credit, credit, "no credit progress");
-        assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
+        assert_eq!(
+            runtime.deferred_inputs.retries(),
+            0,
+            "no deferred packet retried"
+        );
         assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
         assert_eq!(work_wakes(runtime), wakes, "no session woken");
         assert!(core_faults(directory).is_empty());
@@ -1962,7 +1970,9 @@ fn a_repeated_undecided_answer_of_a_will_is_no_credit_progress() {
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
             until(runtime, |r| {
-                r.control_inputs.is_empty() && r.deferred_retries == 0 && r.inflight.is_empty()
+                r.control_inputs.is_empty()
+                    && r.deferred_inputs.retries() == 0
+                    && r.inflight.is_empty()
             });
             assert!(runtime.owner.will_operation_is_live(will));
             assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
@@ -1979,7 +1989,11 @@ fn a_repeated_undecided_answer_of_a_will_is_no_credit_progress() {
             assert_eq!(runtime.owner.will_status(), status);
             assert_eq!(runtime.owner.will_dispatch(), dispatch);
             assert_eq!(runtime.progress_at.credit, credit, "no credit progress");
-            assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
+            assert_eq!(
+                runtime.deferred_inputs.retries(),
+                0,
+                "no deferred packet retried"
+            );
             assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
             assert_eq!(runtime.capacity_waiters, 1);
             assert!(core_faults(directory).is_empty());

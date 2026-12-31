@@ -1,20 +1,22 @@
+diff --git a/mqttiumd/crates/mqttiumd/src/runtime.rs b/mqttiumd/crates/mqttiumd/src/runtime.rs
+index 8fb75935c..afcee9ef1 100644
 --- a/mqttiumd/crates/mqttiumd/src/runtime.rs
 +++ b/mqttiumd/crates/mqttiumd/src/runtime.rs
-@@ -6167,13 +6167,15 @@ impl Runtime<'_> {
+@@ -5985,13 +5985,15 @@ impl Runtime<'_> {
          // else and without moving the others, but for the lifecycle
          // operations that it lets go. That may hand the box on, which may
          // close a client and serve this line: the wake is read again.
 +        // MUTANT turn-read-before-giving-way: the wake counted is the one read
 +        // before the change gave way.
-+        let woken = self.deferred_retries > 0;
++        let woken = self.deferred_inputs.retries() > 0;
          if self.head_lets_others_go() && self.lifecycle_goes()? {
              return Ok(self.lifecycle.take_planned());
          }
          if self.gives_way_to_live() {
-             self.deferred_retries = 0;
+             self.deferred_inputs.rest();
 -        }
--        if self.deferred_retries > 0 {
-+        } else if woken {
-             if let Some(head) = self.deferred_inputs.front() {
-                 self.others_went &= !Self::is_subscription_change(head);
-                 *from_retry = true;
+-        if self.deferred_inputs.retries() > 0
++        } else if woken
+             && let Some(head) = self.pop_deferred_front()
+         {
+             self.others_went &= !Self::is_subscription_change(&head);

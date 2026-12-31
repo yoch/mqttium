@@ -658,7 +658,7 @@ fn work_released_from_aside_steps_on_a_fresh_message_clock() {
             runtime.inputs.is_empty()
                 && runtime.ack_inputs.is_empty()
                 && runtime.control_inputs.is_empty()
-                && runtime.deferred_retries == 0
+                && runtime.deferred_inputs.retries() == 0
                 && runtime.inputs.aside().len() == 1,
             "the drain does not start with only the work aside: {}",
             runtime.rest_report()
@@ -995,7 +995,7 @@ fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
         // B's release; A is still refused, and its retry stops the others.
         runtime.force_result_slots = None;
         runtime.force_packet_capacity = Some((a, Resource::ResultSlots));
-        runtime.deferred_retries = runtime.deferred_inputs.len();
+        runtime.deferred_inputs.retry();
         passes_until_wait(runtime);
         let behind_a = runtime.deferred_inputs.len();
         runtime.force_packet_capacity = None;
@@ -1091,7 +1091,7 @@ fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
             // grants the retry. A is still refused, and its retry stops the
             // others.
             runtime.effects_awaited = false;
-            runtime.deferred_retries = runtime.deferred_inputs.len();
+            runtime.deferred_inputs.retry();
             passes_until_wait(runtime);
             let behind_a = runtime.deferred_inputs.len();
             runtime.force_packet_capacity = None;

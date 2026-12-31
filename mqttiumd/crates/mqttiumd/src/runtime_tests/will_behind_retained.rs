@@ -19,7 +19,7 @@ fn stored(directory: &Path, topic: &[u8]) -> bool {
 
 /// The messages of the flow the owner has not admitted yet.
 fn waiting(runtime: &Runtime<'_>) -> usize {
-    (runtime.inputs.all().chain(&runtime.deferred_inputs))
+    (runtime.inputs.all().chain(runtime.deferred_inputs.iter()))
         .filter(|input| {
             matches!(
                 input,

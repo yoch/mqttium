@@ -567,17 +567,13 @@ fn run_runtime_at(
         closing_inputs: Closes::new(16),
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
-        deferred_inputs: VecDeque::new(),
+        deferred_inputs: Default::default(),
         deferred_by_conn: SegmentedMap::default(),
         business_reserve: Limits::BOUNDED.control_reserve(),
-        deferred_route_packets: 0,
         effects_awaited: false,
-        deferred_retries: 0,
-        deferred_refusal: None,
         wide: Default::default(),
         publishers: Default::default(),
         others_went: false,
-        will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
             line: Instant::now(),
@@ -3059,7 +3055,7 @@ fn read_until(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> boo
             Instant::now() < deadline,
             "inputs={:?} deferred={:?}",
             runtime.inputs,
-            runtime.deferred_inputs
+            *runtime.deferred_inputs
         );
         runtime.connections().unwrap();
         thread::sleep(Duration::from_millis(1));
@@ -7294,7 +7290,7 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
             runtime.session_requests.len(),
             runtime.inflight,
             runtime.inputs,
-            runtime.deferred_inputs,
+            *runtime.deferred_inputs,
             runtime.control_inputs,
             runtime.owner.outbox().pending().collect::<Vec<_>>(),
             runtime
@@ -11683,17 +11679,13 @@ fn direct_runtime<'a>(
         closing_inputs: Closes::new(16),
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
-        deferred_inputs: VecDeque::new(),
+        deferred_inputs: Default::default(),
         deferred_by_conn: SegmentedMap::default(),
         business_reserve: limits.control_reserve(),
-        deferred_route_packets: 0,
         effects_awaited: false,
-        deferred_retries: 0,
-        deferred_refusal: None,
         wide: Default::default(),
         publishers: Default::default(),
         others_went: false,
-        will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
             line: Instant::now(),

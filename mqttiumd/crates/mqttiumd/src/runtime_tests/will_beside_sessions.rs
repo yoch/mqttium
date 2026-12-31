@@ -106,7 +106,9 @@ fn a_will_goes_while_session_ends_overlap_without_pause() {
             // come, taken or not: the next one is known by its operation.
             until(runtime, |r| {
                 let mut commands = r.lifecycle_inflight.values();
-                commands.any(|id| !sent.contains(id)) || r.will_page_waits() || publishing(r)
+                commands.any(|id| !sent.contains(id))
+                    || r.deferred_inputs.holds_will_page()
+                    || publishing(r)
             });
             let ahead = runtime.owner.lifecycle_digest();
             take_answers(runtime);
@@ -136,7 +138,7 @@ fn a_page_is_not_passed_by_the_ends_of_sessions_with_subscriptions() {
         let ahead = *runtime.lifecycle_inflight.values().next().expect("its end");
         let page = runtime.held_results.pop().expect("a page held");
         runtime.inputs.push_back(page);
-        until(runtime, |r| r.will_page_waits());
+        until(runtime, |r| r.deferred_inputs.holds_will_page());
         runtime.close(next, "test_close").unwrap();
         until(runtime, |r| r.lifecycle.len() == 1);
         for _ in 0..3 {
@@ -329,7 +331,7 @@ fn an_end_behind_a_will_goes_on_when_the_will_leaves() {
         until(runtime, |r| in_flight(r) == 1);
         let page = runtime.held_results.pop().expect("a page held");
         runtime.inputs.push_back(page);
-        until(runtime, |r| r.will_page_waits());
+        until(runtime, |r| r.deferred_inputs.holds_will_page());
         subscribe(runtime, ending);
         until(runtime, |r| r.deferred_inputs.len() == 2);
         sending.write_all(&[0xe0, 0]).unwrap();
