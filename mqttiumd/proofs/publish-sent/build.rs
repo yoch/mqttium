@@ -21,7 +21,7 @@ fn main() {
         "#[cfg(test)]\nmod tests {",
     );
     // Compile both size guards, leaving queueing and transport to runtime tests.
-    let sink = "../../crates/mqttiumd/src/runtime/sink.rs";
+    let sink = "../../crates/mqttiumd/src/runtime/sink/emit.rs";
     println!("cargo:rerun-if-changed={sink}");
     let text = fs::read_to_string(sink).unwrap();
     let guards: Vec<_> = text

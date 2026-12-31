@@ -394,7 +394,7 @@ its defect in the code.
 | `Drop` | 1, 10 | the answer to a read of a connection that has ended (`Owner::page_gone`) | `a_page_holds_its_room_after_its_connection` (`mut-room-returns-with-the-connection`, `mut-dropped-answer-keeps-the-room`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-ends-the-next-one`) |
 | `Done` | nothing waits, and everything is acknowledged | none | none |
 
-Those of `MWriteAttempt` are in `runtime/room.rs` and `net.rs` of the broker.
+Those of `MWriteAttempt` are in `runtime/room.rs` and `net/input.rs` of the broker.
 
 | Model action | Step | Code | Replay |
 | - | - | - | - |

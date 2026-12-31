@@ -33,7 +33,7 @@ fails = ["S3: header reserved despite limit"]
 
 [[mutants]]
 name = "ignore-client"
-source = "crates/mqttiumd/src/runtime/sink.rs"
+source = "crates/mqttiumd/src/runtime/sink/emit.rs"
 find = "Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,"
 replace = "Ok(encoded) if true => encoded,"
 harnesses = ["client_limit"]

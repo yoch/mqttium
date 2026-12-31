@@ -252,7 +252,7 @@ Lot 14, slice 5 (ADR 0072 §4), the family `disconnect-queue` of
 trace specification `trace/MDisconnectQueueTrace.tla`.
 
 **What it establishes, and only that.** The recorded run of fixture Q1
-(`q1_records_a_trace_of_the_disconnect_queue_family`, `net.rs`: one plain
+(`q1_records_a_trace_of_the_disconnect_queue_family`, `net/tests.rs`: one plain
 connection on loopback, its output held with `hold_output` while the
 coordinator submits PUBLISH 1, DISCONNECT (0x8e) and PUBLISH 2, which is
 refused; then the hold is lifted, the real
