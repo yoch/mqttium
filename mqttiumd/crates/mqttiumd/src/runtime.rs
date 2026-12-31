@@ -1123,11 +1123,10 @@ const BEHIND_BYTES: usize = net::MAX_PACKET_BYTES;
 enum PrefixOutcome {
     /// Nothing in it decides the close.
     Nothing,
-    /// Its deciding packet was read by the ordinary path, which decided
-    /// the close (its refusal and flush, or the close itself).
+    /// Its deciding packet ended the connection (its refusal and flush, or
+    /// the close itself).
     Read,
-    /// Its decision is latched, the ordinary reading having decided
-    /// nothing.
+    /// Its decision is latched: that packet ended nothing yet.
     Latched(PrefixDecision),
 }
 
@@ -6790,8 +6789,8 @@ impl Runtime<'_> {
     /// the close, as a loss; otherwise the first valid DISCONNECT decides
     /// it with its own facts. The read stops at a refused header, a second
     /// CONNECT or an end. With neither, the caller's decision stands. The
-    /// deciding packet is read by the ordinary path
-    /// (`Runtime::read_deciding_packet`): its refusal is written while the
+    /// deciding packet ends the connection as in its turn
+    /// (`Runtime::end_on`): its refusal is written while the
     /// output still writes (a half-close).
     fn take_up_decoded_prefix(
         &mut self,
@@ -6803,9 +6802,9 @@ impl Runtime<'_> {
         // Its reply may be written now and the close latched at the next visit:
         // what is published in between is for the session.
         self.no_longer_reads(generation);
-        // Its ordinary reading, with its refusal while the output writes (a
+        // As in its turn, with its refusal while the output writes (a
         // half-close); its decision latched should that reading not decide.
-        if self.read_deciding_packet(generation, packet, decision)? {
+        if self.end_on(generation, &packet, decision)? {
             return Ok(PrefixOutcome::Read);
         }
         self.latch_prefix_decision(generation, decision)?;
@@ -6952,13 +6951,22 @@ impl Runtime<'_> {
         }
         let judge = prefix::Judge {
             version,
-            bounds: self.bounds(),
+            bounds: Bounds {
+                bridge: peer.bridge,
+                ..self.bounds()
+            },
             settings: &self.limits.settings,
+            max_packet: peer.max_packet,
             connect_expiry: peer.connect_expiry,
             policy: (self.security.as_ref())
                 .map(|security| (&*security.policy, peer.io.principal())),
         };
-        judge.first_decision(window, judged, aliases, packets)
+        let decided = judge.first_decision(window, judged, aliases, packets);
+        #[cfg(test)]
+        if decided.is_some() {
+            prefix::DECIDED.with(|decided| decided.set(decided.get() + 1));
+        }
+        decided
     }
 
     /// A packet that may pass the waiting publication
@@ -6992,9 +7000,9 @@ impl Runtime<'_> {
         decision: PrefixDecision,
     ) -> Result<(), Failure> {
         match decision {
-            PrefixDecision::Refused(code) => {
-                self.latch_close_facts(generation, code, None).map(drop)
-            }
+            PrefixDecision::Refused(refusal) => self
+                .latch_close_facts(generation, refusal.code(), None)
+                .map(drop),
             PrefixDecision::Disconnect(expiry, publish_will) => {
                 self.latch_client_disconnect(generation, expiry, publish_will)
             }
@@ -7003,7 +7011,7 @@ impl Runtime<'_> {
 
     /// One that may pass found a packet kept behind the waiting publication that
     /// ends the connection (`Runtime::blocking_decision`): that packet is
-    /// read now, ahead of the publication, by the ordinary path, with the
+    /// taken now, ahead of the publication, as in its turn, with the
     /// ordinary refusal and closing flush. Waiting would hold the
     /// connection with nothing able to free its window. A publication over
     /// what the window can become is refused as `Runtime::packet_at`
@@ -7014,7 +7022,7 @@ impl Runtime<'_> {
         at: usize,
         decision: PrefixDecision,
     ) -> Result<(), Failure> {
-        let Some((first, body, observed)) = self
+        let Some(packet) = self
             .peers
             .get_mut(&generation)
             .and_then(|peer| peer.cold.as_deref_mut())
@@ -7022,9 +7030,9 @@ impl Runtime<'_> {
         else {
             return Ok(());
         };
-        // The ordinary reading of the packet ends the connection; should it
+        // The packet ends the connection as in its turn; should it
         // not, its decision does.
-        if !self.read_deciding_packet(generation, (first, body, observed), decision)? {
+        if !self.end_on(generation, &packet, decision)? {
             self.latch_prefix_decision(generation, decision)?;
             self.drain_inputs()?;
             return self.close(generation, decision.code());
@@ -7032,26 +7040,159 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// The packet that decides a prefix (`Runtime::judge_prefix`), read by
-    /// the ordinary path, with its ordinary refusal and closing flush: a
-    /// publication over what the window can become is refused as
-    /// `Runtime::packet_at` refuses one (`Runtime::refuse_receive_maximum`).
-    /// Whether the connection's close is decided after it.
-    fn read_deciding_packet(
+    /// Ends the connection on the packet that decides a prefix
+    /// (`Runtime::judge_prefix`), as its reading in its turn does. Whether the
+    /// connection's close is decided after it.
+    fn end_on(
         &mut self,
         generation: ConnectionGeneration,
-        (first, body, observed): (u8, net::FrameBytes, net::FrameObservation),
+        (first, body, _): &behind::Packet,
         decision: PrefixDecision,
     ) -> Result<bool, Failure> {
-        if matches!(decision, PrefixDecision::Refused("receive_maximum")) {
-            self.refuse_receive_maximum(generation)?;
-        } else {
-            self.packet_at(generation, first, body, observed)?;
+        if (self.peers.get(&generation)).is_some_and(|peer| peer.io.has_pending_wire_progress()) {
+            self.wire_progress(generation)?;
+        }
+        match decision {
+            PrefixDecision::Refused(refusal) => self.refuse(generation, *first, body, refusal)?,
+            PrefixDecision::Disconnect(expiry, publish_will) => {
+                self.client_disconnects(generation, expiry, publish_will)?;
+            }
         }
         Ok(self
             .peers
             .get(&generation)
             .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some()))
+    }
+
+    /// Ends a connection on a packet of its client that is refused, and says why
+    /// to the client where the protocol has a packet for it.
+    #[cold]
+    #[inline(never)]
+    fn refuse(
+        &mut self,
+        generation: ConnectionGeneration,
+        first: u8,
+        body: &[u8],
+        refusal: Refusal,
+    ) -> Result<(), Failure> {
+        match refusal {
+            Refusal::TooLarge => self.header_refused(generation, refusal.code()),
+            Refusal::Malformed(error) => self.refuse_malformed(generation, first, body, error),
+            Refusal::NotAuthorized(stage) => self.authorization_refusal(generation, stage, None),
+            Refusal::ExpiryForbidden => {
+                let told = ("SessionExpiryIncreaseForbidden", 0x82);
+                self.close_told(generation, told, refusal.code())
+            }
+            Refusal::ReceiveMaximum => self.refuse_receive_maximum(generation),
+            Refusal::SecondConnect
+            | Refusal::NoPrincipal
+            | Refusal::BeforeConnack
+            | Refusal::AnswerTooLong => self.close(generation, refusal.code()),
+        }
+    }
+
+    /// A packet that does not decode: the answer of its error, a CONNACK to a
+    /// CONNECT, then the closing flush.
+    fn refuse_malformed(
+        &mut self,
+        generation: ConnectionGeneration,
+        first: u8,
+        body: &[u8],
+        error: codec::Error,
+    ) -> Result<(), Failure> {
+        self.events
+            .emit(
+                "packet_refused",
+                json!({
+                    "connection": generation.get().to_string(),
+                    "details": {"code": error.code(), "reason": error.reason_code()},
+                }),
+            )
+            .map_err(event_failure)?;
+        // Refusal output has the same bounded absolute write path as business frames.
+        if let Some(p) = self.peers.get_mut(&generation) {
+            let cap = if p.connected {
+                Some(p.max_packet)
+            } else {
+                error.peer_maximum()
+            };
+            #[cfg(feature = "mutants")]
+            let cap = cap.map(|cap| {
+                if crate::mutant::refusal_unbounded() {
+                    u32::MAX
+                } else {
+                    cap
+                }
+            });
+            #[cfg(feature = "mutants")]
+            let cap = cap.or_else(|| {
+                (!p.connected)
+                    .then(|| crate::mutant::malformed_legacy_connect_cap(first, body))
+                    .flatten()
+            });
+            let response_version = p
+                .version
+                .or_else(|| {
+                    (first >> 4 == 1)
+                        .then(|| codec::connect_response_version(body))
+                        .flatten()
+                })
+                .unwrap_or_default();
+            let before_connack = !p.connected;
+            if let Some(cap) = cap
+                && let Some(bytes) = codec::refusal_for(response_version, error, before_connack)
+                && bytes.len() <= cap as usize
+                && p.io
+                    .try_send_outgoing(net::Write {
+                        expiry: None,
+                        correlation: None,
+                        bytes: net::FrameBytes::from(bytes),
+                        payload: None,
+                        report: net::WriteReport::Complete,
+                        live: None,
+                    })
+                    .is_ok()
+            {
+                #[cfg(feature = "mutants")]
+                let kept_open = (!p.connected
+                    && crate::mutant::refusal_kept_open(response_version, error.code()))
+                    || (p.connected
+                        && crate::mutant::connected_refusal_kept_open(
+                            response_version,
+                            error.reason_code(),
+                        ));
+                #[cfg(not(feature = "mutants"))]
+                let kept_open = false;
+                if !kept_open {
+                    p.set_closing(("packet_refused", crate::mono::now()));
+                }
+                #[cfg(feature = "mutants")]
+                if !p.connected && first >> 4 == 1 {
+                    crate::mutant::note_refused_connect(response_version);
+                }
+                self.pending_peers.insert(generation);
+                if !kept_open {
+                    self.abandon_pending_connect(generation);
+                }
+                return Ok(());
+            }
+        }
+        self.close(generation, "packet_refused")
+    }
+
+    /// The client's DISCONNECT ends its connection.
+    fn client_disconnects(
+        &mut self,
+        generation: ConnectionGeneration,
+        expiry: Option<SessionExpiry>,
+        publish_will: bool,
+    ) -> Result<(), Failure> {
+        self.latch_client_disconnect(generation, expiry, publish_will)?;
+        // Earlier decoded packets precede this close in the TCP stream.
+        // Apply their facts while this generation is authoritative;
+        // accepted durable work then outlives its transport.
+        self.drain_inputs()?;
+        self.close(generation, "client_disconnect")
     }
 
     /// A publication beyond the MQTT 5 Receive Maximum ends the connection:
@@ -12890,11 +13031,22 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
-        let (name, reason) = if code == "packet_too_large" {
-            ("PacketTooLarge", 0x95u8)
+        let told = if code == "packet_too_large" {
+            ("PacketTooLarge", 0x95)
         } else {
-            ("MalformedHeader", 0x81u8)
+            ("MalformedHeader", 0x81)
         };
+        self.close_told(generation, told, code)
+    }
+
+    /// Ends a connection with `code`. The journal has why, and so has an MQTT 5
+    /// client that holds its CONNACK: a DISCONNECT with the reason, when it takes it.
+    fn close_told(
+        &mut self,
+        generation: ConnectionGeneration,
+        (name, reason): (&'static str, u8),
+        code: &'static str,
+    ) -> Result<(), Failure> {
         self.events
             .emit(
                 "packet_refused",
@@ -13008,14 +13160,13 @@ impl Runtime<'_> {
         if has_wire_progress {
             self.wire_progress(generation)?;
         }
+        #[cfg(feature = "mutants")]
         if first >> 4 == 1
             && let Some(version) = version
         {
-            #[cfg(feature = "mutants")]
             if crate::mutant::second_connect_ignored(version) {
                 return Ok(());
             }
-            #[cfg(feature = "mutants")]
             if version == codec::Version::V5
                 && crate::mutant::active(crate::mutant::Mutant::SecondConnectAnswered)
                 && let Some(p) = self.peers.get_mut(&generation)
@@ -13034,17 +13185,11 @@ impl Runtime<'_> {
                 self.pending_peers.insert(generation);
                 return Ok(());
             }
-            let _ = version;
-            return self.close(generation, "second_connect");
         }
-        // The Maximum Packet Size of the CONNACK binds every later packet
-        // of an MQTT 5 client, not only a PUBLISH whose payload is too
-        // large (MQTT-3.2.2-15). The CONNECT came before any announcement.
-        if self.limits.settings.packet_too_large(
-            version == Some(codec::Version::V5),
-            codec::wire_size(body.len()),
-        ) {
-            return self.header_refused(generation, "packet_too_large");
+        if let Some(refusal) =
+            verdict::before_decoding(&self.limits.settings, version, first, body.len())
+        {
+            return self.refuse(generation, first, &body, refusal);
         }
         // A CONNECT's credentials are read only on a listener that offers
         // them; elsewhere the decoder refuses them as outside the profile.
@@ -13072,139 +13217,33 @@ impl Runtime<'_> {
         ) {
             Ok(v) => v,
             Err(error) => {
-                self.events
-                    .emit(
-                        "packet_refused",
-                        json!({
-                            "connection": generation.get().to_string(),
-                            "details": {"code": error.code(), "reason": error.reason_code()},
-                        }),
-                    )
-                    .map_err(event_failure)?;
-                // Refusal output has the same bounded absolute write path as business frames.
-                if let Some(p) = self.peers.get_mut(&generation) {
-                    let cap = if p.connected {
-                        Some(p.max_packet)
-                    } else {
-                        error.peer_maximum()
-                    };
-                    #[cfg(feature = "mutants")]
-                    let cap = cap.map(|cap| {
-                        if crate::mutant::refusal_unbounded() {
-                            u32::MAX
-                        } else {
-                            cap
-                        }
-                    });
-                    #[cfg(feature = "mutants")]
-                    let cap = cap.or_else(|| {
-                        (!p.connected)
-                            .then(|| crate::mutant::malformed_legacy_connect_cap(first, &body))
-                            .flatten()
-                    });
-                    let response_version = version
-                        .or_else(|| {
-                            (first >> 4 == 1)
-                                .then(|| codec::connect_response_version(&body))
-                                .flatten()
-                        })
-                        .unwrap_or_default();
-                    let before_connack = !p.connected;
-                    if let Some(cap) = cap
-                        && let Some(bytes) =
-                            codec::refusal_for(response_version, error, before_connack)
-                        && bytes.len() <= cap as usize
-                        && p.io
-                            .try_send_outgoing(net::Write {
-                                expiry: None,
-                                correlation: None,
-                                bytes: net::FrameBytes::from(bytes),
-                                payload: None,
-                                report: net::WriteReport::Complete,
-                                live: None,
-                            })
-                            .is_ok()
-                    {
-                        #[cfg(feature = "mutants")]
-                        let kept_open = (!p.connected
-                            && crate::mutant::refusal_kept_open(response_version, error.code()))
-                            || (p.connected
-                                && crate::mutant::connected_refusal_kept_open(
-                                    response_version,
-                                    error.reason_code(),
-                                ));
-                        #[cfg(not(feature = "mutants"))]
-                        let kept_open = false;
-                        if !kept_open {
-                            p.set_closing(("packet_refused", crate::mono::now()));
-                        }
-                        #[cfg(feature = "mutants")]
-                        if !p.connected && first >> 4 == 1 {
-                            crate::mutant::note_refused_connect(response_version);
-                        }
-                        self.pending_peers.insert(generation);
-                        if !kept_open {
-                            self.abandon_pending_connect(generation);
-                        }
-                        return Ok(());
-                    }
-                }
-                return self.close(generation, "packet_refused");
+                return self.refuse(generation, first, &body, Refusal::Malformed(error));
             }
         };
         if let Some(security) = &self.security {
-            let needs_auth = matches!(
-                decoded,
-                Packet::Core(_) | Packet::TimedPublish { .. } | Packet::Requests(_)
-            );
-            if needs_auth {
-                let Some(principal) = self
-                    .peers
-                    .get(&generation)
-                    .and_then(|peer| peer.io.principal())
-                else {
-                    return self.close(generation, "tls_principal_missing");
-                };
-                let policy = &security.policy;
-                let refused_stage = match &mut decoded {
-                    Packet::Core(InboundPacket::Subscribe {
-                        filters, denied, ..
-                    }) => {
-                        *denied = policy.denied_filters(principal, filters);
-                        if *denied != 0 {
-                            self.events
-                                .emit("authorization_refused", subscribe_denied(generation))
-                                .map_err(event_failure)?;
-                        }
-                        None
-                    }
-                    Packet::Core(packet) | Packet::TimedPublish { packet, .. } => (!policy
-                        .allows_packet(principal, packet))
-                    .then_some(if matches!(packet, InboundPacket::Publish { .. }) {
-                        "publish"
-                    } else {
-                        "unsubscribe"
-                    }),
-                    // The unit requests of a SUBSCRIBE are authorized as they
-                    // are served (`serve_requests`).
-                    Packet::Requests(requests) => (requests.unsubscribe
-                        && !requests
-                            .stored(&body)
-                            .all(|filter| policy.allows_filter(principal, filter)))
-                    .then_some("unsubscribe"),
-                    _ => None,
-                };
-                if let Some(stage) = refused_stage {
-                    #[cfg(feature = "mutants")]
-                    if stage == "publish"
-                        && version == Some(codec::Version::V311)
-                        && crate::mutant::active(
-                            crate::mutant::Mutant::LegacyUnauthorizedPublishDropped,
-                        )
-                    {
-                        return Ok(());
-                    }
-                    return self.authorization_refusal(generation, stage, None);
+            let principal = (self.peers.get(&generation)).and_then(|peer| peer.io.principal());
+            if let Some(refusal) = verdict::rights(&security.policy, principal, &decoded, &body) {
+                #[cfg(feature = "mutants")]
+                if refusal == Refusal::NotAuthorized("publish")
+                    && version == Some(codec::Version::V311)
+                    && crate::mutant::active(
+                        crate::mutant::Mutant::LegacyUnauthorizedPublishDropped,
+                    )
+                {
+                    return Ok(());
+                }
+                return self.refuse(generation, first, &body, refusal);
+            }
+            if let Packet::Core(InboundPacket::Subscribe {
+                filters, denied, ..
+            }) = &mut decoded
+                && let Some(principal) = principal
+            {
+                *denied = security.policy.denied_filters(principal, filters);
+                if *denied != 0 {
+                    self.events
+                        .emit("authorization_refused", subscribe_denied(generation))
+                        .map_err(event_failure)?;
                 }
             }
         }
@@ -13262,6 +13301,11 @@ impl Runtime<'_> {
                 u64::try_from(crate::mono::since(started).as_nanos()).unwrap_or(u64::MAX);
             self.peer_deadlines.touch(generation);
         }
+        if let Some(refusal) =
+            verdict::after_decoding(&decoded, p.connected, p.max_packet, p.connect_expiry)
+        {
+            return self.refuse(generation, first, &body, refusal);
+        }
         match decoded {
             Packet::TimedPublish { .. } => Err(Failure::plain("timed_publish_not_anchored")),
             Packet::Connect(connect) => match self.admit_connect(generation, &connect)? {
@@ -13271,13 +13315,6 @@ impl Runtime<'_> {
                 ConnectAdmission::Answered => Ok(()),
             },
             Packet::Requests(requests) => {
-                if !p.connected {
-                    return self.close(generation, "packet_before_connack");
-                }
-                // Known before the first of its requests, which the store keeps.
-                if requests.answer_len() > p.max_packet as usize {
-                    return self.close(generation, "outgoing_packet_limit");
-                }
                 if p.cold
                     .as_deref()
                     .is_some_and(|cold| cold.requests.is_some())
@@ -13306,43 +13343,8 @@ impl Runtime<'_> {
             Packet::Disconnect {
                 expiry,
                 publish_will,
-            } => {
-                if disconnect_expiry_forbidden(p.connect_expiry, expiry) {
-                    let bytes = codec::disconnect_reason(0x82);
-                    self.events.emit("packet_refused", json!({
-                        "connection": generation.get().to_string(),
-                        "details": {"code": "SessionExpiryIncreaseForbidden", "reason": 0x82},
-                    })).map_err(event_failure)?;
-                    if bytes.len() <= p.max_packet_bytes()
-                        && p.io
-                            .try_send_outgoing(net::Write {
-                                expiry: None,
-                                correlation: None,
-                                bytes: net::FrameBytes::from(bytes),
-                                payload: None,
-                                report: net::WriteReport::Complete,
-                                live: None,
-                            })
-                            .is_ok()
-                    {
-                        p.set_closing(("packet_refused", crate::mono::now()));
-                        self.pending_peers.insert(generation);
-                        self.abandon_pending_connect(generation);
-                        return Ok(());
-                    }
-                    return self.close(generation, "packet_refused");
-                }
-                self.latch_client_disconnect(generation, expiry, publish_will)?;
-                // Earlier decoded packets precede this close in the TCP stream.
-                // Apply their facts while this generation is authoritative;
-                // accepted durable work then outlives its transport.
-                self.drain_inputs()?;
-                self.close(generation, "client_disconnect")
-            }
+            } => self.client_disconnects(generation, expiry, publish_will),
             Packet::Core(packet) => {
-                if !p.connected {
-                    return self.close(generation, "packet_before_connack");
-                }
                 p.ingress = p
                     .ingress
                     .checked_add(1)
@@ -13471,7 +13473,7 @@ impl Runtime<'_> {
                             .map_err(event_failure)?;
                         return Ok(());
                     }
-                    return self.refuse_receive_maximum(generation);
+                    return self.refuse(generation, first, &body, Refusal::ReceiveMaximum);
                 }
                 if let InboundPacket::Pubrel { packet_id } = &packet
                     && let Some(window) = p.receiving.as_mut()
@@ -15399,6 +15401,7 @@ mod stop;
 pub(crate) mod sys_tree;
 pub(crate) mod timers;
 pub(crate) mod turns;
+mod verdict;
 mod visits;
 mod wait_bound;
 pub(crate) mod waiting_frames;
@@ -15412,7 +15415,7 @@ use listener::ListenerRuntime;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 #[cfg(test)]
 use prefix::raw_publish_id;
-use prefix::{PrefixDecision, ShadowWindow, disconnect_expiry_forbidden};
+use prefix::{PrefixDecision, ShadowWindow};
 #[cfg(test)]
 use queue_dropped::QUEUE_DROPPED_INTERVAL;
 use queue_dropped::QueueDroppedJournal;
@@ -15425,6 +15428,7 @@ use sessions::Sessions;
 pub use start::run;
 pub(crate) use stop::{Fewest, StopPhase, StopWait};
 use turns::{ReadLine, Turns};
+use verdict::Refusal;
 use waiting_frames::{FrameLink, waiting_frames};
 
 #[cfg(all(test, not(loom)))]

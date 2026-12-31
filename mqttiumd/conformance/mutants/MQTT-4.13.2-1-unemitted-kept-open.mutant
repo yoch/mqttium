@@ -1,16 +1,16 @@
 diff --git a/mqttiumd/crates/mqttiumd/src/runtime.rs b/mqttiumd/crates/mqttiumd/src/runtime.rs
-index d493ce96d..7caa5f3bc 100644
+index 79a13bf82..1f82ababe 100644
 --- a/mqttiumd/crates/mqttiumd/src/runtime.rs
 +++ b/mqttiumd/crates/mqttiumd/src/runtime.rs
-@@ -12751,6 +12751,11 @@ impl Runtime<'_> {
-                         }
-                         return Ok(());
-                     }
-+                    // MUTANT MQTT-4.13.2-1 (unemitted): a connected peer
-+                    // whose refusal DISCONNECT cannot be queued stays open.
-+                    if p.connected {
-+                        return Ok(());
-+                    }
+@@ -7168,6 +7168,11 @@ impl Runtime<'_> {
                  }
-                 return self.close(generation, "packet_refused");
+                 return Ok(());
              }
++            // MUTANT MQTT-4.13.2-1 (unemitted): a connected peer
++            // whose refusal DISCONNECT cannot be queued stays open.
++            if p.connected {
++                return Ok(());
++            }
+         }
+         self.close(generation, "packet_refused")
+     }

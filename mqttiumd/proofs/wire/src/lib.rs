@@ -575,7 +575,7 @@ mod harnesses {
         let mut aliases = TopicAliases::new(kani::any());
         let r1 = decode_frame(version, 0x36, &mut frame1, bounds, None, None);
         assert!(
-            r1.is_err() && !well_formed(version, 0x36, body, bounds, &mut aliases),
+            r1.is_err() && well_formed(version, 0x36, body, bounds, &mut aliases).is_err(),
             "W2b: QoS 3 PUBLISH is always rejected"
         );
         assert!(
@@ -589,7 +589,7 @@ mod harnesses {
         let mut frame2 = FrameBytes::from(vec2);
         let r2 = decode_frame(version, 0x38, &mut frame2, bounds, None, None);
         assert!(
-            r2.is_err() && !well_formed(version, 0x38, body, bounds, &mut aliases),
+            r2.is_err() && well_formed(version, 0x38, body, bounds, &mut aliases).is_err(),
             "W2b: DUP-at-QoS-0 PUBLISH is always rejected"
         );
         assert!(

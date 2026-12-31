@@ -2510,21 +2510,24 @@ fn frame_admitted(first: u8, len: usize, bounds: Bounds) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether a complete packet decodes, without taking or copying the
-/// payload of a PUBLISH.
+/// Whether a complete packet decodes, as `decode_frame` says it, without taking
+/// or copying the payload of a PUBLISH.
 pub fn well_formed(
     version: Version,
     first: u8,
     body: &[u8],
     bounds: Bounds,
     aliases: &mut TopicAliases,
-) -> bool {
+) -> Result<(), Error> {
     if first >> 4 != 3 {
-        return decode_for(version, first, body, bounds).is_ok();
+        return decode_for(version, first, body, bounds).map(drop);
     }
-    frame_admitted(first, body.len(), bounds).is_ok()
-        && valid_publish(version, first, body, bounds, None, Some(aliases))
-            .is_ok_and(|valid| body.len() - valid.payload_start <= bounds.max_payload)
+    frame_admitted(first, body.len(), bounds)?;
+    let valid = valid_publish(version, first, body, bounds, None, Some(aliases))?;
+    if body.len() - valid.payload_start > bounds.max_payload {
+        return Err(oversized("PayloadTooLarge"));
+    }
+    Ok(())
 }
 
 /// Decode a complete packet body. No application-owned bytes are copied
@@ -5491,7 +5494,12 @@ mod tests {
             let kept = decode_frame(version, 0x30, &mut frame, BOUNDS, None, Some(&mut aliases));
             let read = decode_for_with(version, 0x30, &body, BOUNDS, None, Some(&mut copy));
             let judged = well_formed(version, 0x30, &body, BOUNDS, &mut other);
-            assert_eq!((&read, judged), (&kept, kept.is_ok()), "{body:02x?}");
+            assert_eq!(read, kept, "{body:02x?}");
+            assert_eq!(
+                judged,
+                kept.as_ref().map(drop).map_err(|e| *e),
+                "{body:02x?}"
+            );
             let topic = match &kept {
                 Ok(Packet::Core(InboundPacket::Publish { topic, .. })) => Ok(topic.as_slice()),
                 Ok(other) => panic!("{other:?}"),

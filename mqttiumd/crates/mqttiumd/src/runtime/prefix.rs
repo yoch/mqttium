@@ -1,17 +1,23 @@
 //! What the packets that a transport decoded, read next in order without
 //! admitting any, decide of their connection (`Runtime::judge_prefix`).
 //!
-//! The checks are those of `Runtime::packet_at` that need no state of the core
-//! nor of the store. Nothing here changes the connection: the window is a
-//! copy, and so are the aliases that the caller gives.
+//! Each is judged as in its turn (`verdict`). Nothing here changes the
+//! connection: the window is a copy, and so are the aliases that the caller gives.
 use super::behind;
+use super::verdict::{self, Refusal};
 use crate::codec::{self, Bounds};
 use crate::receiving::{Terminal, Window};
 use crate::security::{Policy, Principal};
 use crate::settings::Applied;
 use crate::topic_aliases::TopicAliases;
-use mqttiumd_contract::packet::{InboundPacket, Qos};
+use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::session::SessionExpiry;
+
+#[cfg(test)]
+thread_local! {
+    /// How many judgements of packets ahead of their turn decided something.
+    pub(super) static DECIDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// What ends a connection in the packets read ahead.
 #[derive(Clone, Copy)]
@@ -19,15 +25,15 @@ pub(super) enum PrefixDecision {
     /// The client's valid DISCONNECT: its Session Expiry Interval and its
     /// Will decision.
     Disconnect(Option<SessionExpiry>, bool),
-    /// A protocol error the broker establishes, by its close code.
-    Refused(&'static str),
+    /// A packet that the broker refuses.
+    Refused(Refusal),
 }
 
 impl PrefixDecision {
     pub(super) fn code(self) -> &'static str {
         match self {
             Self::Disconnect(..) => "client_disconnect",
-            Self::Refused(code) => code,
+            Self::Refused(refusal) => refusal.code(),
         }
     }
 }
@@ -65,6 +71,8 @@ pub(super) struct Judge<'a> {
     pub(super) version: codec::Version,
     pub(super) bounds: Bounds,
     pub(super) settings: &'a Applied,
+    /// The longest packet that the client takes.
+    pub(super) max_packet: u32,
     /// The Session Expiry Interval of its CONNECT.
     pub(super) connect_expiry: SessionExpiry,
     /// The authorization policy, and who the client is. As `packet_at`
@@ -100,7 +108,7 @@ impl Judge<'_> {
                 && let Some(qos) = Qos::from_wire((first >> 1) & 3)
                 && !window.admit(id, qos)
             {
-                return Some((index, PrefixDecision::Refused("receive_maximum")));
+                return Some((index, PrefixDecision::Refused(Refusal::ReceiveMaximum)));
             }
         }
         None
@@ -113,82 +121,47 @@ impl Judge<'_> {
         body: &[u8],
         aliases: &mut TopicAliases,
     ) -> Option<PrefixDecision> {
-        let refused = |code| Some(PrefixDecision::Refused(code));
-        if first >> 4 == 1 {
-            return refused("second_connect");
-        }
-        if (self.settings).packet_too_large(
-            self.version == codec::Version::V5,
-            codec::wire_size(body.len()),
-        ) {
-            return refused("packet_too_large");
+        let refused = |refusal| Some(PrefixDecision::Refused(refusal));
+        if let Some(refusal) =
+            verdict::before_decoding(self.settings, Some(self.version), first, body.len())
+        {
+            return refused(refusal);
         }
         // A PUBLISH is decoded only when the policy needs its packet:
         // its payload is not copied otherwise.
-        let decoded = if first >> 4 == 3 && self.policy.is_none() {
-            if !codec::well_formed(self.version, first, body, self.bounds, aliases) {
-                return refused("packet_refused");
-            }
-            None
-        } else {
-            match codec::decode_for_with(
-                self.version,
-                first,
-                body,
-                self.bounds,
+        if first >> 4 == 3 && self.policy.is_none() {
+            return codec::well_formed(self.version, first, body, self.bounds, aliases)
+                .map_or_else(|error| refused(Refusal::Malformed(error)), |()| None);
+        }
+        let packet = match codec::decode_for_with(
+            self.version,
+            first,
+            body,
+            self.bounds,
+            None,
+            Some(aliases),
+        ) {
+            Ok(packet) => packet,
+            Err(error) => return refused(Refusal::Malformed(error)),
+        };
+        let refusal = self
+            .policy
+            .and_then(|(policy, principal)| verdict::rights(policy, principal, &packet, body))
+            .or_else(|| {
+                verdict::after_decoding(&packet, true, self.max_packet, self.connect_expiry)
+            });
+        match (refusal, packet) {
+            (Some(refusal), _) => refused(refusal),
+            (
                 None,
-                Some(aliases),
-            ) {
-                Err(_) => return refused("packet_refused"),
-                Ok(codec::Packet::Disconnect {
+                codec::Packet::Disconnect {
                     expiry,
                     publish_will,
-                }) => {
-                    return if disconnect_expiry_forbidden(self.connect_expiry, expiry) {
-                        refused("packet_refused")
-                    } else {
-                        Some(PrefixDecision::Disconnect(expiry, publish_will))
-                    };
-                }
-                Ok(packet) => Some(packet),
-            }
-        };
-        if let Some((policy, principal)) = self.policy
-            && let Some(packet) = &decoded
-        {
-            let Some(principal) = principal else {
-                return refused("tls_principal_missing");
-            };
-            let allowed = match packet {
-                // A SUBSCRIBE is refused by filter, not whole.
-                codec::Packet::Core(InboundPacket::Subscribe { .. }) => true,
-                codec::Packet::Core(packet) | codec::Packet::TimedPublish { packet, .. } => {
-                    policy.allows_packet(principal, packet)
-                }
-                codec::Packet::Requests(requests) => {
-                    !requests.unsubscribe
-                        || requests
-                            .stored(body)
-                            .all(|filter| policy.allows_filter(principal, filter))
-                }
-                _ => true,
-            };
-            if !allowed {
-                return refused("not_authorized");
-            }
+                },
+            ) => Some(PrefixDecision::Disconnect(expiry, publish_will)),
+            _ => None,
         }
-        None
     }
-}
-
-/// A DISCONNECT may not raise a Session Expiry Interval of zero set by the
-/// CONNECT: a protocol error.
-pub(super) fn disconnect_expiry_forbidden(
-    connect: SessionExpiry,
-    disconnect: Option<SessionExpiry>,
-) -> bool {
-    connect == SessionExpiry::OnDisconnect
-        && disconnect.is_some_and(|value| value != SessionExpiry::OnDisconnect)
 }
 
 /// The Packet Identifier of a raw PUBLISH above QoS 0. A packet too short

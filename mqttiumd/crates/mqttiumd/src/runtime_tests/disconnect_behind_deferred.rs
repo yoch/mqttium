@@ -274,6 +274,8 @@ enum Setup {
     LegacySubscribed,
     /// `Legacy` with a Keep Alive of 3 s.
     LegacyKeepAlive,
+    /// `PendingTerminalQos2`, the client taking packets of 64 bytes at most.
+    PendingTerminalSmall,
 }
 
 /// The persistent MQTT 5 CONNECT of `behind-5`, Session Expiry 60 s.
@@ -338,10 +340,15 @@ fn burst_after_watching(
             Setup::PendingTerminalEnding => SessionExpiry::OnDisconnect,
             _ => SessionExpiry::After(60),
         };
+        let persistent = persistent_5();
         codec::Connect {
             will: will(),
             expiry,
-            ..persistent_5()
+            max_packet_size: match setup {
+                Setup::PendingTerminalSmall => 64,
+                _ => persistent.max_packet_size,
+            },
+            ..persistent
         }
     } else {
         codec::Connect {
@@ -369,9 +376,10 @@ fn burst_after_watching(
         assert_eq!(served_frame(runtime, &mut client), (0x90, vec![0, 1, 1]));
     }
     let qos2 = match setup {
-        Setup::PendingTerminal | Setup::PendingTerminalQos2 | Setup::PendingTerminalEnding => {
-            LAST - 1
-        }
+        Setup::PendingTerminal
+        | Setup::PendingTerminalQos2
+        | Setup::PendingTerminalEnding
+        | Setup::PendingTerminalSmall => LAST - 1,
         _ => LAST,
     };
     for id in 1..=qos2 {
@@ -396,7 +404,10 @@ fn burst_after_watching(
         Setup::Legacy | Setup::LegacySubscribed | Setup::LegacyKeepAlive => {
             wire_publish(2, qos2 + 1, false)
         }
-        Setup::PendingTerminal | Setup::PendingTerminalQos2 | Setup::PendingTerminalEnding => {
+        Setup::PendingTerminal
+        | Setup::PendingTerminalQos2
+        | Setup::PendingTerminalEnding
+        | Setup::PendingTerminalSmall => {
             runtime.peers[&source].io.pause_wire_progress(true);
             // Retained, on a topic that nobody reads.
             let mut last = publish_body(LAST);
@@ -407,7 +418,10 @@ fn burst_after_watching(
             });
             assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
             wire_publish(
-                1 + u8::from(matches!(setup, Setup::PendingTerminalQos2)),
+                1 + u8::from(matches!(
+                    setup,
+                    Setup::PendingTerminalQos2 | Setup::PendingTerminalSmall
+                )),
                 OVER,
                 true,
             )
@@ -1050,26 +1064,54 @@ fn a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum() {
     });
 }
 
-/// The close code of the same burst read the ordinary way (the PUBACK's
-/// progress published, no end) and by the closing scan (a FIN while that
-/// progress is pending).
+/// The close code of the same burst, a DISCONNECT its last packet but one: read
+/// in order (the PUBACK's progress published), and judged ahead (that progress
+/// is pending, and a PINGREQ behind them would go before them). A FIN instead of
+/// the PINGREQ, the progress still pending, waits for what came before it.
 fn both_readings(between: &[u8]) -> (Option<String>, Option<String>) {
-    let mut codes = Vec::new();
-    for end in [End::OpenWithProgress, End::Fin] {
+    both_readings_of(Setup::PendingTerminalQos2, between)
+}
+
+fn both_readings_of(setup: Setup, between: &[u8]) -> (Option<String>, Option<String>) {
+    let read = |between: &[u8], last: &[u8], end: End| {
+        let mut code = None;
+        prefix::DECIDED.with(|decided| decided.set(0));
         with_runtime(128, |runtime, directory| {
-            let outcome = burst_after(
-                runtime,
-                directory,
-                Setup::PendingTerminalQos2,
-                between,
-                DISCONNECT_5,
-                end,
-            );
-            codes.push(outcome.code);
+            code = burst_after(runtime, directory, setup, between, last, end).code;
         });
+        (code, prefix::DECIDED.with(std::cell::Cell::get))
+    };
+    let (ordinary, decided) = read(between, DISCONNECT_5, End::OpenWithProgress);
+    assert_eq!(decided, 0, "read ahead of its turn");
+    let (fin, _) = read(between, DISCONNECT_5, End::Fin);
+    assert_eq!(fin, ordinary, "a FIN changes what the packets decide");
+    let between = [between, DISCONNECT_5].concat();
+    let (ahead, decided) = read(&between, &[0xc0, 0], End::OpenProgressAtClose);
+    assert_ne!(decided, 0, "not read ahead of its turn");
+    (ordinary, ahead)
+}
+
+/// Each packet that ends a connection by itself ends it with the same code in
+/// its turn and ahead, and before the DISCONNECT behind it.
+#[test]
+fn each_packet_refused_is_refused_alike_in_both_readings() {
+    for (packet, code) in [
+        // A second CONNECT.
+        (
+            &[0x10, 13, 0, 4, b'M', b'Q', b'T', b'T', 5, 2, 0, 0, 0, 0, 0][..],
+            "second_connect",
+        ),
+        // AUTH, never negotiated.
+        (&[0xf0, 0], "packet_refused"),
+        // A SUBSCRIBE without a filter.
+        (&[0x82, 3, 0, 9, 0], "packet_refused"),
+        // An empty topic without an alias.
+        (&[0x30, 4, 0, 0, 0, 1], "packet_refused"),
+    ] {
+        let (ordinary, ahead) = both_readings(packet);
+        assert_eq!(ordinary.as_deref(), Some(code), "{packet:02x?}");
+        assert_eq!(ahead, ordinary, "{packet:02x?}");
     }
-    let scan = codes.pop().unwrap();
-    (codes.pop().unwrap(), scan)
 }
 
 /// The one release (PUBACK `LAST`) admits publication `OVER` in its place: a
@@ -1079,7 +1121,10 @@ fn both_readings(between: &[u8]) -> (Option<String>, Option<String>) {
 fn a_reused_identifier_after_the_release_it_left_agrees_in_both_readings() {
     let (ordinary, scan) = both_readings(&wire_publish(1, LAST, true));
     assert_eq!(ordinary.as_deref(), Some("receive_maximum"));
-    assert_eq!(scan, ordinary, "the closing scan departs from the window");
+    assert_eq!(
+        scan, ordinary,
+        "the judgement ahead departs from the window"
+    );
 }
 
 /// A publication repeating the identifier of the waiting one takes no slot
@@ -1088,7 +1133,10 @@ fn a_reused_identifier_after_the_release_it_left_agrees_in_both_readings() {
 #[test]
 fn a_repeated_identifier_agrees_in_both_readings() {
     let (ordinary, scan) = both_readings(&wire_publish(2, OVER, true));
-    assert_eq!(scan, ordinary, "the closing scan departs from the window");
+    assert_eq!(
+        scan, ordinary,
+        "the judgement ahead departs from the window"
+    );
 }
 
 /// A PUBLISH that does not decode (an empty topic) whose raw identifier is
@@ -1536,6 +1584,56 @@ fn the_topic_aliases_behind_a_waiting_publication_agree_in_both_readings() {
         assert_eq!(ordinary.as_deref(), Some(code), "{between:02x?}");
         assert_eq!(scan, ordinary, "{between:02x?}");
     }
+}
+
+/// An UNSUBSCRIBE whose acknowledgement is longer than what the client takes
+/// ends the connection, before the DISCONNECT behind it: the Will is published,
+/// whichever way the two are read.
+#[test]
+fn an_answer_too_long_for_the_client_agrees_in_both_readings() {
+    let mut body = vec![0, 9, 0];
+    for n in 0..64 {
+        body.extend_from_slice(&[0, 2, b'a' + n / 26, b'a' + n % 26]);
+    }
+    let length = body.len();
+    let mut unsubscribe = vec![0xa2, (length % 128) as u8 | 0x80, (length / 128) as u8];
+    unsubscribe.extend_from_slice(&body);
+    let (ordinary, scan) = both_readings_of(Setup::PendingTerminalSmall, &unsubscribe);
+    assert_eq!(ordinary.as_deref(), Some("outgoing_packet_limit"));
+    assert_eq!(
+        scan, ordinary,
+        "the judgement ahead departs from the reading"
+    );
+    // A PINGREQ behind them asks what they decide before it goes ahead.
+    let between = [&unsubscribe[..], DISCONNECT_5].concat();
+    for end in [End::OpenWithProgress, End::OpenProgressAtClose] {
+        with_runtime(128, |runtime, directory| {
+            let mut outcome = burst_after(
+                runtime,
+                directory,
+                Setup::PendingTerminalSmall,
+                &between,
+                &[0xc0, 0],
+                end,
+            );
+            assert_eq!(outcome.code.as_deref(), Some("outgoing_packet_limit"));
+            let will = outcome
+                .will
+                .or_else(|| frame_within(runtime, &mut outcome.watcher, PATIENCE));
+            assert!(will.is_some(), "the Will was not published");
+        });
+    }
+}
+
+/// The refusal of a packet that names its topic by an alias given behind the
+/// waiting publication is that of the packet, not of an alias unknown to a
+/// connection that has not read what came before.
+#[test]
+fn a_refusal_behind_an_alias_given_before_it_keeps_its_reason() {
+    let mut between = with_alias(b"a", 1, 1);
+    // Payload Format Indicator 1, a payload that is not UTF-8.
+    between.extend_from_slice(&[0x30, 9, 0, 0, 5, 1, 1, 0x23, 0, 1, 0xff]);
+    refused_with(&between, "packet_refused", codec::disconnect_reason(0x99));
 }
 
 /// The aliases given behind the waiting publication are those of the
