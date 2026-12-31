@@ -234,7 +234,7 @@ fn a_report_that_woke_nobody_is_found_before_the_wait(writers: Writers) {
         // Not `Wake::is_pending`: the writer's thread signals an answer after it
         // gave it, and the coordinator may have taken that answer before.
         let mut sets = runtime.wake.take_sets_for_test();
-        sets.retain(|set| !set.site.file().ends_with("writer.rs"));
+        sets.retain(|set| !set.site.file().ends_with("writer/turns.rs"));
         assert!(sets.is_empty(), "the report woke the coordinator: {sets:?}");
         let now = Instant::now();
         assert_eq!(
