@@ -501,7 +501,7 @@ fn reopen_actions(seen: &Rc<RefCell<Vec<String>>>) -> Actions {
             ["check-recovered", client] => {
                 let runtime = world.runtime.as_ref()?;
                 let session = runtime.sessions.get(client.as_bytes())?;
-                let revision = runtime.session_revisions.get(&session.id).copied();
+                let revision = session.revision;
                 let timer = runtime
                     .expiry_timers
                     .get(&session.id)
@@ -545,7 +545,7 @@ fn a_reopened_runtime_holds_the_recovered_revision_and_expiry_timer() {
         [format!(
             "r1-c: session {} revision {:?} timer {:?}",
             id.get(),
-            Some(row.revision),
+            row.revision,
             Some((detached, row.opened_by))
         )]
     );

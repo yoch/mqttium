@@ -3206,10 +3206,6 @@ pub(super) fn runtime_on_boot<'a>(
     if enable_inline_claims {
         owner.enable_inline_claims();
     }
-    let mut session_revisions = SegmentedMap::with_limit(sessions);
-    for s in boot.sessions.values() {
-        session_revisions.insert(s.id, s.revision);
-    }
     // The worker handle stays in outer run for cleanup even if recovery fails.
     let expiry_timers = boot
         .sessions
@@ -3316,7 +3312,6 @@ pub(super) fn runtime_on_boot<'a>(
         retiring: Retiring::default(),
         stopping: false,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
-        session_revisions,
         sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),

@@ -24,13 +24,13 @@ use mqttiumd_contract::effects::{
     RecoveredFact, SubmitBlock, SubmitResult,
 };
 use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
-#[cfg(test)]
-use mqttiumd_contract::ids::DeadlineToken;
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeliveryId, EffectId, EffectSeq,
     LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId,
-    Revision, RunEpoch, SessionId, StoreIncarnation,
+    RunEpoch, SessionId, StoreIncarnation,
 };
+#[cfg(test)]
+use mqttiumd_contract::ids::{DeadlineToken, Revision};
 use mqttiumd_contract::live::Line;
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -2362,7 +2362,6 @@ struct Runtime<'a> {
     stopping: bool,
     sessions: Sessions,
     session_ids: BTreeSet<SessionId>,
-    session_revisions: SegmentedMap<SessionId, Revision>,
     session_requests: SessionRequests,
     will_connects: BTreeMap<ConnectionGeneration, PendingWillConnect>,
     /// The generations sealed and not yet retired (`ClosingGeneration`):
@@ -8448,12 +8447,10 @@ impl Runtime<'_> {
                     },
                 ) {
                     self.session_ids.remove(&replaced.id);
-                    self.session_revisions.remove(&replaced.id);
                     self.rebound.push(replaced.id);
                 }
                 self.session_ids.insert(session);
                 self.rebound.push(session);
-                self.session_revisions.insert(session, revision);
                 let origin = self.origin();
                 if let Some(generation) = connection {
                     // The incumbent of the session from this commit on.
@@ -8742,7 +8739,6 @@ impl Runtime<'_> {
         );
         self.session_ids.remove(&retired);
         self.rebound.push(retired);
-        self.session_revisions.remove(&retired);
         self.pending_work.remove(&retired);
         self.read_line.leave(retired);
         self.owner

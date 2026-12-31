@@ -62,7 +62,6 @@ pub(super) fn hold_others(runtime: &mut Runtime<'_>, count: u64) {
             },
         );
         runtime.session_ids.insert(session);
-        runtime.session_revisions.insert(session, revision);
         runtime.arm_expiry(
             session,
             ExpiryTimer {

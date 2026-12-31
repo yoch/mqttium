@@ -432,8 +432,7 @@ fn r1_actions(live: &Live) -> Actions {
                 Some(Ok(format!("{ms}ms of real time passed")))
             }
             // The client's session is in the coordinator's live cache, with
-            // the revision the cache keeps for it and the operation that
-            // opened it.
+            // the operation that opened it.
             ["check-live", client] => {
                 let runtime = world.runtime.as_ref()?;
                 let Some(session) = runtime.sessions.get(client.as_bytes()) else {
@@ -442,9 +441,7 @@ fn r1_actions(live: &Live) -> Actions {
                 let Some(opened_by) = session.opened_by else {
                     return Some(Err(format!("the live session of {client} has no opener")));
                 };
-                if runtime.session_revisions.get(&session.id) != Some(&session.revision)
-                    || !runtime.session_ids.contains(&session.id)
-                {
+                if !runtime.session_ids.contains(&session.id) {
                     return Some(Err(format!("the cache of {client}'s session is torn")));
                 }
                 *live.borrow_mut() = Some((session.id, session.revision, opened_by));
