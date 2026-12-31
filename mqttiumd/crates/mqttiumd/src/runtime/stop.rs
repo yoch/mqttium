@@ -13,13 +13,10 @@
 //! answer, so a store that refuses everything would hold the stop for
 //! ever. The steps of a stop are finite, so it always ends.
 
-use crate::events::Events;
+use super::*;
 use crate::service_manager::ServiceManager;
 use crate::wake::StopWaiter;
-use crate::writer::StoreHandle;
 use mqttiumd_store_api::progress::Progress;
-use serde_json::json;
-use std::time::{Duration, Instant};
 
 /// The time between two `shutdown_progress` records.
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
@@ -289,6 +286,239 @@ impl<const N: usize> Fewest<N> {
         }
         self.steps += u64::from(fewer);
         self.steps
+    }
+}
+
+impl Runtime<'_> {
+    /// Orderly process shutdown closes the transports first, then commits
+    /// the ends the next start could not find by itself and the commands
+    /// already accepted, for as long as it advances (`StopWait`). An
+    /// unresolved command remains uncertain; startup has its durable policy.
+    pub(super) fn shutdown_sessions(&mut self, wait: &mut StopWait) -> Result<(), Failure> {
+        let closed = self.close_sessions(wait);
+        // Whatever ended the phase, ends may be left uncommitted.
+        if closed.is_err() {
+            wait.given_up();
+        }
+        closed
+    }
+
+    pub(super) fn close_sessions(&mut self, wait: &mut StopWait) -> Result<(), Failure> {
+        if self.owner.is_recovering() {
+            return Ok(());
+        }
+        wait.enter(StopPhase::Clients);
+        let mut fewest = Fewest::new();
+        self.stopping = true;
+        self.anchor.forget_deferral();
+        self.leave_waiting_ends();
+        // The next start publishes the Wills, armed and pending: a page
+        // already asked for is the last one read.
+        self.owner.set_will_gated(true);
+        let mut generations: Vec<_> = self.peers.keys().copied().collect();
+        generations.sort_unstable();
+        // Before the first close, which may drain the inputs: every
+        // CONNECT taken and unanswered, past its budget or not, is latched
+        // terminal: by a decoded packet of its prefix when one decides the
+        // close (record 0076: a DISCONNECT's expiry and Will decision kept),
+        // otherwise with the stop's own facts, closed `shutdown`. The stop
+        // offers nothing: no busy answer, no CONNACK from a drain nested in
+        // a close; the budget's cutoff belongs to serving turns. A
+        // committed open is reconciled as at any close (record 0071).
+        for &generation in &generations {
+            if self
+                .peers
+                .get(&generation)
+                .is_some_and(|peer| peer.connect_taken() && !peer.served())
+                && !self.peer_terminal(generation)
+            {
+                match self.decoded_prefix_decision(generation) {
+                    Some((_, decision)) => self.latch_prefix_decision(generation, decision)?,
+                    None => self
+                        .latch_close_facts(generation, "shutdown", None)
+                        .map(drop)?,
+                }
+            }
+        }
+        for generation in generations {
+            self.close_decided(generation, "shutdown")?;
+        }
+        // Completion also needs the answer of a control-lane barrier sent
+        // while everything else was complete and that stayed so: the writer
+        // answers the lane in order, so every lifecycle answer to a request
+        // queued before it (a resolution still executing included) has then
+        // reached the owner, which absorbed it or stopped on it. Its target
+        // count of barrier answers, and whether it is still valid.
+        let mut barrier: Option<(u64, bool)> = None;
+        let mut barriers_sent = self.control_barriers_answered;
+        let mut peers_reported = false;
+        loop {
+            self.writer_results()?;
+            self.connections()?;
+            self.due_deadlines()?;
+            self.drain_inputs()?;
+            self.dispatch()?;
+            // A peer still in the table has not finished its close: its
+            // session end (a DISCONNECT's expiry override included) is
+            // queued only when it does. Completion waits for it.
+            let left = self.left_at_stop();
+            let settled = left.work == 0;
+            if settled && !self.peers.is_empty() && !peers_reported {
+                peers_reported = true;
+                self.events
+                    .emit(
+                        "shutdown_peers_retiring",
+                        json!({"details": {"peers": self.peers.len()}}),
+                    )
+                    .map_err(event_failure)?;
+            }
+            let complete = settled && left.peers == 0;
+            let answered =
+                barrier.is_some_and(|(target, _)| self.control_barriers_answered >= target);
+            let mut barrier_holds = false;
+            if !complete {
+                match &mut barrier {
+                    Some(_) if answered => barrier = None,
+                    Some((_, valid)) => *valid = false,
+                    None => {}
+                }
+            } else {
+                match barrier {
+                    Some((_, true)) if answered => barrier_holds = true,
+                    Some(_) if answered => barrier = None,
+                    Some(_) => {}
+                    None if self.anchor_the_stop()? => {}
+                    None => match self.writer.try_send_control(ControlRequest::Barrier) {
+                        Ok(()) => {
+                            barriers_sent += 1;
+                            barrier = Some((barriers_sent, true));
+                            self.events
+                                .emit(
+                                    "shutdown_control_barrier",
+                                    json!({"details": {"barrier": barriers_sent}}),
+                                )
+                                .map_err(event_failure)?;
+                        }
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => {
+                            return Err(Failure::plain("writer_control_disconnected"));
+                        }
+                    },
+                }
+            }
+            if complete && barrier_holds {
+                // Every answer to a request before the barrier was read and
+                // its input disposed of: every reply permit is back.
+                #[cfg(test)]
+                assert!(
+                    self.reply_permits_all_free(),
+                    "reply permits held at a completed shutdown"
+                );
+                self.events
+                    .emit(
+                        "session_shutdown_completed",
+                        json!({
+                            "details": {
+                                "persistent_sessions": self
+                                    .sessions
+                                    .values()
+                                    .filter(|held| held.expiry != SessionExpiry::OnDisconnect)
+                                    .count(),
+                                "owner_bindings": self.owner.session_status().bindings,
+                            },
+                        }),
+                    )
+                    .map_err(event_failure)?;
+                return Ok(());
+            }
+            if !wait.goes_on(fewest.steps(left.steps()), left.peers + left.work) {
+                // The store of this thread answers when it is asked.
+                if !self.writer.is_direct()
+                    && (barrier.is_some()
+                        || !self.inflight.is_empty()
+                        || !self.lifecycle_inflight.is_empty()
+                        || !self.stored_reads.in_flight.is_empty()
+                        || self.will_reads.is_some()
+                        || self.anchor.asked())
+                {
+                    wait.store_is_silent();
+                }
+                let status = self.owner.session_status();
+                let mut fields = json!({
+                    "details": {
+                        "code": "pending_or_unknown",
+                        "phase": "Shutdown",
+                        "lifecycle_pending": status.lifecycle_pending,
+                        "retired_flights": status.retired_flights,
+                        "in_flight": self.inflight.len()+self.lifecycle_inflight.len(),
+                        "closing_inputs": self.closing_inputs.len() + self.lifecycle.closes_waiting(),
+                        "control_barrier_pending": barrier.is_some(),
+                        "peers": self.peers.len(),
+                    },
+                });
+                if let Some((pending, _)) = self.owner.lifecycle_dispatch() {
+                    fields["operation"] = operation(pending);
+                }
+                self.events
+                    .emit("shutdown_incomplete", fields)
+                    .map_err(event_failure)?;
+                return Err(Failure::plain("shutdown_incomplete"));
+            }
+            // The single-owner mode drives partial writes, terminal
+            // receipts and closes meanwhile.
+            crate::net::pause(Duration::from_millis(1));
+        }
+    }
+
+    /// The clients' phase of a stop that waits `bound` for a step.
+    #[cfg(test)]
+    pub(crate) fn shutdown_within(&mut self, bound: Duration) -> Result<(), Failure> {
+        self.shutdown_sessions(&mut self.stop_wait(bound))
+    }
+
+    /// A stop that waits `bound` for a step, those of the writer included.
+    #[cfg(test)]
+    pub(crate) fn stop_wait(&self, bound: Duration) -> StopWait {
+        let mut stop = StopWait::for_test(&self.events, bound);
+        stop.follow(&self.writer);
+        stop
+    }
+
+    /// What the stop waits for from the clients: it is done once nothing is
+    /// left.
+    pub(super) fn left_at_stop(&self) -> LeftAtStop {
+        let status = self.owner.session_status();
+        // The Wills that wait to be read again are the next start's.
+        let retry = self.owner.will_retry();
+        let timers = self
+            .timers
+            .iter()
+            .filter(|(token, _)| Some(*token) != retry);
+        let work = self.sessions.unsettled()
+            + usize::from(status.lifecycle_pending)
+            + status.retired_flights
+            + self.owner.releases_requested()
+            + self.owner.outbox().len()
+            + self.inputs.total()
+            + self.pending_work.len()
+            + self.ack_inputs.len()
+            + self.deferred_packets()
+            + self.closing_inputs.len()
+            + self.terminal_inputs.len()
+            + self.control_inputs.len()
+            + self.lifecycle.len()
+            + self.lifecycle_inflight.len()
+            + self.session_requests.len()
+            + self.inflight.len()
+            + self.stored_reads.in_flight.len()
+            + usize::from(self.will_reads.is_some())
+            + usize::from(self.anchor.asked())
+            + self.frames.len()
+            + timers.count();
+        LeftAtStop {
+            peers: self.peers.len(),
+            work,
+        }
     }
 }
 
