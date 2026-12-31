@@ -756,7 +756,6 @@ fn a_packet_refused_for_result_slots_while_the_registration_is_outstanding_asks_
             let trace = runtime.selection_trace.take().unwrap_or_default();
             runtime.force_packet_capacity = None;
             runtime.deferred_inputs.clear();
-            runtime.deferred_by_conn.clear();
             let refused = trace
                 .iter()
                 .any(|line| line.starts_with("select Packet") && line.contains("ResultSlots"));

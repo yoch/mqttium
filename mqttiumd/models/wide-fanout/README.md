@@ -121,7 +121,7 @@ without a pause; in memory with eight, whose packets are read in the time they h
 
 | Model action | Code | Replay |
 | - | - | - |
-| `WideComes`, `SmallComes` | `Owner::room_for_receivers`, whose turn is set by `Owner::set_wide_place`; `Runtime::offer_wide_place` says when nobody waits; `Runtime::step_aside` for one without a place, `Runtime::wait_aside` for those behind it | `the_others_wait_for_one_wide_message`, `a_new_wide_message_does_not_pass_the_line`, `a_client_that_leaves_waits_for_its_own_wide_messages` |
+| `WideComes`, `SmallComes` | `Owner::room_for_receivers`, whose turn is set by `Owner::set_wide_place`; `Runtime::offer_wide_place` says when nobody waits; `Runtime::step_aside` for one without a place, `Line::push_back` for those behind it | `the_others_wait_for_one_wide_message`, `a_new_wide_message_does_not_pass_the_line`, `a_client_that_leaves_waits_for_its_own_wide_messages` |
 | `ConnComes` | A CONNECT, whose first step is the read of its client's Will | `a_connect_is_counted_from_its_first_step` |
 | `HeadIsTried` | `Runtime::line_packet_taken`, `Runtime::line_packet_went` | `a_wide_message_goes_behind_what_waits_in_the_line`, `a_turn_that_takes_no_place_goes_on_to_the_next` |
 | `HeadIsRefused` | `Runtime::defer`, which leaves the turn as it is | `a_wide_message_keeps_its_turn_while_the_subscriptions_change` |

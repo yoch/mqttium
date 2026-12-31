@@ -38,17 +38,10 @@
 use super::{Input, Runtime, deferral_connection};
 use mqttiumd_contract::ids::ConnectionGeneration;
 use mqttiumd_core::owner::{WidePlace, WideSender};
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct WideLine {
-    /// The packets that wait, by connection, the first of each a message that
-    /// found no place or one that came after such a message; none for the Wills,
-    /// which wait elsewhere. Whoever was served goes behind the others.
-    aside: VecDeque<(WideSender, VecDeque<Input>)>,
-    /// How many they are.
-    packets: usize,
     /// The connection whose packets came back to the common line last: the
     /// place is kept for it until one of them went or found no place. Or the
     /// Wills, until the core says that their turn is over (`Runtime::wide_turn`).
@@ -68,38 +61,18 @@ pub(super) struct WideLine {
     taken: (Option<ConnectionGeneration>, u64),
 }
 
-impl WideLine {
-    pub(super) fn len(&self) -> usize {
-        self.packets
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.aside.is_empty()
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = &Input> {
-        self.aside.iter().flat_map(|(_, packets)| packets)
-    }
-
-    fn of(&mut self, connection: ConnectionGeneration) -> Option<&mut VecDeque<Input>> {
-        let mut aside = self.aside.iter_mut();
-        let sender = WideSender::Client(connection);
-        aside.find_map(|(one, packets)| (*one == sender).then_some(packets))
-    }
-}
-
 impl Runtime<'_> {
     /// The packets of connections that wait, wherever they do.
     #[inline]
     pub(super) fn deferred_packets(&self) -> usize {
-        self.places_of_deferred() + self.publishers.len()
+        self.places_of_deferred() + self.deferred_inputs.publisher_packets()
     }
 
     /// Those that take a place of the ordinary lane. One that waits for memory
     /// takes none: it would stop clients that wait for nothing.
     #[inline]
     pub(super) fn places_of_deferred(&self) -> usize {
-        self.deferred_inputs.len() + self.wide.len()
+        self.deferred_inputs.len() + self.deferred_inputs.wide_packets()
     }
 
     /// Puts `refused`, a message that found no place, aside with all that its
@@ -107,70 +80,8 @@ impl Runtime<'_> {
     /// message before it is the one in flight, and each try of another that is
     /// as wide selects its receivers for nothing.
     pub(super) fn step_aside(&mut self, connection: ConnectionGeneration, refused: Option<Input>) {
-        let mut packets = self.take_from_line(connection, refused);
-        self.wide.packets += packets.len();
-        if let Some(before) = self.wide.of(connection) {
-            before.append(&mut packets);
-        } else if !packets.is_empty() {
-            let sender = WideSender::Client(connection);
-            self.wide.aside.push_back((sender, packets));
-        }
+        self.others_went &= !self.deferred_inputs.step_aside(connection, refused);
         self.offer_wide_place(None);
-    }
-
-    /// Takes all that `connection` has in the common line out of it, to wait
-    /// elsewhere behind `refused`.
-    pub(super) fn take_from_line(
-        &mut self,
-        connection: ConnectionGeneration,
-        refused: Option<Input>,
-    ) -> VecDeque<Input> {
-        let in_line = self.deferred_by_conn.contains_key(&connection);
-        let mut packets = VecDeque::new();
-        if let Some(refused) = refused {
-            self.note_deferred_push(&refused);
-            packets.push_back(refused);
-        }
-        let of = |input: &Input| deferral_connection(input) == Some(connection);
-        if in_line {
-            let (taken, head) = self.deferred_inputs.take(of);
-            packets.extend(taken);
-            self.others_went &= !head;
-        }
-        packets
-    }
-
-    /// Puts `input`, a packet that waits, behind those of its connection that
-    /// wait elsewhere than in the common line. Gives it back if there are none.
-    pub(super) fn wait_aside(&mut self, input: Input) -> Option<Input> {
-        let Some(connection) = deferral_connection(&input) else {
-            return Some(input);
-        };
-        if let Some(before) = self.publishers.of.get_mut(&connection) {
-            before.push_back(input);
-            self.publishers.packets += 1;
-        } else if let Some(before) = self.wide.of(connection) {
-            before.push_back(input);
-            self.wide.packets += 1;
-        } else {
-            return Some(input);
-        }
-        None
-    }
-
-    /// Puts what `connection` has elsewhere back behind the common line.
-    pub(super) fn back_to_line(&mut self, connection: ConnectionGeneration) {
-        if let Some(packets) = self.publishers.take(connection) {
-            self.deferred_inputs.extend(packets);
-            return;
-        }
-        let mut aside = self.wide.aside.iter();
-        let Some(at) = aside.position(|(one, _)| *one == WideSender::Client(connection)) else {
-            return;
-        };
-        let (_, packets) = self.wide.aside.remove(at).expect("found");
-        self.wide.packets -= packets.len();
-        self.deferred_inputs.extend(packets);
     }
 
     /// A packet of `connection` is taken from the common line for its step. If
@@ -229,7 +140,7 @@ impl Runtime<'_> {
     /// has gone.
     #[inline]
     fn wide_line_is_quiet(&self) -> bool {
-        self.wide.is_empty()
+        !self.deferred_inputs.holds_wide()
             && !self.owner.wide_will_waits()
             && self.wide.opens == 0
             && self.wide.turn.is_none()
@@ -240,7 +151,7 @@ impl Runtime<'_> {
     /// `opens` CONNECTs go to the store.
     pub(super) fn opens_went(&mut self, opens: usize) {
         self.wide.opens = self.wide.opens.saturating_sub(opens);
-        if !self.wide.is_empty() {
+        if self.deferred_inputs.holds_wide() {
             // What waits aside is nearer to its turn.
             self.progress_at.line = crate::mono::now();
         }
@@ -264,11 +175,8 @@ impl Runtime<'_> {
     #[inline(never)]
     fn wide_line_turn(&mut self, now: Instant) {
         self.wide.turn = self.wide_turn();
-        if self.owner.wide_will_waits()
-            && !(self.wide.aside.iter()).any(|(one, _)| *one == WideSender::Wills)
-        {
-            let none = VecDeque::new();
-            self.wide.aside.push_back((WideSender::Wills, none));
+        if self.owner.wide_will_waits() {
+            self.deferred_inputs.wills_wait();
         }
         if self.owner.wide_commands_full() {
             // The next one waits for its answer.
@@ -285,17 +193,16 @@ impl Runtime<'_> {
             }
             if self.wide.opens == 0
                 && self.wide.turn.is_none()
-                && let Some((next, _)) = self.wide.aside.front()
+                && let Some(next) = self.deferred_inputs.first_wide()
             {
-                let next = *next;
                 self.wide.turn = Some(next);
                 match next {
                     WideSender::Client(connection) => {
-                        self.back_to_line(connection);
+                        self.deferred_inputs.back_to_line(connection);
                         self.retry_deferred();
                     }
                     WideSender::Wills => {
-                        self.wide.aside.pop_front();
+                        self.deferred_inputs.wills_go();
                         self.owner.set_wide_place(WidePlace::Only(next));
                     }
                 }
@@ -349,20 +256,7 @@ impl Runtime<'_> {
     #[cfg(test)]
     fn check_wide_line(&self) {
         let of = |connection, input: &Input| deferral_connection(input) == Some(connection);
-        assert_eq!(self.wide.packets, self.wide.iter().count());
-        assert_eq!(self.publishers.len(), self.publishers.iter().count());
-        for (sender, packets) in &self.wide.aside {
-            let WideSender::Client(connection) = sender else {
-                assert!(packets.is_empty(), "the Wills have packets aside");
-                continue;
-            };
-            assert!(packets.iter().all(|input| of(*connection, input)));
-            assert!(!packets.is_empty(), "nothing of {connection:?} waits aside");
-            assert!(
-                self.peers.contains_key(connection),
-                "{connection:?} is gone and has packets aside"
-            );
-        }
+        (self.deferred_inputs).check(|connection| self.peers.contains_key(&connection));
         if let Some(WideSender::Client(turn)) = self.wide.turn {
             assert!(
                 self.deferred_inputs.iter().any(|input| of(turn, input)),

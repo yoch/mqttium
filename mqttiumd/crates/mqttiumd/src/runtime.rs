@@ -2345,9 +2345,6 @@ struct Runtime<'a> {
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     /// The inputs that the core could not take yet.
     deferred_inputs: line::Line,
-    /// How many packets each connection has there, in `wide` and in
-    /// `publishers`.
-    deferred_by_conn: SegmentedMap<ConnectionGeneration, usize>,
     /// The places of the ordinary lane a business packet leaves free
     /// (`business_waits`): the profile's control reserve, or every place
     /// while a policy reload has not swapped, so that no business packet
@@ -2355,12 +2352,9 @@ struct Runtime<'a> {
     business_reserve: usize,
     /// A packet waits in `deferred_inputs` for room in the effect box.
     effects_awaited: bool,
-    /// The messages that wait for the wide command in flight, and the later
-    /// packets of their connections.
+    /// Whose turn it is among the messages that wait for the wide command in
+    /// flight.
     wide: wide_line::WideLine,
-    /// The packets that wait for the memory of the messages of sessions that end
-    /// with their connection.
-    publishers: publishers::WaitingPublishers,
     /// The operations that wait for the subscription changes went before the
     /// one at the head of `deferred_inputs`: that one goes next
     /// (`head_lets_others_go`).
@@ -5194,10 +5188,7 @@ impl Runtime<'_> {
             self.lifecycle.all().map(|w| &w.input).collect::<Vec<_>>(),
             self.message_expiry_input,
             *self.deferred_inputs,
-            self.wide
-                .iter()
-                .chain(self.publishers.iter())
-                .collect::<Vec<_>>(),
+            self.deferred_inputs.aside().collect::<Vec<_>>(),
             self.deferred_inputs.retries(),
             self.owner.releases_requested(),
             self.pending_work,
@@ -5744,9 +5735,8 @@ impl Runtime<'_> {
     /// behind one of them.
     fn business_waits(&self, generation: ConnectionGeneration) -> bool {
         self.ordinary_room() < self.business_reserve
-            || (!self.deferred_by_conn.is_empty()
-                && self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
-                    >= usize::from(self.limits.settings.window()))
+            || self.deferred_inputs.packets_of(generation)
+                >= usize::from(self.limits.settings.window())
     }
 
     /// Whether a packet of this connection that its broker answers with a
@@ -5781,9 +5771,7 @@ impl Runtime<'_> {
             let of = |input: &Input| input_connection(input) == Some(generation);
             return self.inputs.all().any(of)
                 || self.ack_inputs.iter().any(of)
-                || self.deferred_inputs.iter().any(of)
-                || self.wide.iter().any(of)
-                || self.publishers.iter().any(of)
+                || self.deferred_inputs.all().any(of)
                 || self.owner.outbox().pending().any(|pending| {
                     matches!(
                         pending.effect(),
@@ -5839,19 +5827,8 @@ impl Runtime<'_> {
             && self.answer_waits(generation, answers, room)
     }
 
-    fn note_deferred_push(&mut self, input: &Input) {
-        if let Some(conn) = deferral_connection(input) {
-            *self.deferred_by_conn.get_or_insert_default(conn) += 1;
-        }
-    }
-
-    fn note_deferred_pop_of(&mut self, conn: ConnectionGeneration) {
-        if let Some(count) = self.deferred_by_conn.get_mut(&conn) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.deferred_by_conn.remove(&conn);
-            }
-        }
+    /// A packet of `conn` left the line: the end that waits for it is looked at.
+    fn packet_left_line(&mut self, conn: ConnectionGeneration) {
         if self
             .peers
             .get(&conn)
@@ -5877,10 +5854,7 @@ impl Runtime<'_> {
         else {
             return true;
         };
-        let mut waiting = (self.deferred_inputs.iter())
-            .chain(self.wide.iter())
-            .chain(self.publishers.iter());
-        waiting.any(|deferred| {
+        self.deferred_inputs.all().any(|deferred| {
             matches!(deferred, Input::Packet {
                 connection: waiting,
                 packet: InboundPacket::Publish { packet_id: Some(id), .. },
@@ -5891,9 +5865,7 @@ impl Runtime<'_> {
 
     /// Behind those of its connection, in the line or aside.
     fn push_deferred_back(&mut self, input: Input) {
-        self.note_deferred_push(&input);
-        if let Some(input) = self.wait_aside(input) {
-            self.deferred_inputs.push_back(input);
+        if self.deferred_inputs.push_back(input) {
             self.offer_wide_place(None);
         }
     }
@@ -5901,7 +5873,6 @@ impl Runtime<'_> {
     /// Back to the head, behind the page of a Will that waits there. The
     /// deadlines of the retained messages kept go in their order.
     fn push_deferred_front(&mut self, input: Input) {
-        self.note_deferred_push(&input);
         let page = usize::from(self.deferred_inputs.holds_will_page());
         let earlier = if let Input::Deadline { token, .. } = &input {
             (self.deferred_inputs.iter().skip(page))
@@ -5918,7 +5889,7 @@ impl Runtime<'_> {
     fn pop_deferred_front(&mut self) -> Option<Input> {
         let head = self.deferred_inputs.pop_front()?;
         if let Some(conn) = deferral_connection(&head) {
-            self.note_deferred_pop_of(conn);
+            self.packet_left_line(conn);
         }
         Some(head)
     }
@@ -6393,15 +6364,11 @@ impl Runtime<'_> {
         closing: &mut ClosingGeneration,
         not_taken: &mut [u32; 3],
     ) {
-        self.back_to_line(generation);
-        if !self.deferred_inputs.is_empty() {
+        let (sealed, head) = self.deferred_inputs.seal(generation);
+        if !sealed.is_empty() {
+            self.packet_left_line(generation);
             let mut releases = Vec::new();
-            let (sealed, head) =
-                (self.deferred_inputs).take(|input| input_connection(input) == Some(generation));
             for input in sealed {
-                if deferral_connection(&input).is_some() {
-                    self.note_deferred_pop_of(generation);
-                }
                 match &input {
                     Input::Packet {
                         packet: InboundPacket::Publish { packet_id, qos, .. },
@@ -7288,7 +7255,7 @@ impl Runtime<'_> {
     #[cold]
     #[inline(never)]
     fn end_waits(&mut self, generation: ConnectionGeneration, input: Option<CloseFacts>) -> bool {
-        let in_line = self.deferred_by_conn.contains_key(&generation);
+        let in_line = self.deferred_inputs.holds_packets_of(generation);
         let in_core = in_line
             || self.inputs.all().any(|input| {
                 matches!(input, Input::Packet { connection, .. } if *connection == generation)
@@ -7364,7 +7331,7 @@ impl Runtime<'_> {
         if (self.peers.get(&generation)).is_some_and(|peer| peer.io.input_ended()) {
             self.no_longer_reads(generation);
         }
-        let in_line = self.deferred_by_conn.contains_key(&generation);
+        let in_line = self.deferred_inputs.holds_packets_of(generation);
         let progress = self.progress_at;
         let span = self.limits.settings.bounds.credit;
         let Some(peer) = self.peers.get_mut(&generation) else {
@@ -7456,7 +7423,7 @@ impl Runtime<'_> {
     }
 
     /// Whether a visit of `generation`, whose end waits, does nothing until a
-    /// packet of it leaves the line (`note_deferred_pop_of`) or its limit is
+    /// packet of it leaves the line (`packet_left_line`) or its limit is
     /// reached: nothing else of it is left to read, or what is next waits for
     /// the same (`business_waits`).
     fn rests_in_line(&self, generation: ConnectionGeneration) -> bool {
@@ -7472,10 +7439,7 @@ impl Runtime<'_> {
         match cold.behind.front().or(cold.held_packet.as_ref()) {
             Some(&(first, ..)) => {
                 business_header(first)
-                    && self
-                        .deferred_by_conn
-                        .get(&generation)
-                        .is_some_and(|&packets| packets >= usize::from(peer.window))
+                    && self.deferred_inputs.packets_of(generation) >= usize::from(peer.window)
             }
             None => !peer.io.has_pending_incoming(),
         }
@@ -8730,9 +8694,8 @@ impl Runtime<'_> {
                     continue;
                 };
                 if !from_retry
-                    && !self.deferred_by_conn.is_empty()
                     && let Some(connection) = deferral_connection(input)
-                    && self.deferred_by_conn.contains_key(&connection)
+                    && self.deferred_inputs.holds_packets_of(connection)
                     && self.waits_behind_deferred(connection, input)
                 {
                     let input = input_slot.take().expect("taken above");
@@ -8939,7 +8902,7 @@ impl Runtime<'_> {
                             terminal_effects: &mut self.terminal_effects,
                             will_page_waits: self.deferred_inputs.holds_will_page(),
                             ordinary_reserved: self.deferred_inputs.len()
-                                + self.wide.len()
+                                + self.deferred_inputs.wide_packets()
                                 + self.will_connects.len()
                                 + self.ack_inputs.len(),
                             frames: &mut self.frames,
@@ -10697,7 +10660,7 @@ impl Runtime<'_> {
             terminal_effects: &mut self.terminal_effects,
             will_page_waits: self.deferred_inputs.holds_will_page(),
             ordinary_reserved: self.deferred_inputs.len()
-                + self.wide.len()
+                + self.deferred_inputs.wide_packets()
                 + self.will_connects.len()
                 + self.ack_inputs.len(),
             frames: &mut self.frames,

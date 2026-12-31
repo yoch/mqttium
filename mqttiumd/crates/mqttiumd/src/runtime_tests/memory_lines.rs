@@ -77,7 +77,7 @@ impl Bench<'_, '_> {
 
     /// How many packets wait for the memory of the messages.
     fn waiting(&self) -> usize {
-        self.runtime.publishers.len()
+        self.runtime.deferred_inputs.publisher_packets()
     }
 
     fn until(&mut self, condition: impl Fn(&Self) -> bool) {

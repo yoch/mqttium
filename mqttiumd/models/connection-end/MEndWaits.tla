@@ -3,7 +3,7 @@
 (* MEndWaits: an end of a connection waits for what its client sent before *)
 (* it, as written in crates/mqttiumd/src/runtime.rs (`take_input_end`,     *)
 (* `end_waits`, `input_end_turn`, `finish_close`, `EndWait::limit`,        *)
-(* `note_deferred_pop_of`, `seal_inputs`).                                 *)
+(* `packet_left_line`, `seal_inputs`).                                     *)
 (*                                                                         *)
 (*   - The packets that the core puts aside form one line for all the      *)
 (*     connections (`Runtime::deferred_inputs`), served from its head. One *)
@@ -126,7 +126,7 @@ Give(c) ==
     /\ UNCHANGED <<state, over, lost>> /\ Ask(c)
 
 \* The head of the line is taken. Its connection is visited after that
-\* (`note_deferred_pop_of`).
+\* (`packet_left_line`).
 Take ==
     /\ line # <<>> /\ Head(line)[2] = "go"
     /\ line' = Tail(line)

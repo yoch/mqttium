@@ -568,11 +568,9 @@ fn run_runtime_at(
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: Default::default(),
-        deferred_by_conn: SegmentedMap::default(),
         business_reserve: Limits::BOUNDED.control_reserve(),
         effects_awaited: false,
         wide: Default::default(),
-        publishers: Default::default(),
         others_went: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
@@ -11680,11 +11678,9 @@ fn direct_runtime<'a>(
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: Default::default(),
-        deferred_by_conn: SegmentedMap::default(),
         business_reserve: limits.control_reserve(),
         effects_awaited: false,
         wide: Default::default(),
-        publishers: Default::default(),
         others_went: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),

@@ -3341,12 +3341,10 @@ pub(super) fn runtime_on_boot<'a>(
             (epoch, LogicalOwnerId::new(0)),
             capacities.delivery_rows(),
         ),
-        deferred_inputs: Default::default(),
-        deferred_by_conn: SegmentedMap::with_limit(sessions),
+        deferred_inputs: line::Line::with_limit(sessions),
         business_reserve: limits.control_reserve(),
         effects_awaited: false,
         wide: Default::default(),
-        publishers: Default::default(),
         others_went: false,
         progress_at: peer_deadlines::Progress {
             credit: crate::mono::now(),

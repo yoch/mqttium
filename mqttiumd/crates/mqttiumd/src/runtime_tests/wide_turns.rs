@@ -205,9 +205,7 @@ impl World<'_, '_> {
             } if *connection == from && packet.get() == u16::from(id))
         };
         let session = runtime.peers.get(&from).unwrap().session.unwrap();
-        let mut lanes = (runtime.inputs.all())
-            .chain(runtime.deferred_inputs.iter())
-            .chain(runtime.wide.iter());
+        let mut lanes = (runtime.inputs.all()).chain(runtime.deferred_inputs.all());
         !lanes.any(waits)
             && (runtime.owner)
                 .exchange(session, InboundPacketId::new(u16::from(id)).unwrap())
@@ -276,7 +274,7 @@ fn the_others_wait_for_one_wide_message() {
         }
         world.serve();
         assert!(world.runtime.owner.wide_commands_full());
-        assert_eq!(world.runtime.wide.len(), 7, "aside");
+        assert_eq!(world.runtime.deferred_inputs.wide_packets(), 7, "aside");
         assert_eq!(world.in_line(), 0);
         // They come while the store commits the first one: the end of a session
         // first, so that it has a place among them.
@@ -301,13 +299,17 @@ fn the_others_wait_for_one_wide_message() {
             left > MAX_CONCURRENT_SESSION_OPENS,
             "more than a group is left: {left}"
         );
-        assert_eq!(runtime.wide.len(), 7, "aside until the others went");
+        assert_eq!(
+            runtime.deferred_inputs.wide_packets(),
+            7,
+            "aside until the others went"
+        );
         world.publishes(small, FEW, 1);
         subscribe(world.runtime, reader, FEW, 1);
         world.serve();
         assert_eq!(world.in_line(), 2, "they wait for it");
         let subscribed = |world: &World<'_, '_>| {
-            !world.runtime.deferred_by_conn.contains_key(&reader)
+            !world.runtime.deferred_inputs.holds_packets_of(reader)
                 && world.runtime.owner.changes_in_flight() == ChangesInFlight::None
         };
         let mut done: Vec<Done<'_>> = vec![
@@ -364,7 +366,10 @@ fn a_wide_message_goes_behind_what_waits_in_the_line() {
             }
             world.publishes(small, FEW, id);
             world.serve();
-            assert_eq!(world.runtime.wide.len(), usize::from(aside));
+            assert_eq!(
+                world.runtime.deferred_inputs.wide_packets(),
+                usize::from(aside)
+            );
             assert_eq!(world.in_line(), 2 - usize::from(aside));
             let before = world.stored_before(&[
                 &|world| world.stored(small, id),
@@ -394,7 +399,11 @@ fn a_new_wide_message_does_not_pass_a_connect_that_waits() {
         world.turns_until("the first is stored", |world| world.stored == 1);
         world.publishes(publisher, WIDE, 2);
         world.serve();
-        assert_eq!(world.runtime.wide.len(), 1, "it takes no place");
+        assert_eq!(
+            world.runtime.deferred_inputs.wide_packets(),
+            1,
+            "it takes no place"
+        );
         world.runtime.hold_lifecycle_plan = false;
         let before = world.stored_before(&[&|world| connected(world, arriving), &|world| {
             world.stored(publisher, 2)
@@ -443,7 +452,11 @@ fn a_connect_is_counted_from_its_first_step() {
             world.stored == 1 && world.runtime.held_barrier.is_some()
         });
         assert!(world.runtime.will_connects.contains_key(&arriving));
-        assert_eq!(world.runtime.wide.len(), 1, "the second waits for it");
+        assert_eq!(
+            world.runtime.deferred_inputs.wide_packets(),
+            1,
+            "the second waits for it"
+        );
         let answer = world.runtime.held_barrier.take().expect("held");
         world.runtime.apply_control_response(answer).unwrap();
         let before = world.stored_before(&[&|world| connected(world, arriving)]);
@@ -484,7 +497,7 @@ fn a_wide_message_goes_though_no_pass_is_empty() {
         world.publishes(publisher, WIDE, 2);
         world.serve();
         assert!(world.runtime.owner.wide_commands_full());
-        assert_eq!(world.runtime.wide.len(), 1, "aside");
+        assert_eq!(world.runtime.deferred_inputs.wide_packets(), 1, "aside");
         let gone = world.runtime.owner.wide_commands();
         world.gate.free();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -565,7 +578,7 @@ fn a_turn_that_takes_no_place_goes_on_to_the_next() {
         world.publishes(first, WIDE, 2);
         world.publishes(third, WIDE, 1);
         world.serve();
-        assert_eq!(world.runtime.wide.len(), 3);
+        assert_eq!(world.runtime.deferred_inputs.wide_packets(), 3);
         world.runtime.close(second, "test_close").unwrap();
         world.stored_before(&[&|world| world.stored(first, 2), &|world| {
             world.stored(third, 1)
@@ -584,7 +597,7 @@ fn a_turn_that_takes_no_place_goes_on_to_the_next() {
             .packet(receiver, 0xa2, vec![0, 2, 0, 0, 1, WIDE])
             .unwrap();
         world.serve();
-        assert_eq!(world.runtime.wide.len(), 2);
+        assert_eq!(world.runtime.deferred_inputs.wide_packets(), 2);
         world.stored_before(&[&|world| world.stored(first, 4), &|world| {
             world.stored(third, 2)
         }]);

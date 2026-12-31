@@ -117,7 +117,7 @@ fn reads_all(runtime: &mut Runtime<'_>) -> TcpStream {
 /// `generation` and none is owed, without a visit of any connection.
 fn leaves_the_line(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
     let deadline = Instant::now() + PATIENCE;
-    while runtime.deferred_by_conn.contains_key(&generation) || !runtime.inflight.is_empty() {
+    while runtime.deferred_inputs.holds_packets_of(generation) || !runtime.inflight.is_empty() {
         assert!(Instant::now() < deadline, "its packets never left the line");
         runtime.writer_results().unwrap();
         runtime.drain_inputs().unwrap();
@@ -588,7 +588,7 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
         world.publishes(AT_LEAST_ONCE, b'a');
         let generation = world.publisher.0;
         until(world.runtime, |r| {
-            r.deferred_by_conn.contains_key(&generation)
+            r.deferred_inputs.holds_packets_of(generation)
         });
         // As after a visit that a packet kept in the connection ended.
         let publisher = world.runtime.peers.get_mut(&generation).unwrap();
@@ -620,7 +620,7 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
         until(world.runtime, |r| {
             end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
         });
-        assert!(world.runtime.deferred_by_conn.contains_key(&generation));
+        assert!(world.runtime.deferred_inputs.holds_packets_of(generation));
     });
 }
 
@@ -645,7 +645,7 @@ fn a_subscribe_given_up_in_part_has_no_answer() {
             end_wait(r, publisher).is_some_and(|wait| wait.since.is_none())
         });
         assert!(
-            world.runtime.deferred_by_conn.contains_key(&publisher),
+            world.runtime.deferred_inputs.holds_packets_of(publisher),
             "set-up: the core has a part"
         );
         // The store answers before the connection is visited again.
