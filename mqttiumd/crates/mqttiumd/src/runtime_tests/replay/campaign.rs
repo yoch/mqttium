@@ -2007,7 +2007,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             else {
                 return Some(Err(format!("no command of {payload} in the last commit")));
             };
-            runtime.force_result_capacity = Some(operation);
+            runtime.test_controls.force_result_capacity = Some(operation);
             wire.refusing = Some(operation);
             wire.refusing_payload = Some((*payload).to_owned());
             wire.refused.insert((*payload).to_owned());
@@ -2023,7 +2023,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             let Some(operation) = wire.last_commit.first().copied() else {
                 return Some(Err("no commit to refuse".into()));
             };
-            runtime.force_result_capacity = Some(operation);
+            runtime.test_controls.force_result_capacity = Some(operation);
             wire.refusing = Some(operation);
             wire.planted.push("refuse-result".into());
             Ok("the result of the last commit's first operation is refused once".into())
@@ -2097,7 +2097,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
     // A refusal planted on an operation fired once the coordinator took it
     // (the line that took it released its slot, `World::grant_forced_release`).
     if let (Some(operation), Some(runtime)) = (wire.refusing, world.runtime.as_ref())
-        && runtime.force_result_capacity.is_none()
+        && runtime.test_controls.force_result_capacity.is_none()
     {
         wire.refusing = None;
         wire.fired.push(format!("refuse-result {operation:?}"));
@@ -3301,7 +3301,7 @@ impl Generator {
                 && world
                     .runtime
                     .as_ref()
-                    .is_some_and(|r| r.force_result_capacity.is_none())
+                    .is_some_and(|r| r.test_controls.force_result_capacity.is_none())
                 && wire.refusing.is_none()
             {
                 candidates.push(vec!["fault refuse-result".into()]);
@@ -3314,7 +3314,7 @@ impl Generator {
                 && world
                     .runtime
                     .as_ref()
-                    .is_some_and(|r| r.force_result_capacity.is_none())
+                    .is_some_and(|r| r.test_controls.force_result_capacity.is_none())
             {
                 for (_, payload) in &wire.last_payloads {
                     if !wire.refused.contains(payload) && payload.starts_with('m') {

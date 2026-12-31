@@ -47,9 +47,11 @@ fn a_receiver_leaves(meet: impl FnOnce(&mut Runtime<'_>, ConnectionGeneration, &
         runtime.connect(dying, connect).unwrap();
         assert_eq!(served_frame(runtime, &mut dying_client).0, 0x20);
         runtime.close(dying, "test_close").unwrap();
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+            !r.test_controls.held_results.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && r.inflight.is_empty()
         });
         meet(runtime, leaving, &gate);
         gate.free();
@@ -68,7 +70,11 @@ fn a_receiver_leaves(meet: impl FnOnce(&mut Runtime<'_>, ConnectionGeneration, &
 
 /// The page held reaches the owner.
 fn give_the_page(runtime: &mut Runtime<'_>) {
-    let page = runtime.held_results.pop().expect("a page held");
+    let page = runtime
+        .test_controls
+        .held_results
+        .pop()
+        .expect("a page held");
     runtime.inputs.push_back(page);
 }
 

@@ -108,7 +108,7 @@ fn a_successor_waits_for_an_unbound_incumbent(mode: Mode, incumbent: Incumbent) 
             Incumbent::Unbound => {
                 // The protocol error is applied; its close effect stays in
                 // the core's box: A is unbound, its transport open.
-                runtime.hold_effects = true;
+                runtime.test_controls.hold_effects = true;
                 runtime.packet(a, 0x3c, publish_body(7)).unwrap();
                 runtime.drain_inputs().unwrap();
                 assert_eq!(
@@ -129,7 +129,7 @@ fn a_successor_waits_for_an_unbound_incumbent(mode: Mode, incumbent: Incumbent) 
         runtime
             .connect(b, connect_packet(b"unbound-incumbent"))
             .unwrap();
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         successor_held(runtime, directory, session, b, &mut b_client, &label);
         assert!(!runtime.peers.contains_key(&a), "{label}: A still open");
         release_the_room(runtime);
@@ -193,7 +193,7 @@ fn a_sealed_generation_never_defers(mode: Mode, fresh: bool) {
             runtime.packet(a, 0x34, publish_body(2)).unwrap();
             runtime.packet(a, 0x62, vec![0, 2]).unwrap();
         } else {
-            runtime.force_result_slots = Some(|input: &Input| {
+            runtime.test_controls.force_result_slots = Some(|input: &Input| {
                 matches!(
                     input,
                     Input::Packet {
@@ -215,7 +215,7 @@ fn a_sealed_generation_never_defers(mode: Mode, fresh: bool) {
             "{label}: an input of the sealed generation waits; {report}"
         );
         assert_eq!(requested(runtime), 1, "{label}: {report}");
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         let (b, mut b_client) = peer(runtime);
         runtime
             .connect(b, connect_packet(b"sealed-cutoff"))
@@ -287,7 +287,7 @@ fn a_successor_behind_a_withheld_open_is_answered_busy_at_its_connect_deadline()
         super::scalar_waits::rest(runtime, &clock);
         let (a, _a_client) = peer(runtime);
         let (b, mut b_client) = peer(runtime);
-        runtime.hold_barrier_of = Some(a);
+        runtime.test_controls.hold_barrier_of = Some(a);
         // No Keep Alive: the peers are made without a packet, and the
         // Keep Alive runs from the last packet received (or, with none,
         // from the runtime's start), which this test does not set.
@@ -298,7 +298,7 @@ fn a_successor_behind_a_withheld_open_is_answered_busy_at_its_connect_deadline()
         runtime.connect(a, connect()).unwrap();
         runtime.connect(b, connect()).unwrap();
         let patience = Instant::now() + PATIENCE;
-        while runtime.held_barrier.is_none() {
+        while runtime.test_controls.held_barrier.is_none() {
             assert!(Instant::now() < patience, "A's barrier was never answered");
             runtime.turn_at(clock.now()).unwrap();
             thread::sleep(Duration::from_millis(1));

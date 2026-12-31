@@ -199,14 +199,14 @@ fn connect_into_the_wave(
     connect: codec::Connect,
     before_subject: impl FnOnce(&mut Runtime<'_>),
 ) -> (ConnectionGeneration, TcpStream) {
-    runtime.hold_effects = true;
+    runtime.test_controls.hold_effects = true;
     runtime.drain_inputs().unwrap();
     before_subject(runtime);
     let (subject, client) = patient_peer(runtime);
     runtime.connect(subject, connect).unwrap();
     read_will_checks(runtime);
     runtime.drain_inputs().unwrap();
-    runtime.hold_effects = false;
+    runtime.test_controls.hold_effects = false;
     (subject, client)
 }
 
@@ -379,13 +379,13 @@ fn close_after_an_expiry_wave(k: usize) -> Waited {
         let mut closers = connected(runtime, "closer", 1);
         detached_expiring(runtime, k);
         queue_expiries(runtime, &clock, k);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.drain_inputs().unwrap();
         let (closer, socket) = closers.pop().unwrap();
         runtime.close(closer, "test_lost").unwrap();
         drop(socket);
         runtime.drain_inputs().unwrap();
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         // Admitted in that drain, beside the live group: it waited for
         // nothing.
         found = Some(waited(
@@ -413,14 +413,14 @@ fn expiry_behind_a_stream_of_closes(k: usize) -> Waited {
             runtime.set_limits(Limits::new(128));
             let mut closers = connected(runtime, "closer", k + 1);
             detached_expiring(runtime, 1);
-            runtime.hold_effects = true;
+            runtime.test_controls.hold_effects = true;
             let (first, socket) = closers.pop().unwrap();
             runtime.close(first, "test_lost").unwrap();
             drop(socket);
             runtime.drain_inputs().unwrap();
             queue_expiries(runtime, &clock, 1);
             runtime.drain_inputs().unwrap();
-            runtime.hold_effects = false;
+            runtime.test_controls.hold_effects = false;
             // Admitted in that drain, beside the live close, it waited
             // for nothing.
             found = Some(waited(
@@ -531,7 +531,7 @@ fn clean_start_behind_its_class_with_expiries_waiting() -> Waited {
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         detached_named(runtime, "due", PLACES, 1);
         detached_subject(runtime);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let (lead, _lead_socket) = patient_peer(runtime);
         runtime.connect(lead, quiet_connect(b"lead")).unwrap();
         read_will_checks(runtime);
@@ -544,7 +544,7 @@ fn clean_start_behind_its_class_with_expiries_waiting() -> Waited {
             .unwrap();
         read_will_checks(runtime);
         runtime.drain_inputs().unwrap();
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         found = Some(waited(runtime, open_live(subject), is_expiry, |_| {}));
         settle(runtime);
     });
@@ -567,7 +567,7 @@ fn expiry_behind_its_class_with_opens_waiting() -> Waited {
             detached_named(runtime, "lead", ENDS, 1);
             detached_named(runtime, "late", 1, 2);
             queue_expiries(runtime, &clock, ENDS);
-            runtime.hold_effects = true;
+            runtime.test_controls.hold_effects = true;
             runtime.drain_inputs().unwrap();
             assert_eq!(runtime.owner.lifecycle_count(), ENDS);
             let mut sockets = Vec::new();
@@ -584,7 +584,7 @@ fn expiry_behind_its_class_with_opens_waiting() -> Waited {
             while expiries_waiting(runtime) == 0 {
                 runtime.expire_sessions().unwrap();
             }
-            runtime.hold_effects = false;
+            runtime.test_controls.hold_effects = false;
             found = Some(waited(
                 runtime,
                 |r| expiries_waiting(r) == 0,

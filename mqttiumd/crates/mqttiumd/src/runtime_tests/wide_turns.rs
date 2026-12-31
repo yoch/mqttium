@@ -348,7 +348,7 @@ fn a_wide_message_goes_behind_what_waits_in_the_line() {
             world.gate.close();
             let (arriving, socket) = world.arrives(&arriving);
             sockets.push(socket);
-            world.runtime.hold_lifecycle_plan = true;
+            world.runtime.test_controls.hold_lifecycle_plan = true;
             world.turns_until("its Will is read", |w| w.runtime.will_connects.is_empty());
             world.stored = 0;
             world.publishes(publisher, WIDE, id);
@@ -357,7 +357,7 @@ fn a_wide_message_goes_behind_what_waits_in_the_line() {
                 world.publishes(publisher, WIDE, id + 1);
                 world.serve();
             }
-            world.runtime.hold_lifecycle_plan = false;
+            world.runtime.test_controls.hold_lifecycle_plan = false;
             world.serve();
             assert!(world.runtime.owner.wide_commands_full());
             assert_eq!(world.runtime.owner.lifecycle_count(), 1);
@@ -393,7 +393,7 @@ fn a_new_wide_message_does_not_pass_a_connect_that_waits() {
         let (publisher, _told) = world.client("publisher");
         world.gate.close();
         let (arriving, _socket) = world.arrives("arriving");
-        world.runtime.hold_lifecycle_plan = true;
+        world.runtime.test_controls.hold_lifecycle_plan = true;
         world.turns_until("its Will is read", |w| w.runtime.will_connects.is_empty());
         world.publishes(publisher, WIDE, 1);
         world.turns_until("the first is stored", |world| world.stored == 1);
@@ -404,7 +404,7 @@ fn a_new_wide_message_does_not_pass_a_connect_that_waits() {
             1,
             "it takes no place"
         );
-        world.runtime.hold_lifecycle_plan = false;
+        world.runtime.test_controls.hold_lifecycle_plan = false;
         let before = world.stored_before(&[&|world| connected(world, arriving), &|world| {
             world.stored(publisher, 2)
         }]);
@@ -447,9 +447,9 @@ fn a_connect_is_counted_from_its_first_step() {
         world.publishes(publisher, WIDE, 2);
         world.serve();
         let (arriving, _socket) = world.arrives("arriving");
-        world.runtime.hold_barrier_of = Some(arriving);
+        world.runtime.test_controls.hold_barrier_of = Some(arriving);
         world.turns_until("the first is stored", |world| {
-            world.stored == 1 && world.runtime.held_barrier.is_some()
+            world.stored == 1 && world.runtime.test_controls.held_barrier.is_some()
         });
         assert!(world.runtime.will_connects.contains_key(&arriving));
         assert_eq!(
@@ -457,7 +457,12 @@ fn a_connect_is_counted_from_its_first_step() {
             1,
             "the second waits for it"
         );
-        let answer = world.runtime.held_barrier.take().expect("held");
+        let answer = world
+            .runtime
+            .test_controls
+            .held_barrier
+            .take()
+            .expect("held");
         world.runtime.apply_control_response(answer).unwrap();
         let before = world.stored_before(&[&|world| connected(world, arriving)]);
         assert_eq!(before, [1]);
@@ -670,13 +675,17 @@ fn a_session_command_waits_for_a_wide_will_before_it() {
         let World { runtime, gate, .. } = world;
         let (leaving, _left) = leaving(runtime);
         let (dying, _client) = with_a_will(runtime, "dying");
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
+            !r.test_controls.held_results.is_empty() && r.lifecycle_inflight.is_empty()
         });
         gate.close();
-        let page = runtime.held_results.pop().expect("a page held");
+        let page = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("a page held");
         runtime.inputs.push_back(page);
         until(runtime, |r| r.owner.will_status().admission_pending);
         runtime.close(leaving, "test_close").unwrap();
@@ -706,19 +715,26 @@ fn the_wills_take_their_turns_as_one_client() {
         let dying: Vec<_> = (0..3)
             .map(|n| with_a_will(world.runtime, &format!("dying-{n}")))
             .collect();
-        world.runtime.hold_will_page = true;
+        world.runtime.test_controls.hold_will_page = true;
         for (generation, _) in &dying {
             world.runtime.close(*generation, "test_close").unwrap();
         }
         until(world.runtime, |r| {
-            !r.held_results.is_empty() && r.peers.len() == 1 && r.lifecycle_inflight.is_empty()
+            !r.test_controls.held_results.is_empty()
+                && r.peers.len() == 1
+                && r.lifecycle_inflight.is_empty()
         });
         world.gate.close();
         world.publishes(publisher, WIDE, 1);
         world.serve();
         assert!(world.runtime.owner.wide_commands_full());
-        world.runtime.hold_will_page = false;
-        let page = world.runtime.held_results.pop().expect("a page held");
+        world.runtime.test_controls.hold_will_page = false;
+        let page = world
+            .runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("a page held");
         world.runtime.inputs.push_back(page);
         world.serve();
         for id in 2..=4 {

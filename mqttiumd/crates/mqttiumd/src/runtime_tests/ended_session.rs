@@ -70,7 +70,7 @@ fn a_successor_does_not_resume_a_session_its_predecessor_ended() {
             "A's SUBACK: {frames:?}"
         );
 
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let (c, mut c_client) = peer(runtime);
         runtime.connect(c, connect_packet(b"ended-c")).unwrap();
         let deadline = Instant::now() + PATIENCE;
@@ -106,7 +106,7 @@ fn a_successor_does_not_resume_a_session_its_predecessor_ended() {
             round(runtime);
             thread::sleep(Duration::from_millis(1));
         }
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
 
         let frames = serve(
             runtime,
@@ -238,7 +238,7 @@ fn successor_behind_an_open(
         frames[0].iter().any(|(kind, _)| *kind == 0x90),
         "A's SUBACK: {frames:?}"
     );
-    runtime.hold_effects = true;
+    runtime.test_controls.hold_effects = true;
     let (c, c_client) = connected.unwrap_or_else(|| peer(runtime));
     if subscribes {
         let subscribe = vec![0, 1, 0, 0, 1, b'u', 1];
@@ -323,9 +323,9 @@ pub(super) fn close_in_box(runtime: &Runtime<'_>) -> bool {
 
 /// One round whose effects are dispatched only at its start.
 fn held_round(runtime: &mut Runtime<'_>) -> Result<(), Failure> {
-    runtime.hold_effects = false;
+    runtime.test_controls.hold_effects = false;
     runtime.dispatch()?;
-    runtime.hold_effects = true;
+    runtime.test_controls.hold_effects = true;
     runtime.writer_results()?;
     runtime.connections()?;
     runtime.due_deadlines_at(Instant::now())?;
@@ -553,7 +553,7 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
                     )),
                 })
                 .unwrap();
-            runtime.hold_effects = false;
+            runtime.test_controls.hold_effects = false;
             let deadline = Instant::now() + PATIENCE;
             break loop {
                 assert!(
@@ -650,7 +650,7 @@ fn the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longe
             thread::sleep(Duration::from_millis(1));
         }
         let e_in_group = submitted(runtime, e);
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let deadline = Instant::now() + PATIENCE;
         loop {
             assert!(
@@ -763,7 +763,7 @@ fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_deta
             round(runtime);
             thread::sleep(Duration::from_millis(1));
         }
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let frames = serve(
             runtime,
             &mut [&mut b_client, &mut c_client],
@@ -862,7 +862,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
             thread::sleep(Duration::from_millis(1));
         }
         // The detachments fill the non-open places, held.
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         for (filler, _) in &fillers {
             runtime.close(*filler, "test_lost").unwrap();
         }
@@ -916,7 +916,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
             "B's open joined the lifecycle ahead of A's detach; {}",
             runtime.rest_report()
         );
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let frames = serve(runtime, &mut [&mut b_client], PATIENCE, |frames| {
             connack(&frames[0]).is_some()
         });
@@ -995,7 +995,7 @@ fn a_successor_waits_behind_an_unchanged_detach_of_its_session_and_keeps_it() {
             thread::sleep(Duration::from_millis(1));
         }
         let session = runtime.sessions.get(b"second-a".as_slice()).unwrap().id;
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         for (filler, _) in &fillers {
             runtime.close(*filler, "test_lost").unwrap();
         }
@@ -1060,7 +1060,7 @@ fn a_successor_waits_behind_an_unchanged_detach_of_its_session_and_keeps_it() {
             )),
             "A's detach is no longer waiting"
         );
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let frames = serve(
             runtime,
             &mut [&mut b_client, &mut c_client],

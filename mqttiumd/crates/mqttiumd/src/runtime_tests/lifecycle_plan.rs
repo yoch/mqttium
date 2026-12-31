@@ -67,6 +67,7 @@ fn queue_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
 /// members by class.
 fn last_admitted(runtime: &Runtime<'_>) -> Vec<lifecycle_queue::waiting::Place> {
     runtime
+        .test_controls
         .lifecycle_plans
         .iter()
         .rev()
@@ -112,10 +113,14 @@ fn a_planned_set_is_stepped_whole_then_dispatched_once() {
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         detached_expiring(runtime, "due", ENDS + 8);
         queue_expiries(runtime, &clock, ENDS + 8);
-        runtime.lifecycle_plans.clear();
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.lifecycle_plans.clear();
+        runtime.test_controls.selection_trace = Some(Vec::new());
         runtime.drain_inputs().unwrap();
-        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         let members = last_admitted(runtime);
         assert_eq!(expiries(&members), ENDS, "{members:?}");
         assert_eq!(runtime.owner.lifecycle_count(), ENDS);
@@ -161,7 +166,7 @@ fn a_set_takes_twenty_four_ends_and_eight_opens_at_the_runtime_sizes() {
         queue_expiries(runtime, &clock, 40);
         // The background leads the next set.
         runtime.lifecycle.turn.bg_next = true;
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let mut sockets = Vec::new();
         for n in 0..OPENS + 2 {
             let (generation, socket) = peer(runtime);
@@ -171,14 +176,14 @@ fn a_set_takes_twenty_four_ends_and_eight_opens_at_the_runtime_sizes() {
             sockets.push(socket);
         }
         will_checks_read(runtime);
-        runtime.lifecycle_plans.clear();
+        runtime.test_controls.lifecycle_plans.clear();
         runtime.drain_inputs().unwrap();
         let members = last_admitted(runtime);
         assert_eq!(members.len(), PLACES, "{members:?}");
         assert_eq!(expiries(&members), ENDS, "{members:?}");
         assert!(runtime.lifecycle.turn.cohort_bg, "the background leads");
         assert_eq!(runtime.owner.lifecycle_count(), PLACES);
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         group(runtime);
         // The empty lifecycle: the interactive class leads (the two opens
         // left), the expiries owed the next set.
@@ -209,7 +214,7 @@ fn room_below_the_set_size_admits_what_fits() {
             })
             .collect();
         assert_eq!(runtime.persist_room(None).free, 2);
-        runtime.lifecycle_plans.clear();
+        runtime.test_controls.lifecycle_plans.clear();
         runtime.drain_inputs().unwrap();
         assert_eq!(last_admitted(runtime).len(), 2);
         assert_eq!(runtime.owner.lifecycle_count(), 2);
@@ -233,7 +238,7 @@ fn no_receipt_for_an_open(
     // Receipts are kept from the store's first operation or not at all.
     runtime.queue(Input::MaintainReceipts).unwrap();
     until(runtime, |r| r.owner.collection_ready());
-    runtime.hold_receipts_collected = true;
+    runtime.test_controls.hold_receipts_collected = true;
     let connections: Vec<_> = (0..leaving)
         .map(|n| quietly_connected(runtime, format!("leaving-{n}").as_bytes()))
         .collect();
@@ -292,8 +297,8 @@ fn a_publication_that_waits_for_a_receipt_is_tried_when_one_comes_back() {
             });
         }
         assert_eq!(runtime.deferred_inputs.len(), 1, "the PUBLISH still waits");
-        runtime.hold_receipts_collected = false;
-        for held in std::mem::take(&mut runtime.held_results) {
+        runtime.test_controls.hold_receipts_collected = false;
+        for held in std::mem::take(&mut runtime.test_controls.held_results) {
             runtime.queue(held).unwrap();
         }
         until(runtime, |r| r.deferred_inputs.is_empty());
@@ -315,7 +320,7 @@ fn opens_wait_for_a_receipt_without_being_tried_while_an_end_goes() {
     super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
         let (mut leaving, _publisher) = no_receipt_for_an_open(runtime, 1);
         let (leaving, _left) = leaving.pop().expect("one");
-        runtime.lifecycle_plans.clear();
+        runtime.test_controls.lifecycle_plans.clear();
         let mut clients: Vec<TcpStream> = (0..12)
             .map(|n| {
                 let (generation, client) = peer(runtime);
@@ -346,14 +351,18 @@ fn opens_wait_for_a_receipt_without_being_tried_while_an_end_goes() {
                 .filter(|place| matches!(place, lifecycle_queue::waiting::Place::Open(_)))
                 .count()
         };
-        assert_eq!(opened(&runtime.lifecycle_plans), 0, "an open was tried");
-        runtime.hold_receipts_collected = false;
-        for held in std::mem::take(&mut runtime.held_results) {
+        assert_eq!(
+            opened(&runtime.test_controls.lifecycle_plans),
+            0,
+            "an open was tried"
+        );
+        runtime.test_controls.hold_receipts_collected = false;
+        for held in std::mem::take(&mut runtime.test_controls.held_results) {
             runtime.queue(held).unwrap();
         }
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(
-            opened(&runtime.lifecycle_plans),
+            opened(&runtime.test_controls.lifecycle_plans),
             12,
             "an open was tried more than once"
         );
@@ -388,7 +397,7 @@ fn a_client_connects_while_the_deliveries_hold_every_receipt() {
         };
         runtime.queue(Input::MaintainReceipts).unwrap();
         until(runtime, |r| r.owner.collection_ready());
-        runtime.hold_receipts_collected = true;
+        runtime.test_controls.hold_receipts_collected = true;
         let connect = |r: &mut Runtime<'_>, name: &[u8]| {
             let (generation, client) = peer(r);
             r.connect(generation, quiet_connect(name)).unwrap();
@@ -447,7 +456,7 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
         runtime.drain_inputs().unwrap();
         group(runtime);
         assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
-        runtime.lifecycle_plans.clear();
+        runtime.test_controls.lifecycle_plans.clear();
         runtime.lifecycle.walked = (0, 0);
         runtime.lifecycle.calls.set(0);
         // Each publication waits for its PUBACK, as a client within its
@@ -461,7 +470,10 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
             assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
         }
         assert!(runtime.lifecycle.is_empty());
-        assert!(runtime.lifecycle_plans.is_empty(), "a plan was made");
+        assert!(
+            runtime.test_controls.lifecycle_plans.is_empty(),
+            "a plan was made"
+        );
         assert_eq!(runtime.lifecycle.walked, (0, 0));
         // No call into the lifecycle's work: no member taken or applied,
         // no transition watched, no untried count summed.
@@ -487,7 +499,7 @@ fn a_decision_walks_a_bounded_number_of_waiting_operations() {
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         detached_expiring(runtime, "due", 6);
         queue_expiries(runtime, &clock, 6);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.owner.lifecycle_count(), 6);
         let live: Vec<_> = runtime.owner.lifecycle_ops().collect();
@@ -538,7 +550,7 @@ fn a_decision_walks_a_bounded_number_of_waiting_operations() {
         let admitted = expiries(&last_admitted(runtime));
         assert_eq!(admitted, ENDS - 6, "walked {first}");
         assert_eq!(first, 6 + admitted, "the six skipped and those admitted");
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let mut most = first;
         let mut groups = 0;
         while !runtime.lifecycle.is_empty() || runtime.owner.lifecycle_count() != 0 {
@@ -633,12 +645,12 @@ fn a_fresh_connect_on_a_full_store_with_an_idle_lifecycle_is_refused_at_once_wit
                 "the lifecycle is not idle"
             );
             assert!(runtime.lifecycle.is_empty(), "the lifecycle is not idle");
-            runtime.lifecycle_plans.clear();
+            runtime.test_controls.lifecycle_plans.clear();
             let (fresh, mut socket) = peer(runtime);
             runtime.connect(fresh, quiet_connect(b"fresh")).unwrap();
             will_checks_read(runtime);
             runtime.drain_inputs().unwrap();
-            let decisions = runtime.lifecycle_plans.clone();
+            let decisions = runtime.test_controls.lifecycle_plans.clone();
             assert!(
                 matches!(
                     decisions.first(),
@@ -656,11 +668,12 @@ fn a_fresh_connect_on_a_full_store_with_an_idle_lifecycle_is_refused_at_once_wit
             );
             assert!(
                 runtime
+                    .test_controls
                     .lifecycle_plans
                     .iter()
                     .all(|d| *d != lifecycle_queue::waiting::Decision::Hold),
                 "the fresh open was held: {:?}",
-                runtime.lifecycle_plans
+                runtime.test_controls.lifecycle_plans
             );
             assert_eq!(runtime.sessions.len(), capacity);
         },
@@ -690,7 +703,7 @@ fn a_fresh_connect_on_a_full_store_holds_the_choice_until_the_live_operations_dr
         Hooks::default(),
         |runtime, _| {
             full_of_detached(runtime);
-            runtime.hold_effects = true;
+            runtime.test_controls.hold_effects = true;
             let mut resumed = Vec::new();
             for client in ["full-0", "full-1"] {
                 let (generation, socket) = peer(runtime);
@@ -707,13 +720,13 @@ fn a_fresh_connect_on_a_full_store_holds_the_choice_until_the_live_operations_dr
                 "the two resumes are not live"
             );
 
-            runtime.lifecycle_plans.clear();
+            runtime.test_controls.lifecycle_plans.clear();
             let (fresh, mut fresh_socket) = peer(runtime);
             runtime.connect(fresh, quiet_connect(b"fresh")).unwrap();
             will_checks_read(runtime);
             runtime.drain_inputs().unwrap();
             assert_eq!(
-                runtime.lifecycle_plans.last(),
+                runtime.test_controls.lifecycle_plans.last(),
                 Some(&Decision::Hold),
                 "the fresh open beside live flights does not hold the choice"
             );
@@ -728,20 +741,21 @@ fn a_fresh_connect_on_a_full_store_holds_the_choice_until_the_live_operations_dr
                 runtime.owner.lifecycle_count(),
                 2,
                 "an operation behind the fresh open was started beside the live ones: {:?}",
-                runtime.lifecycle_plans
+                runtime.test_controls.lifecycle_plans
             );
             assert!(
                 runtime
+                    .test_controls
                     .lifecycle_plans
                     .iter()
                     .all(|d| !matches!(d, Decision::Admit(_))),
                 "something was admitted beside the live ones: {:?}",
-                runtime.lifecycle_plans
+                runtime.test_controls.lifecycle_plans
             );
 
             // The live two commit; the lifecycle drains and the next set
             // starts with the fresh open.
-            runtime.hold_effects = false;
+            runtime.test_controls.hold_effects = false;
             group(runtime);
             let members = last_admitted(runtime);
             match members[..] {

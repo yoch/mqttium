@@ -54,12 +54,16 @@ fn lost(count: usize, test: impl FnOnce(&mut Runtime<'_>, &TurnGate, &Path)) {
 /// The first page is read, and the writer takes nothing more: what goes
 /// before the page comes first, then the page.
 fn read(runtime: &mut Runtime<'_>, gate: &TurnGate, before: impl FnOnce(&mut Runtime<'_>)) {
-    runtime.hold_will_page = true;
+    runtime.test_controls.hold_will_page = true;
     runtime.owner.set_will_gated(false);
-    until(runtime, |r| !r.held_results.is_empty());
+    until(runtime, |r| !r.test_controls.held_results.is_empty());
     gate.close();
     before(runtime);
-    let page = runtime.held_results.pop().expect("a page held");
+    let page = runtime
+        .test_controls
+        .held_results
+        .pop()
+        .expect("a page held");
     runtime.inputs.push_back(page);
     pump(runtime);
 }

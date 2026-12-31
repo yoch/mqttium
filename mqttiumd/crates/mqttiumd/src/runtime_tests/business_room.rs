@@ -919,7 +919,7 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
                 .unwrap();
         }
         let before = frames_of(runtime, &mut publisher_client, 0x40, ROOM);
-        for held in std::mem::take(&mut runtime.held_results) {
+        for held in std::mem::take(&mut runtime.test_controls.held_results) {
             runtime.queue(held).unwrap();
         }
         let after = frames_of(runtime, &mut publisher_client, 0x40, ROOM - before);

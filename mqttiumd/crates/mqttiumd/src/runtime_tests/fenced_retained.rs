@@ -438,7 +438,7 @@ fn a_fenced_retained_message_an_ending_session_and_an_unsubscribe_are_all_served
             };
             let before = submitted().len();
 
-            runtime.hold_effects = true;
+            runtime.test_controls.hold_effects = true;
             let (again, _opening) = peer(runtime);
             if expires {
                 queue_expiries(runtime, clock, 1);
@@ -450,7 +450,7 @@ fn a_fenced_retained_message_an_ending_session_and_an_unsubscribe_are_all_served
                 .packet(other, 0xa2, vec![0, 2, 0, 0, 1, b'u'])
                 .unwrap();
             its_delay_ends(runtime, &label);
-            runtime.hold_effects = false;
+            runtime.test_controls.hold_effects = false;
             until(runtime, |r| {
                 r.deferred_inputs.is_empty() && r.inflight.is_empty() && r.owner.outbox_is_empty()
             });
@@ -490,7 +490,7 @@ fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
             // Receipts are kept from the store's first operation or not at all.
             runtime.queue(Input::MaintainReceipts).unwrap();
             until(runtime, |r| r.owner.collection_ready());
-            runtime.hold_receipts_collected = true;
+            runtime.test_controls.hold_receipts_collected = true;
             let (leaving, _left) = client(runtime, b"leaving", 8);
             let (busy, _answers) = client(runtime, b"busy", 8);
             let (publisher, _publishing) = client(runtime, b"publisher", 8);
@@ -536,8 +536,8 @@ fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
             settle(runtime);
             assert!(first(runtime) && runtime.deferred_inputs.len() == behind + 1);
             assert_eq!(DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get), 0);
-            runtime.hold_receipts_collected = false;
-            for held in std::mem::take(&mut runtime.held_results) {
+            runtime.test_controls.hold_receipts_collected = false;
+            for held in std::mem::take(&mut runtime.test_controls.held_results) {
                 runtime.queue(held).unwrap();
             }
             until(runtime, |r| r.deferred_inputs.is_empty());
@@ -615,7 +615,7 @@ fn the_fenced_messages_of_a_topic_go_in_one_turn_in_their_order() {
         };
         let tokens = kept(runtime);
         assert_eq!(tokens.len(), 2, "{mode}");
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.close(leaving, "test_lost").unwrap();
         until(runtime, |r| r.owner.lifecycle_mutates_routes());
         for &token in &tokens {
@@ -624,7 +624,7 @@ fn the_fenced_messages_of_a_topic_go_in_one_turn_in_their_order() {
         }
         runtime.drain_inputs().unwrap();
         assert_eq!(kept(runtime), tokens, "{mode}: they wait");
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         until(runtime, |r| {
             r.deferred_inputs.is_empty() && r.inflight.is_empty() && r.owner.outbox_is_empty()
         });

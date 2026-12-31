@@ -131,7 +131,7 @@ fn an_open_of_a_removed_user_applied_after_the_events_step_ends_the_event() {
             peer.auth =
                 crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
         }
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime
             .connect_admitted(opening, alice(b"fresh", codec::Version::V5))
             .unwrap();
@@ -164,7 +164,7 @@ fn an_open_of_a_removed_user_applied_after_the_events_step_ends_the_event() {
         // The open's command goes to the store; then the quiet run. At the
         // pass whose drain applies its answer, the event is still in force:
         // that pass's step saw the open.
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let mut committed = None;
         let mut passes = 0;
         let served = served_frozen(

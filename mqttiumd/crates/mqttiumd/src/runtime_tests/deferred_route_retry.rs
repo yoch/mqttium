@@ -86,7 +86,7 @@ fn a_deferred_publication_is_admitted_as_soon_as_before_once_the_lifecycle_empti
         assert_eq!(read_frame(&mut publishing).0, 0x20);
         detached_with_a_subscription(runtime);
         falls_due(runtime, &clock);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.owner.lifecycle_count(), 1);
         runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
@@ -96,7 +96,7 @@ fn a_deferred_publication_is_admitted_as_soon_as_before_once_the_lifecycle_empti
             1,
             "the PUBLISH was not deferred"
         );
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
         assert!(group(runtime), "the expiry was not committed");
         assert_eq!(runtime.owner.lifecycle_count(), 0);

@@ -298,13 +298,13 @@ fn a_connection_the_core_has_no_place_for_opens_no_session() {
             };
             step_settings(runtime, other);
         }
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.queue(settings).unwrap();
         runtime.drain_inputs().unwrap();
         assert!(!runtime.owner.knows_connection(generation), "{mode}");
         let opens = runtime.lifecycle.all().count() + runtime.owner.lifecycle_count();
         assert_eq!(opens, 0, "{mode}: a session opens");
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         until(runtime, |r| !r.peers.contains_key(&generation));
         assert!(runtime.will_connects.is_empty() && runtime.session_requests.is_empty());
         drop(socket);

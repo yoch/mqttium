@@ -40,7 +40,7 @@ fn a_release_behind_a_discarded_copy_at_the_seal(mode: Mode, repeat: bool) {
         let label = format!("{mode:?}, repeat {repeat}");
         let (a, _client, session) =
             at_pubrec(runtime, mode, b"held-repeat", SessionExpiry::After(3600));
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.packet(a, 0x33, publish_body(3)).unwrap();
         let id = if repeat { 7 } else { 9 };
         runtime.packet(a, 0x34, publish_body(id)).unwrap();
@@ -62,7 +62,7 @@ fn a_release_behind_a_discarded_copy_at_the_seal(mode: Mode, repeat: bool) {
             "{label}: {}",
             runtime.rest_report()
         );
-        runtime.force_result_slots = Some(refuse_the_copies);
+        runtime.test_controls.force_result_slots = Some(refuse_the_copies);
         runtime.packet(a, 0x3c, publish_body(id)).unwrap();
         runtime.packet(a, 0x62, vec![0, id as u8]).unwrap();
         for _ in 0..4 {
@@ -81,7 +81,7 @@ fn a_release_behind_a_discarded_copy_at_the_seal(mode: Mode, repeat: bool) {
         runtime.close(a, "transport_error").unwrap();
         at_its_limit(runtime, a);
         until_gone(runtime, a, "sealed at its limit");
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let deadline = Instant::now() + Duration::from_secs(5);
         // The detach goes to the writer's control lane, served first: the
         // admission of 9 may commit after it.
@@ -97,7 +97,7 @@ fn a_release_behind_a_discarded_copy_at_the_seal(mode: Mode, repeat: bool) {
             thread::sleep(Duration::from_millis(1));
         }
         let report = runtime.rest_report();
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         assert!(detached(directory, session), "{label}: no detach; {report}");
         let record = inspect(directory)
             .inbound

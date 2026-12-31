@@ -54,7 +54,8 @@ fn a_full_message_expiry_sweep_is_applied_and_starves_nothing() {
 #[test]
 fn removed_deliveries_that_the_core_refuses_end_the_run() {
     with_runtime(128, |runtime, _| {
-        runtime.force_result_slots = Some(|input| matches!(input, Input::MessagesExpired { .. }));
+        runtime.test_controls.force_result_slots =
+            Some(|input| matches!(input, Input::MessagesExpired { .. }));
         runtime.message_sweep.removed = Some(BoundedVec::from_slice(&[], 1).unwrap());
         let ended = runtime.drain_inputs().expect_err("the run ends");
         assert_eq!(ended.code, "message_expiry_refused");

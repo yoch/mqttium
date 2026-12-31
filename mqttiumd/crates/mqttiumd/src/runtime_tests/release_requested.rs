@@ -104,7 +104,7 @@ fn store_an_answer(runtime: &mut Runtime<'_>, client_id: &[u8]) -> TcpStream {
 fn nine_unknown_pubrels_wait_as_ordinary_responses(mode: Mode) {
     with_exchanges(mode, 128, |runtime| {
         let (unknown, mut client) = connected(runtime, b"nine-unknown");
-        runtime.force_result_slots = Some(|input: &Input| {
+        runtime.test_controls.force_result_slots = Some(|input: &Input| {
             matches!(
                 input,
                 Input::Packet {
@@ -128,7 +128,7 @@ fn nine_unknown_pubrels_wait_as_ordinary_responses(mode: Mode) {
             "{mode:?}: {}",
             runtime.rest_report()
         );
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         let _poker = store_an_answer(runtime, b"nine-poker");
         let frames = serve_frames(
             runtime,
@@ -177,7 +177,7 @@ fn a_pubrel_waits_for_an_earlier_publish_of_its_identifier(mode: Mode) {
             b"same-id-publish-first",
             SessionExpiry::Never,
         );
-        runtime.force_result_slots = Some(|input: &Input| {
+        runtime.test_controls.force_result_slots = Some(|input: &Input| {
             matches!(
                 input,
                 Input::Packet {
@@ -191,7 +191,7 @@ fn a_pubrel_waits_for_an_earlier_publish_of_its_identifier(mode: Mode) {
         for _ in 0..8 {
             round(runtime, Instant::now());
         }
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         let _poker = store_an_answer(runtime, b"same-id-poker");
         let frames = serve_frames(
             runtime,

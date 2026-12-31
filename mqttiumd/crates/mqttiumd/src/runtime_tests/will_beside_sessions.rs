@@ -71,11 +71,12 @@ fn in_flight(runtime: &Runtime<'_>) -> usize {
 
 /// The answers of the store are not taken any more, until `take_answers`.
 pub(super) fn leave_answers(runtime: &mut Runtime<'_>) {
-    runtime.force_result_slots = Some(|input| matches!(input, Input::StoreResult { .. }));
+    runtime.test_controls.force_result_slots =
+        Some(|input| matches!(input, Input::StoreResult { .. }));
 }
 
 pub(super) fn take_answers(runtime: &mut Runtime<'_>) {
-    runtime.force_result_slots = None;
+    runtime.test_controls.force_result_slots = None;
     runtime.control_inputs.forget_refusals();
 }
 
@@ -127,16 +128,20 @@ fn a_page_is_not_passed_by_the_ends_of_sessions_with_subscriptions() {
         let (leaving, _left) = receiver(runtime, b"leaving");
         let (next, _next) = receiver(runtime, b"next");
         let (dying, _client) = sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
+            !r.test_controls.held_results.is_empty() && r.lifecycle_inflight.is_empty()
         });
         gate.close();
         runtime.close(leaving, "test_close").unwrap();
         until(runtime, |r| in_flight(r) == 1);
         let ahead = *runtime.lifecycle_inflight.values().next().expect("its end");
-        let page = runtime.held_results.pop().expect("a page held");
+        let page = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("a page held");
         runtime.inputs.push_back(page);
         until(runtime, |r| r.deferred_inputs.holds_will_page());
         runtime.close(next, "test_close").unwrap();
@@ -165,13 +170,17 @@ fn a_session_command_waits_for_the_wills_before_it() {
     gated(|runtime, gate| {
         let (leaving, _left) = receiver(runtime, b"leaving");
         let (dying, _client) = sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
+            !r.test_controls.held_results.is_empty() && r.lifecycle_inflight.is_empty()
         });
         gate.close();
-        let page = runtime.held_results.pop().expect("a page held");
+        let page = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("a page held");
         runtime.inputs.push_back(page);
         until(runtime, publishing);
         runtime.close(leaving, "test_close").unwrap();
@@ -195,13 +204,17 @@ fn a_subscription_goes_behind_a_will_at_once() {
     gated(|runtime, gate| {
         let (subscriber, mut receiving) = qos0_order::client(runtime, b"dashboard", 8);
         let (dying, _client) = sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
+            !r.test_controls.held_results.is_empty() && r.lifecycle_inflight.is_empty()
         });
         gate.close();
-        let page = runtime.held_results.pop().expect("a page held");
+        let page = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("a page held");
         runtime.inputs.push_back(page);
         until(runtime, publishing);
         subscribe(runtime, subscriber);
@@ -271,10 +284,14 @@ fn a_session_command_is_handed_over_before_the_read_of_a_will() {
         until(runtime, |r| r.deferred_inputs.len() == 2);
         runtime.close(next, "test_close").unwrap();
         until(runtime, |r| r.lifecycle.len() == 1);
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         gate.free();
         until(runtime, |r| r.owner.will_status().reading);
-        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         let applied = |what: &str| {
             (trace.iter()).position(|line| line.contains(what) && line.contains("Applied"))
         };
@@ -294,15 +311,19 @@ fn an_end_that_keeps_its_session_holds_no_will() {
     gated(|runtime, gate| {
         let (leaving, _left) = leaver(runtime, "leaving");
         let (dying, _client) = sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
+            !r.test_controls.held_results.is_empty() && r.lifecycle_inflight.is_empty()
         });
         gate.close();
         runtime.close(leaving, "test_close").unwrap();
         until(runtime, |r| in_flight(r) == 1);
-        let page = runtime.held_results.pop().expect("a page held");
+        let page = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("a page held");
         runtime.inputs.push_back(page);
         until(runtime, publishing);
         assert_eq!(in_flight(runtime), 1, "the Will waited for the end");
@@ -320,16 +341,20 @@ fn an_end_behind_a_will_goes_on_when_the_will_leaves() {
         let (ending, mut sending) = qos0_order::client(runtime, b"ending", 8);
         let (leaving, _left) = receiver(runtime, b"leaving");
         let (dying, _client) = sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
+            !r.test_controls.held_results.is_empty() && r.lifecycle_inflight.is_empty()
         });
         gate.close();
         // The Will waits for this end, with the store.
         runtime.close(leaving, "test_close").unwrap();
         until(runtime, |r| in_flight(r) == 1);
-        let page = runtime.held_results.pop().expect("a page held");
+        let page = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("a page held");
         runtime.inputs.push_back(page);
         until(runtime, |r| r.deferred_inputs.holds_will_page());
         subscribe(runtime, ending);

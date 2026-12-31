@@ -679,7 +679,7 @@ fn the_line_goes_on_past_the_end_of_a_connection_that_never_gets_its_exchange() 
         world.runtime.drain_inputs().unwrap();
         assert_eq!(world.runtime.deferred_inputs.len(), 3);
         let stuck = world.publisher.0;
-        world.runtime.force_packet_capacity = Some((stuck, Resource::ResultSlots));
+        world.runtime.test_controls.force_packet_capacity = Some((stuck, Resource::ResultSlots));
         world.runtime.close(stuck, "test_close").unwrap();
         world.runtime.close(third.0, "test_close").unwrap();
         world.gate.free();

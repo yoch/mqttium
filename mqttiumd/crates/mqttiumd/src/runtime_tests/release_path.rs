@@ -72,7 +72,7 @@ pub(super) fn hold_the_last_reply_place(
     let (publisher, mut publisher_client) = connected(runtime, b"room-publisher");
     let clients = [&mut subscriber, &mut publisher_client];
     hold_the_answer_of_a_claim(runtime, reader, publisher, clients, b'r');
-    assert_eq!(runtime.held_results.len(), 1, "{mode:?}");
+    assert_eq!(runtime.test_controls.held_results.len(), 1, "{mode:?}");
     (subscriber, publisher_client)
 }
 
@@ -109,17 +109,21 @@ pub(super) fn hold_the_answer_of_a_claim(
         !frames[0].is_empty() && has(&frames[1], 0x40, 2)
     });
     assert!(has(&frames[1], 0x40, 2), "no PUBACK");
-    let held = runtime.held_results.len();
-    runtime.hold_delivery_claimed = true;
+    let held = runtime.test_controls.held_results.len();
+    runtime.test_controls.hold_delivery_claimed = true;
     let received = frames[0][0].1[3..5].to_vec();
     runtime.packet(reader, 0x40, received).unwrap();
     // Set-up waits, for durable commits: the harness's patience.
     let deadline = Instant::now() + PATIENCE;
-    while runtime.held_results.len() == held && Instant::now() < deadline {
+    while runtime.test_controls.held_results.len() == held && Instant::now() < deadline {
         round(runtime, Instant::now());
         thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(runtime.held_results.len(), held + 1, "no answer held");
+    assert_eq!(
+        runtime.test_controls.held_results.len(),
+        held + 1,
+        "no answer held"
+    );
 }
 
 /// A session of `client_id` that is kept, and nobody connected on it. One that
@@ -152,7 +156,7 @@ pub(super) fn at_pubrec(
 
 /// Puts back the answer the test held: its disposition returns the room.
 pub(super) fn release_the_room(runtime: &mut Runtime<'_>) {
-    for held in std::mem::take(&mut runtime.held_results) {
+    for held in std::mem::take(&mut runtime.test_controls.held_results) {
         runtime.queue(held).unwrap();
     }
 }
@@ -163,15 +167,15 @@ pub(super) fn release_the_room(runtime: &mut Runtime<'_>) {
 /// until that answer is held: the release has committed, its answer not
 /// applied.
 pub(super) fn release_the_room_holding_the_release(runtime: &mut Runtime<'_>) {
-    runtime.hold_inbound_released = true;
+    runtime.test_controls.hold_inbound_released = true;
     release_the_room(runtime);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while runtime.hold_inbound_released && Instant::now() < deadline {
+    while runtime.test_controls.hold_inbound_released && Instant::now() < deadline {
         round(runtime, Instant::now());
         thread::sleep(Duration::from_millis(1));
     }
     assert!(
-        !runtime.hold_inbound_released,
+        !runtime.test_controls.hold_inbound_released,
         "the release never committed; {}",
         runtime.rest_report()
     );
@@ -501,7 +505,7 @@ fn a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(mode:
             "{mode:?}: the publication waits for the slot; {}",
             runtime.rest_report()
         );
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         // A PINGREQ publishes one effect and leaves the places receipt
         // maintenance keeps, if any: with one place more than those left it
         // still fits, the release, which publishes two, no longer does.
@@ -573,7 +577,7 @@ fn a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(mode:
         assert_eq!(runtime.owner.outbox().len(), 1, "{mode:?}");
         // One effect is handed on, with no frame report: the release must
         // be submitted.
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         runtime.dispatch().unwrap();
         for _ in 0..4 {
             runtime.drain_inputs().unwrap();

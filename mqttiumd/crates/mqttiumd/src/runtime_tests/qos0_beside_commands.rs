@@ -140,11 +140,12 @@ fn a_message_put_aside_does_not_wait_for_a_session_command() {
     with_held_store(|mut world| {
         world.runtime.close(world.other.0, "test_close").unwrap();
         world.given();
-        world.runtime.force_packet_capacity = Some((world.publisher.0, Resource::ResultSlots));
+        world.runtime.test_controls.force_packet_capacity =
+            Some((world.publisher.0, Resource::ResultSlots));
         world.publishes(PLAIN, b'a');
         world.runtime.drain_inputs().unwrap();
         assert_eq!(world.runtime.deferred_inputs.len(), 1);
-        world.runtime.force_packet_capacity = None;
+        world.runtime.test_controls.force_packet_capacity = None;
         world.runtime.retry_deferred();
         assert_eq!(world.runtime.owner.lifecycle_count(), 1);
         assert_eq!(world.reads(), "a");

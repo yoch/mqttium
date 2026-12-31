@@ -386,7 +386,7 @@ fn maintenance_asked_by_a_refused_packet_is_taken_before_a_wait() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let (generation, _socket) = connected(runtime, b"receipts", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_packet_capacity = Some((generation, Resource::ReceiptSlots));
+        runtime.test_controls.force_packet_capacity = Some((generation, Resource::ReceiptSlots));
         runtime
             .packet(generation, 0x30, unmatched_publication(0))
             .unwrap();
@@ -416,7 +416,7 @@ fn maintenance_asked_by_a_refused_packet_is_taken_before_a_wait() {
             runtime.control_inputs.pop_front(),
             Some(Input::MaintainReceipts)
         ));
-        runtime.force_packet_capacity = None;
+        runtime.test_controls.force_packet_capacity = None;
     });
 }
 
@@ -431,10 +431,10 @@ fn a_close_behind_a_packet_refused_after_the_seal_goes_once_it_is_discarded() {
         let (generation, _socket) = connected(runtime, b"close-behind", SessionExpiry::Never);
         let (_other, _other_socket) = connected(runtime, b"unrelated", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_packet_capacity = Some((generation, Resource::ResultSlots));
+        runtime.test_controls.force_packet_capacity = Some((generation, Resource::ResultSlots));
         // The packet is queued, then its transport ends; the packet is
         // refused afterwards.
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         runtime
             .packet(generation, 0x30, unmatched_publication(0))
             .unwrap();
@@ -446,14 +446,18 @@ fn a_close_behind_a_packet_refused_after_the_seal_goes_once_it_is_discarded() {
             runtime.rest_report()
         );
         let passes = passes_until_gone(runtime, generation);
-        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         assert!(
             runtime.closing_facts() == 0 && runtime.deferred_inputs.is_empty(),
             "a wait after {passes} passes left the packet or the close: {}",
             runtime.rest_report()
         );
         assert!(runtime.closing_generations.is_empty(), "not retired");
-        runtime.force_packet_capacity = None;
+        runtime.test_controls.force_packet_capacity = None;
         let selected = |what: &str| {
             trace
                 .iter()
@@ -499,7 +503,7 @@ fn a_single_owner_step_that_left_an_untried_input_is_followed_by_another() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let (generation, _socket) = connected(runtime, b"owner-step", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_packet_capacity = Some((generation, Resource::ReceiptSlots));
+        runtime.test_controls.force_packet_capacity = Some((generation, Resource::ReceiptSlots));
         runtime
             .packet(generation, 0x30, unmatched_publication(0))
             .unwrap();
@@ -521,7 +525,7 @@ fn a_single_owner_step_that_left_an_untried_input_is_followed_by_another() {
             "the single-owner pass ends with the maintenance untried"
         );
         let _ = runtime.control_inputs.pop_front();
-        runtime.force_packet_capacity = None;
+        runtime.test_controls.force_packet_capacity = None;
     });
 }
 
@@ -575,7 +579,7 @@ fn a_refused_acknowledgement_leaves_the_ordinary_input_its_turn() {
             .connections()
             .find_map(|(session, generation)| (generation == subscriber).then_some(session))
             .expect("the subscriber's session");
-        runtime.force_ack_capacity = Some(subscriber);
+        runtime.test_controls.force_ack_capacity = Some(subscriber);
         runtime.ack_inputs.push_back(Input::ObservedPuback {
             connection: ConnectionKey {
                 session,
@@ -593,7 +597,7 @@ fn a_refused_acknowledgement_leaves_the_ordinary_input_its_turn() {
         runtime.turn_at(now).unwrap();
         let stepped = runtime.inputs.is_empty();
         let end = runtime.after_pass(false, true, now);
-        runtime.force_ack_capacity = None;
+        runtime.test_controls.force_ack_capacity = None;
         let _ = runtime.ack_inputs.pop_front();
         assert!(
             stepped,
@@ -635,7 +639,7 @@ fn a_refused_lifecycle_result_does_not_mark_the_ordinary_lane_tried() {
             runtime.turn_at(Instant::now()).unwrap();
         };
         assert!(runtime.owner.lifecycle_operation_is_live(operation));
-        runtime.force_result_capacity = Some(operation);
+        runtime.test_controls.force_result_capacity = Some(operation);
         runtime
             .packet(other, 0x30, unmatched_publication(0))
             .unwrap();
@@ -643,7 +647,7 @@ fn a_refused_lifecycle_result_does_not_mark_the_ordinary_lane_tried() {
         let before = runtime.progress;
         runtime.turn_at(now).unwrap();
         assert!(
-            runtime.force_result_capacity.is_none(),
+            runtime.test_controls.force_result_capacity.is_none(),
             "the lifecycle result was not refused"
         );
         let idle = runtime.progress == before;

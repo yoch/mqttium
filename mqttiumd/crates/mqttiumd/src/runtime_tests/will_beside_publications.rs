@@ -184,16 +184,20 @@ fn a_page_of_wills_goes_before_the_line() {
     with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
         let mut senders = [connected(runtime, b"one"), connected(runtime, b"two")];
         a_will_is_due(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         runtime.owner.set_will_gated(false);
-        until(runtime, |r| !r.held_results.is_empty());
+        until(runtime, |r| !r.test_controls.held_results.is_empty());
         gate.close();
         room(runtime, Some(0));
         for (sender, _) in &senders {
             runtime.packet(*sender, 0x33, publish_body(1)).unwrap();
         }
         pump(runtime);
-        let page = runtime.held_results.pop().expect("a page held");
+        let page = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("a page held");
         runtime.inputs.push_back(page);
         pump(runtime);
         assert_eq!(runtime.deferred_inputs.len(), 3);

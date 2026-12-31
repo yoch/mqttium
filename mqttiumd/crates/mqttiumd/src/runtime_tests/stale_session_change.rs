@@ -14,7 +14,7 @@ fn hold_lifecycle_answers(runtime: &mut Runtime<'_>) -> Vec<OperationId> {
                 if runtime.owner.lifecycle_operation_is_live(*operation) =>
             {
                 held.push(*operation);
-                runtime.held_results.push(input);
+                runtime.test_controls.held_results.push(input);
             }
             _ => kept.push(input),
         }
@@ -28,11 +28,11 @@ fn hold_lifecycle_answers(runtime: &mut Runtime<'_>) -> Vec<OperationId> {
 /// Puts the held answer of `operation` back in the control lane.
 fn release_answer(runtime: &mut Runtime<'_>, operation: OperationId) {
     let index = runtime
-        .held_results
+        .test_controls.held_results
         .iter()
         .position(|input| matches!(input, Input::StoreResult { operation: held, .. } if *held == operation))
         .expect("held answer");
-    let input = runtime.held_results.remove(index);
+    let input = runtime.test_controls.held_results.remove(index);
     runtime.control_inputs.push_back(input);
 }
 
@@ -116,7 +116,7 @@ fn a_session_change_survives_a_close_that_drains_a_later_one() {
         );
 
         // A and C: two opens in one lifecycle, their commands sent.
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let (a, mut a_client) = peer(runtime);
         runtime.connect(a, connect_packet(b"stale-a")).unwrap();
         let (c, _c_client) = peer(runtime);
@@ -146,9 +146,9 @@ fn a_session_change_survives_a_close_that_drains_a_later_one() {
             .owner
             .lifecycle_op_for_connection(a)
             .expect("A's open");
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         runtime.dispatch().unwrap();
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let c_operation = runtime
             .owner
             .lifecycle_op_for_connection(c)
@@ -191,7 +191,7 @@ fn a_session_change_survives_a_close_that_drains_a_later_one() {
         release_answer(runtime, c_operation);
 
         let mark = super::journal_file_text(directory.join("events.jsonl")).len();
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         runtime.dispatch().unwrap();
         let events = super::journal_file_text(directory.join("events.jsonl"));
         let order: Vec<_> = events[mark..]

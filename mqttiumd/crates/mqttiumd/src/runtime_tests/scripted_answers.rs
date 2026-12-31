@@ -10,7 +10,7 @@ use std::sync::mpsc::Receiver;
 
 impl Runtime<'_> {
     pub(crate) fn trace_selection(&mut self, input: String, outcome: String) {
-        if let Some(trace) = self.selection_trace.as_mut() {
+        if let Some(trace) = self.test_controls.selection_trace.as_mut() {
             trace.push(format!("select {input} -> {outcome}"));
         }
     }
@@ -44,10 +44,15 @@ impl World<'_> {
     /// One reactor pass without its clock-driven scans: writer results,
     /// the drain, the dispatch.
     fn pass(&mut self) -> Result<(), String> {
-        self.rt.selection_trace = Some(Vec::new());
+        self.rt.test_controls.selection_trace = Some(Vec::new());
         self.rt.writer_results().map_err(|f| f.code.to_string())?;
         let drained = self.rt.drain_inputs().map_err(|f| f.code.to_string());
-        let trace = self.rt.selection_trace.take().unwrap_or_default();
+        let trace = self
+            .rt
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         let selections = trace.iter().filter(|e| e.starts_with("select ")).count();
         assert!(
             selections <= self.rt.limits.drain_steps,

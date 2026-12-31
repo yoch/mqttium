@@ -28,7 +28,7 @@ fn a_successor_release_does_not_hold_a_settled_close(mode: Mode) {
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (a, _a_client, session) =
             at_pubrec(runtime, mode, b"settled-latch", SessionExpiry::Never);
-        runtime.force_result_slots = Some(refuse_connection_closed);
+        runtime.test_controls.force_result_slots = Some(refuse_connection_closed);
         runtime.close(a, "transport_error").unwrap();
         until_gone(runtime, a, "the transport closed");
         for _ in 0..4 {
@@ -67,7 +67,7 @@ fn a_successor_release_does_not_hold_a_settled_close(mode: Mode) {
         }
         assert_eq!(requested(runtime), 1, "{label}: {}", runtime.rest_report());
         assert!(runtime.owner.releases_unresolved(session), "{label}");
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         let deadline = Instant::now() + Duration::from_secs(2);
         while runtime.closing_generations.contains_key(&a) && Instant::now() < deadline {
             round(runtime, Instant::now());

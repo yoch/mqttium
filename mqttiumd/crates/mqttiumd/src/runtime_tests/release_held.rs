@@ -846,7 +846,7 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
             );
             waiter = Some((generation, client));
         }
-        runtime.force_result_slots = Some(|input: &Input| {
+        runtime.test_controls.force_result_slots = Some(|input: &Input| {
             matches!(
                 input,
                 Input::Packet {
@@ -889,7 +889,7 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
         // which the report checks.
         round(runtime, crate::mono::now());
         let report = runtime.rest_report();
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         assert!(detached(directory, session), "{label}: no detach; {report}");
         assert_eq!(
             record(directory, session),

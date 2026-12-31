@@ -79,11 +79,11 @@ fn outstanding_collection(runtime: &mut Runtime<'_>) -> usize {
         rounds_until(runtime, Instant::now, |r| r.owner.collection_ready()),
         "the receipt window was not registered"
     );
-    runtime.hold_receipts_collected = true;
+    runtime.test_controls.hold_receipts_collected = true;
     let (publisher, mut client) = connected(runtime, b"receipts-publisher");
     let mut id = 0u16;
     let most = 2 * mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER;
-    while runtime.held_results.is_empty() {
+    while runtime.test_controls.held_results.is_empty() {
         id += 1;
         assert!(usize::from(id) < most, "no collection was asked for");
         let [high, low] = id.to_be_bytes();
@@ -97,7 +97,7 @@ fn outstanding_collection(runtime: &mut Runtime<'_>) -> usize {
 
 /// The answers a test held, dropped: lost, their permits returned.
 fn drop_held_answers(runtime: &mut Runtime<'_>) {
-    for held in std::mem::take(&mut runtime.held_results) {
+    for held in std::mem::take(&mut runtime.test_controls.held_results) {
         if let Input::StoreResult { effect, .. } | Input::ReceiptsCollected { effect, .. } = held {
             runtime.dispose_answer(effect).unwrap();
         }
@@ -108,7 +108,7 @@ fn drop_held_answers(runtime: &mut Runtime<'_>) {
 /// collection asked for and its answer applied (the receipt span below
 /// `span`), within the patience.
 fn collection_applied(runtime: &mut Runtime<'_>, span: usize) -> bool {
-    runtime.hold_receipts_collected = false;
+    runtime.test_controls.hold_receipts_collected = false;
     drop_held_answers(runtime);
     rounds_until(
         runtime,
@@ -125,7 +125,7 @@ fn collection_applied(runtime: &mut Runtime<'_>, span: usize) -> bool {
 /// control lane, and so do the answers to the resolutions their deadlines
 /// ask for. Returns the clients and the most answers the lane held.
 fn retained_opens(runtime: &mut Runtime<'_>, count: usize) -> (Vec<TcpStream>, usize) {
-    runtime.force_result_slots = Some(refused_result);
+    runtime.test_controls.force_result_slots = Some(refused_result);
     REFUSED.with(|r| r.set(true));
     let mut clients = Vec::new();
     for index in 0..count {
@@ -178,7 +178,7 @@ fn released_by_a_real_collection(runtime: &mut Runtime<'_>, mode: Mode) -> Vec<T
     let retained = runtime.control_answers();
     let unread = runtime.writer.replies_queued();
     REFUSED.with(|r| r.set(false));
-    runtime.force_result_slots = None;
+    runtime.test_controls.force_result_slots = None;
     assert!(
         applied,
         "{mode:?}: the collection behind {retained} retained answers (at most {most}) was never applied; answers unread in the store's lane: {unread}"
@@ -206,7 +206,7 @@ fn retained_answers_never_exceed_the_reserved_pools(mode: Mode) {
     with_mode(mode, |runtime| {
         let (_clients, most) = retained_opens(runtime, 16);
         REFUSED.with(|r| r.set(false));
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         let opened = rounds_until(runtime, Instant::now, |r| {
             r.session_requests.is_empty() && r.control_answers() == 0
         });
@@ -350,7 +350,7 @@ fn a_collection_behind_thirty_two_injected_copies_is_applied() {
         let retained = runtime.control_answers();
         let unread = runtime.writer.replies_queued();
         REFUSED.with(|r| r.set(false));
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         assert!(
             applied,
             "the collection behind {retained} retained answers was never applied; answers unread in the store's lane: {unread}"
@@ -410,7 +410,7 @@ fn a_refused_resolution_does_not_fence_the_answers_that_return_its_permit(mode: 
         }
         let filled = !runtime.deferred_inputs.is_empty();
         REFUSED.with(|r| r.set(false));
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         for _ in 0..16 {
             round(runtime, later);
         }
@@ -518,15 +518,16 @@ pub(super) fn held_will_page(runtime: &mut Runtime<'_>) -> (Input, TcpStream) {
         matches!(outcome, StepOutcome::Applied { .. }),
         "{outcome:?}"
     );
-    runtime.hold_will_page = true;
+    runtime.test_controls.hold_will_page = true;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(index) = runtime
+            .test_controls
             .held_results
             .iter()
             .position(|input| matches!(input, Input::WillPage { .. }))
         {
-            return (runtime.held_results.remove(index), client);
+            return (runtime.test_controls.held_results.remove(index), client);
         }
         assert!(Instant::now() < deadline, "the Will is never read");
         round(runtime, Instant::now());
@@ -578,8 +579,8 @@ fn a_will_that_waits_does_not_fence_the_answers_it_waits_for(mode: Mode) {
         let (ending, _ending_client) = leaving(runtime, b"persist-0");
         let (page, _will_client) = held_will_page(runtime);
         // Held by the test, within the runtime: its read stays correlated.
-        runtime.held_results.push(page);
-        runtime.force_result_slots = Some(refused_result);
+        runtime.test_controls.held_results.push(page);
+        runtime.test_controls.force_result_slots = Some(refused_result);
         REFUSED.with(|r| r.set(true));
         runtime.close(ending, "test_close").unwrap();
         let mut clients = Vec::new();
@@ -605,11 +606,12 @@ fn a_will_that_waits_does_not_fence_the_answers_it_waits_for(mode: Mode) {
         );
         // The Will's page is taken up behind the commands.
         let index = runtime
+            .test_controls
             .held_results
             .iter()
             .position(|input| matches!(input, Input::WillPage { .. }))
             .expect("the page the test holds");
-        let page = runtime.held_results.remove(index);
+        let page = runtime.test_controls.held_results.remove(index);
         runtime.inputs.push_back(page);
         round(runtime, Instant::now());
         let io = &runtime.peers[&wire].io;
@@ -624,7 +626,7 @@ fn a_will_that_waits_does_not_fence_the_answers_it_waits_for(mode: Mode) {
         }
         let filled = runtime.deferred_inputs.len() == 2;
         REFUSED.with(|r| r.set(false));
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         for _ in 0..16 {
             round(runtime, Instant::now());
         }

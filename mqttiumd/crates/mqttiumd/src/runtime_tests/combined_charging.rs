@@ -265,7 +265,7 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
         // The Will of a lost connection, its page held back. It waits for the
         // end of `ending`, which moves the routes.
         let (page, _will_client) = held_will_page(runtime);
-        runtime.held_results.push(page);
+        runtime.test_controls.held_results.push(page);
         let renewed = runtime.owner.renew_box(
             &mut runtime._authority,
             NonZeroUsize::new(16).unwrap(),
@@ -273,7 +273,7 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
         // The Persist limit: session commands, their answers refused.
-        runtime.force_result_slots = Some(refused_result);
+        runtime.test_controls.force_result_slots = Some(refused_result);
         REFUSED.with(|r| r.set(true));
         runtime.close(ending, "test_close").unwrap();
         let mut clients = Vec::new();
@@ -297,11 +297,12 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
         );
         // The Will's page is taken up behind them.
         let index = runtime
+            .test_controls
             .held_results
             .iter()
             .position(|input| matches!(input, Input::WillPage { .. }))
             .expect("the page the test holds");
-        let page = runtime.held_results.remove(index);
+        let page = runtime.test_controls.held_results.remove(index);
         runtime.inputs.push_back(page);
         round(runtime);
         // The business limit: a reply storage of the pages' share and
@@ -342,7 +343,7 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
         let filled = ping_waits(runtime);
         // The end of the refusals: the answers need places.
         REFUSED.with(|r| r.set(false));
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         for _ in 0..16 {
             round(runtime);
         }
@@ -359,11 +360,11 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
         let box_at_release = box_kinds(runtime);
         let held = runtime.session_requests.len();
         let outstanding = (
-            runtime.held_results.len(),
-            runtime.hold_delivery_claimed,
-            runtime.hold_inbound_released,
-            runtime.hold_receipts_collected,
-            runtime.hold_will_page,
+            runtime.test_controls.held_results.len(),
+            runtime.test_controls.hold_delivery_claimed,
+            runtime.test_controls.hold_inbound_released,
+            runtime.test_controls.hold_receipts_collected,
+            runtime.test_controls.hold_will_page,
         );
         let report = |runtime: &Runtime<'_>| {
             format!(

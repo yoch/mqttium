@@ -92,11 +92,11 @@ fn a_connect_behind_its_will_asks_again_when_the_will_goes() {
 fn a_connect_behind_a_will_that_the_end_of_its_session_takes_away_asks_again() {
     with_runtime(128, |runtime, _| {
         let (left, _client) = with_a_will(runtime, SessionExpiry::OnDisconnect);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.packet(left, 0xe0, Vec::new()).unwrap();
         let (_, mut client) = returned(runtime);
         assert!(!due(runtime), "it asks again while the Will is there");
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         accepted(runtime, &mut client);
     });
 }

@@ -38,7 +38,8 @@ fn sustained_refused_acknowledgements_leave_the_ordinary_input_a_bounded_delay()
             session: session_of(runtime, subscriber),
             generation: subscriber,
         };
-        runtime.force_pubrec_capacity = Some((subscriber, None, Resource::ReceiptSlots));
+        runtime.test_controls.force_pubrec_capacity =
+            Some((subscriber, None, Resource::ReceiptSlots));
         for n in 0..ACKS {
             let id = u16::try_from(n % 65_535 + 1).unwrap();
             runtime
@@ -63,7 +64,7 @@ fn sustained_refused_acknowledgements_leave_the_ordinary_input_a_bounded_delay()
             }
         }
         let report: String = runtime.rest_report().chars().take(2_000).collect();
-        runtime.force_pubrec_capacity = None;
+        runtime.test_controls.force_pubrec_capacity = None;
         runtime.ack_inputs.clear();
         assert!(
             served.is_some_and(|pass| pass <= 2),
@@ -121,7 +122,7 @@ fn a_refused_pubrec_keeps_its_rank_before_a_later_one() {
         );
         let (kind, body) = served_frame(runtime, &mut client);
         let b = publish_id(kind, &body);
-        runtime.force_pubrec_capacity =
+        runtime.test_controls.force_pubrec_capacity =
             Some((subscriber, OutboundPacketId::new(a), Resource::ReceiptSlots));
         runtime
             .packet(subscriber, 0x50, a.to_be_bytes().to_vec())
@@ -132,7 +133,7 @@ fn a_refused_pubrec_keeps_its_rank_before_a_later_one() {
         for _ in 0..3 {
             runtime.turn_at(Instant::now()).unwrap();
         }
-        runtime.force_pubrec_capacity = None;
+        runtime.test_controls.force_pubrec_capacity = None;
         runtime.release_for_test(Resource::ReceiptSlots);
         let mut released = Vec::new();
         while released.len() < 2 {
@@ -196,11 +197,11 @@ fn a_refusal_for_a_larger_work_grant_fails_the_run() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let (generation, _socket) = connected(runtime, b"work-grant", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_pubrec_capacity = Some((generation, None, Resource::Work));
+        runtime.test_controls.force_pubrec_capacity = Some((generation, None, Resource::Work));
         let input = pubrec(runtime, generation, 1);
         runtime.queue(input).unwrap();
         let outcome = runtime.turn_at(Instant::now());
-        runtime.force_pubrec_capacity = None;
+        runtime.test_controls.force_pubrec_capacity = None;
         let queued = runtime.ack_inputs.len();
         runtime.ack_inputs.clear();
         let failure = outcome.expect_err("a refused work grant fails the run");
@@ -218,21 +219,27 @@ fn a_second_refusal_reason_replaces_the_wait() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let (generation, _socket) = connected(runtime, b"two-reasons", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_pubrec_capacity = Some((generation, None, Resource::ReceiptSlots));
+        runtime.test_controls.force_pubrec_capacity =
+            Some((generation, None, Resource::ReceiptSlots));
         let input = pubrec(runtime, generation, 1);
         runtime.queue(input).unwrap();
         passes_until_wait(runtime);
         let first = ack_wait(runtime);
-        runtime.force_pubrec_capacity = Some((generation, None, Resource::ResultSlots));
+        runtime.test_controls.force_pubrec_capacity =
+            Some((generation, None, Resource::ResultSlots));
         runtime.release_for_test(Resource::ReceiptSlots);
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         passes_until_wait(runtime);
         let second = ack_wait(runtime);
         runtime.release_for_test(Resource::ReceiptSlots);
         let eligible_after_old_reason = runtime.untried_inputs();
         passes_until_wait(runtime);
-        let trace = runtime.selection_trace.take().unwrap_or_default();
-        runtime.force_pubrec_capacity = None;
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
+        runtime.test_controls.force_pubrec_capacity = None;
         runtime.ack_inputs.clear();
         assert_eq!(first, Some(Resource::ReceiptSlots));
         assert_eq!(
@@ -259,16 +266,21 @@ fn a_release_after_the_refusal_in_the_same_pass_permits_one_reconsideration() {
         let (generation, _socket) = connected(runtime, b"same-pass", SessionExpiry::Never);
         let (other, _other_socket) = connected(runtime, b"same-pass-other", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_pubrec_capacity = Some((generation, None, Resource::ResultSlots));
+        runtime.test_controls.force_pubrec_capacity =
+            Some((generation, None, Resource::ResultSlots));
         let input = pubrec(runtime, generation, 1);
         runtime.queue(input).unwrap();
         runtime
             .packet(other, 0x30, unmatched_publication(0))
             .unwrap();
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         let passes = passes_until_wait(runtime);
-        let trace = runtime.selection_trace.take().unwrap_or_default();
-        runtime.force_pubrec_capacity = None;
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
+        runtime.test_controls.force_pubrec_capacity = None;
         let parked = ack_wait(runtime);
         runtime.ack_inputs.clear();
         assert_eq!(parked, Some(Resource::ResultSlots));
@@ -295,7 +307,8 @@ fn a_close_behind_a_parked_acknowledgement_waits_for_its_release() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let (generation, _socket) = connected(runtime, b"retired-parked", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_pubrec_capacity = Some((generation, None, Resource::ReceiptSlots));
+        runtime.test_controls.force_pubrec_capacity =
+            Some((generation, None, Resource::ReceiptSlots));
         let input = pubrec(runtime, generation, 1);
         runtime.queue(input).unwrap();
         passes_until_wait(runtime);
@@ -306,13 +319,17 @@ fn a_close_behind_a_parked_acknowledgement_waits_for_its_release() {
             "a wait after {passes} passes: the close or the acknowledgement left early: {}",
             runtime.rest_report()
         );
-        runtime.force_pubrec_capacity = None;
+        runtime.test_controls.force_pubrec_capacity = None;
         runtime.release_for_test(Resource::ReceiptSlots);
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         until(runtime, |r| {
             r.closing_facts() == 0 && r.ack_inputs.is_empty() && !r.peers.contains_key(&generation)
         });
-        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         let selected = |what: &str| {
             trace
                 .iter()
@@ -338,18 +355,23 @@ fn an_effect_handed_on_releases_an_effect_slot_head_at_an_unchanged_free_count()
         let (generation, _socket) = connected(runtime, b"effect-slot", SessionExpiry::Never);
         let (other, _other_socket) = connected(runtime, b"effect-other", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_pubrec_capacity = Some((generation, None, Resource::EffectSlots));
+        runtime.test_controls.force_pubrec_capacity =
+            Some((generation, None, Resource::EffectSlots));
         let input = pubrec(runtime, generation, 1);
         runtime.queue(input).unwrap();
         passes_until_wait(runtime);
         let free = runtime.ack_inputs.parked().map(|(_, park)| park.free);
         runtime.release_for_test(Resource::ResultSlots);
         let eligible_after_results = runtime.untried_inputs();
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         runtime.packet(other, 0xc0, Vec::new()).unwrap();
         passes_until_wait(runtime);
-        let trace = runtime.selection_trace.take().unwrap_or_default();
-        runtime.force_pubrec_capacity = None;
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
+        runtime.test_controls.force_pubrec_capacity = None;
         let free_after = runtime.owner.outbox().free_slots();
         runtime.ack_inputs.clear();
         assert_eq!(
@@ -380,7 +402,8 @@ fn a_productive_pass_that_leaves_only_a_parked_head_waits_for_its_release() {
         let (generation, _socket) = connected(runtime, b"parked-only", SessionExpiry::Never);
         let (other, _other_socket) = connected(runtime, b"parked-other", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_pubrec_capacity = Some((generation, None, Resource::ExchangeSlots));
+        runtime.test_controls.force_pubrec_capacity =
+            Some((generation, None, Resource::ExchangeSlots));
         let input = pubrec(runtime, generation, 1);
         runtime.queue(input).unwrap();
         runtime
@@ -394,7 +417,7 @@ fn a_productive_pass_that_leaves_only_a_parked_head_waits_for_its_release() {
         let end = runtime.after_pass(!productive, true, now);
         let parked = ack_wait(runtime);
         let report = runtime.rest_report();
-        runtime.force_pubrec_capacity = None;
+        runtime.test_controls.force_pubrec_capacity = None;
         runtime.release_for_test(Resource::ExchangeSlots);
         let signalled = runtime.wake.take();
         let after_release = runtime.after_pass(true, true, now);
@@ -483,7 +506,7 @@ fn continuously_selectable_acknowledgements_leave_the_ordinary_input_the_ninth_s
         };
         runtime.ack_streak = 0;
         runtime.limits.drain_steps = 1;
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         runtime
             .packet(other, 0x30, unmatched_publication(0))
             .unwrap();
@@ -493,7 +516,11 @@ fn continuously_selectable_acknowledgements_leave_the_ordinary_input_the_ninth_s
             }
             runtime.turn_at(Instant::now()).unwrap();
         }
-        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         runtime.limits.drain_steps = Limits::BOUNDED.drain_steps;
         runtime.ack_inputs.clear();
         // The selections of the two lanes, a control input left aside.
@@ -639,7 +666,7 @@ fn work_released_from_aside_steps_on_a_fresh_message_clock() {
             )
             .unwrap();
         assert_eq!(served_frame(runtime, &mut publishing).0, 0x40, "PUBACK");
-        runtime.force_work_capacity = Some(session);
+        runtime.test_controls.force_work_capacity = Some(session);
         subscribed.write_all(&[0x40, 2, held[0], held[1]]).unwrap();
         until(runtime, |r| {
             r.inputs.aside().iter().any(
@@ -647,7 +674,7 @@ fn work_released_from_aside_steps_on_a_fresh_message_clock() {
             )
         });
         quiesce(runtime);
-        runtime.force_work_capacity = None;
+        runtime.test_controls.force_work_capacity = None;
         session_clock.set(SessionClockReading {
             domain: start.domain,
             tick: start.tick + 2_000_000_000,
@@ -697,9 +724,9 @@ fn work_released_from_aside_steps_on_a_fresh_message_clock() {
 /// and its answer held back (`held_results`): every control receipt is
 /// taken, and the collection is outstanding.
 fn hold_registration(runtime: &mut Runtime<'_>) {
-    runtime.hold_receipts_collected = true;
+    runtime.test_controls.hold_receipts_collected = true;
     runtime.queue(Input::MaintainReceipts).unwrap();
-    until(runtime, |r| !r.held_results.is_empty());
+    until(runtime, |r| !r.test_controls.held_results.is_empty());
     assert!(
         runtime.owner.control_receipts_full() && !runtime.owner.collection_ready(),
         "the registration is not outstanding"
@@ -708,8 +735,8 @@ fn hold_registration(runtime: &mut Runtime<'_>) {
 
 /// Lets the held registration answer go.
 fn release_registration(runtime: &mut Runtime<'_>) {
-    runtime.hold_receipts_collected = false;
-    for held in std::mem::take(&mut runtime.held_results) {
+    runtime.test_controls.hold_receipts_collected = false;
+    for held in std::mem::take(&mut runtime.test_controls.held_results) {
         runtime.queue(held).unwrap();
     }
 }
@@ -740,8 +767,8 @@ fn a_packet_refused_for_result_slots_while_the_registration_is_outstanding_asks_
             let (generation, _socket) = peer(runtime);
             quiesce(runtime);
             runtime.maintenance_needed = false;
-            runtime.force_packet_capacity = Some((generation, Resource::ResultSlots));
-            runtime.selection_trace = Some(Vec::new());
+            runtime.test_controls.force_packet_capacity = Some((generation, Resource::ResultSlots));
+            runtime.test_controls.selection_trace = Some(Vec::new());
             let source = runtime.peers.get_mut(&generation).unwrap();
             source.ingress += 1;
             let ping = Input::Packet {
@@ -753,8 +780,12 @@ fn a_packet_refused_for_result_slots_while_the_registration_is_outstanding_asks_
             for _ in 0..8 {
                 runtime.turn_at(Instant::now()).unwrap();
             }
-            let trace = runtime.selection_trace.take().unwrap_or_default();
-            runtime.force_packet_capacity = None;
+            let trace = runtime
+                .test_controls
+                .selection_trace
+                .take()
+                .unwrap_or_default();
+            runtime.test_controls.force_packet_capacity = None;
             runtime.deferred_inputs.clear();
             let refused = trace
                 .iter()
@@ -787,9 +818,10 @@ fn a_control_input_refused_while_its_collection_is_outstanding_lets_the_coordina
             quiesce(runtime);
             hold_registration(runtime);
             quiesce(runtime);
-            runtime.force_result_slots = Some(|input| matches!(input, Input::DiscoverWills));
+            runtime.test_controls.force_result_slots =
+                Some(|input| matches!(input, Input::DiscoverWills));
             runtime.queue(Input::DiscoverWills).unwrap();
-            runtime.selection_trace = Some(Vec::new());
+            runtime.test_controls.selection_trace = Some(Vec::new());
             // Idle passes that end in a wait. The direct durable store's
             // message-expiry sweep takes about as long as its interval on
             // this store, so the wait's instant may be past already: the
@@ -807,19 +839,27 @@ fn a_control_input_refused_while_its_collection_is_outstanding_lets_the_coordina
                 }
                 ends.push(end);
             }
-            let trace = runtime.selection_trace.take().unwrap_or_default();
-            runtime.force_result_slots = None;
+            let trace = runtime
+                .test_controls
+                .selection_trace
+                .take()
+                .unwrap_or_default();
+            runtime.test_controls.force_result_slots = None;
             let refused = trace.iter().any(|line| {
                 line.starts_with("select DiscoverWills") && line.contains("ResultSlots")
             });
             let requests = maintenance_selections(&trace);
             let tail: Vec<&String> = trace.iter().rev().take(6).collect();
-            runtime.selection_trace = Some(Vec::new());
+            runtime.test_controls.selection_trace = Some(Vec::new());
             release_registration(runtime);
             until(runtime, |r| {
                 r.owner.collection_ready() && r.control_inputs.is_empty()
             });
-            let after = runtime.selection_trace.take().unwrap_or_default();
+            let after = runtime
+                .test_controls
+                .selection_trace
+                .take()
+                .unwrap_or_default();
             assert!(refused, "the control input was not refused: {tail:?}");
             assert!(
                 waits != 0,
@@ -870,8 +910,16 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
         hold(runtime, &mut client, b's');
         let armed: Vec<DeadlineToken> = runtime.timers.keys().collect();
         hold(runtime, &mut other, b'o');
-        let in_flight = runtime.held_results.pop().expect("held above");
-        let result = runtime.held_results.pop().expect("held above");
+        let in_flight = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("held above");
+        let result = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("held above");
         let fifth = runtime
             .timers
             .keys()
@@ -904,7 +952,7 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
         }
         let now = Instant::now();
         runtime.timers.rearm(fifth, now);
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         let before = runtime.progress;
         runtime.turn_at(now).unwrap();
         let idle = runtime.progress == before;
@@ -940,7 +988,11 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
                 break true;
             }
         };
-        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         let token = format!("{fifth:?}");
         let stepped = trace
             .iter()
@@ -982,7 +1034,8 @@ fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
         let (a, _a_socket) = connected(runtime, b"deferred-a", SessionExpiry::Never);
         let (b, _b_socket) = connected(runtime, b"deferred-b", SessionExpiry::Never);
         quiesce(runtime);
-        runtime.force_result_slots = Some(|input| matches!(input, Input::Packet { .. }));
+        runtime.test_controls.force_result_slots =
+            Some(|input| matches!(input, Input::Packet { .. }));
         runtime.packet(a, 0x30, unmatched_publication(0)).unwrap();
         runtime.packet(b, 0x30, unmatched_publication(1)).unwrap();
         passes_until_wait(runtime);
@@ -992,12 +1045,12 @@ fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
             .map(input_connection)
             .collect::<Vec<_>>();
         // B's release; A is still refused, and its retry stops the others.
-        runtime.force_result_slots = None;
-        runtime.force_packet_capacity = Some((a, Resource::ResultSlots));
+        runtime.test_controls.force_result_slots = None;
+        runtime.test_controls.force_packet_capacity = Some((a, Resource::ResultSlots));
         runtime.deferred_inputs.retry();
         passes_until_wait(runtime);
         let behind_a = runtime.deferred_inputs.len();
-        runtime.force_packet_capacity = None;
+        runtime.test_controls.force_packet_capacity = None;
         runtime.close(a, "test_lost").unwrap();
         passes_until_wait(runtime);
         let waited = runtime.deferred_inputs.len();
@@ -1075,8 +1128,8 @@ fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
             let (b, _b_socket) = connected(runtime, b"pressure-b", SessionExpiry::Never);
             let (c, _c_socket) = connected(runtime, b"pressure-c", SessionExpiry::Never);
             quiesce(runtime);
-            runtime.hold_receipts_collected = true;
-            runtime.force_packet_capacity = Some((a, Resource::ReceiptSlots));
+            runtime.test_controls.hold_receipts_collected = true;
+            runtime.test_controls.force_packet_capacity = Some((a, Resource::ReceiptSlots));
             runtime.packet(a, 0x30, unmatched_publication(0)).unwrap();
             passes_until_wait(runtime);
             deferred_for_an_effect_slot(runtime, b, vec![0, 1, b't', 0, b'b']);
@@ -1093,7 +1146,7 @@ fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
             runtime.deferred_inputs.retry();
             passes_until_wait(runtime);
             let behind_a = runtime.deferred_inputs.len();
-            runtime.force_packet_capacity = None;
+            runtime.test_controls.force_packet_capacity = None;
             let pressed = runtime.receipt_pressure_blocked;
             runtime.close(a, "test_lost").unwrap();
             passes_until_gone(runtime, a);
@@ -1101,8 +1154,8 @@ fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
             let still_pressed = runtime.receipt_pressure_blocked;
             let report = runtime.rest_report();
             let delivered = (left == 0).then(|| served_frame(runtime, &mut subscribed));
-            runtime.hold_receipts_collected = false;
-            for held in std::mem::take(&mut runtime.held_results) {
+            runtime.test_controls.hold_receipts_collected = false;
+            for held in std::mem::take(&mut runtime.test_controls.held_results) {
                 runtime.queue(held).unwrap();
             }
             quiesce(runtime);
@@ -1146,11 +1199,11 @@ fn a_deferred_head_runs_on_its_release_under_another_connections_receipt_pressur
             let (b, _b_socket) = connected(runtime, b"unrelated-b", SessionExpiry::Never);
             let (d, mut d_socket) = connected(runtime, b"unrelated-d", SessionExpiry::Never);
             quiesce(runtime);
-            runtime.hold_receipts_collected = true;
-            runtime.force_packet_capacity = Some((b, Resource::ResultSlots));
+            runtime.test_controls.hold_receipts_collected = true;
+            runtime.test_controls.force_packet_capacity = Some((b, Resource::ResultSlots));
             runtime.packet(b, 0x30, unmatched_publication(0)).unwrap();
             passes_until_wait(runtime);
-            runtime.force_packet_capacity = Some((a, Resource::ReceiptSlots));
+            runtime.test_controls.force_packet_capacity = Some((a, Resource::ReceiptSlots));
             runtime.packet(a, 0x30, unmatched_publication(1)).unwrap();
             passes_until_wait(runtime);
             let deferred = runtime
@@ -1173,9 +1226,9 @@ fn a_deferred_head_runs_on_its_release_under_another_connections_receipt_pressur
                 .collect::<Vec<_>>();
             let still_pressed = runtime.receipt_pressure_blocked;
             let report = runtime.rest_report();
-            runtime.force_packet_capacity = None;
-            runtime.hold_receipts_collected = false;
-            for held in std::mem::take(&mut runtime.held_results) {
+            runtime.test_controls.force_packet_capacity = None;
+            runtime.test_controls.hold_receipts_collected = false;
+            for held in std::mem::take(&mut runtime.test_controls.held_results) {
                 runtime.queue(held).unwrap();
             }
             quiesce(runtime);

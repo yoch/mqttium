@@ -122,7 +122,7 @@ fn an_expiry_a_detachment_and_an_open_go_together() {
         assert!(runtime.will_connects.is_empty());
         // Nothing leaves for the store before the transport of the lost client
         // has ended.
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.close(leaver, "test_lost").unwrap();
         let deadline = Instant::now() + PATIENCE;
         while runtime.owner.lifecycle_count() < 3 && Instant::now() < deadline {
@@ -134,7 +134,7 @@ fn an_expiry_a_detachment_and_an_open_go_together() {
         assert!(opens.is_some(), "the open is not in the group");
         assert!(detaches.is_some(), "the detachment is not in the group");
         assert_eq!(runtime.owner.lifecycle_count(), 3, "with the expiry");
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         until(runtime, |r| {
             r.session_requests.is_empty()
                 && r.lifecycle.expiries_waiting() == 0
@@ -221,7 +221,7 @@ fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_
         let (reconnect, mut client) =
             reconnect_waiting_behind_live_expiries(runtime, &clock, directory);
         let waiting = runtime.lifecycle.expiries_waiting();
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let deadline = Instant::now() + PATIENCE;
         let mut before = Vec::new();
         let mut after = Vec::new();
@@ -440,7 +440,7 @@ fn reconnect_waiting_behind_live_expiries(
         runtime.dispatch().unwrap();
         thread::sleep(Duration::from_millis(1));
     }
-    runtime.hold_effects = true;
+    runtime.test_controls.hold_effects = true;
     make_due(runtime, clock, count);
     runtime.drain_inputs().unwrap();
     let stored = |r: &Runtime<'_>| {
@@ -642,7 +642,7 @@ fn clients_that_start_anew_go_to_the_store_together() {
             }
             detach(runtime, generation);
         }
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let mut clients: Vec<_> = (0..CLIENTS)
             .map(|n| {
                 let (generation, client) = peer(runtime);
@@ -655,7 +655,7 @@ fn clients_that_start_anew_go_to_the_store_together() {
         });
         pump(runtime);
         let together = runtime.owner.lifecycle_count();
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         for client in &mut clients {
             let (first, body) = served_frame(runtime, client);
             assert_eq!((first, &body[..2]), (0x20, [0, 0].as_slice()));

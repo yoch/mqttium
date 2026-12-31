@@ -3337,39 +3337,7 @@ pub(super) fn runtime_on_boot<'a>(
             line: crate::mono::now(),
         },
         #[cfg(test)]
-        force_result_capacity: None,
-        #[cfg(test)]
-        force_packet_capacity: None,
-        #[cfg(test)]
-        force_ack_capacity: None,
-        #[cfg(test)]
-        forced_release_owed: false,
-        #[cfg(test)]
-        force_pubrec_capacity: None,
-        #[cfg(test)]
-        hold_delivery_claimed: false,
-        #[cfg(test)]
-        hold_effects: false,
-        #[cfg(test)]
-        hold_inbound_released: false,
-        #[cfg(test)]
-        hold_receipts_collected: false,
-        #[cfg(test)]
-        hold_will_page: false,
-        #[cfg(test)]
-        hold_barrier_of: None,
-        #[cfg(test)]
-        hold_lifecycle_plan: false,
-        #[cfg(test)]
-        held_barrier: None,
-        #[cfg(test)]
-        force_result_slots: None,
-        #[cfg(test)]
-        force_work_capacity: None,
-        #[cfg(test)]
-        held_results: Vec::new(),
-        #[cfg(test)]
-        selection_trace: None,
+        test_controls: Default::default(),
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
         timers: super::timers::Timers::default(),
@@ -3380,8 +3348,6 @@ pub(super) fn runtime_on_boot<'a>(
         lifecycle_room_waits: false,
         lifecycle_settle_due: false,
         lifecycle_extra_steps: 0,
-        #[cfg(test)]
-        lifecycle_plans: Vec::new(),
         reply_room_waits: false,
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),

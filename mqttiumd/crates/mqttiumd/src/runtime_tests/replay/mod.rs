@@ -948,7 +948,7 @@ impl World {
     /// held effect would release it, and the coordinator is woken.
     fn grant_forced_release(&mut self) {
         if let Some(runtime) = self.runtime.as_mut()
-            && std::mem::take(&mut runtime.forced_release_owed)
+            && std::mem::take(&mut runtime.test_controls.forced_release_owed)
         {
             runtime.release_for_test(Resource::EffectSlots);
         }

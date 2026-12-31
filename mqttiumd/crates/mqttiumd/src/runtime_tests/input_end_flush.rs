@@ -841,14 +841,14 @@ fn a_close_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
         );
 
         // Stage CloseConnection(g0, CapacityExceeded) + CloseConnection(g1, ProtocolError).
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let one_more = crate::capacities::DEFAULT_INFLIGHT + 1;
         runtime.packet(g0, 0x34, publish_body(one_more)).unwrap();
         runtime.packet(g1, 0x32, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         runtime.packet(g2, 0xc0, Vec::new()).unwrap(); // queued for nested inline dispatch
 
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         // One dispatch: g0's close collects the PINGRESP's receipt and
         // drains again, and the nested drain steps g2's PINGREQ, whose
         // inline dispatch must find the outer dispatch's vectors empty.

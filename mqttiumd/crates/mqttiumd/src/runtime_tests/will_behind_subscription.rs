@@ -90,11 +90,11 @@ fn a_subscription_during_the_read_of_a_will_refuses_neither_the_will_nor_its_cli
     with_runtime(128, |runtime, _| {
         let (subscriber, mut receiving) = connected(runtime, b"dashboard");
         lost_sensor(runtime);
-        runtime.hold_will_page = true;
-        until(runtime, |r| !r.held_results.is_empty());
+        runtime.test_controls.hold_will_page = true;
+        until(runtime, |r| !r.test_controls.held_results.is_empty());
         let mut sensor = returned_sensor(runtime);
         runtime.packet(subscriber, 0x82, subscribe(1)).unwrap();
-        let page = runtime.held_results.pop().unwrap();
+        let page = runtime.test_controls.held_results.pop().unwrap();
         runtime.inputs.push_back(page);
         runtime.drain_inputs().unwrap();
         accepted(runtime, &mut sensor);
@@ -110,21 +110,23 @@ fn a_will_without_room_in_the_box_goes_once_it_empties() {
     with_runtime(128, |runtime, _| {
         let (filler, _pinging) = connected(runtime, b"filler");
         lost_sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+            !r.test_controls.held_results.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && r.inflight.is_empty()
         });
-        let page = runtime.held_results.pop().unwrap();
+        let page = runtime.test_controls.held_results.pop().unwrap();
         runtime.inputs.push_back(page);
         requested_release_wake::fill_the_box(runtime, filler);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.drain_inputs().unwrap();
         assert!(
             runtime.deferred_inputs.holds_will_page(),
             "there was room in the box"
         );
         assert_eq!(runtime.deferred_inputs.retries(), 0);
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         assert_ne!(runtime.dispatch_returning_accepted().unwrap(), 0);
         assert_eq!(
             runtime.deferred_inputs.retries(),
@@ -148,16 +150,18 @@ fn one_subscription_alone_goes_before_a_will_that_is_read() {
     with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
         let (subscriber, _receiving) = qos0_order::client(runtime, b"dashboard", 8);
         lost_sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+            !r.test_controls.held_results.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && r.inflight.is_empty()
         });
         gate.close();
         for id in 1..=2 {
             runtime.packet(subscriber, 0x82, subscribe(id)).unwrap();
         }
         until(runtime, |r| left(r) == 1);
-        let page = runtime.held_results.pop().unwrap();
+        let page = runtime.test_controls.held_results.pop().unwrap();
         runtime.inputs.push_back(page);
         pump(runtime);
         assert!(!runtime.owner.will_status().admission_pending);
@@ -187,14 +191,16 @@ fn no_change_joins_a_group_that_a_page_waits_for() {
     with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
         let clients = [b"one", b"two"].map(|id| qos0_order::client(runtime, id, 8));
         lost_sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+            !r.test_controls.held_results.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && r.inflight.is_empty()
         });
         gate.close();
         runtime.packet(clients[0].0, 0x82, subscribe(1)).unwrap();
         until(runtime, |r| !r.inflight.is_empty());
-        let page = runtime.held_results.pop().unwrap();
+        let page = runtime.test_controls.held_results.pop().unwrap();
         runtime.inputs.push_back(page);
         until(runtime, |r| r.deferred_inputs.holds_will_page());
         runtime.packet(clients[1].0, 0x82, subscribe(1)).unwrap();
@@ -265,8 +271,8 @@ fn a_line_of_subscriptions(read: bool) {
         let (subscriber, mut receiving) = connected(runtime, b"dashboard");
         lost_sensor(runtime);
         if read {
-            runtime.hold_will_page = true;
-            until(runtime, |r| !r.held_results.is_empty());
+            runtime.test_controls.hold_will_page = true;
+            until(runtime, |r| !r.test_controls.held_results.is_empty());
         } else {
             until(runtime, |r| !r.lifecycle_inflight.is_empty());
         }
@@ -275,7 +281,7 @@ fn a_line_of_subscriptions(read: bool) {
         }
         let mut sensor = returned_sensor(runtime);
         assert!(left(runtime) > usize::from(LINE) / 2);
-        if let Some(page) = runtime.held_results.pop() {
+        if let Some(page) = runtime.test_controls.held_results.pop() {
             runtime.inputs.push_back(page);
         }
         accepted(runtime, &mut sensor);
@@ -454,14 +460,16 @@ fn a_change_goes_after_a_page_whose_will_does_not() {
         let (one, _receiving) = qos0_order::client(runtime, b"one", 8);
         let (two, mut receiving) = qos0_order::client(runtime, b"two", 8);
         lost_sensor(runtime);
-        runtime.hold_will_page = true;
+        runtime.test_controls.hold_will_page = true;
         until(runtime, |r| {
-            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+            !r.test_controls.held_results.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && r.inflight.is_empty()
         });
         gate.close();
         runtime.packet(one, 0x82, subscribe(1)).unwrap();
         until(runtime, |r| !r.inflight.is_empty());
-        let page = runtime.held_results.pop().unwrap();
+        let page = runtime.test_controls.held_results.pop().unwrap();
         runtime.inputs.push_back(page);
         until(runtime, |r| r.deferred_inputs.holds_will_page());
         runtime.packet(two, 0x82, subscribe(1)).unwrap();
@@ -771,7 +779,7 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         // is due may go before it.
         gate.grant();
         runtime.writer_results().unwrap();
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let steps = std::mem::replace(&mut runtime.limits.drain_steps, 1);
         let deadline = Instant::now() + PATIENCE;
         while runtime.deferred_inputs.retries() == 0 {
@@ -779,7 +787,7 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
             runtime.drain_inputs().unwrap();
         }
         runtime.limits.drain_steps = steps;
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let lost =
             |r: &Runtime<'_>| (r.peers.get(&slow)).is_none_or(|peer| peer.retire_code().is_some());
         let state = format!(
@@ -822,9 +830,9 @@ fn until_seen(runtime: &mut Runtime<'_>, command: &str, condition: impl Fn(&Runt
     let deadline = Instant::now() + PATIENCE;
     while !condition(runtime) {
         assert!(Instant::now() < deadline, "{command} never seen in flight");
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         pump(runtime);
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         runtime.dispatch().unwrap();
         thread::sleep(Duration::from_millis(1));
     }

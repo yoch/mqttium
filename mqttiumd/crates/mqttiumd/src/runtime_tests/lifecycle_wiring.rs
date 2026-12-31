@@ -119,7 +119,7 @@ fn a_transport_close_admits_no_lifecycle_operation_outside_the_plan() {
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         detached(runtime, "due", 1, 1);
         let (ephemeral, socket) = connected(runtime, b"ephemeral", SessionExpiry::OnDisconnect);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         drop(socket);
         lose(runtime, ephemeral);
         assert!(
@@ -141,7 +141,7 @@ fn a_transport_close_admits_no_lifecycle_operation_outside_the_plan() {
             "the expiry owed the group is not admitted; {}",
             runtime.rest_report()
         );
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         settle(runtime);
     });
 }
@@ -211,7 +211,7 @@ fn an_expiry_is_not_held_back_by_a_stream_of_ephemeral_disconnects() {
 fn a_client_that_comes_back_too_early_does_not_wait_for_the_others() {
     with_runtime(128, |runtime, _| {
         let (first, socket) = connected(runtime, b"rebinding", SessionExpiry::Never);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         let (other, _other_socket) = peer(runtime);
         runtime.connect(other, quiet_connect(b"other")).unwrap();
         read_will_checks(runtime);
@@ -237,7 +237,7 @@ fn a_client_that_comes_back_too_early_does_not_wait_for_the_others() {
             runtime.rest_report()
         );
         runtime.closing_inputs.push_back(closed);
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         settle(runtime);
     });
 }
@@ -252,7 +252,7 @@ fn resumes_crossing_their_expiry(
 ) -> Vec<(ConnectionGeneration, TcpStream)> {
     detached(runtime, "crossing", count, 1);
     clock.set(sample(900_000_000));
-    runtime.hold_effects = true;
+    runtime.test_controls.hold_effects = true;
     let mut sockets = Vec::new();
     for n in 0..count {
         let (generation, socket) = peer(runtime);
@@ -288,7 +288,7 @@ fn the_expiry_of_a_resumed_session_leaves_the_queue() {
         let (generation, socket) = resumed.pop().unwrap();
         drop(socket);
         lose(runtime, generation);
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         group(runtime);
         group(runtime);
         assert_eq!(
@@ -315,7 +315,7 @@ fn a_decision_beside_live_flights_walks_the_other_class_once() {
             walked <= 12,
             "a decision inspected {walked} entries for 12 waiting"
         );
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         settle(runtime);
     });
 }
@@ -424,9 +424,13 @@ fn a_set_is_dispatched_at_its_end_before_any_other_input() {
         }
         read_will_checks(runtime);
         runtime.packet(pinger, 0xc0, vec![]).unwrap();
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         runtime.drain_inputs().unwrap();
-        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         let opened: Vec<usize> = trace
             .iter()
             .enumerate()
@@ -460,12 +464,13 @@ fn a_refused_member_is_admitted_after_a_real_answer() {
         while runtime.lifecycle.expiries_waiting() < 3 {
             runtime.expire_sessions().unwrap();
         }
-        runtime.force_result_slots = Some(|input| matches!(input, Input::ExpireSession { .. }));
+        runtime.test_controls.force_result_slots =
+            Some(|input| matches!(input, Input::ExpireSession { .. }));
         runtime.drain_inputs().unwrap();
         assert!(runtime.lifecycle.latched());
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.owner.lifecycle_count(), 0);
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
         let deadline = Instant::now() + PATIENCE;
         while !expiry_live(runtime) && runtime.lifecycle.expiries_waiting() != 0 {
@@ -509,9 +514,10 @@ fn a_drain_with_lifecycle_sets_stays_within_its_bound() {
         runtime
             .packet(publisher, 0x30, vec![0, 1, b't', b'x'])
             .unwrap();
-        runtime.lifecycle_plans.clear();
+        runtime.test_controls.lifecycle_plans.clear();
         runtime.drain_inputs().unwrap();
         let admitted: usize = runtime
+            .test_controls
             .lifecycle_plans
             .iter()
             .map(|decision| match decision {

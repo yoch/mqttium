@@ -32,12 +32,16 @@ fn a_message_never_sent_that_expires_with_its_session_does_not_stop_the_broker()
         let message = vec![0, 1, b't', 0, 1, 5, 0x02, 0, 0, 0, 60, b'x'];
         runtime.packet(source, 0x32, message).unwrap();
         assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
-        runtime.hold_delivery_claimed = true;
+        runtime.test_controls.hold_delivery_claimed = true;
         let (second, _client) = connected(runtime, b"gone", minute);
-        until(runtime, |r| !r.held_results.is_empty());
+        until(runtime, |r| !r.test_controls.held_results.is_empty());
         runtime.close(second, "test_offline").unwrap();
         quiesce(runtime);
-        let claimed = runtime.held_results.pop().expect("the answer of the claim");
+        let claimed = runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("the answer of the claim");
         runtime.inputs.push_back(claimed);
         quiesce(runtime);
         assert_eq!(runtime.owner.session_owners().count(), 2);

@@ -41,12 +41,12 @@ impl Wills<'_, '_> {
                     (connection, socket)
                 })
                 .into();
-            runtime.hold_will_page = true;
+            runtime.test_controls.hold_will_page = true;
             for (connection, _) in &lost {
                 runtime.close(*connection, "test_close").unwrap();
             }
             until(runtime, |r| {
-                !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
+                !r.test_controls.held_results.is_empty() && r.lifecycle_inflight.is_empty()
             });
             test(&mut Wills { runtime, receivers });
         });
@@ -54,7 +54,12 @@ impl Wills<'_, '_> {
 
     /// The first Will goes to the store.
     fn go(&mut self) {
-        let page = self.runtime.held_results.pop().expect("the first Will");
+        let page = self
+            .runtime
+            .test_controls
+            .held_results
+            .pop()
+            .expect("the first Will");
         self.runtime.queue(page).unwrap();
         self.runtime.drain_inputs().unwrap();
     }
@@ -62,7 +67,7 @@ impl Wills<'_, '_> {
     /// The first Will goes, and `answer` comes in place of what the store says
     /// of it. If it is `fenced`, the store does not execute its command.
     fn go_unheard(&mut self, fenced: bool, answer: impl FnOnce(StoreReply) -> StoreReply) {
-        self.runtime.hold_effects = fenced;
+        self.runtime.test_controls.hold_effects = fenced;
         self.go();
         if fenced {
             let (effect, operation) = pending_will(self.runtime).expect("the command of the Will");
@@ -73,7 +78,7 @@ impl Wills<'_, '_> {
             assert!(self.runtime.writer.try_send_control(fence).is_ok());
             let answer = next_control_reply(self.runtime);
             assert!(matches!(answer, ControlResponse::Lifecycle { .. }));
-            self.runtime.hold_effects = false;
+            self.runtime.test_controls.hold_effects = false;
         }
         let (effect, operation, reply) = withheld_will_answer(self.runtime, |_| true);
         let reply = answer(reply);

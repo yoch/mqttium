@@ -455,10 +455,14 @@ fn a_deadline_armed_due_after_the_scan_ends_the_wait_at_once() {
             "the wait with a due deadline blocks: {waits:?}"
         );
         assert!(before.elapsed() < Duration::from_millis(50));
-        runtime.selection_trace = Some(Vec::new());
+        runtime.test_controls.selection_trace = Some(Vec::new());
         let now = Instant::now();
         let idle = pass(runtime, now);
-        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let trace = runtime
+            .test_controls
+            .selection_trace
+            .take()
+            .unwrap_or_default();
         assert!(!runtime.timers.contains_key(&token), "the token is left");
         assert_eq!(selected_deadlines(&trace, token), 1, "{trace:?}");
         // No second zero wait: the next decision owes nothing at once.

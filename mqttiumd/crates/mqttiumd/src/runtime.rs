@@ -2328,78 +2328,6 @@ struct Runtime<'a> {
     /// [`crate::settings::CAPACITY_WAIT`]: a wait behind other work that progresses is
     /// pressure, however long it lasts.
     progress_at: peer_deadlines::Progress,
-    /// The store result a test makes the core refuse once for want of an
-    /// effect slot, as a full effect box does.
-    #[cfg(test)]
-    force_result_capacity: Option<OperationId>,
-    /// The connection whose every packet a test makes the core refuse for
-    /// this resource (waiting for a delivered result), as a store result
-    /// withheld does.
-    #[cfg(test)]
-    force_packet_capacity: Option<(ConnectionGeneration, Resource)>,
-    /// The connection whose every observed acknowledgement a test makes
-    /// the core refuse for want of a receipt slot, as a full receipt window
-    /// does while its oldest operation's result is outstanding.
-    #[cfg(test)]
-    force_ack_capacity: Option<ConnectionGeneration>,
-    /// A one-shot refusal of `force_result_capacity` fired: the release
-    /// that the refusal simulated the lack of is owed (`release_for_test`).
-    #[cfg(test)]
-    forced_release_owed: bool,
-    /// The PUBRECs of a connection (of one packet identifier, or all) a
-    /// test makes the core refuse for want of this resource while it is
-    /// set, with the resource's wake.
-    #[cfg(test)]
-    force_pubrec_capacity: Option<(ConnectionGeneration, Option<OutboundPacketId>, Resource)>,
-    /// The inputs a test makes the core refuse for want of result slots
-    /// while it is set, as a transition that needs a control receipt does
-    /// while they are all taken.
-    #[cfg(test)]
-    force_result_slots: Option<fn(&Input) -> bool>,
-    /// The session whose work a test makes the core refuse for want of an
-    /// effect slot while it is set, as a full effect box does.
-    #[cfg(test)]
-    force_work_capacity: Option<SessionId>,
-    /// A test holds the next `DeliveryClaimed` result back from the lanes
-    /// (`held_results`), leaving its delivery in `ClaimPending`.
-    #[cfg(test)]
-    hold_delivery_claimed: bool,
-    /// A test keeps every effect in the owner's box while it is set: no
-    /// dispatch hands one on, and no step submits one inline, as a writer
-    /// that takes nothing would.
-    #[cfg(test)]
-    hold_effects: bool,
-    /// The answer of the next committed release of an inbound exchange
-    /// (`InboundReleased`) is held back from the lanes (`held_results`),
-    /// as a writer that has not answered it yet holds it.
-    #[cfg(test)]
-    hold_inbound_released: bool,
-    /// A test holds every answer of a receipt collection back from the
-    /// lanes (`held_results`) while it is set: the collection stays
-    /// outstanding.
-    #[cfg(test)]
-    hold_receipts_collected: bool,
-    /// A test holds the next page with a Will back from the lanes
-    /// (`held_results`): the read stays outstanding in the owner. An empty
-    /// page passes: the first read of a run may come just before the Will.
-    #[cfg(test)]
-    hold_will_page: bool,
-    /// A test holds the answer of this connection's Will barrier back
-    /// (`held_barrier`) and applies it itself.
-    #[cfg(test)]
-    hold_barrier_of: Option<ConnectionGeneration>,
-    /// A test keeps the lifecycle queue from planning while it is set:
-    /// every operation waiting there stays local to the coordinator, as
-    /// behind a lifecycle that admits nothing.
-    #[cfg(test)]
-    hold_lifecycle_plan: bool,
-    #[cfg(test)]
-    held_barrier: Option<ControlResponse>,
-    #[cfg(test)]
-    held_results: Vec<Input>,
-    /// Each selection of `drain_inputs` (runtime tests).
-    #[cfg(test)]
-    selection_trace: Option<Vec<String>>,
     /// `model-trace`: the session and the two generations of a `takeover`
     /// run, whose steps of the core are recorded.
     #[cfg(feature = "model-trace")]
@@ -2433,9 +2361,6 @@ struct Runtime<'a> {
     /// The members of the set just admitted after its first: steps the
     /// drain's budget grows by (`drain_inputs`).
     lifecycle_extra_steps: usize,
-    /// Every decision of the lifecycle choice, in order (tests).
-    #[cfg(test)]
-    lifecycle_plans: Vec<lifecycle_queue::waiting::Decision>,
     /// An input waits for room for the answer of a business request
     /// (`Owner::set_reply_room`): the next disposition of a business
     /// answer takes the refused inputs of every lane back.
@@ -2509,6 +2434,8 @@ struct Runtime<'a> {
     copied_session_change: Option<AppliedSessionChange>,
     #[cfg(feature = "test-hooks")]
     copied_session_close: Option<SessionCloseObservation>,
+    #[cfg(test)]
+    test_controls: TestControls,
 }
 /// The places left in the ordinary lane, `reservations` counted as taken.
 #[inline]
@@ -3378,6 +3305,7 @@ impl Runtime<'_> {
         // until it is put back and disposed of.
         #[cfg(test)]
         let held = self
+            .test_controls
             .held_results
             .iter()
             .filter(|input| matches!(input, Input::StoreResult { .. } | Input::WillPage { .. }))
@@ -3495,7 +3423,7 @@ impl Runtime<'_> {
                 .control_inputs
                 .iter()
                 .chain(self.inputs.all())
-                .chain(self.held_results.iter())
+                .chain(self.test_controls.held_results.iter())
                 .filter(|input| answer_of(input) == Some(*effect))
                 .count();
             assert!(
@@ -3553,7 +3481,7 @@ impl Runtime<'_> {
             .inputs
             .all()
             .chain(self.deferred_inputs.iter())
-            .chain(self.held_results.iter())
+            .chain(self.test_controls.held_results.iter())
             .filter_map(|input| match input {
                 Input::WorkPage { effect, .. } => Some(*effect),
                 _ => None,
@@ -3633,7 +3561,7 @@ impl Runtime<'_> {
             .all()
             .chain(self.control_inputs.iter())
             .chain(self.deferred_inputs.iter())
-            .chain(self.held_results.iter())
+            .chain(self.test_controls.held_results.iter())
             .filter(
                 |input| matches!(input, Input::WillPage { effect, .. } if Some(*effect) == read),
             )
@@ -3696,7 +3624,7 @@ impl Runtime<'_> {
                 let queued_answers = self
                     .inputs
                     .all()
-                    .chain(self.held_results.iter())
+                    .chain(self.test_controls.held_results.iter())
                     .filter(|input| {
                         matches!(input, Input::StoreResult { .. } | Input::WillPage { .. })
                             && !permitted(input)
@@ -4054,7 +3982,7 @@ impl Runtime<'_> {
     /// joins them once such an operation waits.
     fn lifecycle_plan(&mut self) -> Result<bool, Failure> {
         #[cfg(test)]
-        if self.hold_lifecycle_plan {
+        if self.test_controls.hold_lifecycle_plan {
             return Ok(false);
         }
         if self.lifecycle_settle_due {
@@ -4105,7 +4033,9 @@ impl Runtime<'_> {
                 LIFECYCLE_LIMITS,
                 &decided.decision,
             );
-            self.lifecycle_plans.push(decided.decision.clone());
+            self.test_controls
+                .lifecycle_plans
+                .push(decided.decision.clone());
         }
         let planned = self.lifecycle.adopt(decided, signature);
         if let lifecycle_queue::waiting::Planned::Admit(admitted) = planned {
@@ -4215,11 +4145,7 @@ impl Runtime<'_> {
     /// effects held): a lifecycle member may then be refused.
     #[cfg(test)]
     fn lifecycle_refusal_forced(&self) -> bool {
-        self.force_result_capacity.is_some()
-            || self.force_packet_capacity.is_some()
-            || self.force_result_slots.is_some()
-            || self.force_work_capacity.is_some()
-            || self.hold_effects
+        self.test_controls.may_refuse_a_lifecycle_member()
             || FORCE_REPLY_ROOM.with(std::cell::Cell::get).is_some()
             || RESOLUTIONS_UNBOUNDED.with(std::cell::Cell::get)
     }
@@ -5891,7 +5817,7 @@ impl Runtime<'_> {
     fn effects_held(&self) -> bool {
         #[cfg(test)]
         {
-            self.hold_effects
+            self.test_controls.hold_effects
         }
         #[cfg(not(test))]
         {
@@ -8285,55 +8211,13 @@ impl Runtime<'_> {
                     }
                     selected
                 };
+                #[cfg(test)]
+                if self.test_controls.holds_back(&mut input_slot) {
+                    continue;
+                }
                 let Some(input) = input_slot.as_mut() else {
                     break;
                 };
-                #[cfg(test)]
-                if self.hold_delivery_claimed
-                    && matches!(
-                        input,
-                        Input::StoreResult {
-                            reply: StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::DeliveryClaimed { .. }
-                            )),
-                            ..
-                        }
-                    )
-                {
-                    self.hold_delivery_claimed = false;
-                    self.held_results.push(input_slot.take().expect("selected"));
-                    continue;
-                }
-                #[cfg(test)]
-                if self.hold_inbound_released
-                    && matches!(
-                        input,
-                        Input::StoreResult {
-                            reply: StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::InboundReleased { .. }
-                            )),
-                            ..
-                        }
-                    )
-                {
-                    self.hold_inbound_released = false;
-                    self.held_results.push(input_slot.take().expect("selected"));
-                    continue;
-                }
-                #[cfg(test)]
-                if self.hold_receipts_collected && matches!(input, Input::ReceiptsCollected { .. })
-                {
-                    self.held_results.push(input_slot.take().expect("selected"));
-                    continue;
-                }
-                #[cfg(test)]
-                if self.hold_will_page
-                    && matches!(input, Input::WillPage { items, .. } if !items.is_empty())
-                {
-                    self.hold_will_page = false;
-                    self.held_results.push(input_slot.take().expect("selected"));
-                    continue;
-                }
                 // While a generation is closing, an input of it taken is
                 // disposed of, and the last closing fact of one retires
                 // its record once applied.
@@ -8379,7 +8263,11 @@ impl Runtime<'_> {
                     .as_mut()
                     .expect("an input classified for its step");
                 #[cfg(test)]
-                let traced_input = self.selection_trace.is_some().then(|| format!("{input:?}"));
+                let traced_input = self
+                    .test_controls
+                    .selection_trace
+                    .is_some()
+                    .then(|| format!("{input:?}"));
                 #[cfg(feature = "model-trace")]
                 let traced_result = trace_open_result(&self.owner, input);
                 #[cfg(feature = "model-trace")]
@@ -8404,46 +8292,9 @@ impl Runtime<'_> {
                 let mut inline_changed: Option<AppliedSessionChange> = None;
                 let mut inline_error: Option<Failure> = None;
                 #[cfg(test)]
-                let forced = if self
-                    .force_result_capacity
-                    .take_if(|forced| {
-                        matches!(input_slot.as_ref(), Some(Input::StoreResult { operation, .. }) if operation == forced)
-                    })
-                    .is_some()
-                {
-                    self.forced_release_owed = true;
-                    Some((Resource::EffectSlots, WakeCondition::EffectAccepted))
-                } else if let Some((forced, resource)) = self.force_packet_capacity
-                    && matches!(input_slot.as_ref(), Some(Input::Packet { connection, .. }) if *connection == forced)
-                {
-                    Some((resource, WakeCondition::ResultDelivered))
-                } else if let Some(forced) = self.force_result_slots
-                    && input_slot.as_ref().is_some_and(forced)
-                {
-                    Some((Resource::ResultSlots, WakeCondition::ResultDelivered))
-                } else if let Some(forced) = self.force_work_capacity
-                    && matches!(input_slot.as_ref(), Some(Input::WorkAvailable { session }) if *session == forced)
-                {
-                    Some((Resource::EffectSlots, WakeCondition::EffectAccepted))
-                } else if let Some(forced) = self.force_ack_capacity
-                    && matches!(input_slot.as_ref(), Some(Input::ObservedPuback { connection, .. }) if connection.generation == forced)
-                {
-                    Some((Resource::ReceiptSlots, WakeCondition::ResultDelivered))
-                } else if let Some((forced, forced_id, resource)) = self.force_pubrec_capacity
-                    && matches!(input_slot.as_ref(), Some(Input::ObservedQos2Ack { connection, packet_id, .. }) if connection.generation == forced && forced_id.is_none_or(|id| id == *packet_id))
-                {
-                    let wake = match resource {
-                        Resource::EffectSlots => WakeCondition::EffectAccepted,
-                        Resource::Work => WakeCondition::TurnGranted,
-                        Resource::ExchangeSlots
-                        | Resource::PayloadBytes
-                        | Resource::Reservations => WakeCondition::ResourceReleased,
-                        _ => WakeCondition::ResultDelivered,
-                    };
-                    Some((resource, wake))
-                } else {
-                    None
-                };
+                let forced = input_slot
+                    .as_ref()
+                    .and_then(|input| self.test_controls.refusal(input));
                 #[cfg(not(test))]
                 let forced: Option<(Resource, WakeCondition)> = None;
                 // A read of stored work is admitted
@@ -10247,12 +10098,12 @@ impl Runtime<'_> {
         #[cfg(test)]
         self.check_reservations("dispatch");
         #[cfg(test)]
-        if self.hold_effects {
+        if self.test_controls.hold_effects {
             return Ok(0);
         }
         #[cfg(test)]
         if !self.owner.outbox_is_empty()
-            && let Some(trace) = self.selection_trace.as_mut()
+            && let Some(trace) = self.test_controls.selection_trace.as_mut()
         {
             trace.push(format!("dispatch {} effects", self.owner.outbox().len()));
         }
@@ -14773,6 +14624,8 @@ mod sink;
 mod start;
 mod stop;
 pub(crate) mod sys_tree;
+#[cfg(test)]
+mod test_controls;
 pub(crate) mod timers;
 pub(crate) mod turns;
 mod verdict;
@@ -14802,6 +14655,8 @@ use session_requests::SessionRequests;
 use sessions::Sessions;
 pub use start::run;
 pub(crate) use stop::{Fewest, StopPhase, StopWait};
+#[cfg(test)]
+use test_controls::TestControls;
 use turns::{ReadLine, Turns};
 use verdict::Refusal;
 use waiting_frames::{FrameLink, waiting_frames};

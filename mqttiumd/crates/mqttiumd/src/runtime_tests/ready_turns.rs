@@ -314,7 +314,8 @@ fn the_turns_of_many_sessions_leave_its_own_to_another_client() {
         runtime.queue(ping).unwrap();
         assert_eq!(runtime.inputs.len(), LANE_TURNS + 1);
         // All refused: they wait aside, and none of the others is tried.
-        runtime.force_result_slots = Some(|input| matches!(input, Input::WorkAvailable { .. }));
+        runtime.test_controls.force_result_slots =
+            Some(|input| matches!(input, Input::WorkAvailable { .. }));
         WORK_TURNS.with(|turns| turns.borrow_mut().clear());
         pump(runtime);
         assert_eq!(runtime.inputs.aside().len(), LANE_TURNS);
@@ -323,7 +324,7 @@ fn the_turns_of_many_sessions_leave_its_own_to_another_client() {
         runtime.queue_work_front(*last);
         assert!(waits(runtime, &sessions[LANE_TURNS..]));
         // Released, each has its turn, `LANE_TURNS` at most in the lane.
-        runtime.force_result_slots = None;
+        runtime.test_controls.force_result_slots = None;
         runtime.releases.results += 1;
         WORK_TURNS.with(|turns| turns.borrow_mut().clear());
         until(runtime, |r| {

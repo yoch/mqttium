@@ -205,9 +205,9 @@ fn one_case(
         state,
         State::LookupAnswerHeld | State::OpenQueued | State::OpenTaken | State::OpenInWriterLane
     ) {
-        runtime.hold_barrier_of = Some(generation);
+        runtime.test_controls.hold_barrier_of = Some(generation);
     }
-    runtime.hold_lifecycle_plan = state == State::OpenQueued;
+    runtime.test_controls.hold_lifecycle_plan = state == State::OpenQueued;
     let mut intercepted = Vec::new();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let taken = clock.now();
@@ -220,7 +220,7 @@ fn one_case(
                 },
             )
             .unwrap();
-        let answer_held = |r: &Runtime<'_>| r.held_barrier.is_some();
+        let answer_held = |r: &Runtime<'_>| r.test_controls.held_barrier.is_some();
         match state {
             State::LookupQueued => served_until(runtime, &clock, &label, |r| {
                 r.will_connects.contains_key(&generation)
@@ -236,11 +236,11 @@ fn one_case(
             State::LookupAnswerHeld => served_until(runtime, &clock, &label, answer_held),
             State::OpenQueued | State::OpenTaken | State::OpenInWriterLane => {
                 served_until(runtime, &clock, &label, answer_held);
-                runtime.hold_effects = state == State::OpenTaken;
+                runtime.test_controls.hold_effects = state == State::OpenTaken;
                 if state == State::OpenInWriterLane {
                     lane = Some(hold_control_lane(runtime));
                 }
-                let answer = runtime.held_barrier.take().expect("held");
+                let answer = runtime.test_controls.held_barrier.take().expect("held");
                 runtime.apply_control_response(answer).unwrap();
                 served_until(runtime, &clock, &label, |r| {
                     !r.will_connects.contains_key(&generation)
@@ -357,16 +357,16 @@ fn one_case(
     }));
     // What was held is let go: a late lookup answer is applied, the
     // queue plans again, the box empties; a held lane's content is lost.
-    runtime.hold_lifecycle_plan = false;
-    runtime.hold_effects = false;
-    runtime.hold_barrier_of = None;
+    runtime.test_controls.hold_lifecycle_plan = false;
+    runtime.test_controls.hold_effects = false;
+    runtime.test_controls.hold_barrier_of = None;
     if let Some((writers, _)) = lane {
         runtime.writer.threaded_mut().control_sender = writers;
     }
     if let Err(payload) = outcome {
         std::panic::resume_unwind(payload);
     }
-    if let Some(late) = runtime.held_barrier.take() {
+    if let Some(late) = runtime.test_controls.held_barrier.take() {
         runtime.apply_control_response(late).unwrap();
     }
     drop(intercepted);
@@ -523,16 +523,18 @@ fn a_withdrawn_attempt_changes_nothing(state: State) {
             assert!(!before.1.is_empty(), "{label}: its subscription");
             // The attempt: Clean Start and a Will.
             let (generation, mut client) = accepted_peer(runtime);
-            runtime.hold_barrier_of = Some(generation);
+            runtime.test_controls.hold_barrier_of = Some(generation);
             let taken = clock.now();
             let mut attempt = will_connect(client_id, SessionExpiry::Never);
             attempt.version = version;
             attempt.clean_start = true;
             runtime.connect(generation, attempt).unwrap();
-            served_until(runtime, &clock, &label, |r| r.held_barrier.is_some());
+            served_until(runtime, &clock, &label, |r| {
+                r.test_controls.held_barrier.is_some()
+            });
             if state == State::OpenQueued {
-                runtime.hold_lifecycle_plan = true;
-                let answer = runtime.held_barrier.take().expect("held");
+                runtime.test_controls.hold_lifecycle_plan = true;
+                let answer = runtime.test_controls.held_barrier.take().expect("held");
                 runtime.apply_control_response(answer).unwrap();
                 served_until(runtime, &clock, &label, |r| open_queued(r, generation));
             }
@@ -559,9 +561,9 @@ fn a_withdrawn_attempt_changes_nothing(state: State) {
                     && !open_queued(runtime, generation),
                 "{label}: a copy of the attempt was left"
             );
-            runtime.hold_lifecycle_plan = false;
-            runtime.hold_barrier_of = None;
-            if let Some(late) = runtime.held_barrier.take() {
+            runtime.test_controls.hold_lifecycle_plan = false;
+            runtime.test_controls.hold_barrier_of = None;
+            if let Some(late) = runtime.test_controls.held_barrier.take() {
                 runtime.apply_control_response(late).unwrap();
             }
             let (kind, body) = served_frame(runtime, &mut neighbour_client);
@@ -650,13 +652,13 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
         });
         let clock = crate::mono::Frozen::at(Instant::now());
         let (successor, mut client) = accepted_peer(runtime);
-        runtime.hold_barrier_of = Some(successor);
+        runtime.test_controls.hold_barrier_of = Some(successor);
         let taken = clock.now();
         runtime
             .wait_for_credentials(successor, alice(client_id, codec::Version::V5))
             .unwrap();
         served_until(runtime, &clock, &label, |r| {
-            !r.peers.contains_key(&incumbent) && r.held_barrier.is_some()
+            !r.peers.contains_key(&incumbent) && r.test_controls.held_barrier.is_some()
         });
         // A reload that narrows alice's reading, and stalls.
         runtime.reload.test_deferrals = u32::MAX;
@@ -668,9 +670,9 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
         runtime.reload.request.raise();
         runtime.reload_if_asked().unwrap();
         assert!(runtime.reload.event.is_some(), "{label}: no reload");
-        let answer = runtime.held_barrier.take().expect("held");
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         // A second lookup's answer is held too.
-        runtime.hold_barrier_of = Some(successor);
+        runtime.test_controls.hold_barrier_of = Some(successor);
         runtime.apply_control_response(answer).unwrap();
         served_until(runtime, &clock, &label, |r| r.reload_holds(successor));
         if let AfterReloadHold::SecondLookup = after {
@@ -681,7 +683,7 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
             // budget.
             runtime.reload.test_deferrals = 0;
             let patience = Instant::now() + PATIENCE;
-            while runtime.reload.event.is_some() || runtime.held_barrier.is_none() {
+            while runtime.reload.event.is_some() || runtime.test_controls.held_barrier.is_none() {
                 assert!(
                     Instant::now() < patience && clock.now() < taken + CONNECT_DEADLINE / 2,
                     "{label}: the reload did not end: {:?}, waits for its lookup {:?}, \
@@ -730,9 +732,9 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
                 at - taken
             );
         }
-        runtime.hold_barrier_of = None;
+        runtime.test_controls.hold_barrier_of = None;
         runtime.reload.test_deferrals = 0;
-        if let Some(late) = runtime.held_barrier.take() {
+        if let Some(late) = runtime.test_controls.held_barrier.take() {
             runtime.apply_control_response(late).unwrap();
         }
         served_until(runtime, &clock, &label, |r| {
@@ -785,10 +787,12 @@ fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
         let client_id = b"withdrawn-successor";
         let clock = crate::mono::Frozen::at(Instant::now());
         let (first, first_client) = accepted_peer(runtime);
-        runtime.hold_barrier_of = Some(first);
+        runtime.test_controls.hold_barrier_of = Some(first);
         let taken = clock.now();
         runtime.connect(first, connect_packet(client_id)).unwrap();
-        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        served_until(runtime, &clock, label, |r| {
+            r.test_controls.held_barrier.is_some()
+        });
         clock.advance(CONNECT_DEADLINE / 2);
         let (second, mut second_client) = accepted_peer(runtime);
         runtime.connect(second, connect_packet(client_id)).unwrap();
@@ -836,13 +840,13 @@ fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
             r.peers.get(&second).is_some_and(|peer| peer.connected)
         });
         assert!(
-            runtime.held_barrier.is_some(),
+            runtime.test_controls.held_barrier.is_some(),
             "{label}: the first's late answer was read"
         );
         let (kind, body) = served_frame(runtime, &mut second_client);
         assert_eq!((kind, body.get(1)), (0x20, Some(&0)), "{label}: CONNACK");
-        runtime.hold_barrier_of = None;
-        if let Some(late) = runtime.held_barrier.take() {
+        runtime.test_controls.hold_barrier_of = None;
+        if let Some(late) = runtime.test_controls.held_barrier.take() {
             runtime.apply_control_response(late).unwrap();
         }
         drop(first_client);
@@ -1045,20 +1049,22 @@ fn a_fresh_reload_does_not_close_a_connect_past_its_budget() {
         configure(runtime, &write_config_of(directory, &[ALICE], None));
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, mut client) = accepted_peer(runtime);
-        runtime.hold_barrier_of = Some(generation);
+        runtime.test_controls.hold_barrier_of = Some(generation);
         let taken = clock.now();
         runtime
             .wait_for_credentials(generation, alice(b"fresh-reload", codec::Version::V5))
             .unwrap();
-        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        served_until(runtime, &clock, label, |r| {
+            r.test_controls.held_barrier.is_some()
+        });
         clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
         write_config_of(directory, &[], None);
         runtime.reload.request.raise();
-        runtime.hold_barrier_of = None;
+        runtime.test_controls.hold_barrier_of = None;
         runtime.turn_at(clock.now()).unwrap();
         assert!(ended(runtime, generation), "{label}: not ended by the turn");
         // The lookup's answer, read after, is ignored.
-        if let Some(late) = runtime.held_barrier.take() {
+        if let Some(late) = runtime.test_controls.held_barrier.take() {
             runtime.apply_control_response(late).unwrap();
         }
         served_until(runtime, &clock, label, |r| {
@@ -1642,23 +1648,23 @@ fn reach(
                 // The takeover begins before the reload holds it: the Will
                 // lookup's answer, held, is applied once the reload is
                 // under way.
-                runtime.hold_barrier_of = Some(generation);
+                runtime.test_controls.hold_barrier_of = Some(generation);
             }
             alice_taken(runtime, clock, label, generation, &client_id);
             if takeover {
                 let old = incumbent.as_ref().expect("an incumbent").0;
                 served_until(runtime, clock, label, |r| {
-                    !r.peers.contains_key(&old) && r.held_barrier.is_some()
+                    !r.peers.contains_key(&old) && r.test_controls.held_barrier.is_some()
                 });
                 stalled_reload(runtime);
-                runtime.hold_barrier_of = None;
-                let answer = runtime.held_barrier.take().expect("held");
+                runtime.test_controls.hold_barrier_of = None;
+                let answer = runtime.test_controls.held_barrier.take().expect("held");
                 runtime.apply_control_response(answer).unwrap();
             }
             served_until(runtime, clock, label, |r| r.reload_holds(generation));
         }
         Row::WillLookup | Row::OpenUnplanned | Row::OpenWithOwner | Row::RefusalInOutbox => {
-            runtime.hold_barrier_of = Some(generation);
+            runtime.test_controls.hold_barrier_of = Some(generation);
             let connect = if row == Row::OpenWithOwner {
                 will_connect(&client_id, SessionExpiry::After(600))
             } else {
@@ -1667,19 +1673,20 @@ fn reach(
             runtime.connect(generation, connect).unwrap();
             let old = incumbent.as_ref().map(|(old, _)| *old);
             served_until(runtime, clock, label, |r| {
-                r.held_barrier.is_some() && old.is_none_or(|old| !r.peers.contains_key(&old))
+                r.test_controls.held_barrier.is_some()
+                    && old.is_none_or(|old| !r.peers.contains_key(&old))
             });
             match row {
-                Row::WillLookup => reached.late = runtime.held_barrier.take(),
+                Row::WillLookup => reached.late = runtime.test_controls.held_barrier.take(),
                 Row::OpenUnplanned => {
-                    runtime.hold_lifecycle_plan = true;
-                    let answer = runtime.held_barrier.take().expect("held");
+                    runtime.test_controls.hold_lifecycle_plan = true;
+                    let answer = runtime.test_controls.held_barrier.take().expect("held");
                     runtime.apply_control_response(answer).unwrap();
                     served_until(runtime, clock, label, |r| open_queued(r, generation));
                 }
                 Row::OpenWithOwner => {
-                    runtime.hold_effects = true;
-                    let answer = runtime.held_barrier.take().expect("held");
+                    runtime.test_controls.hold_effects = true;
+                    let answer = runtime.test_controls.held_barrier.take().expect("held");
                     runtime.apply_control_response(answer).unwrap();
                     served_until(runtime, clock, label, |r| {
                         !open_queued(r, generation)
@@ -1688,11 +1695,11 @@ fn reach(
                 }
                 _ => {
                     let lane = hold_control_lane(runtime);
-                    let answer = runtime.held_barrier.take().expect("held");
+                    let answer = runtime.test_controls.held_barrier.take().expect("held");
                     runtime.apply_control_response(answer).unwrap();
                     let refusal = refused_by_the_store(runtime, clock, label, generation, &lane.1);
                     runtime.writer.threaded_mut().control_sender = lane.0;
-                    runtime.hold_effects = true;
+                    runtime.test_controls.hold_effects = true;
                     runtime.apply_control_response(refusal).unwrap();
                     runtime.drain_inputs().unwrap();
                     assert!(
@@ -1718,7 +1725,7 @@ fn reach(
                 }
                 Row::CommittedInOutbox => {
                     let answer = intercept_open_answer(runtime, clock, label, generation);
-                    runtime.hold_effects = true;
+                    runtime.test_controls.hold_effects = true;
                     runtime.apply_control_response(answer).unwrap();
                     runtime.drain_inputs().unwrap();
                     assert!(
@@ -1761,14 +1768,15 @@ fn reach(
             }
         }
         Row::RefusalQueued => {
-            runtime.hold_barrier_of = Some(generation);
+            runtime.test_controls.hold_barrier_of = Some(generation);
             alice_taken(runtime, clock, label, generation, &client_id);
             let old = incumbent.as_ref().map(|(old, _)| *old);
             served_until(runtime, clock, label, |r| {
-                r.held_barrier.is_some() && old.is_none_or(|old| !r.peers.contains_key(&old))
+                r.test_controls.held_barrier.is_some()
+                    && old.is_none_or(|old| !r.peers.contains_key(&old))
             });
             let lane = hold_control_lane(runtime);
-            let answer = runtime.held_barrier.take().expect("held");
+            let answer = runtime.test_controls.held_barrier.take().expect("held");
             runtime.apply_control_response(answer).unwrap();
             let refusal = refused_by_the_store(runtime, clock, label, generation, &lane.1);
             runtime.writer.threaded_mut().control_sender = lane.0;
@@ -1838,7 +1846,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         // Rows 10 and 11: dispatch is let go before the turn, and every
         // frame offered to the connection is counted.
         let offers = matches!(row, Row::CommittedInOutbox | Row::RefusalInOutbox).then(|| {
-            runtime.hold_effects = false;
+            runtime.test_controls.hold_effects = false;
             offers_of(runtime, generation)
         });
         // And the TLS connection taken first ends its stream: its end, read
@@ -1849,7 +1857,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         }
         // Row 6: planning is let go before the turn.
         if row == Row::OpenUnplanned {
-            runtime.hold_lifecycle_plan = false;
+            runtime.test_controls.hold_lifecycle_plan = false;
         }
         // Row 13: a stale CONNECT entry, due at the turn, for a connection
         // whose success is queued.
@@ -1952,9 +1960,9 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
             Owed::Unreachable(_) => unreachable!(),
         }
         // The later events: what was held is let go.
-        runtime.hold_lifecycle_plan = false;
-        runtime.hold_effects = false;
-        runtime.hold_barrier_of = None;
+        runtime.test_controls.hold_lifecycle_plan = false;
+        runtime.test_controls.hold_effects = false;
+        runtime.test_controls.hold_barrier_of = None;
         runtime.reload.test_deferrals = 0;
         runtime.auth.allow_checks(None);
         if let Some((writers, _)) = reached.lane.take() {
@@ -2341,7 +2349,7 @@ fn a_planned_set_is_cut_short(takeover: bool, cut: SetCut, why: &str) {
         let client_id = b"set-last".as_slice();
         let incumbent = takeover.then(|| incumbent_of(runtime, client_id, false));
         let clock = crate::mono::Frozen::at(Instant::now());
-        runtime.hold_lifecycle_plan = true;
+        runtime.test_controls.hold_lifecycle_plan = true;
         let mut beside = Vec::new();
         for n in 0..BESIDE {
             let (other, other_client) = peer(runtime);
@@ -2365,21 +2373,21 @@ fn a_planned_set_is_cut_short(takeover: bool, cut: SetCut, why: &str) {
             // What the core takes stays there.
             SetCut::StepBudget => {
                 runtime.limits.drain_steps = 1;
-                runtime.hold_effects = true;
+                runtime.test_controls.hold_effects = true;
             }
-            SetCut::Refused => runtime.force_result_slots = Some(second_member),
+            SetCut::Refused => runtime.test_controls.force_result_slots = Some(second_member),
         }
-        runtime.lifecycle_plans.clear();
-        runtime.hold_lifecycle_plan = false;
+        runtime.test_controls.lifecycle_plans.clear();
+        runtime.test_controls.hold_lifecycle_plan = false;
         runtime.drain_inputs().unwrap();
         // The set was planned whole, and stepped member by member.
         assert!(
             matches!(
-                runtime.lifecycle_plans.first(),
+                runtime.test_controls.lifecycle_plans.first(),
                 Some(lifecycle_queue::waiting::Decision::Admit(set)) if set.len() == BESIDE + 1
             ),
             "{label}: {:?}",
-            runtime.lifecycle_plans
+            runtime.test_controls.lifecycle_plans
         );
         assert_eq!(
             runtime.lifecycle.planned_len(),
@@ -2407,8 +2415,8 @@ fn a_planned_set_is_cut_short(takeover: bool, cut: SetCut, why: &str) {
         assert!(ended(runtime, generation), "{label}: not ended");
         // Every hold let go: the connection ends as its cell says.
         runtime.limits.drain_steps = Limits::BOUNDED.drain_steps;
-        runtime.hold_effects = false;
-        runtime.force_result_slots = None;
+        runtime.test_controls.hold_effects = false;
+        runtime.test_controls.force_result_slots = None;
         served_until(runtime, &clock, &label, |r| {
             assert_eq!(r.lifecycle.planned_len(), 0, "{label}: at a turn's start");
             !r.peers.contains_key(&generation)
@@ -2627,13 +2635,15 @@ fn capacity_refusal_past_deadline(order: RefusalOrder) {
             .then(|| tls_draining_peer(runtime, directory, &clock, &label));
         clock.advance(Duration::from_millis(1));
         let (refused, mut client) = peer(runtime);
-        runtime.hold_barrier_of = Some(refused);
+        runtime.test_controls.hold_barrier_of = Some(refused);
         runtime
             .connect(refused, connect_packet(b"capacity-late"))
             .unwrap();
-        served_until(runtime, &clock, &label, |r| r.held_barrier.is_some());
+        served_until(runtime, &clock, &label, |r| {
+            r.test_controls.held_barrier.is_some()
+        });
         let lane = hold_control_lane(runtime);
-        let answer = runtime.held_barrier.take().expect("held");
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(answer).unwrap();
         let refusal = refused_by_the_store(runtime, &clock, &label, refused, &lane.1);
         runtime.writer.threaded_mut().control_sender = lane.0;
@@ -2694,13 +2704,15 @@ fn capacity_refusal_past_deadline_own_tls_close() {
         let label = "own TLS close";
         let clock = crate::mono::Frozen::at(Instant::now());
         let (refused, mut client) = tls_test_peer(runtime, directory);
-        runtime.hold_barrier_of = Some(refused);
+        runtime.test_controls.hold_barrier_of = Some(refused);
         runtime
             .connect(refused, connect_packet(b"capacity-own-tls"))
             .unwrap();
-        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        served_until(runtime, &clock, label, |r| {
+            r.test_controls.held_barrier.is_some()
+        });
         let lane = hold_control_lane(runtime);
-        let answer = runtime.held_barrier.take().expect("held");
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(answer).unwrap();
         let refusal = refused_by_the_store(runtime, &clock, label, refused, &lane.1);
         runtime.writer.threaded_mut().control_sender = lane.0;
@@ -2756,7 +2768,7 @@ fn committed_open_past_deadline_reconciles_persistent_will_without_reentry() {
             )
             .unwrap();
         let answer = intercept_open_answer(runtime, &clock, label, generation);
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.apply_control_response(answer).unwrap();
         runtime.drain_inputs().unwrap();
         assert!(
@@ -2767,7 +2779,7 @@ fn committed_open_past_deadline_reconciles_persistent_will_without_reentry() {
         clock.advance(at - clock.now());
         runtime.turn_at(clock.now()).unwrap();
         assert!(ended(runtime, generation), "{label}: not ended by the turn");
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         served_until(runtime, &clock, label, |r| {
             !r.peers.contains_key(&generation) && quiet(r) && held_of(directory, client_id).3 > 0
         });
@@ -2819,12 +2831,12 @@ fn a_takeover_waiting_for_its_will_barrier_ignores_the_late_answer() {
             connected_version(runtime, client_id, codec::Version::V5);
         let clock = crate::mono::Frozen::at(Instant::now());
         let (successor, mut client) = tls_test_peer(runtime, directory);
-        runtime.hold_barrier_of = Some(successor);
+        runtime.test_controls.hold_barrier_of = Some(successor);
         runtime
             .connect(successor, connect_packet(client_id))
             .unwrap();
         served_until(runtime, &clock, label, |r| {
-            !r.peers.contains_key(&incumbent) && r.held_barrier.is_some()
+            !r.peers.contains_key(&incumbent) && r.test_controls.held_barrier.is_some()
         });
         assert!(runtime.takeover_begun(successor), "{label}: no takeover");
         let pause = runtime.peers[&successor].io.wire_pause();
@@ -2845,7 +2857,7 @@ fn a_takeover_waiting_for_its_will_barrier_ignores_the_late_answer() {
                 .is_some_and(|p| p.retire_code().is_some()),
             "{label}: the TLS connection is not retiring"
         );
-        let answer = runtime.held_barrier.take().expect("held");
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(answer).unwrap();
         runtime.pump_will_connects().unwrap();
         assert!(
@@ -3390,14 +3402,14 @@ fn abandon_leaves_the_will_waiters(retry: bool) {
             connected_version(runtime, client_id, codec::Version::V5);
         let clock = crate::mono::Frozen::at(Instant::now());
         let (successor, mut client) = tls_test_peer(runtime, directory);
-        runtime.hold_barrier_of = Some(successor);
+        runtime.test_controls.hold_barrier_of = Some(successor);
         runtime
             .connect(successor, connect_packet(client_id))
             .unwrap();
         served_until(runtime, &clock, label, |r| {
-            !r.peers.contains_key(&incumbent) && r.held_barrier.is_some()
+            !r.peers.contains_key(&incumbent) && r.test_controls.held_barrier.is_some()
         });
-        let mut late = runtime.held_barrier.take();
+        let mut late = runtime.test_controls.held_barrier.take();
         if retry {
             // The answer: a Will is still owed; the barrier is retried.
             drop(late.take());
@@ -3427,7 +3439,7 @@ fn abandon_leaves_the_will_waiters(retry: bool) {
             clock.advance(Duration::from_millis(200));
             runtime.turn_at(clock.now()).unwrap();
             assert!(
-                runtime.held_barrier.is_none(),
+                runtime.test_controls.held_barrier.is_none(),
                 "{label}: the barrier was sent again"
             );
         } else {
@@ -3460,7 +3472,7 @@ fn abandon_leaves_the_will_waiters(retry: bool) {
                     .is_none(),
             "{label}: the attempt was advanced"
         );
-        runtime.hold_barrier_of = None;
+        runtime.test_controls.hold_barrier_of = None;
         drop(release);
         pause.hold_output(false);
         served_until(runtime, &clock, label, |r| {
@@ -3503,12 +3515,12 @@ fn abandon_on_input_end_leaves_the_reload_hold_at_once() {
         let (incumbent, _incumbent_client) = incumbent_of(runtime, client_id, true);
         let clock = crate::mono::Frozen::at(Instant::now());
         let (held, mut client) = tls_test_peer(runtime, directory);
-        runtime.hold_barrier_of = Some(held);
+        runtime.test_controls.hold_barrier_of = Some(held);
         runtime
             .wait_for_credentials(held, alice(client_id, codec::Version::V5))
             .unwrap();
         served_until(runtime, &clock, label, |r| {
-            !r.peers.contains_key(&incumbent) && r.held_barrier.is_some()
+            !r.peers.contains_key(&incumbent) && r.test_controls.held_barrier.is_some()
         });
         runtime.reload.test_deferrals = u32::MAX;
         write_config_of(
@@ -3518,8 +3530,8 @@ fn abandon_on_input_end_leaves_the_reload_hold_at_once() {
         );
         runtime.reload.request.raise();
         runtime.reload_if_asked().unwrap();
-        runtime.hold_barrier_of = None;
-        let answer = runtime.held_barrier.take().expect("held");
+        runtime.test_controls.hold_barrier_of = None;
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(answer).unwrap();
         served_until(runtime, &clock, label, |r| r.reload_holds(held));
         assert!(runtime.takeover_begun(held), "{label}: no takeover");
@@ -3562,7 +3574,7 @@ fn abandon_on_input_end_leaves_the_lifecycle_queue_at_once() {
             connected_version(runtime, client_id, codec::Version::V5);
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, mut client) = tls_test_peer(runtime, directory);
-        runtime.hold_barrier_of = Some(generation);
+        runtime.test_controls.hold_barrier_of = Some(generation);
         runtime
             .connect(
                 generation,
@@ -3570,11 +3582,11 @@ fn abandon_on_input_end_leaves_the_lifecycle_queue_at_once() {
             )
             .unwrap();
         served_until(runtime, &clock, label, |r| {
-            !r.peers.contains_key(&incumbent) && r.held_barrier.is_some()
+            !r.peers.contains_key(&incumbent) && r.test_controls.held_barrier.is_some()
         });
-        runtime.hold_lifecycle_plan = true;
-        runtime.hold_barrier_of = None;
-        let answer = runtime.held_barrier.take().expect("held");
+        runtime.test_controls.hold_lifecycle_plan = true;
+        runtime.test_controls.hold_barrier_of = None;
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(answer).unwrap();
         served_until(runtime, &clock, label, |r| open_queued(r, generation));
         served_until(runtime, &clock, label, quiet_but_the_queue);
@@ -3588,7 +3600,7 @@ fn abandon_on_input_end_leaves_the_lifecycle_queue_at_once() {
                     .any(|p| p.connection == generation && p.operation.is_none()),
             "{label}: the retiring connection's open still waits"
         );
-        runtime.hold_lifecycle_plan = false;
+        runtime.test_controls.hold_lifecycle_plan = false;
         pause.hold_output(false);
         served_until(runtime, &clock, label, |r| {
             !r.peers.contains_key(&generation) && quiet(r)
@@ -3677,11 +3689,13 @@ fn a_due_connect_behind_an_earlier_entry_of_another_kind_is_expired() {
         });
         assert_eq!(read_frame(&mut idle_client).0, 0x20, "{label}");
         let (generation, mut client) = peer(runtime);
-        runtime.hold_barrier_of = Some(generation);
+        runtime.test_controls.hold_barrier_of = Some(generation);
         runtime
             .connect(generation, connect_packet(b"head-late"))
             .unwrap();
-        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        served_until(runtime, &clock, label, |r| {
+            r.test_controls.held_barrier.is_some()
+        });
         let at = budget_end(runtime, generation);
         clock.advance(at - clock.now());
         let (head, _, kind) = runtime.peer_deadlines.first().expect("an entry");
@@ -3691,8 +3705,8 @@ fn a_due_connect_behind_an_earlier_entry_of_another_kind_is_expired() {
         );
         runtime.turn_at(clock.now()).unwrap();
         assert!(ended(runtime, generation), "{label}: not ended by the turn");
-        runtime.hold_barrier_of = None;
-        let late = runtime.held_barrier.take().expect("held");
+        runtime.test_controls.hold_barrier_of = None;
+        let late = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(late).unwrap();
         served_until(runtime, &clock, label, |r| {
             !r.peers.contains_key(&generation)
@@ -3722,16 +3736,18 @@ fn two_connects_past_their_budget_are_decided_before_either_closes() {
         let (tls, mut tls_client, late) = tls_draining_peer(runtime, directory, &clock, label);
         clock.advance(Duration::from_millis(1));
         let (queued, mut client) = peer(runtime);
-        runtime.hold_barrier_of = Some(queued);
+        runtime.test_controls.hold_barrier_of = Some(queued);
         runtime
             .connect(queued, connect_packet(b"two-queued"))
             .unwrap();
-        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
-        runtime.hold_lifecycle_plan = true;
-        let answer = runtime.held_barrier.take().expect("held");
+        served_until(runtime, &clock, label, |r| {
+            r.test_controls.held_barrier.is_some()
+        });
+        runtime.test_controls.hold_lifecycle_plan = true;
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(answer).unwrap();
         served_until(runtime, &clock, label, |r| open_queued(r, queued));
-        runtime.hold_lifecycle_plan = false;
+        runtime.test_controls.hold_lifecycle_plan = false;
         let at = budget_end(runtime, queued);
         assert!(
             budget_end(runtime, tls) < at,
@@ -3783,12 +3799,12 @@ fn a_connect_deadline_extended_by_its_takeover_expires_at_its_extension() {
             connected_version(runtime, client_id, codec::Version::V5);
         let clock = crate::mono::Frozen::at(Instant::now());
         let (successor, mut client) = accepted_peer(runtime);
-        runtime.hold_barrier_of = Some(successor);
+        runtime.test_controls.hold_barrier_of = Some(successor);
         runtime
             .connect(successor, connect_packet(client_id))
             .unwrap();
         served_until(runtime, &clock, label, |r| {
-            !r.peers.contains_key(&incumbent) && r.held_barrier.is_some()
+            !r.peers.contains_key(&incumbent) && r.test_controls.held_barrier.is_some()
         });
         assert!(runtime.takeover_begun(successor), "{label}: no takeover");
         let extended = budget_end(runtime, successor);
@@ -3840,8 +3856,8 @@ fn a_connect_deadline_extended_by_its_takeover_expires_at_its_extension() {
             ended(runtime, successor),
             "{label}: not expired at its extension"
         );
-        runtime.hold_barrier_of = None;
-        if let Some(late) = runtime.held_barrier.take() {
+        runtime.test_controls.hold_barrier_of = None;
+        if let Some(late) = runtime.test_controls.held_barrier.take() {
             runtime.apply_control_response(late).unwrap();
         }
         served_until(runtime, &clock, label, |r| {
@@ -3870,7 +3886,7 @@ fn an_input_end_does_not_admit_an_unsubmitted_open() {
         let client_id = b"input-end-open";
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, _client) = accepted_peer(runtime);
-        runtime.hold_lifecycle_plan = true;
+        runtime.test_controls.hold_lifecycle_plan = true;
         runtime
             .connect(
                 generation,
@@ -3880,7 +3896,7 @@ fn an_input_end_does_not_admit_an_unsubmitted_open() {
         served_until(runtime, &clock, label, |r| open_queued(r, generation));
         served_until(runtime, &clock, label, quiet_but_the_queue);
         let before = held_of(directory, client_id);
-        runtime.hold_lifecycle_plan = false;
+        runtime.test_controls.hold_lifecycle_plan = false;
         runtime.on_input_ended(generation, "eof").unwrap();
         assert!(
             runtime
@@ -3934,14 +3950,16 @@ fn reload_victims_in_order(tls_first: bool) {
         };
         let early = tls_first.then(|| established(runtime));
         let (b, mut b_client) = accepted_peer(runtime);
-        runtime.hold_barrier_of = Some(b);
+        runtime.test_controls.hold_barrier_of = Some(b);
         runtime
             .wait_for_credentials(b, alice(b"victim-pending", codec::Version::V5))
             .unwrap();
-        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        served_until(runtime, &clock, label, |r| {
+            r.test_controls.held_barrier.is_some()
+        });
         let lane = hold_control_lane(runtime);
-        runtime.hold_barrier_of = None;
-        let answer = runtime.held_barrier.take().expect("held");
+        runtime.test_controls.hold_barrier_of = None;
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(answer).unwrap();
         let refusal = refused_by_the_store(runtime, &clock, label, b, &lane.1);
         runtime.writer.threaded_mut().control_sender = lane.0;
@@ -4076,7 +4094,7 @@ fn a_refusal_over_the_clients_maximum_is_journalled_unanswered() {
         let label = "over the maximum";
         let clock = crate::mono::Frozen::at(Instant::now());
         let (refused, mut client) = accepted_peer(runtime);
-        runtime.hold_barrier_of = Some(refused);
+        runtime.test_controls.hold_barrier_of = Some(refused);
         runtime
             .connect(
                 refused,
@@ -4086,10 +4104,12 @@ fn a_refusal_over_the_clients_maximum_is_journalled_unanswered() {
                 },
             )
             .unwrap();
-        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        served_until(runtime, &clock, label, |r| {
+            r.test_controls.held_barrier.is_some()
+        });
         let lane = hold_control_lane(runtime);
-        runtime.hold_barrier_of = None;
-        let answer = runtime.held_barrier.take().expect("held");
+        runtime.test_controls.hold_barrier_of = None;
+        let answer = runtime.test_controls.held_barrier.take().expect("held");
         runtime.apply_control_response(answer).unwrap();
         let refusal = refused_by_the_store(runtime, &clock, label, refused, &lane.1);
         runtime.writer.threaded_mut().control_sender = lane.0;
@@ -4142,16 +4162,16 @@ fn an_incumbent_taken_over_by_a_connect_that_expires_still_detaches_and_publishe
         );
         let clock = crate::mono::Frozen::at(Instant::now());
         let (successor, mut successor_client) = accepted_peer(runtime);
-        runtime.hold_barrier_of = Some(successor);
+        runtime.test_controls.hold_barrier_of = Some(successor);
         runtime
             .connect(successor, connect_packet(&client_id))
             .unwrap();
         served_until(runtime, &clock, label, |r| {
-            r.held_barrier.is_some() && !r.peers.contains_key(&incumbent)
+            r.test_controls.held_barrier.is_some() && !r.peers.contains_key(&incumbent)
         });
         assert!(runtime.takeover_begun(successor), "{label}: no takeover");
-        let late = runtime.held_barrier.take().expect("held");
-        runtime.hold_barrier_of = None;
+        let late = runtime.test_controls.held_barrier.take().expect("held");
+        runtime.test_controls.hold_barrier_of = None;
         let at = budget_end(runtime, successor);
         clock.advance(at - clock.now());
         runtime.turn_at(clock.now()).unwrap();

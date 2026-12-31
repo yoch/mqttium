@@ -229,14 +229,14 @@ fn a_barrier_is_not_sent_before_an_earlier_open_and_its_takeover_end() {
     with_store(Mode::Threaded, 128, |runtime, _directory| {
         let (a, mut a_client) = peer(runtime);
         let (b, mut b_client) = peer(runtime);
-        runtime.hold_barrier_of = Some(b);
+        runtime.test_controls.hold_barrier_of = Some(b);
         let mut connect = connect_packet(b"overlap");
         connect.expiry = SessionExpiry::Never;
         runtime.connect(a, connect.clone()).unwrap();
         runtime.connect(b, connect).unwrap();
         let mut a_frames = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while runtime.held_barrier.is_none() && Instant::now() < deadline {
+        while runtime.test_controls.held_barrier.is_none() && Instant::now() < deadline {
             let opening = runtime
                 .session_requests
                 .values()
@@ -254,7 +254,10 @@ fn a_barrier_is_not_sent_before_an_earlier_open_and_its_takeover_end() {
             a_frames.extend(super::page_admission::received(&mut a_client));
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(runtime.held_barrier.is_some(), "B's barrier never went");
+        assert!(
+            runtime.test_controls.held_barrier.is_some(),
+            "B's barrier never went"
+        );
         assert!(
             connack(&a_frames).is_some() && !runtime.peers.contains_key(&a),
             "A opened and was gone before B's barrier: {a_frames:?}"
@@ -266,7 +269,7 @@ fn a_barrier_is_not_sent_before_an_earlier_open_and_its_takeover_end() {
                 .any(|(kind, body)| *kind == 0xe0 && body.first() == Some(&0x8e)),
             "A was not taken over: {a_frames:?}"
         );
-        let held = runtime.held_barrier.take().unwrap();
+        let held = runtime.test_controls.held_barrier.take().unwrap();
         runtime.apply_control_response(held).unwrap();
         let frames = serve_frames(
             runtime,

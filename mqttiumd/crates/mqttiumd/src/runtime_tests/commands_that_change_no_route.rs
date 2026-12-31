@@ -43,7 +43,7 @@ fn not_an_end(input: &Input) -> bool {
 /// Of the answers that were left, only those of `kind` still are.
 fn leave_only(runtime: &mut Runtime<'_>, kind: fn(&Input) -> bool) {
     take_answers(runtime);
-    runtime.force_result_slots = Some(kind);
+    runtime.test_controls.force_result_slots = Some(kind);
     runtime.release_for_test(Resource::ResultSlots);
 }
 

@@ -229,10 +229,10 @@ impl Runtime<'_> {
             };
             #[cfg(test)]
             if let ControlResponse::WillBarrier { connection, .. } = &response
-                && self.hold_barrier_of == Some(*connection)
+                && self.test_controls.hold_barrier_of == Some(*connection)
             {
-                self.hold_barrier_of = None;
-                self.held_barrier = Some(response);
+                self.test_controls.hold_barrier_of = None;
+                self.test_controls.held_barrier = Some(response);
                 continue;
             }
             self.apply_control_response(response)?;

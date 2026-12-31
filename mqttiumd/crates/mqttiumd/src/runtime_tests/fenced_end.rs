@@ -306,11 +306,11 @@ fn a_fenced_end_retry_leaves_its_turn_to_the_result_it_waits_for() {
 pub(super) fn fenced_with_subscriptions(runtime: &mut Runtime<'_>) -> SessionId {
     let (leaving, _client) = receiver(runtime, b"leaving");
     let session = runtime.sessions[b"leaving".as_slice()].id;
-    runtime.hold_effects = true;
+    runtime.test_controls.hold_effects = true;
     runtime.close(leaving, "test_close").unwrap();
     until(runtime, |r| r.owner.lifecycle_count() == 1);
     fence_pending_end(runtime);
-    runtime.hold_effects = false;
+    runtime.test_controls.hold_effects = false;
     session
 }
 

@@ -37,7 +37,7 @@ fn a_later_connect_on_an_older_socket_waits_for_the_outstanding_open() {
         let (a, mut a_client) = peer(runtime);
         let (b, mut b_client) = peer(runtime);
         assert!(a < b, "the sockets were accepted A then B");
-        runtime.hold_effects = true;
+        runtime.test_controls.hold_effects = true;
         runtime.connect(b, connect_packet(b"reversed")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !runtime
@@ -63,7 +63,7 @@ fn a_later_connect_on_an_older_socket_waits_for_the_outstanding_open() {
             round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
-        runtime.hold_effects = false;
+        runtime.test_controls.hold_effects = false;
         let mut frames = [Vec::new(), Vec::new()];
         let deadline = Instant::now() + Duration::from_secs(5);
         while connack(&frames[0]).is_none() && Instant::now() < deadline {

@@ -55,14 +55,14 @@ fn replaces(
     newcomer: ConnectionGeneration,
     client_id: &[u8],
 ) -> ControlResponse {
-    runtime.hold_barrier_of = Some(newcomer);
+    runtime.test_controls.hold_barrier_of = Some(newcomer);
     let connect = codec::Connect {
         clean_start: true,
         ..connect_packet(client_id)
     };
     runtime.connect(newcomer, connect).unwrap();
-    until(runtime, |r| r.held_barrier.is_some());
-    runtime.held_barrier.take().unwrap()
+    until(runtime, |r| r.test_controls.held_barrier.is_some());
+    runtime.test_controls.held_barrier.take().unwrap()
 }
 
 /// The CONNECT of `answer` may go from now on, and waits for its turn.
