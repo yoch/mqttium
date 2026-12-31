@@ -64,6 +64,8 @@ mod outgoing;
 mod parser;
 #[cfg(test)]
 mod planted;
+#[cfg(test)]
+mod probes;
 pub(crate) mod reactor;
 mod ready;
 mod ready_line;
@@ -107,8 +109,6 @@ use heard::{
 use heard::{PEEK_ATTEMPTS, reading_or_heard_since};
 #[cfg(test)]
 use heard::{epoch, store_heard};
-#[cfg(test)]
-pub(crate) use input::ScriptedRead;
 use input::{Leftover, ScratchSource, Source, clears_read_debt, grow_body, retryable};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
 #[cfg(test)]
@@ -146,6 +146,10 @@ pub(crate) use planted::{
 };
 #[cfg(test)]
 use planted::{lose_qos1_publish, misplace_qos1_publish};
+#[cfg(test)]
+use probes::Probes;
+#[cfg(test)]
+pub(crate) use probes::{FinishHold, ScriptedRead, ScriptedWrite};
 pub(crate) use ready::ReadyQueue;
 #[cfg(any(test, debug_assertions))]
 use ready::has_held_core_wakes;
@@ -162,12 +166,10 @@ use trace::{
 };
 pub(crate) use unread::JudgedAgain;
 #[cfg(test)]
-pub(crate) use writing::ScriptedWrite;
-#[cfg(test)]
 use writing::write_attempts;
 use writing::{
-    Active, Attempt, Watermark, WriteFailure, first_byte_expiry, joined, prepare_expiry,
-    write_attempt,
+    Active, Attempt, SendCodes, Sent, Watermark, WriteFailure, first_byte_expiry, joined,
+    prepare_expiry, write_attempt,
 };
 
 use crate::security::WebSocket;
@@ -394,110 +396,13 @@ pub(super) struct ConnCore {
     stage: arrival::Stage,
     to_core: Mutex<ToCoreState>,
     outgoing: Mutex<OutgoingState>,
+    /// What only the tests see and decide of it.
     #[cfg(test)]
-    changed: Condvar,
-    #[cfg(test)]
-    pause_progress: AtomicBool,
-    /// A test holds the task's reading of the socket (`hold_input_for_test`).
-    #[cfg(test)]
-    input_held: AtomicBool,
-    #[cfg(test)]
-    progress_waiting: AtomicBool,
-    /// A test has a closing flush armed only once the task wrote every
-    /// frame admitted before it (`Connection::write_before_arm`).
-    #[cfg(test)]
-    written_before_arm: AtomicBool,
-    /// `recv` calls on the socket, counted for the tests of the read turn.
-    #[cfg(test)]
-    socket_reads: AtomicUsize,
-    /// The buffer of the TLS state each time it has become smaller.
-    #[cfg(test)]
-    tls_buffers: Mutex<Vec<usize>>,
-    /// Results the next TLS `recv` calls give instead of, or before, the
-    /// socket's, for the tests of the read turn.
-    #[cfg(test)]
-    scripted_reads: Mutex<VecDeque<ScriptedRead>>,
-    /// Errors the next peeks of the socket (`ConnCore::peek`) give instead
-    /// of the socket's answer, for the tests of the read deferral.
-    #[cfg(test)]
-    scripted_peeks: Mutex<VecDeque<io::ErrorKind>>,
-    /// What the system says from now on (`look`).
-    #[cfg(test)]
-    scripted_look: Mutex<Option<unread::Look>>,
-    /// How many of the next socket writes fail with `Interrupted`, writing
-    /// nothing, for the tests of the write turn.
-    #[cfg(test)]
-    interrupted_writes: AtomicUsize,
-    /// Socket writes attempted, counted for the tests of the write turn.
-    #[cfg(test)]
-    socket_writes: AtomicUsize,
-    /// Results the next socket writes give instead of the socket's, for
-    /// the tests of the write turn.
-    #[cfg(test)]
-    scripted_writes: Mutex<VecDeque<ScriptedWrite>>,
-    /// The readings of the writes' clock a test gives
-    /// (`ConnCore::write_now`): each read takes the first, the last stays.
-    #[cfg(test)]
-    write_clock: Mutex<VecDeque<Instant>>,
-    /// What a test does at each interrupted write, before the next
-    /// attempt (a scripted clock advanced past an expiry).
-    #[cfg(test)]
-    on_interrupted_write: Mutex<Option<Box<dyn Fn() + Send>>>,
-    /// What a test does once, in the next plain input turn that framed a
-    /// packet, after its reads and before the packet is recorded heard.
-    #[cfg(test)]
-    before_heard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// What a test does once, at the end of the next TLS input turn that
-    /// may read, once the turn no longer counts as reading, or at the end
-    /// of the handshake turn that completes the handshake.
-    #[cfg(test)]
-    after_read_turn: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// `model-trace`: the run this connection's steps are recorded for
-    /// (`transport-credit`), 0 for none.
+    probes: Probes,
+    /// What the trace checks record of it.
     #[cfg(feature = "model-trace")]
-    pub(super) trace_run: AtomicU64,
-    /// The planted defect of the `transport-credit` trace check (the
-    /// model's FinishedFirst): `retire` sets `finished` before the task
-    /// publishes its terminal facts.
-    #[cfg(test)]
-    pub(super) planted_finished_first: AtomicBool,
-    /// The takeover run associated with this connection.
-    #[cfg(feature = "model-trace")]
-    family_run: AtomicU64,
-    #[cfg(feature = "model-trace")]
-    family: AtomicU8,
-    /// The planted defect of the `takeover` trace check (the model's
-    /// RecordBeforeShutdown): `stop` records the reason before it cancels
-    /// the task and shuts the socket.
-    #[cfg(test)]
-    pub(super) planted_record_first: AtomicBool,
-    /// `model-trace`: the core recorded its stop of this connection; a
-    /// later `stop` of the core changes nothing and is not recorded.
-    #[cfg(feature = "model-trace")]
-    core_stopped: AtomicBool,
-    #[cfg(feature = "model-trace")]
-    removed: AtomicBool,
-    /// A hold of `retire` before it sets `finished`: the reactor says it
-    /// reached it, then waits for the release.
-    #[cfg(test)]
-    pub(super) finish_hold: Mutex<Option<FinishHold>>,
-    /// A hold of a transport that ended, once it has said what has left and
-    /// before its last reports.
-    #[cfg(test)]
-    pub(super) report_hold: Mutex<Option<FinishHold>>,
-    /// A one-shot hold inside a socket read (`Ciphertext::read` / `read_some`):
-    /// the reactor says it entered the read, then waits for the release.
-    #[cfg(test)]
-    pub(super) read_hold: Mutex<Option<FinishHold>>,
+    traced: trace::Traced,
 }
-
-/// `ConnCore::finish_hold`: the reactor's signal that it reached the hold,
-/// and the release it waits for.
-#[cfg(test)]
-pub(crate) type FinishHold = (
-    std::sync::mpsc::SyncSender<()>,
-    std::sync::mpsc::Receiver<()>,
-);
 
 impl ConnCore {
     /// The bytes of frames that the peer took so far: those the socket took.
@@ -580,59 +485,9 @@ impl ConnCore {
                 sections: 0,
             }),
             #[cfg(test)]
-            changed: Condvar::new(),
-            #[cfg(test)]
-            pause_progress: AtomicBool::new(false),
-            #[cfg(test)]
-            input_held: AtomicBool::new(false),
-            #[cfg(test)]
-            progress_waiting: AtomicBool::new(false),
-            #[cfg(test)]
-            written_before_arm: AtomicBool::new(false),
-            #[cfg(test)]
-            socket_reads: AtomicUsize::new(0),
-            #[cfg(test)]
-            tls_buffers: Mutex::default(),
-            #[cfg(test)]
-            scripted_reads: Mutex::new(VecDeque::new()),
-            #[cfg(test)]
-            scripted_peeks: Mutex::new(VecDeque::new()),
-            #[cfg(test)]
-            scripted_look: Mutex::new(None),
-            #[cfg(test)]
-            interrupted_writes: AtomicUsize::new(0),
-            #[cfg(test)]
-            socket_writes: AtomicUsize::new(0),
-            #[cfg(test)]
-            scripted_writes: Mutex::new(VecDeque::new()),
-            #[cfg(test)]
-            write_clock: Mutex::new(VecDeque::new()),
-            #[cfg(test)]
-            on_interrupted_write: Mutex::new(None),
-            #[cfg(test)]
-            before_heard: Mutex::new(None),
-            #[cfg(test)]
-            after_read_turn: Mutex::new(None),
+            probes: Probes::default(),
             #[cfg(feature = "model-trace")]
-            trace_run: AtomicU64::new(0),
-            #[cfg(test)]
-            planted_finished_first: AtomicBool::new(false),
-            #[cfg(feature = "model-trace")]
-            family_run: AtomicU64::new(0),
-            #[cfg(feature = "model-trace")]
-            family: AtomicU8::new(0),
-            #[cfg(test)]
-            planted_record_first: AtomicBool::new(false),
-            #[cfg(feature = "model-trace")]
-            core_stopped: AtomicBool::new(false),
-            #[cfg(feature = "model-trace")]
-            removed: AtomicBool::new(false),
-            #[cfg(test)]
-            finish_hold: Mutex::new(None),
-            #[cfg(test)]
-            report_hold: Mutex::new(None),
-            #[cfg(test)]
-            read_hold: Mutex::new(None),
+            traced: trace::Traced::default(),
         })
     }
 
@@ -799,12 +654,12 @@ impl ConnCore {
         #[cfg(feature = "model-trace")]
         let traced = self.traced("takeover")
             && crate::model_trace::records("takeover-core")
-            && !self.core_stopped.swap(true, Ordering::Relaxed);
+            && !self.traced.core_stopped.swap(true, Ordering::Relaxed);
         // The task's own stop, at its end: its `End`.
         #[cfg(feature = "model-trace")]
         let task = self.traced("takeover") && !crate::model_trace::records("takeover-core");
         #[cfg(test)]
-        let planted = self.planted_record_first.load(Ordering::Relaxed);
+        let planted = self.probes.planted_record_first.load(Ordering::Relaxed);
         #[cfg(all(test, not(feature = "model-trace")))]
         if planted {
             self.record(code);
@@ -1001,7 +856,7 @@ impl ConnCore {
         }
         self.say_left(&mut left);
         #[cfg(test)]
-        if let Some((reached, held)) = self.report_hold.lock().unwrap().take() {
+        if let Some((reached, held)) = self.probes.report_hold.lock().unwrap().take() {
             let _ = reached.send(());
             let _ = held.recv();
         }
@@ -1070,7 +925,7 @@ impl ConnCore {
             });
         }
         #[cfg(test)]
-        self.changed.notify_all();
+        self.probes.changed.notify_all();
         self.mark_active();
     }
 }

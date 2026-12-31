@@ -2,7 +2,7 @@
 
 One plain connection's output, held while the coordinator submits, then written by the real socket task and read by the
 client; recorded by fixture Q1's ``q1_records_*`` tests
-(``crates/mqttiumd/src/net.rs``). Its design is in
+(``crates/mqttiumd/src/net/tests.rs``). Its design is in
 ``models/takeover/README.md``, section "Trace check". ``register`` is given
 the checker's module and returns the family, its kept directory, its
 fixtures and the filter of the tests that record them.

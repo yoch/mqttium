@@ -212,7 +212,7 @@ impl ConnCore {
         self.outgoing_pending.store(true, Ordering::Release);
         drop(state);
         #[cfg(test)]
-        self.changed.notify_all();
+        self.probes.changed.notify_all();
         self.link.notify();
         Ok(())
     }
@@ -228,7 +228,7 @@ impl ConnCore {
             Err(_) => return Err(SendError(frame)),
         };
         while state.takes == Takes::Frames && state.queue.len() >= OUTPUT_SLOTS {
-            state = match self.changed.wait(state) {
+            state = match self.probes.changed.wait(state) {
                 Ok(guard) => guard,
                 Err(_) => return Err(SendError(frame)),
             };
@@ -240,7 +240,7 @@ impl ConnCore {
         self.note_capacity(state.queue.capacity());
         self.outgoing_pending.store(true, Ordering::Release);
         drop(state);
-        self.changed.notify_all();
+        self.probes.changed.notify_all();
         self.link.notify();
         Ok(())
     }
@@ -354,7 +354,7 @@ impl ConnCore {
             self.mark_active();
         }
         #[cfg(test)]
-        self.changed.notify_one();
+        self.probes.changed.notify_one();
         Ok(())
     }
 
@@ -391,7 +391,7 @@ impl ConnCore {
     /// its five-second deadline.
     #[cfg(test)]
     fn await_written_before_arm(&self) {
-        if !self.written_before_arm.load(Ordering::Acquire) {
+        if !self.probes.written_before_arm.load(Ordering::Acquire) {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -421,7 +421,7 @@ impl ConnCore {
         let target = self.flush_target.load(Ordering::SeqCst);
         if target != 0 && seq >= target {
             #[cfg(test)]
-            self.changed.notify_one();
+            self.probes.changed.notify_one();
             self.mark_active();
         }
     }

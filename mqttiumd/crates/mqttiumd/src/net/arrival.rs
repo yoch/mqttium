@@ -249,7 +249,7 @@ impl ConnCore {
     /// The bytes the socket holds, left there.
     fn first_bytes<'a>(&self, buffer: &'a mut [u8]) -> io::Result<&'a [u8]> {
         #[cfg(test)]
-        self.socket_reads.fetch_add(1, Ordering::Relaxed);
+        self.probes.socket_reads.fetch_add(1, Ordering::Relaxed);
         let count = self.stream.peek(buffer)?;
         Ok(&buffer[..count])
     }
@@ -325,7 +325,7 @@ impl<F: Framing> Arrival<F> {
     /// looked at once more: this thread may be late, not the client.
     fn wait(&mut self, scratch: &mut ReactorScratch) -> Result<Option<Turn>, &'static str> {
         #[cfg(test)]
-        let held = self.core.input_held.load(Ordering::SeqCst);
+        let held = self.core.probes.input_held.load(Ordering::SeqCst);
         #[cfg(not(test))]
         let held = false;
         let time = self.listener.handshake_timeout;
@@ -454,7 +454,7 @@ impl<F: Framing> Driven for Secure<F> {
     #[cfg(test)]
     fn finish_hold(&self) -> Option<super::FinishHold> {
         match self {
-            Self::Arriving(arrival) => arrival.core.finish_hold.lock().ok()?.take(),
+            Self::Arriving(arrival) => arrival.core.probes.finish_hold.lock().ok()?.take(),
             Self::Running(task) => task.finish_hold(),
         }
     }

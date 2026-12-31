@@ -19,7 +19,7 @@ retried (`d82d82f5d`) and a heard mark that changes at every record
 
 ## What is modelled
 
-The transport (`crates/mqttiumd/src/net.rs`, `net/tls.rs`). An input turn
+The transport (`crates/mqttiumd/src/net/`). An input turn
 that owes a read sets `ConnCore::reading` before its first read and frames
 what it read. At the end of the turn, in this order and as separate steps:
 it records a packet heard (`record_heard`: `ConnCore::heard` changes, a
@@ -511,7 +511,7 @@ busy machine. The others explore at most 303,846, in two and a half minutes.
 | `PeerSendNoise` | TLS records without application data, or a partial packet | `records_without_application_bytes_defer_keep_alive_for_a_bounded_grace` |
 | `HsBegin` | `Task::handshake_steps` (`net/tls.rs`): `ConnCore::reading` set before `Task::read_ciphertext` | `a_connect_sent_with_the_last_handshake_flight_is_received_in_time` |
 | `HsFinish` | the last flight read, the handshake finished, `Task::handshake_turn` keeping the flag when carried | `a_connect_sent_with_the_last_handshake_flight_is_received_in_time` |
-| `TxBegin` | `Task::input_turn` (`net.rs`, `net/tls.rs`) with a read owed: `ConnCore::reading` set | `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive` |
+| `TxBegin` | `Task::input_turn` (`net/task.rs`, `net/tls.rs`) with a read owed: `ConnCore::reading` set | `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive` |
 | `TxRead` | the read of the socket (`Task::read_ciphertext` in TLS) | `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive` |
 | `TxParse` | the parser frames a packet | `a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn` |
 | `TxRecord` | the parser loop ends (the read bound `BURST`); `record_heard` into `ConnCore::heard` | `a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn` |
@@ -536,7 +536,7 @@ busy machine. The others explore at most 303,846, in two and a half minutes.
 | `SendAgain` | its system sends what did not come | none |
 | `Cut`, `Return` | its link is cut, for a time or for ever | `a_client_that_falls_silent_while_it_waits_is_found_at_its_keep_alive` |
 | `End`, `NoticeEnd` | the client ends its input; `Driven::input_closed` | `a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it` |
-| `Take` | `Task::input_turn` (`net.rs`, `net/tls.rs`): `ConnCore::reading` set, then the bytes in its hands or those of the socket; of a stopped input, once the coordinator has taken the lane of the connection or the room of a packet has come | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read`, `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
+| `Take` | `Task::input_turn` (`net/task.rs`, `net/tls.rs`): `ConnCore::reading` set, then the bytes in its hands or those of the socket; of a stopped input, once the coordinator has taken the lane of the connection or the room of a packet has come | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read`, `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
 | `ReadClock`, `Record` | `ConnCore::record_read`: the clock, then the mark | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
 | `Note`, `Clear` | `ConnCore::push_incoming_batch` leaves a packet without room, then `ConnCore::note_input`: the input, then `ConnCore::reading` | `keep_alive_does_not_judge_a_client_whose_bytes_the_transport_holds` |
 | `CutShort` | `ConnCore::end_input_cut_short` | `a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it` |

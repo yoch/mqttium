@@ -20,29 +20,19 @@ pub(super) fn joined<'a>(
     (room, &[])
 }
 
-/// One scripted socket write (`ConnCore::scripted_writes`).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ScriptedWrite {
-    /// Writes to the socket at most this many bytes of the first buffer.
-    AtMost(usize),
-    /// Fails with `WouldBlock`, writing nothing.
-    WouldBlock,
-    /// Fails with `Interrupted`, writing nothing.
-    Interrupted,
-}
-
 impl ConnCore {
     /// Whether a test made this socket write fail with `Interrupted`.
     #[cfg(test)]
     fn write_interrupted(&self) -> bool {
         let interrupted = self
+            .probes
             .interrupted_writes
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok();
-        if interrupted && let Some(hook) = self.on_interrupted_write.lock().unwrap().as_ref() {
+        if interrupted && let Some(hook) = self.probes.on_interrupted_write.lock().unwrap().as_ref()
+        {
             hook();
         }
         interrupted
@@ -53,11 +43,11 @@ impl ConnCore {
     /// `None` leaves it to the socket.
     #[cfg(test)]
     pub(super) fn test_write(&self, head: &[u8]) -> Option<io::Result<usize>> {
-        self.socket_writes.fetch_add(1, Ordering::SeqCst);
+        self.probes.socket_writes.fetch_add(1, Ordering::SeqCst);
         if self.write_interrupted() {
             return Some(Err(io::Error::from(io::ErrorKind::Interrupted)));
         }
-        let scripted = self.scripted_writes.lock().unwrap().pop_front()?;
+        let scripted = self.probes.scripted_writes.lock().unwrap().pop_front()?;
         Some(match scripted {
             ScriptedWrite::AtMost(most) => (&self.stream).write(&head[..most.min(head.len())]),
             ScriptedWrite::WouldBlock => Err(io::Error::from(io::ErrorKind::WouldBlock)),
@@ -95,7 +85,7 @@ impl ConnCore {
     pub(super) fn write_now(&self) -> Instant {
         #[cfg(test)]
         {
-            let mut readings = self.write_clock.lock().unwrap();
+            let mut readings = self.probes.write_clock.lock().unwrap();
             let reading = if readings.len() > 1 {
                 readings.pop_front()
             } else {
@@ -119,6 +109,12 @@ impl ConnCore {
         Ok(count)
     }
 
+    /// `send_bytes`, judged.
+    #[inline]
+    pub(super) fn send(&self, head: &[u8], tail: &[u8]) -> Sent {
+        Sent::of(self.send_bytes(head, tail), head.len() + tail.len(), &PLAIN)
+    }
+
     /// `send_bytes` of bytes that others follow at once: the system may keep
     /// them for the same segment (`MSG_MORE`).
     pub(super) fn send_first(&self, head: &[u8]) -> io::Result<usize> {
@@ -137,6 +133,7 @@ impl ConnCore {
     fn count_sent(&self, count: usize) {
         let sent = self.sent.load(Ordering::Relaxed);
         self.sent.store(sent + count as u64, Ordering::Relaxed);
+        reactor::note_bytes(count);
     }
 
     /// One socket write of `head`, then `tail`.
@@ -150,6 +147,55 @@ impl ConnCore {
             (&self.stream).write(head)
         } else {
             (&self.stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
+        }
+    }
+}
+
+/// What one `send` did with the bytes that it was given.
+pub(super) enum Sent {
+    /// All of them left.
+    Whole,
+    /// So many left, and some remain.
+    Part(usize),
+    /// A signal interrupted it: nothing left, and the socket's room is unknown.
+    /// The next attempt is made at once.
+    Interrupted,
+    /// The socket takes nothing now.
+    Full,
+    Failed(&'static str),
+}
+
+/// How a transport names the ends of its sends.
+pub(super) struct SendCodes {
+    pub(super) zero: &'static str,
+    pub(super) io: &'static str,
+}
+
+pub(super) const PLAIN: SendCodes = SendCodes {
+    zero: "write_zero",
+    io: "write_io",
+};
+
+impl Sent {
+    /// `sent`, the result of a send of `given` bytes, at least one.
+    #[inline]
+    pub(super) fn of(sent: io::Result<usize>, given: usize, codes: &SendCodes) -> Self {
+        match sent {
+            Ok(count) if count == given => Self::Whole,
+            Ok(0) => Self::Failed(codes.zero),
+            Ok(count) if count > given => Self::Failed("invalid_write_progress"),
+            Ok(count) => Self::Part(count),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Self::Interrupted,
+            Err(error) if retryable(&error) => Self::Full,
+            Err(_) => Self::Failed(codes.io),
+        }
+    }
+
+    /// How many bytes left, of those that did not all leave.
+    pub(super) fn count(&self) -> usize {
+        match self {
+            Self::Part(count) => *count,
+            _ => 0,
         }
     }
 }
@@ -260,6 +306,22 @@ impl Active {
         }
     }
 
+    /// The frames of `batch`, joined in `bytes`, `offset` of which left.
+    #[cold]
+    pub(super) fn joined(batch: &mut Vec<Write>, bytes: &[u8], offset: usize) -> Box<Self> {
+        let mut active = Self::new(Write {
+            correlation: None,
+            bytes: FrameBytes::from(bytes.to_vec()),
+            payload: None,
+            expiry: None,
+            report: WriteReport::None,
+            live: None,
+        });
+        active.batch = batch.drain(..).map(Kept::from).collect();
+        active.offset = offset;
+        Box::new(active)
+    }
+
     /// Moves into `reports`, in order, the receipts of the frames of this
     /// write whose every byte left: they were written, whatever happens to
     /// the rest (SO3). For a coalesced batch the frames left are the
@@ -350,21 +412,19 @@ pub(super) fn write_attempt(
                 .map_or(&[][..], SharedBytes::as_slice);
             (&pay[active.offset - hdr_len..], &[])
         };
-        let attempt = match write(first_part, second_part) {
-            Ok(0) => return Err(WriteFailure::Failed("write_zero")),
-            Ok(count) => {
-                if count > total - active.offset {
-                    return Err(WriteFailure::Failed("invalid_write_progress"));
-                }
+        let sent = write(first_part, second_part);
+        let attempt = match Sent::of(sent, total - active.offset, &PLAIN) {
+            Sent::Whole => {
+                active.offset = total;
+                return Ok(Attempt::Done);
+            }
+            Sent::Part(count) => {
                 active.offset += count;
-                if active.offset == total {
-                    return Ok(Attempt::Done);
-                }
                 Attempt::Advanced
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Attempt::Interrupted,
-            Err(error) if retryable(&error) => Attempt::Blocked,
-            Err(_) => return Err(WriteFailure::Failed("write_io")),
+            Sent::Interrupted => Attempt::Interrupted,
+            Sent::Full => Attempt::Blocked,
+            Sent::Failed(code) => return Err(WriteFailure::Failed(code)),
         };
         let now = now();
         active.tried = now;

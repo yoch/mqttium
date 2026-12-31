@@ -124,7 +124,7 @@ fn hold_next_read(
 ) {
     let (reached, at_read) = std::sync::mpsc::sync_channel(1);
     let (release, held) = std::sync::mpsc::sync_channel(1);
-    *connection.core.read_hold.lock().unwrap() = Some((reached, held));
+    *connection.core.probes.read_hold.lock().unwrap() = Some((reached, held));
     (at_read, release)
 }
 

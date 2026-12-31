@@ -9,6 +9,10 @@ use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
 use std::io::BufRead as _;
 use std::ops::Range;
 
+const TLS: SendCodes = SendCodes {
+    zero: "tls_write_zero",
+    io: "tls_write_io",
+};
 const READ_CHUNK: usize = 16 * 1024;
 /// What rustls reads at a time, and all its buffer holds between two records.
 /// Before each read it gives the buffer room for as much behind the record that
@@ -426,7 +430,7 @@ impl io::Read for Ciphertext<'_> {
         let buffer = (self.records.came() + into.len()).next_power_of_two();
         #[cfg(test)]
         if buffer < *self.buffer {
-            self.core.tls_buffers.lock().unwrap().push(buffer);
+            self.core.probes.tls_buffers.lock().unwrap().push(buffer);
         }
         *self.buffer = buffer;
         let at_most = into.len().min(self.at_most);
@@ -436,9 +440,12 @@ impl io::Read for Ciphertext<'_> {
         #[cfg(not(test))]
         let asked = into.len();
         #[cfg(test)]
-        self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
+        self.core
+            .probes
+            .socket_reads
+            .fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
-        let result = match self.core.scripted_reads.lock().unwrap().pop_front() {
+        let result = match self.core.probes.scripted_reads.lock().unwrap().pop_front() {
             Some(super::ScriptedRead::Interrupted) => {
                 Err(io::Error::from(io::ErrorKind::Interrupted))
             }
@@ -448,7 +455,8 @@ impl io::Read for Ciphertext<'_> {
                 (&self.core.stream).read(&mut into[..asked])
             }
             None => {
-                if let Some((reached, release)) = self.core.read_hold.lock().unwrap().take() {
+                if let Some((reached, release)) = self.core.probes.read_hold.lock().unwrap().take()
+                {
                     let _ = reached.send(());
                     let _ = release.recv();
                 }
@@ -883,19 +891,18 @@ impl<F: Framing> Task<F> {
             let _ = self.state.read_tls(&mut offered);
             self.machine.buffer = offered.0;
             #[cfg(test)]
-            self.core.tls_buffers.lock().unwrap().push(offered.0);
+            self.core.probes.tls_buffers.lock().unwrap().push(offered.0);
         }
     }
 
     /// One attempt at the queued control records.
     fn send_control(&mut self) -> Result<Flush, &'static str> {
         let mut writer = CiphertextOut { core: &self.core };
-        match self.state.write_tls(&mut writer) {
-            Ok(0) => Err("tls_write_zero"),
-            Ok(count) => Ok(Flush::Sent(count)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(Flush::Interrupted),
-            Err(error) if retryable(&error) => Ok(Flush::Sent(0)),
-            Err(_) => Err("tls_write_io"),
+        // Only its records know how many bytes they are: none counts as the last.
+        match Sent::of(self.state.write_tls(&mut writer), usize::MAX, &TLS) {
+            Sent::Failed(code) => Err(code),
+            Sent::Interrupted => Ok(Flush::Interrupted),
+            sent => Ok(Flush::Sent(sent.count())),
         }
     }
 
@@ -1027,7 +1034,7 @@ impl<F: Framing> Task<F> {
         }
         #[cfg(test)]
         if turn.is_ok() && matches!(self.machine.phase, Phase::Active) {
-            let hook = self.core.after_read_turn.lock().unwrap().take();
+            let hook = self.core.probes.after_read_turn.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
             }
@@ -1249,8 +1256,10 @@ impl<F: Framing> Task<F> {
         scratch: &mut ReactorScratch,
         time: Instant,
     ) -> Result<bool, &'static str> {
-        let (count, progress) = match self.core.send_bytes(&scratch.ciphertext, &[]) {
-            Ok(count) if count == scratch.ciphertext.len() => {
+        let sent = self.core.send_bytes(&scratch.ciphertext, &[]);
+        let sent = Sent::of(sent, scratch.ciphertext.len(), &TLS);
+        match sent {
+            Sent::Whole => {
                 for kept in (scratch.write_batch.drain(..)).filter_map(Kept::alone::<F>) {
                     kept.written(
                         &mut scratch.reports_batch,
@@ -1260,20 +1269,15 @@ impl<F: Framing> Task<F> {
                 }
                 return Ok(true);
             }
-            Ok(0) => {
+            Sent::Failed(code) => {
                 *output = Some(spill(scratch, 0, time));
-                return Err("tls_write_zero");
+                return Err(code);
             }
-            Ok(count) => (count, true),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => (0, true),
-            Err(error) if retryable(&error) => (0, false),
-            Err(_) => {
-                *output = Some(spill(scratch, 0, time));
-                return Err("tls_write_io");
-            }
-        };
+            Sent::Part(_) | Sent::Interrupted | Sent::Full => {}
+        }
+        let count = sent.count();
         self.unfinished(output.insert(spill(scratch, count, time)), count > 0)?;
-        Ok(progress)
+        Ok(!matches!(sent, Sent::Full))
     }
 
     /// After an attempt that left ciphertext outstanding, whether the socket
@@ -1340,18 +1344,15 @@ impl<F: Framing> Task<F> {
         let first = if fragment { &header[..3] } else { &header[..] };
         #[cfg(not(feature = "test-hooks"))]
         let first = &header[..];
-        let count = match self.core.send_first(first) {
-            Ok(0) => return Err("tls_write_zero"),
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+        let sent = Sent::of(self.core.send_first(first), first.len(), &TLS);
+        let count = match sent {
+            Sent::Whole => first.len(),
+            Sent::Part(count) => count,
+            Sent::Interrupted | Sent::Full => {
                 self.unfinished(encoded, false)?;
-                return Ok(Begun::Waits(true));
+                return Ok(Begun::Waits(matches!(sent, Sent::Interrupted)));
             }
-            Err(error) if retryable(&error) => {
-                self.unfinished(encoded, false)?;
-                return Ok(Begun::Waits(false));
-            }
-            Err(_) => return Err("tls_write_io"),
+            Sent::Failed(code) => return Err(code),
         };
         encoded.sealed = seal_next(&mut self.state, &encoded.frame, 0, &mut encoded.ciphertext)?;
         if !encoded.ciphertext.starts_with(&header) {
@@ -1420,35 +1421,24 @@ impl<F: Framing> Task<F> {
             }
         }
         let ciphertext = &encoded.ciphertext[encoded.offset..];
-        let count = match self.core.send_bytes(ciphertext, &[]) {
-            Ok(0) => return Err("tls_write_zero"),
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+        let left = ciphertext.len();
+        let sent = Sent::of(self.core.send_bytes(ciphertext, &[]), left, &TLS);
+        encoded.offset += match sent {
+            Sent::Whole => left,
+            Sent::Part(count) => count,
+            Sent::Interrupted | Sent::Full => {
                 self.unfinished(encoded, begun)?;
-                return Ok(true);
+                return Ok(matches!(sent, Sent::Interrupted));
             }
-            Err(error) if retryable(&error) => {
-                self.unfinished(encoded, begun)?;
-                return Ok(false);
-            }
-            Err(_) => return Err("tls_write_io"),
+            Sent::Failed(code) => return Err(code),
         };
-        encoded.offset += count;
         if encoded.offset < encoded.ciphertext.len() || encoded.sealed < encoded.frame.total_len() {
             self.unfinished(encoded, true)?;
             return Ok(true);
         }
-        let completed = output.take().expect("the frame written");
-        if completed.batch.is_empty()
-            && let Some(kept) = Kept::alone::<F>(completed.frame)
-        {
-            kept.written(
-                &mut scratch.reports_batch,
-                &mut scratch.left,
-                &mut scratch.traffic,
-            );
-        }
-        for kept in completed.batch {
+        let Encoded { frame, batch, .. } = *output.take().expect("the frame written");
+        let alone = batch.is_empty().then(|| Kept::alone::<F>(frame));
+        for kept in batch.into_iter().chain(alone.flatten()) {
             kept.written(
                 &mut scratch.reports_batch,
                 &mut scratch.left,
@@ -1646,7 +1636,7 @@ impl<F: Framing> Task<F> {
         (self.core).record_read::<F>(heard_packet, parsed, in_hand, &allowed);
         #[cfg(test)]
         if reading {
-            let hook = self.core.after_read_turn.lock().unwrap().take();
+            let hook = self.core.probes.after_read_turn.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
             }
@@ -1877,7 +1867,7 @@ impl<F: Framing> Driven for Task<F> {
 
     #[cfg(test)]
     fn finish_hold(&self) -> Option<super::FinishHold> {
-        self.core.finish_hold.lock().ok()?.take()
+        self.core.probes.finish_hold.lock().ok()?.take()
     }
 
     fn finish(self: Box<Self>, code: &'static str) {
@@ -2757,7 +2747,7 @@ pub(super) mod tests {
         reactor::ungate_new_links_for_test(&gate);
         let (reached, at_handshake) = std::sync::mpsc::sync_channel(1);
         let (release, held) = std::sync::mpsc::sync_channel(1);
-        *core2.read_hold.lock().unwrap() = Some((reached, held));
+        *core2.probes.read_hold.lock().unwrap() = Some((reached, held));
         let mut tls_task = Task {
             core: Arc::clone(&core2),
             state: ServerConnection::new(security.tls).unwrap(),
@@ -3159,7 +3149,7 @@ pub(super) mod tests {
         let pki = pki();
         let pool = Reactors::new(1).unwrap();
         let (connection, mut client) = quiet(&pool, &pki);
-        let released = || std::mem::take(&mut *connection.core.tls_buffers.lock().unwrap());
+        let released = || std::mem::take(&mut *connection.core.probes.tls_buffers.lock().unwrap());
         within("the buffer of the handshake was kept", || {
             released().last() == Some(&TLS_READ)
         });
@@ -3965,6 +3955,27 @@ pub(super) mod tests {
         }
     }
 
+    /// What a TLS connection reads and writes counts in the budget of a pass of
+    /// its thread, as what a plain one does (`reactor::note_bytes`).
+    #[test]
+    fn encrypted_bytes_count_in_the_budget_of_a_pass() {
+        reactor::count_reads_for_test();
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        connection.open_input(0);
+        let start = reactor::moved_bytes();
+        let record = sealed(&mut client, &[0xc0, 0]);
+        takes(&mut task, &client, &mut scratch, &record);
+        assert_eq!(reactor::moved_bytes() - start, record.len() as u64);
+        assert_eq!(connection.queued_incoming(), 1);
+        let sent = task.core.taken();
+        connection.try_send_outgoing(pingresp()).unwrap();
+        while task.turn(&mut scratch).unwrap().progress {}
+        let wrote = task.core.taken() - sent;
+        assert!(wrote > 2, "a record of two bytes takes more: {wrote}");
+        assert_eq!(reactor::moved_bytes() - start, record.len() as u64 + wrote);
+    }
+
     /// A packet cut anywhere between two records completes, and the one that
     /// follows it in the second is read behind it. One that is whole in a
     /// record is never in progress.
@@ -4078,7 +4089,7 @@ pub(super) mod tests {
 
     /// The socket reads of the transport `task` runs.
     fn connection_reads(task: &Task) -> usize {
-        task.core.socket_reads.load(Ordering::Relaxed)
+        task.core.probes.socket_reads.load(Ordering::Relaxed)
     }
 
     /// The answer to a key update the client asks for, queued in the TLS
@@ -4846,7 +4857,7 @@ pub(super) mod tests {
     ) {
         let (reached, at_read) = std::sync::mpsc::sync_channel(1);
         let (release, held) = std::sync::mpsc::sync_channel(1);
-        *connection.core.read_hold.lock().unwrap() = Some((reached, held));
+        *connection.core.probes.read_hold.lock().unwrap() = Some((reached, held));
         (at_read, release)
     }
 

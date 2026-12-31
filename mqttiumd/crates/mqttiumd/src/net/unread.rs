@@ -185,7 +185,7 @@ impl Connection {
             refused: 0,
             unanswered: Unanswered::Questions(questions),
         };
-        *self.core.scripted_look.lock().unwrap() = Some(look);
+        *self.core.probes.scripted_look.lock().unwrap() = Some(look);
     }
 
     /// From now on, the system says that nothing came for an hour, and that more could.
@@ -200,7 +200,7 @@ impl Connection {
             refused: 0,
             unanswered: Unanswered::Questions(0),
         };
-        *self.core.scripted_look.lock().unwrap() = Some(look);
+        *self.core.probes.scripted_look.lock().unwrap() = Some(look);
     }
 
     #[cfg(test)]

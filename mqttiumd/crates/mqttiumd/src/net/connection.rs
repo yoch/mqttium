@@ -54,7 +54,7 @@ impl WirePause {
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::SyncSender<()>,
     ) {
-        Self::hold(&self.0.finish_hold)
+        Self::hold(&self.0.probes.finish_hold)
     }
 
     /// The same of its last reports: it has said what has left.
@@ -64,7 +64,7 @@ impl WirePause {
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::SyncSender<()>,
     ) {
-        Self::hold(&self.0.report_hold)
+        Self::hold(&self.0.probes.report_hold)
     }
 
     pub(super) fn hold(
@@ -108,7 +108,7 @@ impl Connection {
     /// `recv` calls the transport made on this socket so far.
     #[cfg(test)]
     pub(crate) fn socket_reads(&self) -> usize {
-        self.core.socket_reads.load(Ordering::Relaxed)
+        self.core.probes.socket_reads.load(Ordering::Relaxed)
     }
 
     /// Whether nothing was ever handed to this transport for writing: no
@@ -212,7 +212,7 @@ impl Connection {
     /// as the readiness it did not serve would run it.
     #[cfg(test)]
     pub(crate) fn hold_input_for_test(&self, hold: bool) {
-        self.core.input_held.store(hold, Ordering::SeqCst);
+        self.core.probes.input_held.store(hold, Ordering::SeqCst);
         if !hold {
             self.core.link.notify();
         }
@@ -232,13 +232,16 @@ impl Connection {
     /// `Interrupted`, writing nothing.
     #[cfg(test)]
     pub(crate) fn interrupt_writes(&self, count: usize) {
-        self.core.interrupted_writes.store(count, Ordering::SeqCst);
+        self.core
+            .probes
+            .interrupted_writes
+            .store(count, Ordering::SeqCst);
     }
 
     /// Runs `hook` at each socket write interrupted by `interrupt_writes`.
     #[cfg(test)]
     pub(crate) fn on_interrupted_write(&self, hook: impl Fn() + Send + 'static) {
-        *self.core.on_interrupted_write.lock().unwrap() = Some(Box::new(hook));
+        *self.core.probes.on_interrupted_write.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Scripts the next socket writes of this transport, after those
@@ -246,6 +249,7 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn script_writes(&self, writes: &[ScriptedWrite]) {
         self.core
+            .probes
             .scripted_writes
             .lock()
             .unwrap()
@@ -255,14 +259,14 @@ impl Connection {
     /// Socket writes this transport attempted so far.
     #[cfg(test)]
     pub(crate) fn socket_writes(&self) -> usize {
-        self.core.socket_writes.load(Ordering::SeqCst)
+        self.core.probes.socket_writes.load(Ordering::SeqCst)
     }
 
     /// The readings the time of this transport's writes takes from now on,
     /// in order, the last one staying; none: the monotonic clock.
     #[cfg(test)]
     pub(crate) fn set_write_clock(&self, readings: &[Instant]) {
-        *self.core.write_clock.lock().unwrap() = readings.iter().copied().collect();
+        *self.core.probes.write_clock.lock().unwrap() = readings.iter().copied().collect();
     }
 
     /// Runs `hook` once on the transport's thread, in its next plain input
@@ -270,7 +274,7 @@ impl Connection {
     /// packet is recorded heard.
     #[cfg(test)]
     pub(crate) fn before_heard(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.core.before_heard.lock().unwrap() = Some(Box::new(hook));
+        *self.core.probes.before_heard.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Runs `hook` once on the transport's thread, at the end of its next
@@ -281,7 +285,7 @@ impl Connection {
     /// `reading` is still set.
     #[cfg(test)]
     pub(crate) fn after_read_turn(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.core.after_read_turn.lock().unwrap() = Some(Box::new(hook));
+        *self.core.probes.after_read_turn.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Scripts the next peeks of this transport's socket
@@ -289,6 +293,7 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn script_peeks(&self, peeks: &[io::ErrorKind]) {
         self.core
+            .probes
             .scripted_peeks
             .lock()
             .unwrap()
@@ -299,6 +304,7 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn script_reads(&self, reads: &[ScriptedRead]) {
         self.core
+            .probes
             .scripted_reads
             .lock()
             .unwrap()
@@ -472,7 +478,10 @@ impl Connection {
     /// once its task wrote every frame admitted before it.
     #[cfg(test)]
     pub fn write_before_arm(&self, first: bool) {
-        self.core.written_before_arm.store(first, Ordering::Release);
+        self.core
+            .probes
+            .written_before_arm
+            .store(first, Ordering::Release);
     }
 
     /// Whether every frame up to `target` finished on the wire and its
@@ -636,7 +645,10 @@ impl Connection {
 
     #[cfg(test)]
     pub fn pause_wire_progress(&self, pause: bool) {
-        self.core.pause_progress.store(pause, Ordering::Release);
+        self.core
+            .probes
+            .pause_progress
+            .store(pause, Ordering::Release);
         if !pause {
             self.core.link.notify();
         }
@@ -644,7 +656,7 @@ impl Connection {
 
     #[cfg(test)]
     pub fn wire_progress_is_waiting(&self) -> bool {
-        self.core.progress_waiting.load(Ordering::Acquire)
+        self.core.probes.progress_waiting.load(Ordering::Acquire)
     }
 
     /// Records `at` as the instant the transport heard its last packet,

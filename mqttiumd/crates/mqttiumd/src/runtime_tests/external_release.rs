@@ -100,9 +100,9 @@ pub(super) fn lane_space() -> (&'static str, u32) {
 /// A transport's announcement of the write receipts it published.
 pub(super) fn write_completion() -> (&'static str, u32) {
     wake_site(
-        "src/net.rs",
-        include_str!("../net.rs"),
-        "            if pushed_written || pushed_progress {\n                moved = true;\n                if let Some(st) = stalled.as_mut() {\n                    st.stalled_since = None;\n                }\n                #[cfg(test)]\n                self.changed.notify_one();\n                if wakes {\n                    self.mark_active();",
+        "src/net/lanes.rs",
+        include_str!("../net/lanes.rs"),
+        "            if pushed_written || pushed_progress {\n                moved = true;\n                if let Some(st) = stalled.as_mut() {\n                    st.stalled_since = None;\n                }\n                #[cfg(test)]\n                self.probes.changed.notify_one();\n                if wakes {\n                    self.mark_active();",
         "self.mark_active();",
     )
 }

@@ -44,18 +44,47 @@ pub(super) struct Task<F = Plain> {
     pub(super) paused: Option<Instant>,
 }
 
+/// What became of what is next in the output.
+enum Begun {
+    /// Nothing is there, or the socket takes nothing now.
+    Nothing,
+    /// It left whole at the first attempt: so many bytes.
+    Whole(usize),
+    /// Its first attempt left some of it.
+    Part,
+    /// It has had no attempt yet.
+    Kept,
+}
+
+impl Sent {
+    /// After a first attempt that left some of what it was given.
+    fn begun(self) -> Result<Begun, &'static str> {
+        match self {
+            Self::Full => Ok(Begun::Nothing),
+            Self::Failed(code) => Err(code),
+            Self::Whole | Self::Part(_) | Self::Interrupted => Ok(Begun::Part),
+        }
+    }
+}
+
 impl<F: Framing> Task<F> {
     /// Holds the completion of a correlated frame while a test asks for it.
     #[cfg(test)]
     fn held_by_test(&mut self) -> bool {
-        if self.core.pause_progress.load(Ordering::Acquire)
+        if self.core.probes.pause_progress.load(Ordering::Acquire)
             && self.paused.get_or_insert_with(Instant::now).elapsed() <= Duration::from_secs(2)
         {
-            self.core.progress_waiting.store(true, Ordering::Release);
+            self.core
+                .probes
+                .progress_waiting
+                .store(true, Ordering::Release);
             return true;
         }
         self.paused = None;
-        self.core.progress_waiting.store(false, Ordering::Release);
+        self.core
+            .probes
+            .progress_waiting
+            .store(false, Ordering::Release);
         false
     }
 
@@ -107,386 +136,243 @@ impl<F: Framing> Task<F> {
             if written >= TURN_BYTES {
                 break;
             }
-            if self.active.is_none()
-                && let Some(own) = self.framing.own()
-            {
-                self.active = Some(Box::new(Active::new(own)));
-            }
             if self.active.is_none() {
-                if self.has_stalled_reports() {
-                    break;
-                }
-                #[cfg(test)]
-                let allow_coalesce = !self.core.pause_progress.load(Ordering::Acquire);
-                #[cfg(not(test))]
-                let allow_coalesce = true;
-                self.core
-                    .pop_outgoing_batch(
-                        &mut scratch.write_batch,
-                        allow_coalesce,
-                        COALESCE_BYTES,
-                        MAX_COALESCE_FRAMES,
-                    )
-                    .map_err(|()| "output_producer_closed")?;
-                if scratch.write_batch.is_empty() {
-                    break;
-                }
-                self.watermark.took(scratch.write_batch.len());
-                if scratch.write_batch.len() == 1 && !F::copies(&scratch.write_batch[0]) {
-                    let mut frame = scratch.write_batch.pop().expect("len == 1");
-                    F::wrap(&mut frame);
-                    // Fast path: non-expiring single frame completing in one non-blocking write.
-                    if frame.expiry.is_none() {
-                        let total = frame.total_len();
-                        if total > MAX_WRITE_BYTES {
-                            self.active = Some(Box::new(Active::new(frame)));
-                            return Err("output_packet_too_large");
-                        }
-                        if self.core.is_cancelled() {
-                            self.active = Some(Box::new(Active::new(frame)));
-                            return Err("cancelled");
-                        }
-                        #[cfg(feature = "model-trace")]
-                        self.core.trace_takeover_task("Check", frame.correlation);
-                        let (head, tail) = joined(
-                            &frame.bytes,
-                            frame.payload.as_ref().map_or(&[], SharedBytes::as_slice),
-                            &mut scratch.coalesce_bytes,
-                        );
-                        let write_res = self.core.send_bytes(head, tail);
-                        if let Ok(count) = &write_res {
-                            reactor::note_bytes(*count);
-                        }
-                        #[cfg(feature = "model-trace")]
-                        if let Ok(count) = &write_res
-                            && *count > 0
-                            && *count <= total
-                        {
-                            self.core.trace("task", || {
-                                credit_record(
-                                    "Start",
-                                    serde_json::json!({
-                                        "frames": [frame_id(frame.correlation)],
-                                    }),
-                                )
-                            });
-                        }
-                        match write_res {
-                            Ok(count) if count == total => {
-                                #[cfg(feature = "model-trace")]
-                                self.core.trace_takeover_task("Write", frame.correlation);
-                                progressed = true;
-                                written += total;
-                                #[cfg(test)]
-                                if frame.correlation.is_some()
-                                    && (frame.report != WriteReport::None || frame.live.is_some())
-                                    && self.held_by_test()
-                                {
-                                    let mut act = Active::new(frame);
-                                    act.offset = total;
-                                    act.written = true;
-                                    self.active = Some(Box::new(act));
-                                    break;
-                                }
-                                #[cfg(feature = "model-trace")]
-                                self.core.trace("task", || {
-                                    credit_record(
-                                        "Complete",
-                                        serde_json::json!({ "frames": [frame_id(frame.correlation)] }),
-                                    )
-                                });
-                                if let Some(kept) = Kept::alone::<F>(frame) {
-                                    kept.written(
-                                        &mut scratch.reports_batch,
-                                        &mut scratch.left,
-                                        &mut scratch.traffic,
-                                    );
-                                }
-                                if scratch.reports_batch.len() >= BURST {
-                                    self.core.flush_reports(
-                                        &mut scratch.reports_batch,
-                                        &mut self.stalled,
-                                    )?;
-                                }
-                                continue;
-                            }
-                            Ok(0) => {
-                                self.active = Some(Box::new(Active::new(frame)));
-                                return Err("write_zero");
-                            }
-                            Ok(count) if count > total => {
-                                self.active = Some(Box::new(Active::new(frame)));
-                                return Err("invalid_write_progress");
-                            }
-                            Ok(count) => {
-                                let mut act = Active::new(frame);
-                                act.offset = count;
-                                self.active = Some(Box::new(act));
-                                progressed = true;
-                                continue;
-                            }
-                            // A signal: nothing left, and the socket's room
-                            // is unknown. The time of the write starts now,
-                            // and the attempt below asks again at once.
-                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                                self.active = Some(Box::new(Active::new(frame)));
-                                progressed = true;
-                                continue;
-                            }
-                            Err(err) if retryable(&err) => {
-                                self.active = Some(Box::new(Active::new(frame)));
-                                break;
-                            }
-                            Err(_) => {
-                                self.active = Some(Box::new(Active::new(frame)));
-                                return Err("write_io");
-                            }
-                        }
-                    } else {
-                        self.active = Some(Box::new(Active::new(frame)));
+                match self.begin_write(scratch)? {
+                    Begun::Nothing => break,
+                    Begun::Whole(bytes) => {
                         progressed = true;
+                        written += bytes;
+                        continue;
                     }
-                } else {
-                    // Coalesced batch fast path: flatten into reusable scratch bytes
-                    // (zero heap allocation when the single write succeeds).
-                    scratch.coalesce_bytes.clear();
-                    F::begin(&scratch.write_batch, &mut scratch.coalesce_bytes);
-                    for f in &scratch.write_batch {
-                        f.append_to_vec(&mut scratch.coalesce_bytes);
+                    Begun::Part => {
+                        progressed = true;
+                        continue;
                     }
-                    let total = scratch.coalesce_bytes.len();
-                    let materialize =
-                        |batch: &mut Vec<Write>, bytes: &[u8], offset: usize| -> Box<Active> {
-                            let mut act = Active::new(Write {
-                                correlation: None,
-                                bytes: FrameBytes::from(bytes.to_vec()),
-                                payload: None,
-                                expiry: None,
-                                report: WriteReport::None,
-                                live: None,
-                            });
-                            act.batch = batch.drain(..).map(Kept::from).collect();
-                            act.offset = offset;
-                            Box::new(act)
-                        };
-                    if self.core.is_cancelled() {
-                        self.active = Some(materialize(
-                            &mut scratch.write_batch,
-                            &scratch.coalesce_bytes,
-                            0,
-                        ));
-                        return Err("cancelled");
-                    }
-                    let coalesced = self.core.send_bytes(&scratch.coalesce_bytes, &[]);
-                    if let Ok(count) = &coalesced {
-                        reactor::note_bytes(*count);
-                    }
-                    #[cfg(feature = "model-trace")]
-                    if let Ok(count) = &coalesced
-                        && *count > 0
-                        && *count <= total
-                    {
-                        let frames: Vec<String> = scratch
-                            .write_batch
-                            .iter()
-                            .map(|frame| frame_id(frame.correlation))
-                            .collect();
-                        self.core.trace("task", || {
-                            credit_record("Start", serde_json::json!({ "frames": frames }))
-                        });
-                        if *count == total {
-                            self.core.trace("task", || {
-                                credit_record("Complete", serde_json::json!({ "frames": frames }))
-                            });
-                        }
-                    }
-                    match coalesced {
-                        Ok(count) if count == total => {
-                            progressed = true;
-                            written += total;
-                            for frame in scratch.write_batch.drain(..) {
-                                Kept::from(frame).written(
-                                    &mut scratch.reports_batch,
-                                    &mut scratch.left,
-                                    &mut scratch.traffic,
-                                );
-                            }
-                            if scratch.reports_batch.len() >= BURST {
-                                self.core
-                                    .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
-                            }
-                            continue;
-                        }
-                        Ok(0) => {
-                            self.active = Some(materialize(
-                                &mut scratch.write_batch,
-                                &scratch.coalesce_bytes,
-                                0,
-                            ));
-                            return Err("write_zero");
-                        }
-                        Ok(count) if count > total => {
-                            self.active = Some(materialize(
-                                &mut scratch.write_batch,
-                                &scratch.coalesce_bytes,
-                                0,
-                            ));
-                            return Err("invalid_write_progress");
-                        }
-                        Ok(count) => {
-                            self.active = Some(materialize(
-                                &mut scratch.write_batch,
-                                &scratch.coalesce_bytes,
-                                count,
-                            ));
-                            progressed = true;
-                            continue;
-                        }
-                        // As for a single frame: its time starts now.
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                            self.active = Some(materialize(
-                                &mut scratch.write_batch,
-                                &scratch.coalesce_bytes,
-                                0,
-                            ));
-                            progressed = true;
-                            continue;
-                        }
-                        Err(err) if retryable(&err) => {
-                            self.active = Some(materialize(
-                                &mut scratch.write_batch,
-                                &scratch.coalesce_bytes,
-                                0,
-                            ));
-                            break;
-                        }
-                        Err(_) => {
-                            self.active = Some(materialize(
-                                &mut scratch.write_batch,
-                                &scratch.coalesce_bytes,
-                                0,
-                            ));
-                            return Err("write_io");
-                        }
-                    }
+                    Begun::Kept => {}
                 }
             }
-            let active = self.active.as_mut().expect("frame taken above");
-            if !active.written {
-                #[cfg(feature = "model-trace")]
-                let correlation = active.frame.correlation;
-                let sender = &self.core;
-                #[cfg(feature = "model-trace")]
-                let unstarted = active.offset == 0;
-                let attempt = write_attempt(
-                    active,
-                    &self.core.cancelled,
-                    self.clock.as_ref(),
-                    &|| sender.write_now(),
-                    &|advanced| sender.write_limit(advanced),
-                    &mut |head, tail| {
-                        let written = sender.send_bytes(head, tail);
-                        if let Ok(count) = &written {
-                            reactor::note_bytes(*count);
-                        }
-                        written
-                    },
-                );
-                #[cfg(feature = "model-trace")]
-                if unstarted && active.offset > 0 {
-                    self.core.trace("task", || {
-                        credit_record("Start", serde_json::json!({ "frames": active.frames() }))
-                    });
-                }
-                match attempt {
-                    Ok(Attempt::Done) => active.written = true,
-                    Ok(Attempt::Advanced) => {
-                        progressed = true;
-                        continue;
-                    }
-                    Ok(Attempt::Blocked) => break,
-                    // Runnable at once, within its limit (judged after this
-                    // attempt): the next attempt of this turn checks expiry
-                    // first. The turn's burst bounds the attempts, and its
-                    // progress has the reactor run the task again behind the
-                    // other ready ones.
-                    Ok(Attempt::Interrupted) => {
-                        progressed = true;
-                        continue;
-                    }
-                    Err(WriteFailure::NotStarted) => {
-                        #[cfg(feature = "model-trace")]
-                        self.core.trace("task", || {
-                            credit_record(
-                                "NotStarted",
-                                serde_json::json!({ "frames": [frame_id(correlation)] }),
-                            )
-                        });
-                        let mut active = self.active.take().expect("frame judged above");
-                        self.core.exchange_did_not_begin(&mut active.frame);
-                        let expired = Kept::from(active.frame).expired(&mut scratch.left);
-                        scratch.reports_batch.push(Report::Written(expired));
-                        progressed = true;
-                        self.core
-                            .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
-                        continue;
-                    }
-                    Err(WriteFailure::Failed(code)) => return Err(code),
-                }
-            }
-            let active = self.active.as_ref().expect("frame written above");
-            #[cfg(feature = "model-trace")]
-            let frames = active.frames();
-            if active.batch.is_empty() {
-                #[cfg(test)]
-                if active.frame.correlation.is_some() {
-                    let told =
-                        active.frame.report != WriteReport::None || active.frame.live.is_some();
-                    if told && self.held_by_test() {
-                        if !scratch.reports_batch.is_empty() {
-                            self.core
-                                .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
-                        }
-                        break;
-                    }
-                }
-                #[cfg(feature = "model-trace")]
-                self.core.trace("task", || {
-                    credit_record("Complete", serde_json::json!({ "frames": frames }))
-                });
-                let active = self.active.take().expect("frame written above");
-                if let Some(kept) = Kept::alone::<F>(active.frame) {
-                    kept.written(
-                        &mut scratch.reports_batch,
-                        &mut scratch.left,
-                        &mut scratch.traffic,
-                    );
-                }
-            } else {
-                #[cfg(feature = "model-trace")]
-                self.core.trace("task", || {
-                    credit_record("Complete", serde_json::json!({ "frames": frames }))
-                });
-                let completed = self.active.take().expect("active batch");
-                for kept in completed.batch {
-                    kept.written(
-                        &mut scratch.reports_batch,
-                        &mut scratch.left,
-                        &mut scratch.traffic,
-                    );
-                }
+            if !self.go_on_writing(scratch)? {
+                break;
             }
             progressed = true;
-            if !scratch.reports_batch.is_empty() {
-                self.core
-                    .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
-            }
         }
-        if !scratch.reports_batch.is_empty() {
+        self.tell(scratch, 1)?;
+        Ok(progressed)
+    }
+
+    /// Reports the ends of the frames that left, once there are `many`.
+    #[inline]
+    fn tell(&mut self, scratch: &mut ReactorScratch, many: usize) -> Result<(), &'static str> {
+        if scratch.reports_batch.len() >= many {
             self.core
                 .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
         }
-        Ok(progressed)
+        Ok(())
+    }
+
+    /// Sends what is next in the output. What leaves whole at once is not kept:
+    /// nothing is allocated for it.
+    #[inline]
+    fn begin_write(&mut self, scratch: &mut ReactorScratch) -> Result<Begun, &'static str> {
+        if let Some(own) = self.framing.own() {
+            self.active = Some(Box::new(Active::new(own)));
+            return Ok(Begun::Kept);
+        }
+        if self.has_stalled_reports() {
+            return Ok(Begun::Nothing);
+        }
+        #[cfg(test)]
+        let allow_coalesce = !self.core.probes.pause_progress.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let allow_coalesce = true;
+        self.core
+            .pop_outgoing_batch(
+                &mut scratch.write_batch,
+                allow_coalesce,
+                COALESCE_BYTES,
+                MAX_COALESCE_FRAMES,
+            )
+            .map_err(|()| "output_producer_closed")?;
+        if scratch.write_batch.is_empty() {
+            return Ok(Begun::Nothing);
+        }
+        self.watermark.took(scratch.write_batch.len());
+        if scratch.write_batch.len() != 1 || F::copies(&scratch.write_batch[0]) {
+            return self.send_together(scratch);
+        }
+        let mut frame = scratch.write_batch.pop().expect("len == 1");
+        F::wrap(&mut frame);
+        if frame.expiry.is_some() {
+            // Its lifetime is judged immediately before each attempt.
+            self.active = Some(Box::new(Active::new(frame)));
+            return Ok(Begun::Kept);
+        }
+        self.send_alone(frame, scratch)
+    }
+
+    /// The first attempt of a frame that does not expire.
+    #[inline]
+    fn send_alone(
+        &mut self,
+        frame: Write,
+        scratch: &mut ReactorScratch,
+    ) -> Result<Begun, &'static str> {
+        let total = frame.total_len();
+        let sent = if total > MAX_WRITE_BYTES {
+            Sent::Failed("output_packet_too_large")
+        } else if self.core.is_cancelled() {
+            Sent::Failed("cancelled")
+        } else {
+            #[cfg(feature = "model-trace")]
+            self.core.trace_takeover_task("Check", frame.correlation);
+            let payload = frame
+                .payload
+                .as_ref()
+                .map_or(&[][..], SharedBytes::as_slice);
+            let (head, tail) = joined(&frame.bytes, payload, &mut scratch.coalesce_bytes);
+            self.core.send(head, tail)
+        };
+        #[cfg(feature = "model-trace")]
+        self.core
+            .trace_start(&sent, || vec![frame_id(frame.correlation)]);
+        if matches!(sent, Sent::Whole) {
+            #[cfg(feature = "model-trace")]
+            self.core.trace_takeover_task("Write", frame.correlation);
+            #[cfg(test)]
+            if frame.is_told() && self.held_by_test() {
+                let mut active = Active::new(frame);
+                active.offset = total;
+                active.written = true;
+                self.active = Some(Box::new(active));
+                return Ok(Begun::Part);
+            }
+            #[cfg(feature = "model-trace")]
+            self.core
+                .trace_frames("Complete", vec![frame_id(frame.correlation)]);
+            if let Some(kept) = Kept::alone::<F>(frame) {
+                kept.written(
+                    &mut scratch.reports_batch,
+                    &mut scratch.left,
+                    &mut scratch.traffic,
+                );
+            }
+            self.tell(scratch, BURST)?;
+            return Ok(Begun::Whole(total));
+        }
+        let mut active = Active::new(frame);
+        active.offset = sent.count();
+        self.active = Some(Box::new(active));
+        sent.begun()
+    }
+
+    /// The first attempt of the frames of the batch, joined: none expires.
+    #[inline]
+    fn send_together(&mut self, scratch: &mut ReactorScratch) -> Result<Begun, &'static str> {
+        scratch.coalesce_bytes.clear();
+        F::begin(&scratch.write_batch, &mut scratch.coalesce_bytes);
+        for frame in &scratch.write_batch {
+            frame.append_to_vec(&mut scratch.coalesce_bytes);
+        }
+        let sent = if self.core.is_cancelled() {
+            Sent::Failed("cancelled")
+        } else {
+            self.core.send(&scratch.coalesce_bytes, &[])
+        };
+        #[cfg(feature = "model-trace")]
+        let frames = || {
+            let batch = scratch.write_batch.iter();
+            batch
+                .map(|frame| frame_id(frame.correlation))
+                .collect::<Vec<_>>()
+        };
+        #[cfg(feature = "model-trace")]
+        self.core.trace_start(&sent, frames);
+        if matches!(sent, Sent::Whole) {
+            #[cfg(feature = "model-trace")]
+            self.core.trace_frames("Complete", frames());
+            for frame in scratch.write_batch.drain(..) {
+                Kept::from(frame).written(
+                    &mut scratch.reports_batch,
+                    &mut scratch.left,
+                    &mut scratch.traffic,
+                );
+            }
+            self.tell(scratch, BURST)?;
+            return Ok(Begun::Whole(scratch.coalesce_bytes.len()));
+        }
+        self.active = Some(Active::joined(
+            &mut scratch.write_batch,
+            &scratch.coalesce_bytes,
+            sent.count(),
+        ));
+        sent.begun()
+    }
+
+    /// One more attempt of the write in progress, and its end if every byte has
+    /// left. Whether the turn goes on.
+    fn go_on_writing(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
+        let active = self.active.as_mut().expect("a write in progress");
+        if !active.written {
+            #[cfg(feature = "model-trace")]
+            let unstarted = active.offset == 0;
+            let sender = &self.core;
+            let attempt = write_attempt(
+                active,
+                &sender.cancelled,
+                self.clock.as_ref(),
+                &|| sender.write_now(),
+                &|advanced| sender.write_limit(advanced),
+                &mut |head, tail| sender.send_bytes(head, tail),
+            );
+            #[cfg(feature = "model-trace")]
+            if unstarted && active.offset > 0 {
+                sender.trace_frames("Start", active.frames());
+            }
+            match attempt {
+                Ok(Attempt::Done) => active.written = true,
+                // Runnable at once after a signal, within its limit (judged
+                // after this attempt): the next attempt of this turn checks
+                // expiry first. The turn's burst bounds the attempts, and its
+                // progress has the reactor run the task again behind the other
+                // ready ones.
+                Ok(Attempt::Advanced | Attempt::Interrupted) => return Ok(true),
+                Ok(Attempt::Blocked) => return Ok(false),
+                Err(WriteFailure::NotStarted) => {
+                    #[cfg(feature = "model-trace")]
+                    sender.trace_frames("NotStarted", active.frames());
+                    let mut active = self.active.take().expect("the write just judged");
+                    self.core.exchange_did_not_begin(&mut active.frame);
+                    let expired = Kept::from(active.frame).expired(&mut scratch.left);
+                    scratch.reports_batch.push(Report::Written(expired));
+                    self.tell(scratch, 1)?;
+                    return Ok(true);
+                }
+                Err(WriteFailure::Failed(code)) => return Err(code),
+            }
+        }
+        #[cfg(test)]
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.frame.is_told())
+            && self.held_by_test()
+        {
+            return Ok(false);
+        }
+        let active = self.active.take().expect("a write in progress");
+        #[cfg(feature = "model-trace")]
+        self.core.trace_frames("Complete", active.frames());
+        let Active { frame, batch, .. } = *active;
+        let alone = batch.is_empty().then(|| Kept::alone::<F>(frame));
+        for kept in batch.into_iter().chain(alone.flatten()) {
+            kept.written(
+                &mut scratch.reports_batch,
+                &mut scratch.left,
+                &mut scratch.traffic,
+            );
+        }
+        self.tell(scratch, 1)?;
+        Ok(true)
     }
 
     pub(super) fn input_turn(
@@ -630,7 +516,7 @@ impl<F: Framing> Task<F> {
         }
         #[cfg(test)]
         if heard_packet {
-            let hook = self.core.before_heard.lock().unwrap().take();
+            let hook = self.core.probes.before_heard.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
             }
@@ -639,7 +525,7 @@ impl<F: Framing> Task<F> {
         (self.core).record_read::<F>(heard_packet, parsed, held, &allowed);
         #[cfg(test)]
         if heard_packet {
-            let hook = self.core.after_read_turn.lock().unwrap().take();
+            let hook = self.core.probes.after_read_turn.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
             }
@@ -713,7 +599,7 @@ impl<F: Framing> Task<F> {
             }
         }
         #[cfg(test)]
-        let input_held = self.core.input_held.load(Ordering::SeqCst);
+        let input_held = self.core.probes.input_held.load(Ordering::SeqCst);
         #[cfg(not(test))]
         let input_held = false;
         if !input_held {
@@ -840,21 +726,32 @@ impl<F: Framing> Driven for Task<F> {
 
     #[cfg(feature = "model-trace")]
     fn trace_run(&self) -> u64 {
-        self.core.trace_run.load(Ordering::Relaxed)
+        self.core.traced.run.load(Ordering::Relaxed)
     }
 
     #[cfg(feature = "model-trace")]
     fn family_core(&self) -> Option<Arc<ConnCore>> {
-        (self.core.family_run.load(Ordering::Relaxed) != 0).then(|| Arc::clone(&self.core))
+        (self.core.traced.family_run.load(Ordering::Relaxed) != 0).then(|| Arc::clone(&self.core))
     }
 
     #[cfg(test)]
     fn planted_finished_first(&self) -> bool {
-        self.core.planted_finished_first.load(Ordering::Relaxed)
+        self.core
+            .probes
+            .planted_finished_first
+            .load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     fn finish_hold(&self) -> Option<FinishHold> {
-        self.core.finish_hold.lock().ok()?.take()
+        self.core.probes.finish_hold.lock().ok()?.take()
+    }
+}
+
+#[cfg(test)]
+impl Write {
+    /// Whether somebody waits for its end, which a test may hold.
+    fn is_told(&self) -> bool {
+        self.correlation.is_some() && (self.report != WriteReport::None || self.live.is_some())
     }
 }

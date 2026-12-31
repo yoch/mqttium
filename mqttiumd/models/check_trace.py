@@ -17,7 +17,7 @@ These families are known, each with its trace specification under
 refused control), and families kept in their own modules
 (``models/trace_<family>.py``: ``group-commit``, MGroupCommit, recorded
 from replay R3; ``disconnect-queue``, MDisconnectQueue, recorded from
-fixture Q1 in ``net.rs``). These recorded runs are deterministic replays on one
+fixture Q1 in ``net/tests.rs``). These recorded runs are deterministic replays on one
 thread: each record carries its emission ordinal ``ord``, and the trace is
 followed in that order. A family kept in its own module registers itself
 below (``trace_reactor_wake.py``: ``reactor-wake``, MWake). Its runs are on

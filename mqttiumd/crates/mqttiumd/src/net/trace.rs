@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// What a connection keeps for its records.
+#[derive(Default)]
+pub(in crate::net) struct Traced {
+    /// The run this connection's steps are recorded for
+    /// (`transport-credit`), 0 for none.
+    pub(super) run: AtomicU64,
+    /// The takeover run associated with this connection.
+    pub(super) family_run: AtomicU64,
+    pub(super) family: AtomicU8,
+    /// The core recorded its stop of this connection; a
+    /// later `stop` of the core changes nothing and is not recorded.
+    pub(super) core_stopped: AtomicBool,
+    pub(super) removed: AtomicBool,
+}
+
 /// `model-trace`: a frame's identity in a record of the family
 /// `transport-credit`, `<epoch>:<owner>:<sequence>@<session>:<generation>`.
 pub(super) fn frame_id(correlation: Option<(EffectId, ConnectionKey)>) -> String {
@@ -79,12 +94,12 @@ impl TakeoverHandle {
     /// `takeover`: whether `finish_close` removed this connection's peer
     /// (`ConnCore::trace_removed`) and its close was not recorded yet.
     pub(crate) fn removed(&self) -> bool {
-        self.core.removed.load(Ordering::Relaxed)
+        self.core.traced.removed.load(Ordering::Relaxed)
     }
 
     /// `takeover`: the close of the removal is recorded.
     pub(crate) fn take_removed(&self) -> bool {
-        self.core.removed.swap(false, Ordering::Relaxed)
+        self.core.traced.removed.swap(false, Ordering::Relaxed)
     }
 
     /// The planted defect of `takeover`: this connection's `stop` records
@@ -92,6 +107,7 @@ impl TakeoverHandle {
     #[cfg(test)]
     pub(crate) fn plant_record_first(&self) {
         self.core
+            .probes
             .planted_record_first
             .store(true, Ordering::Relaxed);
     }
@@ -106,9 +122,10 @@ impl TakeoverHandle {
             .position(|known| *known == (component, thread))
             .expect("a lifecycle family");
         self.core
+            .traced
             .family
             .store(u8::try_from(family).unwrap(), Ordering::Relaxed);
-        self.core.family_run.store(run, Ordering::Relaxed);
+        self.core.traced.family_run.store(run, Ordering::Relaxed);
     }
 }
 
@@ -122,14 +139,14 @@ impl ConnCore {
     /// Whether this connection is recorded for the lifecycle family of
     /// `component`.
     pub(crate) fn traced(&self, component: &str) -> bool {
-        self.family_run.load(Ordering::Relaxed) != 0
-            && FAMILIES[usize::from(self.family.load(Ordering::Relaxed))].0 == component
+        self.traced.family_run.load(Ordering::Relaxed) != 0
+            && FAMILIES[usize::from(self.traced.family.load(Ordering::Relaxed))].0 == component
     }
 
     /// The name of this connection's role in `takeover` (`old`, `new`),
     /// which its task's thread carries.
     pub(super) fn role(&self) -> &'static str {
-        FAMILIES[usize::from(self.family.load(Ordering::Relaxed))].1
+        FAMILIES[usize::from(self.traced.family.load(Ordering::Relaxed))].1
     }
 
     /// Records a step of the core (the test thread of a `takeover` run)
@@ -175,7 +192,7 @@ impl ConnCore {
     ) {
         if self.traced(component) {
             crate::model_trace::emit_product(
-                self.family_run.load(Ordering::Relaxed),
+                self.traced.family_run.load(Ordering::Relaxed),
                 component,
                 thread,
                 record,
@@ -186,7 +203,7 @@ impl ConnCore {
     /// Record removal once for the takeover trace.
     pub(super) fn trace_removed(&self) {
         if self.traced("takeover") {
-            self.removed.store(true, Ordering::Relaxed);
+            self.traced.removed.store(true, Ordering::Relaxed);
         }
     }
 
@@ -211,7 +228,10 @@ impl ConnCore {
     /// Hands over this connection's recorder of its lifecycle family on
     /// this thread (its role's name), not another connection's of the run.
     pub(crate) fn hand_over_family(&self) {
-        crate::model_trace::hand_over_thread(self.family_run.load(Ordering::Relaxed), self.role());
+        crate::model_trace::hand_over_thread(
+            self.traced.family_run.load(Ordering::Relaxed),
+            self.role(),
+        );
     }
 
     pub(crate) fn trace_retired(&self) {
@@ -222,6 +242,20 @@ impl ConnCore {
         });
     }
 
+    /// Records the step `action` of the task on `frames`.
+    pub(super) fn trace_frames(&self, action: &'static str, frames: Vec<String>) {
+        self.trace("task", || {
+            credit_record(action, serde_json::json!({ "frames": frames }))
+        });
+    }
+
+    /// Records that bytes of `frames` left, if some did, at their first attempt.
+    pub(super) fn trace_start(&self, sent: &Sent, frames: impl FnOnce() -> Vec<String>) {
+        if matches!(sent, Sent::Whole | Sent::Part(_)) {
+            self.trace_frames("Start", frames());
+        }
+    }
+
     /// Records a step of this connection, if it is recorded, on `thread`
     /// (`core` or `task`).
     pub(super) fn trace(
@@ -230,7 +264,7 @@ impl ConnCore {
         record: impl FnOnce() -> crate::model_trace::Record,
     ) {
         crate::model_trace::emit_product(
-            self.trace_run.load(Ordering::Relaxed),
+            self.traced.run.load(Ordering::Relaxed),
             "credit",
             thread,
             record,

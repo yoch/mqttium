@@ -2,18 +2,6 @@
 
 use super::*;
 
-/// One scripted socket `recv` (`ConnCore::scripted_reads`).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ScriptedRead {
-    /// Reads from the socket, at most this many bytes.
-    AtMost(usize),
-    /// Fails with `Interrupted`, reading nothing.
-    Interrupted,
-    /// Fails with `TimedOut`, reading nothing.
-    TimedOut,
-}
-
 impl ConnCore {
     /// The socket gave `count` more bytes of the peer. They count as they
     /// come, on TLS too: a client that sends a long record slowly is not
@@ -22,6 +10,7 @@ impl ConnCore {
     pub(super) fn note_received(&self, count: usize) {
         let before = self.received.load(Ordering::Relaxed);
         (self.received).store(before.wrapping_add(count as u64), Ordering::Relaxed);
+        reactor::note_bytes(count);
     }
 
     /// At the end of a turn: tells the core when the input stops or goes on.
@@ -96,7 +85,7 @@ impl ConnCore {
     /// What the system says of the socket, if it does.
     pub(super) fn look(&self) -> Option<unread::Look> {
         #[cfg(test)]
-        if let Some(look) = *self.scripted_look.lock().unwrap() {
+        if let Some(look) = *self.probes.scripted_look.lock().unwrap() {
             return Some(look);
         }
         #[cfg(target_os = "linux")]
@@ -110,7 +99,7 @@ impl ConnCore {
     #[inline]
     pub(super) fn peek(&self) -> io::Result<usize> {
         #[cfg(test)]
-        if let Some(kind) = self.scripted_peeks.lock().unwrap().pop_front() {
+        if let Some(kind) = self.probes.scripted_peeks.lock().unwrap().pop_front() {
             return Err(kind.into());
         }
         self.stream.peek(&mut [0u8; 1])
@@ -154,7 +143,7 @@ impl ConnCore {
         }
         if !self.input_ended.swap(true, Ordering::AcqRel) {
             #[cfg(test)]
-            self.changed.notify_one();
+            self.probes.changed.notify_one();
             self.mark_active();
         }
         Ok(())
@@ -416,9 +405,9 @@ pub(super) enum ReadSome {
 /// waiting for a new readiness edge (`read_owed_is_cleared_by_eagain_only`).
 fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome, &'static str> {
     #[cfg(test)]
-    core.socket_reads.fetch_add(1, Ordering::Relaxed);
+    core.probes.socket_reads.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
-    let result = match core.scripted_reads.lock().unwrap().pop_front() {
+    let result = match core.probes.scripted_reads.lock().unwrap().pop_front() {
         Some(ScriptedRead::Interrupted) => Err(io::Error::from(io::ErrorKind::Interrupted)),
         Some(ScriptedRead::TimedOut) => Err(io::Error::from(io::ErrorKind::TimedOut)),
         Some(ScriptedRead::AtMost(most)) => {
@@ -426,7 +415,7 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome
             (&core.stream).read(&mut into[..cap])
         }
         None => {
-            if let Some((reached, release)) = core.read_hold.lock().unwrap().take() {
+            if let Some((reached, release)) = core.probes.read_hold.lock().unwrap().take() {
                 let _ = reached.send(());
                 let _ = release.recv();
             }
@@ -439,7 +428,6 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome
         Ok(0) => Err(if partial { "truncated_packet" } else { "eof" }),
         Ok(count) => {
             core.note_received(count);
-            reactor::note_bytes(count);
             Ok(ReadSome::Bytes(count))
         }
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(ReadSome::Retry),

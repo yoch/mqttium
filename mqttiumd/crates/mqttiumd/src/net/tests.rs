@@ -4134,7 +4134,7 @@ fn core_wake_mid_pass_retire_and_panic_flush_before_finish_completes() {
 
         let (reached, at_hold) = std::sync::mpsc::sync_channel(1);
         let (release, held) = std::sync::mpsc::sync_channel(1);
-        *conn2.core.finish_hold.lock().unwrap() = Some((reached, held));
+        *conn2.core.probes.finish_hold.lock().unwrap() = Some((reached, held));
 
         gate.close();
         peer1.write_all(&[0xc0, 0]).unwrap();
@@ -4204,7 +4204,7 @@ fn core_wake_mid_pass_retire_and_panic_flush_before_finish_completes() {
                 self.core.finish_task(None, code, std::iter::empty());
             }
             fn finish_hold(&self) -> Option<FinishHold> {
-                self.core.finish_hold.lock().ok()?.take()
+                self.core.probes.finish_hold.lock().ok()?.take()
             }
         }
 
@@ -4248,7 +4248,7 @@ fn core_wake_mid_pass_retire_and_panic_flush_before_finish_completes() {
 
         let (reached, at_hold) = std::sync::mpsc::sync_channel(1);
         let (release, held) = std::sync::mpsc::sync_channel(1);
-        *conn2.core.finish_hold.lock().unwrap() = Some((reached, held));
+        *conn2.core.probes.finish_hold.lock().unwrap() = Some((reached, held));
 
         gate.close();
         peer1.write_all(&[0xc0, 0]).unwrap();
@@ -4902,7 +4902,7 @@ fn interrupted_plain_reads_yield_across_turns_and_flush_core_wake() {
         let (reached, at_hold) = std::sync::mpsc::sync_channel(1);
         let (release, held) = std::sync::mpsc::sync_channel(1);
         conn2.script_reads(&[ScriptedRead::Interrupted]);
-        *conn2.core.read_hold.lock().unwrap() = Some((reached, held));
+        *conn2.core.probes.read_hold.lock().unwrap() = Some((reached, held));
 
         gate.close();
         peer1.write_all(&[0xc0, 0]).unwrap();
@@ -5507,9 +5507,10 @@ mod credit_trace {
         )
         .unwrap()
         .opened();
-        connection.core.trace_run.store(run, Ordering::Relaxed);
+        connection.core.traced.run.store(run, Ordering::Relaxed);
         connection
             .core
+            .probes
             .planted_finished_first
             .store(planted, Ordering::Relaxed);
         begin_thread("core", &["credit"]);
@@ -5781,8 +5782,8 @@ mod credit_trace {
         }
         let ((a, _a_peer), (b, _b_peer)) = (first, second);
         let (run_a, run_b) = (101, 102);
-        a.core.trace_run.store(run_a, Ordering::Relaxed);
-        b.core.trace_run.store(run_b, Ordering::Relaxed);
+        a.core.traced.run.store(run_a, Ordering::Relaxed);
+        b.core.traced.run.store(run_b, Ordering::Relaxed);
         // The test thread records nothing of either connection.
         begin_thread("core", &[]);
         let deadline = Instant::now() + Duration::from_secs(20);

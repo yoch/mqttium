@@ -107,7 +107,7 @@ impl ConnCore {
                 self.in_pending.store(true, Ordering::Release);
                 drop(state);
                 #[cfg(test)]
-                self.changed.notify_one();
+                self.probes.changed.notify_one();
                 self.mark_active();
                 return Ok(None);
             }
@@ -158,7 +158,7 @@ impl ConnCore {
                 self.in_pending.store(true, Ordering::Release);
                 drop(state);
                 #[cfg(test)]
-                self.changed.notify_one();
+                self.probes.changed.notify_one();
                 self.mark_active();
                 if batch.is_empty() {
                     return Ok(true);
@@ -200,7 +200,7 @@ impl ConnCore {
             drop(state);
             if pushed {
                 #[cfg(test)]
-                self.changed.notify_one();
+                self.probes.changed.notify_one();
                 self.mark_active();
             }
             if st.held.is_empty() {
@@ -341,7 +341,7 @@ impl ConnCore {
                     st.stalled_since = None;
                 }
                 #[cfg(test)]
-                self.changed.notify_one();
+                self.probes.changed.notify_one();
                 if wakes {
                     self.mark_active();
                 } else {
@@ -426,7 +426,7 @@ impl ConnCore {
 
     pub(super) fn input_consumed(&self) {
         #[cfg(test)]
-        self.changed.notify_one();
+        self.probes.changed.notify_one();
         self.link.consumed();
     }
 
@@ -467,7 +467,7 @@ impl ConnCore {
             }
         }
         #[cfg(feature = "model-trace")]
-        if taken > 0 && self.trace_run.load(Ordering::Relaxed) != 0 {
+        if taken > 0 && self.traced.run.load(Ordering::Relaxed) != 0 {
             let section = state.section();
             for receipt in &out[out.len() - taken..] {
                 self.trace("core", || {
@@ -493,7 +493,7 @@ impl ConnCore {
             .store(more || !tx_alive, Ordering::Release);
         // The lane read empty and closed: the core learns the task ended.
         #[cfg(feature = "model-trace")]
-        if taken == 0 && !tx_alive && self.trace_run.load(Ordering::Relaxed) != 0 {
+        if taken == 0 && !tx_alive && self.traced.run.load(Ordering::Relaxed) != 0 {
             let section = state.section();
             self.trace("core", || {
                 credit_record("Ended", serde_json::json!({})).sync(section)
@@ -502,7 +502,7 @@ impl ConnCore {
         drop(state);
         if taken > 0 {
             #[cfg(test)]
-            self.changed.notify_one();
+            self.probes.changed.notify_one();
             self.link.consumed();
             if more {
                 DrainStatus::More
@@ -544,7 +544,7 @@ impl ConnCore {
         drop(state);
         if taken > 0 {
             #[cfg(test)]
-            self.changed.notify_one();
+            self.probes.changed.notify_one();
             self.link.consumed();
         }
     }
@@ -560,7 +560,7 @@ impl ConnCore {
             self.in_pending
                 .store(!state.incoming.is_empty() || !tx_alive, Ordering::Release);
             drop(state);
-            self.changed.notify_one();
+            self.probes.changed.notify_one();
             self.link.consumed();
             return Ok(item);
         }
@@ -584,7 +584,7 @@ impl ConnCore {
             self.written_pending
                 .store(!state.written.is_empty() || !tx_alive, Ordering::Release);
             drop(state);
-            self.changed.notify_one();
+            self.probes.changed.notify_one();
             self.link.consumed();
             return Ok(item);
         }
@@ -614,7 +614,7 @@ impl ConnCore {
             self.progress_pending
                 .store(!empty || !tx_alive, Ordering::Release);
             drop(state);
-            self.changed.notify_one();
+            self.probes.changed.notify_one();
             self.link.consumed();
             return Ok(item);
         }
@@ -640,7 +640,7 @@ impl ConnCore {
                 self.in_pending
                     .store(!state.incoming.is_empty() || !tx_alive, Ordering::Release);
                 drop(state);
-                self.changed.notify_one();
+                self.probes.changed.notify_one();
                 self.link.consumed();
                 return Ok(item);
             }
@@ -654,7 +654,7 @@ impl ConnCore {
             if remaining.is_zero() {
                 return Err(RecvTimeoutError::Timeout);
             }
-            state = match self.changed.wait_timeout(state, remaining) {
+            state = match self.probes.changed.wait_timeout(state, remaining) {
                 Ok((guard, _)) => guard,
                 Err(_) => return Err(RecvTimeoutError::Disconnected),
             };
@@ -674,7 +674,7 @@ impl ConnCore {
                 self.written_pending
                     .store(!state.written.is_empty() || !tx_alive, Ordering::Release);
                 drop(state);
-                self.changed.notify_one();
+                self.probes.changed.notify_one();
                 self.link.consumed();
                 return Ok(item);
             }
@@ -688,7 +688,7 @@ impl ConnCore {
             if remaining.is_zero() {
                 return Err(RecvTimeoutError::Timeout);
             }
-            state = match self.changed.wait_timeout(state, remaining) {
+            state = match self.probes.changed.wait_timeout(state, remaining) {
                 Ok((guard, _)) => guard,
                 Err(_) => return Err(RecvTimeoutError::Disconnected),
             };
@@ -714,7 +714,7 @@ impl ConnCore {
                 self.progress_pending
                     .store(!empty || !tx_alive, Ordering::Release);
                 drop(state);
-                self.changed.notify_one();
+                self.probes.changed.notify_one();
                 self.link.consumed();
                 return Ok(item);
             }
@@ -728,7 +728,7 @@ impl ConnCore {
             if remaining.is_zero() {
                 return Err(RecvTimeoutError::Timeout);
             }
-            state = match self.changed.wait_timeout(state, remaining) {
+            state = match self.probes.changed.wait_timeout(state, remaining) {
                 Ok((guard, _)) => guard,
                 Err(_) => return Err(RecvTimeoutError::Disconnected),
             };
@@ -769,7 +769,7 @@ impl<T> Drop for Inbound<T> {
                 };
                 state.alive &= !bit;
             }
-            core.changed.notify_all();
+            core.probes.changed.notify_all();
         }
     }
 }
@@ -881,7 +881,7 @@ impl Drop for Outbound {
                 out.tx_alive = false;
                 core.outgoing_pending.store(true, Ordering::Release);
             }
-            core.changed.notify_all();
+            core.probes.changed.notify_all();
             core.link.notify();
         }
     }
