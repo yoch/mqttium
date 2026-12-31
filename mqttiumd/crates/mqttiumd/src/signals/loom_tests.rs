@@ -184,10 +184,7 @@ fn loom_reload_request_load_then_store_mutant_fails() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_reload_request_wait_before_first_take_mutant_fails() {
-    lost_signal(
-        "signals::loom_tests::loom_reload_request_wait_before_first_take_mutant_fails",
-        || reload_wake(Reader::WaitFirst),
-    );
+    lost_signal!(|| reload_wake(Reader::WaitFirst));
 }
 
 /// Two runs registered; the first ends (its registration is dropped) while

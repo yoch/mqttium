@@ -96,10 +96,7 @@ fn loom_what_is_given_back_is_seen_or_wakes_the_core() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_what_is_given_back_without_a_fence_mutant_fails() {
-    lost_signal(
-        "net::live_loom_tests::loom_what_is_given_back_without_a_fence_mutant_fails",
-        || waits_for_memory(|ready| ready.live.freed()),
-    );
+    lost_signal!(|| waits_for_memory(|ready| ready.live.freed()));
 }
 
 /// `Output::ask`, with an exchange in place of its store, at the ordering of
@@ -195,35 +192,23 @@ fn further(output: &Output, more: OutputMark) -> OutputMark {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_an_output_not_read_again_mutant_fails() {
-    lost_signal(
-        "net::live_loom_tests::loom_an_output_not_read_again_mutant_fails",
-        || waits(&[1], &[1], does_not_read_again, Output::left),
-    );
+    lost_signal!(|| waits(&[1], &[1], does_not_read_again, Output::left));
 }
 
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_a_point_read_too_early_mutant_fails() {
-    lost_signal(
-        "net::live_loom_tests::loom_a_point_read_too_early_mutant_fails",
-        || waits(&[1], &[1], Output::ask, reads_the_point_first),
-    );
+    lost_signal!(|| waits(&[1], &[1], Output::ask, reads_the_point_first));
 }
 
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_a_newer_point_erased_mutant_fails() {
-    lost_signal(
-        "net::live_loom_tests::loom_a_newer_point_erased_mutant_fails",
-        || asks_again(erases_a_newer_point),
-    );
+    lost_signal!(|| asks_again(erases_a_newer_point));
 }
 
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_a_point_without_a_fence_mutant_fails() {
-    lost_signal(
-        "net::live_loom_tests::loom_a_point_without_a_fence_mutant_fails",
-        || waits(&[1], &[1], asks_without_a_fence, Output::left),
-    );
+    lost_signal!(|| waits(&[1], &[1], asks_without_a_fence, Output::left));
 }

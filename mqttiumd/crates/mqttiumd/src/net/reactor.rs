@@ -3872,24 +3872,18 @@ mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_link_released_flag_unfenced_mutant_fails() {
-        crate::wake::loom_tests::lost_signal(
-            "net::reactor::loom_tests::loom_link_released_flag_unfenced_mutant_fails",
-            || {
-                crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
-                publication_run(released_flag, 2);
-            },
-        );
+        crate::wake::loom_tests::lost_signal!(|| {
+            crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
+            publication_run(released_flag, 2);
+        });
     }
 
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_link_relaxed_count_unfenced_mutant_fails() {
-        crate::wake::loom_tests::lost_signal(
-            "net::reactor::loom_tests::loom_link_relaxed_count_unfenced_mutant_fails",
-            || {
-                crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
-                publication_run(relaxed_count, 2);
-            },
-        );
+        crate::wake::loom_tests::lost_signal!(|| {
+            crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
+            publication_run(relaxed_count, 2);
+        });
     }
 }

@@ -102,17 +102,11 @@ fn loom_each_message_comes_while_the_client_acknowledges() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_a_mark_cleared_behind_the_lock_mutant_fails() {
-    lost_signal(
-        "net::window_loom_tests::loom_a_mark_cleared_behind_the_lock_mutant_fails",
-        || every_message_comes(Transport::ClearsBehindTheLock),
-    );
+    lost_signal!(|| every_message_comes(Transport::ClearsBehindTheLock));
 }
 
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_an_acknowledgement_that_lets_nobody_go_on_mutant_fails() {
-    lost_signal(
-        "net::window_loom_tests::loom_an_acknowledgement_that_lets_nobody_go_on_mutant_fails",
-        || every_message_comes(Transport::KeepsTheLine),
-    );
+    lost_signal!(|| every_message_comes(Transport::KeepsTheLine));
 }

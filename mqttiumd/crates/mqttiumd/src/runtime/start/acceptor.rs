@@ -768,13 +768,10 @@ mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_acceptor_lanes_of_two_acceptors_relaxed_without_fence_lose_an_item() {
-        lost_signal(
-            "runtime::start::loom_tests::loom_acceptor_lanes_of_two_acceptors_relaxed_without_fence_lose_an_item",
-            || {
-                unfenced();
-                two_acceptors(Variant::RelaxedNoFence)
-            },
-        );
+        lost_signal!(|| {
+            unfenced();
+            two_acceptors(Variant::RelaxedNoFence)
+        });
     }
 
     #[test]
@@ -795,37 +792,28 @@ mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_acceptor_lane_relaxed_without_fence_loses_an_item() {
-        lost_signal(
-            "runtime::start::loom_tests::loom_acceptor_lane_relaxed_without_fence_loses_an_item",
-            || {
-                unfenced();
-                items(Variant::RelaxedNoFence, 1, true)
-            },
-        );
+        lost_signal!(|| {
+            unfenced();
+            items(Variant::RelaxedNoFence, 1, true)
+        });
     }
 
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_acceptor_lane_release_acquire_without_fence_loses_an_item() {
-        lost_signal(
-            "runtime::start::loom_tests::loom_acceptor_lane_release_acquire_without_fence_loses_an_item",
-            || {
-                unfenced();
-                items(Variant::ReleaseAcquireNoFence, 1, true)
-            },
-        );
+        lost_signal!(|| {
+            unfenced();
+            items(Variant::ReleaseAcquireNoFence, 1, true)
+        });
     }
 
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_acceptor_lane_relaxed_without_fence_misses_the_end() {
-        lost_signal(
-            "runtime::start::loom_tests::loom_acceptor_lane_relaxed_without_fence_misses_the_end",
-            || {
-                unfenced();
-                end(Variant::RelaxedNoFence, 0, true)
-            },
-        );
+        lost_signal!(|| {
+            unfenced();
+            end(Variant::RelaxedNoFence, 0, true)
+        });
     }
 
     #[test]
@@ -837,18 +825,12 @@ mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_acceptor_lane_end_without_count_increment_misses_disconnect() {
-        lost_signal(
-            "runtime::start::loom_tests::loom_acceptor_lane_end_without_count_increment_misses_disconnect",
-            || end(Variant::EndNotCounted, 0, false),
-        );
+        lost_signal!(|| end(Variant::EndNotCounted, 0, false));
     }
 
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_acceptor_lane_end_dropped_before_sender_misses_disconnect() {
-        lost_signal(
-            "runtime::start::loom_tests::loom_acceptor_lane_end_dropped_before_sender_misses_disconnect",
-            || end(Variant::EndBeforeSender, 0, false),
-        );
+        lost_signal!(|| end(Variant::EndBeforeSender, 0, false));
     }
 }

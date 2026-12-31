@@ -101,13 +101,10 @@ fn loom_auth_verdict_lane_of_two_workers_never_loses_wake() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_auth_verdict_lane_of_two_workers_without_fence_mutant_fails() {
-    lost_signal(
-        "auth::pool::loom_tests::loom_auth_verdict_lane_of_two_workers_without_fence_mutant_fails",
-        || {
-            unfenced();
-            two_workers(Hand::NoFence)
-        },
-    );
+    lost_signal!(|| {
+        unfenced();
+        two_workers(Hand::NoFence)
+    });
 }
 
 /// A worker pushes one verdict and wakes the coordinator, which reads the
@@ -161,22 +158,16 @@ fn loom_auth_verdict_lane_never_loses_wake_behind_a_pending_signal() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_auth_verdict_lane_without_fence_mutant_fails() {
-    lost_signal(
-        "auth::pool::loom_tests::loom_auth_verdict_lane_without_fence_mutant_fails",
-        || {
-            unfenced();
-            verdict_lane(Hand::NoFence, true)
-        },
-    );
+    lost_signal!(|| {
+        unfenced();
+        verdict_lane(Hand::NoFence, true)
+    });
 }
 
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_auth_verdict_lane_wake_before_push_mutant_fails() {
-    lost_signal(
-        "auth::pool::loom_tests::loom_auth_verdict_lane_wake_before_push_mutant_fails",
-        || verdict_lane(Hand::WakeFirst, false),
-    );
+    lost_signal!(|| verdict_lane(Hand::WakeFirst, false));
 }
 
 /// The mutants of the publication rule: `Wake`'s fences left out
@@ -297,10 +288,7 @@ fn loom_auth_has_waiting_gate_with_cancelled_peer_and_live_peer() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_auth_has_waiting_gate_stop_at_gone_mutant_fails() {
-    lost_signal(
-        "auth::pool::loom_tests::loom_auth_has_waiting_gate_stop_at_gone_mutant_fails",
-        || gate(true),
-    );
+    lost_signal!(|| gate(true));
 }
 
 /// Answers every check at once.
@@ -386,10 +374,7 @@ fn loom_auth_pool_stop_while_a_job_runs() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_auth_pool_stop_notify_before_stopped_mutant_fails() {
-    lost_signal(
-        "auth::pool::loom_tests::loom_auth_pool_stop_notify_before_stopped_mutant_fails",
-        || pool_stop(Stop::NotifyFirst, false),
-    );
+    lost_signal!(|| pool_stop(Stop::NotifyFirst, false));
 }
 
 fn job(n: u64, cancel: &Arc<AtomicBool>) -> Job<AtOnce> {
@@ -447,10 +432,7 @@ fn loom_auth_pool_stop_with_a_full_lane_drops_the_lane_first() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_auth_pool_stop_with_a_full_lane_pool_first_mutant_fails() {
-    lost_signal(
-        "auth::pool::loom_tests::loom_auth_pool_stop_with_a_full_lane_pool_first_mutant_fails",
-        || full_lane_teardown(Teardown::PoolFirst),
-    );
+    lost_signal!(|| full_lane_teardown(Teardown::PoolFirst));
 }
 
 /// A connection goes (`forget`: its cancel flag set, Release) while its

@@ -1680,12 +1680,26 @@ pub(crate) mod loom_tests {
     /// Set in the child process of a mutant harness (`lost_signal`).
     const CHILD: &str = "MQTTIUMD_LOOM_DEADLOCK_CHILD";
 
+    /// `lost_signal_of` the test that says it: the child plays that test, so
+    /// its path is taken from where it stands, never written by hand.
+    macro_rules! lost_signal {
+        ($scenario:expr $(,)?) => {{
+            fn here() {}
+            $crate::wake::loom_tests::lost_signal_of(std::any::type_name_of_val(&here), $scenario)
+        }};
+    }
+    pub(crate) use lost_signal;
+
     /// A mutant harness: runs `scenario` under Loom in a child process of
     /// this test binary, which must end on Loom's deadlock report, and then
     /// panics with "lost signal". In process, the deadlock's panic unwinds
     /// through the blocked thread's lock guard, whose release needs a
     /// running thread: the process aborts, which `should_panic` cannot see.
-    pub(crate) fn lost_signal(test: &str, scenario: fn()) {
+    pub(crate) fn lost_signal_of(here: &str, scenario: fn()) {
+        // `crate::module::test::here`: libtest names it without the crate.
+        let test = (here.split_once("::"))
+            .and_then(|(_, path)| path.strip_suffix("::here"))
+            .unwrap();
         if std::env::var_os(CHILD).is_some() {
             scenario();
             return;
@@ -1738,10 +1752,7 @@ pub(crate) mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_indefinite_wait_check_outside_lock_mutant_fails() {
-        lost_signal(
-            "wake::loom_tests::loom_indefinite_wait_check_outside_lock_mutant_fails",
-            || indefinite_wait(true),
-        );
+        lost_signal!(|| indefinite_wait(true));
     }
 
     /// The writer's direction: its reply lane is full, the refused send
@@ -1783,10 +1794,7 @@ pub(crate) mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_reply_space_late_registration_mutant_fails() {
-        lost_signal(
-            "wake::loom_tests::loom_reply_space_late_registration_mutant_fails",
-            || reply_space(true),
-        );
+        lost_signal!(|| reply_space(true));
     }
 
     /// The owner's direction: the owner's request lane of one place holds a
@@ -1829,10 +1837,7 @@ pub(crate) mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_request_space_late_registration_mutant_fails() {
-        lost_signal(
-            "wake::loom_tests::loom_request_space_late_registration_mutant_fails",
-            || request_space(true),
-        );
+        lost_signal!(|| request_space(true));
     }
 
     /// One producer's publication followed by its signal (`Wake::wake`).
@@ -2199,45 +2204,30 @@ pub(crate) mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_relaxed_count_unfenced_mutant_fails() {
-        lost_signal(
-            "wake::loom_tests::loom_relaxed_count_unfenced_mutant_fails",
-            || unfenced(relaxed_count, Sleep::Until),
-        );
+        lost_signal!(|| unfenced(relaxed_count, Sleep::Until));
     }
 
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_released_flag_unfenced_mutant_fails() {
-        lost_signal(
-            "wake::loom_tests::loom_released_flag_unfenced_mutant_fails",
-            || unfenced(released_flag, Sleep::For),
-        );
+        lost_signal!(|| unfenced(released_flag, Sleep::For));
     }
 
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_signalled_lane_unfenced_mutant_fails() {
-        lost_signal(
-            "wake::loom_tests::loom_signalled_lane_unfenced_mutant_fails",
-            || unfenced(signalled_lane, Sleep::For),
-        );
+        lost_signal!(|| unfenced(signalled_lane, Sleep::For));
     }
 
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_counted_queue_unfenced_mutant_fails() {
-        lost_signal(
-            "wake::loom_tests::loom_counted_queue_unfenced_mutant_fails",
-            || unfenced(counted_queue, Sleep::Until),
-        );
+        lost_signal!(|| unfenced(counted_queue, Sleep::Until));
     }
 
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_inline_owner_unfenced_mutant_fails() {
-        lost_signal(
-            "wake::loom_tests::loom_inline_owner_unfenced_mutant_fails",
-            || unfenced(signalled_lane, Sleep::Inline),
-        );
+        lost_signal!(|| unfenced(signalled_lane, Sleep::Inline));
     }
 }

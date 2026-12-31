@@ -3327,12 +3327,9 @@ mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_counters_no_signal_mutant_fails() {
-        lost_signal(
-            "events::loom_tests::loom_counters_no_signal_mutant_fails",
-            || {
-                two_counters(PLANTED_NO_SIGNAL);
-            },
-        );
+        lost_signal!(|| {
+            two_counters(PLANTED_NO_SIGNAL);
+        });
     }
 
     /// The drain clears `dirty` after its takes: a count after the take of
@@ -3340,12 +3337,9 @@ mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_counters_late_clear_mutant_fails() {
-        lost_signal(
-            "events::loom_tests::loom_counters_late_clear_mutant_fails",
-            || {
-                two_counters(PLANTED_LATE_CLEAR);
-            },
-        );
+        lost_signal!(|| {
+            two_counters(PLANTED_LATE_CLEAR);
+        });
     }
 
     /// The drain takes the first fast counter it finds counted: the other,
@@ -3353,11 +3347,8 @@ mod loom_tests {
     #[test]
     #[should_panic(expected = "lost signal")]
     fn loom_counters_first_counter_only_mutant_fails() {
-        lost_signal(
-            "events::loom_tests::loom_counters_first_counter_only_mutant_fails",
-            || {
-                two_counters(PLANTED_FIRST_COUNTER_ONLY);
-            },
-        );
+        lost_signal!(|| {
+            two_counters(PLANTED_FIRST_COUNTER_ONLY);
+        });
     }
 }

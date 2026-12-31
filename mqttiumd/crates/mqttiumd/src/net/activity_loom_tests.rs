@@ -112,13 +112,10 @@ fn loom_activity_two_transports_are_visited() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_activity_unfenced_mutant_fails() {
-    lost_signal(
-        "net::activity_loom_tests::loom_activity_unfenced_mutant_fails",
-        || {
-            crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
-            activity_seen(1);
-        },
-    );
+    lost_signal!(|| {
+        crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
+        activity_seen(1);
+    });
 }
 
 /// Two reports of messages that only give room back (`ConnCore::mark_room`),
@@ -194,14 +191,11 @@ fn loom_a_report_of_room_held_back_is_read_before_the_wait_or_ends_it() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_a_look_before_room_is_wanted_mutant_fails() {
-    lost_signal(
-        "net::activity_loom_tests::loom_a_look_before_room_is_wanted_mutant_fails",
-        || {
-            room_seen(false, |ready| {
-                let listed = !ready.queue.lock().unwrap().is_empty();
-                ready.wanted.store(true, Ordering::SeqCst);
-                listed
-            });
-        },
-    );
+    lost_signal!(|| {
+        room_seen(false, |ready| {
+            let listed = !ready.queue.lock().unwrap().is_empty();
+            ready.wanted.store(true, Ordering::SeqCst);
+            listed
+        });
+    });
 }

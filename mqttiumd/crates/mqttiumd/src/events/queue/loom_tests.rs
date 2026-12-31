@@ -283,10 +283,7 @@ fn loom_queue_a_record_is_waited_for() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_queue_silent_line_mutant_fails() {
-    lost_signal(
-        "events::queue::loom_tests::loom_queue_silent_line_mutant_fails",
-        || a_record_is_waited_for("silent-line", Planted::Silent),
-    );
+    lost_signal!(|| a_record_is_waited_for("silent-line", Planted::Silent));
 }
 
 /// The run stops while the thread writes the last lines, or waits for the
@@ -333,8 +330,5 @@ fn loom_queue_a_stop_asks_for_a_try() {
 #[test]
 #[should_panic(expected = "lost signal")]
 fn loom_queue_silent_stop_mutant_fails() {
-    lost_signal(
-        "events::queue::loom_tests::loom_queue_silent_stop_mutant_fails",
-        || a_stop_waits_for_the_last_lines("silent-stop", true, Planted::Silent),
-    );
+    lost_signal!(|| a_stop_waits_for_the_last_lines("silent-stop", true, Planted::Silent));
 }
