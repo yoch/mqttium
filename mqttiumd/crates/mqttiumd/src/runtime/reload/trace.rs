@@ -88,7 +88,6 @@ impl Runtime<'_> {
             "retry": event.deferred().is_some(),
             "blocked": event.page_blocked,
             "expired": event.expired.len(),
-            "refused": event.expired_refused,
             "sessions": revoking.len(),
             "unbound": unbound,
             "queued": queued,

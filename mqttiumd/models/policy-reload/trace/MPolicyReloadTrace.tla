@@ -76,7 +76,6 @@ Snapshot(r) ==
             /\ (retryAt' # NoDue) = r.retry
             /\ pageBlocked' = r.blocked
             /\ expiredN' = r.expired
-            /\ expiredRefused' = r.refused
             /\ (tc' = "held") = (r.held = 1)
             /\ r.held <= 1
             /\ RsObserved(rs', r)
@@ -163,9 +162,9 @@ RecordStep ==
 Respin ==
     /\ phase = "sleep"
     /\ phase' = "head" /\ wake' = FALSE /\ armed' = NoDue /\ passNow' = clock
-    /\ UNCHANGED << clock, rsStart, prog, reqVars, eventVars, gen, willVars, lane,
+    /\ UNCHANGED << clock, rsStart, reqVars, eventVars, gen, willVars, lane,
                     laneFull, fills, refusedFrame, ans, storeVars, rsVars, tc,
-                    tcDuring, sweepVars, coreVars >>
+                    tcDuring >>
 
 Hidden ==
     /\ \/ StoreAnswers

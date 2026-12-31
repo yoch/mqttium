@@ -90,9 +90,6 @@ pub(super) struct Reload {
     /// What the last SIGHUP has read, until its event begins: at once, or at
     /// the end of the event under way (any number of them coalesce into one).
     pub(super) pending: Option<FileRead>,
-    /// The last batch of expired deliveries the drain took was the
-    /// event's (a refusal gives it back to the event).
-    pub(super) expired_taken: bool,
     /// Tests: the next pages the store is made to defer.
     #[cfg(test)]
     pub(super) test_deferrals: u32,
@@ -158,9 +155,6 @@ pub(super) struct Event {
     /// takes them (`Runtime::reload_expired_take`), apart from the
     /// message-expiry sweep's own.
     expired: VecDeque<BoundedVec<ExpiredDelivery>>,
-    /// The core refused the first of `expired` since the last productive
-    /// pass: it waits for a release, which wakes the coordinator.
-    expired_refused: bool,
     /// CONNECTs of touched principals, held until the end.
     held: Vec<Held>,
     /// Sessions of removed principals when the event began.
@@ -224,7 +218,6 @@ impl Event {
             stalled: false,
             page_blocked: false,
             expired: VecDeque::new(),
-            expired_refused: false,
             held: Vec::new(),
             closed_connections,
             purged_obligations: 0,
@@ -782,8 +775,7 @@ impl Runtime<'_> {
     /// committed in the drain of the pass that just ran, after its step,
     /// or an event a second SIGHUP began at the end of the one before).
     /// A page deferred by the store waits for its instant
-    /// (`reload_due`); a refusal waits for the release that wakes the
-    /// coordinator.
+    /// (`reload_due`).
     pub(super) fn reload_immediate_work(&self) -> bool {
         let Some(event) = self.reload.event.as_deref() else {
             return false;
@@ -793,7 +785,7 @@ impl Runtime<'_> {
         }
         if (!event.page_blocked
             && matches!(event.walk, Walk::Owed(_, from) if from.get().is_none()))
-            || (!event.expired.is_empty() && !event.expired_refused)
+            || !event.expired.is_empty()
         {
             return true;
         }
@@ -815,39 +807,15 @@ impl Runtime<'_> {
         self.reload
             .event
             .as_deref()
-            .is_some_and(|event| !event.expired.is_empty() && !event.expired_refused)
+            .is_some_and(|event| !event.expired.is_empty())
     }
 
     /// The event's next batch of purged deliveries, for the core, when the
     /// drain may take one.
     pub(super) fn reload_expired_take(&mut self) -> Option<Input> {
-        let event = self
-            .reload
-            .event
-            .as_deref_mut()
-            .filter(|event| !event.expired_refused)?;
+        let event = self.reload.event.as_deref_mut()?;
         let deliveries = event.expired.pop_front()?;
-        self.reload.expired_taken = true;
         Some(Input::MessagesExpired { deliveries })
-    }
-
-    /// The core refused the event's batch `deliveries`: it goes back first,
-    /// until a productive pass or a release (`reload_forget_refusal`).
-    pub(super) fn reload_expired_refused(&mut self, deliveries: BoundedVec<ExpiredDelivery>) {
-        let event = self
-            .reload
-            .event
-            .as_deref_mut()
-            .expect("an event holds its batch until the core takes it");
-        event.expired.push_front(deliveries);
-        event.expired_refused = true;
-    }
-
-    /// A productive pass, or a release: a refused batch may be tried again.
-    pub(super) fn reload_forget_refusal(&mut self) {
-        if let Some(event) = self.reload.event.as_deref_mut() {
-            event.expired_refused = false;
-        }
     }
 
     /// Sends the page of the reconcile request that is owed; false when the
@@ -1613,18 +1581,6 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     // compare equal whatever their warnings.
     check(s != t && !named, "settings");
     changed
-}
-
-/// Tests: the event's batches of purged deliveries not yet with the core,
-/// and whether the core refused the first since the last productive pass.
-#[cfg(test)]
-impl Runtime<'_> {
-    pub(super) fn reload_expired_held(&self) -> Option<(usize, bool)> {
-        self.reload
-            .event
-            .as_deref()
-            .map(|event| (event.expired.len(), event.expired_refused))
-    }
 }
 
 #[cfg(test)]

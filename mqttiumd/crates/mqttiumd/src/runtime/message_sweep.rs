@@ -51,25 +51,10 @@ enum Owed {
     Exhausted(Header),
 }
 
-/// What a page removed, for the core; no page is asked before it has it.
-pub(super) struct Removed {
-    pub(super) deliveries: BoundedVec<ExpiredDelivery>,
-    /// The core handed it back since the last productive pass.
-    refused: bool,
-}
-
-impl Removed {
-    pub(super) fn new(deliveries: BoundedVec<ExpiredDelivery>) -> Self {
-        Self {
-            deliveries,
-            refused: false,
-        }
-    }
-}
-
 pub(super) struct MessageSweep {
     pub(super) page: Page,
-    pub(super) removed: Option<Removed>,
+    /// What a page removed, for the core: no page is asked before it has it.
+    pub(super) removed: Option<BoundedVec<ExpiredDelivery>>,
     /// The writer's control lane refused the last page: the sweep waits for a
     /// place, which the lane signals, and bounds no wait meanwhile.
     pub(super) blocked: bool,
@@ -192,28 +177,8 @@ impl MessageSweep {
     }
 
     pub(super) fn take_removed(&mut self) -> Option<Input> {
-        let Removed { deliveries, .. } = self.removed.take()?;
+        let deliveries = self.removed.take()?;
         Some(Input::MessagesExpired { deliveries })
-    }
-
-    /// The core has no room for it now.
-    pub(super) fn refused(&mut self, deliveries: BoundedVec<ExpiredDelivery>) {
-        self.removed = Some(Removed {
-            deliveries,
-            refused: true,
-        });
-    }
-
-    pub(super) fn forget_refusal(&mut self) {
-        if let Some(removed) = &mut self.removed {
-            removed.refused = false;
-        }
-    }
-
-    pub(super) fn untried(&self) -> bool {
-        self.removed
-            .as_ref()
-            .is_some_and(|removed| !removed.refused)
     }
 }
 
@@ -363,7 +328,7 @@ impl Runtime<'_> {
             None => Page::Rest,
         };
         if !deliveries.is_empty() {
-            self.message_sweep.removed = Some(Removed::new(deliveries));
+            self.message_sweep.removed = Some(deliveries);
         }
         self.scalars_moved();
         Ok(())

@@ -203,4 +203,27 @@ fn the_collectors_answer_needs_no_slot_of_the_box() {
     assert!(owner.collection_ready());
     assert_eq!(owner.outbox().len(), queued, "the answer emitted an effect");
     assert_eq!(owner.outbox().free_slots(), 0);
+    // Nor do the deliveries that the store removed: whoever gives them keeps
+    // none for later.
+    let removed = crate::contract::message_expiry::ExpiredDelivery {
+        delivery: DeliveryId {
+            publication: PublicationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(2),
+                LogicalOwnerId::new(0),
+                PublicationSeq::new(1),
+            ),
+            index: 0,
+        },
+        target: SessionId::new(1),
+        payload_len: 0,
+        qos: Qos::AtLeastOnce,
+    };
+    let deliveries = BoundedVec::from_slice(&[removed], 1).unwrap();
+    let outcome = owner.step_checked(Input::MessagesExpired { deliveries }, WHOLE);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "the store's removals with no free slot: {outcome:?}"
+    );
+    assert_eq!(owner.outbox().len(), queued);
 }

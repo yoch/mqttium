@@ -6,11 +6,10 @@ the counters of requests and generations, the coordinator's pass and its
 wait, the writer's ordinary lane and its answers, the paged purge of the
 copies a subscriber may no longer read with the store's claim fence, the
 deferral of a page and its retry instant, the purged deliveries handed
-to a core that may have no room, the session of a principal the reload
-removes and the lifecycle's room for its revocation, the CONNECT of a
-principal it touches, the Wills gated during the event, an unread frame
-in the outbox, and the message-expiry sweep whose input slot the purge
-once shared.
+to the core, the session of a principal the reload removes and the
+lifecycle's room for its revocation, the CONNECT of a principal it
+touches, the Wills gated during the event, and an unread frame in the
+outbox.
 
 Each released configuration puts back one defect as it was shipped in
 December 2026, the rest of the code as on this head, and keeps its
@@ -36,9 +35,9 @@ the repaired configurations are the code on this head.
   coordinator never wait, with no signal pending, while the event's step
   could act? (`WaitBoundCoversRetry`, `NoSleepOverImmediateWork`, the
   latter stating `Runtime::reload_immediate_work` as on this head)
-- Is the sweep's answer ever discarded, and is every page answer the
-  coordinator reads the one of its event's page out?
-  (`NoSweepAnswerDiscarded`, `RespMatchesActiveEvent`). The code checks
+- Is every page answer the coordinator reads the one of its event's page
+  out?
+  (`RespMatchesActiveEvent`). The code checks
   the answer's generation and `page_out` only, and takes the cursor the
   answer gives; the invariant also states that the answer is to the
   cursor of the page out, which holds because one page at most is out:
@@ -48,7 +47,7 @@ the repaired configurations are the code on this head.
   every event complete; does every SIGHUP taken end in a completed event
   or a failed read; does a SIGHUP pending at an event's end begin a newer
   event or fail its read; does a held CONNECT go on or get refused; is a
-  due Will published; does the core take the sweep's answer?
+  due Will published?
   (`QuietProgress`)
 
 ## Scope and abstractions
@@ -69,16 +68,14 @@ one removed principal whose session, at the start, is bound to a live
 connection, offline (detached before SIGHUP: the step must queue its
 revocation with no answer of the store to start from), or being opened, one touched client that may connect
 at any time, one admission that may be drafted under the old policy, one
-frame a client does not read, one Will that may become due, one sweep
-request. At most two SIGHUPs (`MaxGen`), one deferred page (`MaxDefers`;
+frame a client does not read, one Will that may become due. At most two SIGHUPs (`MaxGen`), one deferred page (`MaxDefers`;
 the clock moves only towards its retry instant, `PAGE_RETRY` being one
 tick), one time other traffic fills the writer's ordinary lane
-(`MaxFills`), the core's room (`MaxRefusals`) and the lifecycle's room
-(`MaxLcFills`). These bounds make every external event finite, so the
+(`MaxFills`) and the lifecycle's room (`MaxLcFills`). These bounds make every external event finite, so the
 system becomes quiet; fairness is given to the broker's own threads and to
 the store, never to a SIGHUP, a CONNECT, a claim, a due Will, other
 traffic filling a room, or a client reading its frame (`FairBroker`).
-Each part is switched on by a constant (`Claims`, `Sweep`, `Removed`,
+Each part is switched on by a constant (`Claims`, `Removed`,
 `Touched`, `Wills`, `Frames`, `AllowReadFail`) so that every
 configuration stays under about five minutes; the sidecar names, for each
 repaired configuration, the actions its constants switch off.
@@ -87,9 +84,7 @@ The coordinator's pass is three steps in the order of `Runtime::turn_from`:
 
 - `CoordHead`: `Runtime::writer_results` (a page's answer,
   `Runtime::reconcile_page_done`, which checks its generation and
-  `page_out` and takes the cursor it gives; the sweep's answer, put in the
-  sweep's input slot by `Runtime::apply_control_response`; an answer that
-  frees the core's room), `Runtime::reload_if_asked` (`Runtime::reload_read`,
+  `page_out` and takes the cursor it gives), `Runtime::reload_if_asked` (`Runtime::reload_read`,
   which may find no usable file, then `Runtime::reload_begin`), the
   outbox's `Runtime::dispatch`;
 - `CoordStep`: `Runtime::reload_progress`. Before the swap it returns at
@@ -101,14 +96,11 @@ The coordinator's pass is three steps in the order of `Runtime::turn_from`:
   (`Runtime::reload_done`, `Runtime::reload_complete`, which reads a
   pending SIGHUP before the held CONNECTs go on);
 - `CoordDrain`: `Runtime::drain_inputs` (the lifecycle's answers applied,
-  the queued revocation taken to the store, the sweep's input and a batch
-  of purged deliveries taken by `Runtime::reload_expired_take` and refused
-  while the core has no room, `Runtime::reload_expired_refused`; a CONNECT
+  the queued revocation taken to the store, a batch of purged
+  deliveries taken by `Runtime::reload_expired_take`; a CONNECT
   met by `Runtime::reload_hold` where it is read, and its open met by
   `Runtime::reload_rehold` where it would go on, in one transition shared
-  by every path; the Wills discovered once not gated); then the end of
-  `Runtime::turn_at`, where a pass that moved `Runtime::progress` forgets
-  the refusals (`Runtime::forget_refusals`); then `Runtime::served_end`
+  by every path; the Wills discovered once not gated); then `Runtime::served_end`
   consumes a pending signal and makes another pass; otherwise another pass
   follows when `Runtime::pass_runnable` holds
   (`Runtime::reload_immediate_work`, an untried input), and the wait
@@ -126,15 +118,14 @@ retry instant is taken from a fresh reading (`Runtime::clock_now` in
 acted on by another pass, which the wait's bound starts
 (`reach-due-crossed-in-pass`).
 
-What makes a refused batch tried again is the code's: a pass that made
-progress (an answer read by `writer_results`, a request or a dispatch the
-writer accepted, an input the core applied) forgets every refusal at its
-end. The room the core lacked is freed by an answer that comes back to
-the coordinator (`CoreFrees`, read in `CoordHead`); its signal is what
-makes that pass happen (`mut-no-release-wake`).
-
 Abstractions, each stated where the code is richer:
 
+- the core takes every batch of purged deliveries: it needs no room for
+  one (`collector_room.rs` in the core), and the run would end if it
+  refused one (`removed_deliveries_that_the_core_refuses_end_the_run`).
+  The message-expiry sweep keeps its own batch apart from the event's
+  (`a_purge_page_read_before_a_sweeps_answer_loses_neither`) and is not
+  modelled;
 - the store's answer to the removed principal's open, close or
   revocation, and to other expiries, is read by `writer_results`
   (`CoordHead`) and applied by the drain; one that comes after the
@@ -169,20 +160,18 @@ Abstractions, each stated where the code is richer:
 
 | Configuration | Kind | Mutation (shipped until) | Expected |
 | - | - | - | - |
-| `repaired-safety-purge` | repaired | `none`: claims, sweep, deferral, full lane, core refusal | every safety invariant holds |
-| `repaired-safety-sessions` | repaired | `none`: removed session, lifecycle room, core refusal, read failures | every safety invariant holds |
+| `repaired-safety-purge` | repaired | `none`: claims, deferral, full lane | every safety invariant holds |
+| `repaired-safety-sessions` | repaired | `none`: removed session, lifecycle room, read failures | every safety invariant holds |
 | `repaired-safety-connects` | repaired | `none`: touched CONNECT, Will, unread frame, read failures | every safety invariant holds |
 | `repaired-liveness-sessions` | repaired | `none`: two SIGHUPs, removed session, lifecycle room, read failures | `QuietProgress` holds under `FairSpec` |
 | `repaired-liveness-connects` | repaired | `none`: two SIGHUPs, touched CONNECT, Will, read failures | `QuietProgress` holds under `FairSpec` |
-| `repaired-liveness-sweep` | repaired | `none`: the sweep, a refused batch, two pages | `QuietProgress` holds under `FairSpec` |
 | `repaired-liveness-lane` | repaired | `none`: deferral, full lane, unread frame, two pages | `QuietProgress` holds under `FairSpec` |
-| `reach-*` (13) | reach | `none` | each `No…Witness` violated: the state is reachable |
+| `reach-*` (11) | reach | `none` | each `No…Witness` violated: the state is reachable |
 | `released-missing-retry-instant` | released | `MissingRetryInstant` (d80757ada) | `WaitBoundCoversRetry` violated |
 | `released-missing-retry-instant-liveness` | released | `MissingRetryInstant` (d80757ada) | `QuietProgress` violated |
 | `released-second-request-not-runnable` | released | `SecondRequestNotRunnable` (d80757ada) | `QuietProgress` violated |
 | `released-late-commit-not-runnable` | released | `LateCommitNotRunnable` (d80757ada) | `QuietProgress` violated |
 | `released-revoke-in-flight-queueable` | released | `RevokeInFlightQueueable` (662a7b017) | `OneRevocationHandedOver` violated |
-| `released-shared-expiry-slot` | released | `SharedExpirySlot` (d80757ada) | `NoSweepAnswerDiscarded` violated |
 | `released-fence-absent` | released | `FenceAbsent` (log store until 023449919, every store until e9a893b68) | `NoForbiddenClaim` violated |
 | `released-fence-on-page-answer` | released | `FenceOnPageAnswer` (SQLite and volatile stores, e9a893b68 to 023449919) | `NoForbiddenClaim` violated |
 | `released-ignore-opening` | released | `IgnoreOpening` (c7ad704ae) | `NoRemovedSessionAfterEventEnd` violated |
@@ -199,17 +188,14 @@ Abstractions, each stated where the code is richer:
 The witnesses: `reach-claim-in-window` (a claim between SIGHUP and the
 visibility point, under the old policy, which the design lets finish),
 `reach-refused-frame-complete` (an event completes while a frame its
-client does not read is still in the outbox), `reach-sweep-done-after-refusal`
-(the core refuses a purge batch while the sweep's answer is not yet
-taken; the sweep's input is taken afterwards and the event completes),
+client does not read is still in the outbox),
 `reach-initial-offline-revoked` (a session offline before SIGHUP is
 revoked and the event completes), `reach-due-crossed-in-pass` (a
 deferred page's instant passes during a pass that the step judged by its
 earlier instant), `reach-late-room-answer` (the lifecycle's room freed by
 an answer the drain cannot use yet), and one for each antecedent of `QuietProgress`
 (`reach-last-event`, `reach-all-accepted`, `reach-pending-during-event`,
-`reach-request`, `reach-held-connect`, `reach-gated-will`,
-`reach-sweep-answered`). The antecedent of the third clause is stated for
+`reach-request`, `reach-held-connect`, `reach-gated-will`). The antecedent of the third clause is stated for
 the first event: with `MaxGen = 2` no SIGHUP is left to be pending during
 the second.
 
@@ -231,12 +217,11 @@ released configuration of that commit is `released-no-waiting-open-hold`,
 and the order of the release is compared, not released.
 
 Every configuration gives its declared outcome. The largest are
-`repaired-safety-purge` (430,856 distinct states, about 3 minutes with one
-worker and coverage), `repaired-safety-sessions` (407,830 states, under 6
-minutes on a loaded machine) and `repaired-safety-connects` (63,086
-states); the liveness configurations have 2,556 to 24,060 states and take
-under 2 minutes; each released, guard and reach configuration ends in
-under 30 seconds. With `-coverage 1`, every action of `Next` fires in the
+`repaired-safety-sessions` (82,880 distinct states),
+`repaired-safety-connects` (56,968) and `repaired-safety-purge` (14,803),
+under 10 seconds each; the liveness configurations have 2,240 to 23,251
+states and take under 40 seconds; each released, guard and reach
+configuration ends in under 30 seconds. With `-coverage 1`, every action of `Next` fires in the
 repaired configurations taken together, and each repaired configuration
 fires every action its constants do not switch off (the sidecar's
 `disabled_actions`). Two parts together (the touched CONNECT with the
@@ -330,21 +315,6 @@ Replayed by `a_revocation_in_flight_is_handed_to_the_core_once`
 made and nothing is queued while the session's close is owed, nor while
 the revocation is in flight; the revocation is handed over in the pass
 after the close's answer.
-
-**`released-shared-expiry-slot`** (`NoSweepAnswerDiscarded`):
-
-```
-8 CoordHead          the last page read: expiredN=1, purgeDone
-9 CoordStep          the batch moved into the sweep's slot; the event ends
-10 CoreFills         the core has no room
-11 CoordDrain        the core refuses the batch: slotRefused
-12 SweepAnswers      sweep=answered wake
-13 CoordHead         the answer finds the slot taken: sweep=lost
-```
-
-The sweep's request stays outstanding and no later sweep is sent.
-Replayed by `a_purge_page_read_before_a_sweeps_answer_loses_neither`
-(the answer read before the drain took the batch).
 
 **`released-fence-absent`** (`NoForbiddenClaim`): page 1 runs under the
 new policy and answers that more follow; the log store never raised the
@@ -440,18 +410,12 @@ discovered by the drain and published.
 leaves the Wills gated; a Will made due during the event is never
 published.
 
-**`mut-no-release-wake`** (`QuietProgress`, a guard): the core refuses
-the last page's batch; the answer that frees the core's room comes while
-the coordinator waits, without a signal: no pass reads it, the event never
-ends.
-
-```
-2 CoreFills          the core has no room
-9 CoordHead          the last page read: expiredN=1
-11 CoordDrain        refused; the pass made progress: refusal forgotten
-13 CoreFrees         the room freed, its answer sent without a wake
-15 CoordDrain        refused again, no progress: phase=sleep
-```
+**`mut-no-release-wake`** (`QuietProgress`, a guard): other traffic
+fills the writer's lane, which refuses the event's page (`page_blocked`);
+the writer's answer that frees the lane comes while the coordinator waits,
+without a signal: no pass offers the page again, the event never ends.
+`a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room` shows the
+page going.
 
 ## Running
 
@@ -478,7 +442,7 @@ two TLC runs (legality without coverage, then coverage) on
 the threaded writer stepped on the durable log store under the replay's frozen clock,
 `runtime_tests/replay`) is, in its recorded order, an execution of
 MPolicyReload (two SIGHUPs, two pages per event, one deferral, a removed
-principal with a bound session, a touched CONNECT; no claim, sweep, Will,
+principal with a bound session, a touched CONNECT; no claim, Will,
 unread frame, failed read or full room; no mutation) that consumes every
 record and keeps the model's safety invariants. The run: `alice`, removed
 by the first file, holds a session with a connection; an offline
@@ -493,7 +457,7 @@ run under the writer mutant `NoFenceOnDeferral` (the deferred page run
 without `begin_policy_purge`) is refused by the model without coverage,
 at that page's record. A clean reload whose purge is one page
 (`one-page`) is legal and refused for coverage only. Nothing is
-established about another schedule, a claim, a refusal of the core or the
+established about another schedule, a claim, a refusal of the
 lifecycle, a failed read, the log or volatile store or
 real threads.
 
@@ -530,7 +494,7 @@ record begins is the model's 0 (`GenBase`).
 The coordinator's records observe the configuration's generation, the
 pending SIGHUP and the event: its generation, `swapped`, `page_out`, the
 pages answered (the model's `cursor`), `purge_done`, a retry instant,
-`page_blocked`, the purged batches held and `expired_refused`; the removed
+`page_blocked`, the purged batches held; the removed
 principal's sessions (how many, unbound, with a revocation the lifecycle
 holds) and an open of one in flight, related to `rs` by `RsObserved`; and
 the CONNECTs it holds (`tc` is "held" exactly when there is one).
@@ -558,9 +522,9 @@ malformed.
 | - | - | - |
 | `RaiseSighup` | `ReloadRequest::raise` (`signals.rs`: the flag set, the coordinator's `Wake` signalled) | `a_second_sighup_taken_at_the_end_of_the_first_event_completes` |
 | `CoordWake` | `Wake::wait_until` returning on a signal or at the armed instant | `the_wait_ends_when_a_deferred_page_is_due`, `a_deferred_page_is_sent_again_in_a_quiet_run` |
-| `CoordHead` | `Runtime::writer_results` (`Runtime::reconcile_page_done`; the sweep's answer in `Runtime::apply_control_response`), `Runtime::reload_if_asked` with `ReloadRequest::take` and `Runtime::reload_begin` (`Owner::set_will_gated`, the removed principal's connections closed without Will), `Runtime::dispatch` | `a_second_sighup_taken_at_the_end_of_the_first_event_completes`, `a_purge_page_read_before_a_sweeps_answer_loses_neither`, `reconcile_flushes_drafted_persist_behind_refused_frame` |
+| `CoordHead` | `Runtime::writer_results` (`Runtime::reconcile_page_done`), `Runtime::reload_if_asked` with `ReloadRequest::take` and `Runtime::reload_begin` (`Owner::set_will_gated`, the removed principal's connections closed without Will), `Runtime::dispatch` | `a_second_sighup_taken_at_the_end_of_the_first_event_completes`, `reconcile_flushes_drafted_persist_behind_refused_frame` |
 | `CoordStep` | `Runtime::reload_progress`: the flush judged by `Outbox::business_persists`, `Runtime::reload_send_page` (`page_out`, `retry_at`, `page_blocked`), `Runtime::reload_revocations` with `Owner::opening_owners`, `Runtime::reload_done`, `Runtime::reload_complete` (a pending SIGHUP's `Runtime::reload_read` before the held CONNECTs are released) | `a_reload_ends_after_revoking_the_session_of_a_removed_user`, `reconcile_waits_for_an_open_in_flight_of_a_removed_user`, `reconcile_second_sighup_refuses_a_held_connect_its_file_removes`, `reconcile_second_sighup_holds_a_held_connect_its_file_narrows` |
-| `CoordDrain` | `Runtime::drain_inputs` (`Runtime::reload_expired_take`, `Runtime::reload_expired_refused`), `Runtime::reload_hold`, `Runtime::reload_rehold`; `Runtime::served_end`, `Runtime::end_pass`, `Runtime::pass_runnable` with `Runtime::reload_immediate_work`, `Runtime::wait_bound` with `Runtime::reload_due` | `a_reload_ends_after_revoking_the_session_of_a_removed_user`, `reconcile_a_user_connecting_between_swap_and_purge_is_held`, `reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge`, `reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge` |
+| `CoordDrain` | `Runtime::drain_inputs` (`Runtime::reload_expired_take`), `Runtime::reload_hold`, `Runtime::reload_rehold`; `Runtime::served_end`, `Runtime::end_pass`, `Runtime::pass_runnable` with `Runtime::reload_immediate_work`, `Runtime::wait_bound` with `Runtime::reload_due` | `a_reload_ends_after_revoking_the_session_of_a_removed_user`, `reconcile_a_user_connecting_between_swap_and_purge_is_held`, `reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge`, `reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge` |
 | `WriterExec` | the writer's `Request::PolicyReconcile` arm (`writer.rs`: the policy installed, `VolatileStore::begin_policy_purge`, `LogStore::begin_policy_purge`, then `LogStore::purge_unreadable`, `VolatileStore::purge_unreadable` or the log store's `LogStore::fenced_until_last`, or the test seam's deferral); a business `Persist` committed and answered | `purge_claims_nothing_new_while_its_first_page_is_deferred`, `reconcile_selection_before_swap_commits_before_purge`, `ownership_conformance_on_the_log_store` |
 | `WriterDeliverResp` | the writer sending `Response::PolicyReconcileDone` on its response channel and signalling the coordinator | `purge_claims_nothing_new_while_its_first_page_is_deferred`, `reconcile_selection_before_swap_commits_before_purge`, `ownership_conformance_on_the_log_store` |
 | `LaneFills` | the writer's ordinary lane refusing `try_send` as full (`page_blocked`) | `a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room` |
@@ -573,8 +537,5 @@ malformed.
 | `ConnectArrives` | a CONNECT of a touched principal read by the coordinator (`Event::touches`) | `reconcile_a_user_connecting_between_swap_and_purge_is_held` |
 | `BarrierAnswered` | an admitted open's Will barrier answered (the open taken from the lifecycle queue is the drain's) | `reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge`, `reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge` |
 | `WillDue` | a Will becoming due (its delay elapsed, or its client lost), planned by the owner only while not gated (`Owner::set_will_gated`, `Runtime::continue_will_discovery`) | `a_will_due_during_an_event_is_published_once_the_event_ends` |
-| `SweepAnswers` | the store's answer to the message-expiry sweep (`ControlResponse::MessageExpiry`) | `a_purge_page_read_before_a_sweeps_answer_loses_neither` |
-| `CoreFills` | other work taking the core's room: the core hands a batch of purged deliveries back for want of capacity (`Runtime::requeue_needing_capacity`) | `a_refused_batch_of_purged_deliveries_is_applied_once_after_a_release`, `a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer`, `a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it` |
-| `CoreFrees` | the answer that frees the core's room coming back to the coordinator with its signal; read by `Runtime::writer_results`, a pass that made progress, whose end calls `Runtime::forget_refusals` (`Runtime::reload_forget_refusal`) | `a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer`, `a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it` |
 | `Tick` | the monotonic clock reaching a deferred page's instant | `a_deferred_page_is_sent_again_in_a_quiet_run` |
 | `Quiescent` | an idle broker (a stutter that keeps deadlock checking meaningful) | `a_deferred_page_is_sent_again_in_a_quiet_run` |

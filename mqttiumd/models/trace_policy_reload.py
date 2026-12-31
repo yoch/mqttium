@@ -41,7 +41,7 @@ _EVENT = (
     "g swapped page_out pages purge_done retry blocked expired refused "
     "sessions unbound queued opening held"
 ).split()
-_EVENT_FLAGS = frozenset({"swapped", "page_out", "purge_done", "retry", "blocked", "refused", "opening"})
+_EVENT_FLAGS = frozenset({"swapped", "page_out", "purge_done", "retry", "blocked", "opening"})
 
 
 def register(ct):
@@ -143,7 +143,6 @@ def register(ct):
             "retry": ev.get("retry", False),
             "blocked": ev.get("blocked", False),
             "expired": ev.get("expired", 0),
-            "refused": ev.get("refused", False),
             "sessions": ev.get("sessions", 0),
             "unbound": ev.get("unbound", 0),
             "queued": ev.get("queued", 0),
@@ -178,10 +177,8 @@ def register(ct):
             f"    Pages = {max(pages.values(), default=1)}\n"
             f"    MaxDefers = {sum(row['obs'].get('outcome') == 'deferred' for row in rows)}\n"
             "    MaxFills = 0\n"
-            "    MaxRefusals = 0\n"
             "    MaxLcFills = 0\n"
             "    Claims = FALSE\n"
-            "    Sweep = FALSE\n"
             f"    Removed = {ct._tla(removed)}\n"
             f"    Touched = {ct._tla(any(row['action'] == 'Connect' for row in rows))}\n"
             "    Wills = FALSE\n"

@@ -245,9 +245,7 @@ fn an_expiry_visits_no_delivery_in_flight() {
         let held = runtime.awaited_acks().len();
         assert!(held as u64 > 2 * OWN_ROWS);
         let expiry = visited(runtime, |runtime| {
-            runtime.message_sweep.removed = Some(message_sweep::Removed::new(
-                BoundedVec::from_slice(&[], 1).unwrap(),
-            ));
+            runtime.message_sweep.removed = Some(BoundedVec::from_slice(&[], 1).unwrap());
             runtime.drain_inputs().unwrap();
             assert!(runtime.message_sweep.removed.is_none(), "applied");
         });

@@ -3117,7 +3117,7 @@ impl Runtime<'_> {
             + self.closing_inputs.untried()
             + self.terminal_inputs.untried()
             + self.lifecycle_untried()
-            + usize::from(self.message_sweep.untried())
+            + usize::from(self.message_sweep.removed.is_some())
             + self.deferred_inputs.retries()
     }
 
@@ -3746,8 +3746,6 @@ impl Runtime<'_> {
         self.control_inputs.forget_refusals();
         self.closes_may_settle();
         self.terminal_inputs.forget_refusals();
-        self.message_sweep.forget_refusal();
-        self.reload_forget_refusal();
         self.last_refusal = None;
     }
 
@@ -4880,7 +4878,7 @@ impl Runtime<'_> {
             self.closing_inputs,
             self.terminal_inputs,
             self.lifecycle.all().map(|w| &w.input).collect::<Vec<_>>(),
-            self.message_sweep.removed.as_ref().map(|r| &r.deliveries),
+            self.message_sweep.removed,
             *self.deferred_inputs,
             self.deferred_inputs.aside().collect::<Vec<_>>(),
             self.deferred_inputs.retries(),
@@ -5694,7 +5692,6 @@ impl Runtime<'_> {
         }
         if *expiry_turn && self.message_sweep.removed.is_some() {
             *expiry_turn = false;
-            self.reload.expired_taken = false;
             self.scalars_moved();
             return Ok(self.message_sweep.take_removed());
         }
@@ -9979,14 +9976,9 @@ impl Runtime<'_> {
             closing.undisposed_inputs += 1;
         }
         match input {
-            Input::MessagesExpired { deliveries }
-                if std::mem::take(&mut self.reload.expired_taken) =>
-            {
-                self.reload_expired_refused(deliveries);
-            }
-            Input::MessagesExpired { deliveries } => {
-                self.message_sweep.refused(deliveries);
-                self.scalars_moved();
+            // It needs no room and has all the work it asks for: it is wrong.
+            Input::MessagesExpired { .. } => {
+                return Err(Failure::plain("message_expiry_refused"));
             }
             packet @ Input::Packet { .. }
                 if matches!(

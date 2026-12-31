@@ -3,7 +3,7 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The event of a configuration reload (SIGHUP): the request flag and its counters (requests taken, events begun and completed, reads that failed), the coordinator's pass, which reads one clock at its start (writer_results, reload_if_asked, dispatch, reload_progress with its early return before the swap, drain_inputs, the productive pass that forgets the refusals, then another pass or a wait bounded by wait_bound), the writer's ordinary lane with the drafted admission and the pages of the purge, the writer's execution of a page and the later delivery of its answer, which the coordinator checks against the event's generation and page out (the code takes the answer's cursor unchecked; one page at most is out, and the model never feeds an earlier page's answer), the store's claim fence, store deferrals and their retry instant, the purged deliveries handed to a core that may have no room and an answer that frees it, the lifecycle's room for a revocation, the removed principal's session (offline before SIGHUP, bound, or being opened; a queued revocation; the store's lifecycle answers read by writer_results and applied by the drain), the touched principal's CONNECT (held where it is read, held again where its open would go on, carried into a pending SIGHUP's event), a Will made due during an event and discovered once the gate opens, an unread frame in the outbox and the message-expiry sweep's answer. The repaired configurations (the code on this head) keep every safety invariant and, in a quiet system, every event completes, every request taken ends in a completed event or a failed read, a SIGHUP pending at an event's end begins a newer one or fails its read, a held CONNECT goes on or is refused, a due Will is published and the sweep's answer is taken by the core. Each released configuration puts back one defect as it was shipped and keeps its counterexample; each guard configuration removes one step of this head.",
+  "summary": "The event of a configuration reload (SIGHUP): the request flag and its counters (requests taken, events begun and completed, reads that failed), the coordinator's pass, which reads one clock at its start (writer_results, reload_if_asked, dispatch, reload_progress with its early return before the swap, drain_inputs, then another pass or a wait bounded by wait_bound), the writer's ordinary lane with the drafted admission and the pages of the purge, the writer's execution of a page and the later delivery of its answer, which the coordinator checks against the event's generation and page out (the code takes the answer's cursor unchecked; one page at most is out, and the model never feeds an earlier page's answer), the store's claim fence, store deferrals and their retry instant, the purged deliveries handed to the core, the lifecycle's room for a revocation, the removed principal's session (offline before SIGHUP, bound, or being opened; a queued revocation; the store's lifecycle answers read by writer_results and applied by the drain), the touched principal's CONNECT (held where it is read, held again where its open would go on, carried into a pending SIGHUP's event), a Will made due during an event and discovered once the gate opens and an unread frame in the outbox. The repaired configurations (the code on this head) keep every safety invariant and, in a quiet system, every event completes, every request taken ends in a completed event or a failed read, a SIGHUP pending at an event's end begins a newer one or fails its read, a held CONNECT goes on or is refused and a due Will is published. Each released configuration puts back one defect as it was shipped and keeps its counterexample; each guard configuration removes one step of this head.",
   "issues": [
     685
   ],
@@ -35,10 +35,6 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
       "test": "a_reload_ends_after_revoking_the_session_of_a_removed_user"
-    },
-    {
-      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
-      "test": "a_purge_page_read_before_a_sweeps_answer_loses_neither"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
@@ -121,8 +117,7 @@
       "MPolicyReload-reach-pending-during-event.cfg",
       "MPolicyReload-reach-request.cfg",
       "MPolicyReload-reach-held-connect.cfg",
-      "MPolicyReload-reach-gated-will.cfg",
-      "MPolicyReload-reach-sweep-answered.cfg"
+      "MPolicyReload-reach-gated-will.cfg"
     ]
   },
   "mutant_actions": {},
@@ -141,7 +136,6 @@
         "OneEventAtATime",
         "WaitBoundCoversRetry",
         "NoSleepOverImmediateWork",
-        "NoSweepAnswerDiscarded",
         "RespMatchesActiveEvent"
       ],
       "disabled_actions": {
@@ -168,13 +162,11 @@
         "OneEventAtATime",
         "WaitBoundCoversRetry",
         "NoSleepOverImmediateWork",
-        "NoSweepAnswerDiscarded",
         "RespMatchesActiveEvent",
         "OneRevocationHandedOver"
       ],
       "disabled_actions": {
         "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
-        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
         "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)",
         "ConnectArrives": "no touched CONNECT arrives (Touched = FALSE)",
         "BarrierAnswered": "no touched CONNECT arrives (Touched = FALSE)",
@@ -196,17 +188,13 @@
         "OneEventAtATime",
         "WaitBoundCoversRetry",
         "NoSleepOverImmediateWork",
-        "NoSweepAnswerDiscarded",
         "RespMatchesActiveEvent"
       ],
       "disabled_actions": {
         "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
-        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
         "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
         "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
         "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
-        "CoreFills": "the core's room is never taken (MaxRefusals = 0)",
-        "CoreFrees": "the core's room is never taken (MaxRefusals = 0)",
         "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)"
       }
     },
@@ -217,9 +205,6 @@
       "property": "QuietProgress",
       "disabled_actions": {
         "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
-        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
-        "CoreFills": "the core's room is never taken (MaxRefusals = 0)",
-        "CoreFrees": "the core's room is never taken (MaxRefusals = 0)",
         "LaneFills": "the writer's lane is never filled (MaxFills = 0)",
         "WriterFrees": "the writer's lane is never filled (MaxFills = 0)",
         "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)",
@@ -236,34 +221,12 @@
       "property": "QuietProgress",
       "disabled_actions": {
         "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
-        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
-        "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
-        "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
-        "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
-        "CoreFills": "the core's room is never taken (MaxRefusals = 0)",
-        "CoreFrees": "the core's room is never taken (MaxRefusals = 0)",
-        "LaneFills": "the writer's lane is never filled (MaxFills = 0)",
-        "WriterFrees": "the writer's lane is never filled (MaxFills = 0)",
-        "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)",
-        "FrameFlushed": "no unread frame (Frames = FALSE)"
-      }
-    },
-    {
-      "config": "MPolicyReload-repaired-liveness-sweep.cfg",
-      "kind": "repaired",
-      "expect": "pass",
-      "property": "QuietProgress",
-      "disabled_actions": {
-        "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
         "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
         "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
         "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
         "LaneFills": "the writer's lane is never filled (MaxFills = 0)",
         "WriterFrees": "the writer's lane is never filled (MaxFills = 0)",
         "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)",
-        "ConnectArrives": "no touched CONNECT arrives (Touched = FALSE)",
-        "BarrierAnswered": "no touched CONNECT arrives (Touched = FALSE)",
-        "WillDue": "no Will becomes due (Wills = FALSE)",
         "FrameFlushed": "no unread frame (Frames = FALSE)"
       }
     },
@@ -274,12 +237,9 @@
       "property": "QuietProgress",
       "disabled_actions": {
         "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
-        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
         "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
         "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
         "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
-        "CoreFills": "the core's room is never taken (MaxRefusals = 0)",
-        "CoreFrees": "the core's room is never taken (MaxRefusals = 0)",
         "ConnectArrives": "no touched CONNECT arrives (Touched = FALSE)",
         "BarrierAnswered": "no touched CONNECT arrives (Touched = FALSE)",
         "WillDue": "no Will becomes due (Wills = FALSE)"
@@ -296,18 +256,6 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoRefusedFrameCompleteWitness"
-    },
-    {
-      "config": "MPolicyReload-reach-sweep-done-after-refusal.cfg",
-      "kind": "reach",
-      "expect": "violation",
-      "invariant": "NoSweepDoneAfterRefusalWitness",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
-          "test": "a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it"
-        }
-      ]
     },
     {
       "config": "MPolicyReload-reach-last-event.cfg",
@@ -344,12 +292,6 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoGatedWillWitness"
-    },
-    {
-      "config": "MPolicyReload-reach-sweep-answered.cfg",
-      "kind": "reach",
-      "expect": "violation",
-      "invariant": "NoSweepAnsweredWitness"
     },
     {
       "config": "MPolicyReload-reach-initial-offline-revoked.cfg",
@@ -461,24 +403,6 @@
           "test": "a_revocation_in_flight_is_handed_to_the_core_once"
         }
       ]
-    },
-    {
-      "config": "MPolicyReload-released-shared-expiry-slot.cfg",
-      "kind": "released",
-      "expect": "violation",
-      "invariant": "NoSweepAnswerDiscarded",
-      "fixed_by": "d80757ada",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
-          "test": "a_purge_page_read_before_a_sweeps_answer_loses_neither"
-        },
-        {
-          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
-          "test": "a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it"
-        }
-      ],
-      "allow_deadlock": "the shipped defect also stalls the event (its batch never reaches the core) before the sweep's answer is discarded on some schedules"
     },
     {
       "config": "MPolicyReload-released-fence-absent.cfg",
@@ -683,7 +607,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
-          "test": "a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer"
+          "test": "a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room"
         }
       ],
       "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"

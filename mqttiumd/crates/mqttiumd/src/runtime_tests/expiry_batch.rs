@@ -33,9 +33,7 @@ fn a_full_message_expiry_sweep_is_applied_and_starves_nothing() {
                 target: SessionId::new(1 << 40 | raw),
             })
             .collect();
-        runtime.message_sweep.removed = Some(message_sweep::Removed::new(
-            BoundedVec::from_slice(&removed, bound).unwrap(),
-        ));
+        runtime.message_sweep.removed = Some(BoundedVec::from_slice(&removed, bound).unwrap());
         runtime.packet(generation, 0xC0, Vec::new()).unwrap();
         runtime.drain_inputs().unwrap();
         assert!(
@@ -48,5 +46,17 @@ fn a_full_message_expiry_sweep_is_applied_and_starves_nothing() {
             "a full sweep's removal is applied"
         );
         assert_eq!(served_frame(runtime, &mut client).0, 0xD0);
+    });
+}
+
+/// The core has room for the deliveries that the store removed, whatever else it
+/// holds. It would be wrong to refuse them: the run ends, and says why.
+#[test]
+fn removed_deliveries_that_the_core_refuses_end_the_run() {
+    with_runtime(128, |runtime, _| {
+        runtime.force_result_slots = Some(|input| matches!(input, Input::MessagesExpired { .. }));
+        runtime.message_sweep.removed = Some(BoundedVec::from_slice(&[], 1).unwrap());
+        let ended = runtime.drain_inputs().expect_err("the run ends");
+        assert_eq!(ended.code, "message_expiry_refused");
     });
 }
