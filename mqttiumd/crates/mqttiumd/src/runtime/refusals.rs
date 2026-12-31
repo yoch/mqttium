@@ -162,8 +162,7 @@ impl Runtime<'_> {
 
     /// A fixed header the transport refused: the transport reads no
     /// further packet. An MQTT 5 client that holds its CONNACK is told why
-    /// before the close. A refused first header names no protocol version
-    /// to answer in, and MQTT 3.1.1 has no packet for it.
+    /// before the close (`close_told`).
     pub(super) fn header_refused(
         &mut self,
         generation: ConnectionGeneration,
@@ -178,7 +177,9 @@ impl Runtime<'_> {
     }
 
     /// Ends a connection with `code`. The journal has why, and so has an MQTT 5
-    /// client that holds its CONNACK: a DISCONNECT with the reason, when it takes it.
+    /// client that holds its CONNACK: a DISCONNECT with the reason, when it
+    /// takes it. An output that no CONNACK opened takes no DISCONNECT, and
+    /// MQTT 3.1.1 has none.
     pub(super) fn close_told(
         &mut self,
         generation: ConnectionGeneration,
