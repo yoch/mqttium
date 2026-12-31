@@ -275,12 +275,20 @@ impl ReplyPermit {
 }
 
 impl Drop for ReplyPermit {
+    /// Most steps have no permit to give back: only the question is in line.
+    #[inline]
     fn drop(&mut self) {
-        let Some(held) = self.held.take() else {
-            return;
-        };
-        if let Some(operation) = held.operation {
-            let mut resolving = held
+        if let Some(held) = self.held.take() {
+            held.give_back();
+        }
+    }
+}
+
+impl Held {
+    #[inline(never)]
+    fn give_back(self) {
+        if let Some(operation) = self.operation {
+            let mut resolving = self
                 .pools
                 .resolving
                 .lock()
@@ -291,11 +299,11 @@ impl Drop for ReplyPermit {
         }
         #[cfg(test)]
         {
-            let mut ledger = held.pools.ledger();
-            ledger.staged[held.pool.index()][held.stage.index()] -= 1;
-            ledger.free[held.pool.index()] += 1;
+            let mut ledger = self.pools.ledger();
+            ledger.staged[self.pool.index()][self.stage.index()] -= 1;
+            ledger.free[self.pool.index()] += 1;
         }
-        held.pools.free[held.pool.index()].fetch_add(1, Ordering::AcqRel);
+        self.pools.free[self.pool.index()].fetch_add(1, Ordering::AcqRel);
     }
 }
 

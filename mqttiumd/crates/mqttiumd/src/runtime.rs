@@ -6626,9 +6626,10 @@ impl Runtime<'_> {
     }
 
     /// What an applied step of an input outside the data plane does after
-    /// its dispatch (out of line): its lifecycle answer applied, the opens
-    /// parked aside for the lifecycle taken back, the Wills moved on.
-    #[inline(never)]
+    /// its dispatch, for the few that have something to do: its lifecycle
+    /// answer applied, the opens parked aside for the lifecycle taken back,
+    /// the Wills moved on.
+    #[inline]
     fn other_input_settled(&mut self, facts: &StepFacts, absorbed: bool) -> Result<(), Failure> {
         if let Some(operation) = facts.lifecycle_result {
             self.lifecycle_result_applied(operation, facts.lifecycle_settled);
