@@ -16,6 +16,10 @@
 - A client never has a DISCONNECT in place of its CONNACK: when the broker ended a
   connection whose CONNACK still waited for a place, the DISCONNECT went first. The
   connection is now closed without one.
+- When a client connects again while its old connection is still open, a DISCONNECT that
+  it had sent on the old one always counts. Under load, one that came behind another
+  packet could be lost: the Will was published, and the session expiry that it gave was
+  forgotten.
 
 ## 0.1.0
 

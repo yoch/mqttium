@@ -34,7 +34,7 @@ fn a_refused_retry_of_a_closing_connection_answers_nothing() {
             .peers
             .get_mut(&generation)
             .unwrap()
-            .set_closing(("packet_refused", crate::mono::now()));
+            .set_closing("packet_refused", 0);
         runtime.pending_peers.insert(generation);
         runtime.drain_auth_results().unwrap();
         assert!(

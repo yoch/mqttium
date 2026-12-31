@@ -765,7 +765,7 @@ fn the_limit_of_an_end_does_not_count_during_the_closing_flush() {
             cold.closing = Some(CloseFacts {
                 code: "test_close",
                 decided: now,
-                observed_at: None,
+                observed_at: 0,
                 expiry: None,
                 will: None,
             });
@@ -1005,7 +1005,11 @@ fn a_message_sent_once_an_unread_packet_was_refused_is_kept() {
             .unwrap();
             let cold = runtime.peers[&generation].cold.as_deref();
             let facts = cold.and_then(|cold| cold.closing).expect("set-up: refused");
-            assert!(facts.observed_at.is_none(), "set-up: {}", facts.code);
+            assert!(
+                cold.is_some_and(|cold| cold.flush_target.is_some()),
+                "{}: its close is not whole in the step that decides it",
+                facts.code
+            );
             publish(runtime, publisher, 0x32, TOPIC, b'a');
             runtime.drain_inputs().unwrap();
             until(runtime, |r| !r.peers.contains_key(&generation));

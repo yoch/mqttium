@@ -1365,7 +1365,10 @@ impl Sink<'_, '_> {
                             .is_ok()
                     {
                         answered = true;
-                        peer.set_closing(("session_refused", crate::mono::now()));
+                        match self.clock.now() {
+                            Ok(now) => peer.set_closing("session_refused", now.logical),
+                            Err(e) => self.error = Some(Failure::plain(e.code())),
+                        }
                         self.mark_pending_peers.push(generation);
                     } else {
                         self.close.push((generation, "session_refused"));
@@ -1541,7 +1544,10 @@ impl Sink<'_, '_> {
                     if peer.closing().is_some() {
                         flushing = true;
                     } else if peer.tell_disconnect(notice) {
-                        peer.set_closing((code, crate::mono::now()));
+                        match self.clock.now() {
+                            Ok(now) => peer.set_closing(code, now.logical),
+                            Err(e) => self.error = Some(Failure::plain(e.code())),
+                        }
                         self.mark_pending_peers.push(*connection);
                         flushing = true;
                     }

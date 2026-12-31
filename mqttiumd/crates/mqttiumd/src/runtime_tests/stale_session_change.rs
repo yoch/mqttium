@@ -1,6 +1,5 @@
 //! A session change taken out of the owner's box by a dispatch is applied
-//! before the closing flushes that dispatch marked can close a connection
-//! and drain the inputs again.
+//! before the closes that dispatch orders can drain the inputs again.
 use super::*;
 
 /// The answers of the store's lifecycle commands queued in the control
@@ -37,25 +36,22 @@ fn release_answer(runtime: &mut Runtime<'_>, operation: OperationId) {
     runtime.control_inputs.push_back(input);
 }
 
-/// G0, an MQTT 5 subscriber, has a tracked PINGRESP written whose receipt
+/// G0, a subscriber, has a tracked PINGRESP written whose receipt
 /// is not collected, and a claim of a delivery that the store refuses for
-/// want of capacity: the owner closes G0 for it, a closing reply that only
-/// marks G0's flush in the dispatch. A and C open in one
+/// want of capacity: the owner closes G0 for it. A and C open in one
 /// lifecycle. The box holds G0's close, then A's session change and
 /// CONNACK; C's answer is queued. One dispatch accepts G0's close and A's
-/// change and stops at the CONNACK. G0's transport writes its frames before
-/// its flush is armed, so the flush is done at once: G0's close collects
+/// change and stops at the CONNACK. G0's client of MQTT 3.1.1 is told
+/// nothing, so its close is made at once: it collects
 /// the PINGRESP's receipt and drains again, which steps C's answer, sends
 /// A's CONNACK and applies C's change. A's change must still be applied
 /// (on the old order of the dispatch's tail it was ignored as stale: A
 /// had its CONNACK and no session installed).
 #[test]
-fn a_session_change_survives_a_closing_flush_that_drains_a_later_one() {
+fn a_session_change_survives_a_close_that_drains_a_later_one() {
     with_runtime(128, |runtime, directory| {
-        let (g0, mut g0_client) = connected(runtime, b"stale-g0");
-        runtime
-            .packet(g0, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
-            .unwrap();
+        let (g0, mut g0_client) = connected_version(runtime, b"stale-g0", codec::Version::V311);
+        runtime.packet(g0, 0x82, vec![0, 1, 0, 1, b't', 1]).unwrap();
         assert_eq!(served_frame(runtime, &mut g0_client).0, 0x90);
         let (publisher, _publishing) = connected(runtime, b"stale-pub");
 
@@ -193,7 +189,6 @@ fn a_session_change_survives_a_closing_flush_that_drains_a_later_one() {
         release_answer(runtime, a_operation);
         runtime.drain_inputs().unwrap();
         release_answer(runtime, c_operation);
-        runtime.peers[&g0].io.write_before_arm(true);
 
         let mark = super::journal_file_text(directory.join("events.jsonl")).len();
         runtime.hold_effects = false;

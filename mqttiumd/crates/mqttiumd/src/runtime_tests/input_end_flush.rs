@@ -583,18 +583,11 @@ fn a_takeovers_session_clock_is_the_decision_not_the_incumbents_next_visit() {
         );
         let decided = runtime.session_now().unwrap();
         clock.set(sample(100 + 10_000_000_000));
-        until(runtime, |r| {
-            r.peers[&old]
-                .cold
-                .as_ref()
-                .and_then(|cold| cold.closing)
-                .is_some_and(|facts| facts.observed_at.is_some())
-        });
+        pump(runtime);
         let facts = runtime.peers[&old].cold.as_ref().unwrap().closing.unwrap();
         pause.hold_output(false);
         assert_eq!(
-            facts.observed_at,
-            Some(decided),
+            facts.observed_at, decided,
             "the close's session clock is the incumbent's next visit"
         );
         until(runtime, |r| !r.peers.contains_key(&old));
@@ -797,30 +790,23 @@ fn a_header_refused_during_a_takeover_latches_the_session_clock_of_the_decision(
         );
         let decided = runtime.session_now().unwrap();
         clock.set(sample(100 + 10_000_000_000));
-        until(runtime, |r| {
-            r.peers[&old]
-                .cold
-                .as_ref()
-                .and_then(|cold| cold.closing)
-                .is_some_and(|facts| facts.observed_at.is_some())
-        });
+        pump(runtime);
         let facts = runtime.peers[&old].cold.as_ref().unwrap().closing.unwrap();
         pause.hold_output(false);
         assert_eq!(
-            facts.observed_at,
-            Some(decided),
+            facts.observed_at, decided,
             "the close's session clock is the incumbent's next visit"
         );
         until(runtime, |r| !r.peers.contains_key(&old));
     });
 }
 
-/// A closing flush begun by a dispatch (`sink_marked_pending`) that is done
-/// at once closes its connection and drains the inputs again while the
-/// same dispatch holds a close of another connection: the nested step's
-/// inline dispatch must find the sink's vectors empty.
+/// A close that a dispatch orders (`Runtime::dispatched_closes`) drains the
+/// inputs again while the same dispatch holds a close of another connection:
+/// the nested step's inline dispatch must find the sink's vectors empty. With
+/// MQTT 3.1.1 the client is told nothing, so its close is made at once.
 #[test]
-fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
+fn a_close_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
     with_runtime(128, |runtime, _| {
         // Fill cap-g0's session QoS 2 cap (`max_inflight_messages`), then reconnect so g0's
         // fresh receiving window admits one more QoS 2 PUBLISH to the core (CapacityExceeded).
@@ -835,7 +821,7 @@ fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
                 && r.closing_facts() == 0
                 && r.owner.lifecycle_count() == 0
         });
-        let (g0, mut c0) = connected(runtime, b"cap-g0");
+        let (g0, mut c0) = connected_version(runtime, b"cap-g0", codec::Version::V311);
         let (g1, mut c1) = connected(runtime, b"proto-g1");
         let (g2, mut c2) = connected(runtime, b"ping-g2");
         // Put g1's id=1 at AwaitPubrel so QoS 1 with id=1 triggers CloseReason::ProtocolError.
@@ -862,12 +848,10 @@ fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
         runtime.drain_inputs().unwrap();
         runtime.packet(g2, 0xc0, Vec::new()).unwrap(); // queued for nested inline dispatch
 
-        runtime.peers[&g0].io.write_before_arm(true);
         runtime.hold_effects = false;
-        // One dispatch: g0's closing flush is done at once, its close
-        // collects the PINGRESP's receipt and drains again, and the nested
-        // drain steps g2's PINGREQ, whose inline dispatch must find the
-        // outer dispatch's vectors empty.
+        // One dispatch: g0's close collects the PINGRESP's receipt and
+        // drains again, and the nested drain steps g2's PINGREQ, whose
+        // inline dispatch must find the outer dispatch's vectors empty.
         runtime.dispatch().unwrap();
         let pingreq_queued = |r: &Runtime<'_>| {
             r.inputs.all().any(|input| {

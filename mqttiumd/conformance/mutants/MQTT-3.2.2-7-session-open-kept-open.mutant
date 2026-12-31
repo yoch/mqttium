@@ -1,20 +1,25 @@
 diff --git a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
-index 21065dd65..a7f3fadfd 100644
+index ee6da5205..7f6792dec 100644
 --- a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
 +++ b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
-@@ -1329,9 +1329,13 @@ impl Sink<'_, '_> {
+@@ -1365,12 +1365,16 @@ impl Sink<'_, '_> {
                              .is_ok()
                      {
                          answered = true;
--                        peer.set_closing(("session_refused", crate::mono::now()));
--                        self.mark_pending_peers.push(generation);
--                    } else {
+-                        match self.clock.now() {
+-                            Ok(now) => peer.set_closing("session_refused", now.logical),
+-                            Err(e) => self.error = Some(Failure::plain(e.code())),
 +                        // MUTANT MQTT-3.2.2-7 (session open): a session refusal of
 +                        // Reason Code 0x97 leaves the connection open.
 +                        if reason != 0x97 {
-+                            peer.set_closing(("session_refused", crate::mono::now()));
++                            match self.clock.now() {
++                                Ok(now) => peer.set_closing("session_refused", now.logical),
++                                Err(e) => self.error = Some(Failure::plain(e.code())),
++                            }
 +                            self.mark_pending_peers.push(generation);
-+                        }
+                         }
+-                        self.mark_pending_peers.push(generation);
+-                    } else {
 +                    } else if reason != 0x97 {
                          self.close.push((generation, "session_refused"));
                      }

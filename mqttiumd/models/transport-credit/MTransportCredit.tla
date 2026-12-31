@@ -339,14 +339,14 @@ ArmFlush ==
        ELSE UNCHANGED <<retire, cancelled, hFlushEnd>>
 
 \* The core queued a closing reply (a refusal, its own DISCONNECT, a
-\* takeover: `Peer::set_closing`) and decides the close now: its code, its
-\* instant and the session clock are latched, and the flush armed
-\* (Runtime::begin_closing_flush). A peer whose facts are latched takes no
-\* second decision: its end keeps the first.
+\* takeover) and decides the close now, whole: its code, its instant and the
+\* session clock are latched, and the flush armed (`Peer::set_closing`). A
+\* peer whose facts are latched takes no second decision: its end keeps the
+\* first.
 \* UnlatchedRefusalObservedAt: the clock is latched by the retirement,
 \* which follows at once when the flush is done.
-\* ReplyClockAtNextVisit: `set_closing` records the code and the instant
-\* and marks the connection closing; the session clock is read, and the
+\* ReplyClockAtNextVisit: `set_closing` would record the code and the instant
+\* and mark the connection closing; the session clock would be read, and the
 \* flush armed, at the next visit of the connection (CoreSettleReply).
 CoreBeginFlush ==
     /\ WithFlush /\ peer /\ ~retire /\ closeCause = "none"
@@ -366,8 +366,7 @@ CoreBeginFlush ==
                    hAfterEnd, hRefused>>
 
 \* ReplyClockAtNextVisit: the visit of the connection after the reply was
-\* decided (`Runtime::settle_closing`) reads the session clock and arms
-\* the flush.
+\* decided reads the session clock and arms the flush.
 CoreSettleReply ==
     /\ Mutation = "ReplyClockAtNextVisit"
     /\ peer /\ ~retire /\ closeCause = "refusal" /\ closeObservedAt = -1

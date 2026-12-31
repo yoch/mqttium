@@ -196,8 +196,9 @@ read (a poisoned lock), which is not modelled.
   (`runtime_tests/input_end_flush.rs`). Nor does the model distinguish the
   paths that record a closing reply: a take-over that applies the
   incumbent's framed refused header (`apply_framed_before_takeover`) is
-  one more instance of `CoreBeginFlush`, and its released form, settled
-  at the incumbent's next visit, is `mut-reply-clock-at-next-visit`.
+  one more instance of `CoreBeginFlush`, as is one whose scan refuses a
+  packet; their former code, which settled the reply at the incumbent's
+  next visit, is `mut-reply-clock-at-next-visit`.
 - Order between owners. A turn's receipts reach both owners of the module in
   one step (`Emit`). The broker has one. What the model and the code
   establish is FIFO wire disposition (frames leave, and the watermark
@@ -411,8 +412,8 @@ the runtime's frame table and close.
 | `CoreClose` | `Runtime::close`, `Connection::close` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more` (`net.rs`); `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`) |
 | `CoreObserveEnd` | `Incoming::Closed`, or `DrainStatus::Disconnected` from the input lane, in `connections_at` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) reads the fact from the lane; in `a_publish_retained_before_enqueue_reports_failure_and_resumes_the_same_claim` (`runtime_tests.rs`) the runtime removes a peer whose client shut its socket |
 | `CoreFinishClose` | `finish_close`, from `Runtime::close` and from the retiring pass of `connections_at`. The frames it answers are found from the connection (`Runtime::waiting_frames`), and none outlives its peer | `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`), without `Preserve`. No test pins the path with a QoS 1 PUBLISH pending |
-| `CoreBeginFlush` | `Runtime::begin_closing_flush`, from every closing reply the core queues (a refusal, its DISCONNECT, a take-over) in the step that queued it: `Runtime::latch_close_facts`, then `ConnCore::arm_flush` under the output lock; done at once, `Runtime::close` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`) |
-| `CoreSettleReply` | None: only the mutation `ReplyClockAtNextVisit` reaches it (`Runtime::settle_closing` at the visit after the decision) | No deterministic replay |
+| `CoreBeginFlush` | `Peer::set_closing`, for every closing reply the core queues (a refusal, its DISCONNECT, a take-over): the facts, then `ConnCore::arm_flush` under the output lock. A flush done at once retires at the next visit, as `CoreFlushComplete` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`) |
+| `CoreSettleReply` | None: only the mutation `ReplyClockAtNextVisit` reaches it: the facts of a close cannot be recorded without their clock (`CloseFacts`) | No deterministic replay |
 | `CoreInputEndRead` | `Runtime::on_input_ended`: the end's facts latched before `drain_inputs` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
 | `CoreInputEndLatch` | `Runtime::on_input_ended` after `drain_inputs`: `Runtime::begin_closing_flush`, unless the retirement began | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
 | `CoreFlushComplete` | `Connection::flush_complete` against `PeerCold::flush_target` in `connections_at`, then `Runtime::close` under the latched facts; the task's `ConnCore::advance_published_seq` wakes the core | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |

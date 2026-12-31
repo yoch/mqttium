@@ -248,22 +248,7 @@ fn a_framed_disconnect_is_applied_before_a_takeover_with_one_ordinary_place() {
         );
         let old = world.old;
         let (_, mut client) = connect_again(runtime);
-        let override_kept = runtime
-            .peers
-            .get(&old)
-            .and_then(|peer| peer.cold.as_deref())
-            .is_some_and(|cold| {
-                cold.closing.and_then(|facts| facts.expiry) == Some(SessionExpiry::After(100))
-            })
-            || runtime.closing_facts_iter().any(|input| {
-                matches!(input,
-                    Input::EndSessionWill {
-                        connection,
-                        expiry: SessionExpiry::After(100),
-                        publish: false,
-                        ..
-                    } if connection.generation == old)
-            });
+        let override_kept = expiry_kept(runtime, old);
         let _ = after_connack(runtime, &world, &mut client);
         assert_eq!(
             published(directory, world.will),
@@ -275,6 +260,49 @@ fn a_framed_disconnect_is_applied_before_a_takeover_with_one_ordinary_place() {
             "the Session Expiry Interval of the DISCONNECT is lost"
         );
     });
+}
+
+/// The same DISCONNECT behind a PINGREQ, which finds no ordinary place: what
+/// is not applied before the takeover is still judged, in its order.
+#[test]
+fn a_framed_disconnect_counts_behind_a_packet_that_finds_no_place() {
+    with_runtime(128, |runtime, directory| {
+        let mut world = world(runtime);
+        leave_one_ordinary_place(runtime);
+        framed(
+            runtime,
+            &mut world,
+            &[0xc0, 0, 0xe0, 7, 0x00, 5, 0x11, 0, 0, 0, 100],
+            2,
+        );
+        let old = world.old;
+        let (_, mut client) = connect_again(runtime);
+        let override_kept = expiry_kept(runtime, old);
+        let _ = after_connack(runtime, &world, &mut client);
+        assert_eq!(published(directory, world.will), 0, "its Will is published");
+        assert!(override_kept, "its Session Expiry Interval is lost");
+    });
+}
+
+/// Whether the close of `old` holds the Session Expiry Interval of 100 seconds
+/// that its client's DISCONNECT gave.
+fn expiry_kept(runtime: &Runtime<'_>, old: ConnectionGeneration) -> bool {
+    runtime
+        .peers
+        .get(&old)
+        .and_then(|peer| peer.cold.as_deref())
+        .is_some_and(|cold| {
+            cold.closing.and_then(|facts| facts.expiry) == Some(SessionExpiry::After(100))
+        })
+        || runtime.closing_facts_iter().any(|input| {
+            matches!(input,
+                Input::EndSessionWill {
+                    connection,
+                    expiry: SessionExpiry::After(100),
+                    publish: false,
+                    ..
+                } if connection.generation == old)
+        })
 }
 
 /// A malformed fixed header framed before the takeover: the old
