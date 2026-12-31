@@ -2,13 +2,13 @@
 (***************************************************************************)
 (* What may end a connection while a publication waits for a slot of the  *)
 (* receive window (records 0060 and 0076 point 5 with its amendment), as   *)
-(* written in crates/mqttiumd/src/runtime.rs and receiving.rs. It extends  *)
+(* written in crates/mqttiumd/src/runtime/ and receiving.rs. It extends    *)
 (* MReadBehind: the stream also holds a DISCONNECT, packets that do not    *)
 (* decode, a second CONNECT, a publication beyond what the window can      *)
 (* become, and other packets; the transport may end or fail after any      *)
 (* prefix of it.                                                           *)
 (*                                                                         *)
-(*   Read            the reading loops of Runtime::connections_at          *)
+(*   Read            the loop of a visit, Runtime::read_input              *)
 (*   Overtakes       Peer::overtakes_deferred                              *)
 (*   Blocking        Runtime::blocking_decision                            *)
 (*   PacketAt        Runtime::packet_at, Runtime::refuse_receive_maximum   *)
@@ -259,7 +259,7 @@ PacketAt(k, ps, ghost) ==
       [] p.k = "C" ->
            /\ Decide("second_connect", ps, "Closing") /\ UNCHANGED <<slots, deferred>>
 
-\* The next packet a reading loop takes: from what was kept behind once no
+\* The next packet the reading loop takes: from what was kept behind once no
 \* publication waits, else the held packet, else the transport's lane.
 Src == IF deferred = 0 /\ behind # <<>> THEN "behind"
        ELSE IF held # 0 THEN "held"
