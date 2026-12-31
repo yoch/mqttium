@@ -454,7 +454,7 @@ impl Runtime<'_> {
                         }
                         let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
                         self.session_cardinality_dirty = true;
-                        if !self.session_ids.contains(&session) {
+                        if !self.sessions.holds(session) {
                             self.dispose_page(effect);
                             self.counted()
                                 .emit(

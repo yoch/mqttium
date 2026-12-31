@@ -306,7 +306,7 @@ pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
         };
         ended.write_all(&[0xe0, 0]).unwrap();
         let (retired, end) = served(runtime, PATIENCE, |r| {
-            !r.session_ids.contains(&first) && r.read_line.len() == 1
+            !r.sessions.holds(first) && r.read_line.len() == 1
         });
         assert!(
             retired,

@@ -61,7 +61,6 @@ pub(super) fn hold_others(runtime: &mut Runtime<'_>, count: u64) {
                 detached: Some(Box::new(detached)),
             },
         );
-        runtime.session_ids.insert(session);
         runtime.arm_expiry(
             session,
             ExpiryTimer {
@@ -74,6 +73,8 @@ pub(super) fn hold_others(runtime: &mut Runtime<'_>, count: u64) {
             },
         );
     }
+    // Those that opened them read their bindings.
+    runtime.sessions.refresh_bindings(&mut runtime.owner);
 }
 
 /// Nothing of the lifecycle in flight or waiting, every answer applied.
@@ -130,7 +131,7 @@ fn rows_visited(
         let session = runtime.peers[&ending].session.expect("an open session");
         let before = END_VISITED.with(std::cell::Cell::get);
         end(runtime, ending, &clock);
-        until(runtime, |r| !r.session_ids.contains(&session) && settled(r));
+        until(runtime, |r| !r.sessions.holds(session) && settled(r));
         visited = END_VISITED.with(std::cell::Cell::get) - before;
         assert_eq!(
             runtime.sessions.len(),

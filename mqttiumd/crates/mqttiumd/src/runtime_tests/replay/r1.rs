@@ -441,7 +441,7 @@ fn r1_actions(live: &Live) -> Actions {
                 let Some(opened_by) = session.opened_by else {
                     return Some(Err(format!("the live session of {client} has no opener")));
                 };
-                if !runtime.session_ids.contains(&session.id) {
+                if !runtime.sessions.holds(session.id) {
                     return Some(Err(format!("the cache of {client}'s session is torn")));
                 }
                 *live.borrow_mut() = Some((session.id, session.revision, opened_by));

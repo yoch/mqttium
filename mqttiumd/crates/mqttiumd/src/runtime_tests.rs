@@ -542,8 +542,7 @@ fn run_runtime_at(
         newcomers: Vec::new(),
         first_lane: 0,
         stopping: false,
-        session_ids: boot.sessions.values().map(|s| s.id).collect(),
-        sessions: boot.sessions.into(),
+        sessions: Sessions::new(boot.sessions, 0),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         closing_generations: BTreeMap::new(),
@@ -643,10 +642,6 @@ fn run_runtime_at(
         room: RoomWatch::default(),
         pending_work: Turns::new(16),
         queued_work_sessions: SegmentedSet::default(),
-        cached_bindings: SegmentedMap::default(),
-        bindings_dirty: true,
-        rebound: Vec::new(),
-        scratch_rebound: Vec::new(),
         timers_dirty: false,
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
@@ -3760,10 +3755,8 @@ fn the_bindings_of_a_dispatch_equal_a_lookup_per_session() {
                 .collect()
         };
         let cached = |runtime: &mut Runtime<'_>| -> BTreeMap<_, _> {
-            runtime.refresh_bindings();
-            runtime
-                .cached_bindings
-                .iter()
+            runtime.sessions.refresh_bindings(&mut runtime.owner);
+            (runtime.sessions.bindings().iter())
                 .map(|(&s, &g)| (s, g))
                 .collect()
         };
@@ -11666,8 +11659,7 @@ fn direct_runtime<'a>(
         newcomers: Vec::new(),
         first_lane: 0,
         stopping: false,
-        session_ids: boot.sessions.values().map(|s| s.id).collect(),
-        sessions: boot.sessions.into(),
+        sessions: Sessions::new(boot.sessions, 0),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         closing_generations: BTreeMap::new(),
@@ -11767,10 +11759,6 @@ fn direct_runtime<'a>(
         room: RoomWatch::default(),
         pending_work: Turns::new(16),
         queued_work_sessions: SegmentedSet::default(),
-        cached_bindings: SegmentedMap::default(),
-        bindings_dirty: true,
-        rebound: Vec::new(),
-        scratch_rebound: Vec::new(),
         timers_dirty: false,
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),

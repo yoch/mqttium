@@ -2327,7 +2327,6 @@ struct Runtime<'a> {
     /// next start (`left_to_the_next_start`).
     stopping: bool,
     sessions: Sessions,
-    session_ids: BTreeSet<SessionId>,
     session_requests: SessionRequests,
     will_connects: BTreeMap<ConnectionGeneration, PendingWillConnect>,
     /// The generations sealed and not yet retired (`ClosingGeneration`):
@@ -2572,14 +2571,6 @@ struct Runtime<'a> {
     /// oldest first.
     pending_work: Turns,
     queued_work_sessions: SegmentedSet<SessionId>,
-    cached_bindings: SegmentedMap<SessionId, ConnectionGeneration>,
-    bindings_dirty: bool,
-    /// The sessions whose binding may differ from the one cached: those
-    /// the owner bound or unbound (`Owner::take_rebound`) and those that entered
-    /// or left the cache, since the bindings were last refreshed.
-    rebound: Vec<SessionId>,
-    /// The buffer of `refresh_bindings`, empty between two calls.
-    scratch_rebound: Vec<ConnectionKey>,
     timers_dirty: bool,
     receipt_pressure_blocked: bool,
     last_work_scan: Instant,
@@ -4608,7 +4599,7 @@ impl Runtime<'_> {
         // timer: an expiry outliving its timer is stale.
         for waiting in self.lifecycle.all() {
             if let Input::ExpireSession { guard, .. } = &waiting.input
-                && self.session_ids.contains(&guard.session)
+                && self.sessions.holds(guard.session)
             {
                 assert!(
                     self.expiry_timers.contains_key(&guard.session),
@@ -6376,18 +6367,6 @@ impl Runtime<'_> {
         None
     }
 
-    /// Whether `guard` names the session as it is held now: the same
-    /// session, opened by the same operation. Read only on a definitive
-    /// refusal of a session end.
-    #[cold]
-    fn session_is_current(&self, guard: SessionGuard) -> bool {
-        self.session_ids.contains(&guard.session)
-            && self
-                .sessions
-                .values()
-                .any(|held| held.id == guard.session && held.opened_by == guard.opened_by)
-    }
-
     /// The incumbent of the session `client_id` names, other than
     /// `successor`.
     #[inline]
@@ -7849,7 +7828,7 @@ impl Runtime<'_> {
             if capacity_wait.is_some() {
                 self.capacity_waiters = self.capacity_waiters.saturating_sub(1);
             }
-            self.bindings_dirty = true;
+            self.sessions.bindings_may_move();
             let observed_monotonic_ns = peer
                 .io
                 .terminal_observed_ns()
@@ -8309,7 +8288,7 @@ impl Runtime<'_> {
                 retired,
                 ..
             } => {
-                self.bindings_dirty = true;
+                self.sessions.bindings_may_move();
                 self.reload_session_opened(session);
                 if let Some(old) = retired {
                     self.retire_session(old, &client_id)?;
@@ -8319,7 +8298,7 @@ impl Runtime<'_> {
                 {
                     return Err(Failure::plain("session_cache_budget"));
                 }
-                if let Some(replaced) = self.sessions.insert(
+                self.sessions.insert(
                     client_id.clone(),
                     Session {
                         id: session,
@@ -8330,12 +8309,7 @@ impl Runtime<'_> {
                         opened_by: Some(changed_by),
                         detached: None,
                     },
-                ) {
-                    self.session_ids.remove(&replaced.id);
-                    self.rebound.push(replaced.id);
-                }
-                self.session_ids.insert(session);
-                self.rebound.push(session);
+                );
                 let origin = self.origin();
                 if let Some(generation) = connection {
                     // The incumbent of the session from this commit on.
@@ -8607,23 +8581,9 @@ impl Runtime<'_> {
         retired: SessionId,
         client_id: &SharedBytes,
     ) -> Result<(), Failure> {
-        self.bindings_dirty = true;
         self.forget_expiry(retired);
         self.session_cardinality_dirty = true;
-        if self
-            .sessions
-            .get(client_id.as_slice())
-            .is_some_and(|cached| cached.id == retired)
-        {
-            self.sessions.remove(client_id.as_slice());
-        }
-        #[cfg(test)]
-        assert!(
-            self.sessions.values().all(|cached| cached.id != retired),
-            "the session ended is cached under another ClientID than its change's"
-        );
-        self.session_ids.remove(&retired);
-        self.rebound.push(retired);
+        self.sessions.remove(client_id.as_slice(), retired);
         self.pending_work.remove(&retired);
         self.read_line.leave(retired);
         self.owner
@@ -9036,7 +8996,7 @@ impl Runtime<'_> {
                     && !facts.zero_effect_step
                     && (!facts.fast_batch_step || direct_writer)
                     && self.owner.outbox_is_empty()
-                    && !self.bindings_dirty
+                    && !self.sessions.bindings_moved()
                     && !self.timers_dirty
                     && facts.opening.is_none()
                     && facts.lifecycle_result.is_none()
@@ -9077,7 +9037,7 @@ impl Runtime<'_> {
                             writer_pending: &mut self.writer_pending,
                             #[cfg(feature = "model-trace")]
                             sessions: &self.sessions,
-                            bindings: &self.cached_bindings,
+                            bindings: self.sessions.bindings(),
                             #[cfg(feature = "test-hooks")]
                             work_cache: &self.work_cache,
                             #[cfg(feature = "test-hooks")]
@@ -9346,7 +9306,7 @@ impl Runtime<'_> {
                     }
                     self.session_cardinality_dirty = true;
                     if facts.may_change_bindings {
-                        self.bindings_dirty = true;
+                        self.sessions.bindings_may_move();
                     }
                     // A terminal result is consumed only after the exact input was
                     // applied. The timers whose deadline ended are dropped at the
@@ -10142,10 +10102,10 @@ impl Runtime<'_> {
             // names: refused, it is neither done nor owed
             // again, and a successor would resume the
             // session its client ended.
-            Some(SessionAction::Close { guard, .. }) if self.session_is_current(*guard) => {
+            Some(SessionAction::Close { guard, .. }) if self.sessions.is_current(*guard) => {
                 Some("session_close_rejected")
             }
-            Some(SessionAction::EndWill { guard, .. }) if self.session_is_current(*guard) => {
+            Some(SessionAction::EndWill { guard, .. }) if self.sessions.is_current(*guard) => {
                 Some("session_will_end_rejected")
             }
             _ => None,
@@ -10761,53 +10721,6 @@ impl Runtime<'_> {
         self.timers
             .drop_ended(self.limits.timers, |token| owner.deadline_is_live(token));
     }
-    /// Brings the cached bindings, the connection of every cached session
-    /// the owner has attached, up to now: only those of the sessions bound,
-    /// unbound, opened or ended since the last call are read again.
-    fn refresh_bindings(&mut self) {
-        self.owner.take_rebound(&mut self.scratch_rebound);
-        self.rebound.extend(
-            self.scratch_rebound
-                .drain(..)
-                .map(|connection| connection.session),
-        );
-        for session in self.rebound.drain(..) {
-            note_end_visited(1);
-            match self.owner.connection_of(session) {
-                Some(generation) if self.session_ids.contains(&session) => {
-                    self.cached_bindings.insert(session, generation);
-                }
-                _ => {
-                    self.cached_bindings.remove(&session);
-                }
-            }
-        }
-        #[cfg(test)]
-        self.check_bindings();
-    }
-
-    /// The cached bindings are those read from the owner for every session
-    /// (tests, at each refresh).
-    #[cfg(test)]
-    fn check_bindings(&self) {
-        let mut attached = 0;
-        for (session, generation) in self.owner.connections() {
-            let cached = self.session_ids.contains(&session);
-            attached += usize::from(cached);
-            assert_eq!(
-                self.cached_bindings.get(&session),
-                cached.then_some(&generation),
-                "the binding cached for session {}",
-                session.get()
-            );
-        }
-        assert_eq!(
-            self.cached_bindings.len(),
-            attached,
-            "a binding is cached for a session the owner has not attached"
-        );
-    }
-
     fn dispatch(&mut self) -> Result<(), Failure> {
         let _ = self.dispatch_returning_accepted()?;
         Ok(())
@@ -10848,9 +10761,8 @@ impl Runtime<'_> {
         if self.timers.crowded(self.limits.timers, self.timers_dirty) {
             self.drop_ended_timers();
         }
-        if self.bindings_dirty {
-            self.refresh_bindings();
-            self.bindings_dirty = false;
+        if self.sessions.bindings_moved() {
+            self.sessions.refresh_bindings(&mut self.owner);
         }
         self.owner
             .copy_lifecycle_ops(&mut self.scratch_lifecycle_ops);
@@ -10878,7 +10790,7 @@ impl Runtime<'_> {
             writer_pending: &mut self.writer_pending,
             #[cfg(feature = "model-trace")]
             sessions: &self.sessions,
-            bindings: &self.cached_bindings,
+            bindings: self.sessions.bindings(),
             #[cfg(feature = "test-hooks")]
             work_cache: &self.work_cache,
             #[cfg(feature = "test-hooks")]
@@ -15031,7 +14943,7 @@ impl Runtime<'_> {
                 }
                 let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
                 self.session_cardinality_dirty = true;
-                if !self.session_ids.contains(&session) {
+                if !self.sessions.holds(session) {
                     self.dispose_page(effect);
                     self.counted()
                         .emit(
