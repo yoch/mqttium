@@ -3,7 +3,7 @@
 //! files, the log store's segments and images, the writer's lock) has mode
 //! 0600, whatever the umask, in each storage mode. An existing file with a
 //! wider mode is made 0600 again at the next start, and the start says so;
-//! one the broker cannot change keeps a start-up warning (`config.rs`).
+//! one the broker cannot change keeps a start-up warning (`config/storage.rs`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
