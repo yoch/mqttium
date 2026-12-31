@@ -247,6 +247,45 @@ fn a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait() {
     });
 }
 
+/// A client whose every packet was read is not one that found no room, though its
+/// last packet took the last place: the next pass begins with the client that
+/// found none.
+#[test]
+fn a_client_read_whole_leaves_its_turn_to_the_one_that_found_no_room() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (first, mut one) = connected(runtime, b"first", SessionExpiry::After(60));
+        let (second, mut other) = connected(runtime, b"second", SessionExpiry::After(60));
+        assert!(first < second);
+        quiesce(runtime);
+        runtime.limits.ordinary_inputs = 2;
+        let mut pings = |runtime: &Runtime<'_>, both: bool| {
+            one.write_all(&[0xc0, 0]).unwrap();
+            if both {
+                other.write_all(&[0xc0, 0]).unwrap();
+            }
+            let deadline = Instant::now() + PATIENCE;
+            while runtime.peers[&first].io.queued_incoming() == 0
+                || runtime.peers[&second].io.queued_incoming() == 0
+            {
+                assert!(Instant::now() < deadline, "a PINGREQ was not read");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let waiting = |runtime: &Runtime<'_>| {
+            [first, second].map(|client| runtime.peers[&client].io.queued_incoming())
+        };
+        pings(runtime, true);
+        runtime.visits.begin_with_the_oldest();
+        runtime.connections().unwrap();
+        assert_eq!(waiting(runtime), [0, 1], "one place, for the first");
+        runtime.drain_inputs().unwrap();
+        // The first client goes on at once.
+        pings(runtime, false);
+        runtime.connections().unwrap();
+        assert_eq!(waiting(runtime), [1, 0], "the turn of the second");
+    });
+}
+
 #[test]
 fn a_fifth_due_session_is_queued_for_expiry_before_a_wait() {
     const SESSIONS: usize = 5;
