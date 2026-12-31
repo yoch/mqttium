@@ -2353,9 +2353,6 @@ struct Runtime<'a> {
     /// the unsettled lifecycle closes were last looked at
     /// (`settle_lifecycle_closes`).
     lifecycle_settle_due: bool,
-    /// The members of the set just admitted after its first: steps the
-    /// drain's budget grows by (`drain_inputs`).
-    lifecycle_extra_steps: usize,
     /// An input waits for room for the answer of a business request
     /// (`Owner::set_reply_room`): the next disposition of a business
     /// answer takes the refused inputs of every lane back.
@@ -3959,36 +3956,28 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whether lifecycle operations go now, before what lets them: they are
-    /// planned.
-    #[cold]
-    #[inline(never)]
-    fn lifecycle_goes(&mut self) -> Result<bool, Failure> {
-        Ok(!self.lifecycle.is_empty() && self.lifecycle_plan()?)
-    }
-
-    /// Plans the lifecycle when a plan is owed (ADR 0069): `true` when a
-    /// set was admitted, its members in the planned set, each open given
+    /// Plans the lifecycle when a plan is owed (ADR 0069): how many
+    /// members the set admitted has, all in the planned set, each open given
     /// the clock read for its step. The box is first handed on while the
     /// lifecycle is empty and lacks room for a whole set; a set is never
     /// held for room: what fits is admitted. The subscription changes in
     /// flight hold the operations that change the routes, and no other change
     /// joins them once such an operation waits.
-    fn lifecycle_plan(&mut self) -> Result<bool, Failure> {
+    fn lifecycle_plan(&mut self) -> Result<usize, Failure> {
         #[cfg(test)]
         if self.test_controls.hold_lifecycle_plan {
-            return Ok(false);
+            return Ok(0);
         }
         if self.lifecycle_settle_due {
             self.settle_lifecycle_closes();
         }
         if !self.lifecycle.has_candidates() {
-            return Ok(false);
+            return Ok(0);
         }
         let signature = self.lifecycle_signature();
         let now = self.session_now()?;
         if !self.lifecycle.plan_owed(&signature, &self.owner, Some(now)) {
-            return Ok(false);
+            return Ok(0);
         }
         if self.owner.lifecycle_count() == 0
             && !self.owner.outbox_is_empty()
@@ -3998,10 +3987,10 @@ impl Runtime<'_> {
             self.dispatch_returning_accepted()?;
             if !self.lifecycle.is_empty() && self.lifecycle.planned_len() != 0 {
                 // A drain nested in the dispatch planned already.
-                return Ok(true);
+                return Ok(self.lifecycle.planned_len());
             }
             if !self.lifecycle.has_candidates() {
-                return Ok(false);
+                return Ok(0);
             }
         }
         // The persist room the steps will be given, and the one the
@@ -4033,10 +4022,6 @@ impl Runtime<'_> {
         }
         let planned = self.lifecycle.adopt(decided, signature);
         if let lifecycle_queue::waiting::Planned::Admit(admitted) = planned {
-            // The members after the first take their steps of the drain's
-            // budget too, which grows by them: the inputs already counted
-            // keep their places (`drain_inputs`).
-            self.lifecycle_extra_steps = admitted.saturating_sub(1);
             let mut opens = 0;
             for input in self.lifecycle.planned_inputs_mut() {
                 if let Input::OpenSessionWillAt { now: at, .. }
@@ -4047,9 +4032,9 @@ impl Runtime<'_> {
                 }
             }
             self.opens_went(opens);
-            return Ok(true);
+            return Ok(admitted);
         }
-        Ok(false)
+        Ok(0)
     }
 
     /// The owner refused the member of a planned set being stepped: it
@@ -5504,122 +5489,6 @@ impl Runtime<'_> {
             self.packet_left_line(conn);
         }
         Some(head)
-    }
-
-    /// The next ordinary input: an observed acknowledgement first, at most
-    /// `ACK_SHARE` in a row while an ordinary input may be taken too (the
-    /// cursor `ack_streak` carries across passes), then the oldest ordinary
-    /// input. A lane whose head is parked gives nothing until the head's
-    /// release (`lane::Ordered`). The pop is the value returned: the input
-    /// moves once, from its lane to the caller's slot.
-    #[inline]
-    fn pop_ordinary_input(&mut self) -> Option<Input> {
-        let ordinary = self.front_selectable(&self.inputs);
-        if (self.ack_streak < ACK_SHARE || !ordinary) && self.front_selectable(&self.ack_inputs) {
-            self.ack_streak = self.ack_streak.saturating_add(1);
-            return self.ack_inputs.pop_front();
-        }
-        if !ordinary {
-            return None;
-        }
-        self.ack_streak = 0;
-        if let Some(Input::WorkAvailable { session }) = self.inputs.front() {
-            let session = *session;
-            #[cfg(test)]
-            if KEEP_WORK_FLAG_AFTER_POP.with(std::cell::Cell::get) {
-                return self.inputs.pop_front();
-            }
-            self.queued_work_sessions.remove(&session);
-            #[cfg(test)]
-            WORK_TURNS.with(|turns| turns.borrow_mut().push(session));
-        }
-        self.inputs.pop_front()
-    }
-
-    /// The next input of a pass when a lane ahead of the ordinary ones is
-    /// not empty, in their order: a deferred packet a wake retries, a
-    /// control input, a transport's close and a terminal input within the
-    /// budgets of the pass, the lifecycle set planned now (`lifecycle_plan`),
-    /// the message expiry, then the ordinary inputs.
-    /// As in [`Self::pop_ordinary_input`], each lane's pop is the value
-    /// returned.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn pop_selected_input(
-        &mut self,
-        from_retry: &mut bool,
-        control_budget: &mut usize,
-        closing_budget: &mut usize,
-        terminal_budget: &mut usize,
-        expiry_turn: &mut bool,
-    ) -> Result<Option<Input>, Failure> {
-        // The members of a set the lifecycle choice admitted go first, one
-        // after the other, until the set is stepped (record 0069).
-        if !self.lifecycle.is_empty()
-            && let Some(member) = self.lifecycle.take_planned()
-        {
-            return Ok(Some(member));
-        }
-        // A wake serves the oldest packet that waits, ahead of everything
-        // else and without moving the others, but for the lifecycle
-        // operations that it lets go. That may hand the box on, which may
-        // close a client and serve this line: the wake is read again.
-        if self.head_lets_others_go() && self.lifecycle_goes()? {
-            return Ok(self.lifecycle.take_planned());
-        }
-        if self.gives_way_to_live() {
-            self.deferred_inputs.rest();
-        }
-        if self.deferred_inputs.retries() > 0
-            && let Some(head) = self.pop_deferred_front()
-        {
-            self.others_went &= !Self::is_subscription_change(&head);
-            *from_retry = true;
-            // All of those behind it, whenever they came: if it needs no
-            // command, no answer comes after it that would wake them.
-            self.deferred_inputs.retry();
-            self.line_packet_taken(deferral_connection(&head));
-            return Ok(Some(head));
-        }
-        if *control_budget > 0 && !self.control_inputs.is_empty() {
-            // As at the head of that line.
-            if matches!(self.control_inputs.front(), Some(Input::DiscoverWills))
-                && self.lifecycle_goes()?
-            {
-                return Ok(self.lifecycle.take_planned());
-            }
-            *control_budget -= 1;
-            return Ok(self.control_inputs.pop_front());
-        }
-        if *closing_budget > 0 {
-            *closing_budget -= 1;
-            let closing = self.pop_closing_input();
-            if closing.is_some() {
-                return Ok(closing);
-            }
-        }
-        if *terminal_budget > 0 {
-            *terminal_budget -= 1;
-            if !self.terminal_inputs.is_empty() {
-                return Ok(self.pop_terminal_input());
-            }
-        }
-        // The lifecycle operations: the set `plan` admits now, if any, its
-        // first member taken here, the others ahead of everything until
-        // the set is stepped.
-        if !self.lifecycle.is_empty() && self.lifecycle_plan()? {
-            return Ok(self.lifecycle.take_planned());
-        }
-        if *expiry_turn && self.message_sweep.removed.is_some() {
-            *expiry_turn = false;
-            self.scalars_moved();
-            return Ok(self.message_sweep.take_removed());
-        }
-        // The deliveries a policy reload purged, apart from the sweep's.
-        if let Some(expired) = self.reload_expired_take() {
-            return Ok(Some(expired));
-        }
-        Ok(self.pop_ordinary_input())
     }
 
     /// Advances a SUBSCRIBE or UNSUBSCRIBE served as several requests of
@@ -8059,679 +7928,6 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-    fn drain_inputs(&mut self) -> Result<(), Failure> {
-        self.owner.live_freed(self.ready_peers.live.freed());
-        self.publishers_go();
-        self.step_inputs()?;
-        self.settle_admitted();
-        Ok(())
-    }
-
-    fn step_inputs(&mut self) -> Result<(), Failure> {
-        let most = self.limits.settings.max_queued_messages;
-        self.queue_dropped
-            .write_due(&mut self.owner, &self.events, most)?;
-        // Clock observations support actual work; an empty or blocked ready
-        // set must not manufacture owner transitions on every reactor poll.
-        // Work that appears later in the drain (a retry its own dispatch
-        // grants) reads it before the round that selects it.
-        let mut clock_read = false;
-        // A permit free while a session waits for one (returned outside a
-        // disposition, or a limit raised): the session is offered its work.
-        self.offer_first_reader();
-        self.look_at_wide_line();
-        // An input released from aside is taken back by the first round:
-        // work of this drain like the queued ones.
-        if !(self.inputs.is_empty()
-            && self.inputs_released_aside() == 0
-            && self.ack_inputs.is_empty()
-            && self.control_inputs.is_empty()
-            && self.closing_inputs.is_empty()
-            && self.terminal_inputs.is_empty()
-            && self.lifecycle.is_empty()
-            && self.message_sweep.removed.is_none()
-            && !self.reload_expired_ready()
-            && self.deferred_inputs.retries() == 0)
-        {
-            clock_read = true;
-            self.refresh_message_clock()?;
-        }
-        // Each control input queued when a round starts is selected at most
-        // once in it: one handed back for want of capacity waits for the
-        // next round, and the lanes behind it, which may hold the fact that
-        // releases it, have their turn.
-        let mut control_budget = self.control_inputs.len();
-        #[cfg(test)]
-        if !self.answer_permits.is_empty() {
-            // Every answer queued is tried again in this drain.
-            self.check_reply_permits("retry");
-        }
-        // The writer's mode is fixed for the run: read once per pass.
-        let direct_writer = self.writer.is_direct();
-        // So is the event level: without the record, a step only marks the
-        // cardinality, and the end of the pass clears the mark.
-        let cardinality_records = self.events.records("session_cardinality");
-        // Work per pass, not a capacity: each of these inputs can leave an
-        // effect in the core's box, which the dispatch after the step empties.
-        let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
-        let mut terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
-        // The message expiry, as a control input, has one turn per round.
-        let mut expiry_turn = self.message_sweep.removed.is_some();
-        // The lifecycle queue is offered once per round at least: a set it
-        // admits is stepped whole, beyond the budget (`planned_len`).
-        let mut step_budget = (self.inputs.len()
-            + self.ack_inputs.len()
-            + self.control_inputs.len()
-            + closing_budget
-            + terminal_budget
-            + usize::from(!self.lifecycle.is_empty())
-            + usize::from(self.message_sweep.removed.is_some())
-            + usize::from(self.reload_expired_ready())
-            + self.deferred_inputs.retries())
-        .min(self.limits.drain_steps);
-        #[cfg(test)]
-        let first_budget = step_budget;
-        let mut steps_taken = 0usize;
-        let mut dispatched = dispatch::Window::opened(&self.owner);
-        loop {
-            let progress_before_pass = self.progress;
-            if !self.inputs.aside().is_empty() {
-                let free = self.owner.outbox().free_slots();
-                let releases = &self.releases;
-                let back = self
-                    .inputs
-                    .release_aside(|park| park_released(releases, free, park));
-                // The inputs back from aside are this round's work too.
-                step_budget = step_budget
-                    .saturating_add(back)
-                    .min(self.limits.drain_steps);
-            }
-            // A set the lifecycle queue admitted is stepped whole, member
-            // by member, before any dispatch (ADR 0069): the budget does
-            // not cut it.
-            while steps_taken < step_budget || self.lifecycle.planned_len() != 0 {
-                steps_taken += 1;
-                // The input is popped once, straight into the slot the core
-                // steps in place: every check below borrows it there.
-                let mut from_retry = false;
-                let mut input_slot = if self.deferred_inputs.retries() == 0
-                    && self.control_inputs.is_empty()
-                    && self.closing_inputs.is_empty()
-                    && self.terminal_inputs.is_empty()
-                    && self.lifecycle.is_empty()
-                    && self.message_sweep.removed.is_none()
-                    && !self.reload_expired_ready()
-                {
-                    self.pop_ordinary_input()
-                } else {
-                    let selected = self.pop_selected_input(
-                        &mut from_retry,
-                        &mut control_budget,
-                        &mut closing_budget,
-                        &mut terminal_budget,
-                        &mut expiry_turn,
-                    )?;
-                    // A set admitted: its other members take steps of the
-                    // budget, which grows by them, never past the drain's
-                    // bound and the rest of one set.
-                    if self.lifecycle_extra_steps != 0 {
-                        step_budget = step_budget
-                            .saturating_add(std::mem::take(&mut self.lifecycle_extra_steps))
-                            .min(self.limits.drain_steps);
-                    }
-                    selected
-                };
-                #[cfg(test)]
-                if self.test_controls.holds_back(&mut input_slot) {
-                    continue;
-                }
-                let Some(input) = input_slot.as_mut() else {
-                    break;
-                };
-                // While a generation is closing, an input of it taken is
-                // disposed of, and the last closing fact of one retires
-                // its record once applied.
-                // Already collected TCP facts of a sealed generation precede
-                // its logical close: they are current until it retires. Its
-                // transport is already shut down, and no later bytes are
-                // admitted this way.
-                let (sealed, retires, intent_of) = if self.closing_generations.is_empty() {
-                    (false, None, None)
-                } else if let Some(taken) = self.closing_input_taken(input) {
-                    taken
-                } else {
-                    continue;
-                };
-                if !from_retry
-                    && let Some(connection) = deferral_connection(input)
-                    && self.deferred_inputs.holds_packets_of(connection)
-                    && self.waits_behind_deferred(connection, input)
-                {
-                    let input = input_slot.take().expect("taken above");
-                    self.push_deferred_back(input);
-                    continue;
-                }
-                // One classification of the input: the data plane in line,
-                // every other input out of line. Its admission first (an
-                // input of a closed connection is disposed of here), then
-                // the rooms its step needs, then what the loop reads of it.
-                let mut facts = StepFacts::default();
-                if !self.classify_input(&mut input_slot, sealed, &mut facts)? {
-                    // A member of a planned set disposed of before its step
-                    // (its connection closed, or its takeover blocked
-                    // again): it leaves the queue; the last of a set ends
-                    // the set, dispatched before anything else steps.
-                    if self.lifecycle.member_disposed() {
-                        dispatched = self.dispatch_in_drain()?;
-                    }
-                    continue;
-                }
-                #[cfg(any(test, feature = "model-trace"))]
-                let input = input_slot
-                    .as_mut()
-                    .expect("an input classified for its step");
-                #[cfg(test)]
-                let traced_input = self
-                    .test_controls
-                    .selection_trace
-                    .is_some()
-                    .then(|| format!("{input:?}"));
-                #[cfg(feature = "model-trace")]
-                let traced_result = trace_open_result(&self.owner, input);
-                #[cfg(feature = "model-trace")]
-                let takeover_input = self.takeover_input(input);
-                let mut applied = false;
-                // What the owner says of this step, read as soon as it is
-                // applied: the dispatch below can close a connection and
-                // drain the inputs again, and each nested step replaces
-                // these hints.
-                let mut absorbed = false;
-                let mut may_unblock_work = false;
-                let mut inline_ready: Option<SessionId> = None;
-                let mut inline_ready_extra: Vec<SessionId> = Vec::new();
-                let work_limit = if facts.unbounded_work {
-                    WorkUnits::new(u64::MAX)
-                } else {
-                    self.limits.turn_work
-                };
-                let inputs_before_dispatch = self.inputs.len();
-                let mut dispatched_inline = false;
-                let mut inline_accepted = 0usize;
-                let mut inline_changed: Option<AppliedSessionChange> = None;
-                let mut inline_error: Option<Failure> = None;
-                #[cfg(test)]
-                let forced = input_slot
-                    .as_ref()
-                    .and_then(|input| self.test_controls.refusal(input));
-                #[cfg(not(test))]
-                let forced: Option<(Resource, WakeCondition)> = None;
-                // A read of stored work is admitted
-                // before the core may emit it: the step takes the page
-                // permit first, or the core hands the notification back
-                // before any effect (`Owner::set_page_reads_admitted`).
-                let reader = facts.reader.filter(|_| forced.is_none());
-                let page_grant = reader.and_then(|session| {
-                    let grant = if self
-                        .read_line
-                        .may_read(session, || self.owner.connection_of(session))
-                    {
-                        self.take_page_permit()
-                    } else {
-                        None
-                    };
-                    self.owner.set_page_reads_admitted(grant.is_some());
-                    grant
-                });
-                // The live lifecycle before a step outside the data plane:
-                // its transitions write the kept bits of the lifecycle
-                // choice (`lifecycle_stepped`). A step of the data plane
-                // changes no lifecycle flight (checked in test builds).
-                // Watched only outside the data plane, and only while the
-                // queue or a live flight is not quiet, or for a step that
-                // may admit one without a plan: one test otherwise.
-                let live_before = if facts.other {
-                    self.owner.lifecycle_count()
-                } else {
-                    0
-                };
-                let lifecycle_watch = facts.other
-                    && (facts.may_raise_lifecycle || !self.lifecycle.quiet(live_before));
-                #[cfg(test)]
-                let live_checked = self.owner.lifecycle_count();
-                // Only a planned member, or a fenced end issued again at
-                // its deadline, may raise the live lifecycle (checked in
-                // test builds, for every step).
-                #[cfg(test)]
-                let may_raise = self.lifecycle.current_class().is_some()
-                    || matches!(input_slot.as_ref(), Some(Input::Deadline { .. }));
-                let step_outcome = if let Some((resource, wake)) = forced {
-                    mqttiumd_core::owner::StepResult::NeedCapacity {
-                        need: mqttiumd_contract::capacity::CapacityNeed {
-                            resource,
-                            amount: 1,
-                            wake,
-                        },
-                        work_used: WorkUnits::new(0),
-                    }
-                } else if !cfg!(feature = "test-hooks")
-                    && !self.effects_held()
-                    && !facts.zero_effect_step
-                    && (!facts.fast_batch_step || direct_writer)
-                    && self.owner.outbox_is_empty()
-                    && !self.sessions.bindings_moved()
-                    && !self.timers_dirty
-                    && facts.opening.is_none()
-                    && facts.lifecycle_result.is_none()
-                    && !facts.will_progress
-                    && !facts.may_change_bindings
-                    && self.owner.lifecycle_count() == 0
-                {
-                    dispatched_inline = true;
-                    // Each consumer drains its vector after the step that filled
-                    // it, also when it stops on an error, and a dispatch takes
-                    // its vectors before anything can drain the inputs again:
-                    // a step nested there finds them empty. Checked in every
-                    // build: a nested step that met another dispatch's closes
-                    // or notifications would apply them out of their order.
-                    if !self.handed.is_empty() {
-                        return Err(Failure::plain("inline_dispatch_reentered"));
-                    }
-                    // The sink is dropped where it is built, at the end of
-                    // this block: moved into a drop, its whole value would
-                    // be copied at every step.
-                    let (outcome, wake_control) = {
-                        let mut sink = sink_of!(self, &[]);
-                        let mut replay_sink = self.retained_output.sink(&mut sink);
-                        let (outcome, accepted) = self.owner.step_and_dispatch_in_place(
-                            &mut input_slot,
-                            TurnGrant { work_limit },
-                            &mut replay_sink,
-                        );
-                        inline_accepted = accepted;
-                        // A session change is rare: its large value is moved
-                        // out only when there is one.
-                        if sink.session_change.is_some() {
-                            inline_changed = sink.session_change.take();
-                        }
-                        inline_error = sink.error.take();
-                        (outcome, sink.wake_control)
-                    };
-                    if wake_control {
-                        self.writer.wake_control();
-                    }
-                    // The effects the step submitted inline took their
-                    // charges without passing through the box: the check
-                    // of the dispatch runs at their submission too. A step
-                    // refused submitted none, and its input is in no lane.
-                    #[cfg(test)]
-                    if matches!(outcome, mqttiumd_core::owner::StepResult::Applied { .. }) {
-                        self.check_reservations("inline dispatch");
-                    }
-                    outcome
-                } else {
-                    self.owner
-                        .step_in_place(&mut input_slot, TurnGrant { work_limit })
-                };
-                #[cfg(test)]
-                if let Some(input) = traced_input {
-                    self.trace_selection(input, format!("{step_outcome:?}"));
-                }
-                if lifecycle_watch {
-                    self.lifecycle_stepped(
-                        live_before,
-                        matches!(
-                            step_outcome,
-                            mqttiumd_core::owner::StepResult::Applied { .. }
-                        ),
-                    );
-                }
-                #[cfg(test)]
-                assert!(
-                    may_raise || self.owner.lifecycle_count() <= live_checked,
-                    "lifecycle_admitted_outside_the_plan: {} -> {} by a step that is no planned member",
-                    live_checked,
-                    self.owner.lifecycle_count()
-                );
-                #[cfg(test)]
-                if facts.other {
-                    self.check_lifecycle_held();
-                }
-                #[cfg(test)]
-                if !facts.other {
-                    assert_eq!(
-                        self.owner.lifecycle_count(),
-                        live_checked,
-                        "lifecycle_changed_by_a_data_plane_step"
-                    );
-                }
-                // Read at once: a nested step replaces the owner's hints.
-                let page_refused = reader.is_some() && self.owner.last_step_page_refused();
-                if let Some(session) = reader {
-                    if let Some(grant) = page_grant
-                        && let Some(read) = self.owner.last_page_read()
-                    {
-                        self.page_permits.insert(read, grant);
-                        self.read_line
-                            .begin(session, self.owner.connection_of(session), read);
-                        self.owner.set_page_reads_wait(false);
-                    }
-                    #[cfg(test)]
-                    self.check_page_permits("page planning");
-                }
-                match step_outcome {
-                    mqttiumd_core::owner::StepResult::Applied { .. } => {
-                        applied = true;
-                        if from_retry {
-                            self.progress_at.line = crate::mono::now();
-                            self.line_packet_went();
-                        }
-                        if facts.other {
-                            self.applied_other_first(&facts)?;
-                            // An answer, a deadline or a lifecycle step may
-                            // resolve a session's release: a close waiting
-                            // unsettled may now hold its condition.
-                            if self.lifecycle.has_unsettled() {
-                                self.lifecycle_settle_due = true;
-                            }
-                        }
-                        if let Some((connection, order)) = facts.packet {
-                            self.packet_admitted(connection, order);
-                        }
-                        if facts.stepped_release && self.owner.release_wake_owed() {
-                            self.release_requested();
-                        }
-                        #[cfg(feature = "model-trace")]
-                        crate::model_trace::emit(|| trace_owner_result(&self.owner, traced_result));
-                        #[cfg(feature = "model-trace")]
-                        self.trace_owner_takeover(takeover_input);
-                        absorbed = self.owner.last_step_absorbed();
-                        // An answer of the store (a lifecycle, business,
-                        // Will or receipt answer) may admit the lifecycle
-                        // member refused before it.
-                        if facts.reply_input
-                            || facts.answer_effect.is_some()
-                            || facts.is_receipt_collected
-                            || facts.lifecycle_answered
-                        {
-                            self.lifecycle.clear_latch();
-                        }
-                        // What parked inputs wait for (`lane::Releases`):
-                        // nothing an absorbed input returned.
-                        if !absorbed {
-                            self.releases.result("applied step")?;
-                            if facts.is_receipt_collected || facts.is_recovery {
-                                self.releases.receipt("receipt collection")?;
-                            }
-                            if facts.wakes_business || facts.returns_credit {
-                                self.releases.resource("credit returned")?;
-                            }
-                        }
-                        debug_assert!(
-                            !self.owner.outbox().has_live_reservations(),
-                            "a reservation outlived the step that took it"
-                        );
-                        may_unblock_work = self.owner.last_step_may_unblock_work();
-                        if may_unblock_work {
-                            inline_ready = self.owner.last_inline_ready_target();
-                            if inline_ready.is_some()
-                                && !self.owner.last_inline_ready_extra().is_empty()
-                            {
-                                inline_ready_extra = self.owner.last_inline_ready_extra().to_vec();
-                            }
-                        } else if let Some(refused) = self.owner.take_refused_publish() {
-                            self.journal_publish_refused(&refused)?;
-                        }
-                        self.progress = self.progress.wrapping_add(1);
-                        if facts.is_receipt_collected {
-                            self.receipt_pressure_blocked = false;
-                        }
-                        if self.capacity_waiters != 0
-                            && let Some(peer) =
-                                facts.business.and_then(|key| self.peers.get_mut(&key))
-                            && let Some(cold) = peer.cold.as_mut()
-                            && cold.capacity_wait.take().is_some()
-                        {
-                            self.capacity_waiters = self.capacity_waiters.saturating_sub(1);
-                            peer.gc_cold();
-                        }
-                        if facts.other {
-                            self.applied_other_then(&mut facts)?;
-                        }
-                        // An absorbed input (a stale, repeated or unretained
-                        // result) returned nothing anyone waits for.
-                        if (facts.wakes_business || facts.returns_credit) && !absorbed {
-                            // Read from the clock, not the pass's reading:
-                            // a process stopped since that reading would
-                            // charge the stop to the waiting connections.
-                            if self.capacity_waiters != 0 {
-                                self.progress_at.credit = crate::mono::now();
-                            }
-                            // What the deferred packets wait for may be there
-                            // now, whatever receipt pressure another input
-                            // left: a head waiting for a result slot is
-                            // released by this step, not by the collection.
-                            // They are tried again from the oldest, each ahead
-                            // of later bytes of its connection, until one still
-                            // cannot be served; that one stops the walk (`defer`),
-                            // so each such step grants one bounded walk, and
-                            // only a step that returned something grants one.
-                            // Control packets can still pass while a durable
-                            // routing mutation remains unresolved.
-                            self.retry_deferred();
-                        }
-                        // Applied in part: a page of Wills.
-                        if facts.other
-                            && let Some(page) = input_slot.take()
-                        {
-                            self.will_page_goes_on(page)?;
-                            // The rest of the page has its step in this pass:
-                            // its Wills reach the writer together.
-                            step_budget =
-                                step_budget.saturating_add(1).min(self.limits.drain_steps);
-                        }
-                    }
-                    mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
-                        let input = input_slot.take().expect("input retained on NeedCapacity");
-                        if !self.step_needs_capacity(
-                            input,
-                            need,
-                            work_limit,
-                            page_refused,
-                            &facts,
-                            from_retry,
-                        )? {
-                            continue;
-                        }
-                    }
-                    mqttiumd_core::owner::StepResult::Exhausted { .. } => {
-                        return Err(core_exhausted());
-                    }
-                    mqttiumd_core::owner::StepResult::Fatal(fault) => {
-                        return Err(self.core_fault(fault));
-                    }
-                }
-                // The close intent applied has entered the lifecycle order
-                // (or found nothing left to end): a successor may follow.
-                if let Some(generation) = intent_of
-                    && applied
-                    && let Some(closing) = self.closing_generations.get_mut(&generation)
-                {
-                    closing.intent_queued = false;
-                }
-                if let Some(generation) = retires
-                    && applied
-                {
-                    self.retire_closing(generation);
-                }
-                if applied {
-                    if let Some((connection, packet_id, reason, target)) = facts.observed_puback
-                        && self.owner.last_observed_puback_ignored()
-                    {
-                        self.journal_puback_ignored(
-                            connection,
-                            packet_id,
-                            reason,
-                            Some(target),
-                            "no_current_matching_occurrence",
-                        )?;
-                    }
-                    self.session_cardinality_dirty = true;
-                    if facts.may_change_bindings {
-                        self.sessions.bindings_may_move();
-                    }
-                    // A terminal result is consumed only after the exact input was
-                    // applied. The timers whose deadline ended are dropped at the
-                    // end of the pass, or before a dispatch that nears their bound.
-                    if facts.may_change_timers {
-                        self.timers_dirty = true;
-                    }
-                }
-                if applied && (facts.returns_credit || facts.wakes_business) {
-                    dispatched.unblock();
-                }
-                if dispatched_inline {
-                    let had_close_or_change =
-                        self.after_dispatch(inline_accepted, inline_changed, inline_error)?;
-                    if inline_accepted != 0 || had_close_or_change {
-                        self.session_cardinality_dirty = true;
-                        if cardinality_records {
-                            self.emit_session_cardinality()?;
-                        }
-                    }
-                    dispatched = dispatch::Window::closed(&self.owner, inline_accepted);
-                } else {
-                    // While members of a planned set remain, nothing is
-                    // dispatched: the set goes to the writer whole.
-                    // A set ended is dispatched at once, whatever its
-                    // members: no other input steps between them and the
-                    // dispatch.
-                    let set_ends = self.lifecycle.take_set_end();
-                    let must_dispatch = (!applied || self.lifecycle.planned_len() == 0)
-                        && (set_ends
-                            || !applied
-                            || !facts.fast_batch_step
-                            || self.owner.queued_qos0_ready()
-                            || self.single_step_hooks()
-                            || dispatched.is_full(&self.owner));
-                    if must_dispatch {
-                        dispatched = self.dispatch_in_drain()?;
-                    }
-                }
-                if applied && facts.other {
-                    self.other_input_settled(&facts, absorbed)?;
-                }
-                if applied && may_unblock_work {
-                    // The session the input names, then every session
-                    // the step reported: a step whose input names none,
-                    // or another, can free a window (an expired copy
-                    // removed, a claim refused).
-                    if let Some((session, initial)) = facts.ready_work {
-                        self.rearm_ready_work(session, initial);
-                    }
-                    if let Some(first) = inline_ready {
-                        if facts.ready_work.is_none_or(|(session, _)| session != first) {
-                            self.rearm_ready_work(first, false);
-                        }
-                        for target in inline_ready_extra {
-                            self.rearm_ready_work(target, false);
-                        }
-                    }
-                }
-                if applied && !self.read_line.is_empty() {
-                    if let Some(session) = reader {
-                        self.reader_stepped(session);
-                    }
-                    self.offer_first_reader();
-                }
-                if applied && self.inputs.len() > inputs_before_dispatch {
-                    step_budget = step_budget
-                        .saturating_add(self.inputs.len() - inputs_before_dispatch)
-                        .min(self.limits.drain_steps);
-                }
-            }
-            if self.timers_dirty {
-                self.drop_ended_timers();
-            }
-            self.dispatch()?;
-            self.look_for_room();
-            if !direct_writer || self.progress == progress_before_pass {
-                break;
-            }
-            self.writer_results()?;
-            let extra = self.inputs.len()
-                + self.ack_inputs.len()
-                + self.control_inputs.len()
-                + self.closing_inputs.len().min(self.limits.pass_facts)
-                + self.terminal_inputs.len().min(self.limits.pass_facts)
-                + self.lifecycle_untried()
-                + self.deferred_inputs.retries();
-            if extra == 0 || steps_taken >= self.limits.drain_steps {
-                break;
-            }
-            if !clock_read {
-                clock_read = true;
-                self.refresh_message_clock()?;
-            }
-            control_budget = self.control_inputs.len();
-            expiry_turn = self.message_sweep.removed.is_some();
-            closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
-            terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
-            step_budget = steps_taken
-                .saturating_add(extra)
-                .min(self.limits.drain_steps);
-            dispatched = dispatch::Window::opened(&self.owner);
-        }
-        // Once, not at each round: the connections are read between two
-        // loads of turns.
-        self.drain_pending_work();
-        #[cfg(test)]
-        DRAIN_BUDGET.with(|budget| budget.set((first_budget, step_budget)));
-        #[cfg(test)]
-        self.check_lifecycle_idle();
-        if self.inputs.total() == 0 {
-            self.inputs.clear();
-        }
-        if self.terminal_inputs.is_empty() {
-            self.terminal_inputs.clear();
-        }
-        self.schedule_maintenance();
-        self.tell_will_deferred()?;
-        self.emit_session_cardinality()?;
-        Ok(())
-    }
-    /// An input taken while a generation is closing, before its step
-    /// (cold): whether it is of a sealed generation, the generation whose
-    /// record retires once it is applied and the close intent it carries;
-    /// `None` when it is disposed of here. Already collected TCP facts of
-    /// a sealed generation precede its logical close: they are current
-    /// until it retires. Its transport is already shut down, and no later
-    /// bytes are admitted this way.
-    #[cold]
-    #[inline(never)]
-    fn closing_input_taken(
-        &mut self,
-        input: &Input,
-    ) -> Option<(
-        bool,
-        Option<ConnectionGeneration>,
-        Option<ConnectionGeneration>,
-    )> {
-        let sealed = match self.sealed_input_taken(input) {
-            Some(true) => return None,
-            Some(false) => true,
-            None => false,
-        };
-        let mut retires = None;
-        let mut intent_of = None;
-        if Self::closing_input(input) {
-            retires = self.terminal_closing_fact(input);
-            if !matches!(input, Input::ConnectionClosed { .. }) {
-                intent_of = closing_generation(input);
-            }
-        }
-        Some((sealed, retires, intent_of))
-    }
-
     /// A step the owner refused for want of capacity (cold): the input is
     /// handed back where what it waits for releases it. `Ok(false)` when
     /// nothing else of the step remains (a read of stored work that waits).
@@ -13870,6 +13066,11 @@ struct StepFacts {
     lifecycle_answered: bool,
     lifecycle_settled: bool,
     control_refusal: Option<&'static str>,
+    /// What the traces of the models keep of the input.
+    #[cfg(feature = "model-trace")]
+    traced_result: Option<(OperationId, &'static str)>,
+    #[cfg(feature = "model-trace")]
+    takeover_input: Option<TakeoverInput>,
 }
 
 struct Sink<'a, 'b> {
@@ -14258,6 +13459,7 @@ mod certificates;
 mod clock_anchor;
 mod connection_limit;
 mod dispatch;
+mod drain;
 mod given;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
