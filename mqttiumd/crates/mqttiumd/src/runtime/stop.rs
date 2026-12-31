@@ -303,6 +303,17 @@ impl<const N: usize> Fewest<N> {
     }
 }
 
+/// What a stop asks once nothing is left. The writer answers its control lane
+/// in order, so every lifecycle answer to a request queued before the barrier
+/// (a resolution still executing included) has reached the owner by then, which
+/// absorbed it or stopped on it.
+struct StopBarrier {
+    /// How many answers there are once this one is answered.
+    sent: u64,
+    /// It is not answered yet, and whether nothing was left since.
+    asked: Option<bool>,
+}
+
 impl Runtime<'_> {
     /// Orderly process shutdown closes the transports first, then commits
     /// the ends the next start could not find by itself and the commands
@@ -331,40 +342,14 @@ impl Runtime<'_> {
         self.owner.set_will_gated(true);
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
-        // Before the first close, which may drain the inputs: every
-        // CONNECT taken and unanswered, past its budget or not, is latched
-        // terminal: by a decoded packet of its prefix when one decides the
-        // close (record 0076: a DISCONNECT's expiry and Will decision kept),
-        // otherwise with the stop's own facts, closed `shutdown`. The stop
-        // offers nothing: no busy answer, no CONNACK from a drain nested in
-        // a close; the budget's cutoff belongs to serving turns. A
-        // committed open is reconciled as at any close (record 0071).
-        for &generation in &generations {
-            if self
-                .peers
-                .get(&generation)
-                .is_some_and(|peer| peer.connect_taken() && !peer.served())
-                && !self.peer_terminal(generation)
-            {
-                match self.decoded_prefix_decision(generation) {
-                    Some((_, decision)) => self.latch_prefix_decision(generation, decision)?,
-                    None => self
-                        .latch_close_facts(generation, "shutdown", None)
-                        .map(drop)?,
-                }
-            }
-        }
+        self.latch_connects_at_stop(&generations)?;
         for generation in generations {
             self.close_decided(generation, "shutdown")?;
         }
-        // Completion also needs the answer of a control-lane barrier sent
-        // while everything else was complete and that stayed so: the writer
-        // answers the lane in order, so every lifecycle answer to a request
-        // queued before it (a resolution still executing included) has then
-        // reached the owner, which absorbed it or stopped on it. Its target
-        // count of barrier answers, and whether it is still valid.
-        let mut barrier: Option<(u64, bool)> = None;
-        let mut barriers_sent = self.control_barriers_answered;
+        let mut barrier = StopBarrier {
+            sent: self.control_barriers_answered,
+            asked: None,
+        };
         let mut peers_reported = false;
         loop {
             self.writer_results()?;
@@ -387,40 +372,7 @@ impl Runtime<'_> {
                     .map_err(event_failure)?;
             }
             let complete = left.total() == 0;
-            let answered =
-                barrier.is_some_and(|(target, _)| self.control_barriers_answered >= target);
-            let mut barrier_holds = false;
-            if !complete {
-                match &mut barrier {
-                    Some(_) if answered => barrier = None,
-                    Some((_, valid)) => *valid = false,
-                    None => {}
-                }
-            } else {
-                match barrier {
-                    Some((_, true)) if answered => barrier_holds = true,
-                    Some(_) if answered => barrier = None,
-                    Some(_) => {}
-                    None if self.anchor_the_stop()? => {}
-                    None => match self.writer.try_send_control(ControlRequest::Barrier) {
-                        Ok(()) => {
-                            barriers_sent += 1;
-                            barrier = Some((barriers_sent, true));
-                            self.events
-                                .emit(
-                                    "shutdown_control_barrier",
-                                    json!({"details": {"barrier": barriers_sent}}),
-                                )
-                                .map_err(event_failure)?;
-                        }
-                        Err(TrySendError::Full(_)) => {}
-                        Err(TrySendError::Disconnected(_)) => {
-                            return Err(Failure::plain("writer_control_disconnected"));
-                        }
-                    },
-                }
-            }
-            if complete && barrier_holds {
+            if self.barrier_holds(&mut barrier, complete)? {
                 // Every answer to a request before the barrier was read and
                 // its input disposed of: every reply permit is back.
                 #[cfg(test)]
@@ -448,7 +400,7 @@ impl Runtime<'_> {
             if !wait.goes_on(fewest.steps(left.steps()), left.total()) {
                 // The store of this thread answers when it is asked.
                 if !self.writer.is_direct()
-                    && (barrier.is_some()
+                    && (barrier.asked.is_some()
                         || !self.inflight.is_empty()
                         || !self.lifecycle_inflight.is_empty()
                         || !self.stored_reads.in_flight.is_empty()
@@ -457,31 +409,100 @@ impl Runtime<'_> {
                 {
                     wait.store_is_silent();
                 }
-                let status = self.owner.session_status();
-                let mut fields = json!({
-                    "details": {
-                        "code": "pending_or_unknown",
-                        "phase": "Shutdown",
-                        "lifecycle_pending": status.lifecycle_pending,
-                        "retired_flights": status.retired_flights,
-                        "in_flight": self.inflight.len()+self.lifecycle_inflight.len(),
-                        "closing_inputs": self.closing_inputs.len() + self.lifecycle.closes_waiting(),
-                        "control_barrier_pending": barrier.is_some(),
-                        "peers": self.peers.len(),
-                    },
-                });
-                if let Some((pending, _)) = self.owner.lifecycle_dispatch() {
-                    fields["operation"] = operation(pending);
-                }
-                self.events
-                    .emit("shutdown_incomplete", fields)
-                    .map_err(event_failure)?;
+                self.tell_stop_incomplete(&barrier)?;
                 return Err(Failure::plain("shutdown_incomplete"));
             }
             // The single-owner mode drives partial writes, terminal
             // receipts and closes meanwhile.
             crate::net::pause(Duration::from_millis(1));
         }
+    }
+
+    /// Before the first close, which may drain the inputs: every CONNECT taken
+    /// and unanswered, past its budget or not, is latched terminal: by a decoded
+    /// packet of its prefix when one decides the close (record 0076: a
+    /// DISCONNECT's expiry and Will decision kept), otherwise with the stop's own
+    /// facts, closed `shutdown`. The stop offers nothing: no busy answer, no
+    /// CONNACK from a drain nested in a close; the budget's cutoff belongs to
+    /// serving turns. A committed open is reconciled as at any close (record
+    /// 0071).
+    fn latch_connects_at_stop(
+        &mut self,
+        generations: &[ConnectionGeneration],
+    ) -> Result<(), Failure> {
+        for &generation in generations {
+            if self
+                .peers
+                .get(&generation)
+                .is_some_and(|peer| peer.connect_taken() && !peer.served())
+                && !self.peer_terminal(generation)
+            {
+                match self.decoded_prefix_decision(generation) {
+                    Some((_, decision)) => self.latch_prefix_decision(generation, decision)?,
+                    None => self
+                        .latch_close_facts(generation, "shutdown", None)
+                        .map(drop)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `barrier` was answered with nothing left since it was sent. It is
+    /// sent once a pass is `complete`.
+    fn barrier_holds(
+        &mut self,
+        barrier: &mut StopBarrier,
+        complete: bool,
+    ) -> Result<bool, Failure> {
+        if let Some(clean) = barrier.asked {
+            let clean = clean && complete;
+            let answered = self.control_barriers_answered >= barrier.sent;
+            barrier.asked = (!answered).then_some(clean);
+            return Ok(answered && clean);
+        }
+        if !complete || self.anchor_the_stop()? {
+            return Ok(false);
+        }
+        match self.writer.try_send_control(ControlRequest::Barrier) {
+            Ok(()) => {
+                barrier.sent += 1;
+                barrier.asked = Some(true);
+                self.events
+                    .emit(
+                        "shutdown_control_barrier",
+                        json!({"details": {"barrier": barrier.sent}}),
+                    )
+                    .map_err(event_failure)?;
+            }
+            Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(Failure::plain("writer_control_disconnected"));
+            }
+        }
+        Ok(false)
+    }
+
+    fn tell_stop_incomplete(&self, barrier: &StopBarrier) -> Result<(), Failure> {
+        let status = self.owner.session_status();
+        let mut fields = json!({
+            "details": {
+                "code": "pending_or_unknown",
+                "phase": "Shutdown",
+                "lifecycle_pending": status.lifecycle_pending,
+                "retired_flights": status.retired_flights,
+                "in_flight": self.inflight.len()+self.lifecycle_inflight.len(),
+                "closing_inputs": self.closing_inputs.len() + self.lifecycle.closes_waiting(),
+                "control_barrier_pending": barrier.asked.is_some(),
+                "peers": self.peers.len(),
+            },
+        });
+        if let Some((pending, _)) = self.owner.lifecycle_dispatch() {
+            fields["operation"] = operation(pending);
+        }
+        self.events
+            .emit("shutdown_incomplete", fields)
+            .map_err(event_failure)
     }
 
     /// The clients' phase of a stop that waits `bound` for a step.

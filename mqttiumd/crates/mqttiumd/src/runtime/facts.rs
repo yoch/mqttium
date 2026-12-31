@@ -186,154 +186,22 @@ impl Runtime<'_> {
         slot: &mut Option<Input>,
         facts: &mut StepFacts,
     ) -> Result<bool, Failure> {
-        let Some(input) = slot.as_mut() else {
+        facts.other = true;
+        if !self.still_wanted(slot)? {
+            return Ok(false);
+        }
+        let Some(input) = slot.as_ref() else {
             return Ok(false);
         };
-        facts.other = true;
-        match input {
-            // The open of a connection gone or closing is dropped with its
-            // session request: nothing of it reached the owner, and a
-            // nested drain must not open a connection whose close is
-            // decided.
-            Input::OpenSession { connection, .. } => {
-                if self.connect_ended(*connection) {
-                    let conn = *connection;
-                    self.session_requests.remove_unsubmitted_of(conn);
-                    self.closes_may_settle();
-                    return Ok(false);
-                }
-            }
-            Input::OpenSessionWillAt {
-                connection,
-                client_id,
-                now,
-                ..
-            }
-            | Input::OpenSessionAt {
-                connection,
-                client_id,
-                now,
-                ..
-            } => {
-                if self.connect_ended(*connection) {
-                    let conn = *connection;
-                    self.session_requests.remove_unsubmitted_of(conn);
-                    self.closes_may_settle();
-                    return Ok(false);
-                }
-                // The takeover is checked again each time the open
-                // is taken, a retry after a refusal included: one
-                // that is blocked now waits as a pending CONNECT,
-                // its barrier sent again once nothing blocks it. One
-                // whose principal a reload under way touches, queued
-                // before it began, waits with the CONNECTs it holds. One that
-                // comes too late to take a Will back waits for it.
-                let now = self.owner.time().max(*now);
-                let too_late = (self.session_requests.of(*connection))
-                    .and_then(|request| request.takes_back_before)
-                    .is_some_and(|due| due <= now);
-                if too_late
-                    || self
-                        .takeover_blocked_by(client_id.as_slice(), *connection)
-                        .is_some()
-                    || self.reload_touches(*connection)
-                {
-                    let open = slot.take().expect("taken above");
-                    // It leaves the planned set first: closing its
-                    // incumbent may drain the inputs again. The set's end,
-                    // if it was its last, is kept for the step loop, which
-                    // dispatches it.
-                    let ended = self.lifecycle.member_disposed();
-                    self.lifecycle.set_ended_again(ended);
-                    self.open_blocked_again(open)?;
-                    return Ok(false);
-                }
-                // Its clock was read by the plan that admitted it
-                // (`lifecycle_plan`): the owner judges it as the choice did.
-            }
-            // The core knows a connection from its settings on. Those of a
-            // connection gone or closing are nothing, as its open is: applied
-            // after its close, they would leave a connection that nothing
-            // ends.
-            Input::ConnectionSettings { connection, .. } => {
-                if self.connect_ended(*connection) {
-                    return Ok(false);
-                }
-            }
-            Input::SessionEstablished { connection, .. } => {
-                *connection = connection.filter(|g| self.peers.contains_key(g));
-            }
-            _ => {}
-        }
-        // An answer of the store holding a reply permit, returned at
-        // the input's disposition.
-        let answer_effect = if self.answer_permits.is_empty() {
-            None
-        } else {
-            match &*input {
-                Input::StoreResult { effect, .. } | Input::ReceiptsCollected { effect, .. }
-                    if self.answer_permits.iter().any(|(id, _)| id == effect) =>
-                {
-                    Some(*effect)
-                }
-                _ => None,
-            }
-        };
-        facts.answer_effect = answer_effect;
-        // A deadline or a lifecycle answer may ask for a resolution:
-        // the core emits one only with room for its answer.
-        if answer_effect.is_some() || matches!(&*input, Input::Deadline { .. }) {
-            #[cfg(test)]
-            let unbounded = RESOLUTIONS_UNBOUNDED.with(std::cell::Cell::get);
-            #[cfg(not(test))]
-            let unbounded = false;
-            self.owner.set_resolution_room(if unbounded {
-                mqttiumd_core::owner::ResolutionRoom::UNBOUNDED
-            } else {
-                self.reply_pools.resolution_room()
-            });
-        }
-        // And so may it a lifecycle `Persist`, as may the
-        // other lifecycle inputs.
-        if answer_effect.is_some() || Self::may_persist_lifecycle(input) {
-            self.owner
-                .set_persist_room(self.persist_room(answer_effect));
-            // A deadline may issue a fenced end again, which joins the
-            // live lifecycle without a plan: not while the cohort is
-            // closed, an eligible operation of the class that does not
-            // lead it waiting (ADR 0069).
-            let closed = matches!(&*input, Input::Deadline { .. })
-                && !self.lifecycle.is_empty()
-                && self.lifecycle.cohort_closed(
-                    &self.owner,
-                    &self.lifecycle_external(),
-                    self.session_now().ok(),
-                    LIFECYCLE_LIMITS,
-                );
-            // The members of a planned set go in together: the choice was
-            // made with the barrier, before the first of them.
-            self.owner
-                .set_lifecycle_barrier(if Self::lifecycle_input(input) {
-                    LifecycleBarrier::Down
-                } else if closed {
-                    LifecycleBarrier::Raised
-                } else if self.route_packet_holds_lifecycle() {
-                    LifecycleBarrier::RouteChanges
-                } else {
-                    LifecycleBarrier::Down
-                });
-        }
-        // Any of these steps may emit a business `Persist`, a resolution
-        // or a Will read. The answer this step disposes of is out of its
-        // lane: its room is among the free.
-        self.set_owner_reply_room();
+        facts.answer_effect = self.answer_with_permit(input);
+        self.set_rooms(input, facts.answer_effect);
         // An answer of the business lane, whose room returns at its
         // disposition (an answer of the control lane in that lane
         // is counted there too).
-        facts.reply_input = matches!(&*input, Input::StoreResult { .. } | Input::WillPage { .. });
+        facts.reply_input = matches!(input, Input::StoreResult { .. } | Input::WillPage { .. });
         // A page of stored work, whose permit returns at its
         // disposition (K = 0), and whether it is empty for want of bytes.
-        (facts.page, facts.reader) = match &*input {
+        (facts.page, facts.reader) = match input {
             Input::WorkPage {
                 effect,
                 session,
@@ -348,7 +216,7 @@ impl Runtime<'_> {
             _ => (None, None),
         };
         let has_timers = !self.timers.is_empty();
-        match &*input {
+        match input {
             Input::StoreResult {
                 operation, reply, ..
             } => {
@@ -540,6 +408,146 @@ impl Runtime<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether the input in `slot` still goes to the core. One for a connection
+    /// that is gone or closing does not, and an open that has something to wait
+    /// for goes back.
+    fn still_wanted(&mut self, slot: &mut Option<Input>) -> Result<bool, Failure> {
+        let Some(input) = slot.as_mut() else {
+            return Ok(false);
+        };
+        match input {
+            // The open of a connection gone or closing is dropped with its
+            // session request: nothing of it reached the owner, and a
+            // nested drain must not open a connection whose close is
+            // decided.
+            Input::OpenSession { connection, .. }
+            | Input::OpenSessionAt { connection, .. }
+            | Input::OpenSessionWillAt { connection, .. }
+                if self.connect_ended(*connection) =>
+            {
+                self.session_requests.remove_unsubmitted_of(*connection);
+                self.closes_may_settle();
+                return Ok(false);
+            }
+            Input::OpenSessionWillAt {
+                connection,
+                client_id,
+                now,
+                ..
+            }
+            | Input::OpenSessionAt {
+                connection,
+                client_id,
+                now,
+                ..
+            } => {
+                // The takeover is checked again each time the open
+                // is taken, a retry after a refusal included: one
+                // that is blocked now waits as a pending CONNECT,
+                // its barrier sent again once nothing blocks it. One
+                // whose principal a reload under way touches, queued
+                // before it began, waits with the CONNECTs it holds. One that
+                // comes too late to take a Will back waits for it.
+                let now = self.owner.time().max(*now);
+                let too_late = (self.session_requests.of(*connection))
+                    .and_then(|request| request.takes_back_before)
+                    .is_some_and(|due| due <= now);
+                if too_late
+                    || self
+                        .takeover_blocked_by(client_id.as_slice(), *connection)
+                        .is_some()
+                    || self.reload_touches(*connection)
+                {
+                    let open = slot.take().expect("taken above");
+                    // It leaves the planned set first: closing its
+                    // incumbent may drain the inputs again. The set's end,
+                    // if it was its last, is kept for the step loop, which
+                    // dispatches it.
+                    let ended = self.lifecycle.member_disposed();
+                    self.lifecycle.set_ended_again(ended);
+                    self.open_blocked_again(open)?;
+                    return Ok(false);
+                }
+                // Its clock was read by the plan that admitted it
+                // (`lifecycle_plan`): the owner judges it as the choice did.
+            }
+            // The core knows a connection from its settings on. Those of a
+            // connection gone or closing are nothing, as its open is: applied
+            // after its close, they would leave a connection that nothing
+            // ends.
+            Input::ConnectionSettings { connection, .. } => {
+                return Ok(!self.connect_ended(*connection));
+            }
+            Input::SessionEstablished { connection, .. } => {
+                *connection = connection.filter(|g| self.peers.contains_key(g));
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// The effect of an answer of the store that holds a reply permit, returned
+    /// at the disposition of `input`.
+    fn answer_with_permit(&self, input: &Input) -> Option<EffectId> {
+        let (Input::StoreResult { effect, .. } | Input::ReceiptsCollected { effect, .. }) = input
+        else {
+            return None;
+        };
+        (self.answer_permits.iter().any(|(id, _)| id == effect)).then_some(*effect)
+    }
+
+    /// Tells the core what its step on `input` may emit: the rooms of the
+    /// resolutions, of the lifecycle `Persist`s and of the answers.
+    fn set_rooms(&mut self, input: &Input, answer_effect: Option<EffectId>) {
+        // A deadline or a lifecycle answer may ask for a resolution:
+        // the core emits one only with room for its answer.
+        if answer_effect.is_some() || matches!(input, Input::Deadline { .. }) {
+            #[cfg(test)]
+            let unbounded = RESOLUTIONS_UNBOUNDED.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let unbounded = false;
+            self.owner.set_resolution_room(if unbounded {
+                mqttiumd_core::owner::ResolutionRoom::UNBOUNDED
+            } else {
+                self.reply_pools.resolution_room()
+            });
+        }
+        // And so may it a lifecycle `Persist`, as may the
+        // other lifecycle inputs.
+        if answer_effect.is_some() || Self::may_persist_lifecycle(input) {
+            self.owner
+                .set_persist_room(self.persist_room(answer_effect));
+            // A deadline may issue a fenced end again, which joins the
+            // live lifecycle without a plan: not while the cohort is
+            // closed, an eligible operation of the class that does not
+            // lead it waiting (ADR 0069).
+            let closed = matches!(input, Input::Deadline { .. })
+                && !self.lifecycle.is_empty()
+                && self.lifecycle.cohort_closed(
+                    &self.owner,
+                    &self.lifecycle_external(),
+                    self.session_now().ok(),
+                    LIFECYCLE_LIMITS,
+                );
+            // The members of a planned set go in together: the choice was
+            // made with the barrier, before the first of them.
+            self.owner
+                .set_lifecycle_barrier(if Self::lifecycle_input(input) {
+                    LifecycleBarrier::Down
+                } else if closed {
+                    LifecycleBarrier::Raised
+                } else if self.route_packet_holds_lifecycle() {
+                    LifecycleBarrier::RouteChanges
+                } else {
+                    LifecycleBarrier::Down
+                });
+        }
+        // Any of these steps may emit a business `Persist`, a resolution
+        // or a Will read. The answer this step disposes of is out of its
+        // lane: its room is among the free.
+        self.set_owner_reply_room();
     }
 
     /// The code that stops the broker when the definitive refusal of the

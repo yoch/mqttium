@@ -1,6 +1,7 @@
 //! The inputs that lack a room, a receipt or another capacity: where each waits,
 //! and what has it tried again.
 use super::*;
+use mqttiumd_contract::capacity::CapacityNeed;
 
 /// The places left in the ordinary lane, `reservations` counted as taken.
 #[inline]
@@ -285,7 +286,7 @@ impl Runtime<'_> {
     /// producer's fact is an input applied here, or a dispatch), and none
     /// moves between the refused attempt and its parking: what is seen
     /// now is what the attempt saw.
-    pub(super) fn park(&self, need: mqttiumd_contract::capacity::CapacityNeed) -> Park {
+    pub(super) fn park(&self, need: CapacityNeed) -> Park {
         debug_assert!(
             !self.owner.outbox().has_live_reservations(),
             "a reservation outlived the step that took it"
@@ -368,7 +369,7 @@ impl Runtime<'_> {
     pub(super) fn step_needs_capacity(
         &mut self,
         input: Input,
-        need: mqttiumd_contract::capacity::CapacityNeed,
+        need: CapacityNeed,
         work_limit: WorkUnits,
         page_refused: bool,
         facts: &StepFacts,
@@ -427,173 +428,20 @@ impl Runtime<'_> {
     pub(super) fn requeue_needing_capacity(
         &mut self,
         input: Input,
-        need: mqttiumd_contract::capacity::CapacityNeed,
+        need: CapacityNeed,
         business: Option<ConnectionGeneration>,
         from_retry: bool,
     ) -> Result<(), Failure> {
-        // A packet of a sealed generation is discarded, never deferred: no
-        // peer and no timer would wake it (I1). A fresh publication
-        // suppresses a later PUBREL of its identifier. A refused
-        // acknowledgement goes back to its lane, still undisposed.
-        if !self.closing_generations.is_empty()
-            && let Some(generation) = input_connection(&input)
-            && let Some(closing) = self.closing_generations.get(&generation)
-        {
-            if let Input::Packet {
-                packet,
-                ingress_order,
-                ..
-            } = &input
-            {
-                if let InboundPacket::Publish {
-                    packet_id: Some(id),
-                    ..
-                } = packet
-                    && self.fresh_publication(closing.session, *id)
-                {
-                    self.closing_generations
-                        .get_mut(&generation)
-                        .expect("sealed")
-                        .suppress(*id, *ingress_order);
-                }
-                if from_retry {
-                    self.deferred_inputs.retry();
-                }
-                self.closes_may_settle();
-                return Ok(());
-            }
-            let closing = self
-                .closing_generations
-                .get_mut(&generation)
-                .expect("sealed");
-            // Taken and refused in one step: no settlement was read between.
-            debug_assert!(!closing.settled.get(), "settled with an input refused");
-            closing.undisposed_inputs += 1;
+        if self.refused_to_a_sealed_generation(&input, from_retry) {
+            return Ok(());
         }
         match input {
             // It needs no room and has all the work it asks for: it is wrong.
             Input::MessagesExpired { .. } => {
                 return Err(Failure::plain("message_expiry_refused"));
             }
-            packet @ Input::Packet { .. }
-                if matches!(
-                    need.resource,
-                    Resource::ResultSlots | Resource::ReceiptSlots
-                ) && need.wake == WakeCondition::ResultDelivered =>
-            {
-                if need.resource == Resource::ReceiptSlots {
-                    let was_blocked = self.receipt_pressure_blocked;
-                    self.receipt_pressure_blocked = true;
-                    self.maintenance_needed = true;
-                    if !was_blocked && !from_retry {
-                        let (span, holes) = self
-                            .owner
-                            .receipt_status()
-                            .map(|(_, s, h)| (s, h))
-                            .unwrap_or((0, 0));
-                        self.events
-                            .emit(
-                                "receipt_window_pressure",
-                                json!({
-                                    "details": {
-                                        "resource": "ReceiptSlots",
-                                        "code": "receipt_window_business_full",
-                                        "span": span,
-                                        "unconsumed_holes": holes,
-                                    },
-                                }),
-                            )
-                            .map_err(event_failure)?;
-                    }
-                }
-                self.defer(packet, need, from_retry)
-            }
-            // The effect box is emptied by the dispatch that
-            // follows this pass. The packet waits for it in
-            // order, behind nothing of its own connection.
-            //
-            // A deferred packet keeps its place in the lane, and
-            // the lane admits a business packet only above its
-            // control reserve: the packets that wait can never
-            // take the places of those that release what the
-            // box waits for. No count of them closes a
-            // connection (record 0046).
-            packet @ Input::Packet { .. }
-                if need.resource == Resource::EffectSlots
-                    && need.wake == WakeCondition::EffectAccepted =>
-            {
-                self.effects_awaited = true;
-                self.defer(packet, need, from_retry)
-            }
-            // A credit that an admission or an exchange in
-            // flight holds: the result of the store that ends
-            // it returns the credit and takes the deferred
-            // packets up again. The wait is bounded per
-            // connection (`CAPACITY_WAIT`). Only a business
-            // packet waits: nothing of its connection passes
-            // it, so no order changes.
-            packet @ Input::Packet { .. }
-                if matches!(
-                    need.wake,
-                    WakeCondition::ResourceReleased | WakeCondition::WidePlaceFree
-                ) && business.is_some() =>
-            {
-                if let Some(key) = business
-                    && let Some(peer) = self.peers.get_mut(&key)
-                {
-                    let cold = peer.cold_mut();
-                    if cold.capacity_wait.is_none() {
-                        cold.capacity_wait = Some(crate::mono::now());
-                        self.capacity_waiters += 1;
-                    }
-                    self.peer_deadlines
-                        .arm(key, peer, self.started, self.progress_at);
-                    self.pending_peers.insert(key);
-                }
-                // An exchange that its client has forgotten has the identifier
-                // of the packet: no PUBREL ends it. It ends at the next step,
-                // and the packet waits for that like for any other.
-                if need.resource == Resource::ExchangeSlots
-                    && let Some(end) = self.owner.replaced_by(&packet)
-                {
-                    self.inputs.push_front(end);
-                }
-                if need.wake == WakeCondition::WidePlaceFree
-                    && let Some(key) = business
-                {
-                    self.step_aside(key, Some(packet));
-                    if from_retry {
-                        self.wide_turn_ends(key);
-                    }
-                } else {
-                    self.defer(packet, need, from_retry)
-                }
-            }
-            packet @ Input::Packet { connection, .. }
-                if need.wake == WakeCondition::ReceiversReady =>
-            {
-                self.waits_for_receivers(connection, packet);
-                if from_retry {
-                    self.wide_turn_ends(connection);
-                }
-            }
-            Input::Packet { connection, .. } => {
-                // No transition applied and no effect was submitted for this packet.
-                // Close its transport rather than reorder its positive acknowledgements.
-                self.events
-                    .emit(
-                        "input_capacity_refused",
-                        json!({
-                            "connection": connection.get().to_string(),
-                            "details": {
-                                "accepted_command_rejected": false,
-                                "resource": format!("{:?}",need.resource),
-                                "wake": format!("{:?}",need.wake),
-                            },
-                        }),
-                    )
-                    .map_err(event_failure)?;
-                self.close(connection, "input_capacity")?;
+            packet @ Input::Packet { .. } => {
+                return self.packet_needs_capacity(packet, need, business, from_retry);
             }
             other if Self::terminal_input(&other) => {
                 if let Some(id) = Self::terminal_effect(&other) {
@@ -664,6 +512,186 @@ impl Runtime<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The part of an input handed back for a connection whose generation is
+    /// sealed. Whether nothing is left of it.
+    ///
+    /// A packet of a sealed generation is discarded, never deferred: no
+    /// peer and no timer would wake it (I1). A fresh publication
+    /// suppresses a later PUBREL of its identifier. A refused
+    /// acknowledgement goes back to its lane, still undisposed.
+    fn refused_to_a_sealed_generation(&mut self, input: &Input, from_retry: bool) -> bool {
+        if !self.closing_generations.is_empty()
+            && let Some(generation) = input_connection(input)
+            && let Some(closing) = self.closing_generations.get(&generation)
+        {
+            if let Input::Packet {
+                packet,
+                ingress_order,
+                ..
+            } = input
+            {
+                if let InboundPacket::Publish {
+                    packet_id: Some(id),
+                    ..
+                } = packet
+                    && self.fresh_publication(closing.session, *id)
+                {
+                    self.closing_generations
+                        .get_mut(&generation)
+                        .expect("sealed")
+                        .suppress(*id, *ingress_order);
+                }
+                if from_retry {
+                    self.deferred_inputs.retry();
+                }
+                self.closes_may_settle();
+                return true;
+            }
+            let closing = self
+                .closing_generations
+                .get_mut(&generation)
+                .expect("sealed");
+            // Taken and refused in one step: no settlement was read between.
+            debug_assert!(!closing.settled.get(), "settled with an input refused");
+            closing.undisposed_inputs += 1;
+        }
+        false
+    }
+
+    /// A packet handed back for want of capacity.
+    fn packet_needs_capacity(
+        &mut self,
+        packet: Input,
+        need: CapacityNeed,
+        business: Option<ConnectionGeneration>,
+        from_retry: bool,
+    ) -> Result<(), Failure> {
+        let Input::Packet { connection, .. } = packet else {
+            unreachable!("matched by the caller");
+        };
+        match (need.wake, need.resource, business) {
+            (WakeCondition::ResultDelivered, Resource::ReceiptSlots, _) => {
+                self.receipts_are_full(from_retry)?;
+                self.defer(packet, need, from_retry);
+            }
+            (WakeCondition::ResultDelivered, Resource::ResultSlots, _) => {
+                self.defer(packet, need, from_retry);
+            }
+            // The effect box is emptied by the dispatch that
+            // follows this pass. The packet waits for it in
+            // order, behind nothing of its own connection.
+            //
+            // A deferred packet keeps its place in the lane, and
+            // the lane admits a business packet only above its
+            // control reserve: the packets that wait can never
+            // take the places of those that release what the
+            // box waits for. No count of them closes a
+            // connection (record 0046).
+            (WakeCondition::EffectAccepted, Resource::EffectSlots, _) => {
+                self.effects_awaited = true;
+                self.defer(packet, need, from_retry);
+            }
+            // Only a business packet waits: nothing of its connection passes
+            // it, so no order changes.
+            (WakeCondition::ResourceReleased | WakeCondition::WidePlaceFree, _, Some(key)) => {
+                self.wait_for_credit(key, packet, need, from_retry);
+            }
+            (WakeCondition::ReceiversReady, _, _) => {
+                self.waits_for_receivers(connection, packet);
+                if from_retry {
+                    self.wide_turn_ends(connection);
+                }
+            }
+            _ => {
+                // No transition applied and no effect was submitted for this packet.
+                // Close its transport rather than reorder its positive acknowledgements.
+                self.events
+                    .emit(
+                        "input_capacity_refused",
+                        json!({
+                            "connection": connection.get().to_string(),
+                            "details": {
+                                "accepted_command_rejected": false,
+                                "resource": format!("{:?}",need.resource),
+                                "wake": format!("{:?}",need.wake),
+                            },
+                        }),
+                    )
+                    .map_err(event_failure)?;
+                self.close(connection, "input_capacity")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The window of the receipts has no place for a publication: they are
+    /// collected, and it is told once.
+    fn receipts_are_full(&mut self, from_retry: bool) -> Result<(), Failure> {
+        let was_blocked = self.receipt_pressure_blocked;
+        self.receipt_pressure_blocked = true;
+        self.maintenance_needed = true;
+        if !was_blocked && !from_retry {
+            let (span, holes) = self
+                .owner
+                .receipt_status()
+                .map(|(_, s, h)| (s, h))
+                .unwrap_or((0, 0));
+            self.events
+                .emit(
+                    "receipt_window_pressure",
+                    json!({
+                        "details": {
+                            "resource": "ReceiptSlots",
+                            "code": "receipt_window_business_full",
+                            "span": span,
+                            "unconsumed_holes": holes,
+                        },
+                    }),
+                )
+                .map_err(event_failure)?;
+        }
+        Ok(())
+    }
+
+    /// A packet of the connection `key` waits for a wide place, or for a credit
+    /// that an admission or an exchange in flight holds: the result of the
+    /// store that ends it returns the credit and takes the deferred packets up
+    /// again. The wait is bounded per connection (`CAPACITY_WAIT`).
+    fn wait_for_credit(
+        &mut self,
+        key: ConnectionGeneration,
+        packet: Input,
+        need: CapacityNeed,
+        from_retry: bool,
+    ) {
+        if let Some(peer) = self.peers.get_mut(&key) {
+            let cold = peer.cold_mut();
+            if cold.capacity_wait.is_none() {
+                cold.capacity_wait = Some(crate::mono::now());
+                self.capacity_waiters += 1;
+            }
+            self.peer_deadlines
+                .arm(key, peer, self.started, self.progress_at);
+            self.pending_peers.insert(key);
+        }
+        // An exchange that its client has forgotten has the identifier
+        // of the packet: no PUBREL ends it. It ends at the next step,
+        // and the packet waits for that like for any other.
+        if need.resource == Resource::ExchangeSlots
+            && let Some(end) = self.owner.replaced_by(&packet)
+        {
+            self.inputs.push_front(end);
+        }
+        if need.wake == WakeCondition::WidePlaceFree {
+            self.step_aside(key, Some(packet));
+            if from_retry {
+                self.wide_turn_ends(key);
+            }
+        } else {
+            self.defer(packet, need, from_retry);
+        }
     }
 
     /// Queues the receipt maintenance owed once it is due

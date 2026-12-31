@@ -95,82 +95,8 @@ impl Runtime<'_> {
                         detached: None,
                     },
                 );
-                let origin = self.origin();
                 if let Some(generation) = connection {
-                    // The incumbent of the session from this commit on.
-                    self.incumbents.insert(session, generation);
-                    // Sealed while its open was outstanding: its record
-                    // learns its session, and its close the intent fixed
-                    // at the seal.
-                    let sealed = self
-                        .closing_generations
-                        .get_mut(&generation)
-                        .map(|closing| {
-                            closing.session = Some(session);
-                            closing.opening = false;
-                            closing.close_intent
-                        });
-                    let close_intent = sealed.flatten().or_else(|| {
-                        self.session_requests
-                            .of(generation)
-                            .and_then(|pending| pending.close_intent)
-                    });
-                    self.session_requests.remove_of(generation);
-                    if let Some(peer) = self.peers.get_mut(&generation) {
-                        if peer.session.is_some_and(|original| original != session)
-                            || peer
-                                .opened_by(origin)
-                                .is_some_and(|original| original != changed_by)
-                        {
-                            return Err(Failure::plain("transport_session_rebound"));
-                        }
-                        peer.session = Some(session);
-                        peer.set_opened_by(changed_by, origin);
-                        peer.connected = true;
-                        // Before its CONNACK, which waits for this.
-                        if let Some(size) = self.owner.runs_exchanges(generation) {
-                            let version = peer.version.unwrap_or_default();
-                            peer.io.run_exchanges(version, size);
-                        }
-                        peer.io.open_input(peer.arrived.open());
-                        // The ordered CONNACK, not cache installation, releases
-                        // the bounded pre-CONNACK ingress gate.
-                        peer.pending = true;
-                        // The client's DISCONNECT, read while the session
-                        // opened, latched the facts of the close already.
-                        if let Some(intent) = close_intent {
-                            self.latch_close_facts(
-                                generation,
-                                "client_disconnect",
-                                Some((
-                                    intent.explicit.then_some(intent.expiry),
-                                    intent.will,
-                                    intent.observed_at,
-                                )),
-                            )?;
-                        }
-                    } else {
-                        if let Some(intent) = close_intent.or_else(|| {
-                            (expiry == SessionExpiry::OnDisconnect).then_some(CloseIntent {
-                                expiry,
-                                observed_at: 0,
-                                explicit: false,
-                                will: None,
-                            })
-                        }) && let Some(input) =
-                            Self::closure_input(session, generation, Some(changed_by), intent)
-                            && !self.left_to_the_next_start(&input, expiry)
-                        {
-                            if let Some(closing) = self.closing_generations.get_mut(&generation) {
-                                closing.intent_queued =
-                                    Self::intent_gates_successor(&input, expiry);
-                            }
-                            self.queue(input)?;
-                        }
-                        self.queue(Input::ConnectionClosed {
-                            connection: generation,
-                        })?;
-                    }
+                    self.connection_opened(generation, session, changed_by, expiry)?;
                 }
                 self.forget_expiry(session);
 
@@ -224,6 +150,103 @@ impl Runtime<'_> {
             .map_err(event_failure)?;
         self.session_cardinality_dirty = true;
         self.emit_session_cardinality()
+    }
+
+    /// The session of `generation` is open, `by` this operation: its connection
+    /// is served, or closed if it has gone meanwhile.
+    fn connection_opened(
+        &mut self,
+        generation: ConnectionGeneration,
+        session: SessionId,
+        by: OperationId,
+        expiry: SessionExpiry,
+    ) -> Result<(), Failure> {
+        // The incumbent of the session from this commit on.
+        self.incumbents.insert(session, generation);
+        // Sealed while its open was outstanding: its record
+        // learns its session, and its close the intent fixed
+        // at the seal.
+        let sealed = self
+            .closing_generations
+            .get_mut(&generation)
+            .map(|closing| {
+                closing.session = Some(session);
+                closing.opening = false;
+                closing.close_intent
+            });
+        let close_intent = sealed.flatten().or_else(|| {
+            self.session_requests
+                .of(generation)
+                .and_then(|pending| pending.close_intent)
+        });
+        self.session_requests.remove_of(generation);
+        let origin = self.origin();
+        let Some(peer) = self.peers.get_mut(&generation) else {
+            return self.opened_for_nobody(generation, session, by, expiry, close_intent);
+        };
+        if peer.session.is_some_and(|original| original != session)
+            || peer
+                .opened_by(origin)
+                .is_some_and(|original| original != by)
+        {
+            return Err(Failure::plain("transport_session_rebound"));
+        }
+        peer.session = Some(session);
+        peer.set_opened_by(by, origin);
+        peer.connected = true;
+        // Before its CONNACK, which waits for this.
+        if let Some(size) = self.owner.runs_exchanges(generation) {
+            let version = peer.version.unwrap_or_default();
+            peer.io.run_exchanges(version, size);
+        }
+        peer.io.open_input(peer.arrived.open());
+        // The ordered CONNACK, not cache installation, releases
+        // the bounded pre-CONNACK ingress gate.
+        peer.pending = true;
+        // The client's DISCONNECT, read while the session
+        // opened, latched the facts of the close already.
+        if let Some(intent) = close_intent {
+            self.latch_close_facts(
+                generation,
+                "client_disconnect",
+                Some((
+                    intent.explicit.then_some(intent.expiry),
+                    intent.will,
+                    intent.observed_at,
+                )),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The connection `generation` went before its session was open: the session
+    /// ends, or is kept, as its close asked.
+    fn opened_for_nobody(
+        &mut self,
+        generation: ConnectionGeneration,
+        session: SessionId,
+        by: OperationId,
+        expiry: SessionExpiry,
+        close_intent: Option<CloseIntent>,
+    ) -> Result<(), Failure> {
+        if let Some(intent) = close_intent.or_else(|| {
+            (expiry == SessionExpiry::OnDisconnect).then_some(CloseIntent {
+                expiry,
+                observed_at: 0,
+                explicit: false,
+                will: None,
+            })
+        }) && let Some(input) = Self::closure_input(session, generation, Some(by), intent)
+            && !self.left_to_the_next_start(&input, expiry)
+        {
+            if let Some(closing) = self.closing_generations.get_mut(&generation) {
+                closing.intent_queued = Self::intent_gates_successor(&input, expiry);
+            }
+            self.queue(input)?;
+        }
+        self.queue(Input::ConnectionClosed {
+            connection: generation,
+        })
     }
 
     pub(super) fn emit_session_cardinality(&mut self) -> Result<(), Failure> {

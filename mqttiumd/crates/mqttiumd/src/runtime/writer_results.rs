@@ -208,116 +208,94 @@ impl Runtime<'_> {
             self.scratch_responses = responses;
             return Err(Failure::plain("writer_disconnected"));
         }
-        let apply_res = (|| -> Result<(), Failure> {
-            for response in responses.drain(..) {
-                self.progress = self.progress.wrapping_add(1);
-                match response {
-                    Response::Store {
-                        effect,
-                        operation,
-                        reply,
-                        targets,
-                    } => {
-                        let removed = self.inflight.remove(&effect);
-                        self.writer_pending -= usize::from(removed.is_some());
-                        if removed != Some(operation) {
-                            return Err(Failure::plain("uncorrelated_store_result"));
-                        }
-                        #[cfg(feature = "test-hooks")]
-                        if matches!(
-                            reply,
-                            StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::DeliveryConsumed { .. }
-                            ))
-                        ) {
-                            self.held_for_hooks.last_consume_result =
-                                Some((effect, operation, reply));
-                        }
-                        #[cfg(feature = "test-hooks")]
-                        if matches!(
-                            reply,
-                            StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::DeliveryFinished { .. }
-                            ))
-                        ) {
-                            self.held_for_hooks.last_finish_result =
-                                Some((effect, operation, reply));
-                        }
-                        self.queue(Input::StoreResult {
-                            effect,
-                            operation,
-                            reply,
-                        })?;
-                        if matches!(
-                            reply,
-                            StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::PublicationAdmitted { .. }
-                                    | CommitFacts::RetainedQos0Stored { .. }
-                                    | CommitFacts::SubscriptionsChanged { .. }
-                            ))
-                        ) {
-                            for target in targets {
-                                self.notify_work(target)?;
-                            }
-                        }
-                    }
-                    Response::Work {
-                        effect,
-                        session,
-                        result,
-                    } => {
-                        #[cfg(feature = "test-hooks")]
-                        if result.is_ok()
-                            && self
-                                .hooks
-                                .directory
-                                .as_ref()
-                                .is_some_and(|d| d.join("hold-work-pages").exists())
-                        {
-                            if self.held_for_hooks.deferred_work.len() >= IN_FLIGHT {
-                                return Err(Failure::plain("held_work_budget"));
-                            }
-                            self.held_for_hooks.deferred_work.push_back(Response::Work {
-                                effect,
-                                session,
-                                result,
-                            });
-                            self.events
-                                .emit(
-                                    "work_page_held",
-                                    json!({
-                                        "details": {
-                                            "session": session.get().to_string(),
-                                            "effect": effect_text(effect),
-                                        },
-                                    }),
-                                )
-                                .map_err(event_failure)?;
-                            continue;
-                        }
-                        self.work_page(effect, session, result)?;
-                    }
-                    Response::Session { .. } => {
-                        // Product CONNECTs exclusively use the receipted owner path.
-                        return Err(Failure::plain("unexpected_admin_session_result"));
-                    }
-                    Response::PolicyReconcileDone {
-                        generation, result, ..
-                    } => {
-                        self.reconcile_page_done(generation, result)?;
-                    }
-                    Response::Recovery(_) | Response::QueuedCounts(_) | Response::Stopped => {
-                        return Err(Failure::plain("unexpected_writer_result"));
-                    }
-                }
-            }
-            Ok(())
-        })();
+        let applied = responses.drain(..).try_for_each(|response| {
+            self.progress = self.progress.wrapping_add(1);
+            self.apply_response(response)
+        });
         self.scratch_responses = responses;
         #[cfg(test)]
-        if apply_res.is_ok() {
+        if applied.is_ok() {
             self.check_page_permits("receipt");
         }
-        apply_res
+        applied
+    }
+
+    #[inline]
+    fn apply_response(&mut self, response: Response) -> Result<(), Failure> {
+        match response {
+            Response::Store {
+                effect,
+                operation,
+                reply,
+                targets,
+            } => self.store_answered(effect, operation, reply, targets),
+            Response::Work {
+                effect,
+                session,
+                result,
+            } => {
+                #[cfg(feature = "test-hooks")]
+                let Some(result) = self.holds_work_page(effect, session, result)? else {
+                    return Ok(());
+                };
+                self.work_page(effect, session, result)
+            }
+            Response::PolicyReconcileDone {
+                generation, result, ..
+            } => self.reconcile_page_done(generation, result),
+            // Product CONNECTs exclusively use the receipted owner path.
+            Response::Session { .. } => Err(Failure::plain("unexpected_admin_session_result")),
+            Response::Recovery(_) | Response::QueuedCounts(_) | Response::Stopped => {
+                Err(Failure::plain("unexpected_writer_result"))
+            }
+        }
+    }
+
+    /// The store has answered the command of `effect`: the core has the answer,
+    /// and the sessions that it has `targets` for have work.
+    #[inline]
+    fn store_answered(
+        &mut self,
+        effect: EffectId,
+        operation: OperationId,
+        reply: StoreReply,
+        targets: Vec<SessionId>,
+    ) -> Result<(), Failure> {
+        let removed = self.inflight.remove(&effect);
+        self.writer_pending -= usize::from(removed.is_some());
+        if removed != Some(operation) {
+            return Err(Failure::plain("uncorrelated_store_result"));
+        }
+        #[cfg(feature = "test-hooks")]
+        if let StoreReply::Outcome(StoreOutcome::Committed(commit)) = &reply {
+            let held = &mut self.held_for_hooks;
+            match commit {
+                CommitFacts::DeliveryConsumed { .. } => {
+                    held.last_consume_result = Some((effect, operation, reply));
+                }
+                CommitFacts::DeliveryFinished { .. } => {
+                    held.last_finish_result = Some((effect, operation, reply));
+                }
+                _ => {}
+            }
+        }
+        self.queue(Input::StoreResult {
+            effect,
+            operation,
+            reply,
+        })?;
+        if matches!(
+            reply,
+            StoreReply::Outcome(StoreOutcome::Committed(
+                CommitFacts::PublicationAdmitted { .. }
+                    | CommitFacts::RetainedQos0Stored { .. }
+                    | CommitFacts::SubscriptionsChanged { .. }
+            ))
+        ) {
+            for target in targets {
+                self.notify_work(target)?;
+            }
+        }
+        Ok(())
     }
 }

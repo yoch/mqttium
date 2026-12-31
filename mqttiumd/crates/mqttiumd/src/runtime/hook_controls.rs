@@ -1,6 +1,7 @@
 //! What the test hooks hold back or copy for a later replay, and the orders a test
 //! leaves in their directory.
 use super::*;
+use mqttiumd_store_api::WorkPage;
 
 #[derive(Default)]
 pub(super) struct HeldForHooks {
@@ -19,6 +20,115 @@ pub(super) struct HeldForHooks {
 }
 
 impl Runtime<'_> {
+    /// Whether a test holds the end of this write, to give it later.
+    pub(super) fn holds_written(
+        &mut self,
+        generation: ConnectionGeneration,
+        effect: EffectId,
+        connection: ConnectionKey,
+        bytes: usize,
+    ) -> Result<bool, Failure> {
+        if self
+            .frames
+            .get(&effect)
+            .is_some_and(|frame| frame.kind == FrameKind::Publish)
+            && self
+                .hooks
+                .directory
+                .as_ref()
+                .is_some_and(|dir| consume_control(&dir.join("hold-next-outgoing-written")))
+        {
+            if self.held_for_hooks.deferred_outgoing_written.is_some() {
+                return Err(Failure::plain("outgoing_written_hold_overlap"));
+            }
+            self.held_for_hooks.copied_outgoing_frame = Some((
+                effect,
+                connection,
+                FrameProgress::Written {
+                    confirmed: bytes as u64,
+                    total: bytes as u64,
+                },
+            ));
+            self.held_for_hooks.deferred_outgoing_written =
+                Some((effect, connection, bytes, crate::mono::now()));
+            self.events
+                .emit(
+                    "outgoing_written_held",
+                    json!({
+                        "connection": connection.generation.get().to_string(),
+                        "details": {
+                            "effect": effect_text(effect),
+                            "socket_write_complete": true,
+                            "bytes": bytes,
+                        },
+                    }),
+                )
+                .map_err(event_failure)?;
+            return Ok(true);
+        }
+        if !self.held_for_hooks.deferred_ack_used
+            && self.hooks.pause.iter().any(|p| p == "ack.receipt")
+            && let Some(pending) = self.frames.get(&effect)
+            && pending.kind == FrameKind::Puback
+        {
+            self.events.emit("barrier_hit", json!({
+                "point": "ack.receipt",
+                "connection": generation.get().to_string(),
+                "details": {
+                    "effect": effect_text(effect),
+                    "packet_id": pending.packet_id.unwrap_or(0),
+                    "publish_order": pending.receive_serial.map(|v|v.to_string()).unwrap_or_default(),
+                    "bytes": bytes,
+                    "socket_write_complete": true,
+                },
+            })).map_err(event_failure)?;
+            self.held_for_hooks.deferred_ack_used = true;
+            self.held_for_hooks.deferred_ack =
+                Some((effect, connection, bytes, crate::mono::now()));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Whether a test holds this page of stored work, to give it later: nothing
+    /// comes back.
+    pub(super) fn holds_work_page(
+        &mut self,
+        effect: EffectId,
+        session: SessionId,
+        result: Result<WorkPage, ReadError>,
+    ) -> Result<Option<Result<WorkPage, ReadError>>, Failure> {
+        if result.is_ok()
+            && self
+                .hooks
+                .directory
+                .as_ref()
+                .is_some_and(|d| d.join("hold-work-pages").exists())
+        {
+            if self.held_for_hooks.deferred_work.len() >= IN_FLIGHT {
+                return Err(Failure::plain("held_work_budget"));
+            }
+            self.held_for_hooks.deferred_work.push_back(Response::Work {
+                effect,
+                session,
+                result,
+            });
+            self.events
+                .emit(
+                    "work_page_held",
+                    json!({
+                        "details": {
+                            "session": session.get().to_string(),
+                            "effect": effect_text(effect),
+                        },
+                    }),
+                )
+                .map_err(event_failure)?;
+            return Ok(None);
+        }
+        Ok(Some(result))
+    }
+
     pub(super) fn controls(&mut self) -> Result<(), Failure> {
         if let Some(dir) = self.hooks.directory.clone() {
             if consume_control(&dir.join("replay-copied-puback-observation")) {

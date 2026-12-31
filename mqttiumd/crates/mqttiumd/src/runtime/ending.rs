@@ -927,7 +927,6 @@ impl Runtime<'_> {
             self.pending_peers.remove(&generation);
             let cold = peer.cold.as_deref().expect("a decided close");
             let facts = cold.closing().expect("a decided close");
-            let will_disconnect = facts.will;
             if cold.capacity_wait.is_some() {
                 self.capacity_waiters = self.capacity_waiters.saturating_sub(1);
             }
@@ -941,59 +940,12 @@ impl Runtime<'_> {
             // A member refused may go now.
             self.lifecycle.clear_latch();
             #[cfg(feature = "test-hooks")]
-            if let Some(session) = peer.session
-                && self
-                    .hooks
-                    .directory
-                    .as_ref()
-                    .is_some_and(|dir| consume_control(&dir.join("capture-next-session-close")))
-            {
-                let observation = SessionCloseObservation {
-                    generation,
-                    session,
-                    opened_by,
-                };
-                self.events
-                    .emit("session_close_copied", observation.fields())
-                    .map_err(event_failure)?;
-                self.held_for_hooks.copied_session_close = Some(observation);
-            }
-            #[cfg(feature = "mutants")]
-            let will_disconnect = if will_disconnect == Some(false)
-                && peer.will_managed
-                && crate::mutant::active(match peer.version {
-                    Some(codec::Version::V311) => {
-                        crate::mutant::Mutant::LegacyWillKeptAfterDisconnect
-                    }
-                    _ => crate::mutant::Mutant::WillKeptAfterNormalDisconnect,
-                }) {
-                None
-            } else {
-                will_disconnect
-            };
-            #[cfg(feature = "mutants")]
-            let will_disconnect = if will_disconnect.is_none()
-                && peer.will_managed
-                && peer.version == Some(codec::Version::V311)
-                && crate::mutant::active(crate::mutant::Mutant::LegacyWillNotPublishedOnClose)
-            {
-                Some(false)
-            } else {
-                will_disconnect
-            };
+            self.copy_close_for_hooks(generation, peer.session, opened_by)?;
             let intent = CloseIntent {
                 expiry: facts.expiry.unwrap_or(peer.connect_expiry),
                 observed_at: facts.observed_at,
                 explicit: facts.expiry.is_some(),
-                will: peer.will_managed.then_some(will_disconnect.unwrap_or({
-                    #[cfg(feature = "mutants")]
-                    let on_loss = !(peer.will_managed
-                        && will_disconnect.is_none()
-                        && crate::mutant::active(crate::mutant::Mutant::WillNotPublishedOnLoss));
-                    #[cfg(not(feature = "mutants"))]
-                    let on_loss = true;
-                    on_loss
-                })),
+                will: peer.will_managed.then(|| ends_with_will(&peer, facts.will)),
             };
             let mut opening = None;
             if let Some(pending) = self.session_requests.of_mut(generation) {
@@ -1022,29 +974,7 @@ impl Runtime<'_> {
                 self.queue(input)?;
             }
             self.session_requests.connection_left(generation);
-            // Accepted writes may have completed or failed before their local
-            // receipt was collected. Closure ends each exact attempt, never
-            // granting a volatile retry or abandoning its bounded owner row.
-            for id in self.waiting_frames(generation, peer.last_frame) {
-                let frame = self
-                    .frames
-                    .remove(&id)
-                    .ok_or_else(|| Failure::plain("frame_missing_on_close"))?;
-                self.retained_write_failed(id, &frame, code)?;
-                if frame.kind == FrameKind::Publish0 {
-                    self.queue(Input::Qos0EmitRefused {
-                        effect: id,
-                        connection: frame.connection,
-                        reason: Qos0DropReason::ConnectionClosed,
-                    })?;
-                } else {
-                    self.queue(Input::FrameResult {
-                        effect: id,
-                        connection: frame.connection,
-                        progress: FrameProgress::Failed,
-                    })?;
-                }
-            }
+            self.fail_frames(generation, peer.last_frame, code)?;
             let mut not_taken = peer.not_taken();
             // Nothing of the sealed generation stays deferred: its
             // deferred PUBRELs of known exchanges are consumed in the
@@ -1064,6 +994,65 @@ impl Runtime<'_> {
             self.queue(Input::ConnectionClosed {
                 connection: generation,
             })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn copy_close_for_hooks(
+        &mut self,
+        generation: ConnectionGeneration,
+        session: Option<SessionId>,
+        opened_by: Option<OperationId>,
+    ) -> Result<(), Failure> {
+        if let Some(session) = session
+            && self
+                .hooks
+                .directory
+                .as_ref()
+                .is_some_and(|dir| consume_control(&dir.join("capture-next-session-close")))
+        {
+            let observation = SessionCloseObservation {
+                generation,
+                session,
+                opened_by,
+            };
+            self.events
+                .emit("session_close_copied", observation.fields())
+                .map_err(event_failure)?;
+            self.held_for_hooks.copied_session_close = Some(observation);
+        }
+        Ok(())
+    }
+
+    /// Accepted writes may have completed or failed before their local receipt
+    /// was collected. Closure ends each exact attempt, never granting a volatile
+    /// retry or abandoning its bounded owner row.
+    fn fail_frames(
+        &mut self,
+        generation: ConnectionGeneration,
+        last: FrameLink,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        for id in self.waiting_frames(generation, last) {
+            let frame = self
+                .frames
+                .remove(&id)
+                .ok_or_else(|| Failure::plain("frame_missing_on_close"))?;
+            self.retained_write_failed(id, &frame, code)?;
+            if frame.kind == FrameKind::Publish0 {
+                self.queue(Input::Qos0EmitRefused {
+                    effect: id,
+                    connection: frame.connection,
+                    reason: Qos0DropReason::ConnectionClosed,
+                })?;
+            } else {
+                self.queue(Input::FrameResult {
+                    effect: id,
+                    connection: frame.connection,
+                    progress: FrameProgress::Failed,
+                })?;
+            }
         }
         Ok(())
     }
@@ -1174,4 +1163,29 @@ impl Runtime<'_> {
         self.finish_close(generation, code)?;
         Ok(())
     }
+}
+
+/// Whether a connection that has a Will ends with it: unless its client said
+/// that it does not, by its DISCONNECT (`said`).
+fn ends_with_will(peer: &Peer, said: Option<bool>) -> bool {
+    #[cfg(feature = "mutants")]
+    {
+        let legacy = peer.version == Some(codec::Version::V311);
+        let kept = if legacy {
+            crate::mutant::Mutant::LegacyWillKeptAfterDisconnect
+        } else {
+            crate::mutant::Mutant::WillKeptAfterNormalDisconnect
+        };
+        if said.is_none() || said == Some(false) && crate::mutant::active(kept) {
+            let not_published =
+                crate::mutant::active(crate::mutant::Mutant::WillNotPublishedOnLoss)
+                    || legacy
+                        && crate::mutant::active(
+                            crate::mutant::Mutant::LegacyWillNotPublishedOnClose,
+                        );
+            return !not_published;
+        }
+    }
+    let _ = peer;
+    said.unwrap_or(true)
 }

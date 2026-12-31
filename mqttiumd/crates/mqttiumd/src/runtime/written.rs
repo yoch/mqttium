@@ -61,156 +61,119 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
     ) -> Result<(Option<&'static str>, net::DrainStatus), Failure> {
-        let mut batch = std::mem::take(&mut self.scratch_written);
-        batch.clear();
-        let (tls, status) = match self.peers.get(&generation) {
-            Some(peer) => (
-                peer.io.is_tls(),
-                peer.io.drain_written(&mut batch, net::WRITTEN_SLOTS),
-            ),
-            None => {
-                self.scratch_written = batch;
-                return Ok((None, net::DrainStatus::Empty));
-            }
+        let Some(peer) = self.peers.get(&generation) else {
+            return Ok((None, net::DrainStatus::Empty));
         };
-        let mut tls_close = None;
-        let res = (|| -> Result<(), Failure> {
-            for written in batch.drain(..) {
-                self.progress = self.progress.wrapping_add(1);
-                match written {
-                    net::Written::NotStarted { correlation } => {
-                        if let Some((effect, connection)) = correlation
-                            && let Some(pending) = self.frames.remove(&effect)
-                        {
-                            if pending.connection != connection {
-                                return Err(Failure::plain("frame_connection_mismatch"));
-                            }
-                            self.not_started(effect, connection.generation)?;
-                            if pending.kind == FrameKind::Publish0 {
-                                self.queue(Input::Qos0EmitRefused {
-                                    effect,
-                                    connection,
-                                    reason: Qos0DropReason::MessageExpired,
-                                })?;
-                            } else {
-                                self.queue(Input::FrameResult {
-                                    effect,
-                                    connection,
-                                    progress: FrameProgress::Expired,
-                                })?;
-                            }
-                        }
-                    }
-                    net::Written::Complete { correlation, bytes } => {
-                        if let Some((effect, connection)) = correlation {
-                            #[cfg(feature = "test-hooks")]
-                            if self
-                                .frames
-                                .get(&effect)
-                                .is_some_and(|frame| frame.kind == FrameKind::Publish)
-                                && self.hooks.directory.as_ref().is_some_and(|dir| {
-                                    consume_control(&dir.join("hold-next-outgoing-written"))
-                                })
-                            {
-                                if self.held_for_hooks.deferred_outgoing_written.is_some() {
-                                    return Err(Failure::plain("outgoing_written_hold_overlap"));
-                                }
-                                self.held_for_hooks.copied_outgoing_frame = Some((
-                                    effect,
-                                    connection,
-                                    FrameProgress::Written {
-                                        confirmed: bytes as u64,
-                                        total: bytes as u64,
-                                    },
-                                ));
-                                self.held_for_hooks.deferred_outgoing_written =
-                                    Some((effect, connection, bytes, crate::mono::now()));
-                                self.events
-                                    .emit(
-                                        "outgoing_written_held",
-                                        json!({
-                                            "connection": connection.generation.get().to_string(),
-                                            "details": {
-                                                "effect": effect_text(effect),
-                                                "socket_write_complete": true,
-                                                "bytes": bytes,
-                                            },
-                                        }),
-                                    )
-                                    .map_err(event_failure)?;
-                                continue;
-                            }
-                            #[cfg(feature = "test-hooks")]
-                            if !self.held_for_hooks.deferred_ack_used
-                                && self.hooks.pause.iter().any(|p| p == "ack.receipt")
-                                && let Some(pending) = self.frames.get(&effect)
-                                && pending.kind == FrameKind::Puback
-                            {
-                                self.events.emit("barrier_hit", json!({
-                                    "point": "ack.receipt",
-                                    "connection": generation.get().to_string(),
-                                    "details": {
-                                        "effect": effect_text(effect),
-                                        "packet_id": pending.packet_id.unwrap_or(0),
-                                        "publish_order": pending.receive_serial.map(|v|v.to_string()).unwrap_or_default(),
-                                        "bytes": bytes,
-                                        "socket_write_complete": true,
-                                    },
-                                })).map_err(event_failure)?;
-                                self.held_for_hooks.deferred_ack_used = true;
-                                self.held_for_hooks.deferred_ack =
-                                    Some((effect, connection, bytes, crate::mono::now()));
-                                continue;
-                            }
-                            self.written_complete(effect, connection, bytes)?;
-                            #[cfg(feature = "model-trace")]
-                            self.trace_collect(effect, connection, "Complete");
-                        } else if let Some(peer) = self.peers.get_mut(&generation) {
-                            peer.arrived.has_left(bytes);
-                        }
-                    }
-                    net::Written::Failed { correlation, code } => {
-                        if let Some((effect, connection)) = correlation {
-                            if let Some(frame) = self.frames.remove(&effect) {
-                                self.retained_write_failed(effect, &frame, code)?;
-                            }
-                            self.queue(Input::FrameResult {
-                                effect,
-                                connection,
-                                progress: FrameProgress::Failed,
-                            })?;
-                            #[cfg(feature = "model-trace")]
-                            self.trace_collect(effect, connection, "Failed");
-                        }
-                        self.no_longer_reads(generation);
-                        tls_close.get_or_insert(code);
-                    }
-                    net::Written::Live(live) => {
-                        if let net::FrameEnd::Failed { code } = live.end {
-                            tls_close.get_or_insert(code);
-                        }
-                        self.live_ended(*live)?;
-                    }
-                }
-            }
-            if status == net::DrainStatus::Disconnected {
-                self.no_longer_reads(generation);
-                if tls {
-                    let reason = self
-                        .peers
-                        .get(&generation)
-                        .and_then(|peer| peer.io.terminal_reason());
-                    tls_close.get_or_insert(reason.unwrap_or("writer_closed"));
-                } else {
-                    tls_close.get_or_insert("writer_closed");
-                }
+        let mut batch = std::mem::take(&mut self.scratch_written);
+        let status = peer.io.drain_written(&mut batch, net::WRITTEN_SLOTS);
+        let mut close = None;
+        let applied = batch.drain(..).try_for_each(|written| {
+            self.progress = self.progress.wrapping_add(1);
+            if let Some(code) = self.apply_written(generation, written)? {
+                close.get_or_insert(code);
             }
             Ok(())
-        })();
-        batch.clear();
+        });
         self.scratch_written = batch;
-        res?;
-        Ok((tls_close, status))
+        applied?;
+        if status == net::DrainStatus::Disconnected {
+            self.no_longer_reads(generation);
+            let reason = (self.peers.get(&generation))
+                .filter(|peer| peer.io.is_tls())
+                .and_then(|peer| peer.io.terminal_reason());
+            close.get_or_insert(reason.unwrap_or("writer_closed"));
+        }
+        Ok((close, status))
+    }
+
+    /// What became of one frame of the connection. The code of a failure ends
+    /// the connection.
+    #[inline]
+    fn apply_written(
+        &mut self,
+        generation: ConnectionGeneration,
+        written: net::Written,
+    ) -> Result<Option<&'static str>, Failure> {
+        match written {
+            net::Written::NotStarted { correlation } => {
+                if let Some((effect, connection)) = correlation {
+                    self.expired_before_its_write(effect, connection)?;
+                }
+            }
+            net::Written::Complete {
+                correlation: Some((effect, connection)),
+                bytes,
+            } => {
+                #[cfg(feature = "test-hooks")]
+                if self.holds_written(generation, effect, connection, bytes)? {
+                    return Ok(None);
+                }
+                self.written_complete(effect, connection, bytes)?;
+                #[cfg(feature = "model-trace")]
+                self.trace_collect(effect, connection, "Complete");
+            }
+            net::Written::Complete {
+                correlation: None,
+                bytes,
+            } => {
+                if let Some(peer) = self.peers.get_mut(&generation) {
+                    peer.arrived.has_left(bytes);
+                }
+            }
+            net::Written::Failed { correlation, code } => {
+                if let Some((effect, connection)) = correlation {
+                    if let Some(frame) = self.frames.remove(&effect) {
+                        self.retained_write_failed(effect, &frame, code)?;
+                    }
+                    self.queue(Input::FrameResult {
+                        effect,
+                        connection,
+                        progress: FrameProgress::Failed,
+                    })?;
+                    #[cfg(feature = "model-trace")]
+                    self.trace_collect(effect, connection, "Failed");
+                }
+                self.no_longer_reads(generation);
+                return Ok(Some(code));
+            }
+            net::Written::Live(live) => {
+                let failed = match live.end {
+                    net::FrameEnd::Failed { code } => Some(code),
+                    _ => None,
+                };
+                self.live_ended(*live)?;
+                return Ok(failed);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The message of a frame expired before the first byte of it left.
+    fn expired_before_its_write(
+        &mut self,
+        effect: EffectId,
+        connection: ConnectionKey,
+    ) -> Result<(), Failure> {
+        let Some(pending) = self.frames.remove(&effect) else {
+            return Ok(());
+        };
+        if pending.connection != connection {
+            return Err(Failure::plain("frame_connection_mismatch"));
+        }
+        self.not_started(effect, connection.generation)?;
+        self.queue(if pending.kind == FrameKind::Publish0 {
+            Input::Qos0EmitRefused {
+                effect,
+                connection,
+                reason: Qos0DropReason::MessageExpired,
+            }
+        } else {
+            Input::FrameResult {
+                effect,
+                connection,
+                progress: FrameProgress::Expired,
+            }
+        })
     }
 
     /// The core waited for the output of the connection to get so far.
