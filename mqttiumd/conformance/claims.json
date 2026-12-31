@@ -21,10 +21,10 @@
       },
       "excludes": "Excludes returning Response Information in a successful CONNACK when the client explicitly requested zero.",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "59a348183c51309e2b5c5e34cec02237b7c4ffd931a32e52abdc565b5050f94c",
-        "mutant": "63116a61145a1c289e2e631d8aecf5fe4f754e1c323fb140e544d306a2154d31"
+        "mutant": "2373ef52afccb6bfa7774e441a88d2c103c0d80ebe1ecb81376037d63672b12d"
       }
     },
     {
@@ -215,10 +215,10 @@
       },
       "excludes": "Excludes a CONNACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (38 and 57).",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "fb448f5288b912b78db2cd40b9ed78b7254c0e36bfb7f206cd295daaeca859e0",
-        "mutant": "c3a002ddb7f41524407d74c04c855120abaa0b9799241386e10a55645c556d3a"
+        "mutant": "2b270ab0027a493324b16731860cc0dbd02a1510654b852bc3691e28af4120a9"
       }
     },
     {
@@ -243,10 +243,10 @@
       },
       "excludes": "Excludes a CONNACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (36 and 55).",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "18822c46ade3bb30d087ce469c6ac1b7b1e8d0fcc7d58a458be3d047bd056f97",
-        "mutant": "41d1645d2b58fc6672ad14d9b5aa33259bc0cc6aba308cff6ca15268759668d2"
+        "mutant": "2b962ac46712c2ad275fc7e72e7927539725b44f94f135774f3122eee9a1cc00"
       }
     },
     {
@@ -270,10 +270,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "ffb72c338208d87440454d920eef1bb001a435dfc112ba60ca3f063357aea460",
-        "mutant": "1b24d4baeb901de91e049002c35231639dd659287766a71e4ec949e258a55aac"
+        "mutant": "3bc16ddc13800f01d5c4556ec1c15f0a8a8a336bebf265e553061abf6f041198"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -298,10 +298,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "52534aeef01f43ba8feee2e34ad34b1dd5b50b6e5103dafe4478ae525918c75d",
-        "mutant": "d0cededc301bf141fb2a47de080fecf5693142fd37f06cba826a38c935671a42"
+        "mutant": "5e5e62724740efff6e0861d82a2cdda8d9a466ad108cbcacd6fb9a932d9369da"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -326,10 +326,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "5a004ad71be0d6518fbdad4a1693e25dc5d9267b6328e25156fb867a9401e81a",
-        "mutant": "5fadbf6ab8cbf5fa2ba4c53c6f776c83c0d1caeba969704f0130565dd94d3ea8"
+        "mutant": "4fe30d47214677d89afcbfa64c34f910ed8cfadca532e01cfa59cd62a625f738"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -354,10 +354,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "b4303ccb3051313d0fff67499934660a19dbcd223f274e1bc27868946275c13f",
-        "mutant": "7236e12b8a5ebfe6ef5feadf00e1ede6df03afa4bbbf92b183dc2adc0daf9f0e"
+        "mutant": "94f2725908702b473036c222ae55fb6676a60b58a27b31d3eb23c45649fae618"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -383,10 +383,10 @@
       },
       "excludes": "Excludes a SUBACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (39 and 57).",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "6eab167c8df4d7d6ce62ea60f8b4a84f88b3126ef8f6fd40e70351b19a8fda8e",
-        "mutant": "3be8ab44a1a8f07a4cb1402b4f5d7391ed1ad8886ceca904f110a403ae4a3c12"
+        "mutant": "4ebcf5c3d7cac3064c2c1f4a4e788e7d83a382d754809c205114ad68cb5c480e"
       }
     },
     {
@@ -411,10 +411,10 @@
       },
       "excludes": "Excludes a SUBACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37 and 55).",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "87f6fed0bd5ae98b81131746ebc5b1395e23f964074d3276203f4a285fedb296",
-        "mutant": "e3fdbb972286a342703d4aff76518ab0733afcb207c9acdf6369b7a0d38bacc6"
+        "mutant": "614d88a1e33fce3da117a53886f21561db8e1beccaaac40af877e8b8f57c4050"
       }
     },
     {
@@ -439,10 +439,10 @@
       },
       "excludes": "Excludes a DISCONNECT that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37).",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "c812c2b51782db6731230f29e5b5192360006c8a692a652f3f390d0dfbfda537",
-        "mutant": "a248445bc4c07087ebfb9453acc717e607ff1e71cd0087b899c781b3849ca3aa"
+        "mutant": "fbcbd00da5017d1f418656c46c3ea8f42a17edc476ce21160634e2a5ad6900a8"
       }
     },
     {
@@ -467,10 +467,10 @@
       },
       "excludes": "Excludes a DISCONNECT that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (35).",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "e0c201edf7ce5c9b42ba95c85481f02d7420e561fa175d7d3c3d696dce1c4523",
-        "mutant": "243ef835759a6a208a27d399b666867dde899da2ae27d412aacafc5135217220"
+        "mutant": "693514a0c1b9e63203823c572583124ac75d1d53dad601ed8411425ae5318b1b"
       }
     },
     {
@@ -498,10 +498,10 @@
       },
       "excludes": "Excludes sending a 24-byte CONNACK to a client advertising 23 bytes or a 25-byte SUBACK to an established client advertising 24 bytes.",
       "reviewed": {
-        "by": "independent review, wave5",
-        "at": "69af8828",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "11027240fe39a2195e819d00716e18ceaa250eb66765d8e4454f5e69c043c5f8",
-        "mutant": "38a6ed336b9d998d4b56ab18e14d6ed8f2d06a8899f1e0b021efc59c46b26ab2"
+        "mutant": "244aa47dc907db2b092e3ab50adae18ec144f041f6f3904acd81e4e0fa2b8fda"
       }
     },
     {
@@ -526,10 +526,10 @@
       },
       "excludes": "Excludes sending a PUBLISH one byte over a cap of 128 or 300 bytes, or one of three times the cap, with an exact-fit delivery before them and a fitting QoS 1 delivery afterward, to a session that ends with its connection and to one that is kept.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "9c375748a84eb58ab92a9839d70b08a1fc20bf01230db86807762d551cc8a3de",
-        "mutant": "6733f16ba069b5186e6c361b6b3479e6015df1af3b47e74ab138b2271a5b410a"
+        "mutant": "f9aa28ac5006229e7b4f6f36e9610c3626153cbef646ad92bac661520af16332"
       }
     },
     {
@@ -3440,10 +3440,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "fe8bfa68d134c222f39cabb18b105726399a9bd271c3fa0713a737d831a2c66e",
-        "mutant": "c82d1fe7d772874b233f09c828608a33d273c583b91336b2ab5ff488d8886e89"
+        "mutant": "345ca708d4f798102a191c0b16a67b4e1139c85d7ac219c388a56e43684aef7d"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3704,10 +3704,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "0a4453739d87ef6154337480bccf6e17963a89e4605b2fa84eb118787196cacc",
-        "mutant": "67a9d6163a0ac324eddc4cf897c4adc5fe088d8697b9d1282a6320e20d7a54be"
+        "mutant": "16272a429aa5bfa7dcf5520d1c58b15cce58f5f827fd70b8c47449571e47046d"
       }
     },
     {
@@ -4585,10 +4585,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "5984c504bf5af2afb46a4f0427a99bdf9fe797382a9726fb5a97e50452ea5de7",
-        "mutant": "00416f6273c4f4c8455c035d04345c5defd0b28bb2ba4eb07fbc3bd260c28885"
+        "mutant": "bdaa8d7e22cd5c239508d918f45c056dbee37e43bc5e3cdc598881d7671c9c54"
       },
       "excludes": "Excludes a Reason String that takes PUBREL over the negotiated cap, including a 39-byte PUBREL at cap 38, while permitting it at 39."
     },
@@ -4613,10 +4613,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "caa428462626d3c6cf48085f72bf37cfd1c1c37b849e5f2db2381981bc8307d5",
-        "mutant": "f6ebab49d631ac66d0989edfbe7d44d4aaabca67213784e062a96136607f675e"
+        "mutant": "aa2180d7481e58c9e21943bba9574a8b93e805bad1d6e1befef20ae786affc1e"
       },
       "excludes": "Excludes a User Property that takes PUBREL over the negotiated cap, including a 37-byte PUBREL at cap 36, while permitting it at 37."
     },
@@ -4641,10 +4641,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "51e3573b4af5543e3ed85a04bdfb67ea699cbb70544c123d8f7e8d7cd9e4796b",
-        "mutant": "e488711df34f9d1360d7f0bc6408af2056f2250af9bf0f7b25378fa3adc10df4"
+        "mutant": "c3a270a06855ae503753a706cf4b754dc01f7446991ecb5d15b4a7c6534ec799"
       },
       "excludes": "Excludes an oversized Reason String on either successful or 0x92 PUBCOMP, including the 38/39-byte boundary."
     },
@@ -4669,10 +4669,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "1a6bb4e61d8bf23bceade23d0ddcb87d50e51d842750282e0b07a4e3718ec40e",
-        "mutant": "7d66e0f4fe8795ad075dce93cb0257dc15d751b3d0e0470f9112e1c8b5519f59"
+        "mutant": "2cbba60e05eb3fdb5fabac13c20276f9ff6e466c31a2e4974a2968e4f1881c36"
       },
       "excludes": "Excludes an oversized User Property on either successful or 0x92 PUBCOMP, including the 36/37-byte boundary."
     },
@@ -4697,10 +4697,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "f7ada25134f2d682b5766244cc2118f28a1157be322532c21fcf353b11f235d2",
-        "mutant": "73489585b1d0bbe071896211ef720af530944e4f9202e4abf0cf13a5e14917c6"
+        "mutant": "4938548921cada3046dd1fe5976f3cba583884efdb12a6d67235d1938dc10828"
       },
       "excludes": "Excludes a Reason String that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 38/39-byte boundary check."
     },
@@ -4725,10 +4725,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "c9e1c9101f049835b1af7e448cf458800b628564d0745e7a3c23eda9deedd06c",
-        "mutant": "92d8a5ec0b96e2deec104c3d3c6a47c83d784e1b0f8bb9ea9d010413d8bd5bba"
+        "mutant": "a56645000341e179577662370bd06d7ecca3c0152d84724c729e8ca97997a45d"
       },
       "excludes": "Excludes a User Property that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 36/37-byte boundary check."
     },
@@ -6449,10 +6449,10 @@
       },
       "excludes": "Excludes sending DISCONNECT for the pipelined malformed SUBSCRIBE before a successful CONNACK, the exact packet order observed in the mutant receipt.",
       "reviewed": {
-        "by": "independent review, a visit reads its connection with one loop",
-        "at": "1f0fe643aa11970c3385c95a9b4e041c9016681a",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "79cbeddaead2c2d593c5e8405a8b214c4c7495b620211c90f9c18ddd0b1d76ea",
-        "mutant": "070bec8ba9335f812f1f31349c953130403d3399f23052d0e98b0ed1601e9e39"
+        "mutant": "7a4ebf000b4e12dcc0f54f60df9f4be7d005c5af7c4de652b1c30f150b7271ba"
       }
     },
     {
@@ -6477,10 +6477,10 @@
       },
       "excludes": "Excludes sending DISCONNECT before a successful CONNACK when the initial CONNECT has a reserved flag set or carries a Will that is not the text it says.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "868a7f551d5b994051f1be8918a8e86dd68fe7530b6050348951d2418d4c653d",
-        "mutant": "be741d151738e8832c5fc7438b6333d6d14314ca8e43b2b64bd7b91f4c9d91de"
+        "mutant": "1b444f240495b7c4ab959eda35ea43941d3a8b5d988a4e9a713cc7faf319bb2d"
       }
     },
     {
@@ -6673,10 +6673,10 @@
       },
       "excludes": "Excludes losing, changing, or reordering payload bytes when an MQTT 3.1.1 PUBLISH body arrives across three TCP writes.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "6d039ddcee4ad2c5e8e442f0ef784d603f73cec2db1afdaf192d7c7eba40f0b9",
-        "mutant": "8389d36d3827c2e78209fc90e8f7ea0da86d05ce88115db24bfb2ecde6eaa727"
+        "mutant": "8422610aca26cf7f20248ee56a17134b4646e651b23cf4d64c1a9b0ebacaab08"
       }
     },
     {
@@ -6933,10 +6933,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, a visit reads its connection with one loop",
-        "at": "1f0fe643aa11970c3385c95a9b4e041c9016681a",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "1b2ec826d529b36d1d4ba6bdf97db20e7c9cc0921fb23638154e2ca1b2780bb7",
-        "mutant": "2b4f3d3a548432577de8cdb8b146725290d8276ffb0b6cc670e9e8a69940d950"
+        "mutant": "b3119a45e015e3043c978a19e516627e5f4349ac5d41d776728f1a710bad2b91"
       },
       "excludes": "Excludes sending a pipelined PINGRESP before a successful CONNACK on a fresh or resumed connection, or replaying a queued PUBLISH before the resumed CONNACK."
     },
@@ -7535,10 +7535,10 @@
       },
       "excludes": "Excludes including Session Expiry Interval in the broker\u2019s DISCONNECT for malformed SUBSCRIBE options.",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "e153347f9b7f789eadf74b60d07ef46113078ccc024ce70a178f4e2bd87d3b6d",
-        "mutant": "bd1ef6f23ac1c2de0d5058073679141fa6b3cc955541fe85b4b357c69cb7eb98"
+        "mutant": "e97eb5c3e3104ffb1384f4d816a719a4647dda91afdbeb332d3cb7540885918a"
       }
     },
     {
@@ -7563,10 +7563,10 @@
       },
       "excludes": "Excludes losing or reversing either of two MQTT 5 QoS 0 PUBLISH packets sent in a single TCP write.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "2ba1de5ca7162cbbdb38be6a8b71bececc9f3d76f12e730633c648fdb5b71454",
-        "mutant": "04e52eaa7db7072f3c5596178cd0e612734d33f12e1f2ee3c2257c42a9dc2077"
+        "mutant": "6c4b0499fa026a7af8cda300ebc626aa8891ccace2d0af57ad5693b1428c3ec4"
       }
     },
     {
@@ -7793,10 +7793,10 @@
       },
       "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x97 is sent or when Maximum Packet Size 4 suppresses it.",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "d4ca1b5bb7b049ec6ed4c50fdae86b7e85420060214b0c4feb12ccfc72dbc941",
-        "mutant": "0ce726aada9e68e1df8efcf764b56503021c5c45d5c73ba83f99aede34b7eb4e"
+        "mutant": "1cece205fbc370ce5bb333032fef3a2cf93ffc969f4b2d98cbdeaae51596a9c0"
       }
     },
     {
@@ -7850,10 +7850,10 @@
       },
       "excludes": "A broker that sends a PINGRESP after its DISCONNECT for malformed subscription options would fail this.",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "29dd836dc50f15d420bb84a1a62254f8d0847f6469e24c4da43aa0fc3b0433cf",
-        "mutant": "b875b17f39d907134825633b84ca875b1c2dba9b426ac09c7849ac5c7eb66bb0"
+        "mutant": "8be16221ac5bfae89a7c2a6be1d8532b08f82ff9a82756497285409cddbe40bf"
       }
     },
     {
@@ -8905,10 +8905,10 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK of a session that cannot be opened with the Will table full (0x97).",
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "4e3eaaf26fdd5513ba46891473bc0c877550159cf53558f7d4d633dcce2e8315",
-        "mutant": "d779d768409dad2016fc5f6cc40552864aff376457c6cc43f36618f8230ba219"
+        "mutant": "f9072e3fb0e687d7870966e0849d2861829619a4d65f19ea7edde80baf8b0faf"
       }
     },
     {
@@ -8932,10 +8932,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "578b182e7c95b8cdb16bdb6b34c999e9db902b82a35a9c53f4ba7dd5d743fcbe",
-        "mutant": "612b302c320eb1452d9293cc86c7c68137e436c9d82ce29a9d86c8f3c492b3a4"
+        "mutant": "7f1ebdb0295d1107a8bb6ab9774be4f6d46885b4f850daf18461218d0327af2a"
       },
       "excludes": "Excludes forwarding either the 10-second or 600-second publication with an expiry outside the remaining range calculated from its own interval and measured wait."
     },
@@ -10110,10 +10110,10 @@
         "source": "independent review, the last statements of the first version"
       },
       "reviewed": {
-        "by": "independent review, the last statements of the first version",
-        "at": "30a2037fd1904190c51285c3080c1d00ce836f39",
+        "by": "independent review, the network, the writer and the sink cut by subject",
+        "at": "877dd03a4d29948db7a9ec88f738331d3b6aa723",
         "witness": "77cd46d78bc9749bd6629ae0b84b92057f0fb78d92b0530a44b67a752994f4d8",
-        "mutant": "735c949146ac2a4afdff33d62d0abe6c6192030e6d7eb5a631e98b670f0cdbf6"
+        "mutant": "435fea8f51e6d9e4af9abb2dbaec0b66091e45e6e81897e870f612fefacd80cd"
       }
     }
   ]
