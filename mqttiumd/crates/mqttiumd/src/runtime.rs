@@ -727,40 +727,6 @@ pub struct Config {
     /// the default tells nobody.
     pub service_manager: crate::service_manager::ServiceManager,
 }
-/// The shortest time between two `session_queue_dropped` records of one
-/// session.
-pub(crate) const QUEUE_DROPPED_INTERVAL: Duration = Duration::from_secs(10);
-
-/// See `Runtime::journal_queue_dropped`.
-pub(crate) struct QueueDroppedJournal {
-    taken: Vec<(SessionId, u64)>,
-    /// Per session: when its last record was written, and the skips since.
-    pending: SegmentedMap<SessionId, (Option<Instant>, u64)>,
-    /// When the earliest pending count is due (`Self::due_recomputed`),
-    /// written with `pending`: a bound of the coordinator's wait.
-    due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::QueueDropped as u8 }>,
-}
-
-impl QueueDroppedJournal {
-    fn new(sessions: usize) -> Self {
-        Self {
-            taken: Vec::new(),
-            pending: SegmentedMap::with_limit(sessions),
-            due: wait_bound::OwedInstant::NONE,
-        }
-    }
-
-    /// The earliest instant a pending count may be written: the end of
-    /// the interval of its session's last record.
-    fn due_recomputed(&self) -> Option<Instant> {
-        self.pending
-            .iter()
-            .filter(|(_, (_, count))| *count > 0)
-            .filter_map(|(_, (last, _))| last.and_then(|at| at.checked_add(QUEUE_DROPPED_INTERVAL)))
-            .min()
-    }
-}
-
 /// The facts of a connection's close, latched once, at the first decision to
 /// close it (`Runtime::latch_close_facts`): neither the length of the flush
 /// before the transport retires, nor a failure of a write during it, nor the
@@ -4185,95 +4151,14 @@ impl Runtime<'_> {
         )
     }
 
-    /// The client of the stored session `session`, as the owner holds it.
-    /// Writes the receivers the queue bound skipped: one
-    /// `session_queue_dropped` record per session, at most one per
-    /// `QUEUE_DROPPED_INTERVAL`, counting every skip since the last one.
-    /// A count left pending is due at the end of its interval, a bound of
-    /// the coordinator's wait (`QueueDroppedJournal::due`).
-    fn journal_queue_dropped(&mut self) -> Result<(), Failure> {
-        self.write_queue_dropped(false)
-    }
-
-    /// The messages in memory that a client was not sent, though its connection
-    /// goes on: one record for all those that it lost for a reason.
-    fn journal_lines_lost(&mut self) -> Result<(), Failure> {
-        const KIND: &str = "delivery_discarded";
-        for ((target, reason), messages) in self.owner.take_lines_lost() {
-            if !self.events.records(KIND) {
-                (0..messages).for_each(|_| self.events.tally(KIND));
-                continue;
-            }
-            let fields = json!({
-                "details": {
-                    "target": target.get().to_string(),
-                    "reason": reason.code(),
-                    "messages": messages.to_string(),
-                },
-            });
-            self.events.emit(KIND, fields).map_err(event_failure)?;
-        }
-        Ok(())
-    }
-
-    /// At an orderly stop: writes every count still pending, inside its
-    /// interval too, so that no skip nor loss goes unreported.
+    /// At an orderly stop (`QueueDroppedJournal::flush`).
     fn flush_queue_dropped(&mut self) -> Result<(), Failure> {
-        self.journal_lines_lost()?;
-        self.write_queue_dropped(true)
+        let most = self.limits.settings.max_queued_messages;
+        self.queue_dropped
+            .flush(&mut self.owner, &self.events, most)
     }
 
-    /// `journal_queue_dropped`; `all`: every pending count, due or not.
-    fn write_queue_dropped(&mut self, all: bool) -> Result<(), Failure> {
-        let journal = &mut self.queue_dropped;
-        self.owner.take_queue_dropped(&mut journal.taken);
-        for (session, count) in journal.taken.drain(..) {
-            let held = journal.pending.get_or_insert_default(session);
-            held.1 = held.1.saturating_add(count);
-            self.events.count_dropped(count);
-        }
-        if journal.pending.is_empty() {
-            return Ok(());
-        }
-        let now = crate::mono::now();
-        let mut due = Vec::new();
-        for (session, (last, count)) in journal.pending.iter_mut() {
-            if *count > 0
-                && (all || last.is_none_or(|at| now.duration_since(at) >= QUEUE_DROPPED_INTERVAL))
-            {
-                due.push((*session, *count));
-                *last = Some(now);
-                *count = 0;
-            }
-        }
-        // A session quiet for an interval leaves the table.
-        journal.pending.retain(|_, (last, count)| {
-            *count > 0 || last.is_some_and(|at| now.duration_since(at) < QUEUE_DROPPED_INTERVAL)
-        });
-        journal.due.set(journal.due_recomputed());
-        // In the order of the sessions, whatever that of the table.
-        due.sort_unstable();
-        for (session, count) in due {
-            let client = self.client_of_session(session);
-            self.events
-                .emit_with("session_queue_dropped", || {
-                    json!({
-                        "session": session.get().to_string(),
-                        "client_id": client
-                            .as_ref()
-                            .map(|c| String::from_utf8_lossy(c.as_slice()).into_owned())
-                            .unwrap_or_default(),
-                        "details": {
-                            "dropped": count,
-                            "max_queued_messages": self.limits.settings.max_queued_messages,
-                        },
-                    })
-                })
-                .map_err(event_failure)?;
-        }
-        Ok(())
-    }
-
+    /// The client of the stored session `session`, as the owner holds it.
     fn client_of_session(&self, session: SessionId) -> Option<SharedBytes> {
         self.owner.session_client(session).cloned()
     }
@@ -8822,12 +8707,9 @@ impl Runtime<'_> {
     }
 
     fn step_inputs(&mut self) -> Result<(), Failure> {
-        if self.owner.has_lines_lost() {
-            self.journal_lines_lost()?;
-        }
-        if self.owner.has_queue_dropped() || !self.queue_dropped.pending.is_empty() {
-            self.journal_queue_dropped()?;
-        }
+        let most = self.limits.settings.max_queued_messages;
+        self.queue_dropped
+            .write_due(&mut self.owner, &self.events, most)?;
         // Clock observations support actual work; an empty or blocked ready
         // set must not manufacture owner transitions on every reactor poll.
         // Work that appears later in the drain (a retry its own dispatch
@@ -15810,6 +15692,7 @@ mod lifecycle_queue;
 mod listener;
 mod peer_deadlines;
 mod publishers;
+mod queue_dropped;
 mod reading;
 pub mod reload;
 mod retiring;
@@ -15834,6 +15717,9 @@ mod written;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use listener::ListenerRuntime;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
+#[cfg(test)]
+use queue_dropped::QUEUE_DROPPED_INTERVAL;
+use queue_dropped::QueueDroppedJournal;
 use retiring::Retiring;
 use room::{Outputs, RoomWatch};
 use scalar_deadlines::WILL_DISCOVERY_THROTTLE;

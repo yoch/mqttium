@@ -286,7 +286,7 @@ PeerCancel(o) ==
 \* A scalar instant becomes owed, or earlier, by the thread's own step:
 \* PolicyReload when the store defers a page (reconcile_page_done sets
 \* retry_at = now + PAGE_RETRY), QueueDropped when a skip is taken within
-\* its session's interval (write_queue_dropped: the end of the interval).
+\* its session's interval (write_skips: the end of the interval).
 \* Each independent of the others, and always later than now.
 ScalarArm(s, t) ==
     /\ phase = "run" /\ s \in Scalars /\ s \notin blocked /\ t \in (clock + 1)..MaxTime
@@ -369,7 +369,7 @@ Release ==
 (* code's order:                                                           *)
 (*  1. reload_progress: a due lane scalar (and one blocked before) is sent *)
 (*     while the lane has a slot, else blocked; the other due scalars are  *)
-(*     acted on (journal_queue_dropped in drain_inputs: it takes no slot,  *)
+(*     acted on (QueueDroppedJournal::write_due: it takes no slot,          *)
 (*     so its place in the pass is immaterial).                            *)
 (*  2. connections_at -> PeerDeadlines::take_due: EVERY entry at or before *)
 (*     the clock is popped and revalidated; each fired one is judged by    *)

@@ -14,7 +14,7 @@
 //!   `Runtime::counters_at`), the next word to the watchdog (`alive_due`,
 //!   written when it is said) and the earliest pending count of copies the queue
 //!   bound dropped (`QueueDroppedJournal::due`, written only with the
-//!   counts, by `Runtime::write_queue_dropped`);
+//!   counts, by `QueueDroppedJournal::write_skips`);
 //! - the part computed from several of the coordinator's fields, kept
 //!   here (`WaitBound`): the message-expiry sweep, and the Will barriers
 //!   while none is owed (then they have no instant). Every write of an

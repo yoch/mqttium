@@ -3329,7 +3329,7 @@ pub(super) fn runtime_on_boot<'a>(
         scratch_written: Vec::new(),
         scratch_progress: Vec::new(),
         scratch_responses: Vec::new(),
-        queue_dropped: super::QueueDroppedJournal::new(sessions),
+        queue_dropped: QueueDroppedJournal::new(sessions),
         sink_close: Vec::new(),
         sink_output_ended: Vec::new(),
         sink_mark_pending: Vec::new(),
