@@ -178,7 +178,7 @@ pub(super) fn deadline_of(
             [credit, end()].into_iter().flatten().min()
         }
         PeerDeadline::Takeover => cold.and_then(PeerCold::takes_over_at),
-        PeerDeadline::Connect => (peer.pending || !peer.connected)
+        PeerDeadline::Connect => (!peer.served())
             .then(|| peer.connect_at(started, bounds.connect))
             .flatten(),
         PeerDeadline::KeepAlive => peer.keep_alive_at(peer.last_heard_or_packet(started), started),
@@ -194,7 +194,7 @@ pub(super) fn deadline_of(
 #[inline]
 fn may_owe(peer: &Peer) -> u8 {
     let mut kinds = 0;
-    if peer.pending || !peer.connected {
+    if !peer.served() {
         kinds |= PeerDeadline::Connect.bit();
     }
     if peer.keep_alive != 0 {

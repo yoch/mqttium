@@ -1055,7 +1055,9 @@ struct Peer {
     version: Option<Version>,
     /// A Mosquitto bridge that says so (`codec::of_a_bridge`).
     bridge: bool,
+    /// Its session is open.
     connected: bool,
+    /// Its CONNECT was taken, and its CONNACK has not gone to the output.
     pending: bool,
     will_managed: bool,
     has_opened_by: bool,
@@ -1253,6 +1255,12 @@ impl Peer {
                     live: None,
                 })
                 .is_ok()
+    }
+
+    /// Its session is open and its CONNACK has gone to the output.
+    #[inline]
+    fn served(&self) -> bool {
+        self.connected && !self.pending
     }
 
     #[inline]
@@ -5147,7 +5155,7 @@ impl Runtime<'_> {
             }
             return;
         }
-        if peer.pending || !peer.connected {
+        if !peer.served() {
             owe(
                 PeerDeadline::Connect,
                 peer.connect_at(self.started, self.limits.settings.bounds.connect),
@@ -5171,7 +5179,7 @@ impl Runtime<'_> {
             PeerDeadline::KeepAlive,
             peer.keep_alive_at(peer.last_heard_or_packet(self.started), self.started),
         );
-        if peer.shrink_listed && peer.connected && !peer.pending && cold.is_none() {
+        if peer.shrink_listed && peer.served() && cold.is_none() {
             owe(
                 PeerDeadline::IdleShrink,
                 fire_instant(
@@ -8003,7 +8011,7 @@ impl Runtime<'_> {
             if self
                 .peers
                 .get(&generation)
-                .is_some_and(|peer| peer.connect_taken() && (peer.pending || !peer.connected))
+                .is_some_and(|peer| peer.connect_taken() && !peer.served())
                 && !self.peer_terminal(generation)
             {
                 match self.decoded_prefix_decision(generation) {
@@ -10950,7 +10958,7 @@ impl Runtime<'_> {
             && self
                 .peers
                 .get(&generation)
-                .is_some_and(|p| p.connected && !p.pending && p.closing().is_none())
+                .is_some_and(|p| p.served() && p.closing().is_none())
         {
             self.queue_work_front(session);
         }
@@ -10974,7 +10982,7 @@ impl Runtime<'_> {
             if !self
                 .peers
                 .get(&generation)
-                .is_some_and(|p| p.connected && !p.pending && p.closing().is_none())
+                .is_some_and(|p| p.served() && p.closing().is_none())
                 || !self.owner.has_ready_work(session)
             {
                 continue;
@@ -12096,7 +12104,7 @@ impl Runtime<'_> {
     fn connect_overdue_at(&self, generation: ConnectionGeneration, now: Instant) -> bool {
         self.peers.get(&generation).is_some_and(|peer| {
             peer.connect_taken()
-                && (peer.pending || !peer.connected)
+                && !peer.served()
                 && peer.closing().is_none()
                 && peer
                     .connect_at(self.started, self.limits.settings.bounds.connect)
@@ -12449,8 +12457,7 @@ impl Runtime<'_> {
     #[inline(never)]
     fn apply_framed_before_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
         fn waits(peer: &Peer) -> bool {
-            !peer.connected
-                || peer.pending
+            !peer.served()
                 || peer.cold.as_deref().is_some_and(|c| {
                     c.closing.is_some()
                         || c.requests.is_some()
@@ -13596,8 +13603,7 @@ impl Runtime<'_> {
                         let cold = peer.cold.as_deref();
                         let state_active = io_active || cold.is_some_and(PeerCold::state_active);
                         let needs_deadline = deadline_due
-                            || peer.pending
-                            || !peer.connected
+                            || !peer.served()
                             || cold.is_some_and(|c| {
                                 c.closing.is_some()
                                     || c.capacity_wait.is_some()
@@ -13669,8 +13675,7 @@ impl Runtime<'_> {
                             .peers
                             .get(&generation)
                             .filter(|peer| {
-                                peer.connected
-                                    && !peer.pending
+                                peer.served()
                                     && peer.cold.is_none()
                                     && peer.io.has_pending_incoming()
                             })
@@ -14485,7 +14490,7 @@ impl Runtime<'_> {
             peer_deadlines::end_instant(since, CLOSE_FLUSH_FALLBACK, true)
                 .is_some_and(|at| now >= at)
                 .then_some(code)
-        } else if (p.pending || !p.connected)
+        } else if !p.served()
             && p.connect_at(self.started, self.limits.settings.bounds.connect)
                 .is_some_and(|at| now >= at)
         {
@@ -14512,8 +14517,7 @@ impl Runtime<'_> {
         } else {
             if deadline_sweep
                 && !active
-                && p.connected
-                && !p.pending
+                && p.served()
                 && p.cold.is_none()
                 && now.saturating_duration_since(p.idle_since(self.started))
                     >= peer_deadlines::IDLE_SHRINK
