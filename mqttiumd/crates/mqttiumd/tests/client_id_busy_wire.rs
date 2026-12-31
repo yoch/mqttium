@@ -292,39 +292,57 @@ fn busy(source: Ipv4Addr, addr: SocketAddr, version: u8) -> bool {
         })
 }
 
+/// What `ask` gets from an address whose password checks cannot be queued. It
+/// counts if an ordinary CONNECT of that address was answered busy both before
+/// and after: nothing else says that the costly checks held all along. When
+/// they ended too early, the next of `sources` is asked: it has none pending.
+fn beside_busy_checks<T>(
+    sources: std::ops::Range<u8>,
+    addr: SocketAddr,
+    version: u8,
+    ask: impl Fn(Ipv4Addr) -> T,
+) -> T {
+    for last in sources {
+        let source = Ipv4Addr::new(127, 0, 0, last);
+        let pending = saturate(source, addr);
+        let before = busy(source, addr, version);
+        let got = ask(source);
+        let after = busy(source, addr, version);
+        drop(pending);
+        if before && after {
+            return got;
+        }
+        eprintln!("the checks of {source} did not hold: before {before}, after {after}");
+    }
+    panic!("conformance-guard: checks-busy");
+}
+
 /// MQTT 3.1.1 MQTT-3.1.3-8 while the password checks cannot be queued.
 /// On a listener with a password file and no anonymous access, costly
-/// checks keep the client's address at its bound of pending checks: from
-/// that address a CleanSession 0 CONNECT with an ordinary ClientId, a user
-/// name and a password is answered busy, return code 3, before and after
-/// the assertion (the guard: its check cannot be queued, all along). The
-/// same CONNECT with a zero-byte ClientId is answered by exactly return
-/// code 2 (Identifier rejected), then the connection is closed, read
-/// passively.
+/// checks put an address at its bound of pending checks: from it a
+/// CleanSession 0 CONNECT with an ordinary ClientId, a user name and a
+/// password is answered busy, return code 3, before and after the judged
+/// CONNECT (the guard: an attempt counts only so, and the next of five
+/// addresses is asked otherwise). The same CONNECT with a zero-byte ClientId
+/// is answered by exactly return code 2 (Identifier rejected), then the
+/// connection is closed, read passively.
 #[test]
 fn a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected_while_checks_are_busy() {
     let broker = start(
         "max_connections 256\npassword_file @PASSWD@\nallow_anonymous false\n",
         USERS,
     );
-    let source = Ipv4Addr::new(127, 0, 0, 11);
-    let pending = saturate(source, broker.addr);
-    let before = busy(source, broker.addr, V311);
-    let empty = ask_from(
-        source,
-        broker.addr,
-        &connect(V311, b"", false, "alice", b"wrong"),
-    );
-    let after = busy(source, broker.addr, V311);
-    assert!(
-        before && after,
-        "conformance-guard: checks-busy (before {before}, after {after})"
-    );
+    let empty = beside_busy_checks(11..16, broker.addr, V311, |source| {
+        ask_from(
+            source,
+            broker.addr,
+            &connect(V311, b"", false, "alice", b"wrong"),
+        )
+    });
     assert!(
         empty == Answer::Refused(vec![0, 2]),
         "conformance-assert: empty-id-code-2-busy-queue ({empty:?})"
     );
-    drop(pending);
 }
 
 /// Under `allow_zero_length_clientid false`, while the checks of an
@@ -339,39 +357,24 @@ fn an_empty_client_id_its_rules_refuse_is_never_answered_busy() {
         "max_connections 256\npassword_file @PASSWD@\nallow_anonymous false\nallow_zero_length_clientid false\n",
         USERS,
     );
-    for (version, source) in [(V5, 12), (V311, 13)] {
-        let source = Ipv4Addr::new(127, 0, 0, source);
-        let pending = saturate(source, broker.addr);
-        assert!(
-            busy(source, broker.addr, version),
-            "not busy before v{version}"
-        );
+    for (version, sources) in [(V5, 21..26), (V311, 31..36)] {
         let rejected = if version == V5 {
             vec![0, 0x85, 0]
         } else {
             vec![0, 2]
         };
-        let answers: Vec<Answer> = [true, false]
-            .into_iter()
-            .map(|clean| {
-                ask_from(
-                    source,
-                    broker.addr,
-                    &connect(version, b"", clean, "alice", b"alice-pw"),
-                )
+        let answers = beside_busy_checks(sources, broker.addr, version, |source| {
+            [true, false].map(|clean| {
+                let empty = connect(version, b"", clean, "alice", b"alice-pw");
+                (clean, ask_from(source, broker.addr, &empty))
             })
-            .collect();
-        assert!(
-            busy(source, broker.addr, version),
-            "not busy after v{version}"
-        );
-        for (clean, answer) in [true, false].into_iter().zip(answers) {
+        });
+        for (clean, answer) in answers {
             assert_eq!(
                 answer,
                 Answer::Refused(rejected.clone()),
                 "empty v{version} clean {clean}"
             );
         }
-        drop(pending);
     }
 }
