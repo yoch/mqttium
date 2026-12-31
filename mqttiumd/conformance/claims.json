@@ -1771,12 +1771,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "The MUST of MQTT-3.1.3-8 has no exception for a loaded server. The guard fills both bounds of the address, the checks under way and the CONNECTs that wait for one, before and after the judged CONNECT. A broker that queues the check first answers 3 while neither has room; if its check found room it could answer 2 only after that check ran, which frees a place, and the guard after, no longer answered busy, fails: no order of the turns lets such a broker pass. The failing-credentials claim passes under this mutant and fails under its own: the two mutants are distinct."
+        "note": "The MUST of MQTT-3.1.3-8 has no exception for a loaded server. `saturate` fills both bounds of an address, the checks under way and the CONNECTs that wait for one; the guard probes them with an ordinary CONNECT before and after the judged one. A broker that queues the check first answers 3 while neither has room; if its check found room it could answer 2 only after that check ran, which frees a place; the ordinary CONNECT after it is then not answered busy, the attempt does not count, and the next address is asked (five uncounted attempts fail the test): no order of the turns lets such a broker pass. The failing-credentials claim passes under this mutant and fails under its own: the two mutants are distinct."
       },
       "reviewed": {
-        "by": "independent review, one state for the end of a connection, one refusal of a packet",
-        "at": "9a0bf82cc3f9f43247de09d96677f10e355f32a4",
-        "witness": "9d9b4dfa6cd93325d633ea662fcbfb0a581d44076b44449d75d01a72a14c2b1c",
+        "by": "independent review, an answer beside busy password checks",
+        "at": "f06b113182aab3f59e77611e99d4b63c72597f49",
+        "witness": "4e8a0688d8852db79757bbbd75f1c9d15f9a7702eb5430bda34d9984642bd1ac",
         "mutant": "71ee04516fd6a8527fc8136d93f4f9972e6bc916a9c63448ef1819708065d640"
       }
     },
