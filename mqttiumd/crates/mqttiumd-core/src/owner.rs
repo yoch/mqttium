@@ -2583,6 +2583,7 @@ impl Owner {
         self.last_page_read
     }
 
+    #[inline]
     fn new_draft(&mut self) -> Draft {
         let effects = self
             .scratch_effects

@@ -1122,6 +1122,7 @@ impl IncomingBatch {
         status
     }
 
+    #[inline]
     pub(super) fn finish(&mut self, remaining: &mut VecDeque<Incoming>) {
         let restored = remaining.len();
         if restored != 0 {

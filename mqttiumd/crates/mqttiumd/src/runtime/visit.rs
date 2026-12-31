@@ -342,11 +342,15 @@ impl Runtime<'_> {
             }
         }
         let input_left = self.read_input(generation, output_blocked, pass, &mut end)?;
-        if (self.peers.get(&generation)).is_some_and(|peer| peer.io.has_pending_written()) {
+        let (written, cold) = (self.peers.get(&generation)).map_or((false, false), |peer| {
+            (peer.io.has_pending_written(), peer.cold.is_some())
+        });
+        if written {
             write_failed = write_failed.or(self.collect_written(generation)?);
         }
         let (mut flushing, mut holds) = (false, false);
-        if let Some(peer) = self.peers.get_mut(&generation)
+        if (written || cold)
+            && let Some(peer) = self.peers.get_mut(&generation)
             && let Some(cold) = peer.cold.as_deref_mut()
         {
             write_failed = write_failed.or(cold.write_failure.take());
@@ -457,17 +461,17 @@ impl Runtime<'_> {
         pass: &mut Pass,
         end: &mut TransportEnd,
     ) -> Result<bool, Failure> {
+        let Some(peer) = self.peers.get(&generation) else {
+            return Ok(false);
+        };
+        let gives = peer.io.has_pending_incoming();
+        if !gives && peer.cold.is_none() {
+            return Ok(false);
+        }
         let mut input = Input {
-            transport: self
-                .peers
-                .get(&generation)
-                .filter(|peer| {
-                    !output_blocked
-                        && peer.served()
-                        && peer.cold.is_none()
-                        && peer.io.has_pending_incoming()
-                })
-                .and_then(|peer| peer.io.incoming_batch()),
+            transport: (gives && !output_blocked && peer.served() && peer.cold.is_none())
+                .then(|| peer.io.incoming_batch())
+                .flatten(),
             batch: std::mem::take(&mut self.scratch_incoming),
             given_out: false,
             read: 0,

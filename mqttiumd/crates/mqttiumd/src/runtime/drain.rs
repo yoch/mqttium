@@ -235,7 +235,9 @@ impl Runtime<'_> {
     }
 
     /// Takes one input and steps it, or disposes of it; `false` when no lane
-    /// gives any.
+    /// gives any. In the loop of `step_inputs`: a message takes several steps,
+    /// and a call for each costs more than some of them.
+    #[inline(always)]
     fn step_next(&mut self, drain: &mut Drain) -> Result<bool, Failure> {
         drain.taken += 1;
         drain.from_retry = false;

@@ -55,15 +55,34 @@ impl Runtime<'_> {
         {
             return self.refuse(generation, first, &body, refusal);
         }
-        let Some(decoded) = self.decoded(generation, version, bridge, first, &mut body)? else {
-            return Ok(());
+        // Decoded where it stays: each return through a function moves it.
+        if first >> 4 == 1 {
+            self.before_a_connect(generation, &body);
+        }
+        let bounds = Bounds {
+            bridge,
+            ..self.bounds()
         };
-        let decoded = match decoded {
-            Packet::TimedPublish { packet, interval } => {
-                Packet::Core(self.dated(generation, packet, interval, observed)?)
+        let mut aliases = AliasesOf(&mut self.peers, generation);
+        let mut decoded = match codec::decode_frame(
+            version.unwrap_or_default(),
+            first,
+            &mut body,
+            bounds,
+            Some(&mut self.topic_cache),
+            Some(&mut aliases),
+        ) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                return self.refuse(generation, first, &body, Refusal::Malformed(error));
             }
-            other => other,
         };
+        if self.security.is_some() && !self.has_the_right(generation, first, &body, &mut decoded)? {
+            return Ok(());
+        }
+        if let Packet::TimedPublish { packet, interval } = decoded {
+            decoded = Packet::Core(self.dated(generation, packet, interval, observed)?);
+        }
         self.sys.counts.received(&decoded);
         let started = self.started;
         let p = (self.peers.get_mut(&generation))
@@ -97,81 +116,147 @@ impl Runtime<'_> {
                     .checked_add(1)
                     .ok_or_else(|| Failure::plain("ingress_exhausted"))?;
                 let (ingress_order, session) = (p.ingress, p.session);
-                self.for_the_core(generation, session, ingress_order, first, &body, packet)
+                match packet {
+                    InboundPacket::Publish {
+                        packet_id: Some(id),
+                        qos,
+                        dup,
+                        ..
+                    } => {
+                        // A publication with an identifier needs a place of the
+                        // window of its client.
+                        let placed = (p.receiving_mut())
+                            .publish_qos(id.get(), ingress_order, qos)
+                            .is_ok();
+                        self.events
+                            .counted(&self.local_tallies)
+                            .emit_with("publish_validated", || {
+                                json!({
+                                    "connection": generation.get().to_string(),
+                                    "details": {
+                                        "packet_id": id.get(),
+                                        "qos": qos.to_wire(),
+                                        "dup": dup,
+                                        "publish_order": ingress_order.to_string(),
+                                    },
+                                })
+                            })
+                            .map_err(event_failure)?;
+                        if !placed && !self.a_place_came(generation, ingress_order, id, qos)? {
+                            return self.finds_no_place(
+                                generation,
+                                ingress_order,
+                                first,
+                                &body,
+                                packet,
+                            );
+                        }
+                    }
+                    InboundPacket::Pubrel { packet_id } => {
+                        if let Some(window) = p.receiving.as_mut() {
+                            window.pubrel_observed(packet_id.get());
+                        }
+                    }
+                    InboundPacket::Puback { packet_id, reason } => {
+                        // The durable identity belongs to this transport's
+                        // confirmed CONNECT. A takeover may already have moved
+                        // owner authority while its old Close effect is blocked.
+                        // Preserve the original key, never retarget or fail other
+                        // connections merely because this generation is stale.
+                        let session =
+                            session.ok_or_else(|| Failure::plain("puback_session_unconfirmed"))?;
+                        let connection = ConnectionKey {
+                            session,
+                            generation,
+                        };
+                        return self.puback_came(connection, packet_id, reason);
+                    }
+                    InboundPacket::Qos2Ack {
+                        kind,
+                        packet_id,
+                        reason,
+                    } => {
+                        let session = session
+                            .ok_or_else(|| Failure::plain("qos2_ack_session_unconfirmed"))?;
+                        let connection = ConnectionKey {
+                            session,
+                            generation,
+                        };
+                        let target = self.ack_target(connection, packet_id);
+                        return self.queue(Input::ObservedQos2Ack {
+                            connection,
+                            kind,
+                            packet_id,
+                            reason,
+                            target,
+                        });
+                    }
+                    _ => {}
+                }
+                #[cfg(feature = "test-hooks")]
+                if MUTANT_QOS0_ACCOUNTING {
+                    self.charge_qos0_for_a_test(generation, ingress_order, &packet)?;
+                }
+                self.queue(Input::Packet {
+                    connection: generation,
+                    ingress_order,
+                    packet,
+                })
             }
         }
     }
 
-    /// The packet of `body`, if this client may send it; the refusal is told
-    /// otherwise.
-    #[inline]
-    fn decoded(
+    /// What the decoding of a CONNECT alone reads: whether its listener offers
+    /// credentials (elsewhere the decoder refuses them as outside the profile),
+    /// the versions that it serves, and whether the client is a bridge.
+    #[cold]
+    fn before_a_connect(&mut self, generation: ConnectionGeneration, body: &[u8]) {
+        codec::offer_credentials(self.credentials_offered(generation));
+        codec::serve_versions(self.versions(generation));
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            peer.bridge = codec::of_a_bridge(body);
+        }
+    }
+
+    /// Whether the client may send `decoded`; the refusal is told otherwise. A
+    /// SUBSCRIBE is marked with the filters that are refused.
+    fn has_the_right(
         &mut self,
         generation: ConnectionGeneration,
-        version: Option<codec::Version>,
-        bridge: bool,
         first: u8,
-        body: &mut net::FrameBytes,
-    ) -> Result<Option<Packet>, Failure> {
-        // A CONNECT's credentials are read only on a listener that offers
-        // them; elsewhere the decoder refuses them as outside the profile.
-        // A listener serves the protocol versions of its settings. Only the
-        // decoding of a CONNECT reads the two.
-        if first >> 4 == 1 {
-            codec::offer_credentials(self.credentials_offered(generation));
-            codec::serve_versions(self.versions(generation));
-            if let Some(peer) = self.peers.get_mut(&generation) {
-                peer.bridge = codec::of_a_bridge(body);
-            }
-        }
-        let bounds = Bounds {
-            bridge,
-            ..self.bounds()
+        body: &[u8],
+        decoded: &mut Packet,
+    ) -> Result<bool, Failure> {
+        let Some(security) = &self.security else {
+            return Ok(true);
         };
-        let mut aliases = AliasesOf(&mut self.peers, generation);
-        let mut decoded = match codec::decode_frame(
-            version.unwrap_or_default(),
-            first,
-            body,
-            bounds,
-            Some(&mut self.topic_cache),
-            Some(&mut aliases),
-        ) {
-            Ok(v) => v,
-            Err(error) => {
-                return self
-                    .refuse(generation, first, body, Refusal::Malformed(error))
-                    .map(|()| None);
-            }
-        };
-        if let Some(security) = &self.security {
-            let principal = (self.peers.get(&generation)).and_then(|peer| peer.io.principal());
-            if let Some(refusal) = verdict::rights(&security.policy, principal, &decoded, body) {
-                #[cfg(feature = "mutants")]
-                if refusal == Refusal::NotAuthorized("publish")
-                    && version == Some(codec::Version::V311)
-                    && crate::mutant::active(
-                        crate::mutant::Mutant::LegacyUnauthorizedPublishDropped,
-                    )
-                {
-                    return Ok(None);
-                }
-                return self.refuse(generation, first, body, refusal).map(|()| None);
-            }
-            if let Packet::Core(InboundPacket::Subscribe {
-                filters, denied, ..
-            }) = &mut decoded
-                && let Some(principal) = principal
+        let principal = (self.peers.get(&generation)).and_then(|peer| peer.io.principal());
+        if let Some(refusal) = verdict::rights(&security.policy, principal, decoded, body) {
+            #[cfg(feature = "mutants")]
+            if refusal == Refusal::NotAuthorized("publish")
+                && (self.peers.get(&generation))
+                    .is_some_and(|peer| peer.version == Some(codec::Version::V311))
+                && crate::mutant::active(crate::mutant::Mutant::LegacyUnauthorizedPublishDropped)
             {
-                *denied = security.policy.denied_filters(principal, filters);
-                if *denied != 0 {
-                    self.events
-                        .emit("authorization_refused", subscribe_denied(generation))
-                        .map_err(event_failure)?;
-                }
+                return Ok(false);
+            }
+            return self
+                .refuse(generation, first, body, refusal)
+                .map(|()| false);
+        }
+        if let Packet::Core(InboundPacket::Subscribe {
+            filters, denied, ..
+        }) = decoded
+            && let Some(principal) = principal
+        {
+            *denied = security.policy.denied_filters(principal, filters);
+            if *denied != 0 {
+                self.events
+                    .emit("authorization_refused", subscribe_denied(generation))
+                    .map_err(event_failure)?;
             }
         }
-        Ok(Some(decoded))
+        Ok(true)
     }
 
     /// A publication that expires, dated from the moment its frame was read whole.
@@ -254,114 +339,16 @@ impl Runtime<'_> {
         self.serve_requests(generation)
     }
 
-    #[inline]
-    fn for_the_core(
-        &mut self,
-        generation: ConnectionGeneration,
-        session: Option<SessionId>,
-        ingress_order: u64,
-        first: u8,
-        body: &[u8],
-        packet: InboundPacket,
-    ) -> Result<(), Failure> {
-        #[cfg(feature = "test-hooks")]
-        if MUTANT_QOS0_ACCOUNTING {
-            self.charge_qos0_for_a_test(generation, ingress_order, &packet)?;
-        }
-        match packet {
-            InboundPacket::Publish {
-                packet_id: Some(id),
-                qos,
-                dup,
-                ..
-            } => {
-                self.events
-                    .counted(&self.local_tallies)
-                    .emit_with("publish_validated", || {
-                        json!({
-                            "connection": generation.get().to_string(),
-                            "details": {
-                                "packet_id": id.get(),
-                                "qos": qos.to_wire(),
-                                "dup": dup,
-                                "publish_order": ingress_order.to_string(),
-                            },
-                        })
-                    })
-                    .map_err(event_failure)?;
-                if !self.takes_a_place(generation, ingress_order, id.get(), qos)? {
-                    return self.finds_no_place(generation, ingress_order, first, body, packet);
-                }
-            }
-            InboundPacket::Pubrel { packet_id } => {
-                if let Some(window) =
-                    (self.peers.get_mut(&generation)).and_then(|peer| peer.receiving.as_mut())
-                {
-                    window.pubrel_observed(packet_id.get());
-                }
-            }
-            InboundPacket::Puback { packet_id, reason } => {
-                // The durable identity belongs to this transport's
-                // confirmed CONNECT. A takeover may already have moved
-                // owner authority while its old Close effect is blocked.
-                // Preserve the original key, never retarget or fail other
-                // connections merely because this generation is stale.
-                let session =
-                    session.ok_or_else(|| Failure::plain("puback_session_unconfirmed"))?;
-                let connection = ConnectionKey {
-                    session,
-                    generation,
-                };
-                return self.puback_came(connection, packet_id, reason);
-            }
-            InboundPacket::Qos2Ack {
-                kind,
-                packet_id,
-                reason,
-            } => {
-                let session =
-                    session.ok_or_else(|| Failure::plain("qos2_ack_session_unconfirmed"))?;
-                let connection = ConnectionKey {
-                    session,
-                    generation,
-                };
-                let target = self.ack_target(connection, packet_id);
-                return self.queue(Input::ObservedQos2Ack {
-                    connection,
-                    kind,
-                    packet_id,
-                    reason,
-                    target,
-                });
-            }
-            _ => {}
-        }
-        self.queue(Input::Packet {
-            connection: generation,
-            ingress_order,
-            packet,
-        })
-    }
-
-    /// Whether this publication has a place in the window of its client, the
-    /// answers that have left counted if it needs one of theirs.
-    #[inline]
-    fn takes_a_place(
+    /// Whether the answers that have left freed a place for this publication,
+    /// which had none.
+    #[cold]
+    fn a_place_came(
         &mut self,
         generation: ConnectionGeneration,
         ingress_order: u64,
-        packet_id: u16,
+        id: mqttiumd_contract::ids::InboundPacketId,
         qos: mqttiumd_contract::packet::Qos,
     ) -> Result<bool, Failure> {
-        let take = |runtime: &mut Self| {
-            (runtime.peers.get_mut(&generation)).is_some_and(|peer| {
-                let window = peer.receiving_mut();
-                window.publish_qos(packet_id, ingress_order, qos).is_ok()
-            })
-        };
-        if take(self) {
-            return Ok(true);
-        }
         if !(self.peers.get(&generation)).is_some_and(|peer| peer.io.has_pending_written()) {
             return Ok(false);
         }
@@ -374,7 +361,11 @@ impl Runtime<'_> {
             }
             self.pending_peers.insert(generation);
         }
-        Ok(take(self))
+        Ok((self.peers.get_mut(&generation)).is_some_and(|peer| {
+            (peer.receiving_mut())
+                .publish_qos(id.get(), ingress_order, qos)
+                .is_ok()
+        }))
     }
 
     /// A publication over the window of its client.
