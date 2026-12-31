@@ -10,7 +10,7 @@ const SHARE: usize = 3;
 /// A connected client, `GONE` others that have left and that no pass has
 /// visited since, and the request of the client behind them.
 fn crowd(runtime: &mut Runtime<'_>) -> TcpStream {
-    (runtime.ended.crowd, runtime.ended.share) = (CROWD, SHARE);
+    (runtime.visits.ended.crowd, runtime.visits.ended.share) = (CROWD, SHARE);
     let mut connected = |name: &[u8]| {
         let (generation, mut socket) = peer(runtime);
         runtime.connect(generation, connect_packet(name)).unwrap();
@@ -58,7 +58,7 @@ fn a_crowd_that_ends_at_once_keeps_nobody_waiting() {
             "answered by the first pass"
         );
         // The next pass is at once while one of them waits.
-        while !runtime.ended.is_empty() {
+        while runtime.visits.are_left() {
             assert!(
                 runtime.pass_runnable(true, true).is_some(),
                 "it would sleep"
@@ -75,9 +75,9 @@ fn a_stop_does_not_wait_for_the_shares() {
     with_runtime(128, |runtime, _| {
         let _socket = crowd(runtime);
         runtime.turn_at(Instant::now()).unwrap();
-        assert!(!runtime.ended.is_empty());
+        assert!(runtime.visits.are_left());
         runtime.stopping = true;
         runtime.connections().unwrap();
-        assert!(runtime.ended.is_empty());
+        assert!(!runtime.visits.are_left());
     });
 }

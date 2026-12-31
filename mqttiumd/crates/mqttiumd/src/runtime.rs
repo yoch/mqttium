@@ -2310,10 +2310,8 @@ struct Runtime<'a> {
     /// The connections of which packets were admitted since the room was last
     /// told (`arrived`).
     admitted_of: Vec<ConnectionGeneration>,
-    ready_raw: Vec<u64>,
-    /// The connections that have ended, in a crowd, and that no pass has
-    /// visited since.
-    ended: ended::Ended,
+    /// Which connections a pass visits, and which of them first.
+    visits: visits::Visits,
     pending_peers: PendingPeers,
     capacity_waiters: usize,
     retiring: Retiring,
@@ -2341,8 +2339,6 @@ struct Runtime<'a> {
     last_will_deferred: Option<(OperationId, mqttiumd_core::owner::WillDeferredReason)>,
     next_session_request: u64,
     generation: ConnectionGeneration,
-    peer_cursor: usize,
-    peer_keys: Vec<ConnectionGeneration>,
     scratch_incoming: VecDeque<net::Incoming>,
     scratch_written: Vec<net::Written>,
     scratch_progress: Vec<net::WireProgress>,
@@ -3366,7 +3362,7 @@ impl Runtime<'_> {
         if self.message_scan_left
             || self.session_scan_left
             || self.reload_immediate_work()
-            || !self.ended.is_empty()
+            || self.visits.are_left()
         {
             return Some(Runnable::ScanLeft);
         }
@@ -13748,49 +13744,14 @@ impl Runtime<'_> {
     }
     fn connections_at(&mut self, now: Instant) -> Result<(), Failure> {
         self.pump_will_connects()?;
-        let mut keys = std::mem::take(&mut self.peer_keys);
-        keys.clear();
         let now_ns = self.elapsed_ns(now);
-        self.ready_peers.drain_into(&mut self.ready_raw);
-        let peers = &self.peers;
-        self.ended
-            .share(&mut self.ready_raw, self.stopping, |connection| {
-                (peers.get(&ConnectionGeneration::new(connection)))
-                    .is_none_or(|peer| peer.io.client_left())
-            });
-        keys.extend(self.pending_peers.iter().copied());
-        keys.extend(self.ready_raw.drain(..).map(ConnectionGeneration::new));
-        #[cfg(test)]
-        for (&generation, peer) in self.peers.iter() {
-            if peer.io.uses_std_channel() {
-                keys.push(generation);
-            }
-        }
-        // An idle connection is visited only when one of its deadlines is
-        // due: the cost does not grow with the idle connections.
-        self.peer_deadlines.take_due(
-            now,
-            &mut self.peers,
-            self.started,
-            self.progress_at,
-            &mut keys,
-        );
-        if keys.len() > 1 {
-            keys.sort_unstable();
-            keys.dedup();
-        }
+        let keys = self.take_visits(now);
         let active_peer_count = keys.len();
         let max_non_ack_per_peer = if active_peer_count > 16 {
             (512 / active_peer_count).clamp(16, 32)
         } else {
             32
         };
-        let mut cursor_start = 0usize;
-        if !keys.is_empty() {
-            cursor_start = self.peer_cursor % keys.len();
-            keys.rotate_left(cursor_start);
-            self.peer_cursor = cursor_start + 1;
-        }
         let mut starved_offset: Option<usize> = None;
         let result = (|| -> Result<(), Failure> {
             for (peer_offset, &generation) in keys.iter().enumerate() {
@@ -14563,10 +14524,7 @@ impl Runtime<'_> {
             }
             Ok(())
         })();
-        if let Some(offset) = starved_offset {
-            self.peer_cursor = cursor_start.wrapping_add(offset);
-        }
-        self.peer_keys = keys;
+        self.visits.over(keys, starved_offset);
         result?;
         if !self.retiring.reap() {
             return Err(Failure::plain("socket_thread_panicked"));
@@ -15568,7 +15526,6 @@ mod arrived;
 mod behind;
 mod certificates;
 mod connection_limit;
-mod ended;
 mod given;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
@@ -15595,6 +15552,7 @@ mod stop;
 pub(crate) mod sys_tree;
 pub(crate) mod timers;
 pub(crate) mod turns;
+mod visits;
 mod wait_bound;
 pub(crate) mod waiting_frames;
 use arrived::Arrived;

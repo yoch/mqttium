@@ -753,7 +753,7 @@ fn a_credit_wait_cleared_by_another_visit_keeps_the_idle_shrink() {
             assert!(Instant::now() < deadline, "the end of the first input");
             thread::sleep(Duration::from_millis(1));
         }
-        runtime.peer_cursor = 0;
+        runtime.visits.begin_with_the_oldest();
         runtime.connections_at(clock.now()).unwrap();
         assert!(ended(runtime, first), "the first connection's input ended");
         assert!(
