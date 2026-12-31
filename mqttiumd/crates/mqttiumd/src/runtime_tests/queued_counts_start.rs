@@ -19,7 +19,7 @@ fn queued_counts_requests(max_queued_messages: u32) -> u32 {
     let stop = crate::wake::StopWaiter::default();
     let (seam_stop, seam_cancel) = (stop.clone(), cancel.clone());
     super::super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| {
-        *seam.borrow_mut() = Some(Box::new(move |_: &super::super::start::Acceptor, _| {
+        *seam.borrow_mut() = Some(Box::new(move |_: &super::super::start::Acceptor| {
             seam_stop.stop(&seam_cancel)
         }));
     });

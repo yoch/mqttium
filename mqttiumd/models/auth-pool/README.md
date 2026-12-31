@@ -2,7 +2,7 @@
 
 One model of the check of a CONNECT's user name and password, made by
 worker threads while the coordinator serves everything else
-(`crates/mqttiumd/src/auth/pool.rs`, `auth/gate.rs`, and in `runtime.rs`
+(`crates/mqttiumd/src/auth/pool.rs`, `auth/gate.rs`, and in `runtime/`
 the take of a CONNECT, the drain of the verdicts, the CONNECT deadline and
 the wait). It is runtime-tier evidence: a TLA+ model of the thread and queue
 protocol with defective configurations, not a proof of the Rust code and
@@ -139,7 +139,7 @@ clock once (`passNow`) and runs in the code's order:
 
 The pass then ends and the coordinator sleeps, in one of two modes:
 
-- threaded (`Mode = "threaded"`, the served loop of `run_inner_with`):
+- threaded (`Mode = "threaded"`, the served loop, `serve_threaded`):
   `Runtime::served_end` consumes a signal raised during the pass with
   `Wake::take_pending`, and the next pass follows (`EndPass`). Otherwise
   `Wake::wait_until` swaps `pending` under its lock, and returns if it was

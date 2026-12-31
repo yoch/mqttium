@@ -83,7 +83,7 @@ for it.
 
 ## MDeadlineWait
 
-The coordinator's served loop (`runtime/start.rs`): a pass
+The coordinator's served loop (`runtime/start/turns.rs`): a pass
 (`Runtime::turn_at`), the decision after it (`Runtime::pass_runnable`,
 `Runtime::end_pass`), and `Wake::wait_until` until a signal or until the
 absolute time D (`Runtime::wait_bound`). Time is a clock `0..MaxTime`. D
@@ -327,7 +327,7 @@ What the model does not prove, and which test must carry it:
   always empty after the drain; `ScanLeft` (the scan left over, the expiry
   scans, `reload_immediate_work`) and the refusal bookkeeping of the lanes
   (`Lane::untried`) are not. The single-owner loop's step end
-  (`owner_step_end` in `runtime/start.rs`: `Again`, `Wait`, `Deferred`,
+  (`owner_step_end` in `runtime/start/turns.rs`: `Again`, `Wait`, `Deferred`,
   `Leftover`, the `OWNER_STEPS` budget) is not modelled at all. The
   branch tests of both are in `runtime_tests/loop_exits.rs`:
   `a_productive_pass_that_left_work_is_followed_by_another_without_a_wait`
@@ -341,24 +341,22 @@ What the model does not prove, and which test must carry it:
   (`ScanLeft`) and `a_single_owner_step_that_left_an_untried_input_is_followed_by_another`
   (`Again`) cover the other two.
 - The control lane's room returning on a refusal. The code counts only
-  the control inputs no attempt refused (`Runtime::control_room`,
-  `runtime.rs:3004-3012`); the model frees that room on consumption only.
-  So the model is safe for `Progress` and against an unbounded spin, but
-  not strictly pessimistic for the single-pass `NoSpinAfterPass`: when
-  untried control inputs fill the lane at the due scan, a due maintenance
-  token stays in the timers (`Runtime::due_deadlines_at`,
-  `runtime.rs:9757-9766`); if the drain then refuses all of them (nothing
-  consumed, an idle pass), the untried count drops to zero, room
-  reappears, and `Runtime::timers_due_from` (`runtime.rs:4370-4388`) ends
-  that pass with a zero wait, with no consumption in between. The model
-  cannot show that pass. It is one extra immediate pass per due
-  maintenance token, never a loop: refusals are forgotten only by a
-  productive pass (`Runtime::turn_at`, `runtime.rs:2540-2541`) or a
-  returned room (`runtime.rs:3060, 3088, 3106`), so the next pass's scan
-  finds the room and moves the token into the control inputs, out of the
+  the control inputs no attempt refused (`Runtime::control_room`); the
+  model frees that room on consumption only. So the model is safe for
+  `Progress` and against an unbounded spin, but not strictly pessimistic
+  for the single-pass `NoSpinAfterPass`: when untried control inputs
+  fill the lane at the due scan, a due maintenance token stays in the
+  timers (`Runtime::due_deadlines_at`); if the drain then refuses all of
+  them (nothing consumed, an idle pass), the untried count drops to
+  zero, room reappears, and `Runtime::timers_due_from` ends that pass
+  with a zero wait, with no consumption in between. The model cannot
+  show that pass. It is one extra immediate pass per due maintenance
+  token, never a loop: refusals are forgotten only by a productive pass
+  (`Runtime::turn_at`) or a returned room, so the next pass's scan finds
+  the room and moves the token into the control inputs, out of the
   timers; and the control lane, no longer empty, keeps the coordinator
-  unsettled (`Runtime::settled_core`, `runtime.rs:2853`), so `Progress`
-  is not hidden. `runtime_tests/loop_exits.rs::a_due_maintenance_deadline_without_control_room_is_queued_once_room_returns`
+  unsettled (`Runtime::settled_core`), so `Progress` is not hidden.
+  `runtime_tests/loop_exits.rs::a_due_maintenance_deadline_without_control_room_is_queued_once_room_returns`
   pins this scan-level behaviour, and
   `runtime_tests/loop_exits.rs::a_due_deadline_without_an_ordinary_place_is_queued_once_room_returns`
   the same for an ordinary deadline.

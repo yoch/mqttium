@@ -1,7 +1,7 @@
 ---------------------------- MODULE MDeadlineWait ----------------------------
 (***************************************************************************)
 (* MDeadlineWait: a thread that sleeps "until an event or until D", as the *)
-(* coordinator's served loop does (runtime/start.rs: turn_at, end_pass,   *)
+(* coordinator's served loop does (start/turns.rs: turn_at, end_pass,     *)
 (* Wake::wait_until).                                                      *)
 (*                                                                         *)
 (* What D must cover, by the code's own sources:                          *)

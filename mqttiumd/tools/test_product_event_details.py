@@ -259,13 +259,11 @@ def emitted_command_kinds() -> set[str]:
 
 
 def emitted_ready_fields() -> set[str]:
-    start = source(RUNTIME / "runtime/start.rs")
-    block = start[start.index("let mut readiness = json!("):start.index('events.emit("ready"')]
-    # Readiness is the first literal; the fields added to it after are
-    # inserted until the TLS and Will records begin.
-    inserted = block[:block.index("if let Some(security)")]
+    announced = source(RUNTIME / "runtime/start/announce.rs")
+    # A literal, and the fields inserted in it after.
+    block = announced[announced.index("let mut readiness = json!("):announced.index("fn profile(")]
     return detail_keys(block, "let mut readiness") | set(
-        re.findall(r'details\s*\.insert\(\s*"([a-z0-9_]+)"', inserted))
+        re.findall(r'details\s*\.insert\(\s*"([a-z0-9_]+)"', block))
 
 
 def closed_lists() -> dict[str, tuple[set[str], set[str], set[str]]]:
@@ -280,7 +278,8 @@ def closed_lists() -> dict[str, tuple[set[str], set[str], set[str]]]:
     ready = document["$defs"]["ready_details"]["properties"]
     store = source(ROOT / "crates/mqttiumd-store-api/src/lib.rs")
     stored_memory = source(RUNTIME / "stored_memory.rs")
-    start = source(RUNTIME / "runtime/start.rs")
+    recovered = source(RUNTIME / "runtime/start/recovery.rs")
+    announced = source(RUNTIME / "runtime/start/announce.rs")
     will = {"will", "will_qos", "will_retain", "will_delay_interval", "will_message_expiry",
             "max_will_intents", "max_will_bytes", "max_will_receipt_bytes"}
     return {
@@ -300,9 +299,9 @@ def closed_lists() -> dict[str, tuple[set[str], set[str], set[str]]]:
         # The Will capabilities moved to their own event (`will_capabilities`),
         # the part of the retained messages to `stored_messages_limit`.
         "ready.details": (emitted_ready_fields(), set(ready), will | {"retained_bytes"}),
-        "receipt_policy.details": (detail_keys(start, 'events.emit("receipt_policy"'),
+        "receipt_policy.details": (detail_keys(recovered, 'events.emit("receipt_policy"'),
                                    set(document["$defs"]["receipt_policy_details"]["properties"]), set()),
-        "tls_profile.details": (detail_keys(start, '"tls_profile",'),
+        "tls_profile.details": (detail_keys(announced, '"tls_profile",'),
                                 set(branch_details("tls_profile")["properties"]), set()),
     }
 

@@ -6202,24 +6202,21 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
         let seam_armed = armed.clone();
         let seam_injected = injected.clone();
         super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| {
-            *seam.borrow_mut() = Some(Box::new(
-                move |acceptor: &super::start::Acceptor, address: SocketAddr| {
-                    if seam_injected.load(Ordering::Relaxed) || !seam_armed.load(Ordering::Acquire)
-                    {
-                        return;
-                    }
-                    seam_injected.store(true, Ordering::Relaxed);
-                    seam_cancel.store(true, Ordering::Relaxed);
-                    // One connection ends the blocking accept; the acceptor
-                    // reads the stop and closes its lane without sending.
-                    let _ = TcpStream::connect_timeout(&address, Duration::from_millis(200));
-                    let deadline = Instant::now() + PATIENCE;
-                    while !acceptor.handle.is_finished() && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    assert!(acceptor.handle.is_finished(), "the acceptor did not stop");
-                },
-            ));
+            *seam.borrow_mut() = Some(Box::new(move |acceptor: &super::start::Acceptor| {
+                if seam_injected.load(Ordering::Relaxed) || !seam_armed.load(Ordering::Acquire) {
+                    return;
+                }
+                seam_injected.store(true, Ordering::Relaxed);
+                seam_cancel.store(true, Ordering::Relaxed);
+                // One connection ends the blocking accept; the acceptor
+                // reads the stop and closes its lane without sending.
+                let _ = TcpStream::connect_timeout(&acceptor.address, Duration::from_millis(200));
+                let deadline = Instant::now() + PATIENCE;
+                while !acceptor.handle.is_finished() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(acceptor.handle.is_finished(), "the acceptor did not stop");
+            }));
         });
         let result = run_inner(
             &"127.0.0.1:0".parse().unwrap(),

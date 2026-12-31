@@ -1,7 +1,7 @@
 ------------------------------ MODULE MAuthPool ------------------------------
 (***************************************************************************)
 (* MAuthPool: the password check of a CONNECT, made off the coordinator's  *)
-(* thread (crates/mqttiumd/src/auth/pool.rs, auth/gate.rs, runtime.rs).    *)
+(* thread (crates/mqttiumd/src/auth/pool.rs, auth/gate.rs, runtime/).      *)
 (*                                                                         *)
 (* The coordinator takes a CONNECT whose listener has a password file and  *)
 (* submits its check (`AuthState::submit`): one slot of its source         *)

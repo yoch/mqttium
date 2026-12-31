@@ -1,7 +1,7 @@
 ----------------------------- MODULE MReadyWork -----------------------------
 (***************************************************************************)
 (* MReadyWork: who gives a session with sendable work its next work turn.  *)
-(* The coordinator's adapter of the owner (crates/mqttiumd/src/runtime.rs, *)
+(* The coordinator's adapter of the owner (crates/mqttiumd/src/runtime/,   *)
 (* --delivery-shards 0) with no periodic scan: a session whose row can     *)
 (* leave must be named by the step that made it so, and get a turn.        *)
 (*                                                                         *)
@@ -12,7 +12,7 @@
 (* (Owner::ready_work_generation, with every other gate open).            *)
 (*                                                                         *)
 (* Steps of the owner, each followed at once by the adapter's rearm of the *)
-(* sessions it names (runtime.rs: `rearm_ready_work`):                     *)
+(* sessions it names (runtime/: `rearm_ready_work`):                       *)
 (*   StepRow    a commit or a page loads a row; it names its session.      *)
 (*   StepAck    a PUBACK frees a slot; the input names its session.        *)
 (*   StepSweep  the message clock evicts copies of several sessions and    *)

@@ -25,7 +25,7 @@ fn a_stop_raised_after_the_last_cancel_check_signals_the_coordinator() {
     let seen = std::rc::Rc::new(std::cell::Cell::new(None));
     let (seam_stop, seam_cancel, seam_seen) = (stop.clone(), cancel.clone(), seen.clone());
     super::super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| {
-        *seam.borrow_mut() = Some(Box::new(move |_: &super::super::start::Acceptor, _| {
+        *seam.borrow_mut() = Some(Box::new(move |_: &super::super::start::Acceptor| {
             if seam_seen.get().is_some() {
                 return;
             }
@@ -90,28 +90,27 @@ fn an_acceptor_thread_that_ends_wakes_the_waiting_coordinator() {
     let (seam_stop, seam_cancel, seam_ended, seam_armed) =
         (stop.clone(), cancel.clone(), ended.clone(), armed.clone());
     super::super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| {
-        *seam.borrow_mut() = Some(Box::new(
-            move |_: &super::super::start::Acceptor, address| {
-                if seam_armed.replace(true) {
-                    return;
-                }
-                super::super::start::ACCEPTOR_UNWINDS
-                    .lock()
-                    .unwrap()
-                    .push(address);
-                let (stop, cancel, ended) =
-                    (seam_stop.clone(), seam_cancel.clone(), seam_ended.clone());
-                std::thread::spawn(move || {
-                    // The coordinator is waiting by now, with an empty lane.
-                    std::thread::sleep(Duration::from_millis(300));
-                    *ended.lock().unwrap() = Some(Instant::now());
-                    let _ = std::net::TcpStream::connect(address);
-                    // A run that did not react is stopped.
-                    std::thread::sleep(Duration::from_secs(3));
-                    stop.stop(&cancel);
-                });
-            },
-        ));
+        *seam.borrow_mut() = Some(Box::new(move |acceptor: &super::super::start::Acceptor| {
+            let address = acceptor.address;
+            if seam_armed.replace(true) {
+                return;
+            }
+            super::super::start::ACCEPTOR_UNWINDS
+                .lock()
+                .unwrap()
+                .push(address);
+            let (stop, cancel, ended) =
+                (seam_stop.clone(), seam_cancel.clone(), seam_ended.clone());
+            std::thread::spawn(move || {
+                // The coordinator is waiting by now, with an empty lane.
+                std::thread::sleep(Duration::from_millis(300));
+                *ended.lock().unwrap() = Some(Instant::now());
+                let _ = std::net::TcpStream::connect(address);
+                // A run that did not react is stopped.
+                std::thread::sleep(Duration::from_secs(3));
+                stop.stop(&cancel);
+            });
+        }));
     });
     let result = super::super::start::run_inner_with(
         super::super::start::Endpoint::single("127.0.0.1:0".parse().unwrap(), None),
