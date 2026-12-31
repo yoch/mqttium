@@ -245,11 +245,11 @@ fn an_expiry_visits_no_delivery_in_flight() {
         let held = runtime.awaited_acks().len();
         assert!(held as u64 > 2 * OWN_ROWS);
         let expiry = visited(runtime, |runtime| {
-            runtime.message_expiry_input = Some(Input::MessagesExpired {
-                deliveries: BoundedVec::from_slice(&[], 1).unwrap(),
-            });
+            runtime.message_sweep.removed = Some(message_sweep::Removed::new(
+                BoundedVec::from_slice(&[], 1).unwrap(),
+            ));
             runtime.drain_inputs().unwrap();
-            assert!(runtime.message_expiry_input.is_none(), "applied");
+            assert!(runtime.message_sweep.removed.is_none(), "applied");
         });
         assert_eq!(runtime.awaited_acks().len(), held);
         println!("rows visited among {held} deliveries in flight: {expiry}");

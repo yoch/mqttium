@@ -63,16 +63,16 @@ fn message_expiry_sweeps_stepping(
     mut step: impl FnMut(),
 ) -> usize {
     // Virtual time continues from the last sweep an earlier call recorded.
-    let clock = crate::mono::Frozen::at(Instant::now().max(runtime.message_expiry_scan));
+    let clock = crate::mono::Frozen::at(Instant::now().max(runtime.message_sweep.last));
     // A request still unanswered when the window opens was asked before
     // it: only the requests its passes ask are counted.
-    let mut sweeps: Vec<_> = runtime.message_expiry_request.into_iter().collect();
+    let mut sweeps: Vec<_> = runtime.message_sweep.request().into_iter().collect();
     let asked_before = sweeps.len();
     for _ in 0..seconds * 50 {
         clock.advance(Duration::from_millis(20));
         step();
         runtime.turn_at(clock.now()).unwrap();
-        if let Some(sweep) = runtime.message_expiry_request
+        if let Some(sweep) = runtime.message_sweep.request()
             && !sweeps.contains(&sweep)
         {
             sweeps.push(sweep);
@@ -127,9 +127,12 @@ fn a_sweep_asked_before_a_window_is_not_counted_in_it() {
         idle_broker_sweeps_no_message_expiry(runtime);
         // A request the writer has not answered yet: this one never is.
         let asked = (runtime.message_now().unwrap(), None);
-        runtime.message_expiry_request = Some(asked);
+        runtime.message_sweep.page = message_sweep::Page::Asked {
+            page: asked,
+            unknown: 0,
+        };
         let sweeps = message_expiry_sweeps_over(runtime, 1);
-        runtime.message_expiry_request = None;
+        runtime.message_sweep.page = message_sweep::Page::Rest;
         assert_eq!(
             sweeps, 0,
             "a sweep asked before the window counted as asked in it"

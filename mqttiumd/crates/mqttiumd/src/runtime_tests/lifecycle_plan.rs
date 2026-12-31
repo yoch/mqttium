@@ -490,8 +490,7 @@ fn a_decision_walks_a_bounded_number_of_waiting_operations() {
         runtime.hold_effects = true;
         runtime.drain_inputs().unwrap();
         assert_eq!(runtime.owner.lifecycle_count(), 6);
-        let mut live = Vec::new();
-        runtime.owner.copy_lifecycle_ops(&mut live);
+        let live: Vec<_> = runtime.owner.lifecycle_ops().collect();
         let conflicting: Vec<Input> = live
             .iter()
             .filter_map(|op| match runtime.owner.lifecycle_action_of(*op) {

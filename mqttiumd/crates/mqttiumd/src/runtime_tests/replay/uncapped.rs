@@ -90,7 +90,7 @@ fn actions() -> Actions {
             }
             ["expect-sweep-sent"] => {
                 let runtime = world.runtime.as_ref()?;
-                Some(if runtime.message_expiry_request.is_some() {
+                Some(if runtime.message_sweep.request().is_some() {
                     Ok("the sweep is with the writer".into())
                 } else {
                     Err("the sweep was not sent".into())

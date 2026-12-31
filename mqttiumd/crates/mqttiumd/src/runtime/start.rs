@@ -1888,7 +1888,7 @@ pub(super) fn announce_clocks(
                     "policy": "broker-time",
                     "time_unit": "nanoseconds",
                     "scan_ms": 100,
-                    "batch": MESSAGE_EXPIRY_PAGE_SIZE,
+                    "batch": super::message_sweep::PAGE_SIZE,
                     "started_proof": "positive-socket-write-then-durable-marker",
                     "terminal_input_slots": limits.terminal_inputs,
                     "socket_write_receipt_slots": net::WRITTEN_SLOTS,
@@ -2534,7 +2534,7 @@ fn serve_single_owner(
             || held.returned(runtime)
             || runtime.wide_line_moves()
             || runtime.owner.publishers_are_woken()
-            || runtime.message_scan_left
+            || runtime.message_sweep.goes_on()
             || runtime.session_scan_left
             || runtime.visits.are_left()
             || crate::net::inline_has_work();
@@ -3255,20 +3255,10 @@ pub(super) fn runtime_on_boot<'a>(
             limits.settings.bounds.connect,
         ),
         reload: super::reload::Reload::default(),
-        message_expiry_request: None,
-        message_expiry_retry: false,
-        message_expiry_retry_attempts: 0,
-        message_expiry_deferred: super::wait_bound::OwedInstant::NONE,
-        message_expiry_observation: None,
-        message_expiry_after: None,
-        message_expiry_scan: crate::mono::now(),
+        message_sweep: super::message_sweep::MessageSweep::new(crate::mono::now()),
         wait_bound: std::cell::Cell::default(),
-        message_expiry_input: None,
-        message_scan_left: false,
         session_scan_left: false,
         pass_now: None,
-        message_expiry_refused: false,
-        message_expiry_blocked: false,
         will_barrier_blocked: false,
         last_refusal: None,
         peer_deadlines: super::peer_deadlines::PeerDeadlines::with_bounds(limits.settings.bounds),
@@ -3278,12 +3268,7 @@ pub(super) fn runtime_on_boot<'a>(
         clock: boot.clock,
         civil: boot.civil,
         system_clock: boot.system_clock,
-        clock_anchor: boot.clock_anchor,
-        clock_checkpoint: None,
-        clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
-        last_clock_checkpoint: crate::mono::now(),
-        anchor_used: false,
-        checkpoint_degraded: false,
+        anchor: super::clock_anchor::ClockAnchor::new(boot.clock_anchor, crate::mono::now()),
         session_deadlines: SessionDeadlines::restored(expiry_timers),
         lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
@@ -3401,8 +3386,7 @@ pub(super) fn runtime_on_boot<'a>(
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
         control_barriers_answered: 0,
-        last_session_change: None,
-        batch_session_changes: Vec::new(),
+        session_changes: super::session_changes::SessionChanges::default(),
         session_cardinality_dirty: false,
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0)), super::WRITER_INPUTS),

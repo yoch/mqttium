@@ -66,7 +66,7 @@ fn a_durable_store_arms_the_sweep_only_while_something_can_expire() {
             "the sweep still needs the tick: {:?}",
             runtime.tick_obligations(now)
         );
-        let due = runtime.message_expiry_scan + Duration::from_millis(100);
+        let due = runtime.message_sweep.last + Duration::from_millis(100);
         let until = wait_after(runtime, now);
         assert!(
             matches!(until, Some(Some(until)) if until <= due.max(now)),
@@ -111,7 +111,7 @@ fn a_log_store_arms_the_sweep_for_its_first_expiring_publication() {
             "the sweep still needs the tick: {:?}",
             runtime.tick_obligations(now)
         );
-        let due = runtime.message_expiry_scan + Duration::from_millis(100);
+        let due = runtime.message_sweep.last + Duration::from_millis(100);
         let until = wait_after(runtime, now);
         assert!(
             matches!(until, Some(Some(until)) if until <= due.max(now)),
@@ -132,9 +132,7 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         rest(runtime, &clock);
-        let observed = runtime
-            .message_expiry_observation
-            .expect("a sweep was decided");
+        let observed = runtime.message_sweep.seen.expect("a sweep was decided");
         let after = ExpiryCursor::AfterPublication(mqttiumd_contract::ids::PublicationId::new(
             runtime.incarnation,
             runtime.epoch,
@@ -143,14 +141,16 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
         ));
         for retry in [false, true] {
             let lane = HeldControlLane::full(runtime);
-            if retry {
-                runtime.message_expiry_request = Some((observed, Some(after)));
-                runtime.message_expiry_retry = true;
+            let page = (observed, Some(after));
+            runtime.message_sweep.page = if retry {
+                message_sweep::Page::Again {
+                    page,
+                    unknown: 1,
+                    from: wait_bound::OwedInstant::NONE,
+                }
             } else {
-                runtime.message_expiry_after = Some(after);
-                runtime.message_expiry_observation = Some(observed);
-            }
-            runtime.message_scan_left = true;
+                message_sweep::Page::Next(page)
+            };
             let _ = runtime.wake.take();
             let _ = signals(runtime);
             assert_eq!(
@@ -185,14 +185,12 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
                 "retry={retry}: the refused sweep was not sent once a place was freed"
             );
             assert_eq!(
-                runtime.message_expiry_request,
+                runtime.message_sweep.request(),
                 Some((observed, Some(after)))
             );
-            assert!(!runtime.message_expiry_retry);
+            assert!(!runtime.message_sweep.asks_again());
             lane.release(runtime);
-            runtime.message_expiry_request = None;
-            runtime.message_expiry_after = None;
-            runtime.message_expiry_retry_attempts = 0;
+            runtime.message_sweep.page = message_sweep::Page::Rest;
         }
     });
 }
@@ -232,21 +230,21 @@ fn a_sweep_the_durable_store_refuses_unwritten_is_sent_again_until_it_writes() {
                     runtime
                         .turn_at(clock.now())
                         .expect("the run goes on after a sweep refused unwritten");
-                    pauses.extend(runtime.message_expiry_deferred.get());
+                    pauses.extend(runtime.message_sweep.deferred());
                 }
                 pauses.len()
             };
             runtime.writer.direct_mut().refuse_writes(true);
             let pauses = turns(runtime, 100);
             assert!(
-                (usize::from(MESSAGE_EXPIRY_RETRIES) + 1..=10).contains(&pauses),
+                (usize::from(message_sweep::RETRIES) + 1..=10).contains(&pauses),
                 "one second holds {pauses} pauses"
             );
             assert_eq!(retained(), 1);
             runtime.writer.direct_mut().refuse_writes(false);
             turns(runtime, 20);
             assert_eq!(retained(), 0);
-            assert!(runtime.message_expiry_request.is_none());
+            assert!(runtime.message_sweep.request().is_none());
         },
     );
 }

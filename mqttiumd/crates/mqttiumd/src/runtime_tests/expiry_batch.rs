@@ -33,9 +33,9 @@ fn a_full_message_expiry_sweep_is_applied_and_starves_nothing() {
                 target: SessionId::new(1 << 40 | raw),
             })
             .collect();
-        runtime.message_expiry_input = Some(Input::MessagesExpired {
-            deliveries: BoundedVec::from_slice(&removed, bound).unwrap(),
-        });
+        runtime.message_sweep.removed = Some(message_sweep::Removed::new(
+            BoundedVec::from_slice(&removed, bound).unwrap(),
+        ));
         runtime.packet(generation, 0xC0, Vec::new()).unwrap();
         runtime.drain_inputs().unwrap();
         assert!(
@@ -44,7 +44,7 @@ fn a_full_message_expiry_sweep_is_applied_and_starves_nothing() {
             runtime.inputs
         );
         assert!(
-            runtime.message_expiry_input.is_none(),
+            runtime.message_sweep.removed.is_none(),
             "a full sweep's removal is applied"
         );
         assert_eq!(served_frame(runtime, &mut client).0, 0xD0);

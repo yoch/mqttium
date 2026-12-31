@@ -152,7 +152,7 @@ fn an_open_of_a_removed_user_applied_after_the_events_step_ends_the_event() {
                 r.reload
                     .event
                     .as_deref()
-                    .is_some_and(|event| event.purge_done && !event.page_out)
+                    .is_some_and(|event| event.walk == reload::Walk::Done)
             },
             |_, _| {},
         )
@@ -1208,9 +1208,9 @@ fn a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it
         assert_eq!(runtime.owner.queued_count(session), Some(5));
         // The sweep is sent; its answer is held by the test.
         fake.set(reading(START + 2_000_000_000));
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
-        assert!(runtime.message_expiry_request.is_some(), "no sweep");
+        assert!(runtime.message_sweep.request().is_some(), "no sweep");
         let sweep = next_control_reply(runtime);
         assert!(
             matches!(&sweep, ControlResponse::MessageExpiry { result: Ok(s), .. }
@@ -1244,7 +1244,7 @@ fn a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it
                 }
                 2 if until.is_some() && r.reload_expired_held() == Some((1, true)) => {
                     assert!(
-                        r.message_expiry_request.is_some(),
+                        r.message_sweep.request().is_some(),
                         "the sweep's answer is not outstanding at the refusal"
                     );
                     REFUSE_PURGED.with(|refuse| refuse.set(false));
@@ -1268,8 +1268,8 @@ fn a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it
         assert_eq!(phase, 3, "the event never waited on a refused batch");
         assert!(served.is_ok(), "the event did not end: {served:?}");
         turns_until(runtime, Instant::now, |r| {
-            r.message_expiry_request.is_none()
-                && r.message_expiry_input.is_none()
+            r.message_sweep.request().is_none()
+                && r.message_sweep.removed.is_none()
                 && r.inputs.is_empty()
                 && r.inflight.is_empty()
         });
@@ -1296,7 +1296,7 @@ fn advance_mid_pass(runtime: &Runtime<'_>) {
         .reload
         .event
         .as_deref()
-        .is_some_and(|event| event.retry_at.get().is_some())
+        .is_some_and(|event| event.deferred().is_some())
         && let Some(by) = MID_PASS.with(std::cell::Cell::take)
     {
         std::mem::forget(Frozen::at(crate::mono::now() + by));
@@ -1333,17 +1333,17 @@ fn a_retry_instant_passed_within_a_pass_is_acted_on_by_the_next_pass() {
             |r, until| {
                 let event = r.reload.event.as_deref();
                 match phase {
-                    0 if event.is_some_and(|e| e.page_out && e.retry_at.get().is_none()) => {
+                    0 if event.is_some_and(|e| e.asked()) => {
                         // Twice the store's retry pause.
                         MID_PASS.with(|by| by.set(Some(Duration::from_millis(100))));
                         phase = 1;
                     }
-                    1 if event.is_some_and(|e| e.retry_at.get().is_some()) => {
-                        let retry = event.and_then(|e| e.retry_at.get()).unwrap();
+                    1 if event.is_some_and(|e| e.deferred().is_some()) => {
+                        let retry = event.and_then(|e| e.deferred()).unwrap();
                         let now = clock.now();
                         assert!(retry <= now, "the clock did not pass the retry instant");
                         assert!(
-                            !event.is_some_and(|e| e.page_out),
+                            !event.is_some_and(|e| e.asked()),
                             "the page was sent in the pass that read its deferral"
                         );
                         // The pass ran at the instant its hook left behind.
@@ -1385,7 +1385,7 @@ fn a_retry_instant_passed_within_a_pass_is_acted_on_by_the_next_pass() {
                             "the clock moved before the page"
                         );
                         assert!(
-                            event.is_none_or(|e| e.page_out || e.purge_done),
+                            event.is_none_or(|e| e.asked() || e.walk == reload::Walk::Done),
                             "the next pass did not send the page"
                         );
                         phase = 3;

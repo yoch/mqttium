@@ -105,6 +105,21 @@ pub(super) struct Reload {
     pub(super) test_mid_pass: Option<fn(&Runtime<'_>)>,
 }
 
+type DeferredUntil =
+    super::wait_bound::OwedInstant<{ super::wait_bound::DeadlineSource::PolicyReload as u8 }>;
+
+/// Where the purge of a reload is in the queued deliveries, read page after
+/// page from a cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Walk {
+    /// The page after this cursor is to be asked, from this instant if the
+    /// store deferred it.
+    Owed(Option<DeliveryId>, DeferredUntil),
+    /// It is with the writer.
+    Asked(Option<DeliveryId>),
+    Done,
+}
+
 /// A reload under way, from its parse to the end of its work; or the
 /// total pass of start-up, which has no file to install (`parsed` none)
 /// and checks every stored session's queue (`PurgeScope::All`).
@@ -131,13 +146,7 @@ pub(super) struct Event {
     revoking: BTreeSet<SessionId>,
     /// The reconcile request has been sent and the policy swapped.
     swapped: bool,
-    /// A page of the request waits for its answer.
-    pub(super) page_out: bool,
-    cursor: Option<DeliveryId>,
-    pub(super) purge_done: bool,
-    /// A page deferred by the store is sent again from here.
-    pub(super) retry_at:
-        super::wait_bound::OwedInstant<{ super::wait_bound::DeadlineSource::PolicyReload as u8 }>,
+    pub(super) walk: Walk,
     /// The store deferred the page the event waits for, at least once: the
     /// stall is journalled at the first deferral only.
     stalled: bool,
@@ -163,6 +172,28 @@ pub(super) struct Event {
 }
 
 impl Event {
+    /// The last delivery that the purge read, until it is over.
+    fn cursor(&self) -> Option<DeliveryId> {
+        match self.walk {
+            Walk::Owed(cursor, _) | Walk::Asked(cursor) => cursor,
+            Walk::Done => None,
+        }
+    }
+
+    /// Until when the store deferred a page.
+    pub(super) fn deferred(&self) -> Option<Instant> {
+        match self.walk {
+            Walk::Owed(_, from) => from.get(),
+            Walk::Asked(_) | Walk::Done => None,
+        }
+    }
+
+    /// Whether a page is with the writer (tests and traces).
+    #[cfg(any(test, feature = "model-trace"))]
+    pub(super) fn asked(&self) -> bool {
+        matches!(self.walk, Walk::Asked(_))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         generation: u64,
@@ -189,10 +220,7 @@ impl Event {
             revoking_at_start: sessions.len(),
             revoking: sessions,
             swapped: false,
-            page_out: false,
-            cursor: None,
-            purge_done: false,
-            retry_at: super::wait_bound::OwedInstant::NONE,
+            walk: Walk::Owed(None, DeferredUntil::NONE),
             stalled: false,
             page_blocked: false,
             expired: VecDeque::new(),
@@ -614,7 +642,8 @@ impl Runtime<'_> {
     pub(super) fn reload_reached(&self) -> Option<(bool, Option<DeliveryId>, bool, usize)> {
         let event = self.reload.event.as_deref()?;
         let sessions = self.owner.session_owners().len();
-        Some((event.swapped, event.cursor, event.purge_done, sessions))
+        let done = event.walk == Walk::Done;
+        Some((event.swapped, event.cursor(), done, sessions))
     }
 
     /// One step of the event, every turn while it lasts: the request is
@@ -626,14 +655,7 @@ impl Runtime<'_> {
         let Some(event) = self.reload.event.as_deref() else {
             return Ok(());
         };
-        let (swapped, page_out, purge_done, retry_at, cursor) = (
-            event.swapped,
-            event.page_out,
-            event.purge_done,
-            event.retry_at.get(),
-            event.cursor,
-        );
-        if !swapped {
+        if !event.swapped {
             // Every admission drafted under the old policy (a business
             // `Persist`, of the store's ordinary lane) is with the writer
             // before the request: they commit before its purge (the
@@ -641,7 +663,7 @@ impl Runtime<'_> {
             // admission and is not waited for. Until the swap no business
             // packet is read: a steady stream of them cannot keep drafted
             // admissions in the box while the writer's lane is full.
-            if self.owner.outbox().business_persists() != 0 || !self.reload_send_page(None)? {
+            if self.owner.outbox().business_persists() != 0 || !self.reload_send_page()? {
                 self.business_reserve = usize::MAX;
                 return Ok(());
             }
@@ -650,8 +672,10 @@ impl Runtime<'_> {
             event.swapped = true;
             let policy = event.policy.clone();
             self.swap_access(policy);
-        } else if !page_out && !purge_done && retry_at.is_none_or(|at| now >= at) {
-            self.reload_send_page(cursor)?;
+        } else if let Walk::Owed(_, from) = event.walk
+            && from.get().is_none_or(|at| now >= at)
+        {
+            self.reload_send_page()?;
         }
         self.reload_revoke()?;
         let event = self.reload.event.as_deref().expect("an event");
@@ -744,8 +768,7 @@ impl Runtime<'_> {
     /// left and none being opened.
     fn reload_done(&self, event: &Event) -> bool {
         event.swapped
-            && event.purge_done
-            && !event.page_out
+            && event.walk == Walk::Done
             && event.expired.is_empty()
             && self.reload_revocations(event).next().is_none()
             && !self.reload_opening(event)
@@ -768,10 +791,8 @@ impl Runtime<'_> {
         if !event.swapped {
             return !event.page_blocked && self.owner.outbox().business_persists() == 0;
         }
-        if (!event.page_out
-            && !event.purge_done
-            && !event.page_blocked
-            && event.retry_at.get().is_none())
+        if (!event.page_blocked
+            && matches!(event.walk, Walk::Owed(_, from) if from.get().is_none()))
             || (!event.expired.is_empty() && !event.expired_refused)
         {
             return true;
@@ -786,10 +807,7 @@ impl Runtime<'_> {
     /// wakes the coordinator).
     pub(super) fn reload_due(&self) -> Option<Instant> {
         let event = self.reload.event.as_deref()?;
-        if event.page_out || event.purge_done || event.page_blocked {
-            return None;
-        }
-        event.retry_at.get()
+        event.deferred().filter(|_| !event.page_blocked)
     }
 
     /// Whether the event holds purged deliveries the drain may take now.
@@ -832,10 +850,11 @@ impl Runtime<'_> {
         }
     }
 
-    /// Sends a page of the reconcile request from `cursor`; false when the
+    /// Sends the page of the reconcile request that is owed; false when the
     /// lane has no room (sent again on a later turn).
-    fn reload_send_page(&mut self, cursor: Option<DeliveryId>) -> Result<bool, Failure> {
+    fn reload_send_page(&mut self) -> Result<bool, Failure> {
         let event = self.reload.event.as_deref().expect("an event");
+        let cursor = event.cursor();
         // The rules unchanged, the request swaps the writer's copy of the
         // policy and reads no row.
         let scope = if event.purge {
@@ -865,8 +884,7 @@ impl Runtime<'_> {
                 // answer waits in its local queue, unsignalled.
                 self.progress = self.progress.wrapping_add(1);
                 let event = self.reload.event.as_deref_mut().expect("an event");
-                event.page_out = true;
-                event.retry_at.set(None);
+                event.walk = Walk::Asked(cursor);
                 event.page_blocked = false;
                 Ok(true)
             }
@@ -890,22 +908,25 @@ impl Runtime<'_> {
     ) -> Result<(), Failure> {
         let judged = self.clock_now();
         let retry_at = judged + PAGE_RETRY;
-        let Some(event) = self
-            .reload
-            .event
-            .as_deref_mut()
-            .filter(|event| event.page_out && event.generation == generation)
+        let Some((event, cursor)) = (self.reload.event.as_deref_mut())
+            .filter(|event| event.generation == generation)
+            .and_then(|event| match event.walk {
+                Walk::Asked(cursor) => Some((event, cursor)),
+                Walk::Owed(..) | Walk::Done => None,
+            })
         else {
             return Err(Failure::plain("unexpected_policy_reconcile_result"));
         };
         #[cfg(feature = "model-trace")]
         trace::page_answered();
-        event.page_out = false;
         match result {
             Ok(page) => {
                 event.pages += u64::from(event.purge);
-                event.cursor = page.next;
-                event.purge_done = !page.more;
+                event.walk = if page.more {
+                    Walk::Owed(page.next, DeferredUntil::NONE)
+                } else {
+                    Walk::Done
+                };
                 event.stalled = false;
                 if !page.removed.is_empty() {
                     event.purged_obligations += page.removed.len() as u64;
@@ -916,11 +937,10 @@ impl Runtime<'_> {
             // Nothing was written: the same page is sent again, as often
             // as the store defers it; the new policy stays in force.
             Err(ReadError::Unavailable) => {
-                event.retry_at.defer(judged, retry_at);
+                event.walk = Walk::Owed(cursor, DeferredUntil::deferred(judged, retry_at));
                 if std::mem::replace(&mut event.stalled, true) {
                     return Ok(());
                 }
-                let cursor = event.cursor;
                 self.events
                     .emit(
                         "policy_reload_deferred",
@@ -1087,10 +1107,10 @@ impl Runtime<'_> {
     pub(super) fn reload_pages(&self) -> Option<(bool, bool, u64, bool)> {
         self.reload.event.as_deref().map(|event| {
             (
-                event.page_out,
-                event.cursor.is_some(),
+                event.asked(),
+                event.cursor().is_some(),
                 event.purged_obligations,
-                event.retry_at.get().is_some(),
+                event.deferred().is_some(),
             )
         })
     }

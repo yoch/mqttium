@@ -98,7 +98,7 @@ fn the_wait_ends_when_a_deferred_page_is_due() {
         until_reconciled(runtime, |r| r.reload_pages().is_some_and(|p| p.3));
         let now = Instant::now();
         // Nothing else bounds the wait meanwhile.
-        runtime.message_expiry_scan = now + Duration::from_secs(60);
+        runtime.message_sweep.last = now + Duration::from_secs(60);
         runtime.scalars_moved();
         let until = runtime.wait_until(now);
         assert!(
@@ -214,9 +214,9 @@ fn a_purge_page_read_before_a_sweeps_answer_loses_neither() {
         }
         assert_eq!(runtime.owner.queued_count(session), Some(5));
         clock.set(reading(START + 2_000_000_000));
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
-        let first = runtime.message_expiry_request.expect("a sweep");
+        let first = runtime.message_sweep.request().expect("a sweep");
         let sweep = next_control_reply(runtime);
         let removed = match &sweep {
             ControlResponse::MessageExpiry { result: Ok(s), .. } => Some(s.removed.len()),
@@ -244,13 +244,13 @@ fn a_purge_page_read_before_a_sweeps_answer_loses_neither() {
             "the sweep's answer was discarded"
         );
         until_reconciled(runtime, |r| {
-            r.reload.event.is_none() && r.message_expiry_input.is_none()
+            r.reload.event.is_none() && r.message_sweep.removed.is_none()
         });
         // The sweep goes on to its end.
         turns_until(runtime, Instant::now, |r| {
-            r.message_expiry_request.is_none()
-                && r.message_expiry_after.is_none()
-                && r.message_expiry_input.is_none()
+            r.message_sweep.request().is_none()
+                && r.message_sweep.cursor().is_none()
+                && r.message_sweep.removed.is_none()
                 && r.inputs.is_empty()
         });
         assert_eq!(obligations(directory), 0);
@@ -260,11 +260,12 @@ fn a_purge_page_read_before_a_sweeps_answer_loses_neither() {
             "a batch of removals was not applied"
         );
         clock.set(reading(START + 3_000_000_000));
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
         assert!(
             runtime
-                .message_expiry_request
+                .message_sweep
+                .request()
                 .is_some_and(|request| request != first),
             "no later sweep was sent"
         );
@@ -350,7 +351,7 @@ fn a_lost_sweep_answer_under_a_queue_bound_stops_the_run() {
         assert_eq!(runtime.owner.queued_count(session), Some(1));
         clock.set(reading(START + 2_000_000_000));
         std::fs::write(controls.0.join("drop-next-message-expire-result"), b"drop").unwrap();
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
         let unknown = next_control_reply(runtime);
         assert!(matches!(
@@ -366,7 +367,7 @@ fn a_lost_sweep_answer_under_a_queue_bound_stops_the_run() {
                 let reply = next_control_reply(runtime);
                 runtime.apply_control_response(reply).unwrap();
                 until(runtime, |r| {
-                    r.inputs.is_empty() && r.message_expiry_input.is_none()
+                    r.inputs.is_empty() && r.message_sweep.removed.is_none()
                 });
                 assert_eq!(
                     runtime.owner.queued_count(session),

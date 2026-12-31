@@ -439,12 +439,12 @@ fn a_store_that_does_not_answer_a_clock_checkpoint_costs_one_bound() {
         Hooks::default(),
         |runtime, _| {
             gate.close();
-            runtime.clock_checkpoint = Some((sample(0), Instant::now()));
+            runtime.anchor.write = clock_anchor::Write::Asked(sample(0));
             let mut stop = runtime.stop_wait(BOUND);
             let stopped = runtime.shutdown_sessions(&mut stop);
             assert_eq!(code(stopped), Err("shutdown_incomplete"));
             let took = allowed_to_the_writer(&mut stop);
-            runtime.clock_checkpoint = None;
+            runtime.anchor.write = clock_anchor::Write::None;
             gate.free();
             assert!(took < BOUND, "another bound: {took:?}");
         },

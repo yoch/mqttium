@@ -82,10 +82,10 @@ impl Runtime<'_> {
         json!({
             "g": event.generation,
             "swapped": event.swapped,
-            "page_out": event.page_out,
+            "page_out": event.asked(),
             "pages": event.pages,
-            "purge_done": event.purge_done,
-            "retry": event.retry_at.get().is_some(),
+            "purge_done": event.walk == super::Walk::Done,
+            "retry": event.deferred().is_some(),
             "blocked": event.page_blocked,
             "expired": event.expired.len(),
             "refused": event.expired_refused,

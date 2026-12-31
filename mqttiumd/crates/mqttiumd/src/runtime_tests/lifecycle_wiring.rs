@@ -98,11 +98,9 @@ fn lose(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
 }
 
 fn expiry_live(runtime: &Runtime<'_>) -> bool {
-    let mut ops = Vec::new();
-    runtime.owner.copy_lifecycle_ops(&mut ops);
-    ops.iter().any(|op| {
+    runtime.owner.lifecycle_ops().any(|op| {
         matches!(
-            runtime.owner.lifecycle_action_of(*op),
+            runtime.owner.lifecycle_action_of(op),
             Some(SessionAction::Expire { .. })
         )
     })

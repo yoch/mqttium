@@ -584,12 +584,11 @@ impl Owner {
     pub fn lifecycle_count(&self) -> usize {
         self.lifecycle.len()
     }
-    /// Copies every live session lifecycle operation ID into `out`.
-    pub fn copy_lifecycle_ops(&self, out: &mut alloc::vec::Vec<OperationId>) {
-        out.clear();
-        for flight in &self.lifecycle {
-            out.push(flight.in_flight.operation);
-        }
+    /// The operations of the session lifecycle that are not over.
+    pub fn lifecycle_ops(&self) -> impl Iterator<Item = OperationId> + '_ {
+        self.lifecycle
+            .iter()
+            .map(|flight| flight.in_flight.operation)
     }
     /// Returns the live session lifecycle operation associated with `connection`, if any.
     #[must_use]

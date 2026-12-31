@@ -19,15 +19,14 @@ fn a_stored_scalar_bound_that_an_input_moved_is_caught_by_the_oracle() {
             runtime.wait_bound.get().valid,
             "a wait at rest did not keep the scalar bound"
         );
-        // A continuation of a sweep is owed at once, and the stored bound
+        // A page of a sweep that the store deferred, and the stored bound
         // is not discarded: the oracle refuses the wait.
-        let after = ExpiryCursor::AfterPublication(mqttiumd_contract::ids::PublicationId::new(
-            runtime.incarnation,
-            runtime.epoch,
-            LogicalOwnerId::new(0),
-            mqttiumd_contract::ids::PublicationSeq::new(1),
-        ));
-        runtime.message_expiry_after = Some(after);
+        let at = now + Duration::from_millis(5);
+        runtime.message_sweep.page = message_sweep::Page::Again {
+            page: (runtime.message_sweep.seen.expect("a sweep"), None),
+            unknown: 0,
+            from: wait_bound::OwedInstant::deferred(now, at),
+        };
         let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.after_pass(true, true, now);
         }))
@@ -38,10 +37,10 @@ fn a_stored_scalar_bound_that_an_input_moved_is_caught_by_the_oracle() {
             message.contains("the stored wait bound is late"),
             "caught for another reason: {message}"
         );
-        // Discarded, the bound is computed again: the sweep is due now.
+        // Discarded, the bound is computed again: that instant.
         runtime.scalars_moved();
-        assert_eq!(wait_after(runtime, now), Some(Some(now)));
-        runtime.message_expiry_after = None;
+        assert_eq!(wait_after(runtime, now), Some(Some(at)));
+        runtime.message_sweep.page = message_sweep::Page::Rest;
         runtime.scalars_moved();
         assert_eq!(wait_after(runtime, now), Some(None));
     });

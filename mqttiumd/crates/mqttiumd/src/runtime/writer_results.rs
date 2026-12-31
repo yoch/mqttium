@@ -151,113 +151,22 @@ impl Runtime<'_> {
                 )?;
             }
             ControlResponse::MessageExpiryUnknown { now, after } => {
-                if self.message_expiry_request != Some((now, after)) {
-                    return self.ignore_message_expiry_result(now, after, "stale_unknown");
-                }
-                // The page may have committed: sent again, it finds
-                // nothing, and under a queue bound the copies it removed
-                // would stay counted. The run stops; the next start's
-                // recovery counts what is queued.
-                if self.owner.queue_bounded() {
-                    return Err(Failure::plain("message_expiry_result_unknown"));
-                }
-                self.message_expiry_retry = true;
-                self.message_scan_left = true;
-                self.scalars_moved();
+                self.sweep_unknown((now, after))?;
             }
             ControlResponse::MessageExpiryDeferred { now, after } => {
-                if self.message_expiry_request != Some((now, after)) {
-                    return self.ignore_message_expiry_result(now, after, "stale_deferred");
-                }
-                // Nothing was written: the same page is sent again after a
-                // pause, as often as the store defers it.
-                self.message_expiry_retry = true;
-                let judged = self.clock_now();
-                self.message_expiry_deferred
-                    .defer(judged, judged + MAINTENANCE_DEFERRED);
-                self.scalars_moved();
+                self.sweep_deferred((now, after))?;
             }
             ControlResponse::ClockCheckpointDeferred { expected, reading } => {
-                if self.clock_checkpoint.map(|(r, _)| r) != Some(reading)
-                    || expected != self.clock_anchor
-                {
-                    return Err(Failure::plain("clock_checkpoint_correlation"));
-                }
-                // Nothing was written: submitted again after a pause.
-                self.clock_checkpoint = None;
-                let judged = self.clock_now();
-                self.clock_checkpoint_deferred
-                    .defer(judged, judged + MAINTENANCE_DEFERRED);
-                self.scalars_moved();
+                self.anchor_deferred(expected, reading)?;
             }
             ControlResponse::MessageExpiry { now, after, result } => {
-                if self.message_expiry_request != Some((now, after))
-                    || self.message_expiry_input.is_some()
-                {
-                    return self.ignore_message_expiry_result(now, after, "stale_known");
-                }
-                let sweep = result?;
-                // The worker's cloneable reply may share its immutable result with
-                // a duplicate. Copy only its bounded absolute removal knowledge.
-                if sweep.removed.len() > mqttiumd_store_api::MESSAGE_EXPIRY_SWEEP_DELIVERIES {
-                    return Err(Failure::plain("message_expiry_reply_budget"));
-                }
-                let removed = BoundedVec::from_slice(sweep.removed.as_slice(), sweep.removed.len())
-                    .ok_or_else(|| Failure::plain("message_expiry_reply_budget"))?;
-                if self.message_expiry_retry_attempts != 0 {
-                    let mut details = crate::writer::message_expiry_details(now, after);
-                    details["attempt"] = json!(self.message_expiry_retry_attempts);
-                    details["removed"] = json!(removed.len());
-                    self.events
-                        .emit("message_expiry_retry_applied", json!({"details":details}))
-                        .map_err(event_failure)?;
-                }
-                self.message_expiry_after = sweep.next;
-                self.message_scan_left = sweep.next.is_some();
-                self.message_expiry_scan = self.clock_now();
-                self.message_expiry_request = None;
-                self.message_expiry_retry = false;
-                self.message_expiry_retry_attempts = 0;
-                self.scalars_moved();
-                if !removed.is_empty() {
-                    self.message_expiry_input = Some(Input::MessagesExpired {
-                        deliveries: removed,
-                    });
-                    self.message_expiry_refused = false;
-                }
+                self.sweep_answered((now, after), result)?;
             }
             ControlResponse::ClockCheckpoint {
                 expected,
                 reading,
                 result,
-            } => {
-                if self.clock_checkpoint.map(|(r, _)| r) != Some(reading)
-                    || expected != self.clock_anchor
-                {
-                    return Err(Failure::plain("clock_checkpoint_correlation"));
-                }
-                self.clock_anchor = result?;
-                self.clock_checkpoint = None;
-                self.clock_checkpoint_deferred.set(None);
-                // A command may have moved the anchor past this reading, with
-                // the civil time of the anchor before: asked again then.
-                let written = self.clock_anchor.reading;
-                if written.ticks_since(reading).is_some() && same_civil(written, reading) {
-                    self.last_clock_checkpoint = self.clock_now();
-                    self.checkpoint_degraded = false;
-                }
-                self.events
-                    .emit(
-                        "session_clock_checkpoint",
-                        json!({
-                            "details": {
-                                "logical": self.clock_anchor.logical.to_string(),
-                                "tick": self.clock_anchor.reading.tick.to_string(),
-                            },
-                        }),
-                    )
-                    .map_err(event_failure)?;
-            }
+            } => self.anchor_written(expected, reading, result)?,
             ControlResponse::Wills { effect, result } => {
                 let taken = self.will_reads.take();
                 self.writer_pending -= usize::from(taken.is_some());
@@ -283,19 +192,6 @@ impl Runtime<'_> {
             }
         }
         Ok(())
-    }
-
-    fn ignore_message_expiry_result(
-        &self,
-        now: MessageTime,
-        after: Option<ExpiryCursor>,
-        code: &'static str,
-    ) -> Result<(), Failure> {
-        let mut details = crate::writer::message_expiry_details(now, after);
-        details["code"] = json!(code);
-        self.events
-            .emit("message_expiry_result_ignored", json!({"details":details}))
-            .map_err(event_failure)
     }
 
     #[inline]

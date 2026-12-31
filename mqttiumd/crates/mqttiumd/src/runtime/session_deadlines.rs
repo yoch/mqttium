@@ -37,13 +37,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// The age of the last durable clock checkpoint at which the next one is
-/// requested, while the anchor is used (`Runtime::anchor_is_used`, `>=`).
-pub(super) const CHECKPOINT_PERIOD: Duration = Duration::from_secs(30);
-/// The age past which a checkpoint not yet recorded is reported late
-/// (`>`, strict).
-pub(super) const CHECKPOINT_LATE: Duration = Duration::from_secs(31);
-
 /// Whether the expiry on `clock` is owed a boot-time timer: the clock
 /// reads `CLOCK_BOOTTIME`, and (tests) the coordinator's clock is the
 /// host's, not one a test froze and moves by hand, whose replays no host
@@ -65,9 +58,8 @@ pub(super) struct ExpiryTimer {
     pub(super) queued: bool,
 }
 
-/// The expiry timers of the detached sessions, their deadlines, earliest
-/// first, and the state of the durable clock checkpoint's submission (module
-/// documentation).
+/// The expiry timers of the detached sessions and their deadlines, earliest
+/// first (module documentation).
 #[derive(Default)]
 pub(super) struct SessionDeadlines {
     timers: BTreeMap<SessionId, ExpiryTimer>,
@@ -76,10 +68,6 @@ pub(super) struct SessionDeadlines {
     /// When a Will that waits for its delay may come due, at the soonest
     /// (`Owner::next_will`), after the last pass.
     pub(super) next_will: Option<u64>,
-    /// The checkpoint request the last pass offered was refused for want
-    /// of room in the writer's control lane: its submission waits for the
-    /// lane's space signal, not for an instant. Cleared by each pass.
-    pub(super) checkpoint_refused: bool,
     boot: Boot,
     /// The fallback the journal last reported (`fallback_changed`).
     reported: Option<Fallback>,

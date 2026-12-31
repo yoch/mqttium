@@ -275,13 +275,13 @@ fn a_checkpoint_refused_through_both_thresholds_waits_for_space() {
                 .unwrap();
             let frozen = crate::mono::Frozen::at(Instant::now());
             let mut tick = START;
-            runtime.last_clock_checkpoint = frozen.now();
+            runtime.anchor.written = frozen.now();
             let base = frozen.now();
             let degrade = base + Duration::from_secs(31) + Duration::from_nanos(1);
             advance(&clock, &frozen, &mut tick, 30 * SECOND);
             let now = frozen.now();
             let until = wait_after(runtime, now);
-            assert!(runtime.clock_checkpoint.is_none(), "the lane took it");
+            assert!(!runtime.anchor.asked(), "the lane took it");
             assert!(
                 !ticked_for_sessions(runtime, now),
                 "the checkpoint is still a tick obligation"
@@ -292,13 +292,13 @@ fn a_checkpoint_refused_through_both_thresholds_waits_for_space() {
             );
             advance(&clock, &frozen, &mut tick, SECOND);
             runtime.turn_at(frozen.now()).unwrap();
-            assert!(!runtime.checkpoint_degraded, "degraded at 31 s");
+            assert!(!runtime.anchor.late, "degraded at 31 s");
             advance(&clock, &frozen, &mut tick, 1);
             assert_eq!(frozen.now(), degrade);
             runtime.turn_at(frozen.now()).unwrap();
-            assert!(runtime.checkpoint_degraded, "not degraded after 31 s");
+            assert!(runtime.anchor.late, "not degraded after 31 s");
             assert_eq!(degraded_rows(directory), 1);
-            assert!(runtime.clock_checkpoint.is_none(), "the lane took it");
+            assert!(!runtime.anchor.asked(), "the lane took it");
             let _ = runtime.wake.take();
             assert!(matches!(lane.try_recv(), Ok(ControlRequest::Barrier)));
             assert!(
@@ -314,7 +314,7 @@ fn a_checkpoint_refused_through_both_thresholds_waits_for_space() {
                 submitted = lane.try_recv();
             }
             assert!(
-                runtime.clock_checkpoint.is_some(),
+                runtime.anchor.asked(),
                 "the signalled pass did not submit the checkpoint"
             );
             assert!(matches!(
@@ -337,12 +337,12 @@ fn an_accepted_checkpoint_left_unanswered_degrades_at_its_instant() {
         with_held_control_lane(runtime, 4, |runtime, lane| {
             let frozen = crate::mono::Frozen::at(Instant::now());
             let mut tick = START;
-            runtime.last_clock_checkpoint = frozen.now();
+            runtime.anchor.written = frozen.now();
             let degrade = frozen.now() + Duration::from_secs(31) + Duration::from_nanos(1);
             advance(&clock, &frozen, &mut tick, 30 * SECOND);
             let now = frozen.now();
             let until = wait_after(runtime, now);
-            assert!(runtime.clock_checkpoint.is_some(), "not submitted at 30 s");
+            assert!(runtime.anchor.asked(), "not submitted at 30 s");
             assert!(matches!(
                 lane.try_recv(),
                 Ok(ControlRequest::ClockCheckpoint { .. })
@@ -357,7 +357,7 @@ fn an_accepted_checkpoint_left_unanswered_degrades_at_its_instant() {
             );
             advance(&clock, &frozen, &mut tick, SECOND + 1);
             runtime.turn_at(frozen.now()).unwrap();
-            assert!(runtime.checkpoint_degraded, "not degraded after 31 s");
+            assert!(runtime.anchor.late, "not degraded after 31 s");
             runtime.turn_at(frozen.now()).unwrap();
             assert_eq!(degraded_rows(directory), 1, "recorded once");
         });
@@ -595,11 +595,11 @@ fn overdue_deadlines_recovered_at_start_up_are_queued_at_once() {
         // every deadline, at a later reading.
         let now_tick = START + 50 * SECOND;
         clock.set(reading(now_tick));
-        runtime.clock_anchor = SessionClockAnchor {
+        runtime.anchor.stored = SessionClockAnchor {
             reading: reading(now_tick),
             logical: latest + 10 * SECOND,
         };
-        runtime.clock = Arc::new(BrokerClock::new(clock.clone(), runtime.clock_anchor));
+        runtime.clock = Arc::new(BrokerClock::new(clock.clone(), runtime.anchor.stored));
         let timers = runtime.session_deadlines.timers().clone();
         runtime.session_deadlines = SessionDeadlines::restored(timers);
         assert_eq!(
@@ -721,12 +721,12 @@ fn the_oracle_rejects_a_missing_overdue_session_deadline() {
                 advance(&clock, &frozen, &mut tick, 6 * SECOND);
                 let now = frozen.now();
                 let age = if refused { 40 } else { 5 };
-                runtime.last_clock_checkpoint = now - Duration::from_secs(age);
-                runtime.anchor_used = true;
+                runtime.anchor.written = now - Duration::from_secs(age);
+                runtime.anchor.used = true;
                 runtime.turn_at(now).unwrap();
                 assert!(!queued(runtime, session));
                 if refused {
-                    assert!(runtime.checkpoint_degraded && runtime.clock_checkpoint.is_none());
+                    assert!(runtime.anchor.late && !runtime.anchor.asked());
                     assert_eq!(runtime.session_wait_until(now), None);
                 } else {
                     assert_eq!(
@@ -818,7 +818,7 @@ fn with_a_clock_not_known(test: impl Fn(&mut Runtime<'_>, &FakeClock, &Path)) {
         |runtime, clock, directory| {
             clock.set(SessionClockReading { civil: 0, ..SET });
             detached(runtime, b"clock-not-known", 3600);
-            assert_eq!(runtime.clock_anchor.reading.civil, 0);
+            assert_eq!(runtime.anchor.stored.reading.civil, 0);
             test(runtime, clock, directory);
         },
     );
@@ -848,7 +848,7 @@ fn anchors(directory: &Path) -> usize {
 fn a_clean_stop_anchors_a_clock_that_was_set() {
     let stop = |runtime: &mut Runtime<'_>| {
         runtime.shutdown_within(Duration::from_secs(10)).unwrap();
-        runtime.clock_anchor.reading.civil
+        runtime.anchor.stored.reading.civil
     };
     with_a_clock_not_known(|runtime, _, directory| {
         assert_eq!((stop(runtime), anchors(directory)), (0, 0));
@@ -862,14 +862,14 @@ fn a_clean_stop_anchors_a_clock_that_was_set() {
         clock.set(SET);
         runtime.writer.direct_mut().refuse_writes(true);
         assert_eq!((stop(runtime), anchors(directory)), (0, 1));
-        assert!(runtime.clock_checkpoint_deferred.get().is_some());
+        assert!(runtime.anchor.deferred().is_some());
     });
     // Known already, then corrected backwards by a minute, or not.
     for (corrected, written) in [(60 * SECOND, true), (0, false)] {
         with_a_clock_not_known(|runtime, clock, directory| {
             clock.set(SET);
-            runtime.last_clock_checkpoint = Instant::now() - Duration::from_secs(30);
-            passes_until(runtime, |r| r.clock_anchor.reading.civil != 0);
+            runtime.anchor.written = Instant::now() - Duration::from_secs(30);
+            passes_until(runtime, |r| r.anchor.stored.reading.civil != 0);
             let before = anchors(directory);
             clock.set(SessionClockReading {
                 civil: CIVIL - corrected,
@@ -889,10 +889,10 @@ fn a_checkpoint_is_done_when_the_anchor_says_what_the_civil_clock_says() {
     with_a_clock_not_known(|runtime, clock, directory| {
         clock.set(SET);
         let late = Instant::now() - Duration::from_secs(30);
-        runtime.last_clock_checkpoint = late;
-        runtime.anchor_used = true;
-        passes_until(runtime, |r| r.last_clock_checkpoint != late);
-        assert_eq!(runtime.clock_anchor.reading, SET);
+        runtime.anchor.written = late;
+        runtime.anchor.used = true;
+        passes_until(runtime, |r| r.anchor.written != late);
+        assert_eq!(runtime.anchor.stored.reading, SET);
         assert_eq!(anchors(directory), 2);
     });
 }
@@ -905,10 +905,10 @@ fn an_anchor_that_nothing_used_is_due_and_not_late() {
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
         let _skips = SkipEmptySweeps::on();
         let unused = Instant::now() - Duration::from_secs(3600);
-        runtime.last_clock_checkpoint = unused;
+        runtime.anchor.written = unused;
         detached(runtime, b"first-use", 3600);
         passes_until(runtime, |r| {
-            r.last_clock_checkpoint > unused + Duration::from_secs(3599)
+            r.anchor.written > unused + Duration::from_secs(3599)
         });
         assert_eq!(anchors(directory), 1);
         assert_eq!(degraded_rows(directory), 0);
@@ -931,8 +931,8 @@ fn a_checkpoint_the_durable_store_refuses_is_submitted_again() {
             detached(runtime, b"checkpoint-durable", 3600);
             let frozen = crate::mono::Frozen::at(Instant::now());
             let mut now = STARTED;
-            runtime.last_clock_checkpoint = frozen.now();
-            let started = runtime.clock_anchor;
+            runtime.anchor.written = frozen.now();
+            let started = runtime.anchor.stored;
             // The anchors the coordinator held after `count` passes, each
             // `every` nanoseconds after the one before.
             let mut passes = |runtime: &mut Runtime<'_>, count: usize, every: u64| {
@@ -944,7 +944,7 @@ fn a_checkpoint_the_durable_store_refuses_is_submitted_again() {
                         runtime
                             .turn_at(frozen.now())
                             .expect("the run goes on after a refused checkpoint");
-                        runtime.clock_anchor
+                        runtime.anchor.stored
                     })
                     .collect::<Vec<_>>()
             };
@@ -953,7 +953,7 @@ fn a_checkpoint_the_durable_store_refuses_is_submitted_again() {
             let inventories = rows(directory, "expiry_inventory");
             refused.extend(passes(runtime, 40, SECOND / 20));
             assert!(refused.iter().all(|anchor| *anchor == started));
-            assert!(runtime.checkpoint_degraded);
+            assert!(runtime.anchor.late);
             assert_eq!(degraded_rows(directory), 1);
             assert_eq!(rows(directory, "expiry_inventory"), inventories);
 
@@ -988,7 +988,7 @@ fn a_checkpoint_the_durable_store_refuses_is_submitted_again() {
                 last.logical - started.logical,
                 last.reading.tick - started.reading.tick
             );
-            assert!(!runtime.checkpoint_degraded);
+            assert!(!runtime.anchor.late);
         },
     );
 }

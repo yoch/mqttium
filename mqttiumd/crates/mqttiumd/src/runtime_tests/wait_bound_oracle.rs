@@ -82,6 +82,13 @@ fn caught(
     );
 }
 
+/// The store deferred the first page of the purge of `event` until `at`.
+fn defer_the_purge(event: &mut reload::Event, at: Instant) {
+    let mut from = wait_bound::OwedInstant::NONE;
+    from.set(Some(at));
+    event.walk = reload::Walk::Owed(None, from);
+}
+
 #[test]
 fn a_core_timer_read_stale_is_caught() {
     with_runtime(128, |runtime, _| {
@@ -281,7 +288,7 @@ fn a_skipped_sweep_read_stale_is_caught() {
             |r, _| {
                 // The last observation of the message clock is forgotten:
                 // the next sweep is not skipped.
-                r.message_expiry_observation = None;
+                r.message_sweep.seen = None;
             },
         );
     });
@@ -335,7 +342,7 @@ fn a_scalar_instant_read_stale_behind_the_tick_is_caught() {
         let message = panic_of(|| {
             runtime.reload_begin_rules(super::reconcile_schedules::narrowing_rules());
             let event = runtime.reload.event.as_deref_mut().expect("an event");
-            event.retry_at.set(Some(now + Duration::from_millis(50)));
+            defer_the_purge(event, now + Duration::from_millis(50));
             assert_eq!(runtime.wait_bound(now), now.checked_add(IDLE_TICK));
         })
         .expect("the stale scalar instant passed the oracle");
@@ -447,7 +454,7 @@ fn a_deferred_reload_page_read_stale_is_caught() {
             |r, now| {
                 r.reload_begin_rules(super::reconcile_schedules::narrowing_rules());
                 let event = r.reload.event.as_deref_mut().expect("an event");
-                event.retry_at.set(Some(now + Duration::from_millis(5)));
+                defer_the_purge(event, now + Duration::from_millis(5));
             },
         );
     });

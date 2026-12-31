@@ -333,10 +333,8 @@ pub(super) fn world_set_up(directory: &Path) -> (Shared, Actions) {
 /// incarnation for a policy reason, not answered by the store.
 fn revocation_in_flight(world: &World) -> Option<SessionGuard> {
     let owner = &world.runtime.as_ref()?.owner;
-    let mut operations = Vec::new();
-    owner.copy_lifecycle_ops(&mut operations);
-    operations
-        .into_iter()
+    owner
+        .lifecycle_ops()
         .find_map(|operation| match owner.lifecycle_action_of(operation) {
             Some(SessionAction::Close {
                 guard,
@@ -363,8 +361,7 @@ fn guard_of(world: &World, owner: &[u8]) -> SessionGuard {
 /// lifecycle queue, or in flight in the core, its answer not applied.
 fn close_owed(world: &World, guard: SessionGuard) -> bool {
     let runtime = world.runtime.as_ref().unwrap();
-    let mut operations = Vec::new();
-    runtime.owner.copy_lifecycle_ops(&mut operations);
+    let mut operations = runtime.owner.lifecycle_ops();
     runtime.lifecycle.all().any(|w| {
         w.session == Some(guard.session)
             && matches!(
@@ -373,7 +370,7 @@ fn close_owed(world: &World, guard: SessionGuard) -> bool {
                     | Input::EndSession { .. }
                     | Input::EndSessionWill { .. }
             )
-    }) || operations.into_iter().any(|operation| {
+    }) || operations.any(|operation| {
         matches!(
             runtime.owner.lifecycle_action_of(operation),
             Some(SessionAction::Detach { guard: g, .. }) if *g == guard

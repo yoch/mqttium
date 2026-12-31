@@ -2608,7 +2608,7 @@ fn event_held_by_the_open(runtime: &mut Runtime<'_>, clock: &crate::mono::Frozen
             r.reload
                 .event
                 .as_deref()
-                .is_none_or(|event| event.purge_done && !event.page_out)
+                .is_none_or(|event| event.walk == reload::Walk::Done)
         },
     );
     for _ in 0..8 {

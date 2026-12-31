@@ -46,7 +46,10 @@ pub(super) fn hold_others(runtime: &mut Runtime<'_>, count: u64) {
             SharedBytes::copy_from(format!("other-{n}").as_bytes(), BOUNDS.max_client_id).unwrap();
         let revision = Revision::new(1);
         let detached = SessionDetachment {
-            operation: runtime.last_session_change.expect("a session was opened"),
+            operation: runtime
+                .session_changes
+                .latest()
+                .expect("a session was opened"),
             deadline: Some(u64::MAX / 2 + n),
         };
         runtime.sessions.insert(
@@ -214,7 +217,7 @@ fn a_deadline_forgotten_visits_no_other_deadline() {
         hold_others(runtime, OTHERS);
         let session = SessionId::new(999_999);
         let detached = SessionDetachment {
-            operation: runtime.last_session_change.unwrap(),
+            operation: runtime.session_changes.latest().unwrap(),
             deadline: Some(u64::MAX - 1),
         };
         let mut most = 0;

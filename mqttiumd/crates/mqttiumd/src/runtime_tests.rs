@@ -2,6 +2,8 @@
 use super::start::run_inner;
 use super::*;
 use crate::session_time::SessionClock;
+use mqttiumd_contract::capacity::BoundedVec;
+use mqttiumd_store_api::{ExpiryCursor, SessionClockAnchor, SessionClockReading};
 
 /// The ordinary lane of the bounded profile these tests run with: the
 /// share of sixteen connections and the window of each.
@@ -483,16 +485,8 @@ fn run_runtime_at(
             vec![crate::auth::gate::ListenerAuth::native()],
             super::CONNECT_DEADLINE,
         ),
-        message_expiry_request: None,
-        message_expiry_retry: false,
-        message_expiry_retry_attempts: 0,
-        message_expiry_deferred: super::wait_bound::OwedInstant::NONE,
-        message_expiry_observation: None,
-        message_expiry_after: None,
-        message_expiry_scan: Instant::now(),
+        message_sweep: message_sweep::MessageSweep::new(Instant::now()),
         wait_bound: std::cell::Cell::default(),
-        message_expiry_input: None,
-        message_scan_left: false,
         session_scan_left: false,
         pass_now: None,
         counters_due: super::wait_bound::OwedInstant::NONE,
@@ -500,8 +494,6 @@ fn run_runtime_at(
         manager: ServiceManager::default(),
         alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
-        message_expiry_refused: false,
-        message_expiry_blocked: false,
         will_barrier_blocked: false,
         last_refusal: None,
         peer_deadlines: Default::default(),
@@ -511,12 +503,7 @@ fn run_runtime_at(
         clock: boot.clock,
         civil: boot.civil,
         system_clock: boot.system_clock,
-        clock_anchor: boot.clock_anchor,
-        clock_checkpoint: None,
-        clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
-        last_clock_checkpoint: Instant::now(),
-        anchor_used: false,
-        checkpoint_degraded: false,
+        anchor: clock_anchor::ClockAnchor::new(boot.clock_anchor, Instant::now()),
         session_deadlines: SessionDeadlines::default(),
         lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
@@ -621,8 +608,7 @@ fn run_runtime_at(
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
         control_barriers_answered: 0,
-        last_session_change: None,
-        batch_session_changes: Vec::new(),
+        session_changes: session_changes::SessionChanges::default(),
         session_cardinality_dirty: false,
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::new(),
@@ -5835,7 +5821,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         loop {
             runtime.turn_at(Instant::now()).unwrap();
             let mut owed = None;
-            if runtime.tick_obligation().is_none() && runtime.message_expiry_observation.is_some() {
+            if runtime.tick_obligation().is_none() && runtime.message_sweep.seen.is_some() {
                 let _ = runtime.wake.take();
                 owed = super::start::owner_wait(runtime, false, false);
                 if owed.is_none() {
@@ -7899,7 +7885,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
         let original = *queued.obligations.keys().next().unwrap();
 
         clock.set(sample(1_000_000_100));
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
         let response = next_control_reply(runtime);
         let ControlResponse::MessageExpiry {
@@ -7913,7 +7899,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
         let duplicate = response.clone();
         relay_control_reply(runtime, response);
         runtime.drain_inputs().unwrap();
-        assert!(runtime.message_expiry_input.is_none());
+        assert!(runtime.message_sweep.removed.is_none());
         let expired = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
         assert!(expired.obligations.is_empty());
         assert_eq!(expired.accounts.references.get(), 0);
@@ -7932,7 +7918,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
         assert_ne!(*fresh.obligations.keys().next().unwrap(), original);
         relay_control_reply(runtime, duplicate);
         assert!(
-            runtime.message_expiry_input.is_none(),
+            runtime.message_sweep.removed.is_none(),
             "duplicate_message_expiry_reply_reapplied_removed_ids"
         );
         let after = mqttiumd_store_volatile::LogStore::inspect(&path).unwrap();
@@ -7956,33 +7942,33 @@ fn a_stopped_clock_cannot_reuse_a_completed_message_expiry_header() {
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
-        let first_header = runtime.message_expiry_request.unwrap();
+        let first_header = runtime.message_sweep.request().unwrap();
         let first = next_control_reply(runtime);
         let duplicate = first.clone();
         runtime.apply_control_response(first).unwrap();
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
         assert!(
-            runtime.message_expiry_request.is_none(),
+            runtime.message_sweep.request().is_none(),
             "message_expiry_header_reused_with_stopped_clock"
         );
 
         clock.set(sample(101));
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
-        let next_header = runtime.message_expiry_request.unwrap();
+        let next_header = runtime.message_sweep.request().unwrap();
         assert_ne!(next_header, first_header);
         runtime.apply_control_response(duplicate).unwrap();
         assert_eq!(
-            runtime.message_expiry_request,
+            runtime.message_sweep.request(),
             Some(next_header),
             "stale_expiry_reply_retargeted_to_new_scan"
         );
         let next = next_control_reply(runtime);
         runtime.apply_control_response(next).unwrap();
-        assert!(runtime.message_expiry_request.is_none());
+        assert!(runtime.message_sweep.request().is_none());
         let events = journal_file_text(directory.join("events.jsonl"));
         assert!(
             events
@@ -8029,9 +8015,9 @@ fn all_pages_of_a_real_message_expiry_scan_keep_the_first_observation() {
             5
         );
         clock.set(sample(1_000_000_100));
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         runtime.expire_messages().unwrap();
-        let first_header = runtime.message_expiry_request.unwrap();
+        let first_header = runtime.message_sweep.request().unwrap();
         let first = next_control_reply(runtime);
         assert!(
             matches!(&first,ControlResponse::MessageExpiry{result:Ok(sweep),..} if sweep.retained_removed==4&&sweep.next.is_some())
@@ -8039,7 +8025,7 @@ fn all_pages_of_a_real_message_expiry_scan_keep_the_first_observation() {
         runtime.apply_control_response(first).unwrap();
         clock.set(sample(2_000_000_100));
         runtime.expire_messages().unwrap();
-        let next_header = runtime.message_expiry_request.unwrap();
+        let next_header = runtime.message_sweep.request().unwrap();
         assert_eq!(
             next_header.0, first_header.0,
             "message_expiry_page_changed_frozen_time"
@@ -8082,7 +8068,7 @@ fn the_real_writer_duplicate_expiry_hook_is_applied_once() {
             pause: vec![],
         },
         |runtime, directory| {
-            runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+            runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
             runtime.expire_messages().unwrap();
             let first = next_control_reply(runtime);
             let duplicate = next_control_reply(runtime);
@@ -8092,8 +8078,8 @@ fn the_real_writer_duplicate_expiry_hook_is_applied_once() {
             );
             runtime.apply_control_response(first).unwrap();
             runtime.apply_control_response(duplicate).unwrap();
-            assert!(runtime.message_expiry_request.is_none());
-            assert!(runtime.message_expiry_input.is_none());
+            assert!(runtime.message_sweep.request().is_none());
+            assert!(runtime.message_sweep.removed.is_none());
             let events = journal_file_text(directory.join("events.jsonl"));
             assert!(
                 events
@@ -8126,28 +8112,26 @@ fn a_lost_real_expiry_reply_retries_its_frozen_header_and_observes_empty_success
             pause: vec![],
         },
         |runtime, directory| {
-            runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+            runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
             runtime.expire_messages().unwrap();
-            let frozen = runtime.message_expiry_request.unwrap();
+            let frozen = runtime.message_sweep.request().unwrap();
             let unknown = next_control_reply(runtime);
             assert!(
                 matches!(&unknown,ControlResponse::MessageExpiryUnknown{now,after} if (*now,*after)==frozen)
             );
             let stale_unknown = unknown.clone();
             runtime.apply_control_response(unknown).unwrap();
-            assert!(runtime.message_expiry_retry);
+            assert!(runtime.message_sweep.asks_again());
             clock.set(sample(1_000_000_100));
             runtime.expire_messages().unwrap();
-            assert_eq!(runtime.message_expiry_request, Some(frozen));
+            assert_eq!(runtime.message_sweep.request(), Some(frozen));
             let reply = next_control_reply(runtime);
             assert!(
                 matches!(&reply,ControlResponse::MessageExpiry{now,after,result:Ok(sweep)} if (*now,*after)==frozen&&sweep.removed.is_empty())
             );
             runtime.apply_control_response(reply).unwrap();
             runtime.apply_control_response(stale_unknown).unwrap();
-            assert!(runtime.message_expiry_request.is_none());
-            assert!(!runtime.message_expiry_retry);
-            assert_eq!(runtime.message_expiry_retry_attempts, 0);
+            assert!(runtime.message_sweep.request().is_none());
             let events = journal_file_text(directory.join("events.jsonl"));
             let events: Vec<serde_json::Value> = events
                 .lines()
@@ -8198,20 +8182,22 @@ fn repeated_real_expiry_reply_loss_stops_at_the_finite_retry_budget() {
             pause: vec![],
         },
         |runtime, directory| {
-            runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+            runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
             let mut frozen = None;
-            for attempt in 0..=MESSAGE_EXPIRY_RETRIES {
+            for attempt in 0..=message_sweep::RETRIES {
                 std::fs::write(controls.0.join("drop-next-message-expire-result"), b"drop")
                     .unwrap();
                 runtime.expire_messages().unwrap();
-                let header = runtime.message_expiry_request.unwrap();
+                let header = runtime.message_sweep.request().unwrap();
                 assert_eq!(*frozen.get_or_insert(header), header);
                 let unknown = next_control_reply(runtime);
                 assert!(
                     matches!(&unknown,ControlResponse::MessageExpiryUnknown{now,after} if (*now,*after)==header)
                 );
                 runtime.apply_control_response(unknown).unwrap();
-                assert_eq!(runtime.message_expiry_retry_attempts, attempt);
+                assert!(
+                    matches!(runtime.message_sweep.page, message_sweep::Page::Again { unknown, .. } if unknown == attempt + 1)
+                );
             }
             assert_eq!(
                 runtime.expire_messages().unwrap_err().code,
@@ -8224,7 +8210,7 @@ fn repeated_real_expiry_reply_loss_stops_at_the_finite_retry_budget() {
                     .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
                     .filter(|event| event["kind"] == "message_expiry_retry")
                     .count(),
-                usize::from(MESSAGE_EXPIRY_RETRIES)
+                usize::from(message_sweep::RETRIES)
             );
         },
     );
@@ -9332,8 +9318,8 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
                 runtime.inputs.len(),
                 runtime.control_inputs.len(),
                 runtime.owner.outbox().len(),
-                runtime.batch_session_changes.len(),
-                runtime.last_session_change,
+                runtime.session_changes.earlier(),
+                runtime.session_changes.latest(),
             );
             assert_eq!(served_frame(runtime, &mut sock_i).0, 0x20);
             assert_eq!(
@@ -9342,9 +9328,9 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
                 "held opening must still be unresolved after client {idx}"
             );
             assert!(
-                runtime.batch_session_changes.len() <= LIFECYCLE_IN_FLIGHT,
-                "batch_session_changes grew to {} (> LIFECYCLE_IN_FLIGHT={}) at client {idx}",
-                runtime.batch_session_changes.len(),
+                runtime.session_changes.earlier() <= LIFECYCLE_IN_FLIGHT,
+                "the earlier changes grew to {} (> LIFECYCLE_IN_FLIGHT={}) at client {idx}",
+                runtime.session_changes.earlier(),
                 LIFECYCLE_IN_FLIGHT
             );
             if idx == 1 {
@@ -9399,7 +9385,7 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
         });
         assert_eq!(read_frame(&mut held_client).0, 0x20);
         assert!(runtime.peers[&held_gen].connected);
-        assert!(runtime.batch_session_changes.is_empty());
+        assert_eq!(runtime.session_changes.earlier(), 0);
 
         let events_before_held_replay = read_events().len();
         runtime
@@ -9516,7 +9502,7 @@ fn out_of_order_undispatched_session_changes_are_both_applied_not_marked_stale()
             "B must be installed in runtime.sessions"
         );
         assert!(
-            runtime.batch_session_changes.len() <= LIFECYCLE_IN_FLIGHT,
+            runtime.session_changes.earlier() <= LIFECYCLE_IN_FLIGHT,
             "bookkeeping stays bounded by flight window"
         );
 
@@ -9674,11 +9660,11 @@ fn coalesced_clock_cas_reply_does_not_hide_an_uncheckpointed_interval() {
         clock.set(sample(2_000_000_000));
         detach(runtime, generation);
         assert_eq!(
-            runtime.clock_anchor.logical, 0,
+            runtime.anchor.stored.logical, 0,
             "adapter still has the earlier valid projection"
         );
         clock.set(sample(5_000_000_000));
-        runtime.last_clock_checkpoint = Instant::now() - Duration::from_secs(31);
+        runtime.anchor.written = Instant::now() - Duration::from_secs(31);
         runtime.expire_sessions().unwrap();
         runtime.expire_sessions().unwrap();
         let response = next_control_reply(runtime);
@@ -9687,18 +9673,18 @@ fn coalesced_clock_cas_reply_does_not_hide_an_uncheckpointed_interval() {
         );
         relay_control_reply(runtime, response);
         assert!(
-            runtime.last_clock_checkpoint.elapsed() >= Duration::from_secs(30),
+            runtime.anchor.written.elapsed() >= Duration::from_secs(30),
             "stale_clock_cas_reply_hid_uncommitted_progress"
         );
-        assert!(runtime.clock_checkpoint.is_none());
+        assert!(!runtime.anchor.asked());
         runtime.expire_sessions().unwrap();
         let response = next_control_reply(runtime);
         assert!(
             matches!(&response,ControlResponse::ClockCheckpoint {result:Ok(anchor),..} if anchor.logical==5_000_000_000)
         );
         relay_control_reply(runtime, response);
-        assert!(runtime.last_clock_checkpoint.elapsed() < Duration::from_secs(1));
-        assert!(!runtime.checkpoint_degraded);
+        assert!(runtime.anchor.written.elapsed() < Duration::from_secs(1));
+        assert!(!runtime.anchor.late);
         let state =
             mqttiumd_store_volatile::LogStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(state.session_clock.unwrap().logical, 5_000_000_000);
@@ -11593,16 +11579,8 @@ fn direct_runtime<'a>(
             vec![crate::auth::gate::ListenerAuth::native()],
             super::CONNECT_DEADLINE,
         ),
-        message_expiry_request: None,
-        message_expiry_retry: false,
-        message_expiry_retry_attempts: 0,
-        message_expiry_deferred: super::wait_bound::OwedInstant::NONE,
-        message_expiry_observation: None,
-        message_expiry_after: None,
-        message_expiry_scan: Instant::now(),
+        message_sweep: message_sweep::MessageSweep::new(Instant::now()),
         wait_bound: std::cell::Cell::default(),
-        message_expiry_input: None,
-        message_scan_left: false,
         session_scan_left: false,
         pass_now: None,
         counters_due: super::wait_bound::OwedInstant::NONE,
@@ -11610,8 +11588,6 @@ fn direct_runtime<'a>(
         manager: ServiceManager::default(),
         alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
-        message_expiry_refused: false,
-        message_expiry_blocked: false,
         will_barrier_blocked: false,
         last_refusal: None,
         peer_deadlines: Default::default(),
@@ -11621,12 +11597,7 @@ fn direct_runtime<'a>(
         clock: boot.clock,
         civil: boot.civil,
         system_clock: boot.system_clock,
-        clock_anchor: boot.clock_anchor,
-        clock_checkpoint: None,
-        clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
-        last_clock_checkpoint: Instant::now(),
-        anchor_used: false,
-        checkpoint_degraded: false,
+        anchor: clock_anchor::ClockAnchor::new(boot.clock_anchor, Instant::now()),
         session_deadlines: SessionDeadlines::default(),
         lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
@@ -11731,8 +11702,7 @@ fn direct_runtime<'a>(
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
         control_barriers_answered: 0,
-        last_session_change: None,
-        batch_session_changes: Vec::new(),
+        session_changes: session_changes::SessionChanges::default(),
         session_cardinality_dirty: false,
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::new(),

@@ -1,7 +1,7 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
 use crate::capacities::{Capacities, MOST_READS};
 use crate::events::lifecycle::Named;
-use crate::session_time::{BrokerClock, CivilClock, same_civil};
+use crate::session_time::{BrokerClock, CivilClock};
 #[cfg(test)]
 use crate::settings::{CAPACITY_WAIT, CONNECT_DEADLINE};
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
         Session, StoreHandle, Writer,
     },
 };
-use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes, Resource, WakeCondition, WorkUnits};
+use mqttiumd_contract::capacity::{PayloadBytes, Resource, WakeCondition, WorkUnits};
 use mqttiumd_contract::command::{DeliveryCause, Recipe};
 use mqttiumd_contract::effects::{
     CloseReason, Effect, EffectSink, FrameProgress, Input, OwnedEffect, OwnerAuthority,
@@ -53,9 +53,7 @@ use mqttiumd_core::owner::{
     ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig, PublishRefusal, RefusedPublish,
 };
 use mqttiumd_core::times::{self, ReadDeferral};
-use mqttiumd_store_api::{
-    ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
-};
+use mqttiumd_store_api::{ReadError, ReadPhase};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{SocketAddr, TcpListener};
@@ -83,7 +81,6 @@ const LIFECYCLE_LIMITS: lifecycle_queue::Limits = lifecycle_queue::Limits {
     places: mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS,
     open_reserve: mqttiumd_core::owner::LIFECYCLE_OPEN_RESERVE,
 };
-const MESSAGE_EXPIRY_PAGE_SIZE: u32 = 4;
 // One FIFO with reserved capacity for accepted writer requests and due deadlines.
 const WRITER_INPUTS: usize = crate::writer::QUEUE;
 
@@ -345,7 +342,6 @@ pub(crate) enum Blocked {
 /// A summary of the observations counted is written this long after the
 /// first pass that found one unwritten.
 const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
-const MESSAGE_EXPIRY_RETRIES: u8 = 3;
 /// A resource whose answer the owner disposes of, reserved before the
 /// effect that asks for it is emitted (`Runtime::check_reservations`).
 /// Tests.
@@ -2179,24 +2175,10 @@ struct Runtime<'a> {
     auth: crate::auth::gate::AuthState,
     /// The reload of the configuration asked for by SIGHUP.
     reload: reload::Reload,
-    message_expiry_request: Option<(MessageTime, Option<ExpiryCursor>)>,
-    message_expiry_retry: bool,
-    message_expiry_retry_attempts: u8,
-    /// The page the store deferred (`ControlResponse::MessageExpiryDeferred`)
-    /// is sent again from this instant, not counted as an attempt.
-    message_expiry_deferred:
-        wait_bound::OwedInstant<{ wait_bound::DeadlineSource::MessageExpiry as u8 }>,
-    message_expiry_observation: Option<MessageTime>,
-    message_expiry_after: Option<ExpiryCursor>,
-    message_expiry_scan: Instant,
-    message_expiry_input: Option<Input>,
+    message_sweep: message_sweep::MessageSweep,
     /// The kept part of a wait's bound (`wait_bound::WaitBound`),
     /// discarded once one of its inputs changed (`Runtime::scalars_moved`).
     wait_bound: std::cell::Cell<wait_bound::WaitBound>,
-    /// A message-expiry scan can go on at once and no producer announces
-    /// it: a page left a cursor to the next one, or an unknown answer asks
-    /// for the page again. The next request clears it.
-    message_scan_left: bool,
     /// The last session-expiry scan stopped at its budget before a due
     /// session it did not queue.
     session_scan_left: bool,
@@ -2216,15 +2198,6 @@ struct Runtime<'a> {
     /// The fast counts this coordinator makes on its own thread, added into
     /// the journal's shared counters when the summary takes them.
     local_tallies: crate::events::LocalTallies,
-    /// The message expiry was handed back by the core since the last
-    /// productive pass or its last queueing; the lanes count their own
-    /// refusals (`lane::Lane`, `Runtime::after_pass`).
-    message_expiry_refused: bool,
-    /// The writer's control lane refused the last submission of a
-    /// message-expiry sweep (a page, its continuation or a retry): the
-    /// sweep waits for a place of the lane, which the lane signals, and
-    /// bounds no wait meanwhile.
-    message_expiry_blocked: bool,
     /// The writer's control lane refused the last Will barrier offered:
     /// the barriers due wait for a place of the lane, which the lane
     /// signals, and bound no wait meanwhile.
@@ -2242,18 +2215,7 @@ struct Runtime<'a> {
     /// The civil clock, as the next anchor records it.
     civil: CivilClock,
     system_clock: bool,
-    clock_anchor: SessionClockAnchor,
-    clock_checkpoint: Option<(SessionClockReading, Instant)>,
-    last_clock_checkpoint: Instant,
-    /// Whether the anchor was used (`Runtime::anchor_is_used`) at the last
-    /// pass.
-    anchor_used: bool,
-    /// The clock checkpoint the store deferred
-    /// (`ControlResponse::ClockCheckpointDeferred`) is submitted again from
-    /// this instant.
-    clock_checkpoint_deferred:
-        wait_bound::OwedInstant<{ wait_bound::DeadlineSource::SessionExpiry as u8 }>,
-    checkpoint_degraded: bool,
+    anchor: clock_anchor::ClockAnchor,
     /// The expiry timers of the detached sessions, their deadlines, earliest
     /// first, and the boot-time timer armed at the earliest
     /// (`session_deadlines::SessionDeadlines`).
@@ -2486,8 +2448,7 @@ struct Runtime<'a> {
     /// lifecycle probe never falls through to the business lane even if its
     /// `Finished` record is evicted from the bounded finished ring.
     outbox_lifecycle_resolves: BTreeSet<EffectId>,
-    last_session_change: Option<OperationId>,
-    batch_session_changes: Vec<OperationId>,
+    session_changes: session_changes::SessionChanges,
     session_cardinality_dirty: bool,
     last_session_cardinality: Option<[usize; 13]>,
     work_reads: ScopedSeqMap<EffectId, SessionId>,
@@ -2589,146 +2550,6 @@ impl Runtime<'_> {
         Ok(now)
     }
 
-    #[cfg(test)]
-    fn expire_messages(&mut self) -> Result<(), Failure> {
-        self.expire_messages_at(crate::mono::now())
-    }
-
-    /// One bounded scan request; a completed page rearms the next page without
-    /// allocating a historical timer or an operation receipt.
-    fn expire_messages_at(&mut self, now_instant: Instant) -> Result<(), Failure> {
-        // Set again below if the lane refuses what this pass submits.
-        if self.message_expiry_blocked {
-            self.message_expiry_blocked = false;
-            self.scalars_moved();
-        }
-        if let Some((now, after)) = self.message_expiry_request {
-            if self.message_expiry_retry {
-                let deferred = self.message_expiry_deferred.get();
-                if deferred.is_some_and(|at| now_instant < at) {
-                    return Ok(());
-                }
-                if deferred.is_none()
-                    && self.message_expiry_retry_attempts >= MESSAGE_EXPIRY_RETRIES
-                {
-                    self.events
-                        .emit(
-                            "message_expiry_retry_exhausted",
-                            json!({"details":crate::writer::message_expiry_details(now, after)}),
-                        )
-                        .map_err(event_failure)?;
-                    return Err(Failure::plain("message_expiry_retry_exhausted"));
-                }
-                self.message_scan_left = false;
-                match self.writer.try_send_control(ControlRequest::MessageExpiry {
-                    now,
-                    after,
-                    limit: MESSAGE_EXPIRY_PAGE_SIZE,
-                }) {
-                    Ok(()) => {
-                        // An accepted request is progress: the direct
-                        // store's answer waits in its local queue, unsignalled.
-                        self.progress = self.progress.wrapping_add(1);
-                        self.message_expiry_retry = false;
-                        self.scalars_moved();
-                        if deferred.is_some() {
-                            // A deferral is no failed attempt.
-                            self.message_expiry_deferred.set(None);
-                            return Ok(());
-                        }
-                        self.message_expiry_retry_attempts = self
-                            .message_expiry_retry_attempts
-                            .checked_add(1)
-                            .ok_or_else(|| Failure::plain("message_expiry_retry_exhausted"))?;
-                        let mut details = crate::writer::message_expiry_details(now, after);
-                        details["attempt"] = json!(self.message_expiry_retry_attempts);
-                        self.events
-                            .emit("message_expiry_retry", json!({"details":details}))
-                            .map_err(event_failure)?;
-                    }
-                    Err(TrySendError::Full(_)) => {
-                        self.message_expiry_blocked = true;
-                        self.scalars_moved();
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        return Err(Failure::plain("writer_control_disconnected"));
-                    }
-                }
-            }
-            return Ok(());
-        }
-        if self.message_expiry_input.is_some()
-            || (self.message_expiry_after.is_none()
-                && now_instant.saturating_duration_since(self.message_expiry_scan)
-                    < Duration::from_millis(100))
-        {
-            return Ok(());
-        }
-        let after = self.message_expiry_after;
-        let now = if after.is_some() {
-            self.message_expiry_observation
-                .ok_or_else(|| Failure::plain("message_expiry_scan_observation"))?
-        } else {
-            let now = self.message_now()?;
-            if self.message_expiry_observation == Some(now) {
-                // Reusing a completed header could give an old duplicated page
-                // authority over a later scan while the provider is stopped.
-                self.message_expiry_scan = now_instant;
-                self.scalars_moved();
-                return Ok(());
-            }
-            if skips_empty_message_expiry_sweeps()
-                && !self.owner.has_expiring_messages()
-                && self.writer.skip_empty_message_expiry_sweep()
-            {
-                self.message_expiry_scan = now_instant;
-                self.message_expiry_observation = Some(now);
-                self.scalars_moved();
-                return Ok(());
-            }
-            now
-        };
-        // A refused request waits for a place of the lane, which the lane
-        // signals; the next pass offers it again, unchanged.
-        self.message_scan_left = false;
-        match self.writer.try_send_control(ControlRequest::MessageExpiry {
-            now,
-            after,
-            limit: MESSAGE_EXPIRY_PAGE_SIZE,
-        }) {
-            Ok(()) => {
-                // An accepted request is progress: the direct store's
-                // answer waits in its local queue, unsignalled.
-                self.progress = self.progress.wrapping_add(1);
-                self.message_expiry_request = Some((now, after));
-                self.message_expiry_observation = Some(now);
-                self.message_expiry_retry_attempts = 0;
-                self.scalars_moved();
-            }
-            Err(TrySendError::Full(_)) => {
-                self.message_expiry_blocked = true;
-                self.scalars_moved();
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(Failure::plain("writer_control_disconnected"));
-            }
-        }
-        Ok(())
-    }
-    fn emit_session_clock_anchor(&self) -> Result<(), Failure> {
-        let reading = self.clock_anchor.reading;
-        self.events
-            .emit(
-                "session_clock_anchor",
-                json!({"details":{
-                    "domain":hex_domain(reading.domain),"tick":reading.tick.to_string(),
-                    "civil":reading.civil.to_string(),
-                    "logical":self.clock_anchor.logical.to_string(),
-                    "origin_status":self.clock.host().origin_status()
-                }}),
-            )
-            .map_err(event_failure)
-    }
     fn session_now(&self) -> Result<u64, Failure> {
         self.clock
             .now()
@@ -2851,7 +2672,6 @@ impl Runtime<'_> {
     /// The periodic work scan and socket controls retain their own budgets.
     fn expire_sessions(&mut self) -> Result<(), Failure> {
         self.session_scan_left = false;
-        self.session_deadlines.checkpoint_refused = false;
         if !self.session_deadlines.timers().is_empty() {
             let now = self.session_now()?;
             let mut budget = SESSION_EXPIRY_PER_TURN;
@@ -2876,50 +2696,12 @@ impl Runtime<'_> {
                 budget -= 1;
             }
         }
-        let used = self.anchor_is_used();
-        if used
-            && !self.anchor_used
-            && let Some(due) = self.clock_now().checked_sub(CHECKPOINT_PERIOD)
-        {
-            // An anchor that nothing used is not late: it is due now.
-            self.last_clock_checkpoint = self.last_clock_checkpoint.max(due);
-        }
-        self.anchor_used = used;
-        if used
-            && self
-                .clock_now()
-                .saturating_duration_since(self.last_clock_checkpoint)
-                >= CHECKPOINT_PERIOD
-        {
-            if self.clock_checkpoint.is_none()
-                && self
-                    .clock_checkpoint_deferred
-                    .get()
-                    .is_none_or(|at| self.clock_now() >= at)
-            {
-                let reading = self.read_clocks()?;
-                self.submit_checkpoint(reading)?;
-            }
-            if self
-                .clock_now()
-                .saturating_duration_since(self.last_clock_checkpoint)
-                > CHECKPOINT_LATE
-                && !self.checkpoint_degraded
-            {
-                self.checkpoint_degraded = true;
-                self.events.emit("session_clock_degraded", json!({
-                    "details": {
-                        "code": "checkpoint_late",
-                        "age_ms": crate::mono::since(self.last_clock_checkpoint).as_millis().to_string(),
-                    },
-                })).map_err(event_failure)?;
-            }
-        }
+        self.keep_anchor()?;
         // A deferred checkpoint is still asked for: its attempts, as many as
         // the store refuses, are not recorded one by one.
         let inventory = (
             self.session_deadlines.timers().len(),
-            self.clock_checkpoint.is_some() || self.clock_checkpoint_deferred.get().is_some(),
+            self.anchor.write != clock_anchor::Write::None,
         );
         if self.last_expiry_inventory != Some(inventory) {
             self.events
@@ -3180,7 +2962,7 @@ impl Runtime<'_> {
             && self.closing_inputs.is_empty()
             && self.terminal_inputs.is_empty()
             && self.lifecycle.is_empty()
-            && self.message_expiry_input.is_none()
+            && self.message_sweep.removed.is_none()
             && !self.reload_immediate_work()
             && self.deferred_inputs.retries() == 0
             && self.deferred_packets() == 0
@@ -3305,7 +3087,7 @@ impl Runtime<'_> {
     /// without the wait's bound, which only a pass that waits needs.
     #[inline]
     pub(super) fn pass_runnable(&self, idle: bool, accepts_drained: bool) -> Option<Runnable> {
-        if self.message_scan_left
+        if self.message_sweep.goes_on()
             || self.session_scan_left
             || self.reload_immediate_work()
             || self.visits.are_left()
@@ -3335,7 +3117,7 @@ impl Runtime<'_> {
             + self.closing_inputs.untried()
             + self.terminal_inputs.untried()
             + self.lifecycle_untried()
-            + usize::from(self.message_expiry_input.is_some() && !self.message_expiry_refused)
+            + usize::from(self.message_sweep.untried())
             + self.deferred_inputs.retries()
     }
 
@@ -3348,7 +3130,7 @@ impl Runtime<'_> {
             + self.closing_inputs.len()
             + self.terminal_inputs.len()
             + self.lifecycle.len()
-            + usize::from(self.message_expiry_input.is_some())
+            + usize::from(self.message_sweep.removed.is_some())
     }
 
     /// The control inputs that may still be queued. The bound applies to
@@ -3964,7 +3746,7 @@ impl Runtime<'_> {
         self.control_inputs.forget_refusals();
         self.closes_may_settle();
         self.terminal_inputs.forget_refusals();
-        self.message_expiry_refused = false;
+        self.message_sweep.forget_refusal();
         self.reload_forget_refusal();
         self.last_refusal = None;
     }
@@ -4650,7 +4432,7 @@ impl Runtime<'_> {
         if !self.will_connects.is_empty() {
             return Some(Blocked::WillBarrier);
         }
-        if self.message_expiry_blocked {
+        if self.message_sweep.blocked {
             return Some(Blocked::WriterControlLane);
         }
         None
@@ -4699,7 +4481,7 @@ impl Runtime<'_> {
             .session_deadlines
             .earliest()
             .and_then(|due| self.expiry_instant(due, now));
-        match (expiry, self.checkpoint_due()) {
+        match (expiry, self.anchor_due()) {
             (Some(expiry), Some(checkpoint)) => Some(expiry.min(checkpoint)),
             (expiry, checkpoint) => expiry.or(checkpoint),
         }
@@ -4719,92 +4501,6 @@ impl Runtime<'_> {
             return Some(now);
         }
         at.checked_add(Duration::from_nanos(due - logical))
-    }
-
-    /// The clocks of the host now, as the next anchor records them.
-    fn read_clocks(&mut self) -> Result<SessionClockReading, Failure> {
-        self.civil
-            .record(self.clock.host())
-            .map_err(|e| Failure::plain(e.code()))
-    }
-
-    /// Asks the store for an anchor at `reading`. Without room in the lane,
-    /// the next submission waits for its space signal.
-    fn submit_checkpoint(&mut self, reading: SessionClockReading) -> Result<(), Failure> {
-        match self
-            .writer
-            .try_send_control(ControlRequest::ClockCheckpoint {
-                expected: self.clock_anchor,
-                reading,
-            }) {
-            Ok(()) => {
-                self.progress = self.progress.wrapping_add(1);
-                self.clock_checkpoint = Some((reading, self.clock_now()));
-            }
-            Err(TrySendError::Full(_)) => self.session_deadlines.checkpoint_refused = true,
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(Failure::plain("writer_control_disconnected"));
-            }
-        }
-        Ok(())
-    }
-
-    /// The last anchor of a stop whose sessions have all ended, if the civil
-    /// clock no longer says what the one before it does: set since then, it
-    /// would else not count this stop, or count its own correction. `false`:
-    /// there is none to write, or the store deferred it, which is not tried
-    /// again.
-    fn anchor_the_stop(&mut self) -> Result<bool, Failure> {
-        if self.clock_checkpoint_deferred.get().is_some() {
-            return Ok(false);
-        }
-        let reading = self.read_clocks()?;
-        let moved = !same_civil(self.clock_anchor.reading, reading);
-        if moved {
-            self.submit_checkpoint(reading)?;
-        }
-        Ok(moved)
-    }
-
-    /// Whether the store holds an instant that a later run judges: the
-    /// deadline of a detached session, a Will that waits, or a message that can
-    /// expire. The anchor is then written every 30 s.
-    fn anchor_is_used(&self) -> bool {
-        !self.session_deadlines.timers().is_empty()
-            || self.owner.next_will().is_some()
-            || !self.writer.skip_empty_message_expiry_sweep()
-    }
-
-    /// The instant of the clock checkpoint's next threshold while the
-    /// anchor is used (`anchor_is_used`): its submission at 30 s, unless it
-    /// is in flight or waits for room in the writer's control lane (whose
-    /// release signals), and its degradation one nanosecond after 31 s
-    /// until that is recorded. A reply that advances the checkpoint moves
-    /// both.
-    fn checkpoint_due(&self) -> Option<Instant> {
-        if !self.anchor_is_used() {
-            return None;
-        }
-        let submit = (self.clock_checkpoint.is_none()
-            && !self.session_deadlines.checkpoint_refused)
-            .then(|| {
-                peer_deadlines::fire_instant(self.last_clock_checkpoint, CHECKPOINT_PERIOD, false)
-            })
-            .flatten()
-            .map(|at| {
-                self.clock_checkpoint_deferred
-                    .get()
-                    .map_or(at, |deferred| at.max(deferred))
-            });
-        let degrade = (!self.checkpoint_degraded)
-            .then(|| {
-                peer_deadlines::fire_instant(self.last_clock_checkpoint, CHECKPOINT_LATE, true)
-            })
-            .flatten();
-        match (submit, degrade) {
-            (Some(submit), Some(degrade)) => Some(submit.min(degrade)),
-            (submit, degrade) => submit.or(degrade),
-        }
     }
 
     /// The bound of a wait for the work only a tick of the clock finds:
@@ -4932,12 +4628,12 @@ impl Runtime<'_> {
             }
         }
         if used {
-            let age = now.saturating_duration_since(self.last_clock_checkpoint);
-            if self.clock_checkpoint.is_none() && !self.session_deadlines.checkpoint_refused {
-                let at = self.last_clock_checkpoint + Duration::from_secs(30);
+            let age = now.saturating_duration_since(self.anchor.written);
+            if !self.anchor.asked() && !self.anchor.refused {
+                let at = self.anchor.written + Duration::from_secs(30);
                 let at = self
-                    .clock_checkpoint_deferred
-                    .get()
+                    .anchor
+                    .deferred()
                     .map_or(at, |deferred| at.max(deferred));
                 if age >= Duration::from_secs(30) && now >= at {
                     due = true;
@@ -4945,15 +4641,13 @@ impl Runtime<'_> {
                     owed.push(("the checkpoint".to_owned(), at));
                 }
             }
-            if !self.checkpoint_degraded {
+            if !self.anchor.late {
                 if age > Duration::from_secs(31) {
                     due = true;
                 } else {
                     owed.push((
                         "the checkpoint's degradation".to_owned(),
-                        self.last_clock_checkpoint
-                            + Duration::from_secs(31)
-                            + Duration::from_nanos(1),
+                        self.anchor.written + Duration::from_secs(31) + Duration::from_nanos(1),
                     ));
                 }
             }
@@ -5186,7 +4880,7 @@ impl Runtime<'_> {
             self.closing_inputs,
             self.terminal_inputs,
             self.lifecycle.all().map(|w| &w.input).collect::<Vec<_>>(),
-            self.message_expiry_input,
+            self.message_sweep.removed.as_ref().map(|r| &r.deliveries),
             *self.deferred_inputs,
             self.deferred_inputs.aside().collect::<Vec<_>>(),
             self.deferred_inputs.retries(),
@@ -5998,11 +5692,11 @@ impl Runtime<'_> {
         if !self.lifecycle.is_empty() && self.lifecycle_plan()? {
             return Ok(self.lifecycle.take_planned());
         }
-        if *expiry_turn && self.message_expiry_input.is_some() {
+        if *expiry_turn && self.message_sweep.removed.is_some() {
             *expiry_turn = false;
             self.reload.expired_taken = false;
             self.scalars_moved();
-            return Ok(self.message_expiry_input.take());
+            return Ok(self.message_sweep.take_removed());
         }
         // The deliveries a policy reload purged, apart from the sweep's.
         if let Some(expired) = self.reload_expired_take() {
@@ -7858,7 +7552,7 @@ impl Runtime<'_> {
         wait.enter(StopPhase::Clients);
         let mut fewest = Fewest::new();
         self.stopping = true;
-        self.clock_checkpoint_deferred.set(None);
+        self.anchor.forget_deferral();
         self.leave_waiting_ends();
         // The next start publishes the Wills, armed and pending: a page
         // already asked for is the last one read.
@@ -7919,7 +7613,7 @@ impl Runtime<'_> {
                 && self.deferred_packets() == 0
                 && self.owner.releases_requested() == 0
                 && self.control_inputs.is_empty()
-                && self.clock_checkpoint.is_none()
+                && !self.anchor.asked()
                 && self.lifecycle.is_empty()
                 && self.closing_inputs.is_empty()
                 && self.terminal_inputs.is_empty()
@@ -8011,7 +7705,7 @@ impl Runtime<'_> {
                         || !self.lifecycle_inflight.is_empty()
                         || !self.work_reads.is_empty()
                         || self.will_reads.is_some()
-                        || self.clock_checkpoint.is_some())
+                        || self.anchor.asked())
                 {
                     wait.store_is_silent();
                 }
@@ -8074,7 +7768,7 @@ impl Runtime<'_> {
             + self.inflight.len()
             + self.work_reads.len()
             + usize::from(self.will_reads.is_some())
-            + usize::from(self.clock_checkpoint.is_some())
+            + usize::from(self.anchor.asked())
             + self.frames.len();
         [peers, peers + work]
     }
@@ -8095,32 +7789,20 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
-        if let Some(previous) = self.last_session_change {
-            if previous.incarnation() != changed_by.incarnation()
-                || previous.epoch() != changed_by.epoch()
-                || previous.owner() != changed_by.owner()
-            {
-                return Err(Failure::plain("lifecycle_origin_mismatch"));
-            }
-            if changed_by.sequence() <= previous.sequence() {
-                if let Some(pos) = self
-                    .batch_session_changes
-                    .iter()
-                    .position(|op| *op == changed_by)
-                {
-                    self.batch_session_changes.swap_remove(pos);
-                } else {
-                    self.events
-                        .emit(
-                            "session_change_ignored",
-                            json!({
-                                "operation": operation(changed_by),
-                                "details": {"code": "stale_lifecycle_result"},
-                            }),
-                        )
-                        .map_err(event_failure)?;
-                    return Ok(());
-                }
+        match self.session_changes.take(changed_by) {
+            Order::Next => {}
+            Order::Foreign => return Err(Failure::plain("lifecycle_origin_mismatch")),
+            Order::Repeated => {
+                return self
+                    .events
+                    .emit(
+                        "session_change_ignored",
+                        json!({
+                            "operation": operation(changed_by),
+                            "details": {"code": "stale_lifecycle_result"},
+                        }),
+                    )
+                    .map_err(event_failure);
             }
         }
         #[cfg(feature = "test-hooks")]
@@ -8295,31 +7977,7 @@ impl Runtime<'_> {
                 }
             }
         }
-        let high_water = match self.last_session_change {
-            Some(prev) if prev.sequence() > changed_by.sequence() => prev,
-            _ => changed_by,
-        };
-        self.last_session_change = Some(high_water);
-        self.batch_session_changes.clear();
-        if self.owner.lifecycle_count() != 0 {
-            self.owner
-                .copy_lifecycle_ops(&mut self.scratch_lifecycle_ops);
-            for &op in &self.scratch_lifecycle_ops {
-                if op.sequence() < high_water.sequence() {
-                    self.batch_session_changes.push(op);
-                }
-            }
-        }
-        if self.owner.outbox().has_session_control() {
-            for eff in self.owner.outbox().pending() {
-                if let Effect::SessionChanged { operation, .. } = eff.effect()
-                    && operation.sequence() < high_water.sequence()
-                    && !self.batch_session_changes.contains(operation)
-                {
-                    self.batch_session_changes.push(*operation);
-                }
-            }
-        }
+        self.session_changes.applied(changed_by, &self.owner);
         // No ClientID or payload bytes enter bounded lifecycle diagnostics.
         crate::events::lifecycle::session_changed(&self.events, connection, changed_by, &change)
             .map_err(event_failure)?;
@@ -8537,7 +8195,7 @@ impl Runtime<'_> {
             && self.closing_inputs.is_empty()
             && self.terminal_inputs.is_empty()
             && self.lifecycle.is_empty()
-            && self.message_expiry_input.is_none()
+            && self.message_sweep.removed.is_none()
             && !self.reload_expired_ready()
             && self.deferred_inputs.retries() == 0)
         {
@@ -8564,7 +8222,7 @@ impl Runtime<'_> {
         let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
         let mut terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
         // The message expiry, as a control input, has one turn per round.
-        let mut expiry_turn = self.message_expiry_input.is_some();
+        let mut expiry_turn = self.message_sweep.removed.is_some();
         // The lifecycle queue is offered once per round at least: a set it
         // admits is stepped whole, beyond the budget (`planned_len`).
         let mut step_budget = (self.inputs.len()
@@ -8573,7 +8231,7 @@ impl Runtime<'_> {
             + closing_budget
             + terminal_budget
             + usize::from(!self.lifecycle.is_empty())
-            + usize::from(self.message_expiry_input.is_some())
+            + usize::from(self.message_sweep.removed.is_some())
             + usize::from(self.reload_expired_ready())
             + self.deferred_inputs.retries())
         .min(self.limits.drain_steps);
@@ -8608,7 +8266,7 @@ impl Runtime<'_> {
                     && self.closing_inputs.is_empty()
                     && self.terminal_inputs.is_empty()
                     && self.lifecycle.is_empty()
-                    && self.message_expiry_input.is_none()
+                    && self.message_sweep.removed.is_none()
                     && !self.reload_expired_ready()
                 {
                     self.pop_ordinary_input()
@@ -9262,7 +8920,7 @@ impl Runtime<'_> {
                 self.refresh_message_clock()?;
             }
             control_budget = self.control_inputs.len();
-            expiry_turn = self.message_expiry_input.is_some();
+            expiry_turn = self.message_sweep.removed.is_some();
             closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
             terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
             step_budget = steps_taken
@@ -10326,9 +9984,8 @@ impl Runtime<'_> {
             {
                 self.reload_expired_refused(deliveries);
             }
-            expiry @ Input::MessagesExpired { .. } => {
-                self.message_expiry_input = Some(expiry);
-                self.message_expiry_refused = true;
+            Input::MessagesExpired { deliveries } => {
+                self.message_sweep.refused(deliveries);
                 self.scalars_moved();
             }
             packet @ Input::Packet { .. }
@@ -10617,8 +10274,9 @@ impl Runtime<'_> {
         if self.sessions.bindings_moved() {
             self.sessions.refresh_bindings(&mut self.owner);
         }
-        self.owner
-            .copy_lifecycle_ops(&mut self.scratch_lifecycle_ops);
+        self.scratch_lifecycle_ops.clear();
+        self.scratch_lifecycle_ops
+            .extend(self.owner.lifecycle_ops());
         for pending in self.owner.outbox().pending() {
             if let Effect::ResolveAndFence { operation } = pending.effect()
                 && (self.scratch_lifecycle_ops.contains(operation)
@@ -15093,6 +14751,7 @@ fn nz(v: u32) -> NonZeroU32 {
 mod arrived;
 mod behind;
 mod certificates;
+mod clock_anchor;
 mod connection_limit;
 mod given;
 mod lane;
@@ -15104,6 +14763,7 @@ mod lane;
 mod lifecycle_queue;
 mod line;
 mod listener;
+mod message_sweep;
 mod peer_deadlines;
 mod prefix;
 mod publishers;
@@ -15113,6 +14773,7 @@ pub mod reload;
 mod retiring;
 pub(crate) mod room;
 mod scalar_deadlines;
+mod session_changes;
 mod session_deadlines;
 mod session_requests;
 mod sessions;
@@ -15143,7 +14804,8 @@ use queue_dropped::QueueDroppedJournal;
 use retiring::Retiring;
 use room::{Outputs, RoomWatch};
 use scalar_deadlines::WILL_DISCOVERY_THROTTLE;
-use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, ExpiryTimer, SessionDeadlines};
+use session_changes::Order;
+use session_deadlines::{ExpiryTimer, SessionDeadlines};
 use session_requests::SessionRequests;
 use sessions::Sessions;
 pub use start::run;

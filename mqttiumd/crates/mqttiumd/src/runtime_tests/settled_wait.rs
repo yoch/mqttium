@@ -179,7 +179,7 @@ pub(super) fn quiesce(runtime: &mut Runtime<'_>) {
     let now = Instant::now();
     runtime.last_will_scan = now;
     runtime.last_work_scan = now;
-    runtime.message_expiry_scan = now;
+    runtime.message_sweep.last = now;
     let _ = runtime.wake.take();
 }
 
@@ -299,7 +299,7 @@ fn a_message_expiry_page_left_eligible_is_started_before_a_wait() {
             tick: START.tick + 1_000_000_000_000,
             ..START
         });
-        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
         // Input of the same pass: the drain that applies it also takes the
         // store's answer to the page, which removes no delivery.
         runtime
@@ -307,10 +307,10 @@ fn a_message_expiry_page_left_eligible_is_started_before_a_wait() {
             .unwrap();
         let passes = passes_until_wait(runtime);
         assert!(
-            runtime.message_expiry_after.is_none() && runtime.message_expiry_request.is_none(),
+            runtime.message_sweep.cursor().is_none() && runtime.message_sweep.request().is_none(),
             "a wait after {passes} passes left the scan at a cursor: after={:?} request={:?}",
-            runtime.message_expiry_after,
-            runtime.message_expiry_request
+            runtime.message_sweep.cursor(),
+            runtime.message_sweep.request()
         );
         assert!(
             runtime.writer.skip_empty_message_expiry_sweep(),

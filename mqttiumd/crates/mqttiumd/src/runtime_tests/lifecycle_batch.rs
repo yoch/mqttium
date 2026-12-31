@@ -240,10 +240,12 @@ fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_
             );
             let held = runtime.deferred_inputs.holds_will_page();
             page_waited |= held;
-            runtime.owner.copy_lifecycle_ops(&mut before);
+            before.clear();
+            before.extend(runtime.owner.lifecycle_ops());
             pump(runtime);
             if held && runtime.deferred_inputs.holds_will_page() {
-                runtime.owner.copy_lifecycle_ops(&mut after);
+                after.clear();
+                after.extend(runtime.owner.lifecycle_ops());
                 assert!(
                     after.iter().all(|op| before.contains(op)),
                     "an operation joined the lifecycle ahead of a Will that waits for it: {before:?} then {after:?}"

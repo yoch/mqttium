@@ -81,7 +81,7 @@ checked by reading and by the tests below, not by TLC. The list, in
 - peers left with queued input or pending work (`pending_peers`), pending
   will connects, the stale-frame sweep;
 - an expiry scan that can go on at once: a message-expiry page that left
-  a cursor or must be asked again (`message_scan_left`), a session-expiry
+  a cursor or must be asked again (`MessageSweep::goes_on`), a session-expiry
   scan stopped at its budget (`session_scan_left`); these two are checked
   after an idle pass too;
 - a request accepted by the direct store counts as progress, so the pass
@@ -100,7 +100,7 @@ will announce and passes again. The counterexample is replayed
 deterministically in `crates/mqttiumd/src/runtime_tests/settled_wait.rs`:
 with `pending_peers` dropped from `Runtime::settled`,
 `a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait` fails; with
-`message_scan_left` dropped from `Runtime::after_pass`,
+`MessageSweep::goes_on` dropped from `Runtime::after_pass`,
 `a_message_expiry_page_left_eligible_is_started_before_a_wait` fails.
 
 Abstracted away: the timeout of `wait` is absent, so a value that would

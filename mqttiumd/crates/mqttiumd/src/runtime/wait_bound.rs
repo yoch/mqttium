@@ -125,7 +125,7 @@ deadline_sources! {
     /// A direct store's snapshot, and its look at the limits that refuse
     /// (`DirectWriter::timer_due`).
     DirectSnapshot => "direct-snapshot",
-    /// The message-expiry sweep (`Runtime::message_expiry_parts`).
+    /// The message-expiry sweep (`MessageSweep::due`).
     MessageExpiry => "message-expiry",
     /// A policy reload's deferred page (`Runtime::reload_due`).
     PolicyReload => "policy-reload",
@@ -172,6 +172,13 @@ impl<const SOURCE: u8> OwedInstant<SOURCE> {
         let () = Self::BOUND;
         Self(None)
     };
+
+    /// Owes `at`, as `defer` does.
+    pub(crate) fn deferred(now: Instant, at: Instant) -> Self {
+        let mut owed = Self::NONE;
+        owed.defer(now, at);
+        owed
+    }
 
     /// The instant owed, if any.
     #[inline(always)]
@@ -690,7 +697,7 @@ impl Runtime<'_> {
     /// reads the connections).
     #[inline(never)]
     fn recompute_wait_bound(&self, now: Instant, kept: bool) -> WaitBound {
-        let (sweep, fresh_sweep) = self.message_expiry_parts(now);
+        let (sweep, fresh_sweep) = self.message_sweep.due(now);
         let bound = WaitBound {
             at: earliest(self.will_barrier_due(now), sweep),
             fresh_sweep,

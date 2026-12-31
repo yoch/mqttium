@@ -141,9 +141,9 @@ struct Waited {
 
 /// The live operations of the class `other` says (by their action).
 fn live_of(runtime: &Runtime<'_>, other: fn(&SessionAction) -> bool) -> BTreeSet<OperationId> {
-    let mut ops = Vec::new();
-    runtime.owner.copy_lifecycle_ops(&mut ops);
-    ops.into_iter()
+    runtime
+        .owner
+        .lifecycle_ops()
         .filter(|op| runtime.owner.lifecycle_action_of(*op).is_some_and(other))
         .collect()
 }

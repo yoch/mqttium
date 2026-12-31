@@ -31,15 +31,13 @@
 //! computed again. A test build (and the `test-hooks` feature) computes the whole bound
 //! again at every wait and requires the same instant
 //! (`Runtime::check_wait_bound`).
-#[cfg(test)]
-use super::wait_bound::DeadlineSource;
 use super::{IDLE_TICK, Input, Runtime};
+#[cfg(test)]
+use super::{message_sweep::Page, reload::Walk, wait_bound::DeadlineSource};
 use std::time::{Duration, Instant};
 
 /// How long after the last Will inventory read the next may be asked.
 pub(super) const WILL_DISCOVERY_THROTTLE: Duration = Duration::from_millis(100);
-/// How long after the last message-expiry sweep the next is asked.
-pub(super) const MESSAGE_EXPIRY_SWEEP: Duration = Duration::from_millis(100);
 // `maintenance_due` reads an empty control lane as one with room.
 const _: () = assert!(crate::writer::CONTROL_QUEUE > 0);
 
@@ -156,14 +154,15 @@ impl Runtime<'_> {
                 .writer
                 .snapshot_state()
                 .and_then(|(last, interval, _)| last.checked_add(interval)),
-            DeadlineSource::MessageExpiry => {
-                self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP)
-            }
+            DeadlineSource::MessageExpiry => self
+                .message_sweep
+                .last
+                .checked_add(super::message_sweep::INTERVAL),
             DeadlineSource::PolicyReload => self
                 .reload
                 .event
                 .as_deref()
-                .and_then(|event| event.retry_at.get()),
+                .and_then(|event| event.deferred()),
         }
     }
 
@@ -225,67 +224,12 @@ impl Runtime<'_> {
             .min()
     }
 
-    /// When `expire_messages_at` submits a sweep: at once for a retry of
-    /// a page whose answer was unknown or for the next page of a sweep,
-    /// else the sweep interval after the last, unless nothing can expire
-    /// and the build skips an empty sweep. Nothing while a request is in
-    /// flight or its answer waits as an input, and nothing while the
-    /// writer's control lane refused the submission.
+    /// When `expire_messages_at` asks a page: when the sweep owes one, or a new
+    /// sweep unless it would be skipped.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn message_expiry_due(&self, now: Instant) -> Option<Instant> {
-        if self.message_expiry_blocked {
-            return None;
-        }
-        if self.message_expiry_request.is_some() {
-            return self
-                .message_expiry_retry
-                .then(|| self.message_expiry_retry_at(now));
-        }
-        if self.message_expiry_input.is_some() {
-            return None;
-        }
-        if self.message_expiry_after.is_some() {
-            return Some(now);
-        }
-        if self.empty_sweep_skipped() {
-            return None;
-        }
-        self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP)
-    }
-
-    /// When a page to send again is due: at once, or once the pause after
-    /// the store deferred it ends.
-    fn message_expiry_retry_at(&self, now: Instant) -> Instant {
-        self.message_expiry_deferred
-            .get()
-            .map_or(now, |deferred| deferred.max(now))
-    }
-
-    /// `message_expiry_due` in two parts: the instant that only the
-    /// coordinator's fields set, and the instant of a fresh sweep, owed
-    /// unless an empty sweep is skipped (`empty_sweep_skipped`, which
-    /// also reads the owner and the store).
-    pub(super) fn message_expiry_parts(&self, now: Instant) -> (Option<Instant>, Option<Instant>) {
-        if self.message_expiry_blocked {
-            return (None, None);
-        }
-        if self.message_expiry_request.is_some() {
-            return (
-                self.message_expiry_retry
-                    .then(|| self.message_expiry_retry_at(now)),
-                None,
-            );
-        }
-        if self.message_expiry_input.is_some() {
-            return (None, None);
-        }
-        if self.message_expiry_after.is_some() {
-            return (Some(now), None);
-        }
-        (
-            None,
-            self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP),
-        )
+        let (page, sweep) = self.message_sweep.due(now);
+        page.or_else(|| sweep.filter(|_| !self.empty_sweep_skipped()))
     }
 
     /// Whether the next fresh sweep would be skipped: the build skips an
@@ -293,7 +237,7 @@ impl Runtime<'_> {
     /// the store holds anything that can expire.
     pub(super) fn empty_sweep_skipped(&self) -> bool {
         super::skips_empty_message_expiry_sweeps()
-            && self.message_expiry_observation.is_some()
+            && self.message_sweep.seen.is_some()
             && !self.owner.has_expiring_messages()
             && self.store_skips_empty_sweep()
     }
@@ -462,32 +406,24 @@ impl Runtime<'_> {
             owed.push((DeadlineSource::DirectSnapshot, due));
         }
         // The message-expiry sweep: `expire_messages_at`.
-        if !self.message_expiry_blocked {
-            match (
-                self.message_expiry_request,
-                &self.message_expiry_input,
-                self.message_expiry_after,
-            ) {
-                (Some(_), _, _) => {
-                    if self.message_expiry_retry {
-                        let at = self
-                            .message_expiry_deferred
-                            .get()
-                            .map_or(now, |deferred| deferred.max(now));
-                        owed.push((DeadlineSource::MessageExpiry, at));
-                    }
+        let sweep = &self.message_sweep;
+        if !sweep.blocked && sweep.removed.is_none() {
+            match sweep.page {
+                Page::Asked { .. } => {}
+                Page::Again { from, .. } => {
+                    let at = from.get().map_or(now, |deferred| deferred.max(now));
+                    owed.push((DeadlineSource::MessageExpiry, at));
                 }
-                (None, Some(_), _) => {}
-                (None, None, Some(_)) => owed.push((DeadlineSource::MessageExpiry, now)),
-                (None, None, None) => {
+                Page::Next(_) => owed.push((DeadlineSource::MessageExpiry, now)),
+                Page::Rest => {
                     let skipped = super::skips_empty_message_expiry_sweeps()
-                        && self.message_expiry_observation.is_some()
+                        && sweep.seen.is_some()
                         && !self.owner.has_expiring_messages()
                         && store_skips;
                     if !skipped {
                         owed.push((
                             DeadlineSource::MessageExpiry,
-                            self.message_expiry_scan + Duration::from_millis(100),
+                            sweep.last + Duration::from_millis(100),
                         ));
                     }
                 }
@@ -498,8 +434,9 @@ impl Runtime<'_> {
         // purge is done, or the writer's lane refused it (its next answer
         // wakes the coordinator).
         if let Some(event) = self.reload.event.as_deref()
-            && !(event.page_out || event.purge_done || event.page_blocked)
-            && let Some(at) = event.retry_at.get()
+            && !event.page_blocked
+            && let Walk::Owed(_, from) = event.walk
+            && let Some(at) = from.get()
         {
             owed.push((DeadlineSource::PolicyReload, at));
         }
@@ -521,8 +458,8 @@ impl Runtime<'_> {
                 interval,
                 dirty
             )),
-            self.message_expiry_request.is_some(),
-            self.message_expiry_blocked,
+            self.message_sweep.request().is_some(),
+            self.message_sweep.blocked,
             self.timers.iter().take_while(|(_, at)| *at <= now).count(),
         )
     }

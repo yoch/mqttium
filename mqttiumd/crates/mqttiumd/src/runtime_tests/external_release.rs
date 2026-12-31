@@ -204,7 +204,7 @@ pub(super) fn released_from_a_wait(
             "{what}: no wait with the refusal standing and no near instant; last {last:?}; Will discovery owed {}, {:?} since its scan, {:?} since the message-expiry scan; {}",
             runtime.owner.will_discovery_owed(),
             runtime.last_will_scan.elapsed(),
-            runtime.message_expiry_scan.elapsed(),
+            runtime.message_sweep.last.elapsed(),
             runtime.rest_report()
         );
         let before = runtime.progress;

@@ -151,11 +151,11 @@ fn messages_with_more_copies_than_a_page_visits_expire_in_two_pages() {
     let mut stops = Vec::new();
     let deadline = Instant::now() + PATIENCE;
     while !runtime.writer.skip_empty_message_expiry_sweep()
-        || runtime.message_expiry_after.is_some()
+        || runtime.message_sweep.cursor().is_some()
     {
         assert!(Instant::now() < deadline, "still there after {stops:?}");
         runtime.turn_at(Instant::now()).unwrap();
-        if let Some(after) = runtime.message_expiry_after
+        if let Some(after) = runtime.message_sweep.cursor()
             && stops.last() != Some(&after)
         {
             stops.push(after);
