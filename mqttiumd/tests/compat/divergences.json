@@ -166,7 +166,7 @@
     "id": "subscribe/sys-explicit-filter-v4",
     "class": "unspecified",
     "difference": "Each broker sends its own name and version on `$SYS/broker/version`, with RETAIN 1.",
-    "fingerprint": "8946f2e0abfbda77"
+    "fingerprint": "94abae6662b617e1"
   },
   {
     "id": "will/disconnect-implementation-error-expiry-zero-v5",

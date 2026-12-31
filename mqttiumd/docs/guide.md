@@ -8,14 +8,18 @@ and of what the broker promises.
 
 ## Install
 
-No package and no image is published yet: each is built from the folder
-`mqttiumd` of the sources.
+The package is for Debian 12 and 13, Raspberry Pi OS in 64 bits, and Ubuntu 22.04
+and later, on x86-64 (`amd64`) and ARM64 (`arm64`). It is on [the page of the
+version](https://github.com/yoch/mqttium/releases/tag/mqttiumd-v0.1.0), with the
+sums of the files. No image is published yet: it is built from the sources.
 
-| | Build | Then |
+| | Get it | Then |
 | - | - | - |
-| Debian package | `dpkg-buildpackage --build=binary --no-sign` | `apt install ../mqttiumd_*.deb` makes the account `mqttiumd`, `/etc/mqttiumd/` and the service, which is started by `systemctl enable --now mqttiumd` |
-| Container | `docker build -f container/Dockerfile -t mqttiumd .` | It takes the place of `eclipse-mosquitto`: [the same folders](migration-from-mosquitto.md#in-a-container) |
+| Debian package | `mqttiumd_0.1.0_amd64.deb` or `mqttiumd_0.1.0_arm64.deb` | `apt install ./mqttiumd_0.1.0_*.deb` makes the account `mqttiumd`, `/etc/mqttiumd/` and the service, which is started by `systemctl enable --now mqttiumd` |
+| Container | `docker build -f container/Dockerfile -t mqttiumd .` in the folder `mqttiumd` of the sources | It takes the place of `eclipse-mosquitto`: [the same folders](migration-from-mosquitto.md#in-a-container) |
 | Program alone | `cargo build -p mqttiumd --profile dist --locked` | `target/dist/mqttiumd`; [`service/`](../service/) has the unit for systemd, the account and a first configuration |
+
+In the same folder, `dpkg-buildpackage --build=binary --no-sign` builds the package.
 
 ## Configure
 

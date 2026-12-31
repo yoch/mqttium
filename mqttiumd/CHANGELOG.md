@@ -1,6 +1,6 @@
 # Changes
 
-## 0.1.0 (not published yet)
+## 0.1.0
 
 The first version: an MQTT 5.0 and 3.1.1 broker for one machine, which starts from
 an ordinary `mosquitto.conf`.
@@ -18,7 +18,8 @@ an ordinary `mosquitto.conf`.
   lost when the broker is killed.
 - Bounds for everything that a client can make grow, calculated from the memory of
   the machine; each is a setting.
-- A Debian package, and an image that takes the place of `eclipse-mosquitto`.
+- A Debian package for x86-64 and ARM64. The sources also hold what builds an image
+  that takes the place of `eclipse-mosquitto`: none is published yet.
 
 **What it does not do**
 

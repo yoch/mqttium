@@ -99,7 +99,7 @@ place of `eclipse-mosquitto`: the folders `/mosquitto/config`, `/mosquitto/data`
 and `/mosquitto/log`, the account `mosquitto` (1883), `PUID` and `PGID`, the file
 `/mosquitto-no-auth.conf`, a command that begins with `mosquitto`, and the clients
 `mosquitto_pub`, `mosquitto_sub` and `mosquitto_rr` for a health check. No image is
-published yet. From the folder `mqttiumd`:
+published yet. From the folder `mqttiumd` of the sources:
 
 ```bash
 docker build -f container/Dockerfile -t mqttiumd .
