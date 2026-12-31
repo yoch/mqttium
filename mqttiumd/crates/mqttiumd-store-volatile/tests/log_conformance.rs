@@ -9,11 +9,11 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::ExchangeSlots;
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes};
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
-use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{
@@ -26,8 +26,8 @@ use mqttiumd_lab::store::{
     retained_conformance, will_conformance,
 };
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, Budget, Durability, DurableStore, Limits, ReceiptLimit, RunLimits,
-    Shares,
+    AdminCommand, AdminDone, Applied, Budget, Durability, DurableStore, Limits, ReceiptLimit,
+    RunLimits, STORED_PAYLOAD_BYTES, Shares,
 };
 use mqttiumd_store_sqlite::{OpenError, StoragePolicy, acquire_writer_lock, save_state_atomic};
 use mqttiumd_store_volatile::{Contents, GroupRefused, LOG_MAX_GROUP, LogStore};
@@ -459,9 +459,8 @@ fn log_reopens_after_a_group_larger_than_one_frame() {
         limits,
     );
     let payload =
-        mqttiumd_contract::packet::SharedBytes::copy_from(&vec![0x5a_u8; PAYLOAD], PAYLOAD)
-            .expect("within the limit");
-    let length = mqttiumd_contract::capacity::PayloadBytes::new(PAYLOAD as u64);
+        SharedBytes::copy_from(&vec![0x5a_u8; PAYLOAD], PAYLOAD).expect("within the limit");
+    let length = PayloadBytes::new(PAYLOAD as u64);
     let commands: Vec<Command> = (1..=MEMBERS)
         .map(|sequence| {
             let packet_id = u16::try_from(sequence).expect("small");
@@ -505,52 +504,51 @@ fn log_reopens_after_a_group_larger_than_one_frame() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// One command that no frame can hold is not written at all: it is answered
-/// unknown, as a write that failed, and the log stays readable. The product
-/// cannot form such a command (its payload limit is one mebibyte); a store
-/// opened with wider limits must still never write what it refuses to read.
+/// A message longer than a store reads back is refused, whatever the limits the
+/// store was opened with, and the log stays readable. The broker cannot form
+/// one: its own limit is under that of the stores.
 #[test]
-fn log_does_not_write_a_command_larger_than_one_frame() {
-    const PAYLOAD: usize = 65 * 1024 * 1024;
-    let dir = temp_dir("large-command");
-    let path = dir.join("store.sqlite");
-    let limits = Limits {
-        budget: Budget::of(128 * 1024 * 1024),
-        max_payload_bytes: PAYLOAD,
-        ..fixture_limits()
-    };
-    let mut world = World::with_limits(
-        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
-        limits,
-    );
-    let before = world.admission(1, 1, b"before", &[world.b]);
-    assert!(world.store.apply(&before).committed_now());
-    let expected = world.store.snapshot().expect("the state before");
+fn log_refuses_a_message_longer_than_it_reads_back() {
+    for length in [STORED_PAYLOAD_BYTES + 1, 65 * 1024 * 1024] {
+        let dir = temp_dir("large-message");
+        let path = dir.join("store.sqlite");
+        let limits = Limits {
+            budget: Budget::of(128 * 1024 * 1024),
+            max_payload_bytes: length,
+            ..fixture_limits()
+        };
+        let mut world = World::with_limits(
+            &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
+            limits,
+        );
+        let before = world.admission(1, 1, b"before", &[world.b]);
+        assert!(world.store.apply(&before).committed_now());
 
-    let length = mqttiumd_contract::capacity::PayloadBytes::new(PAYLOAD as u64);
-    let small = world.admission(2, 2, b"x", &[world.b]);
-    let mut large = conformance::altered(&small, |admit| {
-        admit.payload.length = length;
-        admit.costs.payload_bytes = length;
-    });
-    large.payload = Some(
-        mqttiumd_contract::packet::SharedBytes::copy_from(&vec![0x5a_u8; PAYLOAD], PAYLOAD)
-            .expect("within the limit"),
-    );
-    let refused = world.store.apply(&large);
-    assert_eq!(
-        refused.reply(),
-        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
-    );
-    assert!(!refused.committed_now() && !refused.wrote());
-    assert_eq!(world.store.snapshot().expect("unchanged"), expected);
-    drop(world);
+        let announced = PayloadBytes::new(length as u64);
+        let small = world.admission(2, 2, b"x", &[world.b]);
+        let mut large = conformance::altered(&small, |admit| {
+            admit.payload.length = announced;
+            admit.costs.payload_bytes = announced;
+        });
+        large.payload = Some(SharedBytes::copy_from(&vec![0x5a_u8; length], length).unwrap());
+        let refused = world.store.apply(&large);
+        assert!(
+            matches!(
+                refused.reply(),
+                StoreReply::Outcome(StoreOutcome::RejectedCertain(_))
+            ),
+            "{length}: {refused:?}"
+        );
+        let expected = world.store.snapshot().expect("the state after");
+        assert_eq!(expected.publications.len(), 1, "{length}");
+        drop(world);
 
-    let reopened = open_log(&path, StoreIncarnation::new(9), limits, None, true)
-        .expect("the log holds only frames the store reads back");
-    assert_eq!(reopened.snapshot().unwrap(), expected);
-    drop(reopened);
-    let _ = std::fs::remove_dir_all(&dir);
+        let reopened = open_log(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect("the log holds only frames the store reads back");
+        assert_eq!(reopened.snapshot().unwrap(), expected);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -2211,7 +2209,6 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
     use mqttiumd_contract::ids::{
         LogicalOwnerId, OperationId, OperationSeq, PayloadSeq, PublicationSeq, SessionId,
     };
-    use mqttiumd_contract::packet::SharedBytes;
     use mqttiumd_contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
     };
@@ -2645,57 +2642,94 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Two commands of one group that share a fresh operation identifier and
-/// differ in their recipe are each valid against the state before the
-/// group: the first writes, the second is answered `RecipeMismatch`. The
-/// log must hold only what recovery replays as the store answered it: the
-/// store reopens with the first receipt and the second command refused.
+/// The members of one group present an operation twice, with another recipe or
+/// with other bytes for the same recipe: each is valid against the state before
+/// the group, the first writes, the second is answered `RecipeMismatch`. The
+/// log holds only what recovery replays as the store answered it: the store
+/// reopens with the first receipt.
 #[test]
-fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_different_recipes() {
-    let dir = temp_dir("same-operation");
-    let log_path = dir.join("log.sqlite");
+fn log_reopens_after_a_group_that_presents_a_fresh_operation_twice() {
+    for other_recipe in [true, false] {
+        let first = |world: &World<LogStore>| world.admission(1, 7, b"alpha", &[world.b]);
+        let presented = |world: &World<LogStore>| {
+            let second = if other_recipe {
+                world.admission(1, 7, b"another payload", &[world.c])
+            } else {
+                let payload = SharedBytes::copy_from(b"alphb", 5).unwrap();
+                Command {
+                    payload: Some(payload),
+                    digest: None,
+                    ..first(world)
+                }
+            };
+            vec![first(world), second]
+        };
+        let replies = reopens_after("same-operation", presented);
+        assert!(replies[0].committed_now(), "{replies:?}");
+        assert!(
+            matches!(replies[1].reply(), StoreReply::Violation(_)),
+            "{replies:?}"
+        );
+    }
+}
+
+/// A command whose bytes are more than a store keeps for a message, and not
+/// those its recipe announces, is refused, and the refusal is recorded. The
+/// log that records it opens again, whether it came alone or in a group.
+#[test]
+fn log_reopens_after_a_refused_command_with_more_bytes_than_a_message_may_have() {
+    for alone in [true, false] {
+        let presented = |world: &World<LogStore>| {
+            let too_long = vec![0x5a; STORED_PAYLOAD_BYTES + 1];
+            let refused = Command {
+                payload: Some(SharedBytes::copy_from(&too_long, too_long.len()).unwrap()),
+                digest: None,
+                ..world.admission(2, 8, b"beta", &[world.b])
+            };
+            let first = world.admission(1, 7, b"alpha", &[world.b]);
+            if alone {
+                vec![refused]
+            } else {
+                vec![first, refused]
+            }
+        };
+        let replies = reopens_after("too-many-bytes", presented);
+        let last = replies.last().expect("answered").reply();
+        assert!(
+            matches!(last, StoreReply::Outcome(StoreOutcome::RejectedCertain(_))),
+            "{replies:?}"
+        );
+    }
+}
+
+/// Presents to a new log, in one group, the commands that `presented` makes:
+/// they are answered as the reference answers them one by one, and the log
+/// opens again on the same state.
+fn reopens_after(name: &str, presented: impl Fn(&World<LogStore>) -> Vec<Command>) -> Vec<Applied> {
+    let dir = temp_dir(name);
+    let path = dir.join("log.sqlite");
     let limits = fixture_limits();
-    let mut log_world = World::with_limits(
-        &|incarnation, lim| open_log(&log_path, incarnation, lim, None, false).expect("log"),
+    let mut world = World::with_limits(
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     let mut reference = World::with_limits(&MemoryStore::create, limits);
-    let first = log_world.admission(1, 7, b"alpha", &[log_world.b]);
-    let conflicting = log_world.admission(1, 7, b"another payload", &[log_world.c]);
-    assert_eq!(
-        first.recipe.operation(),
-        conflicting.recipe.operation(),
-        "one operation"
-    );
-    assert_ne!(first.recipe, conflicting.recipe, "two recipes");
-    let log_replies = log_world
-        .store
-        .apply_group(&[&first, &conflicting])
-        .expect("log group");
-    let expected = [&first, &conflicting].map(|command| reference.store.apply(command));
-    assert_eq!(log_replies, expected);
-    assert!(log_replies[0].committed_now(), "{:?}", log_replies[0]);
-    let expected = log_world.store.snapshot().expect("the acknowledged state");
-    assert_eq!(
-        reference.store.snapshot().expect("reference state"),
-        expected
-    );
-    drop(log_world);
-
-    let reopened = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
+    let commands = presented(&world);
+    let group: Vec<&Command> = commands.iter().collect();
+    let replies = world.store.apply_group(&group).expect("a group");
+    let expected: Vec<Applied> = (commands.iter())
+        .map(|command| reference.store.apply(command))
+        .collect();
+    assert_eq!(replies, expected);
+    let expected = world.store.snapshot().expect("the acknowledged state");
+    assert_eq!(reference.store.snapshot().expect("reference"), expected);
+    drop(world);
+    let reopened = open_log(&path, StoreIncarnation::new(999), limits, None, true)
         .expect("the log the store wrote opens again");
     assert_eq!(reopened.snapshot().expect("recovered"), expected);
-    assert!(
-        matches!(
-            reopened
-                .established(first.recipe.operation())
-                .expect("read"),
-            Some(StoreOutcome::Committed(_))
-        ),
-        "the first receipt is intact"
-    );
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
+    replies
 }
 
 /// The log rotates and is checkpointed whatever the store holds within its

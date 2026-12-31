@@ -3370,10 +3370,11 @@ impl LogStore {
     /// as one atomic frame or leave state untouched and answer
     /// `PendingOrUnknown` for every member.
     ///
-    /// Three exceptions: a group whose frame would exceed `MAX_FRAME_BYTES`
+    /// Four exceptions: a group whose frame would exceed `MAX_FRAME_BYTES`
     /// is committed as two groups, the first half before the second; so is
     /// one with a page of a replay after a member that may change what it
-    /// serves, split before the page; and while a
+    /// serves, split before the page; so is one that presents an operation
+    /// twice, split before the second; and while a
     /// purge is under way, the members of a group with a claim or a
     /// consumption its fence may refuse are committed one by one.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
@@ -3423,13 +3424,9 @@ impl LogStore {
             // One of them cannot be read: the others do not depend on it.
             return Ok(commands.iter().map(|command| self.apply(command)).collect());
         };
-        if let Some(at) = first_conflicting_member(commands, &to_log) {
-            // Both members are valid against the state before the group,
-            // but the first one written settles the operation and the
-            // second is then refused as a violation, which recovery reads
-            // as damage. The group is committed as two, split before the
-            // second: what the caller would have seen had it presented
-            // them apart.
+        if let Some(at) = first_repeated_member(commands, &to_log) {
+            // The first one written settles the operation: whether the second
+            // is a frame's, and what it is answered, is judged after it.
             return self.apply_in_two(commands, at);
         }
         let count = u16::try_from(to_log.len()).expect("LOG_MAX_GROUP fits in u16");
@@ -3892,12 +3889,10 @@ fn encode_end_deliveries_record(
     }
 }
 
-/// The position in `commands` of the first member to be framed that shares
-/// its operation with an earlier framed member and differs from it in its
-/// recipe, if there is one. `to_log` is the subsequence of `commands` that
-/// needs the frame. A repeated operation with the same recipe is answered
-/// from the receipt the first one writes, and replays the same way.
-fn first_conflicting_member(commands: &[&Command], to_log: &[&Command]) -> Option<usize> {
+/// The position in `commands` of the first member to be framed whose operation
+/// an earlier framed member has, if there is one. `to_log` is the subsequence of
+/// `commands` that needs the frame.
+fn first_repeated_member(commands: &[&Command], to_log: &[&Command]) -> Option<usize> {
     if to_log.len() < 2 {
         return None;
     }
@@ -3909,19 +3904,8 @@ fn first_conflicting_member(commands: &[&Command], to_log: &[&Command]) -> Optio
         }
     }
     operations.sort_unstable();
-    let mut split: Option<usize> = None;
-    let mut run = 0;
-    for next in 1..operations.len() {
-        if operations[next].0 != operations[run].0 {
-            run = next;
-            continue;
-        }
-        let (first, later) = (operations[run].1, operations[next].1);
-        if commands[first].recipe != commands[later].recipe {
-            split = Some(split.map_or(later, |s| s.min(later)));
-        }
-    }
-    split
+    let repeated = operations.windows(2).filter(|two| two[0].0 == two[1].0);
+    repeated.map(|two| two[1].1).min()
 }
 
 /// The record of `cmd` as it was ruled on: one that recovery, which does not
@@ -3958,10 +3942,12 @@ fn encode_recipe(buf: &mut Vec<u8>, cmd: &Command) {
     buf[len_pos..len_pos + 4].copy_from_slice(&rlen.to_be_bytes());
 }
 
+/// The record of `cmd`. More bytes than a message may have are refused as none
+/// are: they are left out of a record that no recovery would read.
 fn encode_command_record(buf: &mut Vec<u8>, cmd: &Command) {
     buf.push(TAG_COMMAND);
     encode_recipe(buf, cmd);
-    match &cmd.payload {
+    match (cmd.payload.as_ref()).filter(|payload| payload.len() <= STORED_PAYLOAD_BYTES) {
         None => buf.push(0),
         Some(payload) => {
             buf.push(1);

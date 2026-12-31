@@ -72,9 +72,9 @@ use mqttiumd_store_api::{
     MAX_CLIENT_ID_BYTES, MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
     MessageExpirySweep, ObligationPhase, OpenReceipts, PublicationRecord, ReadBudget, ReadError,
     RecoveryCursor, RecoveryPage, RecoveryRefused, ReplayStreamRecord, Resolved, RetainedRecord,
-    RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
-    UnknownCause, WillPage, WorkPage, all_identifiers_bytes, client_bytes, exceeds,
-    publication_bytes, will_content,
+    RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, SessionClockAnchor, SessionClockReading,
+    SessionState, Settled, UnknownCause, WillPage, WorkPage, all_identifiers_bytes, client_bytes,
+    exceeds, publication_bytes, will_content,
 };
 
 pub use content::Contents;
@@ -1835,8 +1835,9 @@ impl VolatileStore {
         let bytes = payload.as_ref().ok_or(failed)?;
         let stored_length = u32::try_from(bytes.len()).map_err(|_| failed)?;
         let length = u64::from(stored_length);
+        let most = self.limits.max_payload_bytes.min(STORED_PAYLOAD_BYTES);
         if length != admit.payload.length.get()
-            || (admit.will_source.is_none() && bytes.len() > self.limits.max_payload_bytes)
+            || (admit.will_source.is_none() && bytes.len() > most)
         {
             return Err(failed);
         }
