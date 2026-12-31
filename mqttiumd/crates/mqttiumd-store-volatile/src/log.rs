@@ -890,11 +890,11 @@ impl LogStore {
     /// worker. If that fails the log is as it was: the store opens if it takes a
     /// frame, that of the clock, since the one that opens the epoch passes the cap.
     fn make_room(&mut self) -> Result<(), OpenError> {
-        match self.stage.checkpoint() {
-            None => return Ok(()),
-            Some(Checkpoint::Installed) => {}
-            Some(_) if self.log.len() < self.checkpoint_bytes => return Ok(()),
-            Some(_) => {}
+        let Some(rotation) = self.stage.rotation() else {
+            return Ok(());
+        };
+        if rotation.unsaved.is_some() && self.log.len() < self.checkpoint_bytes {
+            return Ok(());
         }
         match self.advance_rotation(Advance::Join) {
             // Kept for the report of a failed checkpoint.
@@ -932,12 +932,7 @@ impl LogStore {
     /// refused at the cap.
     #[must_use]
     pub fn report_due(&self) -> Option<Instant> {
-        match self.stage.checkpoint()? {
-            Checkpoint::Pending { unsaved, .. } | Checkpoint::Writing { unsaved, .. } => {
-                self.health.report_due(&unsaved.refused)
-            }
-            Checkpoint::Installed => None,
-        }
+        self.health.report_due(&self.stage.unsaved()?.refused)
     }
 
     /// Nothing is written any more: what the names of the store lead to is not
@@ -951,10 +946,8 @@ impl LogStore {
     /// finished. A look, never a wait.
     #[must_use]
     pub fn image_in_progress(&self) -> bool {
-        matches!(
-            self.stage.checkpoint(),
-            Some(Checkpoint::Writing { worker, .. }) if !worker.is_finished()
-        )
+        let attempt = self.stage.unsaved().map(|unsaved| &unsaved.attempt);
+        matches!(attempt, Some(Attempt::Writing { worker, .. }) if !worker.is_finished())
     }
 
     /// Whether frames are refused at the cap of `.mlog.next` while the worker
@@ -963,10 +956,8 @@ impl LogStore {
     /// lease.
     #[must_use]
     pub fn is_checkpoint_stalled(&self) -> bool {
-        matches!(
-            self.stage.checkpoint(),
-            Some(Checkpoint::Writing { unsaved, .. }) if unsaved.refused != Refused::None
-        )
+        let refused = self.stage.unsaved().map(|unsaved| unsaved.refused);
+        self.is_writing() && refused != Some(Refused::None)
     }
 
     /// The cause of a write answered unknown before its frame was written.

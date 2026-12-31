@@ -1178,6 +1178,38 @@ fn a_torn_seal_never_hides_the_acknowledged_frames_of_its_segment() {
     }
 }
 
+/// A panic while the image is installed leaves its state to be saved: a store
+/// that goes on afterwards saves it before it lets go of the segment that holds
+/// it, whichever step the panic came from.
+#[test]
+fn a_panic_during_an_installation_leaves_the_state_to_save() {
+    for point in [StorePoint::ImageWritten, StorePoint::CheckpointRenaming] {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut run = Run::new("panic-installing", &script);
+        for _ in 0..3 {
+            assert_eq!(run.step(), Ok(true));
+        }
+        script.lock().unwrap().crash_at = Some((point, 0));
+        let crashed = catch_unwind(AssertUnwindSafe(|| run.world.store.rotate()));
+        assert!(matches!(crashed, Err(ref p) if is_crash(p.as_ref())));
+        script.lock().unwrap().crash_at = None;
+        assert!(run.next().exists(), "{point:?}");
+        run.world.store.rotate().expect("saved, then promoted");
+        assert!(!run.next().exists(), "{point:?}");
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(&format!("a panic at {point:?}, and a store that goes on"));
+    }
+}
+
 /// A frame whose sync is reported failed although its bytes reached the
 /// file, and whose cut fails too, lies past the end of the log. The next
 /// writing step is the explicit checkpoint: the rotation must not seal the

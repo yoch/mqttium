@@ -235,13 +235,7 @@ pub(super) fn take_up(
     let rotation = Rotation {
         sealed_len: read.sealed_len,
         next_id: read.next_id,
-        checkpoint: match read.state_at_next {
-            Some(state) => Checkpoint::Pending {
-                unsaved: Unsaved::of(state),
-                retry: None,
-            },
-            None => Checkpoint::Installed,
-        },
+        unsaved: read.state_at_next.map(Unsaved::of),
     };
     Ok((segment, rotation))
 }

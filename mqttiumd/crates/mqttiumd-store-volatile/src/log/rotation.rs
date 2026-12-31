@@ -20,22 +20,17 @@ impl Stage {
         }
     }
 
-    /// Where the checkpoint of a rotation stands.
-    pub(super) fn checkpoint(&self) -> Option<&Checkpoint> {
-        self.rotation().map(|rotation| &rotation.checkpoint)
+    /// The state that waits to be saved, where there is one.
+    pub(super) fn unsaved(&self) -> Option<&Unsaved> {
+        self.rotation()?.unsaved.as_ref()
     }
 
-    /// The frames that wait at the cap for a state to be saved, where there is one.
+    /// The frames that wait for it at the cap.
     pub(super) fn refused(&mut self) -> Option<&mut Refused> {
         let Self::Rotating(rotation) = self else {
             return None;
         };
-        match &mut rotation.checkpoint {
-            Checkpoint::Pending { unsaved, .. } | Checkpoint::Writing { unsaved, .. } => {
-                Some(&mut unsaved.refused)
-            }
-            Checkpoint::Installed => None,
-        }
+        Some(&mut rotation.unsaved.as_mut()?.refused)
     }
 
     pub(super) fn is_repair(&self) -> bool {
@@ -52,62 +47,29 @@ pub(super) struct Rotation {
     pub(super) sealed_len: u64,
     /// The identity of `.mlog.next`, the file now appended to.
     pub(super) next_id: Option<FileId>,
-    pub(super) checkpoint: Checkpoint,
+    pub(super) unsaved: Option<Unsaved>,
 }
 
-impl Rotation {
-    /// A worker writes the state that was pending.
-    fn starts(&mut self, worker: JoinHandle<()>, done: ImageDone) {
-        self.checkpoint = match std::mem::replace(&mut self.checkpoint, Checkpoint::Installed) {
-            Checkpoint::Pending { unsaved, .. } => Checkpoint::Writing {
-                unsaved,
-                worker,
-                done,
-            },
-            other => other,
-        };
-    }
-
-    /// The worker sent its result: the checkpoint is installed, unless the caller
-    /// has the state written again.
-    fn ends(&mut self) -> Option<(Unsaved, JoinHandle<()>)> {
-        match std::mem::replace(&mut self.checkpoint, Checkpoint::Installed) {
-            Checkpoint::Writing {
-                unsaved, worker, ..
-            } => Some((unsaved, worker)),
-            other => {
-                self.checkpoint = other;
-                None
-            }
-        }
-    }
+/// The state at `R1`, until `<path>` names its checkpoint.
+pub(super) struct Unsaved {
+    pub(super) state: Arc<StateView>,
+    /// The frames that wait for it at the cap.
+    pub(super) refused: Refused,
+    pub(super) attempt: Attempt,
 }
 
-pub(super) enum Checkpoint {
-    /// Attempted at once, or again when the attempt that failed says.
-    Pending {
-        unsaved: Unsaved,
-        retry: Option<Retry>,
-    },
+pub(super) enum Attempt {
+    /// To be made at once, or again when the one that failed says.
+    Due(Option<Retry>),
     /// The worker writes the state: what changed into `<path>`, or an image
     /// of the whole under a temporary name.
     Writing {
-        unsaved: Unsaved,
         worker: JoinHandle<()>,
         /// The worker's result, sent before its thread ends; disconnected
         /// without a result if it panicked. The writer reads the result
         /// here and never joins the thread on the request path.
         done: ImageDone,
     },
-    /// `<path>` names the checkpoint at `R1`.
-    Installed,
-}
-
-/// The state at `R1`, until `<path>` has it.
-pub(super) struct Unsaved {
-    pub(super) state: Arc<StateView>,
-    /// The frames that wait for it at the cap.
-    pub(super) refused: Refused,
 }
 
 impl Unsaved {
@@ -115,6 +77,16 @@ impl Unsaved {
         Self {
             state,
             refused: Refused::None,
+            attempt: Attempt::Due(None),
+        }
+    }
+
+    /// The worker sent its result, or never will. The attempt is to be made
+    /// again until its result is installed.
+    fn ended(&mut self) -> Option<JoinHandle<()>> {
+        match std::mem::replace(&mut self.attempt, Attempt::Due(None)) {
+            Attempt::Writing { worker, .. } => Some(worker),
+            Attempt::Due(_) => None,
         }
     }
 }
@@ -345,10 +317,7 @@ impl LogStore {
         self.stage = Stage::Rotating(Rotation {
             sealed_len,
             next_id: next.id,
-            checkpoint: Checkpoint::Pending {
-                unsaved: Unsaved::of(Arc::new(self.store.share_for_file())),
-                retry: None,
-            },
+            unsaved: Some(Unsaved::of(Arc::new(self.store.share_for_file()))),
         });
         Ok(())
     }
@@ -624,27 +593,21 @@ impl LogStore {
         total: u64,
         mode: Advance,
     ) -> Result<bool, OpenError> {
-        loop {
-            match &mut rotation.checkpoint {
-                Checkpoint::Pending { unsaved, retry } => {
+        while let Some(unsaved) = &mut rotation.unsaved {
+            let made = match &unsaved.attempt {
+                Attempt::Due(retry) => {
                     let paused =
                         retry.is_some_and(|retry| total < retry.at && Instant::now() < retry.after);
                     if mode == Advance::Background && paused {
                         return Ok(false);
                     }
-                    match self.spawn_image(&unsaved.state) {
-                        Ok((worker, done)) => {
-                            rotation.starts(worker, done);
-                            let _ = self.points.pass(StorePoint::WorkerStarted);
-                        }
-                        Err(error) => {
-                            *retry = Some(self.retry(rotation.sealed_len, total));
-                            self.checkpoint_failed(&error);
-                            return Err(error);
-                        }
-                    }
+                    self.spawn_image(&unsaved.state).map(|(worker, done)| {
+                        unsaved.attempt = Attempt::Writing { worker, done };
+                        let _ = self.points.pass(StorePoint::WorkerStarted);
+                        false
+                    })
                 }
-                Checkpoint::Writing { done, .. } => {
+                Attempt::Writing { done, .. } => {
                     // The worker's result, read where it is published: at
                     // once after a commit, at most `CAP_WORKER_WAIT` at the
                     // cap, as long as it takes for the explicit checkpoint.
@@ -674,12 +637,9 @@ impl LogStore {
                     let Some(published) = published else {
                         return Ok(false);
                     };
-                    let Some((unsaved, worker)) = rotation.ends() else {
-                        unreachable!("matched above");
-                    };
                     // Joined later, off the request path (`reap_workers`).
-                    self.ended_workers.push(worker);
-                    let installed = match published {
+                    self.ended_workers.extend(unsaved.ended());
+                    match published {
                         Ok(written) => written.and_then(|written| self.installed(written)),
                         Err(()) => {
                             // Its image, if it made one, is left behind.
@@ -688,38 +648,45 @@ impl LogStore {
                                 "checkpoint_worker_panicked",
                             )))
                         }
-                    };
-                    match installed {
-                        Ok(()) => self.ended_workers.extend(handover::free(unsaved.state)),
-                        Err(error) => {
-                            // An attempt writes the whole state: the next
-                            // one waits for as much log again.
-                            let retry = Some(self.retry(rotation.sealed_len, total));
-                            rotation.checkpoint = Checkpoint::Pending { unsaved, retry };
-                            self.checkpoint_failed(&error);
-                            return Err(error);
-                        }
+                    }
+                    .map(|()| true)
+                }
+            };
+            match made {
+                Ok(true) => {
+                    if let Some(saved) = rotation.unsaved.take() {
+                        self.ended_workers.extend(handover::free(saved.state));
                     }
                 }
-                Checkpoint::Installed => {
-                    if let Err(error) = self.promote(rotation) {
-                        self.failed(&error);
-                        return Err(error);
-                    }
-                    return Ok(true);
+                Ok(false) => {}
+                Err(error) => {
+                    // An attempt writes the whole state: the next one waits
+                    // for as much log again.
+                    unsaved.attempt = Attempt::Due(Some(self.retry(rotation.sealed_len, total)));
+                    self.checkpoint_failed(&error);
+                    return Err(error);
                 }
             }
         }
+        self.promote(rotation)
+            .inspect_err(|error| self.failed(error))?;
+        Ok(true)
     }
 
     /// Where the rotation stands, for the statistics.
     fn rotation_phase(&self) -> u8 {
-        match self.stage.checkpoint() {
+        match self.stage.rotation() {
             None => 0,
-            Some(Checkpoint::Pending { .. }) => 1,
-            Some(Checkpoint::Writing { .. }) => 2,
-            Some(Checkpoint::Installed) => 3,
+            Some(Rotation { unsaved: None, .. }) => 3,
+            Some(_) if self.is_writing() => 2,
+            Some(_) => 1,
         }
+    }
+
+    /// Whether the worker writes the state, or its result is to be read.
+    pub(super) fn is_writing(&self) -> bool {
+        let attempt = self.stage.unsaved().map(|unsaved| &unsaved.attempt);
+        matches!(attempt, Some(Attempt::Writing { .. }))
     }
 
     /// When a failed attempt is made again: once the log grew by the
@@ -769,17 +736,18 @@ impl LogStore {
         if self.log.len() < cap || needed_end <= cap {
             return Ok(());
         }
-        let paused = match self.stage.checkpoint() {
-            None => return Ok(()),
-            Some(Checkpoint::Pending { retry, .. }) => {
-                retry.is_some_and(|retry| Instant::now() < retry.after)
-            }
-            Some(_) => false,
+        let Some(rotation) = self.stage.rotation() else {
+            return Ok(());
         };
+        let attempt = rotation.unsaved.as_ref().map(|unsaved| &unsaved.attempt);
+        let paused = matches!(
+            attempt,
+            Some(Attempt::Due(Some(retry))) if Instant::now() < retry.after
+        );
         if !paused {
             let started = Instant::now();
             let advanced = self.advance_rotation(Advance::AtCap);
-            if !matches!(self.stage.checkpoint(), Some(Checkpoint::Writing { .. })) {
+            if !self.is_writing() {
                 let s = &mut self.stats;
                 record(
                     &mut s.cap_waits,
@@ -793,7 +761,7 @@ impl LogStore {
             }
         }
         self.stats.cap_refusals += 1;
-        if matches!(self.stage.checkpoint(), Some(Checkpoint::Writing { .. })) {
+        if self.is_writing() {
             self.stats.cap_stalls += 1;
         }
         match self.stage.refused() {
@@ -809,10 +777,14 @@ impl LogStore {
     /// store dropped leaves the pair a crash would leave, which recovery
     /// completes. The worker's share of the lease ends before the store's.
     pub(super) fn join_worker(&mut self) {
-        let Stage::Rotating(rotation) = &mut self.stage else {
+        let Stage::Rotating(Rotation {
+            unsaved: Some(unsaved),
+            ..
+        }) = &mut self.stage
+        else {
             return;
         };
-        let Checkpoint::Writing { done, .. } = &rotation.checkpoint else {
+        let Attempt::Writing { done, .. } = &unsaved.attempt else {
             return;
         };
         match done.wait() {
@@ -822,13 +794,7 @@ impl LogStore {
             Ok(Ok(Written::Changes(_)) | Err(_)) => {}
             Err(_) => remove_leftover_temps(&self.at.temp_dir),
         }
-        if let Some((unsaved, worker)) = rotation.ends() {
-            rotation.checkpoint = Checkpoint::Pending {
-                unsaved,
-                retry: None,
-            };
-            self.ended_workers.push(worker);
-        }
+        self.ended_workers.extend(unsaved.ended());
     }
 
     /// Forgets the threads of ended workers that have finished; never
