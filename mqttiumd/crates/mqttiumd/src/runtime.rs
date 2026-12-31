@@ -2278,13 +2278,8 @@ struct Runtime<'a> {
     /// The per-session queue bound's journal: receivers skipped and not
     /// yet recorded, and when each session's last record was written.
     queue_dropped: QueueDroppedJournal,
-    sink_close: Vec<(ConnectionGeneration, &'static str)>,
-    /// The connections of `sink_close` whose output lane has ended: a
-    /// failure of their transport (record 0076), closed after what the
-    /// transport decoded (`Runtime::close_at_transport_end`).
-    sink_output_ended: Vec<ConnectionGeneration>,
-    sink_mark_pending: Vec<ConnectionGeneration>,
-    sink_work_targets: Vec<SessionId>,
+    /// What the sink of a dispatch leaves to `after_dispatch`.
+    handed: dispatch::Handed,
     inputs: Ordered,
     /// FIFO lane for credit-releasing subscriber acknowledgements
     /// (`ObservedPuback` / `ObservedQos2Ack`), favoured over new inbound
@@ -2367,7 +2362,6 @@ struct Runtime<'a> {
     reply_room_waits: bool,
     /// `ControlResponse::Barrier` answers received (shutdown only).
     control_barriers_answered: u64,
-    scratch_lifecycle_ops: Vec<OperationId>,
     /// Lifecycle/Will `ResolveAndFence` effect IDs currently tracked in the
     /// core's outbox: preserved until removed from the outbox so a stale
     /// lifecycle probe never falls through to the business lane even if its
@@ -5812,19 +5806,6 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// Whether a test keeps every effect in the box (`hold_effects`).
-    #[inline(always)]
-    fn effects_held(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.test_controls.hold_effects
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-
     /// The close condition of `generation` (`ClosingGeneration::is_settled`),
     /// which holds for a generation not sealed or already retired. Tests.
     #[cfg(test)]
@@ -6167,12 +6148,16 @@ impl Runtime<'_> {
     }
 
     fn ordinary_room(&self) -> usize {
-        ordinary_room(
-            &self.inputs,
-            self.places_of_deferred() + self.will_connects.len() + self.ack_inputs.len(),
-            self.limits.ordinary_inputs,
-        )
+        let reserved = self.ordinary_reserved();
+        ordinary_room(&self.inputs, reserved, self.limits.ordinary_inputs)
     }
+
+    /// The places of the ordinary lane that what waits elsewhere will take.
+    #[inline]
+    fn ordinary_reserved(&self) -> usize {
+        self.places_of_deferred() + self.will_connects.len() + self.ack_inputs.len()
+    }
+
     fn writer_input(input: &Input) -> bool {
         matches!(
             input,
@@ -7179,20 +7164,6 @@ impl Runtime<'_> {
         self.finish_close(generation, code)
     }
 
-    /// The connections the sink marked: each is visited, and one whose closing
-    /// reply it queued (`Peer::set_closing`) is let go.
-    #[cold]
-    fn sink_marked_pending(&mut self) {
-        let mut marked = std::mem::take(&mut self.sink_mark_pending);
-        for generation in marked.drain(..) {
-            self.pending_peers.insert(generation);
-            if (self.peers.get(&generation)).is_some_and(|peer| peer.closing().is_some()) {
-                self.settle_closing(generation);
-            }
-        }
-        self.sink_mark_pending = marked;
-    }
-
     /// Ends `generation` with `code` on the reply just given to its output (a
     /// refusal, a DISCONNECT): its close is decided, whole, in this step. The
     /// visit of the connection retires it once the reply is written.
@@ -8161,8 +8132,7 @@ impl Runtime<'_> {
         #[cfg(test)]
         let first_budget = step_budget;
         let mut steps_taken = 0usize;
-        let mut outbox_len_at_dispatch = self.owner.outbox().len();
-        let mut dispatch_blocked = false;
+        let mut dispatched = dispatch::Window::opened(&self.owner);
         loop {
             let progress_before_pass = self.progress;
             if !self.inputs.aside().is_empty() {
@@ -8252,9 +8222,7 @@ impl Runtime<'_> {
                     // again): it leaves the queue; the last of a set ends
                     // the set, dispatched before anything else steps.
                     if self.lifecycle.member_disposed() {
-                        let accepted = self.dispatch_returning_accepted()?;
-                        outbox_len_at_dispatch = self.owner.outbox().len();
-                        dispatch_blocked = accepted == 0 && outbox_len_at_dispatch > 0;
+                        dispatched = self.dispatch_in_drain()?;
                     }
                     continue;
                 }
@@ -8365,67 +8333,14 @@ impl Runtime<'_> {
                     // a step nested there finds them empty. Checked in every
                     // build: a nested step that met another dispatch's closes
                     // or notifications would apply them out of their order.
-                    if !(self.sink_close.is_empty()
-                        && self.sink_mark_pending.is_empty()
-                        && self.sink_work_targets.is_empty())
-                    {
+                    if !self.handed.is_empty() {
                         return Err(Failure::plain("inline_dispatch_reentered"));
                     }
                     // The sink is dropped where it is built, at the end of
                     // this block: moved into a drop, its whole value would
                     // be copied at every step.
                     let (outcome, wake_control) = {
-                        let mut sink = Sink {
-                            writer: &mut self.writer,
-                            limits: &self.limits,
-                            peers: &mut self.peers,
-                            incumbents: &self.incumbents,
-                            events: self.events.counted(&self.local_tallies),
-                            inflight: &mut self.inflight,
-                            lifecycle_inflight: &mut self.lifecycle_inflight,
-                            reply_pools: &self.reply_pools,
-                            lifecycle_ops: &[],
-                            outbox_lifecycle_resolves: &mut self.outbox_lifecycle_resolves,
-                            will_reads: &mut self.will_reads,
-                            work_reads: &mut self.work_reads,
-                            writer_pending: &mut self.writer_pending,
-                            #[cfg(feature = "model-trace")]
-                            sessions: &self.sessions,
-                            bindings: self.sessions.bindings(),
-                            #[cfg(feature = "test-hooks")]
-                            work_cache: &self.work_cache,
-                            #[cfg(feature = "test-hooks")]
-                            hooks: &self.hooks,
-                            #[cfg(feature = "test-hooks")]
-                            emission_barriers: &mut self.emission_barriers,
-                            #[cfg(feature = "test-hooks")]
-                            releasing_qos0: false,
-                            timers: &mut self.timers,
-                            inputs: &mut self.inputs,
-                            queued_work_sessions: &mut self.queued_work_sessions,
-                            pending_work: &mut self.pending_work,
-                            terminal_inputs: &mut self.terminal_inputs,
-                            terminal_effects: &mut self.terminal_effects,
-                            will_page_waits: self.deferred_inputs.holds_will_page(),
-                            ordinary_reserved: self.deferred_inputs.len()
-                                + self.deferred_inputs.wide_packets()
-                                + self.will_connects.len()
-                                + self.ack_inputs.len(),
-                            frames: &mut self.frames,
-                            live: &self.ready_peers.live,
-                            close: &mut self.sink_close,
-                            output_ended: &mut self.sink_output_ended,
-                            mark_pending_peers: &mut self.sink_mark_pending,
-                            clock: &self.clock,
-                            pending_work_targets: &mut self.sink_work_targets,
-                            wake_control: false,
-                            session_change: None,
-                            error: None,
-                            #[cfg(debug_assertions)]
-                            budget: self.pass_now.map(|now| {
-                                (now, self.started, self.limits.settings.bounds.connect)
-                            }),
-                        };
+                        let mut sink = sink_of!(self, &[]);
                         let mut replay_sink = self.retained_output.sink(&mut sink);
                         let (outcome, accepted) = self.owner.step_and_dispatch_in_place(
                             &mut input_slot,
@@ -8672,7 +8587,7 @@ impl Runtime<'_> {
                     }
                 }
                 if applied && (facts.returns_credit || facts.wakes_business) {
-                    dispatch_blocked = false;
+                    dispatched.unblock();
                 }
                 if dispatched_inline {
                     let had_close_or_change =
@@ -8683,8 +8598,7 @@ impl Runtime<'_> {
                             self.emit_session_cardinality()?;
                         }
                     }
-                    outbox_len_at_dispatch = self.owner.outbox().len();
-                    dispatch_blocked = inline_accepted == 0 && outbox_len_at_dispatch > 0;
+                    dispatched = dispatch::Window::closed(&self.owner, inline_accepted);
                 } else {
                     // While members of a planned set remain, nothing is
                     // dispatched: the set goes to the writer whole.
@@ -8698,18 +8612,9 @@ impl Runtime<'_> {
                             || !facts.fast_batch_step
                             || self.owner.queued_qos0_ready()
                             || self.single_step_hooks()
-                            || self.owner.outbox().free_slots() < 16
-                            || (!dispatch_blocked
-                                && self
-                                    .owner
-                                    .outbox()
-                                    .len()
-                                    .saturating_sub(outbox_len_at_dispatch)
-                                    >= 32));
+                            || dispatched.is_full(&self.owner));
                     if must_dispatch {
-                        let accepted = self.dispatch_returning_accepted()?;
-                        outbox_len_at_dispatch = self.owner.outbox().len();
-                        dispatch_blocked = accepted == 0 && outbox_len_at_dispatch > 0;
+                        dispatched = self.dispatch_in_drain()?;
                     }
                 }
                 if applied && facts.other {
@@ -8774,8 +8679,7 @@ impl Runtime<'_> {
             step_budget = steps_taken
                 .saturating_add(extra)
                 .min(self.limits.drain_steps);
-            outbox_len_at_dispatch = self.owner.outbox().len();
-            dispatch_blocked = false;
+            dispatched = dispatch::Window::opened(&self.owner);
         }
         // Once, not at each round: the connections are read between two
         // loads of turns.
@@ -9520,123 +9424,6 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-    /// What every dispatch leaves to the runtime, in its one order: `accepted`
-    /// effects, a change of session, an `error`, and what the sink's vectors
-    /// hold. Whether it closed a connection or changed a session.
-    #[inline]
-    fn after_dispatch(
-        &mut self,
-        accepted: usize,
-        changed: Option<AppliedSessionChange>,
-        error: Option<Failure>,
-    ) -> Result<bool, Failure> {
-        // The closes are taken out of the sink's vectors first: a close may
-        // drain the inputs again, and a dispatch nested there starts from
-        // empty vectors and handles its own. The ended outputs go with them.
-        let close = std::mem::take(&mut self.sink_close);
-        let ended = std::mem::take(&mut self.sink_output_ended);
-        // Published before anything below can drain the inputs again: an
-        // input refused there sees it.
-        if accepted != 0 {
-            self.releases.effect("dispatch")?;
-            // A lifecycle member refused for room in the box may go now.
-            self.lifecycle.clear_latch();
-        }
-        // The session change that this dispatch took out of the box is applied
-        // before a close can drain the inputs again: a later operation's
-        // change applied there would make it stale, and the CONNACK it
-        // precedes (still in the box, which the sink stops at a change) would
-        // be sent before its session is installed.
-        let changes = changed.is_some();
-        if error.is_none()
-            && let Some(changed) = changed
-        {
-            self.session_changed(changed)?;
-            self.timers_dirty = true;
-        }
-        if !self.sink_mark_pending.is_empty() {
-            self.sink_marked_pending();
-        }
-        if !self.sink_work_targets.is_empty() {
-            self.notify_work_targets()?;
-        }
-        if accepted != 0 {
-            self.progress = self.progress.wrapping_add(1);
-            if std::mem::take(&mut self.effects_awaited) {
-                // The packets that found the box full are tried again, the
-                // oldest first.
-                self.retry_deferred();
-            }
-        }
-        if let Some(error) = error {
-            return Err(error);
-        }
-        let closes = !close.is_empty();
-        if closes {
-            self.dispatched_closes(close, ended)?;
-        }
-        Ok(changes || closes)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn notify_work_targets(&mut self) -> Result<(), Failure> {
-        let mut targets = std::mem::take(&mut self.sink_work_targets);
-        let res = targets
-            .drain(..)
-            .try_for_each(|target| self.notify_work(target));
-        if self.sink_work_targets.is_empty() {
-            self.sink_work_targets = targets;
-        }
-        res
-    }
-
-    /// The closes that a dispatch orders, each decided by what its transport
-    /// tells, then the timers that they end. `ended`: the connections whose
-    /// output had ended when the sink ordered their close.
-    #[cold]
-    #[inline(never)]
-    fn dispatched_closes(
-        &mut self,
-        mut close: Vec<(ConnectionGeneration, &'static str)>,
-        mut ended: Vec<ConnectionGeneration>,
-    ) -> Result<(), Failure> {
-        let res = close.drain(..).try_for_each(|(generation, code)| {
-            // A terminated TLS sender can reject a queued PINGRESP before
-            // the reactor reaches the normal DISCONNECT already in its reader
-            // lane. The ordered input terminal decides that transport loss.
-            if code == "outgoing_queue_full"
-                && self.peers.get(&generation).is_some_and(|peer| {
-                    peer.io.is_tls()
-                        && peer.io.terminal_reason().is_some()
-                        && peer.closing().is_none()
-                })
-            {
-                Ok(())
-            } else if code == "outgoing_queue_full" && ended.contains(&generation) {
-                self.close_at_transport_end(generation, code)
-            } else if code == "session_taken_over" {
-                self.takeover_close(generation)
-            } else if broker_own_close(code) {
-                self.close_decided(generation, code)
-            } else {
-                self.close(generation, code)
-            }
-        });
-        if self.sink_close.is_empty() {
-            self.sink_close = close;
-        }
-        if self.sink_output_ended.is_empty() {
-            ended.clear();
-            self.sink_output_ended = ended;
-        }
-        res?;
-        if !self.timers.is_empty() {
-            self.drop_ended_timers();
-        }
-        Ok(())
-    }
-
     /// A PUBACK the owner ignored, journalled (cold).
     #[cold]
     #[inline(never)]
@@ -10074,132 +9861,6 @@ impl Runtime<'_> {
         self.timers
             .drop_ended(self.limits.timers, |token| owner.deadline_is_live(token));
     }
-    fn dispatch(&mut self) -> Result<(), Failure> {
-        let _ = self.dispatch_returning_accepted()?;
-        Ok(())
-    }
-
-    /// A run that drives one-shot controls or barriers addresses one command
-    /// at a time, as the writer forms no group then (record 0069): it
-    /// dispatches after every step. A `test-hooks` build without such hooks
-    /// batches like the product; the product never single-steps.
-    fn single_step_hooks(&self) -> bool {
-        #[cfg(feature = "test-hooks")]
-        {
-            self.hooks.directory.is_some() || !self.hooks.pause.is_empty()
-        }
-        #[cfg(not(feature = "test-hooks"))]
-        {
-            false
-        }
-    }
-
-    fn dispatch_returning_accepted(&mut self) -> Result<usize, Failure> {
-        #[cfg(test)]
-        self.check_reservations("dispatch");
-        #[cfg(test)]
-        if self.test_controls.hold_effects {
-            return Ok(0);
-        }
-        #[cfg(test)]
-        if !self.owner.outbox_is_empty()
-            && let Some(trace) = self.test_controls.selection_trace.as_mut()
-        {
-            trace.push(format!("dispatch {} effects", self.owner.outbox().len()));
-        }
-        #[cfg(not(feature = "test-hooks"))]
-        if self.owner.outbox_is_empty() && self.retained_output.is_empty() {
-            return Ok(0);
-        }
-        if self.timers.crowded(self.limits.timers, self.timers_dirty) {
-            self.drop_ended_timers();
-        }
-        if self.sessions.bindings_moved() {
-            self.sessions.refresh_bindings(&mut self.owner);
-        }
-        self.scratch_lifecycle_ops.clear();
-        self.scratch_lifecycle_ops
-            .extend(self.owner.lifecycle_ops());
-        for pending in self.owner.outbox().pending() {
-            if let Effect::ResolveAndFence { operation } = pending.effect()
-                && (self.scratch_lifecycle_ops.contains(operation)
-                    || self.owner.is_finished_operation(*operation))
-            {
-                self.outbox_lifecycle_resolves.insert(pending.id());
-            }
-        }
-        let mut sink = Sink {
-            writer: &mut self.writer,
-            limits: &self.limits,
-            peers: &mut self.peers,
-            incumbents: &self.incumbents,
-            events: self.events.counted(&self.local_tallies),
-            inflight: &mut self.inflight,
-            lifecycle_inflight: &mut self.lifecycle_inflight,
-            reply_pools: &self.reply_pools,
-            lifecycle_ops: &self.scratch_lifecycle_ops,
-            outbox_lifecycle_resolves: &mut self.outbox_lifecycle_resolves,
-            will_reads: &mut self.will_reads,
-            work_reads: &mut self.work_reads,
-            writer_pending: &mut self.writer_pending,
-            #[cfg(feature = "model-trace")]
-            sessions: &self.sessions,
-            bindings: self.sessions.bindings(),
-            #[cfg(feature = "test-hooks")]
-            work_cache: &self.work_cache,
-            #[cfg(feature = "test-hooks")]
-            hooks: &self.hooks,
-            #[cfg(feature = "test-hooks")]
-            emission_barriers: &mut self.emission_barriers,
-            #[cfg(feature = "test-hooks")]
-            releasing_qos0: false,
-            timers: &mut self.timers,
-            inputs: &mut self.inputs,
-            queued_work_sessions: &mut self.queued_work_sessions,
-            pending_work: &mut self.pending_work,
-            terminal_inputs: &mut self.terminal_inputs,
-            terminal_effects: &mut self.terminal_effects,
-            will_page_waits: self.deferred_inputs.holds_will_page(),
-            ordinary_reserved: self.deferred_inputs.len()
-                + self.deferred_inputs.wide_packets()
-                + self.will_connects.len()
-                + self.ack_inputs.len(),
-            frames: &mut self.frames,
-            live: &self.ready_peers.live,
-            close: &mut self.sink_close,
-            output_ended: &mut self.sink_output_ended,
-            mark_pending_peers: &mut self.sink_mark_pending,
-            clock: &self.clock,
-            pending_work_targets: &mut self.sink_work_targets,
-            wake_control: false,
-            session_change: None,
-            error: None,
-            #[cfg(debug_assertions)]
-            budget: self
-                .pass_now
-                .map(|now| (now, self.started, self.limits.settings.bounds.connect)),
-        };
-        #[cfg(feature = "test-hooks")]
-        sink.release_qos0();
-        let retried = self.retained_output.retry(&mut sink);
-        let report = self
-            .owner
-            .dispatch(&mut self.retained_output.sink(&mut sink));
-        let changed = sink.session_change.take();
-        let error = sink.error.take();
-        let wake_control = sink.wake_control;
-        drop(sink);
-        if wake_control {
-            self.writer.wake_control();
-        }
-        self.after_dispatch(report.accepted + retried, changed, error)?;
-        self.session_cardinality_dirty = true;
-        self.emit_session_cardinality()?;
-        #[cfg(test)]
-        self.check_page_permits("dispatch");
-        Ok(report.accepted + retried)
-    }
-
     fn notify_work(&mut self, session: SessionId) -> Result<(), Failure> {
         #[cfg(feature = "test-hooks")]
         if self
@@ -14596,6 +14257,7 @@ mod behind;
 mod certificates;
 mod clock_anchor;
 mod connection_limit;
+mod dispatch;
 mod given;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
@@ -14637,6 +14299,7 @@ use behind::Behind;
 mod wide_line;
 mod writer_results;
 mod written;
+use dispatch::sink_of;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use listener::ListenerRuntime;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};

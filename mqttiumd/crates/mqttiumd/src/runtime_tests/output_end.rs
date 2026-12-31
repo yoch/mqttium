@@ -161,13 +161,13 @@ fn a_delivery_by_the_coordinator_meeting_the_ended_output_closes_as_the_transpor
 fn a_close_loop_leaves_the_ended_outputs_of_another_close_list() {
     with_runtime(128, |runtime, _| {
         let pending = ConnectionGeneration::new(1_000_001);
-        runtime.sink_output_ended.push(pending);
+        runtime.handed.output_ended.push(pending);
         runtime
             .dispatched_closes(
                 vec![(ConnectionGeneration::new(1_000_000), "protocol_error")],
                 Vec::new(),
             )
             .unwrap();
-        assert_eq!(runtime.sink_output_ended, vec![pending]);
+        assert_eq!(runtime.handed.output_ended, vec![pending]);
     });
 }

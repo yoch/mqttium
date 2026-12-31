@@ -1873,7 +1873,7 @@ fn a_will_wake_survives_a_nested_drain_that_absorbs_its_duplicate() {
 
         // The close the next dispatch carries out.
         assert!(runtime.peers[&other].closing().is_none());
-        runtime.sink_close.push((other, "protocol_error"));
+        runtime.handed.close.push((other, "protocol_error"));
         for reply in [reply, reply] {
             let answer = Input::StoreResult {
                 effect,
