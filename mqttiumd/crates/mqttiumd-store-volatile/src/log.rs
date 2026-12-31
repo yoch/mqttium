@@ -352,13 +352,9 @@ pub struct LogStore {
     log: Segment,
     checkpoint_bytes: u64,
     durability: Durability,
-    /// Length of the segment appended to at which the next rotation starts.
-    compact_at: u64,
     /// `<path>.mlog.next`.
     next_path: PathBuf,
-    rotation: Option<Rotation>,
-    /// Set while the log must be repaired before anything is appended.
-    repair: Option<Repair>,
+    stage: Stage,
     /// Workers whose result was read and whose threads may still be ending.
     ended_workers: Vec<JoinHandle<()>>,
     /// A rename in the directory of the store whose directory sync failed:
@@ -844,9 +840,12 @@ impl LogStore {
             log,
             checkpoint_bytes,
             durability: Durability::Available,
-            compact_at: checkpoint_bytes,
-            rotation,
-            repair: None,
+            stage: rotation.map_or(
+                Stage::Appending {
+                    until: checkpoint_bytes,
+                },
+                Stage::Rotating,
+            ),
             ended_workers: Vec::new(),
             dir_sync_due: false,
             health,
@@ -881,7 +880,7 @@ impl LogStore {
         // made with: no name of it is beside the checkpoint of the new ones.
         self.settle_log()?;
         self.store.adopt(run)?;
-        self.repair = Some(Repair::WHOLE);
+        self.stage = Stage::Repairing(Repair::WHOLE);
         self.repair_now()
     }
 
@@ -891,14 +890,11 @@ impl LogStore {
     /// worker. If that fails the log is as it was: the store opens if it takes a
     /// frame, that of the clock, since the one that opens the epoch passes the cap.
     fn make_room(&mut self) -> Result<(), OpenError> {
-        match &self.rotation {
+        match self.stage.checkpoint() {
             None => return Ok(()),
-            Some(rotation) => {
-                let promotion = matches!(rotation.checkpoint, Checkpoint::Installed);
-                if !promotion && self.log.len() < self.checkpoint_bytes {
-                    return Ok(());
-                }
-            }
+            Some(Checkpoint::Installed) => {}
+            Some(_) if self.log.len() < self.checkpoint_bytes => return Ok(()),
+            Some(_) => {}
         }
         match self.advance_rotation(Advance::Join) {
             // Kept for the report of a failed checkpoint.
@@ -951,7 +947,7 @@ impl LogStore {
     #[must_use]
     pub fn image_in_progress(&self) -> bool {
         matches!(
-            self.rotation.as_ref().map(|r| &r.checkpoint),
+            self.stage.checkpoint(),
             Some(Checkpoint::Writing { worker, .. }) if !worker.is_finished()
         )
     }
@@ -963,7 +959,7 @@ impl LogStore {
     #[must_use]
     pub fn is_checkpoint_stalled(&self) -> bool {
         matches!(
-            self.rotation.as_ref().map(|r| &r.checkpoint),
+            self.stage.checkpoint(),
             Some(Checkpoint::Writing { late: true, .. })
         )
     }
@@ -1040,7 +1036,9 @@ impl LogStore {
     /// Configures the automatic checkpoint compaction threshold in bytes.
     pub fn set_checkpoint_bytes(&mut self, bytes: u64) {
         self.checkpoint_bytes = threshold(Some(bytes));
-        self.compact_at = self.checkpoint_bytes;
+        if let Stage::Appending { until } = &mut self.stage {
+            *until = self.checkpoint_bytes;
+        }
     }
 
     /// What the checkpoints cost the writer so far.
@@ -1055,7 +1053,7 @@ impl LogStore {
     pub fn wal_len(&self) -> u64 {
         self.log
             .len()
-            .saturating_add(self.rotation.as_ref().map_or(0, |r| r.sealed_len))
+            .saturating_add(self.stage.rotation().map_or(0, |r| r.sealed_len))
     }
 
     /// Sets whether the medium accepts durable writes (used by conformance and
@@ -1086,7 +1084,7 @@ impl LogStore {
         self.settle_log()?;
         if self.store.revision > self.log.base_revision() {
             self.next_name_is_free()?;
-            self.repair = Some(Repair::WHOLE);
+            self.stage = Stage::Repairing(Repair::WHOLE);
             self.repair_now()?;
         }
         // Frames that wrote nothing, which a crash left before their cut: they
@@ -1145,7 +1143,7 @@ impl LogStore {
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
             || self.is_stalled()
-            || (self.repair.is_some() && self.repair_paced().is_err())
+            || self.repair_paced().is_err()
             || self.settle_names().is_err()
         {
             return Err(ReadError::Io);
@@ -1159,14 +1157,14 @@ impl LogStore {
         // Completing the rotation at the cap can leave a repair due (the
         // frame, prepared for the file before it, is not written) or the
         // directory sync of the promotion due (settled first, as above).
-        if self.rotation.is_some() {
+        if self.stage.rotation().is_some() {
             let within = if capped {
                 self.within_cap(needed_end)
             } else {
                 Ok(())
             };
             let ready = within.and_then(|()| {
-                let owed = self.repair.is_some() || self.settle_names().is_err();
+                let owed = self.stage.is_repair() || self.settle_names().is_err();
                 if owed { Err(ReadError::Io) } else { Ok(()) }
             });
             if let Err(error) = ready {

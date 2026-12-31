@@ -2,6 +2,34 @@
 //! the repair of a log that a name no longer leads to.
 use super::*;
 
+/// What the log does beside taking frames, one thing at a time.
+pub(super) enum Stage {
+    /// Nothing, until its segment has this length: a rotation starts then.
+    Appending { until: u64 },
+    /// The frames go to the segment that follows the one being checkpointed.
+    Rotating(Rotation),
+    /// No frame is taken before the repair is made.
+    Repairing(Repair),
+}
+
+impl Stage {
+    pub(super) fn rotation(&self) -> Option<&Rotation> {
+        match self {
+            Self::Rotating(rotation) => Some(rotation),
+            Self::Appending { .. } | Self::Repairing(_) => None,
+        }
+    }
+
+    /// Where the checkpoint of a rotation stands.
+    pub(super) fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.rotation().map(|rotation| &rotation.checkpoint)
+    }
+
+    pub(super) fn is_repair(&self) -> bool {
+        matches!(self, Self::Repairing(_))
+    }
+}
+
 /// A rotation in progress: `.mlog` is sealed at its base `R0` and ends at
 /// `R1`, every new frame goes to `.mlog.next`, based at `R1`. It ends when
 /// `.mlog.next` is renamed over `.mlog`, once `<path>` holds the
@@ -148,16 +176,14 @@ impl LogStore {
         if self.is_stalled() {
             return Err(OpenError::Corrupt);
         }
-        if self.repair.is_some() {
-            self.repair_now()?;
+        loop {
+            match self.stage {
+                Stage::Appending { .. } => return self.settle_names(),
+                // To its end, or an error.
+                Stage::Rotating(_) => self.advance_rotation(Advance::Join)?,
+                Stage::Repairing(_) => self.repair_now()?,
+            }
         }
-        if self.rotation.is_some() {
-            self.advance_rotation(Advance::Join)?;
-        }
-        if self.repair.is_some() {
-            self.repair_now()?;
-        }
-        self.settle_names()
     }
 
     /// Rotates now, as a log that reached its threshold does, and waits for
@@ -206,7 +232,7 @@ impl LogStore {
     pub(super) fn settle_names(&mut self) -> Result<(), OpenError> {
         let due = self.dir_sync_due;
         self.settle_directory()?;
-        if due && self.rotation.is_none() && self.repair.is_none() {
+        if due && matches!(self.stage, Stage::Appending { .. }) {
             self.health.checkpoint_made();
         }
         Ok(())
@@ -222,7 +248,7 @@ impl LogStore {
     /// write moved the revision past the base of the log (`R1 > R0` is
     /// what recovery requires).
     fn start_rotation(&mut self) -> Result<(), OpenError> {
-        debug_assert!(self.rotation.is_none() && self.repair.is_none());
+        debug_assert!(matches!(self.stage, Stage::Appending { .. }));
         if self.store.revision <= self.log.base_revision() {
             return Ok(());
         }
@@ -237,7 +263,7 @@ impl LogStore {
         if !names(&self.wal_path, own) {
             // The name of the log no longer refers to the file appended
             // to: what it holds is checkpointed whole, then a fresh log.
-            self.repair = Some(Repair::WHOLE);
+            self.stage = Stage::Repairing(Repair::WHOLE);
             return self.repair_now();
         }
         self.next_name_is_free()?;
@@ -262,7 +288,7 @@ impl LogStore {
         self.dir_sync_due |= !next.synced;
         let sealed_len = self.log.len();
         self.log = next.segment;
-        self.rotation = Some(Rotation {
+        self.stage = Stage::Rotating(Rotation {
             sealed_len,
             next_id: next.id,
             checkpoint: Checkpoint::Pending {
@@ -509,8 +535,15 @@ impl LogStore {
         // workers are released here too, not only after a commit.
         self.reap_workers();
         let total = self.wal_len();
-        let Some(mut rotation) = self.rotation.take() else {
-            return Ok(());
+        let after = Stage::Appending {
+            until: self.checkpoint_bytes,
+        };
+        let mut rotation = match std::mem::replace(&mut self.stage, after) {
+            Stage::Rotating(rotation) => rotation,
+            other => {
+                self.stage = other;
+                return Ok(());
+            }
         };
         // A panic in a step puts the rotation back before it unwinds, so
         // that `Drop` still joins a worker that is writing its image.
@@ -520,17 +553,17 @@ impl LogStore {
         let step = match step {
             Ok(step) => step,
             Err(panic) => {
-                self.rotation = Some(rotation);
+                self.stage = Stage::Rotating(rotation);
                 std::panic::resume_unwind(panic);
             }
         };
         if !matches!(step, Ok(true)) {
-            self.rotation = Some(rotation);
+            self.stage = Stage::Rotating(rotation);
         }
         step.map(|_| ())
     }
 
-    /// `Ok(true)` once `.mlog.next` is the log.
+    /// `Ok(true)` once `.mlog.next` is the log, or a repair is to make another.
     fn step_rotation(
         &mut self,
         rotation: &mut Rotation,
@@ -636,7 +669,7 @@ impl LogStore {
 
     /// Where the rotation stands, for the statistics.
     fn rotation_phase(&self) -> u8 {
-        match self.rotation.as_ref().map(|r| &r.checkpoint) {
+        match self.stage.checkpoint() {
             None => 0,
             Some(Checkpoint::Pending { .. }) => 1,
             Some(Checkpoint::Writing { .. }) => 2,
@@ -691,18 +724,17 @@ impl LogStore {
         if self.log.len() < cap || needed_end <= cap {
             return Ok(());
         }
-        let Some(rotation) = self.rotation.as_ref() else {
-            return Ok(());
+        let paused = match self.stage.checkpoint() {
+            None => return Ok(()),
+            Some(Checkpoint::Pending { retry, .. }) => {
+                retry.is_some_and(|retry| Instant::now() < retry.after)
+            }
+            Some(_) => false,
         };
-        let paused = matches!(
-            rotation.checkpoint,
-            Checkpoint::Pending { retry: Some(retry), .. } if Instant::now() < retry.after
-        );
         if !paused {
             let started = Instant::now();
             let advanced = self.advance_rotation(Advance::AtCap);
-            let stands = self.rotation.as_ref().map(|r| &r.checkpoint);
-            if !matches!(stands, Some(Checkpoint::Writing { .. })) {
+            if !matches!(self.stage.checkpoint(), Some(Checkpoint::Writing { .. })) {
                 let s = &mut self.stats;
                 record(
                     &mut s.cap_waits,
@@ -711,20 +743,23 @@ impl LogStore {
                     elapsed_us(started),
                 );
             }
-            if advanced.is_ok() && self.rotation.is_none() {
+            if advanced.is_ok() && self.stage.rotation().is_none() {
                 return Ok(());
             }
         }
         self.stats.cap_refusals += 1;
-        let for_now = match self.rotation.as_mut().map(|r| &mut r.checkpoint) {
-            Some(Checkpoint::Writing { late, .. }) => {
-                self.stats.cap_stalls += 1;
-                Some(!std::mem::replace(late, true))
-            }
-            Some(Checkpoint::Pending { .. }) if !self.dir_sync_due => Some(false),
-            _ => None,
+        let for_now = match &mut self.stage {
+            Stage::Rotating(rotation) => match &mut rotation.checkpoint {
+                Checkpoint::Writing { late, .. } => {
+                    self.stats.cap_stalls += 1;
+                    Some(!std::mem::replace(late, true))
+                }
+                Checkpoint::Pending { .. } if !self.dir_sync_due => Some(false),
+                Checkpoint::Pending { .. } | Checkpoint::Installed => None,
+            },
+            Stage::Appending { .. } | Stage::Repairing(_) => None,
         };
-        match for_now.filter(|_| !self.is_stalled() && self.repair.is_none()) {
+        match for_now.filter(|_| !self.is_stalled()) {
             Some(late) => {
                 self.health.refused_for_now(late);
                 Err(ReadError::Unavailable)
@@ -740,7 +775,7 @@ impl LogStore {
     /// store dropped leaves the pair a crash would leave, which recovery
     /// completes. The worker's share of the lease ends before the store's.
     pub(super) fn join_worker(&mut self) {
-        let Some(rotation) = self.rotation.as_mut() else {
+        let Stage::Rotating(rotation) = &mut self.stage else {
             return;
         };
         if !matches!(rotation.checkpoint, Checkpoint::Writing { .. }) {
@@ -806,13 +841,11 @@ impl LogStore {
             // names are synced before that checkpoint: a state later than
             // both segments beside the pair is one that no open takes.
             self.dir_sync_due = true;
-            self.compact_at = self.checkpoint_bytes;
-            self.repair = Some(Repair::WHOLE);
+            self.stage = Stage::Repairing(Repair::WHOLE);
             return Ok(());
         } else {
             return Err(self.stall());
         }
-        self.compact_at = self.checkpoint_bytes;
         // The checkpoint is durable. A failed sync here leaves the directory
         // sync due: no frame is written, so none acknowledged, until it
         // succeeds (`settle_names`), since the frames appended from now
@@ -836,17 +869,16 @@ impl LogStore {
     /// refused. Once the checkpoint is made, the fresh log alone is
     /// attempted again at every frame: it costs one small file.
     pub(super) fn repair_paced(&mut self) -> Result<(), OpenError> {
-        if let Some(Repair::Checkpoint {
-            retry_after: Some(at),
-            ..
-        }) = self.repair
-            && Instant::now() < at
-        {
-            return Err(OpenError::WriterLock(std::io::Error::other(
+        match self.stage {
+            Stage::Appending { .. } | Stage::Rotating(_) => Ok(()),
+            Stage::Repairing(Repair::Checkpoint {
+                retry_after: Some(at),
+                ..
+            }) if Instant::now() < at => Err(OpenError::WriterLock(std::io::Error::other(
                 "log_repair_pending",
-            )));
+            ))),
+            Stage::Repairing(_) => self.repair_now(),
         }
-        self.repair_now()
     }
 
     /// Repairs the log: checkpoints the whole state at the current revision,
@@ -857,18 +889,18 @@ impl LogStore {
     }
 
     fn repair_steps(&mut self) -> Result<(), OpenError> {
-        if let Some(Repair::Checkpoint { state, .. }) = &mut self.repair {
+        if let Stage::Repairing(Repair::Checkpoint { state, .. }) = &mut self.stage {
             let state = (state.take()).unwrap_or_else(|| Box::new(self.store.share_for_file()));
             if let Err(error) = self.save(&state) {
-                self.repair = Some(Repair::Checkpoint {
+                self.stage = Stage::Repairing(Repair::Checkpoint {
                     state: Some(state),
                     retry_after: Some(Instant::now() + CHECKPOINT_RETRY_AFTER),
                 });
                 return Err(error);
             }
-            self.repair = Some(Repair::Log);
+            self.stage = Stage::Repairing(Repair::Log);
         }
-        if self.repair.is_some() {
+        if self.stage.is_repair() {
             // The fresh log claims that checkpoint: it is durable first.
             self.settle_directory()?;
             let revision = self.store.revision;
@@ -880,8 +912,9 @@ impl LogStore {
                 incarnation,
                 revision,
             )?;
-            self.compact_at = self.checkpoint_bytes;
-            self.repair = None;
+            self.stage = Stage::Appending {
+                until: self.checkpoint_bytes,
+            };
             self.health.checkpoint_made();
         }
         Ok(())
@@ -893,30 +926,18 @@ impl LogStore {
     pub(super) fn maybe_compact(&mut self) {
         self.store.let_some_go();
         self.reap_workers();
-        if self.rotation.is_some() {
-            let before = self.rotation_phase();
-            let started = Instant::now();
-            let _ = self.advance_rotation(Advance::Background);
-            if self.repair.is_some() {
-                let _ = self.repair_now();
-            }
-            if self.rotation_phase() != before {
-                let s = &mut self.stats;
-                record(
-                    &mut s.harvests,
-                    &mut s.harvest_us_total,
-                    &mut s.harvest_us_max,
-                    elapsed_us(started),
-                );
-            }
-            return;
-        }
-        if self.log.len() < self.compact_at {
+        let until = match self.stage {
+            Stage::Appending { until } => until,
+            Stage::Rotating(_) => return self.harvest(),
+            // No frame is committed before it is made.
+            Stage::Repairing(_) => return,
+        };
+        if self.log.len() < until {
             return;
         }
         let started = Instant::now();
         let rotated = self.start_rotation();
-        if self.rotation.is_some() {
+        if self.stage.rotation().is_some() {
             let s = &mut self.stats;
             record(
                 &mut s.rotations,
@@ -926,18 +947,36 @@ impl LogStore {
             );
         }
         if let Err(error) = &rotated
-            && self.repair.is_none()
+            && !self.stage.is_repair()
         {
             // The log goes on growing: the operator hears of it now, not at
             // the stop or the start that needs the checkpoint.
             self.checkpoint_failed(error);
         }
-        if rotated.is_err() || self.rotation.is_none() {
+        if let Stage::Appending { until } = &mut self.stage {
             // A rotation that could not start waits for as much log again.
-            self.compact_at = self.log.len().saturating_add(self.checkpoint_bytes);
-            return;
+            *until = self.log.len().saturating_add(self.checkpoint_bytes);
         }
         // The worker writes the image; the writer goes on committing.
         let _ = self.advance_rotation(Advance::Background);
+    }
+
+    /// Takes the steps of the rotation in progress that wait for nothing.
+    fn harvest(&mut self) {
+        let before = self.rotation_phase();
+        let started = Instant::now();
+        let _ = self.advance_rotation(Advance::Background);
+        if self.stage.is_repair() {
+            let _ = self.repair_now();
+        }
+        if self.rotation_phase() != before {
+            let s = &mut self.stats;
+            record(
+                &mut s.harvests,
+                &mut s.harvest_us_total,
+                &mut s.harvest_us_max,
+                elapsed_us(started),
+            );
+        }
     }
 }
