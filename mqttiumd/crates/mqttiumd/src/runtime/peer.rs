@@ -575,20 +575,27 @@ impl Peer {
         if self.version == Some(Version::V311) {
             return false;
         }
-        let bytes = codec::disconnect_reason(reason);
-        let limit = self.max_packet_bytes();
+        self.tell_last(codec::disconnect_reason(reason), self.max_packet_bytes())
+    }
+
+    /// Puts in the output the last frame that the client is told, a refusal or a
+    /// DISCONNECT, if it takes a packet of that size. Whether the output took it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn tell_last(&self, bytes: impl Into<net::FrameBytes>, most: usize) -> bool {
+        let bytes = bytes.into();
         #[cfg(feature = "mutants")]
-        let limit = if crate::mutant::refusal_unbounded() {
+        let most = if crate::mutant::refusal_unbounded() {
             usize::MAX
         } else {
-            limit
+            most
         };
-        bytes.len() <= limit
+        bytes.len() <= most
             && (self.io)
                 .try_send_outgoing(net::Write {
                     expiry: None,
                     correlation: None,
-                    bytes: net::FrameBytes::from(bytes),
+                    bytes,
                     payload: None,
                     report: net::WriteReport::Complete,
                     live: None,

@@ -1,7 +1,7 @@
 {
   "module": "MReadBehind.tla",
   "status": "refinement",
-  "summary": "What the runtime thread reads behind an MQTT 3.1.1 PUBLISH that waits for a slot of the receive window (Peer::overtakes_deferred, Peer::keep_behind, Window::all_wait_for_remote_pubrel in runtime.rs and receiving.rs; record 0060): the acknowledgements of the deliveries, a PINGREQ and the PUBREL of another exchange go ahead, the packets kept behind are bounded in number and bytes, and the wait ends by an admission or by closing the connection once only the peer can free a slot. One connection of the default single-owner runtime; with --delivery-shards K >= 1 the same reader runs in the Coordinator and was not examined there.",
+  "summary": "What the runtime thread reads behind an MQTT 3.1.1 PUBLISH that waits for a slot of the receive window (Peer::overtakes_deferred, Peer::keep_behind, Window::all_wait_for_remote_pubrel in runtime/ and receiving.rs; record 0060): the acknowledgements of the deliveries, a PINGREQ and the PUBREL of another exchange go ahead, the packets kept behind are bounded in number and bytes, and the wait ends by an admission or by closing the connection once only the peer can free a slot. One connection of the default single-owner runtime; with --delivery-shards K >= 1 the same reader runs in the Coordinator and was not examined there.",
   "issues": [
     672
   ],

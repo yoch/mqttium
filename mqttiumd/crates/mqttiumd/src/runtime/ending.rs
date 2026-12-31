@@ -319,7 +319,7 @@ impl Runtime<'_> {
     /// ordinary refusal and closing flush. Waiting would hold the
     /// connection with nothing able to free its window. A publication over
     /// what the window can become is refused as `Runtime::packet_at`
-    /// refuses one (`Runtime::refuse_receive_maximum`).
+    /// refuses one (`Refusal::ReceiveMaximum`).
     pub(super) fn close_on_blocking_decision(
         &mut self,
         generation: ConnectionGeneration,
@@ -368,118 +368,6 @@ impl Runtime<'_> {
             .is_none_or(|peer| peer.closing().is_some()))
     }
 
-    /// Ends a connection on a packet of its client that is refused, and says why
-    /// to the client where the protocol has a packet for it.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn refuse(
-        &mut self,
-        generation: ConnectionGeneration,
-        first: u8,
-        body: &[u8],
-        refusal: Refusal,
-    ) -> Result<(), Failure> {
-        match refusal {
-            Refusal::TooLarge => self.header_refused(generation, refusal.code()),
-            Refusal::Malformed(error) => self.refuse_malformed(generation, first, body, error),
-            Refusal::NotAuthorized(stage) => self.authorization_refusal(generation, stage, None),
-            Refusal::ExpiryForbidden => {
-                let told = ("SessionExpiryIncreaseForbidden", 0x82);
-                self.close_told(generation, told, refusal.code())
-            }
-            Refusal::ReceiveMaximum => self.refuse_receive_maximum(generation),
-            Refusal::SecondConnect
-            | Refusal::NoPrincipal
-            | Refusal::BeforeConnack
-            | Refusal::AnswerTooLong => self.close(generation, refusal.code()),
-        }
-    }
-
-    /// A packet that does not decode: the answer of its error, a CONNACK to a
-    /// CONNECT, then the closing flush.
-    fn refuse_malformed(
-        &mut self,
-        generation: ConnectionGeneration,
-        first: u8,
-        body: &[u8],
-        error: codec::Error,
-    ) -> Result<(), Failure> {
-        self.events
-            .emit(
-                "packet_refused",
-                json!({
-                    "connection": generation.get().to_string(),
-                    "details": {"code": error.code(), "reason": error.reason_code()},
-                }),
-            )
-            .map_err(event_failure)?;
-        // Refusal output has the same bounded absolute write path as business frames.
-        if let Some(p) = self.peers.get_mut(&generation) {
-            let cap = if p.connected {
-                Some(p.max_packet)
-            } else {
-                error.peer_maximum()
-            };
-            #[cfg(feature = "mutants")]
-            let cap = cap.map(|cap| {
-                if crate::mutant::refusal_unbounded() {
-                    u32::MAX
-                } else {
-                    cap
-                }
-            });
-            #[cfg(feature = "mutants")]
-            let cap = cap.or_else(|| {
-                (!p.connected)
-                    .then(|| crate::mutant::malformed_legacy_connect_cap(first, body))
-                    .flatten()
-            });
-            let response_version = p
-                .version
-                .or_else(|| {
-                    (first >> 4 == 1)
-                        .then(|| codec::connect_response_version(body))
-                        .flatten()
-                })
-                .unwrap_or_default();
-            let before_connack = !p.connected;
-            if let Some(cap) = cap
-                && let Some(bytes) = codec::refusal_for(response_version, error, before_connack)
-                && bytes.len() <= cap as usize
-                && p.io
-                    .try_send_outgoing(net::Write {
-                        expiry: None,
-                        correlation: None,
-                        bytes: net::FrameBytes::from(bytes),
-                        payload: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    })
-                    .is_ok()
-            {
-                #[cfg(feature = "mutants")]
-                let kept_open = (!p.connected
-                    && crate::mutant::refusal_kept_open(response_version, error.code()))
-                    || (p.connected
-                        && crate::mutant::connected_refusal_kept_open(
-                            response_version,
-                            error.reason_code(),
-                        ));
-                #[cfg(feature = "mutants")]
-                if !p.connected && first >> 4 == 1 {
-                    crate::mutant::note_refused_connect(response_version);
-                }
-                #[cfg(feature = "mutants")]
-                if kept_open {
-                    self.pending_peers.insert(generation);
-                    return Ok(());
-                }
-                return self.closing_reply(generation, "packet_refused");
-            }
-        }
-        self.close(generation, "packet_refused")
-    }
-
     /// The client's DISCONNECT ends its connection.
     pub(super) fn client_disconnects(
         &mut self,
@@ -493,20 +381,6 @@ impl Runtime<'_> {
         // accepted durable work then outlives its transport.
         self.drain_inputs()?;
         self.close(generation, "client_disconnect")
-    }
-
-    /// A publication beyond the MQTT 5 Receive Maximum ends the connection:
-    /// DISCONNECT 0x93 when it fits the client's maximum and the output
-    /// takes it, then the closing flush; at once otherwise. MQTT 3.1.1
-    /// writes no refusal.
-    fn refuse_receive_maximum(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
-        let Some(p) = self.peers.get_mut(&generation) else {
-            return Ok(());
-        };
-        if p.tell_disconnect(0x93) {
-            return self.closing_reply(generation, "receive_maximum");
-        }
-        self.close(generation, "receive_maximum")
     }
 
     /// The facts of the client's DISCONNECT, latched as the decision to

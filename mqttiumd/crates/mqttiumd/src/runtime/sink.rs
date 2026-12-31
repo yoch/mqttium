@@ -1279,19 +1279,7 @@ impl Sink<'_, '_> {
                             return refused(effect, SubmitBlock::Closed);
                         }
                     };
-                    if bytes.len() <= peer.max_packet_bytes()
-                        && peer
-                            .io
-                            .try_send_outgoing(net::Write {
-                                expiry: None,
-                                correlation: None,
-                                bytes: net::FrameBytes::from(bytes),
-                                payload: None,
-                                report: net::WriteReport::Complete,
-                                live: None,
-                            })
-                            .is_ok()
-                    {
+                    if peer.tell_last(bytes, peer.max_packet_bytes()) {
                         answered = true;
                         match self.clock.now() {
                             Ok(now) => peer.set_closing("session_refused", now.logical),

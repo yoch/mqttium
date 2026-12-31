@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* What the runtime reads behind an MQTT 3.1.1 PUBLISH that waits for a    *)
 (* slot of the receive window (record 0060), as written in                 *)
-(* crates/mqttiumd/src/runtime.rs and receiving.rs:                        *)
+(* crates/mqttiumd/src/runtime/ and receiving.rs:                          *)
 (*                                                                         *)
 (*   Peer::overtakes_deferred    GoesAhead: an acknowledgement of a        *)
 (*                               delivery, or a PUBREL whose identifier    *)

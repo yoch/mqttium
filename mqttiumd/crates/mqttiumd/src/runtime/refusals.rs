@@ -2,6 +2,102 @@
 use super::*;
 
 impl Runtime<'_> {
+    /// Ends a connection on a packet of its client that is refused, and says why
+    /// to the client where the protocol has a packet for it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn refuse(
+        &mut self,
+        generation: ConnectionGeneration,
+        first: u8,
+        body: &[u8],
+        refusal: Refusal,
+    ) -> Result<(), Failure> {
+        match refusal {
+            Refusal::TooLarge => self.header_refused(generation, refusal.code()),
+            Refusal::Malformed(error) => {
+                let version = self.peers.get(&generation).and_then(|peer| peer.version);
+                let version = version
+                    .or_else(|| {
+                        (first >> 4 == 1)
+                            .then(|| codec::connect_response_version(body))
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                #[cfg(feature = "mutants")]
+                let error = crate::mutant::malformed_connect_answered(first, body, error);
+                self.packet_refused(generation, version, error)
+            }
+            Refusal::NotAuthorized(stage) => self.authorization_refusal(generation, stage, None),
+            Refusal::ExpiryForbidden => {
+                let told = ("SessionExpiryIncreaseForbidden", 0x82);
+                self.close_told(generation, told, refusal.code())
+            }
+            Refusal::ReceiveMaximum => self.disconnect_with(generation, 0x93, refusal.code()),
+            Refusal::SecondConnect
+            | Refusal::NoPrincipal
+            | Refusal::BeforeConnack
+            | Refusal::AnswerTooLong => self.close(generation, refusal.code()),
+        }
+    }
+
+    /// A packet that the codec, or a check of what it read, refuses with `error`:
+    /// the journal has why, and so has the client when the protocol has a packet
+    /// for it and the output takes it, a CONNACK before its own, a DISCONNECT
+    /// after it. Then the closing flush.
+    pub(super) fn packet_refused(
+        &mut self,
+        generation: ConnectionGeneration,
+        version: Version,
+        error: codec::Error,
+    ) -> Result<(), Failure> {
+        self.events
+            .emit(
+                "packet_refused",
+                json!({
+                    "connection": generation.get().to_string(),
+                    "details": {"code": error.code(), "reason": error.reason_code()},
+                }),
+            )
+            .map_err(event_failure)?;
+        if let Some(peer) = self.peers.get(&generation) {
+            let connected = peer.connected;
+            let most = if connected {
+                Some(peer.max_packet)
+            } else {
+                error.peer_maximum()
+            };
+            if let Some(most) = most
+                && let Some(bytes) = codec::refusal_for(version, error, !connected)
+                && peer.tell_last(bytes, most as usize)
+            {
+                #[cfg(feature = "mutants")]
+                if crate::mutant::told_refusal_kept_open(version, connected, error) {
+                    self.pending_peers.insert(generation);
+                    return Ok(());
+                }
+                return self.closing_reply(generation, "packet_refused");
+            }
+        }
+        self.close(generation, "packet_refused")
+    }
+
+    /// Ends a connection with `code`; an MQTT 5 client is told `reason` in a
+    /// DISCONNECT first, when it takes a packet of that size and the output it.
+    fn disconnect_with(
+        &mut self,
+        generation: ConnectionGeneration,
+        reason: u8,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        let told = (self.peers.get(&generation))
+            .is_some_and(|peer| peer.closing().is_none() && peer.tell_disconnect(reason));
+        if told {
+            return self.closing_reply(generation, code);
+        }
+        self.close(generation, code)
+    }
+
     pub(super) fn authorization_refusal(
         &mut self,
         generation: ConnectionGeneration,
@@ -20,17 +116,7 @@ impl Runtime<'_> {
             let told = if let Some(limit) = before_connack {
                 let bytes = codec::session_refusal_for(version, 0x87)
                     .map_err(|_| Failure::plain("connack_authorization_reason"))?;
-                bytes.len() <= limit
-                    && (peer.io)
-                        .try_send_outgoing(net::Write {
-                            correlation: None,
-                            bytes: net::FrameBytes::from(bytes),
-                            payload: None,
-                            expiry: None,
-                            report: net::WriteReport::Complete,
-                            live: None,
-                        })
-                        .is_ok()
+                peer.tell_last(bytes, limit)
             } else {
                 peer.tell_disconnect(0x87)
             };
@@ -106,12 +192,6 @@ impl Runtime<'_> {
                     "details":{"code":name,"reason":reason}}),
             )
             .map_err(event_failure)?;
-        if let Some(p) = self.peers.get_mut(&generation)
-            && p.closing().is_none()
-            && p.tell_disconnect(reason)
-        {
-            return self.closing_reply(generation, code);
-        }
-        self.close(generation, code)
+        self.disconnect_with(generation, reason, code)
     }
 }

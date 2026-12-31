@@ -735,7 +735,7 @@ pub fn insert_property(mutants: &[Mutant], frame: &mut Vec<u8>, properties: usiz
 
 // -- The product's mutation points that need more than one line ---------
 
-use crate::codec::{EncodedSegments, Version};
+use crate::codec::{EncodedSegments, Error, Version};
 use crate::topic_aliases::TopicAliases;
 use mqttiumd_contract::packet::{OutboundFrame, Qos, SharedBytes};
 use mqttiumd_contract::properties::{PublishProperties, UserProperties};
@@ -1275,28 +1275,16 @@ pub fn refusal_kept_open(version: Version, code: &str) -> bool {
     }
 }
 
-/// Whether the selected mutant leaves open the connection whose CONNECT a
-/// check after its decoding refused by a written CONNACK
-/// (`Runtime::connect_refused`): the ClientID rules of the listener, the
-/// credentials, `max_keepalive`.
-pub fn checked_refusal_kept_open(version: Version, code: &str) -> bool {
-    if code == "ExplicitClientIdRequired" && version == Version::V5 {
-        active(Mutant::ClientIdRefusalKeptOpen)
+/// The error of a malformed MQTT 3.1.1 CONNECT, which the product closes without
+/// a packet: the selected mutant answers it.
+pub fn malformed_connect_answered(first: u8, body: &[u8], error: Error) -> Error {
+    let legacy = first >> 4 == 1
+        && (body.strip_prefix(b"\0\x04MQTT")).and_then(|rest| rest.first()) == Some(&4);
+    if legacy && error.peer_maximum().is_none() && active(Mutant::LegacyMalformedConnectAnswered) {
+        error.answered()
     } else {
-        version == Version::V311 && active(Mutant::LegacyRefusalKeptOpen)
+        error
     }
-}
-
-/// The response limit the selected mutant gives the refusal of a malformed
-/// MQTT 3.1.1 CONNECT, which the product closes without a packet.
-pub fn malformed_legacy_connect_cap(first: u8, body: &[u8]) -> Option<u32> {
-    (first >> 4 == 1
-        && body
-            .strip_prefix(b"\0\x04MQTT")
-            .and_then(|rest| rest.first())
-            == Some(&4)
-        && active(Mutant::LegacyMalformedConnectAnswered))
-    .then_some(u32::MAX)
 }
 
 /// Whether the selected mutant accepts this PUBLISH Topic Name, which the
@@ -1571,6 +1559,17 @@ pub fn drop_concatenated_tail() -> bool {
     selected() == Some(Mutant::ConcatenatedTailDropped)
         && !DONE.swap(true, Ordering::Relaxed)
         && active(Mutant::ConcatenatedTailDropped)
+}
+
+/// Whether the selected mutant leaves open a connection just told `error`, which
+/// ends it (`Runtime::packet_refused`).
+pub fn told_refusal_kept_open(version: Version, connected: bool, error: Error) -> bool {
+    if connected {
+        connected_refusal_kept_open(version, error.reason_code())
+    } else {
+        note_refused_connect(version);
+        refusal_kept_open(version, error.code())
+    }
 }
 
 /// Whether a refusal of a connected peer keeps its connection open under

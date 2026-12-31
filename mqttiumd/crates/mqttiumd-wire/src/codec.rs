@@ -371,6 +371,13 @@ impl Error {
     pub const fn peer_maximum(self) -> Option<u32> {
         self.peer_maximum
     }
+
+    /// A planted defect: the client is told of it although its CONNECT is malformed.
+    #[cfg(feature = "mutants")]
+    pub(crate) const fn answered(mut self) -> Self {
+        self.peer_maximum = Some(u32::MAX);
+        self
+    }
 }
 
 impl std::fmt::Display for Error {

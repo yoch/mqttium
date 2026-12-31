@@ -311,7 +311,7 @@ impl Runtime<'_> {
             if let Some(peer) = self.peers.get_mut(&generation) {
                 peer.version = Some(connect.version);
             }
-            self.connect_refused(generation, error)?;
+            self.packet_refused(generation, connect.version, error)?;
             return Ok(false);
         }
         Ok(true)
@@ -379,57 +379,12 @@ impl Runtime<'_> {
             }
             return Ok(true);
         }
-        self.connect_refused(
+        self.packet_refused(
             generation,
+            connect.version,
             codec::client_id_unassigned(connect.max_packet_size),
         )?;
         Ok(false)
-    }
-
-    /// Refuses a CONNECT the codec read whole: the CONNACK refusal of
-    /// `error` when it fits the client's Maximum Packet Size, then the
-    /// close, as a refusal the codec decides.
-    fn connect_refused(
-        &mut self,
-        generation: ConnectionGeneration,
-        error: codec::Error,
-    ) -> Result<(), Failure> {
-        self.events
-            .emit(
-                "packet_refused",
-                json!({
-                    "connection": generation.get().to_string(),
-                    "details": {"code": error.code(), "reason": error.reason_code()},
-                }),
-            )
-            .map_err(event_failure)?;
-        if let Some(peer) = self.peers.get_mut(&generation) {
-            let version = peer.version.unwrap_or_default();
-            if let Some(bytes) = codec::refusal_for(version, error, true)
-                && error
-                    .peer_maximum()
-                    .is_some_and(|cap| bytes.len() <= cap as usize)
-                && peer
-                    .io
-                    .try_send_outgoing(net::Write {
-                        expiry: None,
-                        correlation: None,
-                        bytes: net::FrameBytes::from(bytes),
-                        payload: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    })
-                    .is_ok()
-            {
-                #[cfg(feature = "mutants")]
-                if crate::mutant::checked_refusal_kept_open(version, error.code()) {
-                    self.pending_peers.insert(generation);
-                    return Ok(());
-                }
-                return self.closing_reply(generation, "packet_refused");
-            }
-        }
-        self.close(generation, "packet_refused")
     }
 
     /// Decides the CONNECT's credentials and sets the connection's
@@ -556,8 +511,9 @@ impl Runtime<'_> {
                 Some(keep_alive)
             }
             crate::settings::KeepAlive::Refused => {
-                self.connect_refused(
+                self.packet_refused(
                     generation,
+                    connect.version,
                     codec::keep_alive_rejected(connect.max_packet_size),
                 )?;
                 return Ok(false);
@@ -615,8 +571,9 @@ impl Runtime<'_> {
         if size <= connect.max_packet_size as usize {
             return Ok(true);
         }
-        self.connect_refused(
+        self.packet_refused(
             generation,
+            connect.version,
             codec::connack_too_large(connect.max_packet_size),
         )?;
         Ok(false)
@@ -858,19 +815,7 @@ impl Runtime<'_> {
             let version = peer.version.unwrap_or_default();
             let bytes = codec::session_refusal_for(version, reason)
                 .map_err(|_| Failure::plain("connack_credentials_reason"))?;
-            if bytes.len() <= max_packet
-                && peer
-                    .io
-                    .try_send_outgoing(net::Write {
-                        correlation: None,
-                        bytes: net::FrameBytes::from(bytes),
-                        payload: None,
-                        expiry: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    })
-                    .is_ok()
-            {
+            if peer.tell_last(bytes, max_packet) {
                 self.closing_reply(generation, code)?;
                 return Ok(None);
             }

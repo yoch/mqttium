@@ -558,6 +558,8 @@ use idle::IDLE_TICK;
 #[cfg(test)]
 use idle::TIMER_FALLBACK_RECHECK;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
+#[cfg(any(test, feature = "test-hooks"))]
+use limits::IN_FLIGHT;
 pub use limits::Limits;
 #[cfg(not(test))]
 use limits::reply_storage_taken;
@@ -568,7 +570,7 @@ use limits::{
 };
 #[cfg(test)]
 use limits::{
-    CLOSING_INPUTS, CONNECTIONS, CONTINUATIONS, FORCE_REPLY_ROOM, IN_FLIGHT, REPLY_STORAGE_TAKEN,
+    CLOSING_INPUTS, CONNECTIONS, CONTINUATIONS, FORCE_REPLY_ROOM, REPLY_STORAGE_TAKEN,
     TERMINAL_INPUTS, reply_storage_taken,
 };
 use listener::ListenerRuntime;

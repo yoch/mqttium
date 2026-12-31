@@ -141,7 +141,7 @@ separate evidence, not inferred from these model configurations.
 | `Fence` | `DurableStore::resolve_and_fence`; absence is not rejection until a non-execution fence is established. | Safety configurations; old S0 fence tests remain unchanged. |
 | `Resolve` | Reconcile the same OperationId through its existing terminal outcome. | `reach-gap`, safety configurations; concrete held-result resolution. |
 | `LoseResult` | Delivery failure does not confirm terminal-result consumption. | `reach-gap`, `mut-cross-hole`; concrete held committed result. |
-| `ConsumeResult` | Owner application of a correlated validated terminal result, not generic `StepOutcome::Applied`. | `mut-cross-hole`; core mutation `MUTANT_CONFIRM_UNKNOWN`. |
+| `ConsumeResult` | Owner application of a correlated validated terminal result, not generic `StepOutcome::Applied`. | `mut-cross-hole`; mutation `confirm-unknown` of the proofs on order. |
 | `RequestCollection` | `Effect::CollectReceipts` with three exact captured namespace frontiers. | Closure/gap configurations and the concrete same-operation/unknown-hole controls. |
 | `RetryCollection` | Replay the same metadata-only closure after uncertainty or while physical rows remain. | Both safety configurations; concrete duplicate/lost maintenance result. |
 | `ApplyCollection` | Atomic `DurableStore::collect_receipts(ReceiptCollection)`: durable logical retirement before visible deletion, exact physical counts. | `mut-delete-unclosed`, `mut-double-credit`; store test `partial_collections_count_each_receipt_once` for the counts. |

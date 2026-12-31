@@ -49,7 +49,7 @@ fails = ["O7: stop at first unknown"]
 [[mutants]]
 name = "confirm-unknown"
 source = "crates/mqttiumd-core/src/owner/receipts.rs"
-find = "const MUTANT_CONFIRM_UNKNOWN: bool = false;"
-replace = "const MUTANT_CONFIRM_UNKNOWN: bool = true;"
+find = "consumed.checked_sub(1).map_or(acknowledged, at)"
+replace = "Some(consumed).map_or(acknowledged, at)"
 harnesses = ["collect_boundary"]
 fails = ["O9: last consumed and capped"]
