@@ -5,6 +5,21 @@ use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+/// What a refused start prints is what to do, or nothing: never that a file
+/// is damaged when its disk is only full.
+#[test]
+fn a_store_that_took_no_write_says_that_its_disk_is_full() {
+    let said = |cause, phase| {
+        Failure::read(cause, phase).what_to_do(Path::new("/data/broker.sqlite"), StorageMode::Log)
+    };
+    let full = said(ReadError::Unavailable, ReadPhase::Maintenance).unwrap();
+    assert!(full.contains("/data/broker.sqlite took no write") && full.contains("free some space"));
+    assert!(!full.contains("damaged"));
+    assert_eq!(said(ReadError::Unavailable, ReadPhase::Open), None);
+    let damaged = said(ReadError::InvalidData, ReadPhase::Open).unwrap();
+    assert!(damaged.contains("is damaged"));
+}
+
 /// A stop asked for while the store opens is heard at the next step, and
 /// the epoch of the run is not opened after it: neither when it comes
 /// first nor when it comes just before the first write of the run.

@@ -819,9 +819,9 @@ impl Failure {
             ..Self::plain("durable_read")
         }
     }
-    /// For a store of `mode` at `db` that is damaged, or whose disk returned an
-    /// error, what the operator needs beside the refusal: the file, what was
-    /// found, what to do and what it costs.
+    /// For a store of `mode` at `db` that is damaged, or whose disk is full or
+    /// returned an error, what the operator needs beside the refusal: the file,
+    /// what was found, what to do and what it costs.
     #[must_use]
     pub fn what_to_do(&self, db: &Path, mode: StorageMode) -> Option<String> {
         let (cause, phase) = self.read.filter(|_| self.code == "durable_read")?;
@@ -831,6 +831,12 @@ impl Failure {
                 "mqttiumd: the disk returned an error while the broker read or wrote the store \
                  {db}. The file may be whole: do not replace it before you have looked at the \
                  disk (free space, cable, system log)."
+            ));
+        }
+        if (cause, phase) == (ReadError::Unavailable, ReadPhase::Maintenance) {
+            return Some(format!(
+                "mqttiumd: the store {db} took no write, most often because its disk is full. \
+                 The file is as it was: free some space, then start the broker again."
             ));
         }
         // What a mode saves comes from its memory: refused, it says nothing of

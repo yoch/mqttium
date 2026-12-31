@@ -2284,8 +2284,10 @@ nowhere else.
 
 With `"cause":"Io"` the disk returned an error while the broker read or wrote
 the store. The files may be whole: do not replace them before you have looked at
-the disk, its free space, its cable and the system log. The steps below are for
-a file that is damaged.
+the disk, its free space, its cable and the system log. With
+`"cause":"Unavailable"` and `"phase":"Maintenance"`, as in the `log` mode on a full
+disk, nothing was written and the files are as they were: free some space, then
+start again. The steps below are for a file that is damaged.
 
 Where the database is damaged:
 
