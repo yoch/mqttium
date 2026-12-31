@@ -21,10 +21,10 @@
       },
       "excludes": "Excludes returning Response Information in a successful CONNACK when the client explicitly requested zero.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "59a348183c51309e2b5c5e34cec02237b7c4ffd931a32e52abdc565b5050f94c",
-        "mutant": "00ec082a1421b9e880bea971951de9965a7d612e2be4c885033f06d3845eae0b"
+        "mutant": "dc01e27fc2fbb826541ecbc6c4b51eb5c5aaa348e155bf1f90fc0c34feb4966a"
       }
     },
     {
@@ -215,10 +215,10 @@
       },
       "excludes": "Excludes a CONNACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (38 and 57).",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "fb448f5288b912b78db2cd40b9ed78b7254c0e36bfb7f206cd295daaeca859e0",
-        "mutant": "33ee20e9b487dbc52bfaff1ff61a9c32f7737fcce68cd2e891bdfbe348c81ea2"
+        "mutant": "4e062a8c7282f00ce3d499200cf6d977221a71212bb01e4f924229da918bb9fc"
       }
     },
     {
@@ -243,10 +243,10 @@
       },
       "excludes": "Excludes a CONNACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (36 and 55).",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "18822c46ade3bb30d087ce469c6ac1b7b1e8d0fcc7d58a458be3d047bd056f97",
-        "mutant": "41dfa71e72acc4611d091f6e92b860901bae0e08bcb4bb3e97a83f9b048570d7"
+        "mutant": "2c318faebd281ce41e5fe7b902a4074da1a7590077f75cd8b297ab6d234ba4e1"
       }
     },
     {
@@ -270,10 +270,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "ffb72c338208d87440454d920eef1bb001a435dfc112ba60ca3f063357aea460",
-        "mutant": "1dfe98252756ecf8e5ddafc7e60f3030ca1adb0293c829c63339ea37a7f2d320"
+        "mutant": "5a7a3af3092b917808dc7679767d6ee30ed1e6cd2b0ff899feb101e20168d5d5"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -298,10 +298,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "52534aeef01f43ba8feee2e34ad34b1dd5b50b6e5103dafe4478ae525918c75d",
-        "mutant": "fa9c586a26abe3090859258cbc9d2fa889aeab76d159b7d6e5f1c65bd0022d4f"
+        "mutant": "96831b442e13a2bbea8af7dd7cebe6efa2a47f7ba2d82130ba24c910f362f5ab"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -326,10 +326,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "5a004ad71be0d6518fbdad4a1693e25dc5d9267b6328e25156fb867a9401e81a",
-        "mutant": "2bd3da50d555eb549cb2b5da0518266bccbd169cc64ad8847d57f9f15f018102"
+        "mutant": "e4ed0639cf5cf377848214946b4a1515d0cbec70daf0beed3768da26435328ab"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -354,10 +354,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "b4303ccb3051313d0fff67499934660a19dbcd223f274e1bc27868946275c13f",
-        "mutant": "d5181a8b4873b503a84faf66976d3812d88b3b1973d97d30380b004d6bb239cb"
+        "mutant": "d5704dc3b6fec9d99f2da14e105812c86ea4c62f27837638820e1a8b4a9faf44"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -383,10 +383,10 @@
       },
       "excludes": "Excludes a SUBACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (39 and 57).",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "6eab167c8df4d7d6ce62ea60f8b4a84f88b3126ef8f6fd40e70351b19a8fda8e",
-        "mutant": "7a8020ad24bc8c157b33077d76dd968bb932e90925de3198d5a21d015c7d4443"
+        "mutant": "f1412d664c7d4d4cc8019f3d3c859f03b6d52aa06eec0fd6bcdaf292ebeb4c04"
       }
     },
     {
@@ -411,10 +411,10 @@
       },
       "excludes": "Excludes a SUBACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37 and 55).",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "87f6fed0bd5ae98b81131746ebc5b1395e23f964074d3276203f4a285fedb296",
-        "mutant": "b96f55b39ab9f558612e5235081110123377615167ab658fbf9b03b8933959f9"
+        "mutant": "90e533e85ecda5afd7b5dd86cc894955a51249217a4439fa398d76f7506b12c5"
       }
     },
     {
@@ -439,10 +439,10 @@
       },
       "excludes": "Excludes a DISCONNECT that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37).",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "c812c2b51782db6731230f29e5b5192360006c8a692a652f3f390d0dfbfda537",
-        "mutant": "e0a27466404824087f26e6ff66823ed736706945163ed509670d19315ea1e02e"
+        "mutant": "52be4867305a5c973c2fedd96a620978f35b3ecac0435c57d490023a2835d138"
       }
     },
     {
@@ -467,10 +467,10 @@
       },
       "excludes": "Excludes a DISCONNECT that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (35).",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "e0c201edf7ce5c9b42ba95c85481f02d7420e561fa175d7d3c3d696dce1c4523",
-        "mutant": "113d2019dc3875deb556b673ba007a7ae94afb9ee7f5889f6b1c0a7f2470ff21"
+        "mutant": "5680032fc25d87cfb258877c6979cd749d482a8617ff8080e0a1cd9be4965230"
       }
     },
     {
@@ -1569,10 +1569,10 @@
       },
       "excludes": "Excludes leaving the connection open after refusing a CONNECT of level 3 or of level 6, in either the MQTT 5 or the 3.1.1 layout.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "489ee4c3087778cce585b509f12d34173aecfb751ecfe51bbb9da84b59ee90e8",
-        "mutant": "6cf08c71bce94d9799ca939f4dfd17298eb364d71b57b17408bc844ac8f8bd33"
+        "mutant": "207388bfc68b75bfc8f0a60a1c0cecc06f42f3a7685433233bece99c9283c880"
       },
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
       "reference": {
@@ -1837,10 +1837,10 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK with return code 0x01 or 0x02.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "69d56593cc25ee5f94f4a8fcb23b39b0b5a16bf966edf3c55c497d16fc2aa983",
-        "mutant": "63a803b7bd39006ead821e7cbdcdcbb3b532021e227c384dc2328a0e95939a91"
+        "mutant": "4b5ce600c9bb7db20f3b27ebfa3dd670e6bb04607ab0983947758af25ca1ad29"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -2011,10 +2011,10 @@
       },
       "excludes": "Excludes sending CONNACK or keeping the connection open after a CONNECT with the reserved flag set, a truncated User Name field, or trailing payload bytes.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "1ae3faa102c43735a3663cc2f037b154d0828c2effb0d8c3e713d801d7f214e9",
-        "mutant": "d6eb7f2ff9f71a3ff32d82771ff0f35a2a7f821b78f7d532e60663f06bb5dec9"
+        "mutant": "854651b930acba65089e84c1c2166aded08d390c7deaf85bf2f34822745b99c4"
       }
     },
     {
@@ -3384,10 +3384,10 @@
       },
       "excludes": "Excludes continuing an established connection after a second CONNECT or reporting a different DISCONNECT reason before closure.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "45068f1f9b7387b2b8cd56f3b3415f0fb8174e944c688c92681c04fd4eafd3f7",
-        "mutant": "2070b43c09221b00ddf6798f97b27ab59991a4c64367d6a412fa5f40567a969e"
+        "mutant": "4dd322a582527e1c5c3ad1e01faea51437c190f59185b0b76fe164107e4bb33d"
       }
     },
     {
@@ -3412,10 +3412,10 @@
       },
       "excludes": "Excludes sending another CONNACK in response to a second CONNECT on the established socket, including before an error DISCONNECT or close.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "8f01e5cb199fbdc20795cf2aa3da21d7ccf4ae1ac839ae8beb22d88c595dd147",
-        "mutant": "97226fec5bd88d61cee93650bff0f5919c379f06725b074097494719bf452548"
+        "mutant": "7189df75596d312faaadc5e5ef79e74adc7e82e55d5d656171e48b6f852dc45b"
       }
     },
     {
@@ -3440,10 +3440,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, the code that moved into modules of its own",
-        "at": "86ceab167387d3cf3e780010705b8283f3bc82a2",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "fe8bfa68d134c222f39cabb18b105726399a9bd271c3fa0713a737d831a2c66e",
-        "mutant": "bd298a8dace844a1f2588c856fa6af59ca79fc15ffbfecc9033d68a1e3a61d36"
+        "mutant": "b751b553c87efe436dec43d654fa33d80294e6190657dce1ef00462ed82b7d56"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3474,10 +3474,10 @@
       },
       "excludes": "Excludes sending CONNACK 0x85 for the rejected empty ClientID and leaving the connection open.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "150741bc1463fb03958733b20b775d7544d0abae9712d89fbe6fe985d7ea9d4e",
-        "mutant": "078ec6e812022e4c0bada2e9e69e90977c67d913616c0863f4124e9334d21466"
+        "mutant": "52847f6004b518cead8d72c5195cb384fbc686018b35d089d26be186f52431a8"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3676,10 +3676,10 @@
       },
       "excludes": "Excludes leaving an established MQTT 3.1.1 connection open after a second CONNECT arrives on it.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "503f98f0f3e2380634d5bbd25daf78d9650bf27716d06bae20d0b0d83e1bea11",
-        "mutant": "1c2afec2b898b93e3c897f170a3b5904d49d0d15dc8aa6bcd4c4c441f010f55f"
+        "mutant": "cd940cccef8e5bc7ff19203134b77d71dec10ad8187454844c02076e2d0bb19f"
       }
     },
     {
@@ -3704,10 +3704,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, the code that moved into modules of its own",
-        "at": "86ceab167387d3cf3e780010705b8283f3bc82a2",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "0a4453739d87ef6154337480bccf6e17963a89e4605b2fa84eb118787196cacc",
-        "mutant": "ebcafd1b79fd10a9d5acb78925507b28765723bbf9bd81d691b4b112bd65ab47"
+        "mutant": "a8d44a155a3ef89c70adc2e29d11d9fe68524a5b890f2109d6e93f73c2a6a4bf"
       }
     },
     {
@@ -4585,10 +4585,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "5984c504bf5af2afb46a4f0427a99bdf9fe797382a9726fb5a97e50452ea5de7",
-        "mutant": "a9f0b7ee4dc66b85d766c3baa75866212c12f88ca06212db0d2705631fbb439c"
+        "mutant": "e4f2c0030808c1ff79fbcd88b1244fce6e9804981d0210f3998aab0a72b8d4d0"
       },
       "excludes": "Excludes a Reason String that takes PUBREL over the negotiated cap, including a 39-byte PUBREL at cap 38, while permitting it at 39."
     },
@@ -4613,10 +4613,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "caa428462626d3c6cf48085f72bf37cfd1c1c37b849e5f2db2381981bc8307d5",
-        "mutant": "12687b3eb50af0fd833549d070cd0d22055c92fa2eaf24941157303294333623"
+        "mutant": "1d4596eaf1d6758b7cf1cc75d8e8df0267b6b1ea899c17fcb594a774ba2553f3"
       },
       "excludes": "Excludes a User Property that takes PUBREL over the negotiated cap, including a 37-byte PUBREL at cap 36, while permitting it at 37."
     },
@@ -4641,10 +4641,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "51e3573b4af5543e3ed85a04bdfb67ea699cbb70544c123d8f7e8d7cd9e4796b",
-        "mutant": "d93510a181fa81b6a57943d0d1d4121238c59849f653276358f58c5f11436c20"
+        "mutant": "6c9bc4dac406ed9601c5edc19a3195ff8700b1ee37ab6ccca75bd3aef7d8b7e7"
       },
       "excludes": "Excludes an oversized Reason String on either successful or 0x92 PUBCOMP, including the 38/39-byte boundary."
     },
@@ -4669,10 +4669,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "1a6bb4e61d8bf23bceade23d0ddcb87d50e51d842750282e0b07a4e3718ec40e",
-        "mutant": "87465be221218b14ebcf9475a1a78f62eaf850d74891094cc6ec3dc5183052a0"
+        "mutant": "5882268ad88b5550725410bd348f1371b2815fe2129fbcfbe041b2ac00d0abb3"
       },
       "excludes": "Excludes an oversized User Property on either successful or 0x92 PUBCOMP, including the 36/37-byte boundary."
     },
@@ -4697,10 +4697,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "f7ada25134f2d682b5766244cc2118f28a1157be322532c21fcf353b11f235d2",
-        "mutant": "ac111ca09b3cfea89c7f1dad3ac35c2f5454b555dae34dd9c6be9518d841c4b5"
+        "mutant": "79983898861b53c8c8f7c5e064ac905ea23812335b07628091f9eb22fe82e151"
       },
       "excludes": "Excludes a Reason String that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 38/39-byte boundary check."
     },
@@ -4725,10 +4725,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "c9e1c9101f049835b1af7e448cf458800b628564d0745e7a3c23eda9deedd06c",
-        "mutant": "c1c4f2828ddd9a06bdada65f4d790bef723f80f6999abce5a816054630f724c5"
+        "mutant": "74ceea016f195a1f14f349a6a7ca9ec786b52326d1e275f88f08baaef81a2041"
       },
       "excludes": "Excludes a User Property that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 36/37-byte boundary check."
     },
@@ -4925,10 +4925,10 @@
       },
       "excludes": "Excludes leaving the connection open after refusing the unsupported SCRAM-SHA-1 authentication method.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "ff0c4130de591de081375a1dd14861f73420fb924b67c9f25400222f797fc068",
-        "mutant": "1b0a5c7f3c0fa70f453c668f4c30c1f9e5d6ec14e1143bcade2c1e0b3d01e48a"
+        "mutant": "84ba58bb582fa82052f5e37c6965bd5513d4e8e67981b0bb306ff139988ac03a"
       }
     },
     {
@@ -4981,10 +4981,10 @@
       },
       "excludes": "Excludes a broker that refuses the certificate\u2019s unauthorized ClientID but leaves its TLS connection open until the CONNECT watchdog.",
       "reviewed": {
-        "by": "independent review, reports of QoS 0 messages, then the path of the certificate generator alone",
-        "at": "44a7fb0c3",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "2aeba1fd9fd1607dc2a19236f9bbf90a607188380433dd9ebaddcb0934c6226e",
-        "mutant": "2b275c8228665b1271af22b8f369194263670955912a67d519a1a9b55575de30"
+        "mutant": "c3caee97d584059120c7e5e0832646c0aac08aef56b46674938c625f5203aa73"
       }
     },
     {
@@ -5008,10 +5008,10 @@
         "source": "audit:certify-wave10 (217423fa)"
       },
       "reviewed": {
-        "by": "independent review, wave10, then the path of the certificate generator alone",
-        "at": "44a7fb0c3",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "68c4ef4fd41ca29e060ee14db3c0f4fea69e289dad9bee55652b1c33d20956a7",
-        "mutant": "699b7cb8d44a2a3ea4c8e105b8a65e938757cccf18569c72875ce0984324d8c7"
+        "mutant": "736c0f9095659726661d0a13751f2e8b60691ee9b81a02c0b9533b6ff1542e31"
       },
       "excludes": "Excludes acknowledging a denied QoS 0 PUBLISH or keeping the connection open while withholding the normal PUBACK for denied QoS 1 or the PUBREC/PUBCOMP exchange for denied QoS 2."
     },
@@ -6449,10 +6449,10 @@
       },
       "excludes": "Excludes sending DISCONNECT for the pipelined malformed SUBSCRIBE before a successful CONNACK, the exact packet order observed in the mutant receipt.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "79cbeddaead2c2d593c5e8405a8b214c4c7495b620211c90f9c18ddd0b1d76ea",
-        "mutant": "f27dd21b68edd1e2137ca4db86a9516fc36ac61c361b3083a88b3b317814df67"
+        "mutant": "a1595107bea8cd06f932cd5224fd74ef22efe5f92779a3ce9368ed2389a9c440"
       }
     },
     {
@@ -6477,10 +6477,10 @@
       },
       "excludes": "Excludes sending DISCONNECT before a successful CONNACK when the initial CONNECT has a reserved flag set or carries a Will that is not the text it says.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "54f5c6af8f4e2db060fa9e61ae183eba6f9b4ee2",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "868a7f551d5b994051f1be8918a8e86dd68fe7530b6050348951d2418d4c653d",
-        "mutant": "fcd9dcf204465f135758ff4ee3ca7c1318306dc6d1cc8420ba89d62b3c3cfaf0"
+        "mutant": "be741d151738e8832c5fc7438b6333d6d14314ca8e43b2b64bd7b91f4c9d91de"
       }
     },
     {
@@ -6906,10 +6906,10 @@
       },
       "excludes": "Excludes leaving the old MQTT 5 connection open after sending it DISCONNECT 0x8E on ClientId takeover.",
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "d10a5691f2ac8198ead08ba598e5778ded06ee1da08dfcae9c8237b68e036a7c",
-        "mutant": "d6241fcfc85c02bbc395d5811e1218613d7e61d7dde5ef830af8271007f827f8"
+        "mutant": "2e6194dbc066973b46102923d1762d5762c5ac1c087edcb8a14f954ea30bd251"
       }
     },
     {
@@ -6933,10 +6933,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, the witnesses read the store with its log",
-        "at": "2dbf0722bfdd11719eea352bc54b20ba46b9ca93",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "1b2ec826d529b36d1d4ba6bdf97db20e7c9cc0921fb23638154e2ca1b2780bb7",
-        "mutant": "e1112c783f59cc9e040ca8caf16dfad346d0fb664e5d342ddbe7b573e3f96782"
+        "mutant": "afa3f13f5b4ae216f9d3bde963a7a8d81e49875751d5f8330ccce3c28349d9bf"
       },
       "excludes": "Excludes sending a pipelined PINGRESP before a successful CONNACK on a fresh or resumed connection, or replaying a queued PUBLISH before the resumed CONNACK."
     },
@@ -7472,10 +7472,10 @@
         "source": "audit:certify-wave20 (af27be70)"
       },
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "10f602b378509b444389f3f9d3040d3f9a89e6333c834dcbb6d4639eaa647e22",
-        "mutant": "58c7b138ffd2ed0503baf5b3bd5f06569572e0a78f20d5f04befd02689f8fe45"
+        "mutant": "3065e091bf1afb231ee7b2a81981815e2ff686afa1d04dde4b4aa9d231e05d3d"
       },
       "excludes": "Excludes sending the expected DISCONNECT for a malformed header, malformed body or protocol error and leaving the connection open past the deadline measured from the offending write."
     },
@@ -7507,10 +7507,10 @@
       },
       "excludes": "Excludes sending DISCONNECT 0x82 for invalid subscription options and leaving the connection open until Keep Alive expires.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "eff01158b484c9ee15e5294c2ec3106e8e2b074c5626fe601d69b1a23f57057a",
-        "mutant": "fee5d163a2b98bf503a37481ec66388d1b25cab21283f3bbf491257a2d382c13"
+        "mutant": "e46ee830ede3b09dd8825a4d64b0dba5820eba5ae710db34278d4e345c96d14b"
       }
     },
     {
@@ -7535,10 +7535,10 @@
       },
       "excludes": "Excludes including Session Expiry Interval in the broker\u2019s DISCONNECT for malformed SUBSCRIBE options.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "e153347f9b7f789eadf74b60d07ef46113078ccc024ce70a178f4e2bd87d3b6d",
-        "mutant": "028d595356c8896fd782556ab53914772aa3f852fc325b1a323bbf91ffe0f187"
+        "mutant": "ea34428d41641d9971c32c76a798b126cc31de70f0a0d17d6a3137b05a62f1f5"
       }
     },
     {
@@ -7765,10 +7765,10 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK 0x99 refusing a Will that is not the text it says, written or suppressed by Maximum Packet Size 4.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "bb01406c2b02023df85bd7cce22111afb873160e6246803011227f7a11de3871",
-        "mutant": "6f7a4c47d0e887c447d6e84affddefb63964134d77f07dc77d0749f73bb7889c"
+        "mutant": "7125cff9712f3bdc11ad33c46d4fb501b075b46f9981bc4348c9584043c40a35"
       }
     },
     {
@@ -7793,10 +7793,10 @@
       },
       "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x97 is sent or when Maximum Packet Size 4 suppresses it.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "d4ca1b5bb7b049ec6ed4c50fdae86b7e85420060214b0c4feb12ccfc72dbc941",
-        "mutant": "70941352dc617fcf0ce689e587f18d352cb74d4376947a030acf0085498280ac"
+        "mutant": "a40038a727bf2a288dd460532f8964a438a63938a47c8badbfe18977c55f2c71"
       }
     },
     {
@@ -7822,10 +7822,10 @@
       },
       "excludes": "Excludes leaving an established MQTT 5.0 transport open when a malformed SUBSCRIBE calls for DISCONNECT 0x81 and the full output queue prevents its emission.",
       "reviewed": {
-        "by": "independent review, reports of QoS 0 messages",
-        "at": "100bd7cf6",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "8c2c6a9885c2d63537be836116657eac3db0f9bba33416535c37de1b53e1ca2c",
-        "mutant": "153866d6a3b99f92456b276f70bece801fee2643eed690254dfe2da50f6b74ac"
+        "mutant": "1406f340598e2d87b4f473009e17d4dcb909c324a46bdd102ed9598fc39c8b03"
       }
     },
     {
@@ -7850,10 +7850,10 @@
       },
       "excludes": "A broker that sends a PINGRESP after its DISCONNECT for malformed subscription options would fail this.",
       "reviewed": {
-        "by": "independent review, the MQTT 5 capabilities and the Will",
-        "at": "7808b56a274f12d92727e71c421c5b4fca8ad756",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "29dd836dc50f15d420bb84a1a62254f8d0847f6469e24c4da43aa0fc3b0433cf",
-        "mutant": "05a8937a52d35e97992b1f6f32cb9cfa531bde789e21457d5f452bb3be74472e"
+        "mutant": "b905b7295f723c1cbac5cb90b0fe4ef7932a5d6a3081cd4ec2280c4dc00be968"
       }
     },
     {
@@ -8877,10 +8877,10 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83 (a User Name outside the profile), 0x99 (a Will that is not the text it says), 0x85 or 0x8C.",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "86a275a42d8e5bcd530adeec75a8e1d0216d4b208dc949dc87eff2491d004368",
-        "mutant": "76c93bc84929e5779557742d8323c2544de33b027a42f56067cab203635e53b2"
+        "mutant": "808797d6fb8b916c83a47a1c9e7d43c8ac1085d2c75806b21a420bf020c2435b"
       }
     },
     {
@@ -8905,10 +8905,10 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK of a session that cannot be opened with the Will table full (0x97).",
       "reviewed": {
-        "by": "independent review, the number of clients of a patient broker",
-        "at": "976b368edc11a94e0958f6c93e0e9de86615c4b7",
+        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
+        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
         "witness": "4e3eaaf26fdd5513ba46891473bc0c877550159cf53558f7d4d633dcce2e8315",
-        "mutant": "f7217bdd673eb932d15bdcf362f70cef8d4b1a6fc6b5b779fe6dc663e402605a"
+        "mutant": "3b58876e85ddcc24e1f0c0db6bc0b7de42dc5872988f7cea8b89eded7cd79e76"
       }
     },
     {
