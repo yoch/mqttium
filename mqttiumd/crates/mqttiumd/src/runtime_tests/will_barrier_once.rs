@@ -47,7 +47,7 @@ fn returned(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
     let (again, client) = peer(runtime);
     runtime.connect(again, connect_packet(CLIENT)).unwrap();
     until(runtime, |r| {
-        (r.will_connects.get(&again)).is_some_and(|w| w.reported_pending && !w.awaiting)
+        (r.will_connects.get(again)).is_some_and(|w| w.told && !w.is_asked())
     });
     (again, client)
 }
@@ -107,7 +107,7 @@ fn a_connect_whose_will_goes_during_the_answer_asks_again() {
     with_runtime(128, |runtime, _| {
         let (again, _client) = returned_after_a_loss(runtime);
         for (gone, asks) in [(&b"other"[..], false), (CLIENT, true)] {
-            runtime.will_connects.get_mut(&again).unwrap().awaiting = true;
+            (runtime.will_connects).moves(again, Step::Asked { went: false });
             let gone = SharedBytes::copy_from(gone, 1024).unwrap();
             runtime.will_went(Some(&gone));
             let answer = ControlResponse::WillBarrier {
@@ -155,7 +155,7 @@ fn a_connect_too_late_to_take_its_will_back_waits_for_it() {
         // Its settings are known, and the store has answered: its open is next.
         let deadline = Instant::now() + PATIENCE;
         runtime.drain_inputs().unwrap();
-        while runtime.will_connects.contains_key(&again) {
+        while runtime.will_connects.contains(again) {
             assert!(Instant::now() < deadline, "{}", runtime.rest_report());
             runtime.connections().unwrap();
             runtime.dispatch().unwrap();
@@ -166,10 +166,7 @@ fn a_connect_too_late_to_take_its_will_back_waits_for_it() {
 
         clock.set(second(10));
         pump(runtime);
-        assert!(
-            runtime.will_connects.contains_key(&again),
-            "it did not wait"
-        );
+        assert!(runtime.will_connects.contains(again), "it did not wait");
         let (accepted, answer) = served_frame(runtime, &mut client);
         assert_eq!((accepted, &answer[..2]), (0x20, &[1, 0][..]));
         let (first, message) = served_frame(runtime, &mut seen);

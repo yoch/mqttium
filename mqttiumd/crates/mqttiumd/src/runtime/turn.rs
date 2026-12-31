@@ -195,6 +195,8 @@ impl Runtime<'_> {
         self.settle_peer_deadlines(now);
         #[cfg(test)]
         self.assert_closing_abandoned();
+        #[cfg(test)]
+        self.will_connects.check_consistent(&self.session_requests);
         self.session_deadlines.next_will = self.owner.next_will();
         if !self.session_deadlines.at_rest() {
             self.session_deadlines.settle(&self.clock, &self.wake);

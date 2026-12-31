@@ -498,7 +498,7 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
             // With nothing dispatched, B's Will barrier is sent and
             // answered, and its open waits behind A's end in the owner.
             let deadline = Instant::now() + PATIENCE;
-            while runtime.will_connects.contains_key(&b) {
+            while runtime.will_connects.contains(b) {
                 assert!(
                     Instant::now() < deadline,
                     "B's open never queued behind A's end; {}",
@@ -630,7 +630,7 @@ fn the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longe
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            !runtime.will_connects.contains_key(&b),
+            !runtime.will_connects.contains(b),
             "B is held as a pending CONNECT"
         );
         assert!(
@@ -1039,7 +1039,7 @@ fn a_successor_waits_behind_an_unchanged_detach_of_its_session_and_keeps_it() {
         let (b, mut b_client) = peer(runtime);
         runtime.connect(b, connect_packet(b"second-a")).unwrap();
         let deadline = Instant::now() + PATIENCE;
-        while runtime.will_connects.contains_key(&b) {
+        while runtime.will_connects.contains(b) {
             assert!(Instant::now() < deadline, "{}", runtime.rest_report());
             runtime.writer_results().unwrap();
             runtime.drain_inputs().unwrap();

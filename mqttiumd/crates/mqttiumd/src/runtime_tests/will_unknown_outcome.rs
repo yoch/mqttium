@@ -64,7 +64,7 @@ fn a_connect_waits_for_the_answer_of_its_will() {
         let (again, mut client) = returned(runtime);
         for _ in 0..20 {
             pump(runtime);
-            assert!(runtime.will_connects.contains_key(&again), "it goes on");
+            assert!(runtime.will_connects.contains(again), "it goes on");
         }
         assert!(
             (runtime.will_barrier_due(runtime.clock_now())).is_none(),

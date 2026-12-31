@@ -125,8 +125,8 @@ fn a_reconnect_behind_a_will_deferred_for_its_fanout_is_answered_once_a_destinat
         runtime.connect(reconnect, connect).unwrap();
         until(runtime, |r| {
             r.will_connects
-                .get(&reconnect)
-                .is_some_and(|waiting| waiting.reported_pending)
+                .get(reconnect)
+                .is_some_and(|waiting| waiting.told)
         });
         assert!(
             frame_within(runtime, &mut reconnect_client, Duration::from_millis(300)).is_none(),
@@ -174,7 +174,7 @@ fn another_client_connects_while_a_will_is_deferred_for_its_fanout() {
             matches!(&answer, Some((0x20, body)) if body[..2] == [0, 0]),
             "another ClientID waited behind the deferred Will: {answer:?}"
         );
-        assert!(!runtime.will_connects.contains_key(&other));
+        assert!(!runtime.will_connects.contains(other));
     });
     ADMISSION_TARGETS.with(|targets| targets.set(None));
 }

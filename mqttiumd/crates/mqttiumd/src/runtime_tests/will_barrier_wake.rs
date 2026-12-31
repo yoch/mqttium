@@ -31,28 +31,20 @@ fn a_quiet_will_barrier_is_signalled_when_a_later_takeover_fails() {
         assert_eq!(runtime.owner.connection_of(session), Some(old));
         // The writer's last pass is over and it waits for a signal.
         std::thread::sleep(Duration::from_millis(50));
-        let pending = |connect| PendingWillConnect {
-            connect,
-            awaiting: false,
-            answered: false,
-            reported_pending: false,
-            retry_at: Some(crate::mono::now()),
-        };
         let (first, second) = (
             ConnectionGeneration::new(1_000),
             ConnectionGeneration::new(1_001),
         );
-        runtime
-            .will_connects
-            .insert(first, pending(connect_packet(b"barrier-wake-free")));
-        runtime.will_connects.insert(second, pending(legacy));
+        let free = connect_packet(b"barrier-wake-free");
+        runtime.waits_for_will_for_test(first, free, Step::Asks);
+        runtime.waits_for_will_for_test(second, legacy, Step::Asks);
         clock.fail(TimeError::ClockUnavailable);
         let error = runtime
             .pump_will_connects()
             .expect_err("the takeover's close reads the failing clock");
         assert_eq!(error.code, "session_clock_unavailable");
         assert!(
-            runtime.will_connects[&first].awaiting,
+            runtime.will_connects.get(first).unwrap().is_asked(),
             "the first barrier was enqueued"
         );
         clock.set(sample(200));

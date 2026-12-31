@@ -243,8 +243,8 @@ fn a_barrier_is_not_sent_before_an_earlier_open_and_its_takeover_end() {
                 .any(|request| request.connection == a);
             let sent = runtime
                 .will_connects
-                .get(&b)
-                .is_none_or(|pending| pending.awaiting);
+                .get(b)
+                .is_none_or(|pending| pending.is_asked());
             assert!(
                 !(opening && sent),
                 "B's barrier was sent while A's open was outstanding: {a_frames:?}; {}",
@@ -314,27 +314,7 @@ fn a_barrier_answered_while_its_incumbent_is_open_defers_its_open() {
                 maximum_packet_size: connect.max_packet_size,
             })
             .unwrap();
-        runtime.next_session_request += 1;
-        runtime.session_requests.insert(
-            runtime.next_session_request,
-            PendingSession {
-                client_id: connect.client_id.clone(),
-                connection: b,
-                operation: None,
-                close_intent: None,
-                takes_back_before: None,
-            },
-        );
-        runtime.will_connects.insert(
-            b,
-            PendingWillConnect {
-                connect,
-                awaiting: true,
-                answered: false,
-                reported_pending: false,
-                retry_at: None,
-            },
-        );
+        runtime.waits_for_will_for_test(b, connect, Step::Asked { went: false });
         runtime
             .apply_control_response(ControlResponse::WillBarrier {
                 connection: b,
@@ -344,8 +324,8 @@ fn a_barrier_answered_while_its_incumbent_is_open_defers_its_open() {
         assert!(
             runtime
                 .will_connects
-                .get(&b)
-                .is_some_and(|pending| !pending.awaiting),
+                .get(b)
+                .is_some_and(|pending| !pending.is_asked()),
             "B's open was begun while A was open; {}",
             runtime.rest_report()
         );

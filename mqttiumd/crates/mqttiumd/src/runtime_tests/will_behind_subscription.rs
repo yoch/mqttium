@@ -67,8 +67,8 @@ fn returned_sensor(runtime: &mut Runtime<'_>) -> TcpStream {
     runtime.connect(again, connect).unwrap();
     until(runtime, |r| {
         r.will_connects
-            .get(&again)
-            .is_some_and(|waiting| waiting.reported_pending)
+            .get(again)
+            .is_some_and(|waiting| waiting.told)
     });
     client
 }
@@ -652,8 +652,8 @@ fn a_will_put_off_holds_no_session_command_among_subscriptions_without_pause() {
             runtime.connect(again, connect).unwrap();
             until(runtime, |r| {
                 r.will_connects
-                    .get(&again)
-                    .is_some_and(|waiting| waiting.reported_pending)
+                    .get(again)
+                    .is_some_and(|waiting| waiting.told)
             });
             (peer(runtime), waiting, destinations)
         },

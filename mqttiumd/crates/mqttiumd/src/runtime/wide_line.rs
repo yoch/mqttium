@@ -243,13 +243,11 @@ impl Runtime<'_> {
     /// the Will of its client, included. One that waits for the end of the
     /// former connection of its client, or for that Will to go, does not.
     fn a_connect_can_go(&self) -> bool {
-        let mut reading = self.will_connects.iter();
         self.lifecycle.an_open_can_go()
-            || reading.any(|(connection, waiting)| {
+            || self.will_connects.answers_due()
+            || (self.will_connects.asking()).any(|(connection, waiting)| {
                 let client = waiting.connect.client_id.as_slice();
-                waiting.awaiting
-                    || (!waiting.reported_pending
-                        && self.takeover_blocked_by(client, *connection).is_none())
+                !waiting.told && self.takeover_blocked_by(client, connection).is_none()
             })
     }
 

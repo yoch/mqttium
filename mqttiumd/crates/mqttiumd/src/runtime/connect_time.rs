@@ -248,7 +248,7 @@ impl Runtime<'_> {
         if !self.attempt_withdrawable(generation) {
             return Waited::Nowhere;
         }
-        let waited = if self.will_connects.remove(&generation).is_some() {
+        let waited = if self.will_connects.remove(generation).is_some() {
             Waited::WillLookup
         } else if self.lifecycle.forget_open_of(generation) {
             Waited::OpenQueued

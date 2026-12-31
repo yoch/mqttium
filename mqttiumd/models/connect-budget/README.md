@@ -110,7 +110,8 @@ among the selected victims only, the victims then handled in order);
 (released only; a takeover closed directly) and its second release check;
 `WillAnswer` is the Will barrier branch of `apply_control_response`
 (ignored once the waiter is gone; wait again, rehold or open); `Pump` is
-`pump_will_connects`; `Abandon` is `abandon_pending_connect`.
+`pump_will_connects`, for a CONNECT whose turn it is to ask the store about
+its Will (the events `retry`); `Abandon` is `abandon_pending_connect`.
 
 ## Scope of `MConnectHeap`
 

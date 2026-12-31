@@ -350,10 +350,6 @@ impl Runtime<'_> {
             let id = crate::mutant::assigned_client_id(connect.version, &prefix, id);
             let taken = self.owner.holds_client(id.as_bytes())
                 || self.session_requests.earliest_of(id.as_bytes()).is_some()
-                || self
-                    .will_connects
-                    .values()
-                    .any(|pending| pending.connect.client_id.as_slice() == id.as_bytes())
                 || self.reload_holds_client(id.as_bytes());
             #[cfg(feature = "mutants")]
             let taken = taken && !crate::mutant::held_client_id_assigned();

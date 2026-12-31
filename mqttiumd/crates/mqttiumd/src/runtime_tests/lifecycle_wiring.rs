@@ -22,12 +22,12 @@ fn quiet_connect(client: &[u8]) -> codec::Connect {
 fn read_will_checks(runtime: &mut Runtime<'_>) {
     settings_applied(runtime);
     let deadline = Instant::now() + PATIENCE;
-    while runtime.will_connects.values().any(|w| w.awaiting) && Instant::now() < deadline {
+    while runtime.will_connects.values().any(|w| w.is_asked()) && Instant::now() < deadline {
         runtime.writer_results().unwrap();
         thread::sleep(Duration::from_millis(1));
     }
     assert!(
-        runtime.will_connects.values().all(|w| !w.awaiting),
+        runtime.will_connects.values().all(|w| !w.is_asked()),
         "a Will check did not come"
     );
 }
@@ -393,7 +393,7 @@ fn an_open_blocked_again_leaves_the_set_before_its_incumbent_is_closed() {
         assert!(runtime.lifecycle.planned_len() == 0);
         runtime.lifecycle.check_consistent();
         assert!(
-            runtime.will_connects.contains_key(&successor)
+            runtime.will_connects.contains(successor)
                 || runtime
                     .owner
                     .lifecycle_op_for_connection(successor)

@@ -111,8 +111,7 @@ fn the_oracle_catches_each_defect_of_the_will_discovery() {
     });
 }
 
-/// A barrier blocked until 100 ms from now; then one sent long ago, which
-/// is no longer owed.
+/// A barrier that has to go; then one sent, which is no longer owed.
 #[test]
 fn the_oracle_catches_each_defect_of_the_will_barriers() {
     with_runtime(128, |runtime, _| {
@@ -121,23 +120,13 @@ fn the_oracle_catches_each_defect_of_the_will_barriers() {
         let clock = crate::mono::Frozen::at(Instant::now());
         rest(runtime, &clock);
         let now = clock.now();
-        let pending = |awaiting, retry_at| PendingWillConnect {
-            connect: connect_packet(b"oracle-barrier"),
-            awaiting,
-            answered: false,
-            reported_pending: true,
-            retry_at: Some(retry_at),
-        };
         let generation = ConnectionGeneration::new(1_000_000);
-        runtime
-            .will_connects
-            .insert(generation, pending(false, now + Duration::from_millis(100)));
+        let connect = connect_packet(b"oracle-barrier");
+        runtime.waits_for_will_for_test(generation, connect, Step::Asks);
         missing(runtime, now, DeadlineSource::WillBarrier);
-        runtime
-            .will_connects
-            .insert(generation, pending(true, now - Duration::from_secs(1)));
+        (runtime.will_connects).moves(generation, Step::Asked { went: false });
         unguarded(runtime, now, DeadlineSource::WillBarrier);
-        runtime.will_connects.clear();
+        runtime.forget_will_waiters_for_test();
     });
 }
 
@@ -174,7 +163,7 @@ fn the_oracle_catches_each_defect_of_the_message_expiry_sweep() {
     });
 }
 
-/// A barrier retry owed in 80 ms is left out of the wait while throttled
+/// A message-expiry sweep owed later is left out of the wait while throttled
 /// receipt maintenance is owed in 20 ms: the wait, which ends at the
 /// earlier instant, satisfies every bound on the aggregate. The oracle
 /// compares each obligation with its own instant and catches it.
@@ -182,31 +171,25 @@ fn the_oracle_catches_each_defect_of_the_message_expiry_sweep() {
 fn the_oracle_catches_an_omission_hidden_behind_an_earlier_obligation() {
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
-        let _skips = SkipsEmptySweeps::on();
+        let skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         rest(runtime, &clock);
         let now = clock.now();
         THROTTLES_MAINTENANCE_IN_TESTS.with(|t| t.set(true));
         runtime.maintenance_needed = true;
         runtime.last_maintenance_flush = now;
-        let generation = ConnectionGeneration::new(1_000_000);
-        runtime.will_connects.insert(
-            generation,
-            PendingWillConnect {
-                connect: connect_packet(b"oracle-hidden-barrier"),
-                awaiting: false,
-                answered: false,
-                reported_pending: true,
-                retry_at: Some(now + Duration::from_millis(80)),
-            },
+        drop(skips);
+        assert!(
+            (runtime.deadline_of(DeadlineSource::MessageExpiry, now))
+                .is_some_and(|at| at > now + IDLE_TICK),
+            "the sweep is not owed after the maintenance"
         );
         assert_eq!(
             wait_after(runtime, now),
             Some(Some(now + IDLE_TICK)),
             "the wait does not end at the maintenance"
         );
-        missing(runtime, now, DeadlineSource::WillBarrier);
-        runtime.will_connects.clear();
+        missing(runtime, now, DeadlineSource::MessageExpiry);
         runtime.maintenance_needed = false;
         THROTTLES_MAINTENANCE_IN_TESTS.with(|t| t.set(false));
     });

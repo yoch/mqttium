@@ -1,17 +1,14 @@
-//! A Will CONNECT's existence barrier waits for its retry at the instant
-//! of the retry, for the close of the connection it takes over, or for a
-//! place in the writer's control lane: never for the tick, and never
-//! again and again for an instant already past.
+//! A Will CONNECT's existence barrier waits for the close of the connection it
+//! takes over, or for a place in the writer's control lane: never for the
+//! tick, and never pass after pass.
 use super::scalar_waits::*;
 use super::*;
 
-/// A connection with a Will whose barrier waits for its retry at
-/// `retry_at`, taking over `previous` (the incumbent of its session,
-/// whose Client Identifier it then has).
+/// A connection with a Will whose barrier has to go, taking over `previous`
+/// (the incumbent of its session, whose Client Identifier it then has).
 pub(super) fn pending_barrier(
     runtime: &mut Runtime<'_>,
     client: &[u8],
-    retry_at: Instant,
     previous: Option<ConnectionGeneration>,
 ) -> (ConnectionGeneration, TcpStream) {
     let client = if previous.is_some() {
@@ -32,22 +29,13 @@ pub(super) fn pending_barrier(
         ..connect_packet(client)
     };
     runtime.peers.get_mut(&generation).unwrap().pending = true;
-    runtime.will_connects.insert(
-        generation,
-        PendingWillConnect {
-            connect,
-            awaiting: false,
-            answered: false,
-            reported_pending: true,
-            retry_at: Some(retry_at),
-        },
-    );
+    runtime.waits_for_will_for_test(generation, connect, Step::Asks);
     (generation, socket)
 }
 
 /// An established connection with no Keep Alive: an incumbent no
 /// deadline closes.
-fn established(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+pub(super) fn established(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut socket) = peer(runtime);
     let connect = codec::Connect {
         keep_alive: 0,
@@ -63,53 +51,37 @@ fn established(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
 fn sent(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime
         .will_connects
-        .get(&generation)
-        .is_none_or(|pending| pending.awaiting)
+        .get(generation)
+        .is_none_or(|pending| pending.is_asked())
 }
 
-/// A barrier blocked until 100 ms from now ends the wait at its retry,
-/// not at the tick; it is sent at that instant, not a nanosecond before.
+/// A barrier that nothing blocks makes the wait zero: the next pass sends it.
 #[test]
-fn a_blocked_will_barrier_ends_the_wait_at_its_retry() {
+fn a_will_barrier_that_nothing_blocks_goes_on_the_next_pass() {
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         rest(runtime, &clock);
-        let retry_at = clock.now() + Duration::from_millis(100);
-        let (generation, _socket) = pending_barrier(runtime, b"barrier-retry", retry_at, None);
+        let (generation, _socket) = pending_barrier(runtime, b"barrier-free", None);
         let now = clock.now();
-        assert!(
-            !ticked(runtime, now, "will_barrier"),
-            "the barrier's retry still needs the tick: {:?}",
-            runtime.tick_obligations(now)
-        );
-        let until = wait_after(runtime, now);
-        assert!(
-            matches!(until, Some(Some(until)) if until > now && until <= retry_at),
-            "the wait ends at {until:?}, not at the barrier's retry"
-        );
-        clock.advance(retry_at - Duration::from_nanos(1) - clock.now());
-        runtime.turn_at(clock.now()).unwrap();
-        assert!(!sent(runtime, generation), "sent before its retry");
-        clock.advance(Duration::from_nanos(1));
-        runtime.turn_at(clock.now()).unwrap();
-        assert!(sent(runtime, generation), "not sent at its retry");
-        runtime.will_connects.clear();
+        assert_eq!(wait_after(runtime, now), Some(Some(now)));
+        runtime.turn_at(now).unwrap();
+        assert!(sent(runtime, generation), "not sent on the next pass");
+        runtime.forget_will_waiters_for_test();
     });
 }
 
-/// The retry of a barrier passes while the connection it takes over is
-/// open: no wait ends at that past instant again and again; the close of
-/// that connection lets the barrier go on the next pass.
+/// While the connection that it takes over is open, a barrier makes no wait
+/// zero; the close of that connection lets it go on the next pass.
 #[test]
-fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
+fn a_will_barrier_goes_when_its_incumbent_closes() {
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         let (incumbent, _incumbent_socket) = established(runtime);
-        // The retry closes the incumbent with a DISCONNECT, and its close
+        // The pass closes the incumbent with a DISCONNECT, and its close
         // ends once the transport has written it: a reactor thread awake
         // during the pass (one serving other connections) could write it
         // and let the close end in that same pass, after which the barrier
@@ -118,10 +90,7 @@ fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
         // in, until the test closes it.
         runtime.peers[&incumbent].io.hold_output(true);
         rest(runtime, &clock);
-        let retry_at = clock.now() + Duration::from_millis(100);
-        let (generation, _socket) =
-            pending_barrier(runtime, b"barrier-late", retry_at, Some(incumbent));
-        clock.advance(Duration::from_millis(150));
+        let (generation, _socket) = pending_barrier(runtime, b"barrier-late", Some(incumbent));
         runtime.turn_at(clock.now()).unwrap();
         assert!(!sent(runtime, generation), "sent over an open incumbent");
         assert!(
@@ -129,7 +98,7 @@ fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
                 .peers
                 .get(&incumbent)
                 .is_some_and(|peer| peer.closing().is_some() && peer.retire_code().is_none()),
-            "the retry left the incumbent open and closing"
+            "the pass left the incumbent open and closing"
         );
         let now = clock.now();
         let until = wait_after(runtime, now);
@@ -157,45 +126,7 @@ fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        runtime.will_connects.clear();
-    });
-}
-
-/// The incumbent closes before the retry: the wait ends at the retry,
-/// and the barrier goes then.
-#[test]
-fn a_will_barrier_whose_incumbent_closed_goes_at_its_retry() {
-    with_runtime(128, |runtime, _| {
-        let _uncapped = Uncapped::on();
-        let _skips = SkipsEmptySweeps::on();
-        let clock = crate::mono::Frozen::at(Instant::now());
-        let (incumbent, _incumbent_socket) = established(runtime);
-        rest(runtime, &clock);
-        let retry_at = clock.now() + Duration::from_millis(100);
-        let (generation, _socket) =
-            pending_barrier(runtime, b"barrier-early", retry_at, Some(incumbent));
-        runtime.close(incumbent, "test_close").unwrap();
-        let mut end;
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let before = runtime.progress;
-            runtime.turn_at(clock.now()).unwrap();
-            end = runtime.after_pass(runtime.progress == before, true, clock.now());
-            if end.wait_until().is_some() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the coordinator never waits");
-        }
-        assert!(!sent(runtime, generation), "sent before its retry");
-        assert!(
-            matches!(end.wait_until(), Some(Some(until)) if until > clock.now() && until <= retry_at),
-            "the wait ends at {:?}, not at the barrier's retry",
-            end.wait_until()
-        );
-        clock.advance(retry_at - clock.now());
-        runtime.turn_at(clock.now()).unwrap();
-        assert!(sent(runtime, generation), "not sent at its retry");
-        runtime.will_connects.clear();
+        runtime.forget_will_waiters_for_test();
     });
 }
 
@@ -211,7 +142,7 @@ fn a_due_will_barrier_refused_by_a_full_lane_waits_for_its_place() {
         let clock = crate::mono::Frozen::at(Instant::now());
         rest(runtime, &clock);
         let lane = HeldControlLane::full(runtime);
-        let (generation, _socket) = pending_barrier(runtime, b"barrier-full", clock.now(), None);
+        let (generation, _socket) = pending_barrier(runtime, b"barrier-full", None);
         let _ = runtime.wake.take();
         let _ = signals(runtime);
         runtime.turn_at(clock.now()).unwrap();
@@ -239,6 +170,6 @@ fn a_due_will_barrier_refused_by_a_full_lane_waits_for_its_place() {
             matches!(lane.rx.try_recv(), Ok(ControlRequest::WillBarrier { connection, .. }) if connection == generation)
         );
         lane.release(runtime);
-        runtime.will_connects.clear();
+        runtime.forget_will_waiters_for_test();
     });
 }

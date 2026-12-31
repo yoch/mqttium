@@ -1017,7 +1017,7 @@ impl Runtime<'_> {
             return Some(connect);
         }
         self.session_requests.remove_of(generation);
-        self.will_connects.remove(&generation);
+        self.will_connects.remove(generation);
         if let Some(peer) = self.peers.get_mut(&generation) {
             peer.pending = false;
         }

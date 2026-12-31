@@ -12,8 +12,8 @@ use super::*;
 fn barrier_sent(runtime: &Runtime<'_>, connection: ConnectionGeneration) -> bool {
     runtime
         .will_connects
-        .get(&connection)
-        .is_none_or(|pending| pending.awaiting)
+        .get(connection)
+        .is_none_or(|pending| pending.is_asked())
 }
 
 /// Whether `connection`'s session request is outstanding.
@@ -155,8 +155,8 @@ fn a_successor_behind_an_open_that_commits_opens_from_the_wait() {
                     .is_some_and(|peer| peer.closing().is_none())
                 && runtime
                     .will_connects
-                    .get(&b)
-                    .is_some_and(|pending| !pending.awaiting);
+                    .get(b)
+                    .is_some_and(|pending| !pending.is_asked());
             if behind_a {
                 let due =
                     runtime.deadline_of(super::super::wait_bound::DeadlineSource::WillBarrier, now);
@@ -205,69 +205,60 @@ fn a_successor_behind_an_open_that_commits_opens_from_the_wait() {
     });
 }
 
-/// The work of the Will barriers per pass is linear in the pending
-/// CONNECTs, not in their product with the outstanding requests: 64
-/// pending CONNECTs of distinct Client Identifiers, each with its request,
-/// and the writer's control lane held full. The barrier's next deadline
-/// (`will_barrier_due`) visits one request per pending CONNECT; the pump,
-/// which can send at most `LIFECYCLE_IN_FLIGHT` barriers, tests at most
-/// that many for a blocked takeover.
+/// A crowd whose sessions left a Will comes back at once, and the writer's lane
+/// is full. The pump asks no more than the store takes at a time; those the
+/// store is asked about are not looked at again, by the pump nor by the wait;
+/// and nothing makes the wait zero. An incumbent behind them all is closed for
+/// the CONNECT that takes it over, which has its extension from then.
 #[test]
-fn the_will_barriers_cost_one_lookup_per_pending_connect() {
+fn a_crowd_that_waits_for_its_wills_costs_what_it_asks() {
+    use super::scalar_will_barrier::{established, pending_barrier};
+    use crate::runtime::will_connects::WALKED;
     with_runtime(128, |runtime, _| {
-        const PENDING: usize = 64;
+        const CROWD: usize = 5 * LIFECYCLE_IN_FLIGHT;
+        const ASKS: usize = 3;
+        let (old, _incumbent) = established(runtime);
         let lane = super::scalar_waits::HeldControlLane::full(runtime);
         let now = Instant::now();
-        for index in 0..PENDING {
-            let connection = ConnectionGeneration::new(10_000 + index as u64);
-            let client = std::format!("storm-{index}");
-            let connect = connect_packet(client.as_bytes());
-            runtime.next_session_request += 1;
-            runtime.session_requests.insert(
-                runtime.next_session_request,
-                PendingSession {
-                    client_id: connect.client_id.clone(),
-                    connection,
-                    operation: None,
-                    close_intent: None,
-                    takes_back_before: None,
-                },
-            );
-            runtime.will_connects.insert(
-                connection,
-                PendingWillConnect {
-                    connect,
-                    awaiting: false,
-                    answered: false,
-                    reported_pending: false,
-                    retry_at: Some(now + Duration::from_secs(1)),
-                },
-            );
+        let crowd = |index: usize| ConnectionGeneration::new(10_000 + index as u64);
+        for index in 0..CROWD {
+            let connect = connect_packet(std::format!("storm-{index}").as_bytes());
+            runtime.waits_for_will_for_test(crowd(index), connect, Step::Asks);
         }
-        let before = runtime.session_requests.visits.get();
-        assert!(
-            runtime
-                .deadline_of(super::super::wait_bound::DeadlineSource::WillBarrier, now)
-                .is_some()
-        );
-        let due = runtime.session_requests.visits.get() - before;
-        assert_eq!(due, PENDING as u64, "the barrier's deadline");
-        for pending in runtime.will_connects.values_mut() {
-            pending.retry_at = Some(now);
-        }
+        let due = |runtime: &Runtime<'_>| {
+            runtime.deadline_of(super::super::wait_bound::DeadlineSource::WillBarrier, now)
+        };
+        assert!(due(runtime).is_some());
         let before = runtime.session_requests.visits.get();
         runtime.pump_will_connects().unwrap();
-        let pumped = runtime.session_requests.visits.get() - before;
-        assert!(
-            pumped <= LIFECYCLE_IN_FLIGHT as u64,
-            "the pump tested {pumped} takeovers for {LIFECYCLE_IN_FLIGHT} places"
-        );
         assert!(runtime.will_barrier_blocked, "the lane was not full");
-        lane.release(runtime);
-        runtime.will_connects.clear();
-        for index in 0..PENDING {
-            let connection = ConnectionGeneration::new(10_000 + index as u64);
-            runtime.session_requests.remove_of(connection);
+        let looked = runtime.session_requests.visits.get() - before;
+        assert!(looked <= LIFECYCLE_IN_FLIGHT as u64, "{looked} look-ups");
+        assert_eq!(due(runtime), None, "the lane refused");
+
+        for index in ASKS..CROWD {
+            (runtime.will_connects).moves(crowd(index), Step::Asked { went: false });
         }
+        WALKED.set(0);
+        runtime.pump_will_connects().unwrap();
+        assert_eq!(WALKED.replace(0), ASKS, "the pump");
+        assert_eq!(due(runtime), None);
+        assert_eq!(WALKED.replace(0), ASKS, "the wait");
+        for index in ASKS..CROWD {
+            (runtime.will_connects).moves(crowd(index), Step::Asks);
+        }
+
+        // The CONNECTs that ask are looked at in the order of their connections.
+        runtime.generation = crowd(CROWD);
+        let (successor, _socket) = pending_barrier(runtime, b"", Some(old));
+        assert!(successor > crowd(CROWD), "not behind the crowd");
+        assert_eq!(due(runtime), Some(now), "an incumbent to close");
+        runtime.pump_will_connects().unwrap();
+        assert!(runtime.will_barrier_blocked, "the lane was not full");
+        assert!(runtime.takeover_begun(successor), "behind the crowd");
+        assert_eq!(due(runtime), None);
+
+        lane.release(runtime);
+        runtime.forget_will_waiters_for_test();
     });
 }

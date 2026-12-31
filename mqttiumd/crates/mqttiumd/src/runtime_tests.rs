@@ -528,7 +528,7 @@ fn run_runtime_at(
         stopping: false,
         sessions: Sessions::new(boot.sessions, 0),
         session_requests: SessionRequests::new(),
-        will_connects: BTreeMap::new(),
+        will_connects: WillConnects::default(),
         closing_generations: BTreeMap::new(),
         incumbents: SegmentedMap::default(),
         will_reads: None,
@@ -912,7 +912,7 @@ fn pump(runtime: &mut Runtime<'_>) {
 /// Whether the CONNECT of `generation` knows that its client's Will is still
 /// stored, and waits for it.
 fn awaits_its_will(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
-    (runtime.will_connects.get(&generation)).is_some_and(|waiting| waiting.reported_pending)
+    (runtime.will_connects.get(generation)).is_some_and(|waiting| waiting.told)
 }
 
 #[track_caller]
@@ -10347,11 +10347,8 @@ fn a_closing_incumbent_is_taken_over_once_by_every_later_path() {
             Some("session_taken_over"),
             "the CONNECT's step decides the incumbent's close"
         );
-        let now = runtime.clock_now();
         assert!(
-            runtime
-                .will_connect_due(successor, &runtime.will_connects[&successor], now)
-                .is_none(),
+            !runtime.will_connects_owed(),
             "a pending CONNECT is not due while its incumbent is closing"
         );
         for _ in 0..3 {
@@ -11560,7 +11557,7 @@ fn direct_runtime<'a>(
         stopping: false,
         sessions: Sessions::new(boot.sessions, 0),
         session_requests: SessionRequests::new(),
-        will_connects: BTreeMap::new(),
+        will_connects: WillConnects::default(),
         closing_generations: BTreeMap::new(),
         incumbents: SegmentedMap::default(),
         will_reads: None,

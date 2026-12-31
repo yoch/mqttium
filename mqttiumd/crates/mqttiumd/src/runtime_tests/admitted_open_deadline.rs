@@ -223,14 +223,14 @@ fn one_case(
         let answer_held = |r: &Runtime<'_>| r.test_controls.held_barrier.is_some();
         match state {
             State::LookupQueued => served_until(runtime, &clock, &label, |r| {
-                r.will_connects.contains_key(&generation)
+                r.will_connects.contains(generation)
                     && lane.as_ref().is_some_and(|(_, l)| l.ready_to_receive())
             }),
             State::TakeoverStarted => {
                 let (old, _) = incumbent.as_ref().expect("an incumbent");
                 let old = *old;
                 served_until(runtime, &clock, &label, |r| {
-                    !r.peers.contains_key(&old) && r.will_connects.contains_key(&generation)
+                    !r.peers.contains_key(&old) && r.will_connects.contains(generation)
                 });
             }
             State::LookupAnswerHeld => served_until(runtime, &clock, &label, answer_held),
@@ -243,7 +243,7 @@ fn one_case(
                 let answer = runtime.test_controls.held_barrier.take().expect("held");
                 runtime.apply_control_response(answer).unwrap();
                 served_until(runtime, &clock, &label, |r| {
-                    !r.will_connects.contains_key(&generation)
+                    !r.will_connects.contains(generation)
                         && match state {
                             State::OpenQueued => open_queued(r, generation),
                             State::OpenTaken => {
@@ -349,8 +349,7 @@ fn one_case(
         // A busy answer leaves no copy of the attempt to go on.
         if owed.is_some() {
             assert!(
-                !runtime.will_connects.contains_key(&generation)
-                    && !open_queued(runtime, generation),
+                !runtime.will_connects.contains(generation) && !open_queued(runtime, generation),
                 "{label}: a copy of the attempt was left"
             );
         }
@@ -557,8 +556,7 @@ fn a_withdrawn_attempt_changes_nothing(state: State) {
                 "{label}: not answered at its deadline"
             );
             assert!(
-                !runtime.will_connects.contains_key(&generation)
-                    && !open_queued(runtime, generation),
+                !runtime.will_connects.contains(generation) && !open_queued(runtime, generation),
                 "{label}: a copy of the attempt was left"
             );
             runtime.test_controls.hold_lifecycle_plan = false;
@@ -689,7 +687,7 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
                     "{label}: the reload did not end: {:?}, waits for its lookup {:?}, \
                      its requests {}, closing {}",
                     runtime.reload_pages(),
-                    runtime.will_connects.get(&successor).map(|p| p.awaiting),
+                    runtime.will_connects.get(successor).map(|p| p.is_asked()),
                     runtime
                         .session_requests
                         .values()
@@ -698,23 +696,15 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
                     ended(runtime, successor)
                 );
                 runtime.turn_at(clock.now()).unwrap();
-                let lookup_retry = runtime
-                    .will_connects
-                    .get(&successor)
-                    .filter(|p| !p.awaiting)
-                    .and_then(|p| p.retry_at)
-                    .filter(|&at| at > clock.now());
                 if runtime.reload_pages().is_some_and(|(.., retry)| retry) {
                     // The page's pause (`reload::PAGE_RETRY`).
                     clock.advance(Duration::from_millis(50));
-                } else if let Some(at) = lookup_retry {
-                    clock.advance(at - clock.now());
                 } else {
                     thread::sleep(Duration::from_millis(1));
                 }
             }
             assert!(
-                runtime.will_connects.contains_key(&successor),
+                runtime.will_connects.contains(successor),
                 "{label}: not admitted again"
             );
         }
@@ -800,7 +790,7 @@ fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
             runtime.turn_at(clock.now()).unwrap();
         }
         assert!(
-            runtime.will_connects.contains_key(&second) && !runtime.peers[&second].connected,
+            runtime.will_connects.contains(second) && !runtime.peers[&second].connected,
             "{label}: the second CONNECT did not wait behind the first"
         );
         assert!(
@@ -833,7 +823,7 @@ fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
         // second's.
         runtime.pump_will_connects().unwrap();
         assert!(
-            runtime.will_connects[&second].awaiting,
+            runtime.will_connects.get(second).unwrap().is_asked(),
             "{label}: the second's lookup waits for the first's retirement"
         );
         served_until(runtime, &clock, label, |r| {
@@ -1890,7 +1880,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
                     .peers
                     .get(&generation)
                     .is_none_or(|p| p.retire_code().is_some())
-                    && !runtime.will_connects.contains_key(&generation)
+                    && !runtime.will_connects.contains(generation)
                     && !open_queued(runtime, generation),
                 "{label}: the retiring connection after the turn: {:?}",
                 runtime
@@ -1922,7 +1912,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
             Owed::Busy(_) | Owed::Silent(_) => {
                 assert!(ended(runtime, generation), "{label}: not ended: {state}");
                 assert!(
-                    !runtime.will_connects.contains_key(&generation)
+                    !runtime.will_connects.contains(generation)
                         && !open_queued(runtime, generation)
                         && !runtime.auth.is_waiting(generation)
                         && !runtime.reload_holds(generation),
@@ -2238,7 +2228,7 @@ fn a_takeover_is_tried_during_a_password_check(row: Row, why: &str) {
             );
             assert!(
                 runtime.auth.is_waiting(generation)
-                    && !runtime.will_connects.contains_key(&generation)
+                    && !runtime.will_connects.contains(generation)
                     && runtime.session_requests.of(generation).is_none()
                     && !ended(runtime, generation),
                 "{label}: the CONNECT went on without its check"
@@ -2859,7 +2849,7 @@ fn a_takeover_waiting_for_its_will_barrier_ignores_the_late_answer() {
         runtime.apply_control_response(answer).unwrap();
         runtime.pump_will_connects().unwrap();
         assert!(
-            !runtime.will_connects.contains_key(&successor)
+            !runtime.will_connects.contains(successor)
                 && !runtime
                     .lifecycle
                     .all()
@@ -3430,7 +3420,7 @@ fn abandon_leaves_the_will_waiters(retry: bool) {
         let (at_hold, release) = runtime.peers[&successor].io.wire_pause().hold_finish();
         let pause = tls_input_ended(runtime, &clock, label, successor, &mut client);
         assert!(
-            !runtime.will_connects.contains_key(&successor),
+            !runtime.will_connects.contains(successor),
             "{label}: the retiring connection still waits for its Will"
         );
         if retry {

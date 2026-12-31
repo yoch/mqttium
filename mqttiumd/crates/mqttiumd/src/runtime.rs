@@ -201,7 +201,7 @@ struct Runtime<'a> {
     stopping: bool,
     sessions: Sessions,
     session_requests: SessionRequests,
-    will_connects: BTreeMap<ConnectionGeneration, PendingWillConnect>,
+    will_connects: WillConnects,
     /// The generations sealed and not yet retired (`ClosingGeneration`):
     /// empty while no connection is closing.
     closing_generations: BTreeMap<ConnectionGeneration, ClosingGeneration>,
@@ -618,7 +618,7 @@ pub(crate) use turn::{PassEnd, Runnable};
 use turns::{ReadLine, Turns};
 use verdict::Refusal;
 use waiting_frames::{FrameLink, waiting_frames};
-use will_connects::PendingWillConnect;
+use will_connects::{Step, WillConnects};
 use written::PendingFrame;
 
 #[cfg(all(test, not(loom)))]

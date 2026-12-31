@@ -554,8 +554,8 @@ fn takeover_with_a_held_flush(
         runtime.peers[&incumbent].closing().is_some()
             && runtime
                 .will_connects
-                .get(&successor)
-                .is_some_and(|pending| !pending.awaiting),
+                .get(successor)
+                .is_some_and(|pending| !pending.is_asked()),
         "the open does not wait for the incumbent"
     );
     (
@@ -580,8 +580,8 @@ fn open_went_on(
         && runtime.peers.contains_key(&successor)
         && runtime
             .will_connects
-            .get(&successor)
-            .is_none_or(|pending| pending.awaiting)
+            .get(successor)
+            .is_none_or(|pending| pending.is_asked())
 }
 
 /// The cause the journal gives for the close of `generation`, if it was

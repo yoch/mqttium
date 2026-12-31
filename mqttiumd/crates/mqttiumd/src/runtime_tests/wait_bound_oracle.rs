@@ -313,9 +313,8 @@ fn a_will_barrier_owed_while_the_empty_part_is_kept_is_caught() {
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         let mut socket = None;
-        caught(runtime, &clock, Planted::OwedKept, |r, now| {
-            let (_, client) =
-                pending_barrier(r, b"oracle-barrier", now + Duration::from_millis(5), None);
+        caught(runtime, &clock, Planted::OwedKept, |r, _| {
+            let (_, client) = pending_barrier(r, b"oracle-barrier", None);
             socket = Some(client);
         });
         drop(socket);
@@ -431,9 +430,8 @@ fn a_will_barrier_read_stale_is_caught() {
             runtime,
             &clock,
             Planted::Stale(DeadlineSource::WillBarrier),
-            |r, now| {
-                let (_, client) =
-                    pending_barrier(r, b"stale-barrier", now + Duration::from_millis(5), None);
+            |r, _| {
+                let (_, client) = pending_barrier(r, b"stale-barrier", None);
                 socket = Some(client);
             },
         );

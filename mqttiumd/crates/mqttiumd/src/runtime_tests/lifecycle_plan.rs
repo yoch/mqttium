@@ -583,7 +583,7 @@ fn lifecycle_settled(r: &Runtime<'_>) -> bool {
 fn will_checks_read(runtime: &mut Runtime<'_>) {
     settings_applied(runtime);
     let deadline = Instant::now() + PATIENCE;
-    while runtime.will_connects.values().any(|w| w.awaiting) {
+    while runtime.will_connects.values().any(|w| w.is_asked()) {
         runtime.writer_results().unwrap();
         assert!(Instant::now() < deadline, "a Will check did not come");
         thread::sleep(Duration::from_millis(1));

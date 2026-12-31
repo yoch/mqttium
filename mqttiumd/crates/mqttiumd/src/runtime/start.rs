@@ -971,7 +971,7 @@ pub(super) fn runtime_on_boot<'a>(
         stopping: false,
         sessions: Sessions::new(boot.sessions, sessions),
         session_requests: SessionRequests::new(),
-        will_connects: BTreeMap::new(),
+        will_connects: WillConnects::default(),
         closing_generations: BTreeMap::new(),
         incumbents: SegmentedMap::with_limit(sessions),
         will_reads: None,

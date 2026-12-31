@@ -101,7 +101,7 @@ fn detached_subject(runtime: &mut Runtime<'_>) {
 fn read_will_checks(runtime: &mut Runtime<'_>) {
     settings_applied(runtime);
     let deadline = Instant::now() + PATIENCE;
-    while runtime.will_connects.values().any(|w| w.awaiting) && Instant::now() < deadline {
+    while runtime.will_connects.values().any(|w| w.is_asked()) && Instant::now() < deadline {
         runtime.writer_results().unwrap();
         thread::sleep(Duration::from_millis(1));
     }
@@ -117,7 +117,7 @@ pub(super) fn group(runtime: &mut Runtime<'_>) -> bool {
         runtime.dispatch().unwrap();
         runtime.writer_results().unwrap();
         if runtime.lifecycle_inflight.is_empty()
-            && runtime.will_connects.values().all(|w| !w.awaiting)
+            && runtime.will_connects.values().all(|w| !w.is_asked())
         {
             if runtime.owner.outbox_is_empty() {
                 break;
@@ -290,9 +290,7 @@ fn resume_while_a_will_is_pending(k: usize) -> Waited {
         let (again, _again_socket) = patient_peer(runtime);
         runtime.connect(again, holder_connect).unwrap();
         read_will_checks(runtime);
-        if let Some(waiting) = runtime.will_connects.get_mut(&again) {
-            waiting.retry_at = None;
-        }
+        runtime.will_connects.moves(again, Step::Behind);
         queue_expiries(runtime, &clock, k);
         runtime.discover_work();
         let (subject, _client) = connect_into_the_wave(
@@ -303,9 +301,7 @@ fn resume_while_a_will_is_pending(k: usize) -> Waited {
         found = Some(waited(runtime, open_live(subject), is_expiry, |r| {
             r.discover_work();
         }));
-        if let Some(waiting) = runtime.will_connects.get_mut(&again) {
-            waiting.retry_at = Some(crate::mono::now());
-        }
+        runtime.will_connects.moves(again, Step::Asks);
         settle(runtime);
     });
     found.unwrap()

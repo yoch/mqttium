@@ -85,7 +85,7 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
     ) -> Result<(), Failure> {
-        self.will_connects.remove(&generation);
+        self.will_connects.remove(generation);
         let max_packet = self
             .peers
             .get(&generation)

@@ -1094,7 +1094,7 @@ impl Runtime<'_> {
             cold.authenticating = false;
         }
         self.reload_forget(generation);
-        self.will_connects.remove(&generation);
+        self.will_connects.remove(generation);
         if self.lifecycle.forget_open_of(generation) {
             self.lifecycle.clear_latch();
         }
@@ -1119,7 +1119,7 @@ impl Runtime<'_> {
     fn assert_abandoned(&self, generation: ConnectionGeneration) {
         debug_assert!(
             !self.auth.is_waiting(generation)
-                && !self.will_connects.contains_key(&generation)
+                && !self.will_connects.contains(generation)
                 && !self.reload_holds(generation)
                 && self
                     .session_requests

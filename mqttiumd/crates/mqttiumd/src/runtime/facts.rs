@@ -616,11 +616,12 @@ impl Runtime<'_> {
         }
         // If the core had no place for the connection, it is closed instead.
         if let Some(connection) = facts.settings
-            && (self.will_connects.get(&connection)).is_some_and(|waiting| waiting.answered)
+            && (self.will_connects.get(connection))
+                .is_some_and(|waiting| waiting.step() == Step::Settings)
             && self.owner.knows_connection(connection)
-            && let Some(waiting) = self.will_connects.remove(&connection)
+            && let Some(connect) = self.will_connects.remove(connection)
         {
-            self.begin_session_open(connection, waiting.connect)?;
+            self.begin_session_open(connection, connect)?;
         }
         if facts.wakes_business && self.owner.collection_ready() {
             self.maintenance_needed = true;

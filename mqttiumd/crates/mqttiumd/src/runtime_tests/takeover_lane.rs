@@ -74,8 +74,8 @@ fn a_full_control_lane_does_not_hold_a_takeover_close() {
         assert!(
             runtime
                 .will_connects
-                .get(&x)
-                .is_some_and(|pending| !pending.awaiting),
+                .get(x)
+                .is_some_and(|pending| !pending.is_asked()),
             "X's barrier was not refused by the full lane"
         );
         let a_closing = |runtime: &Runtime<'_>| {
@@ -136,6 +136,6 @@ fn a_full_control_lane_does_not_hold_a_takeover_close() {
                 .any(|(kind, body)| *kind == 0xe0 && body.first() == Some(&0x8e)),
             "A was not taken over: {a_frames:?}"
         );
-        runtime.will_connects.remove(&x);
+        runtime.will_connects.remove(x);
     });
 }

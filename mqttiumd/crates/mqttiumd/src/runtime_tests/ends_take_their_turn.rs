@@ -941,8 +941,8 @@ fn a_message_sent_after_a_failed_write_is_kept() {
             };
             runtime.connect(generation, connect).unwrap();
             let settings = (!known).then(|| late_settings::taken(runtime));
-            until(runtime, |r| match r.will_connects.get(&generation) {
-                Some(waiting) => waiting.answered,
+            until(runtime, |r| match r.will_connects.get(generation) {
+                Some(waiting) => waiting.step() == Step::Settings,
                 None => r.session_requests.is_empty(),
             });
             quiet(runtime);

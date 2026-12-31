@@ -95,8 +95,8 @@ fn successor_held(
         round(runtime, Instant::now());
         barrier_sent |= runtime
             .will_connects
-            .get(&successor)
-            .is_none_or(|pending| pending.awaiting);
+            .get(successor)
+            .is_none_or(|pending| pending.is_asked());
         let now = Instant::now();
         barrier_due += usize::from(
             runtime
@@ -355,8 +355,8 @@ fn a_successor_behind_a_withheld_open_is_answered_busy_at_its_connect_deadline()
         assert!(
             runtime
                 .will_connects
-                .get(&b)
-                .is_some_and(|pending| !pending.awaiting),
+                .get(b)
+                .is_some_and(|pending| !pending.is_asked()),
             "B's barrier was sent over A's outstanding open"
         );
         let until = super::scalar_waits::wait_after(runtime, now);
@@ -380,7 +380,7 @@ fn a_successor_behind_a_withheld_open_is_answered_busy_at_its_connect_deadline()
             "B is open past its deadline"
         );
         assert!(
-            !runtime.will_connects.contains_key(&b),
+            !runtime.will_connects.contains(b),
             "B's waiter outlived its busy answer"
         );
         let patience = Instant::now() + PATIENCE;
@@ -420,8 +420,8 @@ fn three_overlapping_connects_of_one_client_open_in_their_order() {
             for later in 1..3 {
                 let sent = runtime
                     .will_connects
-                    .get(&generations[later])
-                    .is_none_or(|pending| pending.awaiting);
+                    .get(generations[later])
+                    .is_none_or(|pending| pending.is_asked());
                 let earlier_opening = runtime
                     .session_requests
                     .values()

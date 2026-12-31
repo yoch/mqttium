@@ -100,6 +100,18 @@ impl SessionRequests {
         self.by_sequence.get(&contenders.first)
     }
 
+    /// The connections of the outstanding requests of `client_id`, in order.
+    pub(super) fn connections_of(
+        &self,
+        client_id: &SharedBytes,
+    ) -> impl Iterator<Item = ConnectionGeneration> {
+        let contenders = self.by_client.get(client_id);
+        contenders
+            .into_iter()
+            .flat_map(|of| std::iter::once(&of.first).chain(&of.later))
+            .map(|sequence| self.by_sequence[sequence].connection)
+    }
+
     /// The sequence of the earliest outstanding request of `client_id`.
     #[inline]
     pub(super) fn earliest_sequence_of(&self, client_id: &[u8]) -> Option<u64> {

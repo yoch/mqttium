@@ -2265,8 +2265,8 @@ fn open_waiting_at_sighup_waits_for_the_purge(at: OpenAt) {
             assert!(
                 runtime
                     .will_connects
-                    .get(&again)
-                    .is_some_and(|w| w.awaiting),
+                    .get(again)
+                    .is_some_and(|w| w.is_asked()),
                 "the Will barrier was not sent"
             );
         }

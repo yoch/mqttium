@@ -262,7 +262,7 @@ fn a_held_connect_is_carried_into_the_next_event(second: SecondFile) {
             r.session_requests
                 .values()
                 .any(|pending| pending.connection == held)
-                || r.will_connects.contains_key(&held)
+                || r.will_connects.contains(held)
         };
         // The first event ends; the second stalls on its first page.
         runtime.reload.test_deferrals = 0;

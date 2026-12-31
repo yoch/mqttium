@@ -451,7 +451,7 @@ fn a_connect_is_counted_from_its_first_step() {
         world.turns_until("the first is stored", |world| {
             world.stored == 1 && world.runtime.test_controls.held_barrier.is_some()
         });
-        assert!(world.runtime.will_connects.contains_key(&arriving));
+        assert!(world.runtime.will_connects.contains(arriving));
         assert_eq!(
             world.runtime.deferred_inputs.wide_packets(),
             1,

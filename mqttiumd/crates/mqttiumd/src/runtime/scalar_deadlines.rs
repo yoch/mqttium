@@ -145,11 +145,9 @@ impl Runtime<'_> {
             DeadlineSource::WillDiscovery => {
                 self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
             }
-            DeadlineSource::WillBarrier => self
-                .will_connects
-                .values()
-                .filter_map(|pending| pending.retry_at)
-                .min(),
+            DeadlineSource::WillBarrier => {
+                (!self.will_connects.is_empty()).then(|| self.clock_now())
+            }
             DeadlineSource::DirectSnapshot => self
                 .writer
                 .snapshot_state()
@@ -209,19 +207,10 @@ impl Runtime<'_> {
         self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
     }
 
-    /// When `pump_will_connects` has work: the earliest retry of a pending
-    /// CONNECT whose barrier nothing blocks (`takeover_blocked_by`), or
-    /// whose incumbent is still open and not yet closing, which the pump
-    /// closes (`will_connect_due`). While something else blocks it, or its
-    /// incumbent still has time to read, nothing is due: the answer of what
-    /// it waits for, or the end of that time, wakes the coordinator. A
-    /// barrier due at `now` that the writer's control lane refused waits
-    /// for a place.
+    /// When `pump_will_connects` has work: at once, or not at all
+    /// (`will_connects_owed`).
     pub(super) fn will_barrier_due(&self, now: Instant) -> Option<Instant> {
-        self.will_connects
-            .iter()
-            .filter_map(|(connection, pending)| self.will_connect_due(*connection, pending, now))
-            .min()
+        self.will_connects_owed().then_some(now)
     }
 
     /// When `expire_messages_at` asks a page: when the sweep owes one, or a new
@@ -376,25 +365,23 @@ impl Runtime<'_> {
         // has time to read (its end is a deadline of the connection,
         // `check_peer_deadlines`), and sends a barrier nothing blocks, of
         // which one the writer's lane refused waits for a place.
-        for (connection, pending) in &self.will_connects {
-            let Some(retry_at) = pending.retry_at.filter(|_| !pending.awaiting) else {
-                continue;
-            };
+        for (connection, pending) in self.will_connects.asking() {
             let client = pending.connect.client_id.as_slice();
-            let open_incumbent = self.live_incumbent(client, *connection).map(|old| {
+            let open_incumbent = self.live_incumbent(client, connection).map(|old| {
                 let old = &self.peers[&old];
                 let reads = (old.cold.as_ref()).is_some_and(|c| c.takeover_look.is_some());
                 old.closing().is_none() && !reads
             });
             let owed_now = match open_incumbent {
+                _ if self.foreign_session(connection, client) => true,
                 Some(not_closing) => not_closing,
                 None => {
-                    !(self.will_barrier_blocked && retry_at <= now)
-                        && self.takeover_blocked_by(client, *connection).is_none()
+                    !self.will_barrier_blocked
+                        && self.takeover_blocked_by(client, connection).is_none()
                 }
             };
             if owed_now {
-                owed.push((DeadlineSource::WillBarrier, retry_at));
+                owed.push((DeadlineSource::WillBarrier, now));
             }
         }
         // The direct store's snapshot: `DirectWriter::maybe_periodic_snapshot`.

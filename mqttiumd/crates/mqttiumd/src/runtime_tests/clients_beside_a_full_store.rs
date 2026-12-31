@@ -24,7 +24,7 @@ fn waiting(runtime: &mut Runtime<'_>, name: &str, count: usize) -> Vec<TcpStream
         .collect();
     settings_applied(runtime);
     let deadline = Instant::now() + PATIENCE;
-    while runtime.will_connects.values().any(|w| w.awaiting) {
+    while runtime.will_connects.values().any(|w| w.is_asked()) {
         runtime.writer_results().unwrap();
         assert!(Instant::now() < deadline, "a Will check did not come");
         thread::sleep(Duration::from_millis(1));

@@ -1,7 +1,6 @@
 //! A Will barrier the writer's control lane refused waits quietly for a
-//! place: while the writer holds the lane, its retry instant, already
-//! past, is not due (`will_barrier_due`), so no pass runs again and again
-//! for it; the place the writer frees, and that signal alone, sends it.
+//! place: while the writer holds the lane, nothing is due
+//! (`will_barrier_due`), so no pass runs again and again for it; the place the writer frees, and that signal alone, sends it.
 use super::external_release::{Untick, arrived, lane_space};
 use super::*;
 use std::sync::atomic::AtomicBool;
@@ -62,10 +61,9 @@ pub(super) fn quiet_passes(
     }
 }
 
-/// How far the frozen clock moves past the barriers' retry instant: well
-/// short of the connections' CONNECT deadline (three seconds), which it
-/// never reaches.
-const PAST_RETRY: Duration = Duration::from_millis(1500);
+/// How far the frozen clock moves: well short of the connections' CONNECT
+/// deadline (three seconds), which it never reaches.
+const LATER: Duration = Duration::from_millis(1500);
 
 /// Whether a barrier refused by the full control lane is pending: one
 /// connection's open is not with the writer, and the lane refused it.
@@ -74,7 +72,7 @@ fn barrier_refused(runtime: &Runtime<'_>) -> bool {
         && runtime
             .will_connects
             .values()
-            .any(|pending| !pending.awaiting)
+            .any(|pending| !pending.is_asked())
 }
 
 /// The coordinator's control lane, built as the writer builds it
@@ -82,10 +80,9 @@ fn barrier_refused(runtime: &Runtime<'_>) -> bool {
 /// reads it. A first client's Will barrier fills it; a second client's,
 /// due at once, is refused (`will_barrier_blocked`). The coordinator's
 /// clock is frozen before either connection is accepted and only moved by
-/// the case, so that no host delay reaches the CONNECT deadline: moved
-/// past the barriers' retry instant, short of that deadline, the passes
+/// the case, so that no host delay reaches the CONNECT deadline: the passes
 /// must leave the refusal standing, owe no tick and end in a wait for a
-/// future instant, not for the retry already reached. Then a releasing
+/// future instant. Then a releasing
 /// thread takes the first barrier and withholds it from the writer, so
 /// that no answer of the writer exists: the coordinator, in a real wait
 /// with a wall-clock watchdog, must be woken, the lane's space signal
@@ -116,17 +113,10 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
             assert!(Instant::now() < watchdog, "{}", runtime.rest_report());
             super::external_release::round(runtime, clock.now());
         }
-        // Past the retry instant, short of the CONNECT deadline: the
-        // passes end in a wait for a future instant, the refusal standing.
-        clock.advance(PAST_RETRY);
+        // Later, short of the CONNECT deadline: the passes end in a wait for
+        // a future instant, the refusal standing.
+        clock.advance(LATER);
         let now = clock.now();
-        assert!(
-            runtime
-                .will_connects
-                .values()
-                .all(|pending| pending.retry_at.is_none_or(|at| at < now)),
-            "a barrier's retry instant is not past"
-        );
         let mut passes = 0;
         loop {
             let before = runtime.progress;
@@ -143,7 +133,7 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
             if let Some(until) = end.wait_until() {
                 assert!(
                     until.is_none_or(|until| until > now),
-                    "the refused barrier's past retry is due again: a wait for {:?} before now",
+                    "the refused barrier is due again: a wait for {:?} before now",
                     until.map(|until| now.saturating_duration_since(until))
                 );
                 break;

@@ -20,19 +20,19 @@ impl Runtime<'_> {
                 debug_assert!(
                     deviated
                         || !self.peer_closing(connection)
-                        || !self.will_connects.contains_key(&connection),
+                        || !self.will_connects.contains(connection),
                     "a closing connection's Will waiter is still indexed"
                 );
                 // The incumbent is resolved again, by Client Identifier: the
                 // answer may come after the barrier was sent while none
                 // was there.
-                let blocked = self.will_connects.get(&connection).is_some_and(|waiting| {
+                let blocked = self.will_connects.get(connection).is_some_and(|waiting| {
                     self.takeover_blocked_by(waiting.connect.client_id.as_slice(), connection)
                         .is_some()
                 });
                 // The store has the Will no more, and the owner may not know
                 // it yet: what the client says next would pass its Will.
-                let held = (self.will_connects.get(&connection))
+                let held = (self.will_connects.get(connection))
                     .is_some_and(|waiting| self.owner.holds_will_of(&waiting.connect.client_id));
                 let before = match will.filter(|_| !(held || blocked)) {
                     Some((session, state)) => self.takes_back(connection, session, state)?,
@@ -41,47 +41,8 @@ impl Runtime<'_> {
                 if let Some(request) = self.session_requests.of_mut(connection) {
                     request.takes_back_before = before;
                 }
-                let pending = held || will.is_some() && before.is_none();
-                // The open goes ahead of the settings if these still wait in
-                // the ordinary lane: it comes behind them instead
-                // (`applied_other_then`).
-                let known = self.owner.knows_connection(connection);
-                if let Some(waiting) = self.will_connects.get_mut(&connection) {
-                    if !waiting.awaiting || waiting.answered {
-                        return Err(Failure::plain("will_barrier_correlation"));
-                    }
-                    if !(pending || blocked || known) {
-                        waiting.answered = true;
-                        return Ok(());
-                    }
-                    waiting.awaiting = false;
-                    if pending || blocked {
-                        if !waiting.reported_pending {
-                            self.events
-                                .emit_with("will_connect_deferred", || {
-                                    json!({
-                                        "connection":connection.get().to_string(),
-                                        "details":{"authority":"durable_will_barrier"}
-                                    })
-                                })
-                                .map_err(event_failure)?;
-                            waiting.reported_pending = true;
-                        }
-                        // Behind its Will, it asks again when that goes, at
-                        // once if it went while the store answered
-                        // (`will_went`); behind a connection, when that
-                        // blocks it no longer.
-                        if !pending {
-                            waiting.retry_at = Some(self.pass_now.unwrap_or_else(crate::mono::now));
-                        }
-                    } else {
-                        let waiting = self
-                            .will_connects
-                            .remove(&connection)
-                            .expect("checked pending connect");
-                        self.begin_session_open(connection, waiting.connect)?;
-                    }
-                }
+                let held = held || will.is_some() && before.is_none();
+                self.will_answered(connection, held, blocked)?;
             }
             ControlResponse::Collected {
                 effect,

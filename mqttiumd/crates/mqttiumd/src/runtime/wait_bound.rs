@@ -655,7 +655,7 @@ impl Runtime<'_> {
                 policy_reload: self.deadline_of(DeadlineSource::PolicyReload, now),
             };
         }
-        let kept = self.will_connects.is_empty();
+        let kept = !self.will_connects.any_asks();
         #[cfg(test)]
         let owed_kept = PLANTED.with(std::cell::Cell::get) == Planted::OwedKept;
         #[cfg(test)]

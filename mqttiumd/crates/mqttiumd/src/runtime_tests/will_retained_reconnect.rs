@@ -174,8 +174,8 @@ fn a_reconnect_behind_a_will_refused_for_the_retained_inventory_is_answered_once
             runtime.connect(reconnect, connect).unwrap();
             until(runtime, |r| {
                 r.will_connects
-                    .get(&reconnect)
-                    .is_some_and(|waiting| waiting.reported_pending)
+                    .get(reconnect)
+                    .is_some_and(|waiting| waiting.told)
             });
             assert!(
                 frame_within(runtime, &mut reconnect_client, Duration::from_millis(300)).is_none(),

@@ -54,7 +54,7 @@ fn held(
 ) -> (ConnectionGeneration, TcpStream, Input) {
     let client = asked(runtime, connect);
     until(runtime, |r| {
-        (r.will_connects.get(&client.0)).is_none_or(|waiting| waiting.answered)
+        (r.will_connects.get(client.0)).is_none_or(|waiting| waiting.step() == Step::Settings)
     });
     client
 }
@@ -138,7 +138,7 @@ fn a_client_that_leaves_before_its_settings_come_leaves_nothing() {
         let mut gone = Vec::new();
         for name in b'a'..=b'l' {
             let (generation, socket, settings) = held(runtime, no_keep_alive(&[name]));
-            let waits = runtime.will_connects.contains_key(&generation);
+            let waits = runtime.will_connects.contains(generation);
             assert!(waits, "{mode}: the session opened");
             drop(socket);
             until(runtime, |r| !r.peers.contains_key(&generation));
@@ -202,7 +202,8 @@ fn a_client_that_sends_everything_at_once_and_ends_is_served() {
                 }
                 let settings = taken(runtime);
                 until(runtime, |r| {
-                    (r.will_connects.get(&generation)).is_none_or(|waiting| waiting.answered)
+                    (r.will_connects.get(generation))
+                        .is_none_or(|waiting| waiting.step() == Step::Settings)
                 });
                 quiet(runtime);
                 runtime.queue(settings).unwrap();
@@ -245,7 +246,10 @@ fn a_connect_behind_one_that_awaits_its_settings_gets_the_session() {
                 runtime.queue(settings.take().unwrap()).unwrap();
             }
             settle(runtime);
-            assert!(!runtime.will_connects[&second].awaiting, "{case}: asked");
+            assert!(
+                !runtime.will_connects.get(second).unwrap().is_asked(),
+                "{case}: asked"
+            );
             let (mut before, mut its_settings) = (Some(before), Some(its_settings));
             match goes {
                 First::Leaves => before = None,
@@ -260,11 +264,13 @@ fn a_connect_behind_one_that_awaits_its_settings_gets_the_session() {
             if goes != First::Opens {
                 until(runtime, |r| r.session_requests.len() == 1);
                 let due = runtime.will_barrier_due(clock.now());
-                let asked = (runtime.will_connects.get(&second)).is_none_or(|w| w.awaiting);
+                let asked = (runtime.will_connects.get(second)).is_none_or(|w| w.is_asked());
                 assert!(due.is_some() || asked, "{case}: nothing wakes it");
             }
             if let Some(settings) = settings {
-                until(runtime, |r| r.will_connects[&second].answered);
+                until(runtime, |r| {
+                    r.will_connects.get(second).unwrap().step() == Step::Settings
+                });
                 runtime.queue(settings).unwrap();
             }
             until(runtime, |r| {

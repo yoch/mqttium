@@ -124,7 +124,7 @@ fn a_message_goes_while_another_client_leaves_or_arrives() {
             .unwrap();
         // The store answers the read of its Will, then holds the open.
         until(world.runtime, |r| {
-            r.will_connects.values().any(|waiting| waiting.awaiting)
+            r.will_connects.values().any(|waiting| waiting.is_asked())
         });
         world.gate.grant();
         world.given();
