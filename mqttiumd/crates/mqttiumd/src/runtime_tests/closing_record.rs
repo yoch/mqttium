@@ -335,7 +335,7 @@ fn a_successor_behind_a_withheld_open_is_answered_busy_at_its_connect_deadline()
             runtime
                 .peers
                 .get(&b)
-                .is_none_or(|peer| peer.retire_code().is_some() || peer.closing().is_some()),
+                .is_none_or(|peer| peer.closing().is_some()),
             "B is open past its deadline"
         );
         assert!(

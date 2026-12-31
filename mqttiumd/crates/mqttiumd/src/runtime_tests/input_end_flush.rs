@@ -584,7 +584,12 @@ fn a_takeovers_session_clock_is_the_decision_not_the_incumbents_next_visit() {
         let decided = runtime.session_now().unwrap();
         clock.set(sample(100 + 10_000_000_000));
         pump(runtime);
-        let facts = runtime.peers[&old].cold.as_ref().unwrap().closing.unwrap();
+        let facts = runtime.peers[&old]
+            .cold
+            .as_ref()
+            .unwrap()
+            .closing()
+            .unwrap();
         pause.hold_output(false);
         assert_eq!(
             facts.observed_at, decided,
@@ -791,7 +796,12 @@ fn a_header_refused_during_a_takeover_latches_the_session_clock_of_the_decision(
         let decided = runtime.session_now().unwrap();
         clock.set(sample(100 + 10_000_000_000));
         pump(runtime);
-        let facts = runtime.peers[&old].cold.as_ref().unwrap().closing.unwrap();
+        let facts = runtime.peers[&old]
+            .cold
+            .as_ref()
+            .unwrap()
+            .closing()
+            .unwrap();
         pause.hold_output(false);
         assert_eq!(
             facts.observed_at, decided,

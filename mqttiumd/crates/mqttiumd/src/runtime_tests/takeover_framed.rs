@@ -292,7 +292,7 @@ fn expiry_kept(runtime: &Runtime<'_>, old: ConnectionGeneration) -> bool {
         .get(&old)
         .and_then(|peer| peer.cold.as_deref())
         .is_some_and(|cold| {
-            cold.closing.and_then(|facts| facts.expiry) == Some(SessionExpiry::After(100))
+            cold.closing().and_then(|facts| facts.expiry) == Some(SessionExpiry::After(100))
         })
         || runtime.closing_facts_iter().any(|input| {
             matches!(input,
@@ -508,7 +508,7 @@ fn served(
 /// Whether a takeover waits for what `old` has not read.
 fn is_looked_at(runtime: &Runtime<'_>, old: ConnectionGeneration) -> bool {
     let cold = runtime.peers.get(&old).and_then(|old| old.cold.as_deref());
-    cold.is_some_and(|cold| cold.takeover_look.is_some() && cold.closing.is_none())
+    cold.is_some_and(|cold| cold.takeover_look.is_some() && cold.closing().is_none())
 }
 
 /// Two clients come back, one 5 ms after the other, and the thread of their old

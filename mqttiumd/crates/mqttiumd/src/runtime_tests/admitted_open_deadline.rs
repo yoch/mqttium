@@ -73,7 +73,7 @@ fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime
         .peers
         .get(&generation)
-        .is_none_or(|peer| peer.retire_code().is_some() || peer.closing().is_some())
+        .is_none_or(|peer| peer.closing().is_some())
 }
 
 /// The writer's control lane replaced by one the test holds; the
@@ -1977,9 +1977,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         }
         if let Some((draining, mut tls_client, late)) = reached.draining.take() {
             served_until(runtime, clock, &label, |r| {
-                r.peers
-                    .get(&draining)
-                    .is_none_or(|p| p.closing().is_some() || p.retire_code().is_some())
+                r.peers.get(&draining).is_none_or(|p| p.closing().is_some())
             });
             if let Some(offers) = &offers {
                 assert_eq!(

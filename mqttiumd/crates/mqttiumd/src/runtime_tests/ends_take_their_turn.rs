@@ -762,16 +762,17 @@ fn the_limit_of_an_end_does_not_count_during_the_closing_flush() {
         });
         assert!(owed(runtime).is_some());
         cold(runtime, |cold, now| {
-            cold.closing = Some(CloseFacts {
+            let facts = CloseFacts {
                 code: "test_close",
                 decided: now,
                 observed_at: 0,
                 expiry: None,
                 will: None,
-            });
+            };
+            cold.decide_close(facts, false);
         });
         assert_eq!(owed(runtime), None);
-        cold(runtime, |cold, _| cold.retire_code = Some("test_close"));
+        cold(runtime, |cold, _| cold.retire());
         assert!(owed(runtime).is_some());
     });
 }
@@ -1004,9 +1005,11 @@ fn a_message_sent_once_an_unread_packet_was_refused_is_kept() {
             }
             .unwrap();
             let cold = runtime.peers[&generation].cold.as_deref();
-            let facts = cold.and_then(|cold| cold.closing).expect("set-up: refused");
+            let facts = cold
+                .and_then(|cold| cold.closing())
+                .expect("set-up: refused");
             assert!(
-                cold.is_some_and(|cold| cold.flush_target.is_some()),
+                cold.is_some_and(|cold| cold.flush_target().is_some()),
                 "{}: its close is not whole in the step that decides it",
                 facts.code
             );

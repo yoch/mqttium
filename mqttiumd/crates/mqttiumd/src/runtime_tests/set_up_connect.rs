@@ -16,7 +16,7 @@ fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime
         .peers
         .get(&generation)
-        .is_none_or(|peer| peer.retire_code().is_some() || peer.closing().is_some())
+        .is_none_or(|peer| peer.closing().is_some())
 }
 
 /// A connection made by `make` sends its CONNECT; the Open's request is

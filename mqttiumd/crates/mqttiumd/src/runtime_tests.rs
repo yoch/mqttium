@@ -10452,7 +10452,7 @@ fn tls_flushed_terminal_close_retires_immediately_after_terminal_input_drains() 
                 || peer
                     .cold
                     .as_deref()
-                    .and_then(|c| c.flush_target)
+                    .and_then(|c| c.flush_target())
                     .is_some_and(|target| peer.io.flush_complete(target)),
             "the terminal completion is remembered across passes"
         );

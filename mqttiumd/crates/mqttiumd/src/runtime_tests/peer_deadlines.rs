@@ -807,7 +807,7 @@ fn a_tls_close_whose_terminal_write_is_held_flushes_without_grace() {
         let cold = peer.cold.as_deref().unwrap();
         assert!(
             !cold
-                .flush_target
+                .flush_target()
                 .is_some_and(|target| peer.io.flush_complete(target))
                 && !cold.tls_grace,
             "the held terminal write flushed"
@@ -816,7 +816,7 @@ fn a_tls_close_whose_terminal_write_is_held_flushes_without_grace() {
         // The close timestamp replaced one second later.
         let replaced = since + Duration::from_secs(1);
         let peer = runtime.peers.get_mut(&generation).unwrap();
-        peer.cold_mut().closing.as_mut().unwrap().decided = replaced;
+        peer.cold_mut().ending.as_mut().unwrap().facts.decided = replaced;
         runtime
             .connections_at(since + CLOSE_FLUSH_FALLBACK + ns)
             .unwrap();

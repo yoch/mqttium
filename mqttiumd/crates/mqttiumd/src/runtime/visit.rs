@@ -150,10 +150,10 @@ impl Peer {
     fn reads_no_more(&self) -> bool {
         self.cold.as_deref().is_some_and(|cold| {
             #[cfg(feature = "mutants")]
-            if cold.closing.is_some() && !self.connected && crate::mutant::refused_input_read() {
+            if cold.closing().is_some() && !self.connected && crate::mutant::refused_input_read() {
                 return cold.requests.is_some();
             }
-            cold.closing.is_some() || cold.requests.is_some()
+            cold.closing().is_some() || cold.requests.is_some()
         })
     }
 
@@ -302,9 +302,9 @@ impl Runtime<'_> {
             checks_deadline: deadline_due
                 || !peer.served()
                 || cold.is_some_and(|c| {
-                    c.closing.is_some() || c.capacity_wait.is_some() || c.takeover_look.is_some()
+                    c.closing().is_some() || c.capacity_wait.is_some() || c.takeover_look.is_some()
                 }),
-            retiring: cold.and_then(|c| c.retire_code),
+            retiring: peer.retire_code(),
             tls: peer.io.is_tls(),
             wire_progress: peer.io.has_pending_wire_progress(),
             written: peer.io.has_pending_written(),
@@ -354,8 +354,8 @@ impl Runtime<'_> {
             && let Some(cold) = peer.cold.as_deref_mut()
         {
             write_failed = write_failed.or(cold.write_failure.take());
-            if cold.closing.is_some() {
-                flushing = cold.flush_target.is_some();
+            if cold.closing().is_some() {
+                flushing = cold.flush_target().is_some();
             } else {
                 holds = cold.end_wait.is_some() || cold.holds_packets();
             }
@@ -373,9 +373,8 @@ impl Runtime<'_> {
         if flushing
             && let Some(code) = self.peers.get(&generation).and_then(|peer| {
                 let cold = peer.cold.as_deref()?;
-                let target = cold.flush_target?;
-                (cold.retire_code.is_none() && peer.io.flush_complete(target))
-                    .then(|| peer.closing().map_or("closing_flushed", |(code, _)| code))
+                let done = peer.io.flush_complete(cold.flush_target()?);
+                cold.closing().filter(|_| done).map(|facts| facts.code)
             })
         {
             if end.tls {

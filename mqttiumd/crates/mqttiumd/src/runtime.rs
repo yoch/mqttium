@@ -3312,7 +3312,7 @@ impl Runtime<'_> {
             }
         };
         if let Some(wait) = cold
-            .filter(|c| c.closing.is_none() || c.retire_code.is_some())
+            .filter(|c| c.closing().is_none() || c.retires())
             .and_then(|c| c.end_wait.as_ref())
         {
             owe(
@@ -3320,7 +3320,7 @@ impl Runtime<'_> {
                 wait.limit(self.progress_at.line),
             );
         }
-        if cold.is_some_and(|c| c.retire_code.is_some()) {
+        if cold.is_some_and(|c| c.retires()) {
             return;
         }
         if let Some((_, since)) = peer.closing() {
@@ -4125,7 +4125,7 @@ impl Runtime<'_> {
         let Some(cold) = p.cold.as_mut() else {
             return Ok(());
         };
-        if cold.closing.is_some() {
+        if cold.closing().is_some() {
             return Ok(());
         }
         let Some(requests) = cold.requests.as_mut() else {
@@ -4700,12 +4700,12 @@ impl Runtime<'_> {
         ) || matches!(input, Input::StoreResult { operation, .. } if self.owner.lifecycle_operation_is_live(*operation))
             || matches!(input,Input::Deadline {token,..} if self.owner.collection_deadline_is_live(*token) || self.owner.lifecycle_deadline_is_live(*token) || self.owner.will_deadline_is_live(*token))
     }
-    /// The writer of a connection's close facts (`CloseFacts`), but for a
-    /// closing reply (`Peer::set_closing`): the
-    /// first decision to close latches its code and the clocks, and the
-    /// client's DISCONNECT (`disconnect`: its session expiry, its Will
-    /// decision and the session clock at its decoding) its intent. A later
-    /// call changes nothing and returns what was latched.
+    /// A decision to close the connection without a closing reply
+    /// (`Peer::set_closing` takes one with it): its code and the clocks, and
+    /// for the client's DISCONNECT (`disconnect`: its session expiry, its
+    /// Will decision and the session clock at its decoding) its intent.
+    /// Returns what is decided (`PeerCold::decide_close`): a later call
+    /// changes nothing.
     fn latch_close_facts(
         &mut self,
         generation: ConnectionGeneration,
@@ -4717,35 +4717,24 @@ impl Runtime<'_> {
         }
         self.abandon_pending_connect(generation);
         let peer = &self.peers[&generation];
-        if let Some(facts) = peer.cold.as_ref().and_then(|c| c.closing) {
+        if let Some(facts) = peer.cold.as_ref().and_then(|c| c.closing()) {
             return Ok(Some(facts));
         }
-        // The end of the peer's input came first: a close decided while the
-        // inputs before it were applied keeps the end's facts. The client's
-        // DISCONNECT, read before the end, keeps its own.
-        let end = self
-            .peers
-            .get_mut(&generation)
-            .and_then(|peer| peer.cold.as_deref_mut())
-            .and_then(|cold| cold.input_end.take());
-        let facts = match (end, disconnect) {
-            (Some(end), None) => end,
-            (_, disconnect) => CloseFacts {
-                code,
-                decided: crate::mono::now(),
-                observed_at: match disconnect {
-                    Some((_, _, observed_at)) => observed_at,
-                    None => self.session_now()?,
-                },
-                expiry: disconnect.and_then(|(expiry, _, _)| expiry),
-                will: disconnect.and_then(|(_, will, _)| will),
+        let facts = CloseFacts {
+            code,
+            decided: crate::mono::now(),
+            observed_at: match disconnect {
+                Some((_, _, observed_at)) => observed_at,
+                None => self.session_now()?,
             },
+            expiry: disconnect.and_then(|(expiry, _, _)| expiry),
+            will: disconnect.and_then(|(_, will, _)| will),
         };
         self.no_longer_reads(generation);
-        if let Some(peer) = self.peers.get_mut(&generation) {
-            peer.cold_mut().closing = Some(facts);
-        }
-        Ok(Some(facts))
+        let peer = self.peers.get_mut(&generation).expect("live peer");
+        Ok(Some(
+            peer.cold_mut().decide_close(facts, disconnect.is_some()),
+        ))
     }
 
     /// The end of `generation` begins, by a decision to close it, by the end of
@@ -4788,7 +4777,7 @@ impl Runtime<'_> {
         if done >= target && !peer.io.is_tls() {
             return self.close(generation, facts.code);
         }
-        peer.cold_mut().flush_target = Some(target);
+        peer.cold_mut().flush_to(target);
         self.pending_peers.insert(generation);
         Ok(())
     }
@@ -4833,8 +4822,7 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
     ) -> Option<((u8, net::FrameBytes, net::FrameObservation), PrefixDecision)> {
         let peer = self.peers.get_mut(&generation)?;
-        if peer.retire_code().is_some() || peer.cold.as_deref().is_some_and(|c| c.closing.is_some())
-        {
+        if peer.closing().is_some() {
             return None;
         }
         // Before its CONNECT is read a connection has no prefix to read.
@@ -5075,7 +5063,7 @@ impl Runtime<'_> {
         Ok(self
             .peers
             .get(&generation)
-            .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some()))
+            .is_none_or(|peer| peer.closing().is_some()))
     }
 
     /// Ends a connection on a packet of its client that is refused, and says why
@@ -5277,7 +5265,7 @@ impl Runtime<'_> {
             .peers
             .get_mut(&generation)
             .and_then(|peer| peer.cold.as_deref_mut())
-            && cold.closing.is_none()
+            && cold.closing().is_none()
             && let Some(mut end) = cold.end_wait.as_mut().and_then(|wait| wait.input.take())
         {
             end.decided = crate::mono::now();
@@ -5321,7 +5309,7 @@ impl Runtime<'_> {
             runtime
                 .peers
                 .get(&generation)
-                .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+                .is_none_or(|peer| peer.closing().is_some())
         };
         if !closing(self)
             && let Some(peer) = self.peers.get_mut(&generation)
@@ -5429,7 +5417,7 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get_mut(&generation) else {
             return Ok(());
         };
-        if !peer.connected || peer.closing().is_some() || peer.retire_code().is_some() {
+        if !peer.connected || peer.closing().is_some() {
             return Ok(());
         }
         let ended = peer.io.input_ended();
@@ -5525,7 +5513,7 @@ impl Runtime<'_> {
         let Some(cold) = peer.cold.as_deref().filter(|cold| cold.waits_in_line()) else {
             return false;
         };
-        if cold.retire_code.is_some() {
+        if cold.retires() {
             return true;
         }
         match cold.behind.front().or(cold.held_packet.as_ref()) {
@@ -5620,8 +5608,7 @@ impl Runtime<'_> {
         // The latch let its CONNECT go (`abandon_pending_connect`).
         let peer = self.peers.get_mut(&generation).expect("live peer");
         let cold = peer.cold_mut();
-        cold.retire_code = Some(code);
-        cold.flush_target = None;
+        cold.retire();
         peer.io.mark_closing();
         self.pending_peers.insert(generation);
         #[cfg(feature = "model-trace")]
@@ -5761,9 +5748,9 @@ impl Runtime<'_> {
                 match peer.cold.as_deref() {
                     Some(c) => (
                         c.capacity_wait,
-                        c.closing.map(|facts| facts.observed_at),
-                        c.closing.and_then(|facts| facts.expiry),
-                        c.closing.and_then(|facts| facts.will),
+                        c.closing().map(|facts| facts.observed_at),
+                        c.closing().and_then(|facts| facts.expiry),
+                        c.closing().and_then(|facts| facts.will),
                     ),
                     None => (None, None, None, None),
                 };
@@ -7547,7 +7534,7 @@ impl Runtime<'_> {
         if let Some(cold) = peer.cold.as_deref_mut() {
             cold.authenticating = false;
         }
-        if peer.closing().is_some() || peer.retire_code().is_some() {
+        if peer.closing().is_some() {
             return false;
         }
         self.pending_peers.insert(generation);
@@ -8152,7 +8139,7 @@ impl Runtime<'_> {
     #[cfg(test)]
     fn assert_closing_abandoned(&self) {
         for (&generation, peer) in self.peers.iter() {
-            if peer.closing().is_none() && peer.retire_code().is_none() {
+            if peer.closing().is_none() {
                 continue;
             }
             debug_assert!(
@@ -8186,7 +8173,7 @@ impl Runtime<'_> {
     fn peer_closing(&self, generation: ConnectionGeneration) -> bool {
         self.peers
             .get(&generation)
-            .is_some_and(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+            .is_some_and(|peer| peer.closing().is_some())
     }
 
     /// Whether the CONNECT of `generation` was taken, its answer has not
@@ -8548,7 +8535,7 @@ impl Runtime<'_> {
         fn waits(peer: &Peer) -> bool {
             !peer.served()
                 || peer.cold.as_deref().is_some_and(|c| {
-                    c.closing.is_some()
+                    c.closing().is_some()
                         || c.requests.is_some()
                         || c.held_packet.is_some()
                         || c.deferred_publish.is_some()
@@ -8598,7 +8585,7 @@ impl Runtime<'_> {
         if self
             .peers
             .get(&generation)
-            .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+            .is_none_or(|peer| peer.closing().is_some())
         {
             return Ok(());
         }

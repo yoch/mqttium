@@ -158,10 +158,10 @@ pub(super) fn deadline_of(
         cold.and_then(|c| c.end_wait.as_ref())
             .and_then(|wait| wait.limit(progress.line))
     };
-    if cold.is_some_and(|c| c.retire_code.is_some()) {
+    if cold.is_some_and(|c| c.retires()) {
         return (kind == PeerDeadline::CapacityWait).then(end).flatten();
     }
-    let closing = cold.and_then(|c| c.closing).map(|f| (f.code, f.decided));
+    let closing = cold.and_then(|c| c.closing()).map(|f| (f.code, f.decided));
     match kind {
         PeerDeadline::CloseFlush => {
             closing.and_then(|(_, since)| end_instant(since, CLOSE_FLUSH_FALLBACK, true))
@@ -204,7 +204,7 @@ fn may_owe(peer: &Peer) -> u8 {
         kinds |= PeerDeadline::IdleShrink.bit();
     }
     if let Some(cold) = peer.cold.as_deref() {
-        if cold.closing.is_some() {
+        if cold.closing().is_some() {
             kinds |= PeerDeadline::CloseFlush.bit() | PeerDeadline::TlsGrace.bit();
         }
         if cold.capacity_wait.is_some() || cold.end_wait.is_some() {

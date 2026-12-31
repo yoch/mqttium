@@ -77,7 +77,7 @@ fn the_take_after_a_deferral_settles_the_connect_deadline_again_in_the_same_cell
             runtime
                 .peers
                 .get(&generation)
-                .is_some_and(|p| p.retire_code().is_none() && p.closing().is_none()),
+                .is_some_and(|p| p.closing().is_none()),
             "the CONNECT deadline closed a peer whose CONNECT was recorded heard"
         );
         runtime.settle_wait(now);

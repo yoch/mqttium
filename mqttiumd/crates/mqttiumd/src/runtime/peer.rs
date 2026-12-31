@@ -2,7 +2,7 @@
 use super::*;
 
 /// The facts of a connection's close, latched once, at the first decision to
-/// close it (`Runtime::latch_close_facts`): neither the length of the flush
+/// close it (`PeerCold::decide_close`): neither the length of the flush
 /// before the transport retires, nor a failure of a write during it, nor the
 /// fallback that ends it changes them (ADR 0076).
 #[derive(Clone, Copy)]
@@ -19,6 +19,26 @@ pub(super) struct CloseFacts {
     pub(super) will: Option<bool>,
 }
 
+/// The end of a connection, from the decision to close it until it is gone.
+#[derive(Clone, Copy)]
+pub(super) struct Ending {
+    pub(super) facts: CloseFacts,
+    stage: EndStage,
+}
+
+/// How far the end of a connection is. Each stage comes after the one above.
+#[derive(Clone, Copy)]
+enum EndStage {
+    /// What was read before the decision is applied first.
+    Decided,
+    /// The closing flush: the retirement begins once the transport's
+    /// watermark reaches this target (`Connection::arm_flush`).
+    Flushes(u64),
+    /// The transport was told to end, and its last receipts are read
+    /// (`Runtime::close`).
+    Retires,
+}
+
 /// Cold connection state allocated lazily only when a peer holds backpressure
 /// buffers, multi-part subscribe requests, deferred publishes, or close state.
 /// Idle and steady-state peers keep `cold == None` (zero heap bytes).
@@ -33,10 +53,9 @@ pub(super) struct PeerCold {
     /// next latch takes, unless the client's DISCONNECT latches its own. Not
     /// a decision yet: the replies of those inputs are still queued.
     pub(super) input_end: Option<CloseFacts>,
-    /// The facts of the close, latched once at the first decision to close
-    /// (`Runtime::latch_close_facts`, or `Peer::set_closing` for a closing
-    /// reply).
-    pub(super) closing: Option<CloseFacts>,
+    /// The end of the connection, from the first decision to close it
+    /// (`decide_close`).
+    pub(super) ending: Option<Ending>,
     /// The next packet of this connection, taken from its lane and not
     /// yet given to the core: a packet behind a CONNECT that is still
     /// being opened, or a business packet the lane has no place for.
@@ -49,9 +68,6 @@ pub(super) struct PeerCold {
     /// other work holds.
     pub(super) capacity_wait: Option<Instant>,
     pub(super) requests: Option<Requests>,
-    /// The target of the closing flush (`Connection::arm_flush`): the
-    /// retirement begins once the transport's watermark reaches it.
-    pub(super) flush_target: Option<u64>,
     pub(super) deferred_publish: Option<DeferredPublish>,
     /// The packets read past `deferred_publish`.
     pub(super) behind: Behind,
@@ -66,7 +82,6 @@ pub(super) struct PeerCold {
     /// (`connection_closed`).
     pub(super) not_taken: [u32; 3],
     pub(super) blocked_output: Option<EffectId>,
-    pub(super) retire_code: Option<&'static str>,
     /// The ClientID assigned to an MQTT 5 CONNECT that sent none, until
     /// its CONNACK carries it (property 0x12).
     pub(super) assigned_client_id: Option<mqttiumd_contract::packet::SharedBytes>,
@@ -166,6 +181,60 @@ pub(super) struct ConnackValues {
 }
 
 impl PeerCold {
+    /// The decision to close the connection, by `facts`, and what is decided:
+    /// the only place that latches one. The first decision stays. An end of
+    /// the peer's input that waits (`input_end`) came before a decision of
+    /// the broker and gives its facts, but to a decision that says what
+    /// becomes of the session and its Will (`says_intent`): the client's
+    /// DISCONNECT, read before that end, or a policy reload.
+    pub(super) fn decide_close(&mut self, facts: CloseFacts, says_intent: bool) -> CloseFacts {
+        let ending = self.ending.get_or_insert_with(|| {
+            let end = self.input_end.take();
+            Ending {
+                facts: end.filter(|_| !says_intent).unwrap_or(facts),
+                stage: EndStage::Decided,
+            }
+        });
+        ending.facts
+    }
+
+    /// The facts of the decision to close, once taken.
+    #[inline]
+    pub(super) fn closing(&self) -> Option<CloseFacts> {
+        self.ending.map(|ending| ending.facts)
+    }
+
+    /// The target of the closing flush, while it lasts.
+    #[inline]
+    pub(super) fn flush_target(&self) -> Option<u64> {
+        match self.ending?.stage {
+            EndStage::Flushes(target) => Some(target),
+            EndStage::Decided | EndStage::Retires => None,
+        }
+    }
+
+    /// The closing flush goes to `target`, a later one than before if it had
+    /// begun. A connection that retires has nothing more to flush.
+    pub(super) fn flush_to(&mut self, target: u64) {
+        if let Some(ending) = &mut self.ending
+            && !matches!(ending.stage, EndStage::Retires)
+        {
+            ending.stage = EndStage::Flushes(target);
+        }
+    }
+
+    /// Whether the retirement has begun.
+    #[inline]
+    pub(super) fn retires(&self) -> bool {
+        self.ending
+            .is_some_and(|ending| matches!(ending.stage, EndStage::Retires))
+    }
+
+    /// The retirement of the connection, whose close is decided, begins.
+    pub(super) fn retire(&mut self) {
+        self.ending.as_mut().expect("a decided close").stage = EndStage::Retires;
+    }
+
     /// When `takeover_look` ends, a gap of the broker counted
     /// (`gaps::judged_at`).
     #[inline]
@@ -183,19 +252,17 @@ impl PeerCold {
     pub(super) fn is_empty(&self) -> bool {
         self.opened_by_foreign.is_none()
             && self.input_end.is_none()
-            && self.closing.is_none()
+            && self.ending.is_none()
             && self.held_packet.is_none()
             && !self.authenticating
             && self.capacity_wait.is_none()
             && self.requests.is_none()
-            && self.flush_target.is_none()
             && self.deferred_publish.is_none()
             && self.behind.is_empty()
             && self.write_failure.is_none()
             && self.end_wait.is_none()
             && self.not_taken == [0; 3]
             && self.blocked_output.is_none()
-            && self.retire_code.is_none()
             && self.assigned_client_id.is_none()
             && self.connack_values.is_none()
             && !self.takeover_begun
@@ -204,7 +271,7 @@ impl PeerCold {
 
     #[inline]
     pub(super) fn state_active(&self) -> bool {
-        self.retire_code.is_some()
+        self.ending.is_some()
             || self.held_packet.is_some()
             || self.deferred_publish.is_some()
             || !self.behind.is_empty()
@@ -212,7 +279,6 @@ impl PeerCold {
             || self.end_wait.as_ref().is_some_and(|w| w.since.is_some())
             || self.requests.is_some()
             || self.blocked_output.is_some()
-            || self.closing.is_some()
     }
 
     #[inline]
@@ -235,7 +301,7 @@ impl PeerCold {
         self.end_wait
             .as_ref()
             .is_some_and(|wait| wait.in_line && wait.since.is_some())
-            && (self.retire_code.is_some()
+            && (self.retires()
                 || self.deferred_publish.is_none()
                     && self.requests.is_none()
                     && self.write_failure.is_none()
@@ -780,13 +846,14 @@ impl Peer {
     /// (tests that place the decision in time).
     #[cfg(test)]
     pub(super) fn decide_close_for_test(&mut self, code: &'static str, decided: Instant) {
-        self.cold_mut().closing = Some(CloseFacts {
+        let facts = CloseFacts {
             code,
             decided,
             observed_at: 0,
             expiry: None,
             will: None,
-        });
+        };
+        self.cold_mut().decide_close(facts, false);
     }
 
     /// The code and the instant of the decision to close, once taken.
@@ -794,7 +861,7 @@ impl Peer {
     pub(super) fn closing(&self) -> Option<(&'static str, Instant)> {
         self.cold
             .as_ref()
-            .and_then(|c| c.closing)
+            .and_then(|c| c.closing())
             .map(|facts| (facts.code, facts.decided))
     }
 
@@ -808,21 +875,21 @@ impl Peer {
         let (target, _) = self.io.arm_flush();
         self.io.mark_closing();
         let cold = self.cold_mut();
-        if cold.closing.is_none() {
-            cold.closing = Some(cold.input_end.take().unwrap_or(CloseFacts {
-                code,
-                decided: crate::mono::now(),
-                observed_at,
-                expiry: None,
-                will: None,
-            }));
-        }
-        cold.flush_target = Some(target);
+        let facts = CloseFacts {
+            code,
+            decided: crate::mono::now(),
+            observed_at,
+            expiry: None,
+            will: None,
+        };
+        cold.decide_close(facts, false);
+        cold.flush_to(target);
     }
 
     #[inline]
     pub(super) fn retire_code(&self) -> Option<&'static str> {
-        self.cold.as_ref().and_then(|c| c.retire_code)
+        let cold = self.cold.as_ref().filter(|c| c.retires())?;
+        cold.closing().map(|facts| facts.code)
     }
 
     #[inline]

@@ -1288,7 +1288,7 @@ impl Sink<'_, '_> {
             .peers
             .get_mut(&generation)
             .and_then(|peer| peer.cold.as_deref_mut())
-            && cold.closing.is_some()
+            && cold.closing().is_some()
         {
             cold.unsent_from.get_or_insert(id.sequence);
         }
@@ -1330,7 +1330,7 @@ impl Sink<'_, '_> {
                 let peer = self
                     .peers
                     .get_mut(&generation)
-                    .filter(|peer| peer.closing().is_none() && peer.retire_code().is_none());
+                    .filter(|peer| peer.closing().is_none());
                 let mut answered = false;
                 if let Some(peer) = peer {
                     #[cfg(debug_assertions)]

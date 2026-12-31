@@ -15,7 +15,7 @@ fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime
         .peers
         .get(&generation)
-        .is_none_or(|peer| peer.retire_code().is_some() || peer.closing().is_some())
+        .is_none_or(|peer| peer.closing().is_some())
 }
 
 /// A CONNECT taken one second after its acceptance whose Will lookup the

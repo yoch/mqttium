@@ -61,7 +61,7 @@ fn frames_of(cause: Cause) -> Vec<u8> {
         until(runtime, |r| {
             r.peers
                 .get(&generation)
-                .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+                .is_none_or(|peer| peer.closing().is_some())
         });
         runtime.limits.frames = places;
         until(runtime, |r| !r.peers.contains_key(&generation));

@@ -967,7 +967,7 @@ impl Runtime<'_> {
             if !self
                 .peers
                 .get(&generation)
-                .is_some_and(|peer| peer.retire_code().is_none() && peer.closing().is_none())
+                .is_some_and(|peer| peer.closing().is_none())
             {
                 continue;
             }

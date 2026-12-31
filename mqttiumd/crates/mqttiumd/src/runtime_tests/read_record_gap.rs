@@ -93,7 +93,7 @@ fn closed(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime
         .peers
         .get(&generation)
-        .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+        .is_none_or(|peer| peer.closing().is_some())
         || runtime.closing_generations.contains_key(&generation)
 }
 

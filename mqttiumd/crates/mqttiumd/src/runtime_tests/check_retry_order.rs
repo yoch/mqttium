@@ -114,7 +114,7 @@ fn a_verdict_and_a_reload_of_one_pass_decide_under_the_table_in_force_at_use() {
             runtime
                 .peers
                 .get(&generation)
-                .is_none_or(|p| p.closing().is_some() || p.retire_code().is_some()),
+                .is_none_or(|p| p.closing().is_some()),
             "alice is connected under a table that has no line for her"
         );
         turns_until(runtime, Instant::now, |r| {
