@@ -14,7 +14,7 @@
 (*                                                                         *)
 (* Two producers submit to the one output queue of the connection: the     *)
 (* coordinator, which queues the DISCONNECT (`start_takeover` and the      *)
-(* other closes of runtime.rs), and one other producer with two PUBLISH    *)
+(* other closes of runtime/), and one other producer with two PUBLISH      *)
 (* packets in order. With `--delivery-shards K`, K >= 1, that producer is  *)
 (* the delivery shard and its `OutgoingHandle`, on another thread. With    *)
 (* the single owner (`--delivery-shards 0`) it stands for a later          *)

@@ -17,7 +17,7 @@
 (* hands. While it does not read, it ends a client that has ended in a     *)
 (* packet that can never be whole (ConnCore::end_input_cut_short).         *)
 (*                                                                         *)
-(* Coordinator (runtime.rs, Peer::keep_alive_waits). Past the deadline it  *)
+(* Coordinator (runtime/, Peer::keep_alive_waits). Past the deadline it    *)
 (* loads whether the input is stopped, and looks for bytes: the peek, the  *)
 (* flag, the mark. If there are some, and the broker reads, it puts the    *)
 (* judgement off within a grace (Peer::read_grace). If it does not read,   *)

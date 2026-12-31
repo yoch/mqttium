@@ -8,7 +8,7 @@ the flush of what was admitted before a close and the facts of that close
 `ConnCore`, `OutgoingState`, `StalledState`, and `Task` in
 `crates/mqttiumd/src/net.rs`, of the TLS task in `net/tls.rs`, of `retire`
 in `net/reactor.rs` and of `Sink::try_submit`, `collect_written`, `close`
-and `finish_close` in `runtime.rs`. It is not a proof of that code.
+and `finish_close` in `runtime/`. It is not a proof of that code.
 
 ## Scope
 

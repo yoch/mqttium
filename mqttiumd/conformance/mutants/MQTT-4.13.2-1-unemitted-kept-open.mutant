@@ -1,14 +1,14 @@
-diff --git a/mqttiumd/crates/mqttiumd/src/runtime.rs b/mqttiumd/crates/mqttiumd/src/runtime.rs
-index 815afd7aa..bd539583f 100644
---- a/mqttiumd/crates/mqttiumd/src/runtime.rs
-+++ b/mqttiumd/crates/mqttiumd/src/runtime.rs
-@@ -7180,6 +7180,11 @@ impl Runtime<'_> {
+diff --git a/mqttiumd/crates/mqttiumd/src/runtime/refusals.rs b/mqttiumd/crates/mqttiumd/src/runtime/refusals.rs
+index e568a777e..409a93b84 100644
+--- a/mqttiumd/crates/mqttiumd/src/runtime/refusals.rs
++++ b/mqttiumd/crates/mqttiumd/src/runtime/refusals.rs
+@@ -78,6 +78,11 @@ impl Runtime<'_> {
                  }
                  return self.closing_reply(generation, "packet_refused");
              }
 +            // MUTANT MQTT-4.13.2-1 (unemitted): a connected peer
 +            // whose refusal DISCONNECT cannot be queued stays open.
-+            if p.connected {
++            if connected {
 +                return Ok(());
 +            }
          }

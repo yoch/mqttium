@@ -3,7 +3,7 @@
 `MStorePlaces` models who gets the places of the commands at the store, while
 the publishers have more messages for it than it takes. The code is
 `Owner::message_goes`, which limits the messages, and `messages_in_flight` in
-`runtime.rs`, which sets the limit. It is a TLA+ model of one owner, one box,
+`runtime/`, which sets the limit. It is a TLA+ model of one owner, one box,
 one store and one client that is behind. It proves nothing of the Rust code and
 replaces none of its tests.
 

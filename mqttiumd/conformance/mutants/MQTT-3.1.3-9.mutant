@@ -1,7 +1,8 @@
-diff --git a/mqttiumd/crates/mqttiumd/src/runtime.rs b/mqttiumd/crates/mqttiumd/src/runtime.rs
---- a/mqttiumd/crates/mqttiumd/src/runtime.rs
-+++ b/mqttiumd/crates/mqttiumd/src/runtime.rs
-@@ -13377,7 +13377,8 @@ impl Runtime<'_> {
+diff --git a/mqttiumd/crates/mqttiumd/src/runtime/will_connects.rs b/mqttiumd/crates/mqttiumd/src/runtime/will_connects.rs
+index c6f8aa236..bc70c0c7c 100644
+--- a/mqttiumd/crates/mqttiumd/src/runtime/will_connects.rs
++++ b/mqttiumd/crates/mqttiumd/src/runtime/will_connects.rs
+@@ -158,7 +158,8 @@ impl Runtime<'_> {
          let connect = &waiting.connect;
          let resumed = (self.owner).resumed_by(&connect.client_id, connect.clean_start, now);
          if resumed == Some(session) {

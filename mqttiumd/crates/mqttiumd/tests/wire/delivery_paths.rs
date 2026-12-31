@@ -157,7 +157,7 @@ fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
     assert_eq!(ready["output_slots"], 256);
     assert_eq!(ready["session_expiry_timer_slots"], 4096);
     // Mirrors the private `SESSION_EXPIRY_PER_TURN` of
-    // `crates/mqttiumd/src/runtime.rs`, out of reach of this test crate:
+    // `crates/mqttiumd/src/runtime/`, out of reach of this test crate:
     // change both together.
     assert_eq!(ready["session_expiry_per_turn"], 32);
     assert_eq!(details("message_expiry_clock")["batch"], 4);

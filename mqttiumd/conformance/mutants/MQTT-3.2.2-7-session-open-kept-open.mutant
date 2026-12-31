@@ -1,10 +1,10 @@
 diff --git a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
-index ee6da5205..7f6792dec 100644
+index 895727a66..371eee512 100644
 --- a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
 +++ b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
-@@ -1365,12 +1365,16 @@ impl Sink<'_, '_> {
-                             .is_ok()
-                     {
+@@ -1281,12 +1281,16 @@ impl Sink<'_, '_> {
+                     };
+                     if peer.tell_last(bytes, peer.max_packet_bytes()) {
                          answered = true;
 -                        match self.clock.now() {
 -                            Ok(now) => peer.set_closing("session_refused", now.logical),

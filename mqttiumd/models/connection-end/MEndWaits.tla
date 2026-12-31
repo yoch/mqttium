@@ -1,7 +1,7 @@
 ----------------------------- MODULE MEndWaits -----------------------------
 (***************************************************************************)
 (* MEndWaits: an end of a connection waits for what its client sent before *)
-(* it, as written in crates/mqttiumd/src/runtime.rs (`take_input_end`,     *)
+(* it, as written in crates/mqttiumd/src/runtime/ (`take_input_end`,       *)
 (* `end_waits`, `input_end_turn`, `finish_close`, `EndWait::limit`,        *)
 (* `packet_left_line`, `seal_inputs`).                                     *)
 (*                                                                         *)

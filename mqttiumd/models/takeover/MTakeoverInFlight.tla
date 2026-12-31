@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* MTakeoverInFlight: a client connects again while frames of its session  *)
 (* are in flight on its previous connection, as written in                 *)
-(* crates/mqttiumd/src/runtime.rs (`connect`, `start_takeover`,            *)
+(* crates/mqttiumd/src/runtime/ (`connect`, `start_takeover`,              *)
 (* `pump_will_connects`, `close`, `finish_close`, `collect_written`),      *)
 (* net.rs (`ConnCore::stop`, `Connection::close`,                          *)
 (* `ConnCore::finish_task`) and crates/mqttiumd-core/src/owner.rs          *)

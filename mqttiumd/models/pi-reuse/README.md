@@ -167,7 +167,7 @@ allocator itself is in
 The TCP predicates are `Runtime::packet_at`,
 `Runtime::ack_target` and `Sink::try_submit`, for
 `Effect::EmitPublish`, in
-[`runtime.rs`](../../crates/mqttiumd/src/runtime.rs); reader-channel regression
+[`runtime/`](../../crates/mqttiumd/src/runtime/); reader-channel regression
 tests are in [`runtime_tests.rs`](../../crates/mqttiumd/src/runtime_tests.rs).
 The exact finite minimum over PIs models the production allocator's policy;
 its live-count-plus-one search bound is established separately by the code,

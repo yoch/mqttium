@@ -8,7 +8,7 @@ proof of that code, and none replaces its tests.
 
 | Module | Code | Question |
 | - | - | - |
-| `MWake` | `crates/mqttiumd/src/wake.rs` (`Wake`, `Signalled`), the main loop of `runtime.rs`, the worker loop of `writer.rs` | Can a value published towards a waiting thread stay unseen until the timeout of `Wake::wait`? |
+| `MWake` | `crates/mqttiumd/src/wake.rs` (`Wake`, `Signalled`), the main loop of `runtime/`, the worker loop of `writer.rs` | Can a value published towards a waiting thread stay unseen until the timeout of `Wake::wait`? |
 | `MWakeHold` | `Loop::run_ready` and `retire` in `crates/mqttiumd/src/net/reactor.rs`; `ConnCore::mark_active`, `ConnCore::buffer_core_wake`, `hold_core_wakes`, `flush_core_wakes`, `ReadyQueue::push_batch` in `net.rs`; `Runtime::connections_at` | Can an id or a wake a reactor thread holds during its pass stay unseen by the coordinator once the reactor sleeps or retires a task? |
 | `MReactorWake` | `crates/mqttiumd/src/net/reactor.rs` (`Link::notify`, `Shared::send`, `Shared::kick`, `Shared::release`, `Shared::sleep`, `Reactors::hold`, `run`), `ConnCore::try_send_outgoing` in `net.rs` | Can a frame the core published stay in its lane until readiness, a tick or the timeout of the poll, once the core's hold is released? |
 | `MLaneOwed` | `ConnCore::push_incoming_batch`, `ConnCore::flush_held_incoming`, `ConnCore::flush_reports`, `IncomingBatch::finish` in `net.rs`; `Link::owe`, `Link::consumed`; record 0046 | Is a value a full lane refused published, and by what? Does input pressure ever end a task? |
@@ -485,7 +485,7 @@ its verdict is credited only if the same trace with its checks moved under
 the lock is accepted.
 Nothing is established about another schedule, the stress test
 `no_published_item_waits_for_the_timeout`, the runtime's served loops
-(`runtime.rs`, `writer.rs`) or a branch the run did not
+(`runtime/`, `writer.rs`) or a branch the run did not
 take.
 
 **The run.** It is ordered by the test without a sleep: producer2 takes the

@@ -6,7 +6,7 @@
 (* crates/mqttiumd/src/net.rs (`ConnCore`, `OutgoingState`,                *)
 (* `ToCoreState`, `StalledState`, `Task`), net/tls.rs                      *)
 (* (`Task`, `Machine`), net/reactor.rs (`retire`), runtime/sink.rs         *)
-(* (`Sink::try_submit`) and runtime.rs (`collect_written`, `close`,        *)
+(* (`Sink::try_submit`) and runtime/ (`collect_written`, `close`,          *)
 (* `finish_close`, the closing flush and the close facts).                 *)
 (*                                                                         *)
 (* Scope: one connection. The core produces its frames and consumes their  *)

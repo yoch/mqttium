@@ -5,7 +5,7 @@
 (* `retire` in crates/mqttiumd/src/net/reactor.rs; `ConnCore::mark_active`, *)
 (* `ConnCore::buffer_core_wake`, `hold_core_wakes`, `flush_core_wakes`,     *)
 (* `ReadyQueue::push_batch` in crates/mqttiumd/src/net.rs; the coordinator  *)
-(* side in `Runtime::connections_at` (runtime.rs) and `Wake` (wake.rs).    *)
+(* side in `Runtime::connections_at` (runtime/) and `Wake` (wake.rs).      *)
 (*                                                                         *)
 (* A task turn publishes a fact into its lane, then `mark_active`:         *)
 (*                                                                         *)

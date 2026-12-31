@@ -3,7 +3,7 @@
 A packet that the broker received whole before the end of its connection is
 taken first, as if the client had stayed. `MEndWaits` states how the end waits
 for it, and that no such wait lasts for ever. It is a refinement model of
-`crates/mqttiumd/src/runtime.rs`; it is not a proof of that code.
+`crates/mqttiumd/src/runtime/`; it is not a proof of that code.
 
 ## The rule
 

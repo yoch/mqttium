@@ -39,7 +39,7 @@ data, a partial packet) may arrive at any time, again and again. A Keep
 Alive peer may send a second PINGREQ after its first was recorded
 (`MaxPkts = 2`), which moves the basis a deferral was opened for.
 
-The coordinator (`crates/mqttiumd/src/runtime.rs`). A pass reads its clock
+The coordinator (`crates/mqttiumd/src/runtime/`). A pass reads its clock
 (`Runtime::turn_at`), takes the index entries due at that instant
 (`PeerDeadlines::take_due`: popped when the deadline still is due, slid to
 it otherwise), visits the connection when popped or when its lane holds a

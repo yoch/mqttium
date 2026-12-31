@@ -16,7 +16,7 @@
 (* first active input turn records it. A TLS input turn reads at most      *)
 (* BURST times, and every read is followed by the parser.                  *)
 (*                                                                         *)
-(* Coordinator (runtime.rs): a pass at its instant `now` takes the entries *)
+(* Coordinator (runtime/): a pass at its instant `now` takes the entries   *)
 (* of the deadline index due at `now` (PeerDeadlines::take_due), visits    *)
 (* the connection (takes its input lane, then Runtime::peer_deadline_check *)
 (* when a deadline is due or the CONNECT is pending), re-arms the entry,   *)
