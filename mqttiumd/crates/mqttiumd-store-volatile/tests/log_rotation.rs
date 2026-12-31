@@ -32,10 +32,11 @@ use mqttiumd_lab::store::conformance::{
 use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::progress::{Progress, advance};
 use mqttiumd_store_api::{
-    AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, RunLimits, Shares,
+    AdminCommand, Budget, DurableState, DurableStore, Limits, ReadError, ReceiptLimit, RunLimits,
+    Shares,
 };
 use mqttiumd_store_sqlite::{OpenError, StoragePolicy, apply_policy, inspect, inspect_policy};
-use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
+use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, Report, StoreHook, StorePoint};
 use mqttiumd_store_volatile::{Contents, LogStore, VolatileHandle};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -350,6 +351,21 @@ struct Run {
     worker_first: bool,
     /// Last: removed once the store is dropped.
     dir: TempDir,
+}
+
+/// What `store` has to tell the operator now, in order.
+fn reports(store: &mut LogStore) -> Vec<Report> {
+    let now = Instant::now();
+    std::iter::from_fn(|| store.take_report(now)).collect()
+}
+
+/// Presents to `store` a write that says why it is refused, that of a clock.
+fn ask(store: &mut LogStore) -> Result<(), ReadError> {
+    use mqttiumd_lab::store::retained_conformance::expiry::{at, reading};
+    let clock = store.snapshot()?.session_clock;
+    store
+        .checkpoint_session_clock(clock, reading(at(1)))
+        .map(drop)
 }
 
 impl Run {
@@ -1474,7 +1490,8 @@ fn promotion_whose_name_is_replaced(at_the_cap: bool) {
         assert_eq!(position(&script, 0, StorePoint::PromotedRenamed), None);
         open.send(()).unwrap();
         await_image(&run.world.store);
-        assert_eq!(run.step_once(), Ok(false), "refused by its own promotion");
+        let refused = ask(&mut run.world.store);
+        assert_eq!(refused, Err(ReadError::Io), "refused by its own promotion");
     } else {
         run.worker_first = true;
         run.step_until(|_| position(&script, 0, StorePoint::PromotedRenamed).is_some());
@@ -1487,10 +1504,7 @@ fn promotion_whose_name_is_replaced(at_the_cap: bool) {
             repaired, None,
             "a frame refused at the promotion is refused for the repair still due"
         );
-        assert!(
-            !run.world.store.refused_at_cap() && !run.world.store.is_stalled(),
-            "a repair due is neither a temporary refusal nor a stall"
-        );
+        assert!(!run.world.store.is_stalled(), "a repair due is no stall");
     } else {
         assert!(repaired.is_some(), "the write that promoted repairs");
     }
@@ -1716,11 +1730,8 @@ fn a_failing_repair_is_attempted_again_after_a_time_not_on_every_write() {
             .count()
     };
     assert_eq!(attempts(&script), 1, "the repair failed once");
-    assert_eq!(
-        run.world.store.take_checkpoint_failure_notice(),
-        Some("Io"),
-        "reported at the failure"
-    );
+    let told = reports(&mut run.world.store);
+    assert_eq!(told, [Report::Failed("Io")], "reported at the failure");
     let held = run.world.store.snapshot().unwrap();
     for _ in 0..5 {
         assert_eq!(run.step(), Ok(false), "refused while the repair is due");
@@ -1765,15 +1776,14 @@ fn a_rotation_that_cannot_begin_is_reported_at_once() {
         run.step_until(|r| r.world.store.checkpoint_stats().failures == 1);
         assert!(!run.next().exists(), "{point:?}: no rotation");
         let store = &mut run.world.store;
-        assert_eq!(store.take_checkpoint_failure_notice(), Some("Io"));
-        assert_eq!(store.take_checkpoint_failure_notice(), None);
+        assert_eq!(reports(store), [Report::Failed("Io")]);
         run.step_until(|r| r.world.store.checkpoint_stats().failures == 2);
         let store = &mut run.world.store;
-        assert_eq!(store.take_checkpoint_failure_notice(), None, "{point:?}");
-        assert!(!store.take_recovery_notice(), "{point:?}: not over");
+        assert_eq!(reports(store), [], "{point:?}: not over");
         script.lock().unwrap().broken = false;
         run.step_until(|r| r.world.store.checkpoint_stats().rotations == 1 && !r.next().exists());
-        assert!(run.world.store.take_recovery_notice(), "{point:?}: over");
+        let told = reports(&mut run.world.store);
+        assert_eq!(told, [Report::Recovered], "{point:?}: over");
         let expected = run.world.store.snapshot().unwrap();
         let Run {
             dir, path, world, ..
@@ -1917,8 +1927,9 @@ fn a_start_completes_a_rotation_only_where_its_first_frames_need_it() {
         .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         assert_eq!(store.checkpoint_bytes(), bytes);
         assert_eq!(!copy.next().exists(), completed, "{what}");
-        let notice = store.take_checkpoint_failure_notice();
-        assert_eq!(notice.is_some(), full, "{what}: {notice:?}");
+        let told = reports(&mut store);
+        let failed = matches!(told[..], [Report::Failed(_)]);
+        assert_eq!((failed, told.is_empty()), (full, !full), "{what}: {told:?}");
         let clock = store.snapshot().unwrap().session_clock;
         store
             .checkpoint_session_clock(clock, reading(at(1)))
@@ -2760,13 +2771,10 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         "{stats:?}"
     );
     assert!(run.world.store.is_checkpoint_stalled());
-    assert!(run.world.store.take_checkpoint_stall_notice(), "reported");
-    assert!(!run.world.store.take_checkpoint_stall_notice(), "once");
+    assert_eq!(reports(&mut run.world.store), [Report::Late]);
     assert_eq!(run.step_once(), Ok(false));
-    assert!(
-        !run.world.store.take_checkpoint_stall_notice(),
-        "once per episode"
-    );
+    let told = reports(&mut run.world.store);
+    assert_eq!(told, [], "once while the image is written");
     assert_eq!(second_process_opens(&run.path), "WriterAlive");
     assert!(
         !expired.load(Ordering::Acquire),
@@ -2830,10 +2838,7 @@ fn a_worker_that_ends_within_the_wait_at_the_cap_holds_no_frame() {
     }
     let stats = run.world.store.checkpoint_stats();
     assert_eq!((stats.cap_waits, stats.cap_stalls), (1, 0), "{stats:?}");
-    assert!(
-        !run.world.store.take_checkpoint_stall_notice(),
-        "nothing reported"
-    );
+    assert_eq!(reports(&mut run.world.store), [], "nothing reported");
     let expected = run.world.store.snapshot().unwrap();
     let Run {
         dir, path, world, ..
@@ -3083,15 +3088,7 @@ fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
 
     let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, true).unwrap();
     assert_eq!(store.snapshot().unwrap(), expected);
-    assert_eq!(
-        store.images_left_beside(),
-        [
-            suffixed(&path, ".snapshot.41.7.tmp"),
-            suffixed(&path, ".snapshot.41.8.tmp"),
-        ]
-    );
-    assert_eq!(store.take_leftover_notice(), Some(2), "reported");
-    assert_eq!(store.take_leftover_notice(), None, "once");
+    assert_eq!(reports(&mut store), [Report::LeftBeside(2)]);
     drop(store);
     for (name, bytes) in counted.iter().chain(&kept) {
         assert_eq!(
@@ -3510,8 +3507,8 @@ fn a_promotion_that_leaves_a_file_at_the_new_segment_name_stops_the_store() {
 
 /// A frame refused at the cap because the installation found an
 /// unexplained state (the store stalls) is not a temporary refusal at the
-/// cap: `refused_at_cap` stays false, so that maintenance is not deferred
-/// on a store that will never write again.
+/// cap, so that maintenance is not deferred on a store that will never write
+/// again.
 #[test]
 fn a_stall_met_at_the_cap_is_not_reported_as_a_cap_refusal() {
     let script = Arc::new(Mutex::new(Script::default()));
@@ -3524,15 +3521,14 @@ fn a_stall_met_at_the_cap_is_not_reported_as_a_cap_refusal() {
         vec![(StorePoint::CheckpointRenaming, run.path.clone())];
     open.send(()).unwrap();
     await_image(&run.world.store);
-    assert_eq!(run.step_once(), Ok(false));
+    let refused = ask(&mut run.world.store);
+    assert_eq!(refused, Err(ReadError::Io), "a stall is not temporary");
     assert!(
         run.world.store.is_stalled(),
         "the replaced image stalls the store"
     );
-    assert!(
-        !run.world.store.refused_at_cap(),
-        "a stall is reported as a temporary refusal at the cap"
-    );
+    let told = reports(&mut run.world.store);
+    assert_eq!(told, [Report::Stalled], "told once, and as nothing else");
 }
 
 /// A restarted process can have the process id of the one an interrupted
@@ -3607,34 +3603,17 @@ fn a_failure_run_ends_with_a_rotation_ended_by_its_repair() {
     assert!(!run.next().exists(), "the rotation ended");
     // The rotation, ended by its repair, ended the run of failures: its
     // end is reported, once.
-    assert!(
-        run.world.store.take_recovery_notice(),
-        "the end of the failure run is reported"
-    );
-    assert!(!run.world.store.take_recovery_notice(), "once");
+    let told = reports(&mut run.world.store);
+    assert_eq!(told, [Report::Failed("Io"), Report::Recovered]);
     run.worker_first = false;
     let (gate, open) = closed_gate();
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     run.step_to_the_cap();
-    assert_eq!(run.step_once(), Ok(false), "refused at the cap");
-    assert!(
-        run.world.store.refused_at_cap(),
-        "a write at the cap while the worker writes is taken for a failure"
-    );
-    // No longer behind a failure: a stall of its own, reported, and no
-    // refusal of a failure run.
-    assert!(
-        run.world.store.take_checkpoint_stall_notice(),
-        "a new stall, not one behind the ended failure run"
-    );
-    assert_eq!(
-        run.world
-            .store
-            .take_refusal_notice(std::time::Instant::now()),
-        None,
-        "no refusal of the ended failure run is reported"
-    );
+    let refused = ask(&mut run.world.store);
+    assert_eq!(refused, Err(ReadError::Unavailable), "refused at the cap");
+    // No longer behind a failure: late, and nothing else.
+    assert_eq!(reports(&mut run.world.store), [Report::Late]);
     drop(open);
 }
 
@@ -3649,6 +3628,7 @@ fn a_promotion_whose_directory_sync_keeps_failing_is_reported_once() {
         ..Script::default()
     }));
     let mut run = Run::new("promotion-sync-report", &script);
+    run.worker_first = true;
     run.step_until_reached(|_| {
         script
             .lock()
@@ -3659,16 +3639,7 @@ fn a_promotion_whose_directory_sync_keeps_failing_is_reported_once() {
     for _ in 0..4 {
         let _ = run.step_once();
     }
-    let first = run.world.store.take_checkpoint_failure_notice();
-    assert!(
-        first.is_some(),
-        "a promotion that is not durable is not reported"
-    );
-    assert_eq!(
-        run.world.store.take_checkpoint_failure_notice(),
-        None,
-        "once"
-    );
+    assert_eq!(reports(&mut run.world.store), [Report::Failed("Io")]);
 }
 
 /// A store left with a second segment, its checkpoint not yet installed
@@ -3745,9 +3716,11 @@ fn a_failing_promotion_at_the_cap_is_not_a_temporary_refusal() {
         script.lock().unwrap().seen.contains(&StorePoint::Promoting),
         "the promotion is attempted"
     );
-    assert!(
-        !run.world.store.refused_at_cap(),
-        "a failed promotion is reported as a temporary refusal"
+    let refused = ask(&mut run.world.store);
+    assert_eq!(
+        refused,
+        Err(ReadError::Io),
+        "a failed promotion is not temporary"
     );
 }
 
@@ -3772,7 +3745,7 @@ impl mqttiumd_contract::access::AccessCheck for ReadsNothing {
 /// holds none of the copies.
 #[test]
 fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_once() {
-    use mqttiumd_store_api::{PurgeScope, ReadError};
+    use mqttiumd_store_api::PurgeScope;
     let script = Arc::new(Mutex::new(Script::default()));
     let mut run = Run::new("cap-purge", &script);
     let (gate, open) = closed_gate();
@@ -3799,7 +3772,6 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
             Err(ReadError::Unavailable),
             "a page refused at the cap is not deferred"
         );
-        assert!(store.refused_at_cap());
         assert_eq!(store.snapshot().unwrap(), queued, "nothing was removed");
     }
     open.send(()).unwrap();
@@ -3841,7 +3813,7 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
 #[test]
 fn maintenance_whose_frame_found_no_room_is_deferred() {
     use mqttiumd_lab::store::retained_conformance::expiry::{at, reading, retained_value};
-    use mqttiumd_store_api::{PurgeScope, ReadError};
+    use mqttiumd_store_api::PurgeScope;
     let script = Arc::new(Mutex::new(Script::default()));
     let Run {
         dir: _dir,
@@ -3924,6 +3896,7 @@ fn a_promotion_failure_run_ends_with_one_recovery_report() {
         ..Script::default()
     }));
     let mut run = Run::new("promotion-recovery-report", &script);
+    run.worker_first = true;
     run.step_until_reached(|_| {
         script
             .lock()
@@ -3934,19 +3907,48 @@ fn a_promotion_failure_run_ends_with_one_recovery_report() {
     for _ in 0..3 {
         let _ = run.step_once();
     }
-    assert!(run.world.store.take_checkpoint_failure_notice().is_some());
-    assert!(!run.world.store.take_recovery_notice(), "no recovery yet");
+    let told = reports(&mut run.world.store);
+    assert_eq!(told, [Report::Failed("Io")], "no recovery yet");
     script.lock().unwrap().broken = false;
     assert_eq!(
         run.step_once(),
         Ok(true),
         "the sync succeeds, then the frame"
     );
-    assert!(
-        run.world.store.take_recovery_notice(),
-        "the end of the run is not reported"
-    );
-    assert!(!run.world.store.take_recovery_notice(), "once");
+    assert_eq!(reports(&mut run.world.store), [Report::Recovered]);
+}
+
+/// The names in the directory are not durable, and once they are the checkpoint
+/// finds no room. One failure is over, the other is not: the end is reported when
+/// a checkpoint is made.
+#[test]
+fn the_end_of_the_failures_is_reported_when_none_is_left() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::NextDirSync, StorePoint::DirectorySync],
+        break_at: Some(StorePoint::NextWritten),
+        ..Script::default()
+    }));
+    let mut run = Run::new("two-failures", &script);
+    run.world.store.set_retry_pause(Duration::ZERO);
+    run.step_until(|run| run.next().exists());
+    assert_eq!(run.step_once(), Ok(false), "no name is durable");
+    let told = reports(&mut run.world.store);
+    assert_eq!(told, [Report::Failed("Io")]);
+    await_image(&run.world.store);
+    script.lock().unwrap().fail_while_broken = vec![StorePoint::ImageWritten];
+    for _ in 0..3 {
+        assert_eq!(run.step_once(), Ok(true), "the names are durable");
+        await_image(&run.world.store);
+        assert_eq!(reports(&mut run.world.store), [], "no checkpoint is made");
+    }
+    assert!(run.world.store.checkpoint_stats().failures > 0);
+    {
+        let mut script = script.lock().unwrap();
+        (script.broken, script.break_at) = (false, None);
+    }
+    run.worker_first = true;
+    run.step_until(|run| !run.next().exists());
+    assert_eq!(reports(&mut run.world.store), [Report::Recovered], "over");
 }
 
 /// The repeated report of a refusal at the cap during a run of failed
@@ -3973,10 +3975,19 @@ fn the_refusal_report_stops_when_the_store_stalls() {
     }
     assert!(refused, "refused at the cap behind a failed image");
     let t0 = std::time::Instant::now();
-    assert!(matches!(
-        run.world.store.take_refusal_notice(t0),
-        Some((0, _))
-    ));
+    let store = &mut run.world.store;
+    let refusing = |since_ms| Report::Refusing {
+        cause: "Io",
+        since_ms,
+    };
+    let told: Vec<Report> = std::iter::from_fn(|| store.take_report(t0)).collect();
+    assert!(told.contains(&Report::Failed("Io")), "{told:?}");
+    assert_eq!(told.last(), Some(&refusing(0)));
+    let again = t0 + Duration::from_secs(30);
+    assert_eq!(store.report_due(), Some(again));
+    assert_eq!(store.take_report(again - Duration::from_millis(1)), None);
+    assert_eq!(store.take_report(again), Some(refusing(30_000)));
+    assert_eq!(store.take_report(again), None);
     // The next attempt installs a replaced image: the store stalls.
     {
         let mut s = script.lock().unwrap();
@@ -3990,17 +4001,11 @@ fn the_refusal_report_stops_when_the_store_stalls() {
         await_image(&run.world.store);
         let _ = run.step_once();
     }
-    let later = t0 + std::time::Duration::from_secs(31);
-    assert_eq!(
-        run.world.store.report_due(),
-        None,
-        "the writer still woken for it"
-    );
-    assert_eq!(
-        run.world.store.take_refusal_notice(later),
-        None,
-        "the refusal still reported beside the stall"
-    );
+    let store = &mut run.world.store;
+    assert_eq!(store.report_due(), None, "the writer still woken for it");
+    let later = again + Duration::from_secs(31);
+    assert_eq!(store.take_report(later), Some(Report::Stalled));
+    assert_eq!(store.take_report(later), None, "nothing beside the stall");
 }
 
 /// One flipped bit of the flags of a header this binary wrote is damage,

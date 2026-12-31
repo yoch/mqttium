@@ -14,6 +14,9 @@
 - With `mqttiumd_storage_mode log` or `durable`, a broker killed during a checkpoint
   starts without writing it first: it serves at once, even when the disk has no room
   for the checkpoint, and completes it meanwhile.
+- The journal says `log_checkpoint_saved` only once a checkpoint is made after some
+  that failed. It could say so while they still failed, or before the failure that
+  came after.
 - A client that sends a packet the broker refuses, then a DISCONNECT, while an
   earlier message waits for its place: the refusal always decides now, with its own
   reason. When the refusal was that of a SUBSCRIBE or an UNSUBSCRIBE whose answer is

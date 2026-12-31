@@ -29,7 +29,7 @@ use mqttiumd_store_api::{
     ReceiptLimit, RunLimits, Shares, UnknownCause,
 };
 use mqttiumd_store_sqlite::{acquire_writer_lock, save_state_atomic};
-use mqttiumd_store_volatile::log::{ChangesGate, LogWritePoint, StoreHook, StorePoint};
+use mqttiumd_store_volatile::log::{ChangesGate, LogWritePoint, Report, StoreHook, StorePoint};
 use mqttiumd_store_volatile::{Contents, LogStore, OpenError};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -792,10 +792,8 @@ fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes(
         .store
         .set_store_hook(Some(image_vanishes(dir.clone())));
     world.store.set_checkpoint_bytes(0);
-    assert!(
-        !world.store.take_stall_notice(),
-        "a healthy store has no stall"
-    );
+    let now = std::time::Instant::now();
+    assert_eq!(world.store.take_report(now), None, "a healthy store");
     let first = world.admission(1, 1, b"first", &[world.b]);
     assert!(
         world.store.apply(&first).committed_now(),
@@ -822,8 +820,9 @@ fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes(
         );
         seq += 1;
     }
-    assert!(world.store.take_stall_notice(), "the stall is reported");
-    assert!(!world.store.take_stall_notice(), "once");
+    let told: Vec<Report> = std::iter::from_fn(|| world.store.take_report(now)).collect();
+    let stalls = told.iter().filter(|report| **report == Report::Stalled);
+    assert_eq!(stalls.count(), 1, "the stall is told once: {told:?}");
     let held = world.store.snapshot().unwrap();
     let stalled_log = std::fs::read(&log_path).expect("the log");
     let mut next_path = log_path.clone();
@@ -846,7 +845,7 @@ fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes(
         stalled_next
     );
     assert_eq!(world.store.snapshot().unwrap(), held);
-    assert!(!world.store.take_stall_notice(), "still reported once");
+    assert_eq!(world.store.take_report(now), None, "still told once");
     drop(world);
     let _ = std::fs::remove_dir_all(&dir);
 }

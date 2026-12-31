@@ -201,7 +201,7 @@ impl StoreBackend {
     /// the database that look like images an earlier binary left.
     fn report_stall(&mut self, events: &Events, now: Instant) {
         if let Self::Log(store) = self {
-            report_log_stall(store, events, now);
+            report_log(store, events, now);
         }
     }
 
@@ -273,7 +273,7 @@ impl StoreBackend {
                             "log_checkpoint_failed",
                             json!({"details":{"cause":read_err.code(),"forced":true}}),
                         );
-                        report_log_stall(store, events, now);
+                        report_log(store, events, now);
                         Err(Failure::read(read_err, ReadPhase::Snapshot))
                     }
                 }
@@ -359,49 +359,34 @@ fn log_test_controls(store: &mut StoreBackend, hooks: &Hooks) {
     })));
 }
 
-/// Reports once that `store` stalled, with a reopen as the recovery; once
-/// per episode that writes at the cap are refused while the worker writes
-/// the checkpoint image, which ends by itself when the image is written;
-/// and once the count of files beside the database the open kept although
-/// they look like images an earlier binary left (an operator's backup can
-/// have that name): theirs to remove.
-fn report_log_stall(store: &mut mqttiumd_store_volatile::LogStore, events: &Events, now: Instant) {
-    if store.take_stall_notice() {
-        let _ = events.emit(
-            "log_store_stalled",
-            json!({"details":{"cause":"checkpoint_rename_undetermined","recovery":"reopen"}}),
-        );
-    }
-    // Every episode not yet reported: two can end between two passes.
-    while store.take_checkpoint_stall_notice() {
-        let _ = events.emit(
-            "log_checkpoint_stalled",
-            json!({"details":{"cause":"image_write_pending","recovery":"automatic"}}),
-        );
-    }
-    if let Some(cause) = store.take_checkpoint_failure_notice() {
-        let _ = events.emit(
-            "log_checkpoint_failed",
-            json!({"details":{"cause":cause,"forced":false}}),
-        );
-    }
-    // Frames refused at the cap during a run of failed images: at its
-    // entry, then every 30 s on the writer's clock (`snapshot_due` wakes
-    // the writer for it), with the time since the entry.
-    if let Some((refusing_since_ms, cause)) = store.take_refusal_notice(now) {
-        let _ = events.emit(
-            "log_checkpoint_failed",
-            json!({"details":{"cause":cause,"forced":false,"refusing_since_ms":refusing_since_ms}}),
-        );
-    }
-    if store.take_recovery_notice() {
-        let _ = events.emit("log_checkpoint_saved", json!({"details":{"forced":false}}));
-    }
-    if let Some(images) = store.take_leftover_notice() {
-        let _ = events.emit(
-            "log_store_leftovers",
-            json!({"details":{"images":images,"cleanup":"operator"}}),
-        );
+/// Journals what `store` has to tell the operator, in the order it happened.
+fn report_log(store: &mut mqttiumd_store_volatile::LogStore, events: &Events, now: Instant) {
+    use mqttiumd_store_volatile::log::Report;
+    while let Some(report) = store.take_report(now) {
+        let (event, details) = match report {
+            Report::Stalled => (
+                "log_store_stalled",
+                json!({"cause":"checkpoint_rename_undetermined","recovery":"reopen"}),
+            ),
+            Report::Late => (
+                "log_checkpoint_stalled",
+                json!({"cause":"image_write_pending","recovery":"automatic"}),
+            ),
+            Report::Failed(cause) => (
+                "log_checkpoint_failed",
+                json!({"cause":cause,"forced":false}),
+            ),
+            Report::Refusing { cause, since_ms } => (
+                "log_checkpoint_failed",
+                json!({"cause":cause,"forced":false,"refusing_since_ms":since_ms}),
+            ),
+            Report::Recovered => ("log_checkpoint_saved", json!({"forced":false})),
+            Report::LeftBeside(images) => (
+                "log_store_leftovers",
+                json!({"images":images,"cleanup":"operator"}),
+            ),
+        };
+        let _ = events.emit(event, json!({ "details": details }));
     }
 }
 
@@ -3614,8 +3599,9 @@ fn before_group_commit(_members: &[Member], _lane: &mut OwnerLane) {}
 /// (`WRITER_STEPS`).
 #[cfg_attr(not(all(test, feature = "test-hooks")), allow(dead_code))]
 pub(crate) enum WriterStep<'a> {
-    /// The store call of a group returned success: its commit is done.
-    Committed(&'a [Member]),
+    /// The store answered a group: what it committed is done, as the answer to
+    /// each member says.
+    Answered(&'a [Member]),
     /// The coordinator's `Stop` was taken: `Stopped` is queued.
     StopTaken,
 }
@@ -4225,8 +4211,10 @@ impl Member {
     }
 }
 
-/// Applies `commands` in one commit (record 0045), and whether it did: the
-/// caller bounds a group, and an oversized one is applied one by one.
+/// Presents `commands` to the store as one group (record 0045), and whether it
+/// took it: the caller bounds a group, and an oversized one is applied one by
+/// one. A store may commit a group in several parts; each command has its own
+/// answer.
 fn apply_together(
     store: &mut StoreBackend,
     commands: &[&mqttiumd_contract::command::Command],
@@ -4314,7 +4302,7 @@ fn commit_pass(
         crate::model_trace::emit(|| trace_group_call("StoreCall"));
     }
     let (mut applied, mut together) = apply_together(store, &commands);
-    // Whether others shared the commit of a session command, and of an
+    // Whether others were presented with a session command, and with an
     // ordinary one.
     let mut shared = (together && count > 1, together && count > 1);
     if of_sessions > 0
@@ -4339,7 +4327,7 @@ fn commit_pass(
         if together {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| trace_group_returned(store, members, &ordinary));
-            writer_step(WriterStep::Committed(members));
+            writer_step(WriterStep::Answered(members));
         } else {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| trace_group_call("GroupAppliedApart"));

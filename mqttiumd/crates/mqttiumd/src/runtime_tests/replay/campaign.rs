@@ -3455,7 +3455,7 @@ pub(super) fn watch_commits(wire: &SharedWire) {
     let wire = Rc::clone(wire);
     WRITER_STEPS.with(|seam| {
         *seam.borrow_mut() = Some(Box::new(move |step: WriterStep<'_>| {
-            if let WriterStep::Committed(members) = step {
+            if let WriterStep::Answered(members) = step {
                 let mut wire = wire.borrow_mut();
                 wire.last_commit = members.iter().map(|member| member.operation()).collect();
                 wire.last_payloads = members

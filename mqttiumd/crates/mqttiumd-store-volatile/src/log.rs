@@ -85,7 +85,10 @@ use crate::replay::Page;
 use crate::{GroupRefused, Owners, Ruling, VolatileStore};
 
 mod handover;
+mod health;
 mod recovery;
+use health::Health;
+pub use health::{REFUSAL_REPORT_EVERY, Report};
 use recovery::{LogPaths, LogRead, Segment, read_log, take_up};
 
 /// Exact I/O boundaries of one prepared journal frame in instrumented builds.
@@ -295,7 +298,7 @@ pub struct CheckpointStats {
     /// Frames refused at the cap, for any reason.
     pub cap_refusals: u64,
     /// Of those, frames refused at once because the worker was still
-    /// writing the image (`LogStore::take_checkpoint_stall_notice`).
+    /// writing the image ([`Report::Late`]).
     pub cap_stalls: u64,
 }
 
@@ -756,29 +759,29 @@ fn is_image_left_beside(path: &Path) -> bool {
         .is_ok_and(|same| same && &header == b"SQLite format 3\0")
 }
 
-/// The files beside the database at `path` that look like checkpoint
+/// How many files beside the database at `path` look like checkpoint
 /// images the binaries before the temporary directory of the store wrote
 /// there and a crash left: `<name>.snapshot.<pid>.<seq>.tmp` (`<name>` the
 /// file name of the database, `pid` and `seq` decimal) for which
 /// `is_image_left_beside` holds. Nothing is removed: an operator's own
 /// standalone SQLite backup can have that name, that header and no name
 /// of a store beside it, so the predicate cannot tell the two apart. They
-/// are reported (`LogStore::take_leftover_notice`), for the operator to
+/// are reported (`Report::LeftBeside`), for the operator to
 /// remove. Read under the writer lease; a directory that cannot be listed
 /// gives none.
-fn images_left_beside(path: &Path) -> Vec<PathBuf> {
+fn images_left_beside(path: &Path) -> usize {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return Vec::new();
+        return 0;
     };
     let dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+        return 0;
     };
     let prefix = format!("{name}.snapshot.");
-    let mut found: Vec<PathBuf> = entries
+    entries
         .flatten()
         .filter(|entry| {
             entry
@@ -788,11 +791,8 @@ fn images_left_beside(path: &Path) -> Vec<PathBuf> {
                 .and_then(|rest| rest.strip_suffix(".tmp"))
                 .is_some_and(is_pid_seq)
         })
-        .map(|entry| entry.path())
-        .filter(|image| is_image_left_beside(image))
-        .collect();
-    found.sort();
-    found
+        .filter(|entry| is_image_left_beside(&entry.path()))
+        .count()
 }
 
 /// Removes the temporary files that a crash or a panicked worker left in
@@ -1123,11 +1123,11 @@ struct Rotation {
 }
 
 enum Checkpoint {
-    /// The state at `R1`, not yet installed at `<path>`: attempted once
-    /// the log reaches `retry_at` bytes in all (at once the first time).
+    /// The state at `R1`, not yet installed at `<path>`: attempted at once, or
+    /// again when the attempt that failed says.
     Pending {
         state: Arc<StateView>,
-        retry_at: u64,
+        retry: Option<Retry>,
     },
     /// The worker writes the state at `R1`: what changed into `<path>`, or
     /// an image of the whole under a temporary name.
@@ -1138,9 +1138,19 @@ enum Checkpoint {
         /// without a result if it panicked. The writer reads the result
         /// here and never joins the thread on the request path.
         done: ImageDone,
+        /// A frame was refused at the cap meanwhile.
+        late: bool,
     },
     /// `<path>` names the checkpoint at `R1`.
     Installed,
+}
+
+/// When a checkpoint that failed is attempted again: once the log reaches `at`
+/// bytes in all, and after a time.
+#[derive(Clone, Copy)]
+struct Retry {
+    at: u64,
+    after: Instant,
 }
 
 /// The end of the worker's image, and what the image completed so far.
@@ -1178,10 +1188,21 @@ impl ImageDone {
 /// the file appended to, and at an explicit checkpoint: the whole state
 /// checkpointed at the current revision, then a fresh log rooted there. No
 /// frame is written meanwhile, so the revision stays put.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Repair {
-    Checkpoint,
+    /// After an attempt that failed: the state that it was to write, and when
+    /// it is made again.
+    Checkpoint {
+        state: Option<Box<StateView>>,
+        retry_after: Option<Instant>,
+    },
     Log,
+}
+
+impl Repair {
+    const WHOLE: Self = Self::Checkpoint {
+        state: None,
+        retry_after: None,
+    };
 }
 
 /// A started image worker, and what its end is known by.
@@ -1269,65 +1290,13 @@ pub struct LogStore {
     rotation: Option<Rotation>,
     /// Set while the log must be repaired before anything is appended.
     repair: Option<Repair>,
-    /// The last frame was refused at the cap of `.mlog.next`.
-    cap_refused: bool,
     /// Workers whose result was read and whose threads may still be ending.
     ended_workers: Vec<JoinHandle<()>>,
-    /// The state that a repair could not write yet, where the file keeps the
-    /// contents.
-    repair_state: Option<StateView>,
-    /// A failed repair is not attempted again before a frame until then.
-    repair_after: Option<Instant>,
     /// A rename in the directory of the store whose directory sync failed:
     /// it is synced again before any frame or step that relies on it.
     dir_sync_due: bool,
-    /// The names of the store are not what this store left: nothing more
-    /// is written until a reopen validates them.
-    stalled: bool,
-    /// Whether the stall was reported ([`LogStore::take_stall_notice`]).
-    stall_reported: bool,
-    /// A frame was refused at the cap while the worker was still writing
-    /// the image: cleared when that worker's result is read.
-    image_stall: bool,
-    /// Episodes of `image_stall` not yet reported
-    /// ([`LogStore::take_checkpoint_stall_notice`]): an episode that ended
-    /// before the report was read is still reported.
-    image_stalls_unreported: u32,
-    /// A checkpoint attempt failed and none has completed since: the image
-    /// is not merely late, and refusals at the cap are not temporary.
-    image_failed: bool,
-    /// A run of failures of the steps after the image (a directory sync
-    /// still due, a promotion not made) is reported: until a sync or a
-    /// promotion succeeds.
-    sync_failure_reported: bool,
-    /// The cause of the first failure of the current run of failures, not
-    /// yet reported ([`LogStore::take_checkpoint_failure_notice`]).
-    failure_notice: Option<&'static str>,
-    /// The last frame refused at the cap was refused for a recoverable
-    /// cause: an image write in progress, or a failed image whose retry
-    /// is due (no directory sync owed, no promotion failed): temporary.
-    cap_temporary: bool,
-    /// Frames are refused at the cap during a run of failed images.
-    refusing: bool,
-    /// When the refusal during that run was first reported, on the
-    /// writer's clock (`take_refusal_notice`).
-    refusal_started: Option<Instant>,
-    /// When it is reported again.
-    refusal_report_at: Option<Instant>,
-    /// A run of failures ended, not yet reported
-    /// ([`LogStore::take_recovery_notice`]).
-    recovery_unreported: bool,
-    /// The cause of the first failure of the current run of failed images.
-    failure_cause: Option<&'static str>,
-    /// What looks like checkpoint images an earlier binary left beside the
-    /// database, found at the open and kept (`images_left_beside`).
-    left_beside: Vec<PathBuf>,
-    /// Whether they were reported ([`LogStore::take_leftover_notice`]).
-    left_beside_reported: bool,
+    health: Health,
     points: Points,
-    /// A failed checkpoint is not attempted again before this instant,
-    /// unless the log grew by the threshold.
-    retry_after: Option<Instant>,
     stats: CheckpointStats,
     #[cfg(feature = "log-write-points")]
     retry_pause: Option<Duration>,
@@ -1672,7 +1641,6 @@ impl LogStore {
                 }
                 let temp_dir = own_temp_dir(&mut points, path)?;
                 remove_leftover_temps(&temp_dir);
-                let left_beside = images_left_beside(path);
                 let mut store = VolatileStore::create(incarnation, run.limits);
                 store.owners = Owners(policy.clone());
                 store.follow_file()?;
@@ -1685,61 +1653,22 @@ impl LogStore {
                     contents,
                 };
                 save_state_in(&mut points, &mut at, &store.share_for_file())?;
-                let (wal, footer_key) =
+                let (file, key) =
                     write_fresh_wal_atomic(&mut points, &at.temp_dir, &wal_path, incarnation, 0)?;
-                return Ok(Self {
+                let segment = Segment {
+                    file,
+                    key,
+                    len: WAL_HEADER_LEN,
+                    alloc_len: WAL_HEADER_LEN,
+                };
+                return Ok(Self::on(
                     store,
                     at,
-                    wal_path,
-                    wal,
-                    footer_key,
-                    wal_len: WAL_HEADER_LEN,
-                    wal_alloc_len: WAL_HEADER_LEN,
-                    cut_pending: false,
+                    (segment, 0),
+                    None,
                     checkpoint_bytes,
-                    durability: Durability::Available,
-                    compact_at: checkpoint_bytes,
-                    next_path,
-                    wal_base_rev: 0,
-                    rotation: None,
-                    repair: None,
-                    cap_refused: false,
-                    ended_workers: Vec::new(),
-                    repair_state: None,
-                    repair_after: None,
-                    dir_sync_due: false,
-                    stalled: false,
-                    stall_reported: false,
-                    image_stall: false,
-                    image_stalls_unreported: 0,
-                    image_failed: false,
-                    sync_failure_reported: false,
-                    failure_notice: None,
-                    cap_temporary: false,
-                    refusing: false,
-                    refusal_started: None,
-                    refusal_report_at: None,
-                    recovery_unreported: false,
-                    failure_cause: None,
-                    left_beside,
-                    left_beside_reported: false,
                     points,
-                    retry_after: None,
-                    stats: CheckpointStats::default(),
-                    #[cfg(feature = "log-write-points")]
-                    retry_pause: None,
-                    #[cfg(feature = "log-write-points")]
-                    cap_wait_asked: None,
-                    #[cfg(feature = "log-write-points")]
-                    image_gate: None,
-                    #[cfg(feature = "log-write-points")]
-                    changes_gate: None,
-                    #[cfg(feature = "log-write-points")]
-                    teardown_gate: None,
-                    #[cfg(feature = "log-write-points")]
-                    write_hook: None,
-                    encode_buf: Vec::new(),
-                });
+                ));
             }
         }
 
@@ -1786,7 +1715,6 @@ impl LogStore {
         // Under the lease, before recovery or a rotation writes any.
         let temp_dir = own_temp_dir(&mut points, path)?;
         remove_leftover_temps(&temp_dir);
-        let left_beside = images_left_beside(path);
         let Named::File(id) = named(path).map_err(OpenError::WriterLock)? else {
             return Err(OpenError::Corrupt);
         };
@@ -1847,51 +1775,47 @@ impl LogStore {
                 (segment, checkpoint_rev)
             }
         };
-        let Segment {
-            file: wal,
-            key: footer_key,
-            len: wal_len,
-            alloc_len: wal_alloc_len,
-        } = segment;
-
-        Ok(Self {
+        Ok(Self::on(
             store,
             at,
-            wal_path,
-            wal,
-            footer_key,
-            wal_len,
-            wal_alloc_len,
+            (segment, wal_base_rev),
+            rotation,
+            checkpoint_bytes,
+            points,
+        ))
+    }
+
+    /// A store on the `segment` that follows the state at its base revision.
+    fn on(
+        store: VolatileStore,
+        at: StateAt,
+        (segment, wal_base_rev): (Segment, u64),
+        rotation: Option<Rotation>,
+        checkpoint_bytes: u64,
+        points: Points,
+    ) -> Self {
+        let mut health = Health::default();
+        health.left_beside(images_left_beside(&at.path));
+        Self {
+            store,
+            wal_path: wal_path_for(&at.path),
+            next_path: next_path_for(&at.path),
+            at,
+            wal: segment.file,
+            footer_key: segment.key,
+            wal_len: segment.len,
+            wal_alloc_len: segment.alloc_len,
             cut_pending: false,
             checkpoint_bytes,
             durability: Durability::Available,
             compact_at: checkpoint_bytes,
-            next_path,
             wal_base_rev,
             rotation,
             repair: None,
-            cap_refused: false,
             ended_workers: Vec::new(),
-            repair_state: None,
-            repair_after: None,
             dir_sync_due: false,
-            stalled: false,
-            stall_reported: false,
-            image_stall: false,
-            image_stalls_unreported: 0,
-            image_failed: false,
-            sync_failure_reported: false,
-            failure_notice: None,
-            cap_temporary: false,
-            refusing: false,
-            refusal_started: None,
-            refusal_report_at: None,
-            recovery_unreported: false,
-            failure_cause: None,
-            left_beside,
-            left_beside_reported: false,
+            health,
             points,
-            retry_after: None,
             stats: CheckpointStats::default(),
             #[cfg(feature = "log-write-points")]
             retry_pause: None,
@@ -1906,7 +1830,7 @@ impl LogStore {
             #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),
-        })
+        }
     }
 
     /// Puts the store under the limits of this run. A replay decides the
@@ -1963,7 +1887,7 @@ impl LogStore {
         }
         match self.advance_rotation(Advance::Join) {
             // Kept for the report of a failed checkpoint.
-            Err(_) if !self.stalled && self.wal_len < self.cap() => Ok(()),
+            Err(_) if !self.is_stalled() && self.wal_len < self.cap() => Ok(()),
             done => done,
         }
     }
@@ -1983,106 +1907,28 @@ impl LogStore {
     /// until the store is reopened, which reads which checkpoint holds.
     #[must_use]
     pub fn is_stalled(&self) -> bool {
-        self.stalled
+        self.health.is_stalled()
     }
 
-    /// True once, the first time it is asked after the store stalled: the
-    /// transition to report to the operator, with a reopen as the recovery.
-    /// A stall happens in a checkpoint the store starts by itself as well
-    /// as in [`compact`](Self::compact), whose error a threshold checkpoint
-    /// does not return.
-    pub fn take_stall_notice(&mut self) -> bool {
-        let notice = self.stalled && !self.stall_reported;
-        self.stall_reported |= notice;
-        notice
+    /// The next of what the store has to tell the operator, in the order it
+    /// happened, `now` being the clock of the writer.
+    pub fn take_report(&mut self, now: Instant) -> Option<Report> {
+        self.health.take_report(now)
     }
 
-    /// The files beside the database that the open found looking like
-    /// checkpoint images an earlier binary left there after a crash
-    /// (`<name>.snapshot.<pid>.<seq>.tmp`, a regular file of the effective
-    /// user with a SQLite header and no name of a store derived from it).
-    /// They are kept, as any `-journal` beside them: such a file may be an
-    /// operator's own backup. Removing them is the operator's decision.
-    #[must_use]
-    pub fn images_left_beside(&self) -> &[PathBuf] {
-        &self.left_beside
-    }
-
-    /// Their count, once, the first time it is asked after an open that
-    /// found any: the notice to report to the operator. `None` afterwards
-    /// and when there are none.
-    pub fn take_leftover_notice(&mut self) -> Option<usize> {
-        if self.left_beside_reported || self.left_beside.is_empty() {
-            return None;
-        }
-        self.left_beside_reported = true;
-        Some(self.left_beside.len())
-    }
-
-    /// Whether the last frame was refused at the cap of `.mlog.next` (the
-    /// image still being written, or a failed checkpoint attempted again
-    /// too recently): nothing was written, and the same write can succeed
-    /// later with nothing else done. A failing medium, a stall or a repair
-    /// is not this. Read after a write answered as failed.
-    #[must_use]
-    pub fn refused_at_cap(&self) -> bool {
-        self.cap_refused
-    }
-
-    /// How often a refusal at the cap during a run of failed images is
-    /// reported again.
-    pub const REFUSAL_REPORT_EVERY: Duration = Duration::from_secs(30);
-
-    /// The refusal at the cap during a run of failed images, on the
-    /// writer's clock `now`: `Some(0)` the first time it is asked once
-    /// frames are refused there, then the milliseconds since that first
-    /// report every `REFUSAL_REPORT_EVERY`, each with the cause of the
-    /// run's first failure; `None` between, and when no such refusal is in
-    /// progress.
-    pub fn take_refusal_notice(&mut self, now: Instant) -> Option<(u64, &'static str)> {
-        // A stall has its own report: the recoverable refusal is over.
-        if !self.refusing || self.stalled {
-            return None;
-        }
-        let cause = self.failure_cause.unwrap_or("Io");
-        let Some(started) = self.refusal_started else {
-            self.refusal_started = Some(now);
-            self.refusal_report_at = Some(now + Self::REFUSAL_REPORT_EVERY);
-            return Some((0, cause));
-        };
-        let due = self.refusal_report_at?;
-        if now < due {
-            return None;
-        }
-        self.refusal_report_at = Some(now + Self::REFUSAL_REPORT_EVERY);
-        let elapsed = now.saturating_duration_since(started).as_millis();
-        Some((u64::try_from(elapsed).unwrap_or(u64::MAX), cause))
-    }
-
-    /// When the refusal at the cap is next reported (`take_refusal_notice`),
-    /// for the writer's wait: `None` when no run of failed images refuses
-    /// frames, so that the writer is not woken for it. Reported at once
-    /// (the writer's next pass) when the refusal has not been reported yet.
+    /// When [`take_report`](Self::take_report) has one that no write brings,
+    /// for the writer's wait: `None` unless checkpoints that fail have frames
+    /// refused at the cap.
     #[must_use]
     pub fn report_due(&self) -> Option<Instant> {
-        if !self.refusing || self.stalled {
-            return None;
-        }
-        self.refusal_report_at
+        self.health.report_due()
     }
 
-    /// True once when a run of failures ended (the store writes again):
-    /// the recovery to report.
-    pub fn take_recovery_notice(&mut self) -> bool {
-        std::mem::take(&mut self.recovery_unreported)
-    }
-
-    /// The cause of a run of failed checkpoint attempts (the image, its
-    /// installation or its worker failed), once, the first time it is
-    /// asked after the run started: an operator is needed (no space, an
-    /// error of the medium). Attempts go on once a second meanwhile.
-    pub fn take_checkpoint_failure_notice(&mut self) -> Option<&'static str> {
-        self.failure_notice.take()
+    /// Nothing is written any more: what the names of the store lead to is not
+    /// known.
+    fn stall(&mut self) -> OpenError {
+        self.health.stall();
+        OpenError::Corrupt
     }
 
     /// Whether the worker of the checkpoint image is running and has not
@@ -2095,34 +1941,21 @@ impl LogStore {
         )
     }
 
-    /// Whether frames past the cap of `.mlog.next` are being refused because
-    /// the worker is still writing the image: the episode starts at the
-    /// first frame refused for that and ends when the worker is joined,
-    /// which the first write after it finished does, at once.
+    /// Whether a frame was refused at the cap of `.mlog.next` because the worker
+    /// is still writing the image: until its result is read, which the first
+    /// write after it finished does, at once. A worker that never finishes
+    /// holds the store's lease.
     #[must_use]
     pub fn is_checkpoint_stalled(&self) -> bool {
-        self.image_stall
-    }
-
-    /// True once per episode of [`is_checkpoint_stalled`](Self::is_checkpoint_stalled),
-    /// the first time it is asked: the transition to report. Nothing is to
-    /// be done by the operator: writes resume once the image is written. A
-    /// worker that never finishes holds the episode, and the store's lease.
-    pub fn take_checkpoint_stall_notice(&mut self) -> bool {
-        let notice = self.image_stalls_unreported > 0;
-        self.image_stalls_unreported = self.image_stalls_unreported.saturating_sub(1);
-        notice
-    }
-
-    /// The worker of the image was joined: an episode of refusals at the
-    /// cap, if any, is over.
-    fn image_joined(&mut self) {
-        self.image_stall = false;
+        matches!(
+            self.rotation.as_ref().map(|r| &r.checkpoint),
+            Some(Checkpoint::Writing { late: true, .. })
+        )
     }
 
     /// The cause of a write answered unknown before its frame was written.
     fn unwritten_cause(&self) -> UnknownCause {
-        if self.stalled {
+        if self.is_stalled() {
             UnknownCause::Stalled
         } else {
             UnknownCause::Commit
@@ -2237,7 +2070,7 @@ impl LogStore {
         self.settle_log()?;
         if self.store.revision > self.wal_base_rev {
             self.next_name_is_free()?;
-            self.repair = Some(Repair::Checkpoint);
+            self.repair = Some(Repair::WHOLE);
             self.repair_now()?;
         }
         // Frames that wrote nothing, which a crash left before their cut: they
@@ -2252,7 +2085,7 @@ impl LogStore {
         // every rename it made is durable: a promotion whose directory sync
         // failed is not.
         self.settle_cut()?;
-        self.settle_directory()?;
+        self.settle_names()?;
         self.store.let_go(usize::MAX);
         Ok(())
     }
@@ -2260,7 +2093,7 @@ impl LogStore {
     /// Completes what the log has in progress, a rotation or a repair, and makes
     /// its names durable.
     fn settle_log(&mut self) -> Result<(), OpenError> {
-        if self.stalled {
+        if self.is_stalled() {
             return Err(OpenError::Corrupt);
         }
         if self.repair.is_some() {
@@ -2272,7 +2105,7 @@ impl LogStore {
         if self.repair.is_some() {
             self.repair_now()?;
         }
-        self.settle_directory()
+        self.settle_names()
     }
 
     /// Rotates now, as a log that reached its threshold does, and waits for
@@ -2289,10 +2122,7 @@ impl LogStore {
     fn next_name_is_free(&mut self) -> Result<(), OpenError> {
         match named(&self.next_path).map_err(OpenError::WriterLock)? {
             Named::Missing => Ok(()),
-            Named::File(_) | Named::Other => {
-                self.stalled = true;
-                Err(OpenError::Corrupt)
-            }
+            Named::File(_) | Named::Other => Err(self.stall()),
         }
     }
 
@@ -2322,26 +2152,26 @@ impl LogStore {
             .points
             .sync(StorePoint::DirectorySync, || sync_parent_dir(wal_path))
         {
-            self.note_step_failure(&error);
+            self.failed(&error);
             return Err(error);
         }
         self.dir_sync_due = false;
-        if self.sync_failure_reported {
-            // A reported run of failures ends: its end is reported too.
-            self.recovery_unreported = true;
-        }
-        self.sync_failure_reported = false;
         Ok(())
     }
 
-    /// A step after the image failed (a directory sync, a promotion):
-    /// reported once per run, with its cause, unless the store stalled,
-    /// which has its own report.
-    fn note_step_failure(&mut self, error: &OpenError) {
-        if !self.sync_failure_reported && !self.stalled {
-            self.sync_failure_reported = true;
-            self.failure_notice.get_or_insert(error.read_error().code());
+    /// The same outside a rotation or a repair: a sync that was due is then the
+    /// last step of the checkpoint they made.
+    fn settle_names(&mut self) -> Result<(), OpenError> {
+        let due = self.dir_sync_due;
+        self.settle_directory()?;
+        if due && self.rotation.is_none() && self.repair.is_none() {
+            self.health.checkpoint_made();
         }
+        Ok(())
+    }
+
+    fn failed(&mut self, error: &OpenError) {
+        self.health.failed(error.read_error().code());
     }
 
     /// Starts a rotation at the current revision `R1`: seals `.mlog`,
@@ -2354,7 +2184,7 @@ impl LogStore {
         if self.store.revision <= self.wal_base_rev {
             return Ok(());
         }
-        self.settle_directory()?;
+        self.settle_names()?;
         let own = self
             .points
             .pass(StorePoint::Identifying)
@@ -2365,7 +2195,7 @@ impl LogStore {
         if !names(&self.wal_path, own) {
             // The name of the log no longer refers to the file appended
             // to: what it holds is checkpointed whole, then a fresh log.
-            self.repair = Some(Repair::Checkpoint);
+            self.repair = Some(Repair::WHOLE);
             return self.repair_now();
         }
         self.next_name_is_free()?;
@@ -2383,10 +2213,7 @@ impl LogStore {
         let next = match self.create_next_segment(self.store.ledger.incarnation(), next_base) {
             Ok(next) => next,
             Err(NextFailure::NotNamed(error)) => return Err(error),
-            Err(NextFailure::Unexplained) => {
-                self.stalled = true;
-                return Err(OpenError::Corrupt);
-            }
+            Err(NextFailure::Unexplained) => return Err(self.stall()),
         };
         // From here every frame goes to `.mlog.next`: `.mlog` must reach
         // `R1` exactly for recovery, so nothing is appended to it again.
@@ -2402,7 +2229,7 @@ impl LogStore {
             next_id: next.id,
             checkpoint: Checkpoint::Pending {
                 state: Arc::new(self.store.share_for_file()),
-                retry_at: 0,
+                retry: None,
             },
         });
         Ok(())
@@ -2530,19 +2357,7 @@ impl LogStore {
         Install::Installed { synced }
     }
 
-    /// Writes and installs a checkpoint of the current state at `<path>`, on
-    /// this thread.
-    fn write_checkpoint(&mut self) -> Result<(), OpenError> {
-        // An attempt that failed left what it was to write: nothing is
-        // committed until the repair is done.
-        let state = (self.repair_state.take()).unwrap_or_else(|| self.store.share_for_file());
-        let saved = self.save(&state);
-        if saved.is_err() {
-            self.repair_state = Some(state);
-        }
-        saved
-    }
-
+    /// Writes and installs a checkpoint of `state` at `<path>`, on this thread.
     fn save(&mut self, state: &StateView) -> Result<(), OpenError> {
         let changes_due = self.changes_due(state)?;
         let points = &mut self.points;
@@ -2644,10 +2459,7 @@ impl LogStore {
                 Ok(())
             }
             Install::NotInstalled(error) => Err(error),
-            Install::Unexplained => {
-                self.stalled = true;
-                Err(OpenError::Corrupt)
-            }
+            Install::Unexplained => Err(self.stall()),
         }
     }
 
@@ -2690,11 +2502,10 @@ impl LogStore {
     ) -> Result<bool, OpenError> {
         loop {
             match &rotation.checkpoint {
-                Checkpoint::Pending { state, retry_at } => {
-                    if mode == Advance::Background
-                        && total < *retry_at
-                        && self.retry_after.is_some_and(|at| Instant::now() < at)
-                    {
+                Checkpoint::Pending { state, retry } => {
+                    let paused =
+                        retry.is_some_and(|retry| total < retry.at && Instant::now() < retry.after);
+                    if mode == Advance::Background && paused {
                         return Ok(false);
                     }
                     let state = Arc::clone(state);
@@ -2704,14 +2515,13 @@ impl LogStore {
                                 state,
                                 worker,
                                 done,
+                                late: false,
                             };
                             let _ = self.points.pass(StorePoint::WorkerStarted);
                         }
                         Err(error) => {
-                            rotation.checkpoint = Checkpoint::Pending {
-                                state,
-                                retry_at: self.retry_at(rotation.sealed_len, total),
-                            };
+                            let retry = Some(self.retry(rotation.sealed_len, total));
+                            rotation.checkpoint = Checkpoint::Pending { state, retry };
                             self.checkpoint_failed(&error);
                             return Err(error);
                         }
@@ -2754,7 +2564,6 @@ impl LogStore {
                     };
                     // Joined later, off the request path (`reap_workers`).
                     self.ended_workers.push(worker);
-                    self.image_joined();
                     let installed = match published {
                         Ok(written) => written.and_then(|written| self.installed(written)),
                         Err(()) => {
@@ -2770,10 +2579,8 @@ impl LogStore {
                         Err(error) => {
                             // An attempt writes the whole state: the next
                             // one waits for as much log again.
-                            rotation.checkpoint = Checkpoint::Pending {
-                                state,
-                                retry_at: self.retry_at(rotation.sealed_len, total),
-                            };
+                            let retry = Some(self.retry(rotation.sealed_len, total));
+                            rotation.checkpoint = Checkpoint::Pending { state, retry };
                             self.checkpoint_failed(&error);
                             return Err(error);
                         }
@@ -2781,12 +2588,9 @@ impl LogStore {
                 }
                 Checkpoint::Installed => {
                     if let Err(error) = self.promote(rotation) {
-                        self.note_step_failure(&error);
+                        self.failed(&error);
                         return Err(error);
                     }
-                    // The rotation ends here, through its repair or not: a
-                    // run of failures ends with it.
-                    self.end_failure_run();
                     return Ok(true);
                 }
             }
@@ -2807,34 +2611,17 @@ impl LogStore {
     /// threshold, and at the latest when `.mlog.next` reaches its cap, so
     /// that only an attempt that fails again or is slower than the log
     /// makes a frame wait or be refused there.
-    fn retry_at(&self, sealed_len: u64, total: u64) -> u64 {
+    fn retry(&self, sealed_len: u64, total: u64) -> Retry {
         let cap = sealed_len.saturating_add(self.cap());
-        total.saturating_add(self.checkpoint_bytes).min(cap)
+        Retry {
+            at: total.saturating_add(self.checkpoint_bytes).min(cap),
+            after: Instant::now() + self.retry_pause(),
+        }
     }
 
     fn checkpoint_failed(&mut self, error: &OpenError) {
         self.stats.failures += 1;
-        self.retry_after = Some(Instant::now() + self.retry_pause());
-        self.note_failure_run(error);
-    }
-
-    /// Reported once per run of failures, with the cause of its first.
-    fn note_failure_run(&mut self, error: &OpenError) {
-        if !self.image_failed {
-            self.image_failed = true;
-            let cause = error.read_error().code();
-            self.failure_notice = Some(cause);
-            self.failure_cause = Some(cause);
-        }
-    }
-
-    /// A checkpoint could not be begun, or a repair not made: reported as a
-    /// failed one. A stall and a directory sync still due have their own
-    /// reports.
-    fn note_not_begun(&mut self, error: &OpenError) {
-        if !self.stalled && !self.sync_failure_reported {
-            self.note_failure_run(error);
-        }
+        self.failed(error);
     }
 
     /// The most that `.mlog.next` holds before the frame that crosses it.
@@ -2842,109 +2629,74 @@ impl LogStore {
         self.checkpoint_bytes.saturating_mul(2)
     }
 
-    /// Whether the frame that would end the segment appended to at
-    /// `needed_end` may be written. Under a rotation, `.mlog.next` holds at
-    /// most `2 × checkpoint_bytes` (one frame may cross the line): there the
-    /// writer takes the remaining steps of the rotation first, without ever
-    /// waiting for the worker. While the worker is still writing the image
-    /// the frame is refused at once (the backpressure of a checkpoint
-    /// slower than the log), the episode reported once
-    /// (`take_checkpoint_stall_notice`); a finished image is installed and
-    /// `.mlog.next` promoted, then the frame is written; a failed checkpoint
-    /// is attempted at most once per `CHECKPOINT_RETRY_AFTER` and the frame
-    /// refused meanwhile. A refused frame is answered as a failed write
-    /// (`Commit` unknown for a command) although it was not written: the
-    /// store contract has no other answer for "not written" than
-    /// `FailingMedium`, which means a medium declared failing, and the
-    /// runtime treats every unknown cause alike. Disk use stays below the
-    /// sealed segment, the cap and one frame, a preallocation chunk, one
-    /// image and the sort of one of its indexes.
-    fn within_cap(&mut self, needed_end: u64) -> bool {
-        // Temporary when refused below for a recoverable cause: an image
-        // still being written, or a failed image whose retry is due, with
-        // no directory sync owed. A failed promotion, a stall or a repair
-        // is not.
-        self.cap_temporary = false;
+    /// Refuses the frame that would end the segment appended to at
+    /// `needed_end` if it may not be written. Under a rotation, `.mlog.next`
+    /// holds at most `2 × checkpoint_bytes` (one frame may cross the line):
+    /// there the writer takes the remaining steps of the rotation first,
+    /// without ever waiting for the worker. While the worker is still writing
+    /// the image the frame is refused at once (the backpressure of a checkpoint
+    /// slower than the log); a finished image is installed and `.mlog.next`
+    /// promoted, then the frame is written; a failed checkpoint is attempted at
+    /// most once per `CHECKPOINT_RETRY_AFTER` and the frame refused meanwhile.
+    ///
+    /// `Unavailable` where the same frame passes later with nothing else done:
+    /// the image is being written, or is to be made again and no name is owed a
+    /// sync. `Io` for the rest: a failed promotion, a stall, a repair.
+    ///
+    /// A refused command is answered as a failed write (`Commit` unknown)
+    /// although it was not written: the store contract has no other answer for
+    /// "not written" than `FailingMedium`, which means a medium declared
+    /// failing, and the runtime treats every unknown cause alike. Disk use stays
+    /// below the sealed segment, the cap and one frame, a preallocation chunk,
+    /// one image and the sort of one of its indexes.
+    fn within_cap(&mut self, needed_end: u64) -> Result<(), ReadError> {
         let cap = self.cap();
         if self.wal_len < cap || needed_end <= cap {
-            return true;
+            return Ok(());
         }
         let Some(rotation) = self.rotation.as_ref() else {
-            return true;
+            return Ok(());
         };
-        if matches!(rotation.checkpoint, Checkpoint::Pending { .. })
-            && self.retry_after.is_some_and(|at| Instant::now() < at)
-        {
-            self.stats.cap_refusals += 1;
-            self.cap_temporary = !self.dir_sync_due;
-            self.note_refusing();
-            return false;
-        }
-        let started = Instant::now();
-        let advanced = self.advance_rotation(Advance::AtCap);
-        if matches!(
-            self.rotation.as_ref().map(|r| &r.checkpoint),
-            Some(Checkpoint::Writing { .. })
-        ) {
-            // Still writing when it was looked at: not waited for. Behind
-            // a failed attempt, its episode is not reported as recovering
-            // by itself: the failure is (`take_checkpoint_failure_notice`,
-            // `take_refusal_notice`).
-            self.cap_temporary = true;
-            self.note_refusing();
-            if !self.image_stall {
-                self.image_stall = true;
-                if !self.image_failed {
-                    self.image_stalls_unreported = self.image_stalls_unreported.saturating_add(1);
-                }
-            }
-            self.stats.cap_stalls += 1;
-            self.stats.cap_refusals += 1;
-            return false;
-        }
-        let done = advanced.is_ok() && self.rotation.is_none();
-        let s = &mut self.stats;
-        record(
-            &mut s.cap_waits,
-            &mut s.cap_wait_us_total,
-            &mut s.cap_wait_us_max,
-            elapsed_us(started),
+        let paused = matches!(
+            rotation.checkpoint,
+            Checkpoint::Pending { retry: Some(retry), .. } if Instant::now() < retry.after
         );
-        if !done {
-            self.stats.cap_refusals += 1;
-            // A failed image back to its retry is recoverable; a failed
-            // promotion (the checkpoint installed) is not.
-            self.cap_temporary = matches!(
-                self.rotation.as_ref().map(|r| &r.checkpoint),
-                Some(Checkpoint::Pending { .. })
-            ) && !self.dir_sync_due;
-            if self.cap_temporary {
-                self.note_refusing();
+        if !paused {
+            let started = Instant::now();
+            let advanced = self.advance_rotation(Advance::AtCap);
+            let stands = self.rotation.as_ref().map(|r| &r.checkpoint);
+            if !matches!(stands, Some(Checkpoint::Writing { .. })) {
+                let s = &mut self.stats;
+                record(
+                    &mut s.cap_waits,
+                    &mut s.cap_wait_us_total,
+                    &mut s.cap_wait_us_max,
+                    elapsed_us(started),
+                );
+            }
+            if advanced.is_ok() && self.rotation.is_none() {
+                return Ok(());
             }
         }
-        done
-    }
-
-    /// A frame was refused at the cap for a recoverable cause: during a
-    /// run of failed images, the refusal is reported
-    /// (`take_refusal_notice`).
-    fn note_refusing(&mut self) {
-        if self.image_failed {
-            self.refusing = true;
+        self.stats.cap_refusals += 1;
+        let for_now = match self.rotation.as_mut().map(|r| &mut r.checkpoint) {
+            Some(Checkpoint::Writing { late, .. }) => {
+                self.stats.cap_stalls += 1;
+                Some(!std::mem::replace(late, true))
+            }
+            Some(Checkpoint::Pending { .. }) if !self.dir_sync_due => Some(false),
+            _ => None,
+        };
+        match for_now.filter(|_| !self.is_stalled() && self.repair.is_none()) {
+            Some(late) => {
+                self.health.refused_for_now(late);
+                Err(ReadError::Unavailable)
+            }
+            None => {
+                self.health.refused_by_a_failure();
+                Err(ReadError::Io)
+            }
         }
-    }
-
-    /// A run of failures ended (a rotation completed, a repair made): its
-    /// end is reported once, and the reports of its refusal stop.
-    fn end_failure_run(&mut self) {
-        if self.image_failed {
-            self.recovery_unreported = true;
-        }
-        self.image_failed = false;
-        self.refusing = false;
-        self.refusal_started = None;
-        self.refusal_report_at = None;
-        self.failure_cause = None;
     }
 
     /// Joins a worker still writing an image and removes the image: the
@@ -2961,6 +2713,7 @@ impl LogStore {
             state,
             worker,
             done,
+            ..
         } = std::mem::replace(&mut rotation.checkpoint, Checkpoint::Installed)
         else {
             unreachable!("matched above");
@@ -2972,8 +2725,7 @@ impl LogStore {
             Ok(Ok(Written::Changes(_)) | Err(_)) => {}
             Err(_) => remove_leftover_temps(&self.at.temp_dir),
         }
-        rotation.checkpoint = Checkpoint::Pending { state, retry_at: 0 };
-        self.image_joined();
+        rotation.checkpoint = Checkpoint::Pending { state, retry: None };
         self.ended_workers.push(worker);
     }
 
@@ -2994,8 +2746,7 @@ impl LogStore {
         // `.mlog.next` is someone else's, and is neither moved nor
         // overwritten.
         if !names(&self.next_path, rotation.next_id) {
-            self.stalled = true;
-            return Err(OpenError::Corrupt);
+            return Err(self.stall());
         }
         let renamed = std::fs::rename(&self.next_path, &self.wal_path)
             .and_then(|()| self.points.pass(StorePoint::PromotedRenamed));
@@ -3019,30 +2770,25 @@ impl LogStore {
             // both segments beside the pair is one that no open takes.
             self.dir_sync_due = true;
             self.compact_at = self.checkpoint_bytes;
-            self.repair = Some(Repair::Checkpoint);
+            self.repair = Some(Repair::WHOLE);
             return Ok(());
         } else {
-            self.stalled = true;
-            return Err(OpenError::Corrupt);
+            return Err(self.stall());
         }
         self.compact_at = self.checkpoint_bytes;
-        // A rotation completed: a run of failures is over.
-        self.end_failure_run();
-        if self.sync_failure_reported {
-            // A reported run of failures ends: its end is reported too.
-            self.recovery_unreported = true;
-        }
-        self.sync_failure_reported = false;
         // The checkpoint is durable. A failed sync here leaves the directory
         // sync due: no frame is written, so none acknowledged, until it
-        // succeeds (`settle_directory`), since the frames appended from now
+        // succeeds (`settle_names`), since the frames appended from now
         // on must be reachable by the durable name `.mlog`.
         let promoted_sync = self.points.sync(StorePoint::PromotedDirSync, || {
             sync_parent_dir(&self.wal_path)
         });
-        if let Err(error) = promoted_sync {
-            self.dir_sync_due = true;
-            self.note_step_failure(&error);
+        match promoted_sync {
+            Ok(()) => self.health.checkpoint_made(),
+            Err(error) => {
+                self.dir_sync_due = true;
+                self.failed(&error);
+            }
         }
         Ok(())
     }
@@ -3053,8 +2799,11 @@ impl LogStore {
     /// refused. Once the checkpoint is made, the fresh log alone is
     /// attempted again at every frame: it costs one small file.
     fn repair_paced(&mut self) -> Result<(), OpenError> {
-        if self.repair == Some(Repair::Checkpoint)
-            && self.repair_after.is_some_and(|at| Instant::now() < at)
+        if let Some(Repair::Checkpoint {
+            retry_after: Some(at),
+            ..
+        }) = self.repair
+            && Instant::now() < at
         {
             return Err(OpenError::WriterLock(std::io::Error::other(
                 "log_repair_pending",
@@ -3066,27 +2815,25 @@ impl LogStore {
     /// Repairs the log: checkpoints the whole state at the current revision,
     /// durably, then replaces `.mlog` with a fresh log rooted there.
     fn repair_now(&mut self) -> Result<(), OpenError> {
-        let repaired = self.repair_steps();
-        if let Err(error) = &repaired {
-            self.stats.failures += 1;
-            self.note_not_begun(error);
-            if self.repair == Some(Repair::Checkpoint) {
-                self.repair_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
-            }
-        } else {
-            self.repair_after = None;
-        }
-        repaired
+        self.repair_steps()
+            .inspect_err(|error| self.checkpoint_failed(error))
     }
 
     fn repair_steps(&mut self) -> Result<(), OpenError> {
-        if self.repair == Some(Repair::Checkpoint) {
-            self.write_checkpoint()?;
-            // The fresh log claims that checkpoint: it is durable first.
-            self.settle_directory()?;
+        if let Some(Repair::Checkpoint { state, .. }) = &mut self.repair {
+            let state = (state.take()).unwrap_or_else(|| Box::new(self.store.share_for_file()));
+            if let Err(error) = self.save(&state) {
+                self.repair = Some(Repair::Checkpoint {
+                    state: Some(state),
+                    retry_after: Some(Instant::now() + CHECKPOINT_RETRY_AFTER),
+                });
+                return Err(error);
+            }
             self.repair = Some(Repair::Log);
         }
-        if self.repair == Some(Repair::Log) {
+        if self.repair.is_some() {
+            // The fresh log claims that checkpoint: it is durable first.
+            self.settle_directory()?;
             let revision = self.store.revision;
             let incarnation = self.store.ledger.incarnation();
             let (wal, footer_key) = write_fresh_wal_atomic(
@@ -3104,9 +2851,7 @@ impl LogStore {
             self.wal_base_rev = revision;
             self.compact_at = self.checkpoint_bytes;
             self.repair = None;
-            // The whole state is checkpointed and a log rooted there: a
-            // run of failures is over.
-            self.end_failure_run();
+            self.health.checkpoint_made();
         }
         Ok(())
     }
@@ -3201,8 +2946,7 @@ impl LogStore {
         {
             // The log goes on growing: the operator hears of it now, not at
             // the stop or the start that needs the checkpoint.
-            self.stats.failures += 1;
-            self.note_not_begun(error);
+            self.checkpoint_failed(error);
         }
         if rotated.is_err() || self.rotation.is_none() {
             // A rotation that could not start waits for as much log again.
@@ -3250,12 +2994,11 @@ impl LogStore {
     /// The same, `capped` or not: the cap of `.mlog.next` bounds what a run
     /// writes, not the one frame without which none starts.
     fn flush_frame(&mut self, capped: bool) -> Result<u64, ReadError> {
-        self.cap_refused = false;
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
-            || self.stalled
+            || self.is_stalled()
             || (self.repair.is_some() && self.repair_paced().is_err())
-            || self.settle_directory().is_err()
+            || self.settle_names().is_err()
         {
             return Err(ReadError::Io);
         }
@@ -3269,27 +3012,18 @@ impl LogStore {
         // frame, prepared for the file before it, is not written) or the
         // directory sync of the promotion due (settled first, as above).
         if self.rotation.is_some() {
-            let within = !capped || self.within_cap(needed_end);
-            if !within || self.repair.is_some() || self.settle_directory().is_err() {
-                // Temporary only when the cap was the cause: a stall or a
-                // repair met on the way is not.
-                self.cap_refused =
-                    !within && self.cap_temporary && !self.stalled && self.repair.is_none();
-                if !within && !self.cap_refused {
-                    // Refused at the cap for a cause that is not the
-                    // recoverable refusal reported every 30 s (it has its
-                    // own report): that report stops; a later recoverable
-                    // refusal is reported from its entry again.
-                    self.refusing = false;
-                    self.refusal_started = None;
-                    self.refusal_report_at = None;
-                }
+            let within = if capped {
+                self.within_cap(needed_end)
+            } else {
+                Ok(())
+            };
+            let ready = within.and_then(|()| {
+                let owed = self.repair.is_some() || self.settle_names().is_err();
+                if owed { Err(ReadError::Io) } else { Ok(()) }
+            });
+            if let Err(error) = ready {
                 self.encode_buf.clear();
-                return Err(if self.cap_refused {
-                    ReadError::Unavailable
-                } else {
-                    ReadError::Io
-                });
+                return Err(error);
             }
         }
         #[cfg(feature = "log-write-points")]

@@ -2819,7 +2819,7 @@ fn a_log_holding_every_reference_is_rotated_while_it_serves() {
     }
     let stats = world.store.checkpoint_stats();
     assert_eq!((stats.rotations, stats.failures), (1, 0), "{stats:?}");
-    assert_eq!(world.store.take_checkpoint_failure_notice(), None);
+    assert_eq!(world.store.take_report(std::time::Instant::now()), None);
 
     world.store.compact().expect("the checkpoint is made");
     let expected = world.store.snapshot().expect("state");

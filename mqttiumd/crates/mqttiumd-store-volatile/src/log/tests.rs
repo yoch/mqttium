@@ -20,10 +20,10 @@ use mqttiumd_store_sqlite::{Journal, OpenError, StateFile, inspect};
 use super::{
     AdminCommand, AdminDone, Applied, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command,
     DurableStore, Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_FOOTER_MAGIC, FRAME_HEADER_LEN,
-    FooterKey, FrozenRecipe, Limits, LogStore, MessageTime, Ordering, Qos, ReadError, Recipe,
-    SharedBytes, TAG_REPLAY_PAGE, UnknownCause, VolatileStore, crc32c, decode_wal_header,
-    encode_command_record, encode_expire_messages_record, encode_wal_header, is_cut_write,
-    replay_frame_body, seal_segment, tags_equal,
+    FooterKey, FrozenRecipe, Instant, Limits, LogStore, MessageTime, Ordering, Qos, ReadError,
+    Recipe, Report, SharedBytes, TAG_REPLAY_PAGE, UnknownCause, VolatileStore, crc32c,
+    decode_wal_header, encode_command_record, encode_expire_messages_record, encode_wal_header,
+    is_cut_write, replay_frame_body, seal_segment, tags_equal,
 };
 use super::{Page, Ruling, encode_ruled_record};
 
@@ -220,8 +220,8 @@ fn a_content_altered_in_memory_goes_in_no_file_and_its_log_is_kept() {
             let refused = world.store.compact();
             assert!(matches!(refused, Err(OpenError::Corrupt)), "{refused:?}");
         }
-        let notice = world.store.take_checkpoint_failure_notice();
-        assert_eq!(notice, Some("InvalidData"));
+        let told = world.store.take_report(Instant::now());
+        assert_eq!(told, Some(Report::Failed("InvalidData")));
         assert!(std::fs::read(&path).unwrap() == held, "the file is changed");
         drop(world.store);
 
@@ -707,10 +707,9 @@ fn a_state_that_fails_its_check_is_never_installed() {
     assert!(written < 64, "refused at the cap");
     let failures = world.store.checkpoint_stats().failures;
     assert!(failures >= 1);
-    assert_eq!(
-        world.store.take_checkpoint_failure_notice(),
-        Some(ReadError::InvalidData.code())
-    );
+    let told: Vec<Report> =
+        std::iter::from_fn(|| world.store.take_report(Instant::now())).collect();
+    assert!(told.contains(&Report::Failed("InvalidData")), "{told:?}");
     // The store is whole again, and the state of the rotation the same.
     let held = world.store.store.accounts.payload_bytes.get();
     world.store.store.accounts.payload_bytes = PayloadBytes::new(held - DAMAGE);
