@@ -21,10 +21,10 @@
       },
       "excludes": "Excludes returning Response Information in a successful CONNACK when the client explicitly requested zero.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "59a348183c51309e2b5c5e34cec02237b7c4ffd931a32e52abdc565b5050f94c",
-        "mutant": "dc01e27fc2fbb826541ecbc6c4b51eb5c5aaa348e155bf1f90fc0c34feb4966a"
+        "mutant": "26fc1cdc33b739c73255804bc7290476088145cb60a5cbff8af4b5fbef2c8cc6"
       }
     },
     {
@@ -215,10 +215,10 @@
       },
       "excludes": "Excludes a CONNACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (38 and 57).",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "fb448f5288b912b78db2cd40b9ed78b7254c0e36bfb7f206cd295daaeca859e0",
-        "mutant": "4e062a8c7282f00ce3d499200cf6d977221a71212bb01e4f924229da918bb9fc"
+        "mutant": "d8240b49f9c4468cc63a359cb84c6987686f0f5f877ac2f1a2c7c0fd65d3e5dd"
       }
     },
     {
@@ -243,10 +243,10 @@
       },
       "excludes": "Excludes a CONNACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (36 and 55).",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "18822c46ade3bb30d087ce469c6ac1b7b1e8d0fcc7d58a458be3d047bd056f97",
-        "mutant": "2c318faebd281ce41e5fe7b902a4074da1a7590077f75cd8b297ab6d234ba4e1"
+        "mutant": "49eff94d7237c6c14dca396d5a2affe5e24ed5fbf72db0c4a6b9601af7f8b933"
       }
     },
     {
@@ -270,10 +270,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "ffb72c338208d87440454d920eef1bb001a435dfc112ba60ca3f063357aea460",
-        "mutant": "5a7a3af3092b917808dc7679767d6ee30ed1e6cd2b0ff899feb101e20168d5d5"
+        "mutant": "32b90e25d2a2048c7065212281b16e5915cffb2033063542edc1cf7902edcf02"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -298,10 +298,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "52534aeef01f43ba8feee2e34ad34b1dd5b50b6e5103dafe4478ae525918c75d",
-        "mutant": "96831b442e13a2bbea8af7dd7cebe6efa2a47f7ba2d82130ba24c910f362f5ab"
+        "mutant": "4514ebcdec54e236dda95c3172d004e4c8c6c2009d90a9385119d94cc1954dfa"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -326,10 +326,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "5a004ad71be0d6518fbdad4a1693e25dc5d9267b6328e25156fb867a9401e81a",
-        "mutant": "e4ed0639cf5cf377848214946b4a1515d0cbec70daf0beed3768da26435328ab"
+        "mutant": "cca1b7c3168345e3314538655f74b48a822270bd331f5e01c79903778b916a3d"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -354,10 +354,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "b4303ccb3051313d0fff67499934660a19dbcd223f274e1bc27868946275c13f",
-        "mutant": "d5704dc3b6fec9d99f2da14e105812c86ea4c62f27837638820e1a8b4a9faf44"
+        "mutant": "22711d9a68956795b865ed55615f3367a1a2520e6996602fb4355c76f2100bd4"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -383,10 +383,10 @@
       },
       "excludes": "Excludes a SUBACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (39 and 57).",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "6eab167c8df4d7d6ce62ea60f8b4a84f88b3126ef8f6fd40e70351b19a8fda8e",
-        "mutant": "f1412d664c7d4d4cc8019f3d3c859f03b6d52aa06eec0fd6bcdaf292ebeb4c04"
+        "mutant": "b8039d9fbdd97d6238621b0c8c5589924cf712b8bce52a68b01f68434c998a27"
       }
     },
     {
@@ -411,10 +411,10 @@
       },
       "excludes": "Excludes a SUBACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37 and 55).",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "87f6fed0bd5ae98b81131746ebc5b1395e23f964074d3276203f4a285fedb296",
-        "mutant": "90e533e85ecda5afd7b5dd86cc894955a51249217a4439fa398d76f7506b12c5"
+        "mutant": "ca0a2bce4196990015ac0f9f893b5c97ea451d9aa4a1fb220807e69195e81686"
       }
     },
     {
@@ -439,10 +439,10 @@
       },
       "excludes": "Excludes a DISCONNECT that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37).",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "c812c2b51782db6731230f29e5b5192360006c8a692a652f3f390d0dfbfda537",
-        "mutant": "52be4867305a5c973c2fedd96a620978f35b3ecac0435c57d490023a2835d138"
+        "mutant": "5f4abb14d9a92c6107b928f1e5cf6e89a54868e01e9a4c832040704038be3c78"
       }
     },
     {
@@ -467,10 +467,10 @@
       },
       "excludes": "Excludes a DISCONNECT that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (35).",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "e0c201edf7ce5c9b42ba95c85481f02d7420e561fa175d7d3c3d696dce1c4523",
-        "mutant": "5680032fc25d87cfb258877c6979cd749d482a8617ff8080e0a1cd9be4965230"
+        "mutant": "49b28c3582e61b8fdf2c92b281def067a107bdd9ba967910d8602bb5be4653c4"
       }
     },
     {
@@ -3384,10 +3384,10 @@
       },
       "excludes": "Excludes continuing an established connection after a second CONNECT or reporting a different DISCONNECT reason before closure.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "45068f1f9b7387b2b8cd56f3b3415f0fb8174e944c688c92681c04fd4eafd3f7",
-        "mutant": "4dd322a582527e1c5c3ad1e01faea51437c190f59185b0b76fe164107e4bb33d"
+        "mutant": "ab401ef4b8d6e94333251c75ebb0a04aecd7f6acfac0bb5e0afc438534891874"
       }
     },
     {
@@ -3412,10 +3412,10 @@
       },
       "excludes": "Excludes sending another CONNACK in response to a second CONNECT on the established socket, including before an error DISCONNECT or close.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "8f01e5cb199fbdc20795cf2aa3da21d7ccf4ae1ac839ae8beb22d88c595dd147",
-        "mutant": "7189df75596d312faaadc5e5ef79e74adc7e82e55d5d656171e48b6f852dc45b"
+        "mutant": "e036cd13c342931733d17e2cfdc33b4bac7fa9ea68020993ad14a67c82dff724"
       }
     },
     {
@@ -3676,10 +3676,10 @@
       },
       "excludes": "Excludes leaving an established MQTT 3.1.1 connection open after a second CONNECT arrives on it.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "503f98f0f3e2380634d5bbd25daf78d9650bf27716d06bae20d0b0d83e1bea11",
-        "mutant": "cd940cccef8e5bc7ff19203134b77d71dec10ad8187454844c02076e2d0bb19f"
+        "mutant": "f22279f6bb6bfa2d8713f672c902eca7b2da8131b4c4e7a3b5771b386265078a"
       }
     },
     {
@@ -4585,10 +4585,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "5984c504bf5af2afb46a4f0427a99bdf9fe797382a9726fb5a97e50452ea5de7",
-        "mutant": "e4f2c0030808c1ff79fbcd88b1244fce6e9804981d0210f3998aab0a72b8d4d0"
+        "mutant": "2aa90d6ebe348f616ad0bedbc20ac4c85bfc576be4348e85f822a6eaee7d2dda"
       },
       "excludes": "Excludes a Reason String that takes PUBREL over the negotiated cap, including a 39-byte PUBREL at cap 38, while permitting it at 39."
     },
@@ -4613,10 +4613,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "caa428462626d3c6cf48085f72bf37cfd1c1c37b849e5f2db2381981bc8307d5",
-        "mutant": "1d4596eaf1d6758b7cf1cc75d8e8df0267b6b1ea899c17fcb594a774ba2553f3"
+        "mutant": "65155d62e7aaf33c478f06191803b1cfd761f781deab12553cf620cd88c57b1c"
       },
       "excludes": "Excludes a User Property that takes PUBREL over the negotiated cap, including a 37-byte PUBREL at cap 36, while permitting it at 37."
     },
@@ -4641,10 +4641,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "51e3573b4af5543e3ed85a04bdfb67ea699cbb70544c123d8f7e8d7cd9e4796b",
-        "mutant": "6c9bc4dac406ed9601c5edc19a3195ff8700b1ee37ab6ccca75bd3aef7d8b7e7"
+        "mutant": "09bc8ac67fe3105d891f0c22853d9f57db7ffd5830b373df8961f74a5bf2d191"
       },
       "excludes": "Excludes an oversized Reason String on either successful or 0x92 PUBCOMP, including the 38/39-byte boundary."
     },
@@ -4669,10 +4669,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "1a6bb4e61d8bf23bceade23d0ddcb87d50e51d842750282e0b07a4e3718ec40e",
-        "mutant": "5882268ad88b5550725410bd348f1371b2815fe2129fbcfbe041b2ac00d0abb3"
+        "mutant": "eaded7f8ca7417496e9e9af7b020d77dd2b0b635c4424fab89f470086cdb6d40"
       },
       "excludes": "Excludes an oversized User Property on either successful or 0x92 PUBCOMP, including the 36/37-byte boundary."
     },
@@ -4697,10 +4697,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "f7ada25134f2d682b5766244cc2118f28a1157be322532c21fcf353b11f235d2",
-        "mutant": "79983898861b53c8c8f7c5e064ac905ea23812335b07628091f9eb22fe82e151"
+        "mutant": "42a3781a14fb806ab7e976832b5d0dbeceb0e3ab8d898503510d8db4c139087c"
       },
       "excludes": "Excludes a Reason String that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 38/39-byte boundary check."
     },
@@ -4725,10 +4725,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "c9e1c9101f049835b1af7e448cf458800b628564d0745e7a3c23eda9deedd06c",
-        "mutant": "74ceea016f195a1f14f349a6a7ca9ec786b52326d1e275f88f08baaef81a2041"
+        "mutant": "31dec4a7ac9b9f5969b7320b49a04fac04f057353cb425d13d1e10cb5afcd903"
       },
       "excludes": "Excludes a User Property that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 36/37-byte boundary check."
     },
@@ -5008,10 +5008,10 @@
         "source": "audit:certify-wave10 (217423fa)"
       },
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "68c4ef4fd41ca29e060ee14db3c0f4fea69e289dad9bee55652b1c33d20956a7",
-        "mutant": "736c0f9095659726661d0a13751f2e8b60691ee9b81a02c0b9533b6ff1542e31"
+        "mutant": "54a5f0d34c1ee2e112105e8aa81459aa071500795392136a4195529d63af18e2"
       },
       "excludes": "Excludes acknowledging a denied QoS 0 PUBLISH or keeping the connection open while withholding the normal PUBACK for denied QoS 1 or the PUBREC/PUBCOMP exchange for denied QoS 2."
     },
@@ -7535,10 +7535,10 @@
       },
       "excludes": "Excludes including Session Expiry Interval in the broker\u2019s DISCONNECT for malformed SUBSCRIBE options.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "e153347f9b7f789eadf74b60d07ef46113078ccc024ce70a178f4e2bd87d3b6d",
-        "mutant": "ea34428d41641d9971c32c76a798b126cc31de70f0a0d17d6a3137b05a62f1f5"
+        "mutant": "a41bd4266fdd145d2a5ffb9861282762bf5b1d58e2ee28e4dbd1c5655b2686a5"
       }
     },
     {
@@ -7850,10 +7850,10 @@
       },
       "excludes": "A broker that sends a PINGRESP after its DISCONNECT for malformed subscription options would fail this.",
       "reviewed": {
-        "by": "independent review, a closing reply decides the close whole, one judgement of the packets",
-        "at": "64010eb44c79b6936ec9443a88f66d7e6fc27543",
+        "by": "independent review, the state of a client has a module",
+        "at": "a840d2c9fffd65725cccee9a2a7aa5dda48ca9f7",
         "witness": "29dd836dc50f15d420bb84a1a62254f8d0847f6469e24c4da43aa0fc3b0433cf",
-        "mutant": "b905b7295f723c1cbac5cb90b0fe4ef7932a5d6a3081cd4ec2280c4dc00be968"
+        "mutant": "6903656f5578ed191e05a2427703a97cd4ced458dac41a692631208c5267caa7"
       }
     },
     {
