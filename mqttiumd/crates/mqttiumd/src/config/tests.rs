@@ -45,7 +45,7 @@ fn valid_loopback_mosquitto_conf_parses_with_explicit_classifications() {
     fs::write(
         &conf,
         "\
-# Loopback Mosquitto profile
+         # Loopback Mosquitto profile
 listener 1884 127.0.0.1
 protocol mqtt
 allow_anonymous true
@@ -199,7 +199,7 @@ fn persistence_false_ignores_autosave_interval_and_requires_no_db_path() {
     fs::write(
         &conf,
         "\
-listener 1886 127.0.0.1
+         listener 1886 127.0.0.1
 allow_anonymous true
 persistence false
 autosave_interval 30
