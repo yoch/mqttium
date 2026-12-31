@@ -292,7 +292,7 @@
     {
       "decision": "0054",
       "path": "docs/decisions/0054-mosquitto-config-subset.md",
-      "sha256": "9e8cc5ed14027ddf459cdc96298ab7a2ce5dbc7dcd8bdf77638ce6f06fd60d16"
+      "sha256": "89a6308e4ef92660c7cf86cc0920966e47432009b7ae79003be5e6f7776efc5e"
     },
     {
       "decision": "0055",

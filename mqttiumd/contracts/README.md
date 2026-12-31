@@ -71,6 +71,7 @@ or a reception stays bound to the digest it names.
 | 30 December 2026 | Records 0035 and 0082 amended (ten seconds for a TLS handshake and 512 at once by default, a CONNECT timeout that starts when the handshake is over), 0051 (the default serving mode is no longer called experimental), 0063 and 0064 (one dead link each); the requirement register regenerated | `e935d44f3d036642b839409cabd231a675cd074b36c6684df91165f43d1bd6c5` | `7cf884dfdff56bdc0447568e6ade491f0d0bf339caa3d34f4bcc2fedc194d17c` |
 | 30 December 2026 | Record 0075 amended: a stop saves the state before it replaces the log. Only the register moves | `7cf884dfdff56bdc0447568e6ade491f0d0bf339caa3d34f4bcc2fedc194d17c` | `6d3fc526f60e6920110c1628f50f6d3a3f0a88cb0c665898e4e535a6c230936b` |
 | 30 December 2026 | The product-event schema admits the TLS buffer of 98,304 bytes with any handshake capacity in `tls_profile`, and record 0067 amended: a frame is encrypted by records of 16 KiB, no longer whole; `schema_version` stays 1 | `6d3fc526f60e6920110c1628f50f6d3a3f0a88cb0c665898e4e535a6c230936b` | `916569b3e126db95d94bc0a31b9deaa80bd3cb0afac0cc9f5b601381b5816ea3` |
+| 31 December 2026 | Record 0054: a start adds the journal it finds at the end of the previous one, instead of putting it in its place | `916569b3e126db95d94bc0a31b9deaa80bd3cb0afac0cc9f5b601381b5816ea3` | `1e72c17f3d315a9186427926ca663bbd980324dd2f74472902ccc98caaf4d294` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).

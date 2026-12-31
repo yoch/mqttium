@@ -6,6 +6,8 @@ Amended 26 December 2026, by the project owner (the range of `max_connections`;
 `max_inflight_messages` is a setting).
 Amended 26 December 2026, by the project owner (what is read since; the
 level of `log_type`; a start without a file).
+Amended 31 December 2026, by the project owner (what a start does with the
+journal it finds).
 
 ## Context
 
@@ -64,8 +66,11 @@ security-weakening directives.
    - Observability: `log_dest file PATH` and `log_type` map to JSONL events
      path and `Level::Ops`/`Level::Detail` (record 0083). Consecutive startups
      on the same event journal acquire an exclusive non-blocking lock on the
-     prior segment and rotate it atomically to `.previous`, refusing concurrent
-     overlap with another live broker or with active database paths.
+     prior segment, refusing concurrent overlap with another live broker or
+     with active database paths, and add it at the end of `.previous`; they
+     put it in the place of `.previous`, atomically, when both are longer
+     together than one segment, when either is not a whole journal that the
+     broker alone can read, or when the lines cannot all be added.
    - Native extensions (`Equivalent`): `mqttiumd_db`, `mqttiumd_existing_db`,
      `mqttiumd_storage_mode`, `mqttiumd_snapshot_interval`, `mqttiumd_events`,
      `mqttiumd_event_level`, `mqttiumd_identities`, `mqttiumd_io_threads`.
