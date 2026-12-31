@@ -798,6 +798,18 @@ fn accepted_peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream)
     peer_with_budget(runtime, client, socket, CONNECT_DEADLINE)
 }
 
+/// Waits until the transport of a client that has nothing more to say is at
+/// rest. A deadline that comes in the middle of a read is judged a moment
+/// later.
+fn all_is_read(runtime: &Runtime<'_>, generation: ConnectionGeneration) {
+    let deadline = Instant::now() + PATIENCE;
+    let io = &runtime.peers[&generation].io;
+    while io.may_have_heard_since(io.heard_mark()) {
+        assert!(Instant::now() < deadline, "the transport did not read");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The client's end and the broker's end of a TCP connection.
 fn test_connection() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

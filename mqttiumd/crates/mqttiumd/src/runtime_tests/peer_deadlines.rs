@@ -107,6 +107,7 @@ fn a_connection_that_sends_no_connect_is_closed_at_its_connect_deadline() {
     with_runtime(128, |runtime, _| {
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, _socket) = peer(runtime);
+        all_is_read(runtime, generation);
         let created = runtime.peers[&generation].created_instant(runtime.started);
         for _ in 0..3 {
             runtime.turn_at(clock.now()).unwrap();
@@ -158,6 +159,7 @@ fn keep_alive_closes_a_connection_whose_open_is_held() {
     with_runtime(128, |runtime, _| {
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, _socket) = peer(runtime);
+        all_is_read(runtime, generation);
         runtime
             .connect(
                 generation,

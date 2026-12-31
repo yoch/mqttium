@@ -485,12 +485,7 @@ fn a_byte_and_silence_is_closed_at_the_keep_alive_deadline() {
     with_runtime(128, |runtime, _| {
         let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-one-byte");
         client.write_all(&[0xC0]).unwrap();
-        let deadline = Instant::now() + PATIENCE;
-        let io = &runtime.peers[&generation].io;
-        while io.may_have_heard_since(io.heard_mark()) {
-            assert!(Instant::now() < deadline, "the transport did not read");
-            thread::sleep(Duration::from_millis(1));
-        }
+        all_is_read(runtime, generation);
         let due = keep_alive_due(runtime, generation);
         let clock = frozen_at(due - Duration::from_nanos(1));
         assert_eq!(
@@ -517,12 +512,7 @@ fn a_byte_and_silence_is_closed_at_the_connect_deadline() {
         let (generation, mut client) = accepted_peer(runtime);
         let accepted = runtime.peers[&generation].created_instant(runtime.started);
         client.write_all(&[0x10]).unwrap();
-        let deadline = Instant::now() + PATIENCE;
-        let io = &runtime.peers[&generation].io;
-        while io.may_have_heard_since(io.heard_mark()) {
-            assert!(Instant::now() < deadline, "the transport did not read");
-            thread::sleep(Duration::from_millis(1));
-        }
+        all_is_read(runtime, generation);
         let clock = frozen_at(accepted + CONNECT_DEADLINE);
         runtime.turn_at(clock.now()).unwrap();
         assert!(!ended(runtime, generation), "closed before its deadline");
