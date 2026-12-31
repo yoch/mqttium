@@ -160,21 +160,11 @@ impl ConnCore {
         probe: bool,
         failure: &'static str,
     ) -> Result<bool, &'static str> {
-        let mut progressed = false;
-        if let Some(st) = stalled.as_mut()
-            && !st.held.is_empty()
-        {
-            let before = st.held.len();
-            self.flush_held_incoming(st)?;
-            progressed = st.held.len() < before;
-            if st.is_empty() {
-                *stalled = None;
-            }
-        }
+        let (moved, _) = self.hand_over(stalled)?;
         if probe && !matches!(self.stream.take_error(), Ok(None)) {
             return Err(failure);
         }
-        Ok(progressed)
+        Ok(moved)
     }
 }
 

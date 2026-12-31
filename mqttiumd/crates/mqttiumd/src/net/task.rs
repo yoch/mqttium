@@ -1,5 +1,7 @@
 //! The task of a connection without TLS, which a reactor runs.
 
+use super::input_turn::{InputSide, Opening, Stop, Took};
+use super::intake::Behind;
 use super::*;
 
 /// The deadlines of a turn: the earliest one it reports.
@@ -375,87 +377,40 @@ impl<F: Framing> Task<F> {
         Ok(true)
     }
 
+    fn input<'a>(&'a mut self, batch: &'a mut Vec<Incoming>) -> InputSide<'a> {
+        InputSide {
+            core: &self.core,
+            parser: &mut self.parser,
+            owed: &mut self.read_owed,
+            stalled: &mut self.stalled,
+            batch,
+            failure: "read_io",
+        }
+    }
+
     pub(super) fn input_turn(
         &mut self,
         scratch: &mut ReactorScratch,
     ) -> Result<bool, &'static str> {
-        let reads = self.core.reads(&mut self.parser.reading);
-        if reads == Reads::Over {
-            self.leftover = None;
-            self.read_owed = false;
-            return self.core.end_input_for_room(
-                &mut self.parser,
-                &mut scratch.incoming_batch,
-                &mut self.stalled,
-                "read_io",
-            );
-        }
-        if self.parser.input_ended() {
-            let probe = std::mem::take(&mut self.read_owed);
-            return self
-                .core
-                .ended_input_turn(&mut self.stalled, probe, "read_io");
-        }
-        // A partial packet at its deadline is judged only after a read: the
-        // rest may be in the socket with no readiness reported to this turn
-        // (a poll interrupted by a stop and continue of the process returns
-        // no event, and its deadline still runs the task). One read, at the
-        // deadline only.
-        if !self.read_owed
-            && self
-                .parser
-                .deadline()
-                .is_some_and(|at| at <= Instant::now())
-        {
-            self.read_owed = true;
-        }
-        if !self.read_owed
-            && self.leftover.is_none()
-            && self.stalled.is_none()
-            && self.parser.is_idle()
-        {
-            return Ok(false);
-        }
-        let mut progressed = false;
-        if let Some(st) = self.stalled.as_mut()
-            && !st.held.is_empty()
-        {
-            let before = st.held.len();
-            let drained = self.core.flush_held_incoming(st)?;
-            progressed |= st.held.len() < before;
-            if st.is_empty() {
-                self.stalled = None;
+        let mut took = Took::default();
+        let (due, empty) = (self.parser.deadline(), self.leftover.is_none());
+        let input = self.input(&mut scratch.incoming_batch);
+        let limit = match input.open(&mut took, due, empty)? {
+            Opening::Reads(limit) => limit,
+            Opening::Rests => return Ok(took.moved),
+            Opening::Ended => {
+                self.leftover = None;
+                return Ok(took.moved);
             }
-            if !drained {
-                return Ok(progressed);
-            }
-        }
-        if reads == Reads::Not {
-            if self.core.input_closed.load(Ordering::Relaxed) {
+            Opening::Waits => {
                 let held = self.leftover.as_deref().map_or(0, Leftover::len);
-                let ended = self.core.end_input_cut_short(
-                    &mut self.parser,
-                    &mut scratch.incoming_batch,
-                    &mut self.stalled,
-                    (held, 0),
-                    "read_io",
-                )?;
-                if ended {
+                let input = self.input(&mut scratch.incoming_batch);
+                if input.cut_short(&mut took, (held, 0))? {
                     self.leftover = None;
-                    self.read_owed = false;
                 }
-                progressed |= ended;
+                return Ok(took.moved);
             }
-            return Ok(progressed);
-        }
-        scratch.incoming_batch.clear();
-        let limit = self.core.incoming_free_slots().clamp(1, BURST);
-        // Bytes this turn takes from the socket are not yet recorded heard,
-        // nor their packets in the lane (`Connection::may_have_heard_since`).
-        if self.read_owed {
-            self.core.reading.store(READING, Ordering::SeqCst);
-        }
-        let mut heard_packet = false;
+        };
         // The packets of one read were received together.
         let mut observed: Option<FrameObservation> = None;
         let held = self.leftover.is_some();
@@ -472,28 +427,28 @@ impl<F: Framing> Task<F> {
             drained: false,
             retry: false,
         });
-        let mut parse_err: Option<&'static str> = None;
+        let mut stop = Stop::Rest;
         for _ in 0..limit {
             let before = self.parser.consumed;
-            let parsed = self
+            match self
                 .parser
-                .packet(&mut source, self.clock.as_ref(), &mut observed);
-            match parsed {
+                .packet(&mut source, self.clock.as_ref(), &mut observed)
+            {
                 Ok(Some(packet)) => {
-                    if matches!(packet, Incoming::Packet { .. }) {
-                        heard_packet = true;
-                        scratch.traffic.packets_received += 1;
-                    }
-                    F::socket(&mut source).allowed.ends(&packet);
-                    scratch.incoming_batch.push(packet);
-                    progressed = true;
+                    let allowed = &mut F::socket(&mut source).allowed;
+                    took.packet(
+                        packet,
+                        &mut scratch.incoming_batch,
+                        allowed,
+                        &mut scratch.traffic,
+                    );
                 }
                 Ok(None) => {
-                    progressed |= self.parser.consumed != before;
+                    took.moved |= self.parser.consumed != before;
                     break;
                 }
                 Err(code) => {
-                    parse_err = Some(code);
+                    stop = Some(code).into();
                     break;
                 }
             }
@@ -507,7 +462,7 @@ impl<F: Framing> Task<F> {
             ..
         } = F::socket(&mut source);
         drop(source);
-        progressed |= moved || short || retry;
+        took.moved |= moved || short || retry;
         // On Linux/Android with default 1-byte SO_RCVLOWAT, a short read proves
         // the receive queue held no more at that instant unless an edge also
         // reported EOF, error, or TCP urgent data (`short_rests`).
@@ -515,49 +470,25 @@ impl<F: Framing> Task<F> {
             self.read_owed = false;
         }
         #[cfg(test)]
-        if heard_packet {
-            let hook = self.core.probes.before_heard.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
+        if took.heard {
+            probes::play(&self.core.probes.before_heard);
         }
         let parsed = self.parser.consumed != consumed;
-        (self.core).record_read::<F>(heard_packet, parsed, held, &allowed);
+        (self.core).record_read::<F>(took.heard, parsed, held, &allowed);
         #[cfg(test)]
-        if heard_packet {
-            let hook = self.core.probes.after_read_turn.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
+        if took.heard {
+            probes::play(&self.core.probes.after_read_turn);
         }
-        // The peer ended its input: reported behind the packets read
-        // before, and the transport goes on writing (`Parser::end`).
-        let mut ended = false;
-        if let Some(code) = parse_err.filter(|code| input_end(code)) {
-            parse_err = None;
+        if matches!(stop, Stop::Ended(_)) {
             self.leftover = None;
-            self.read_owed = false;
-            scratch.incoming_batch.extend(self.parser.end(code));
-            progressed = true;
-            ended = true;
         }
-        let behind = intake::Behind {
-            held: (self.leftover.as_deref()).map_or(0, |left| left.bytes.capacity())
-                + self.framing.holds(),
+        let left = self.leftover.as_deref();
+        let behind = Behind {
+            held: left.map_or(0, |left| left.bytes.capacity()) + self.framing.holds(),
             record: 0,
         };
-        progressed |= (self.core).count_input(&mut self.parser, behind, allowed)?;
-        if !scratch.incoming_batch.is_empty() {
-            self.core
-                .push_incoming_batch(&mut scratch.incoming_batch, &mut self.stalled)?;
-        }
-        if ended {
-            self.core.enter_input_end("read_io")?;
-        }
-        if let Some(code) = parse_err {
-            return Err(code);
-        }
-        Ok(progressed)
+        self.input(&mut scratch.incoming_batch)
+            .close(took, stop, allowed, behind)
     }
 
     /// A turn of a connection that goes on.

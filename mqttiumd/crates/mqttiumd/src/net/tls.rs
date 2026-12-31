@@ -1,7 +1,8 @@
 //! One rustls connection and one bounded non-blocking task per secure transport.
 
 use super::arrival::Place;
-use super::intake::{Allowance, Behind, Reads};
+use super::input_turn::{InputSide, Opening, Stop, Took};
+use super::intake::{Allowance, Behind};
 use super::*;
 use crate::security::HANDSHAKE_BYTES;
 use crate::settings::HANDSHAKE_TIMEOUT;
@@ -1034,10 +1035,7 @@ impl<F: Framing> Task<F> {
         }
         #[cfg(test)]
         if turn.is_ok() && matches!(self.machine.phase, Phase::Active) {
-            let hook = self.core.probes.after_read_turn.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
+            probes::play(&self.core.probes.after_read_turn);
         }
         turn
     }
@@ -1448,76 +1446,44 @@ impl<F: Framing> Task<F> {
         Ok(true)
     }
 
+    fn input<'a>(&'a mut self, batch: &'a mut Vec<Incoming>) -> InputSide<'a> {
+        InputSide {
+            core: &self.core,
+            parser: &mut self.machine.parser,
+            owed: &mut self.machine.read_owed,
+            stalled: &mut self.stalled,
+            batch,
+            failure: "tls_read_io",
+        }
+    }
+
     fn input_turn(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
-        let reads = self.core.reads(&mut self.machine.parser.reading);
-        if reads == Reads::Over {
-            self.machine.read_owed = false;
-            self.machine.record_since = None;
-            return self.core.end_input_for_room(
-                &mut self.machine.parser,
-                &mut scratch.incoming_batch,
-                &mut self.stalled,
-                "tls_read_io",
-            );
-        }
-        if self.machine.parser.input_ended() {
-            let probe = std::mem::take(&mut self.machine.read_owed);
-            return self
-                .core
-                .ended_input_turn(&mut self.stalled, probe, "tls_read_io");
-        }
-        // A partial packet or a record at its deadline is judged only after a
-        // read (`net::Task::input_turn`).
-        if !self.machine.read_owed
-            && (self.machine.input_deadline()).is_some_and(|at| at <= Instant::now())
-        {
-            self.machine.read_owed = true;
-        }
-        let mut progressed = false;
-        if let Some(st) = self.stalled.as_mut()
-            && !st.held.is_empty()
-        {
-            let before = st.held.len();
-            let drained = self.core.flush_held_incoming(st)?;
-            progressed |= st.held.len() < before;
-            if st.is_empty() {
-                self.stalled = None;
+        let mut took = Took::default();
+        let due = self.machine.input_deadline();
+        let empty = self.state.wants_read() && !self.machine.eof;
+        let input = self.input(&mut scratch.incoming_batch);
+        let limit = match input.open(&mut took, due, empty)? {
+            Opening::Reads(limit) => limit,
+            Opening::Rests => return Ok(took.moved),
+            Opening::Ended => {
+                self.machine.record_since = None;
+                return Ok(took.moved);
             }
-            if !drained {
-                return Ok(progressed);
-            }
-        }
-        if reads == Reads::Not {
-            // Its client has the time of a record again once it is read.
-            self.machine.record_since = None;
-            if self.core.input_closed.load(Ordering::Relaxed) {
+            Opening::Waits => {
+                // Its client has the time of a record again once it is read.
+                self.machine.record_since = None;
                 // A record is longer than the plaintext that it brings.
                 let held = held(&mut self.state) + self.machine.records.came();
-                let ended = self.core.end_input_cut_short(
-                    &mut self.machine.parser,
-                    &mut scratch.incoming_batch,
-                    &mut self.stalled,
-                    (held, self.machine.records.rest()),
-                    "tls_read_io",
-                )?;
-                self.machine.read_owed &= !ended;
-                progressed |= ended;
+                let rest = self.machine.records.rest();
+                let input = self.input(&mut scratch.incoming_batch);
+                input.cut_short(&mut took, (held, rest))?;
+                return Ok(took.moved);
             }
-            return Ok(progressed);
-        }
-        scratch.incoming_batch.clear();
-        let parse = self.core.incoming_free_slots().clamp(1, BURST);
-        let limit = scratch.incoming_batch.len() + parse;
-        // Bytes this turn takes from the socket are not yet recorded heard,
-        // nor their packets in the lane (`Connection::may_have_heard_since`).
+        };
         let reading = self.machine.read_owed;
-        if reading {
-            self.core.reading.store(READING, Ordering::SeqCst);
-        }
-        let mut heard_packet = false;
         let in_hand = !self.state.wants_read();
         let mut observed: Option<FrameObservation> = None;
-        let mut parse_err: Option<&'static str> = None;
+        let mut failed: Option<&'static str> = None;
         let mut iterations = 0usize;
         // A read that returned less than it asked for took what the socket
         // held: the turn reads no more. Once the parser has taken every byte
@@ -1547,20 +1513,19 @@ impl<F: Framing> Task<F> {
             );
             match parsed {
                 Ok(Some(packet)) => {
-                    if matches!(packet, Incoming::Packet { .. }) {
-                        heard_packet = true;
-                        scratch.traffic.packets_received += 1;
-                    }
-                    allowed.ends(&packet);
-                    scratch.incoming_batch.push(packet);
-                    progressed = true;
+                    took.packet(
+                        packet,
+                        &mut scratch.incoming_batch,
+                        &mut allowed,
+                        &mut scratch.traffic,
+                    );
                     continue;
                 }
                 Ok(None) => {}
                 // Judged after the last read of the turn (`Machine::waited`).
                 Err(code @ "partial_packet_timeout") => late = Some(code),
                 Err(code) => {
-                    parse_err = Some(code);
+                    failed = Some(code);
                     break;
                 }
             }
@@ -1595,7 +1560,7 @@ impl<F: Framing> Task<F> {
             match self.read_ciphertext(at_most, false) {
                 Ok(CipherRead::Drained) => {}
                 Ok(CipherRead::Retry) => {
-                    progressed = true;
+                    took.moved = true;
                     break;
                 }
                 Ok(CipherRead::Bytes { count: 0, .. }) => {}
@@ -1607,11 +1572,11 @@ impl<F: Framing> Task<F> {
                     self.machine.record_since = None;
                     short = less;
                     observed = None;
-                    progressed = true;
+                    took.moved = true;
                     continue;
                 }
                 Err(code) => {
-                    parse_err = Some(code);
+                    failed = Some(code);
                     break;
                 }
             }
@@ -1621,65 +1586,43 @@ impl<F: Framing> Task<F> {
             // After the end of the transport the TLS state refuses the next
             // plaintext read with the reason; one more pass obtains it.
             if self.machine.eof_reported {
-                parse_err = Some("tls_eof");
+                failed = Some("tls_eof");
                 break;
             }
             self.machine.eof_reported = true;
-            progressed = true;
+            took.moved = true;
         }
         self.framing.rest();
-        if reading && !self.machine.read_owed && parse_err.is_none() {
-            parse_err = self.machine.waited(late);
+        if reading && !self.machine.read_owed && failed.is_none() {
+            failed = self.machine.waited(late);
         }
         self.release_buffer();
         let parsed = self.machine.parser.consumed != consumed;
-        (self.core).record_read::<F>(heard_packet, parsed, in_hand, &allowed);
+        (self.core).record_read::<F>(took.heard, parsed, in_hand, &allowed);
         #[cfg(test)]
         if reading {
-            let hook = self.core.probes.after_read_turn.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
+            probes::play(&self.core.probes.after_read_turn);
         }
-        // The peer ended its input on a healthy session: reported behind
-        // the packets read before, and the transport goes on writing until
-        // the core closes it (`Parser::end`). The next output turn sends
-        // the answer to a key update read with the end.
-        let mut ended = false;
-        if let Some(code) = parse_err.filter(|code| input_end(code) && !self.machine.tls_failed) {
-            parse_err = None;
-            self.machine.read_owed = false;
+        // An end on a healthy session only: the next output turn sends the
+        // answer to a key update read with it.
+        let stop = match failed {
+            Some(code) if self.machine.tls_failed => Stop::Failed(code),
+            failed => failed.into(),
+        };
+        let behind = if matches!(stop, Stop::Ended(_)) {
             self.machine.record_since = None;
-            scratch.incoming_batch.extend(self.machine.parser.end(code));
-            progressed = true;
-            ended = true;
-        }
-        let mut behind = Behind::default();
-        if !ended {
-            behind.held = memory(&mut self.state, self.machine.records.longest)
-                + self.machine.buffer.saturating_sub(BUFFER_OWN)
-                + self.framing.holds();
-            behind.record = self.machine.records.came();
-        }
-        progressed |= self
-            .core
-            .count_input(&mut self.machine.parser, behind, allowed)?;
-        // The end the turn read, a TLS error among them, prevails over the
-        // input lane's refusal of what it read before.
-        if !scratch.incoming_batch.is_empty()
-            && let Err(code) = self
-                .core
-                .push_incoming_batch(&mut scratch.incoming_batch, &mut self.stalled)
-        {
-            return Err(parse_err.unwrap_or(code));
-        }
-        if let Some(code) = parse_err {
-            return Err(code);
-        }
-        if ended {
-            self.core.enter_input_end("tls_read_io")?;
-        }
-        Ok(progressed)
+            Behind::default()
+        } else {
+            let machine = &self.machine;
+            Behind {
+                held: memory(&mut self.state, machine.records.longest)
+                    + machine.buffer.saturating_sub(BUFFER_OWN)
+                    + self.framing.holds(),
+                record: machine.records.came(),
+            }
+        };
+        self.input(&mut scratch.incoming_batch)
+            .close(took, stop, allowed, behind)
     }
 
     fn active_turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {

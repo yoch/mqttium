@@ -92,3 +92,11 @@ pub(crate) enum ScriptedWrite {
     /// Fails with `Interrupted`, writing nothing.
     Interrupted,
 }
+
+/// Does once what a test left in `hook`.
+pub(super) fn play(hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>) {
+    let hook = hook.lock().unwrap().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
