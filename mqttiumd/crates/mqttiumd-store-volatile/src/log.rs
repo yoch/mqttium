@@ -1800,25 +1800,8 @@ impl LogStore {
         // made with: no name of it is beside the checkpoint of the new ones.
         self.settle_log()?;
         self.store.adopt(run)?;
-        let state = self.store.share_for_file();
-        match self.at.contents {
-            Contents::InMemory => {
-                save_state_in(&mut self.points, &mut self.at, &state)?;
-            }
-            Contents::OnFile => {
-                let points = &mut self.points;
-                let brought = self.at.take_changes(&state, |point| points.pass(point))?;
-                self.store.file_holds(brought);
-            }
-        }
-        self.log = write_fresh_wal_atomic(
-            &mut self.points,
-            &self.at.temp_dir,
-            &self.wal_path,
-            self.store.ledger.incarnation(),
-            self.store.revision,
-        )?;
-        Ok(())
+        self.repair = Some(Repair::WHOLE);
+        self.repair_now()
     }
 
     /// Completes the rotation that the last run left where only its promotion is
