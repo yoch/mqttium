@@ -849,8 +849,9 @@ impl Peer {
         }
     }
 
-    /// Latches close facts as a decision to close at `decided` would
-    /// (tests that place the decision in time).
+    /// The close is decided with `code` at `decided`, in place of the decision
+    /// taken if there is one: how far the end is stays (tests that place the
+    /// decision in time).
     #[cfg(test)]
     pub(super) fn decide_close_for_test(&mut self, code: &'static str, decided: Instant) {
         let facts = CloseFacts {
@@ -860,7 +861,11 @@ impl Peer {
             expiry: None,
             will: None,
         };
-        self.cold_mut().decide_close(facts, false);
+        let cold = self.cold_mut();
+        cold.decide_close(facts, false);
+        if let Some(ending) = &mut cold.ending {
+            ending.facts = facts;
+        }
     }
 
     /// The code and the instant of the decision to close, once taken.

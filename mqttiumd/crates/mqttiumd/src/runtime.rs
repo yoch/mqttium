@@ -609,9 +609,7 @@ pub use start::run;
 pub(crate) use stop::{Fewest, StopPhase, StopWait};
 use stored_reads::StoredReads;
 #[cfg(feature = "model-trace")]
-use takeover_trace::{
-    TakeoverInput, TakeoverTrace, takeover_frame, trace_open_result, trace_owner_result,
-};
+use takeover_trace::{TakeoverInput, TakeoverTrace, trace_open_result, trace_owner_result};
 #[cfg(test)]
 use test_controls::TestControls;
 #[cfg(test)]
