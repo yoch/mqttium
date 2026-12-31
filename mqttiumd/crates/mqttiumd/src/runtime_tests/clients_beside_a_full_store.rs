@@ -32,6 +32,22 @@ fn waiting(runtime: &mut Runtime<'_>, name: &str, count: usize) -> Vec<TcpStream
     clients
 }
 
+/// The messages that wait for a place. What the broker asks for itself from
+/// time to time, such as the next Wills, waits with them when it finds none.
+fn messages_waiting(runtime: &Runtime<'_>) -> usize {
+    (runtime.deferred_inputs.iter())
+        .filter(|input| {
+            matches!(
+                input,
+                Input::Packet {
+                    packet: InboundPacket::Publish { .. },
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
 /// A client whose message waits: the store has no place for its answer.
 pub(super) fn a_message_waits(runtime: &mut Runtime<'_>) -> TcpStream {
     let (publisher, mut client) = peer(runtime);
@@ -42,7 +58,7 @@ pub(super) fn a_message_waits(runtime: &mut Runtime<'_>) -> TcpStream {
     FORCE_REPLY_ROOM.with(|room| room.set(Some(0)));
     runtime.packet(publisher, 0x33, publish_body(1)).unwrap();
     runtime.drain_inputs().unwrap();
-    assert_eq!(runtime.deferred_inputs.len(), 1, "the message waits");
+    assert_eq!(messages_waiting(runtime), 1, "the message waits");
     assert_eq!(runtime.owner.lifecycle_count(), 0, "for no session");
     client
 }
@@ -118,11 +134,12 @@ fn a_message_goes_after_one_group_of_ends_at_most() {
         pump(runtime);
         assert_eq!(runtime.owner.lifecycle_count(), 4, "nobody joins it");
         FORCE_REPLY_ROOM.with(|room| room.set(None));
-        assert_eq!(runtime.deferred_inputs.len(), 1, "the message still waits");
+        assert_eq!(messages_waiting(runtime), 1, "the message still waits");
         take_answers(runtime);
         answered(runtime);
-        assert!(
-            runtime.deferred_inputs.is_empty(),
+        assert_eq!(
+            messages_waiting(runtime),
+            0,
             "the message waits for a second group"
         );
         assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
