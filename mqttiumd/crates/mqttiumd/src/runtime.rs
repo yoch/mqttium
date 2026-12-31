@@ -1142,55 +1142,6 @@ struct ConnectExpiry {
     after_inputs: bool,
 }
 
-/// What the packets a transport decoded, read next in order without
-/// admitting any, decide (`Runtime::judge_prefix`).
-#[derive(Clone, Copy)]
-enum PrefixDecision {
-    /// The client's valid DISCONNECT: its Session Expiry Interval and its
-    /// Will decision.
-    Disconnect(Option<SessionExpiry>, bool),
-    /// A protocol error the broker establishes, by its close code.
-    Refused(&'static str),
-}
-
-impl PrefixDecision {
-    fn code(self) -> &'static str {
-        match self {
-            Self::Disconnect(..) => "client_disconnect",
-            Self::Refused(code) => code,
-        }
-    }
-}
-
-/// The receive window as reading a prefix would leave it
-/// (`Runtime::judge_prefix`). A publication over it takes the place of an
-/// occurrence whose terminal answer may be written
-/// (`Runtime::window_releases`), or that comes free without the client
-/// (`Window::frees_a_place`), that occurrence leaving: what
-/// `Runtime::packet_at` does when it defers such a publication until the
-/// place is free, then admits it. With none left, it is a Receive
-/// Maximum violation. Of MQTT 5 only: MQTT 3.1.1 announces no maximum, a burst
-/// beyond the window is pressure.
-struct ShadowWindow {
-    window: crate::receiving::Window,
-    releases: Vec<(u16, Option<u64>, crate::receiving::Terminal)>,
-}
-
-impl ShadowWindow {
-    /// Reads a publication of `id` at `qos`: whether it is admissible.
-    fn admit(&mut self, id: u16, qos: Qos) -> bool {
-        if self.window.publish_qos(id, 0, qos).is_ok() {
-            return true;
-        }
-        while let Some((left, serial, terminal)) = self.releases.pop() {
-            if self.window.complete_frame(left, serial, terminal) {
-                return self.window.publish_qos(id, 0, qos).is_ok();
-            }
-        }
-        self.window.free_a_place() && self.window.publish_qos(id, 0, qos).is_ok()
-    }
-}
-
 /// The close codes of the sink that the broker
 /// decides for its own reason, not on a packet of the connection read
 /// before: a delivery or a frame of the broker over the client's maximum
@@ -1207,26 +1158,6 @@ fn subscribe_denied(generation: ConnectionGeneration) -> serde_json::Value {
         "connection": generation.get().to_string(),
         "details": {"stage": "subscribe", "reason": 0x87},
     })
-}
-
-/// A DISCONNECT may not raise a Session Expiry Interval of zero set by the
-/// CONNECT: a protocol error.
-fn disconnect_expiry_forbidden(connect: SessionExpiry, disconnect: Option<SessionExpiry>) -> bool {
-    connect == SessionExpiry::OnDisconnect
-        && disconnect.is_some_and(|value| value != SessionExpiry::OnDisconnect)
-}
-
-/// The Packet Identifier of a raw PUBLISH above QoS 0. A packet too short
-/// to hold one has none: the codec refuses it when its turn comes.
-fn raw_publish_id(first: u8, body: &[u8]) -> Option<u16> {
-    if first >> 4 != 3 || first & 0x06 == 0 {
-        return None;
-    }
-    let topic = usize::from(u16::from_be_bytes([*body.first()?, *body.get(1)?]));
-    Some(u16::from_be_bytes([
-        *body.get(2 + topic)?,
-        *body.get(3 + topic)?,
-    ]))
 }
 
 impl Peer {
@@ -7019,100 +6950,15 @@ impl Runtime<'_> {
             // waits for.
             let _ = window.admit(id.get(), *qos);
         }
-        // The authorization policy, as `Runtime::packet_at` applies it,
-        // whether the session is open or its Open pending: a judgement of
-        // the packet and the transport's principal, no store state.
-        let policy = self
-            .security
-            .as_ref()
-            .map(|security| (&security.policy, peer.io.principal()));
-        let bounds = self.bounds();
-        let refused = |code| Some(PrefixDecision::Refused(code));
-        let mut judge = |first: u8, body: &[u8]| -> Option<PrefixDecision> {
-            if first >> 4 == 1 {
-                return refused("second_connect");
-            }
-            if self
-                .limits
-                .settings
-                .packet_too_large(version == codec::Version::V5, codec::wire_size(body.len()))
-            {
-                return refused("packet_too_large");
-            }
-            // A PUBLISH is decoded only when the policy needs its packet:
-            // its payload is not copied otherwise.
-            let decoded = if first >> 4 == 3 && policy.is_none() {
-                if !codec::well_formed(version, first, body, bounds, aliases) {
-                    return refused("packet_refused");
-                }
-                None
-            } else {
-                match codec::decode_for_with(
-                    version,
-                    first,
-                    body,
-                    bounds,
-                    None,
-                    Some(&mut *aliases),
-                ) {
-                    Err(_) => return refused("packet_refused"),
-                    Ok(codec::Packet::Disconnect {
-                        expiry,
-                        publish_will,
-                    }) => {
-                        return if disconnect_expiry_forbidden(peer.connect_expiry, expiry) {
-                            refused("packet_refused")
-                        } else {
-                            Some(PrefixDecision::Disconnect(expiry, publish_will))
-                        };
-                    }
-                    Ok(packet) => Some(packet),
-                }
-            };
-            if let Some((policy, principal)) = policy
-                && let Some(packet) = &decoded
-            {
-                let Some(principal) = principal else {
-                    return refused("tls_principal_missing");
-                };
-                let allowed = match packet {
-                    // A SUBSCRIBE is refused by filter, not whole.
-                    codec::Packet::Core(InboundPacket::Subscribe { .. }) => true,
-                    codec::Packet::Core(packet) | codec::Packet::TimedPublish { packet, .. } => {
-                        policy.allows_packet(principal, packet)
-                    }
-                    codec::Packet::Requests(requests) => {
-                        !requests.unsubscribe
-                            || requests
-                                .stored(body)
-                                .all(|filter| policy.allows_filter(principal, filter))
-                    }
-                    _ => true,
-                };
-                if !allowed {
-                    return refused("not_authorized");
-                }
-            }
-            None
+        let judge = prefix::Judge {
+            version,
+            bounds: self.bounds(),
+            settings: &self.limits.settings,
+            connect_expiry: peer.connect_expiry,
+            policy: (self.security.as_ref())
+                .map(|security| (&*security.policy, peer.io.principal())),
         };
-        // Without a window to fill, those judged before are not read again.
-        let from = if window.is_some() { 0 } else { judged };
-        for (index, (first, body, _)) in packets.enumerate().skip(from) {
-            if index >= judged
-                && let Some(decision) = judge(*first, body)
-            {
-                return Some((index, decision));
-            }
-            if let Some(window) = &mut window
-                && first >> 4 == 3
-                && let Some(id) = raw_publish_id(*first, body)
-                && let Some(qos) = Qos::from_wire((first >> 1) & 3)
-                && !window.admit(id, qos)
-            {
-                return Some((index, PrefixDecision::Refused("receive_maximum")));
-            }
-        }
-        None
+        judge.first_decision(window, judged, aliases, packets)
     }
 
     /// A packet that may pass the waiting publication
@@ -15536,6 +15382,7 @@ mod lane;
 mod lifecycle_queue;
 mod listener;
 mod peer_deadlines;
+mod prefix;
 mod publishers;
 mod queue_dropped;
 mod reading;
@@ -15563,6 +15410,9 @@ mod written;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use listener::ListenerRuntime;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
+#[cfg(test)]
+use prefix::raw_publish_id;
+use prefix::{PrefixDecision, ShadowWindow, disconnect_expiry_forbidden};
 #[cfg(test)]
 use queue_dropped::QUEUE_DROPPED_INTERVAL;
 use queue_dropped::QueueDroppedJournal;

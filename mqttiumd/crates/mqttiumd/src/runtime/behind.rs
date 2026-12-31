@@ -1,6 +1,7 @@
 //! The packets read past a publication that waits for a place.
 
-use super::{BEHIND_BYTES, BEHIND_PACKETS, net, raw_publish_id};
+use super::prefix::raw_publish_id;
+use super::{BEHIND_BYTES, BEHIND_PACKETS, net};
 use crate::topic_aliases::TopicAliases;
 use std::collections::{VecDeque, vec_deque};
 
