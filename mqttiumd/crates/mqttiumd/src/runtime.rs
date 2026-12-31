@@ -9258,43 +9258,8 @@ impl Runtime<'_> {
                     dispatch_blocked = false;
                 }
                 if dispatched_inline {
-                    // As in `dispatch_returning_accepted`: the closes are
-                    // taken out of the sink's vector and the session change
-                    // applied before anything below can drain the inputs
-                    // again.
-                    let inline_close = std::mem::take(&mut self.sink_close);
-                    // The ended outputs go with their close list.
-                    let inline_ended = std::mem::take(&mut self.sink_output_ended);
-                    // Published before any callback below can re-enter
-                    // the drain: an input refused there sees it.
-                    if inline_accepted != 0 {
-                        self.releases.effect("inline dispatch")?;
-                        self.lifecycle.clear_latch();
-                    }
-                    let had_close_or_change = inline_changed.is_some() || !inline_close.is_empty();
-                    if inline_error.is_none()
-                        && let Some(changed) = inline_changed
-                    {
-                        self.session_changed(changed)?;
-                    }
-                    if !self.sink_mark_pending.is_empty() {
-                        self.sink_marked_pending();
-                    }
-                    if !self.sink_work_targets.is_empty() {
-                        self.notify_inline_targets()?;
-                    }
-                    if inline_accepted != 0 {
-                        self.progress = self.progress.wrapping_add(1);
-                        if std::mem::take(&mut self.effects_awaited) {
-                            self.retry_deferred();
-                        }
-                    }
-                    if let Some(error) = inline_error {
-                        return Err(error);
-                    }
-                    if !inline_close.is_empty() {
-                        self.inline_closes(inline_close, inline_ended)?;
-                    }
+                    let had_close_or_change =
+                        self.after_dispatch(inline_accepted, inline_changed, inline_error)?;
                     if inline_accepted != 0 || had_close_or_change {
                         self.session_cardinality_dirty = true;
                         if cardinality_records {
@@ -10141,71 +10106,117 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-    #[cold]
-    #[inline(never)]
-    fn notify_inline_targets(&mut self) -> Result<(), Failure> {
-        let mut targets = std::mem::take(&mut self.sink_work_targets);
-        if !targets.is_empty() {
-            let mut res = Ok(());
-            for target in targets.drain(..) {
-                if let Err(e) = self.notify_work(target) {
-                    res = Err(e);
-                    break;
-                }
-            }
-            if self.sink_work_targets.is_empty() {
-                self.sink_work_targets = targets;
-            }
-            res?;
+    /// What every dispatch leaves to the runtime, in its one order: `accepted`
+    /// effects, a change of session, an `error`, and what the sink's vectors
+    /// hold. Whether it closed a connection or changed a session.
+    #[inline]
+    fn after_dispatch(
+        &mut self,
+        accepted: usize,
+        changed: Option<AppliedSessionChange>,
+        error: Option<Failure>,
+    ) -> Result<bool, Failure> {
+        // The closes are taken out of the sink's vectors first: a close may
+        // drain the inputs again, and a dispatch nested there starts from
+        // empty vectors and handles its own. The ended outputs go with them.
+        let close = std::mem::take(&mut self.sink_close);
+        let ended = std::mem::take(&mut self.sink_output_ended);
+        // Published before anything below can drain the inputs again: an
+        // input refused there sees it.
+        if accepted != 0 {
+            self.releases.effect("dispatch")?;
+            // A lifecycle member refused for room in the box may go now.
+            self.lifecycle.clear_latch();
         }
-        Ok(())
+        // The session change that this dispatch took out of the box is applied
+        // before a close can drain the inputs again: a later operation's
+        // change applied there would make it stale, and the CONNACK it
+        // precedes (still in the box, which the sink stops at a change) would
+        // be sent before its session is installed.
+        let changes = changed.is_some();
+        if error.is_none()
+            && let Some(changed) = changed
+        {
+            self.session_changed(changed)?;
+            self.timers_dirty = true;
+        }
+        if !self.sink_mark_pending.is_empty() {
+            self.sink_marked_pending();
+        }
+        if !self.sink_work_targets.is_empty() {
+            self.notify_work_targets()?;
+        }
+        if accepted != 0 {
+            self.progress = self.progress.wrapping_add(1);
+            if std::mem::take(&mut self.effects_awaited) {
+                // The packets that found the box full are tried again, the
+                // oldest first.
+                self.retry_deferred();
+            }
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let closes = !close.is_empty();
+        if closes {
+            self.dispatched_closes(close, ended)?;
+        }
+        Ok(changes || closes)
     }
 
-    /// The closes an inline dispatch left, taken out of the sink's vector
-    /// and applied after its session change, then the timers they may end
-    /// (cold).
     #[cold]
     #[inline(never)]
-    fn inline_closes(
+    fn notify_work_targets(&mut self) -> Result<(), Failure> {
+        let mut targets = std::mem::take(&mut self.sink_work_targets);
+        let res = targets
+            .drain(..)
+            .try_for_each(|target| self.notify_work(target));
+        if self.sink_work_targets.is_empty() {
+            self.sink_work_targets = targets;
+        }
+        res
+    }
+
+    /// The closes that a dispatch orders, each decided by what its transport
+    /// tells, then the timers that they end. `ended`: the connections whose
+    /// output had ended when the sink ordered their close.
+    #[cold]
+    #[inline(never)]
+    fn dispatched_closes(
         &mut self,
         mut close: Vec<(ConnectionGeneration, &'static str)>,
         mut ended: Vec<ConnectionGeneration>,
     ) -> Result<(), Failure> {
-        {
-            let mut res = Ok(());
-            for (generation, code) in close.drain(..) {
-                if code == "outgoing_queue_full"
-                    && self.peers.get(&generation).is_some_and(|peer| {
-                        peer.io.is_tls()
-                            && peer.io.terminal_reason().is_some()
-                            && peer.closing().is_none()
-                    })
-                {
-                    continue;
-                }
-                let closed = if code == "outgoing_queue_full" && ended.contains(&generation) {
-                    self.close_at_transport_end(generation, code)
-                } else if code == "session_taken_over" {
-                    self.takeover_close(generation)
-                } else if broker_own_close(code) {
-                    self.close_decided(generation, code)
-                } else {
-                    self.close(generation, code)
-                };
-                if let Err(e) = closed {
-                    res = Err(e);
-                    break;
-                }
+        let res = close.drain(..).try_for_each(|(generation, code)| {
+            // A terminated TLS sender can reject a queued PINGRESP before
+            // the reactor reaches the normal DISCONNECT already in its reader
+            // lane. The ordered input terminal decides that transport loss.
+            if code == "outgoing_queue_full"
+                && self.peers.get(&generation).is_some_and(|peer| {
+                    peer.io.is_tls()
+                        && peer.io.terminal_reason().is_some()
+                        && peer.closing().is_none()
+                })
+            {
+                Ok(())
+            } else if code == "outgoing_queue_full" && ended.contains(&generation) {
+                self.close_at_transport_end(generation, code)
+            } else if code == "session_taken_over" {
+                self.takeover_close(generation)
+            } else if broker_own_close(code) {
+                self.close_decided(generation, code)
+            } else {
+                self.close(generation, code)
             }
-            if self.sink_close.is_empty() {
-                self.sink_close = close;
-            }
-            if self.sink_output_ended.is_empty() {
-                ended.clear();
-                self.sink_output_ended = ended;
-            }
-            res?;
+        });
+        if self.sink_close.is_empty() {
+            self.sink_close = close;
         }
+        if self.sink_output_ended.is_empty() {
+            ended.clear();
+            self.sink_output_ended = ended;
+        }
+        res?;
         if !self.timers.is_empty() {
             self.drop_ended_timers();
         }
@@ -10768,104 +10779,10 @@ impl Runtime<'_> {
         let error = sink.error.take();
         let wake_control = sink.wake_control;
         drop(sink);
-        // What this dispatch left for the steps below is taken out of the
-        // sink's vectors first: a close or a closing flush below may drain
-        // the inputs again, and a dispatch nested there starts from empty
-        // vectors and handles its own.
-        let mut close = std::mem::take(&mut self.sink_close);
-        // The ended outputs go with their close list.
-        let mut ended = std::mem::take(&mut self.sink_output_ended);
-        // Published before anything below can close a connection and
-        // drain the inputs again: an input refused there sees it.
-        if report.accepted + retried != 0 {
-            self.releases.effect("dispatch")?;
-            // A lifecycle member refused for room in the box may go now.
-            self.lifecycle.clear_latch();
-        }
         if wake_control {
             self.writer.wake_control();
         }
-        // The session change this dispatch took out of the box is applied
-        // before anything below can close a connection and drain the inputs
-        // again: a later operation's change applied there would make it
-        // stale, and the CONNACK it precedes (still in the box, which the
-        // sink stops at a change) would be sent before its session is
-        // installed.
-        let had_close_or_change = changed.is_some() || !close.is_empty();
-        if error.is_none()
-            && let Some(changed) = changed
-        {
-            self.session_changed(changed)?;
-        }
-        let mut targets = std::mem::take(&mut self.sink_work_targets);
-        if !self.sink_mark_pending.is_empty() {
-            self.sink_marked_pending();
-        }
-        if !targets.is_empty() {
-            let mut res = Ok(());
-            for target in targets.drain(..) {
-                if let Err(e) = self.notify_work(target) {
-                    res = Err(e);
-                    break;
-                }
-            }
-            if self.sink_work_targets.is_empty() {
-                self.sink_work_targets = targets;
-            }
-            res?;
-        }
-        if report.accepted + retried != 0 {
-            self.progress = self.progress.wrapping_add(1);
-            if std::mem::take(&mut self.effects_awaited) {
-                // The packets that found the box full are tried again, the
-                // oldest first.
-                self.retry_deferred();
-            }
-        }
-        if let Some(error) = error {
-            return Err(error);
-        }
-        if !close.is_empty() {
-            let mut res = Ok(());
-            for (generation, code) in close.drain(..) {
-                // A terminated TLS sender can reject a queued PINGRESP before
-                // the reactor reaches the normal DISCONNECT already in its reader
-                // lane. The ordered input terminal decides that transport loss.
-                if code == "outgoing_queue_full"
-                    && self.peers.get(&generation).is_some_and(|peer| {
-                        peer.io.is_tls()
-                            && peer.io.terminal_reason().is_some()
-                            && peer.closing().is_none()
-                    })
-                {
-                    continue;
-                }
-                let closed = if code == "outgoing_queue_full" && ended.contains(&generation) {
-                    self.close_at_transport_end(generation, code)
-                } else if code == "session_taken_over" {
-                    self.takeover_close(generation)
-                } else if broker_own_close(code) {
-                    self.close_decided(generation, code)
-                } else {
-                    self.close(generation, code)
-                };
-                if let Err(e) = closed {
-                    res = Err(e);
-                    break;
-                }
-            }
-            if self.sink_close.is_empty() {
-                self.sink_close = close;
-            }
-            if self.sink_output_ended.is_empty() {
-                ended.clear();
-                self.sink_output_ended = ended;
-            }
-            res?;
-        }
-        if had_close_or_change && !self.timers.is_empty() {
-            self.drop_ended_timers();
-        }
+        self.after_dispatch(report.accepted + retried, changed, error)?;
         self.session_cardinality_dirty = true;
         self.emit_session_cardinality()?;
         #[cfg(test)]

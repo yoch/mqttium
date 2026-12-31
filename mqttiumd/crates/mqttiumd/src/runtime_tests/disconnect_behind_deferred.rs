@@ -520,7 +520,7 @@ fn burst_after_watching(
             }
             Own::SinkOversized => {
                 runtime
-                    .inline_closes(vec![(source, "outgoing_packet_limit")], Vec::new())
+                    .dispatched_closes(vec![(source, "outgoing_packet_limit")], Vec::new())
                     .unwrap();
             }
         }
