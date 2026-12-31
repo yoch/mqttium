@@ -74,7 +74,7 @@ def register(ct):
         return ct._recs(trace, record) + ct._coverage(trace, coverage)
 
     def constants(_trace) -> str:
-        return "    SealOnDisconnect = TRUE\n"
+        return "    SealOnDisconnect = TRUE\n    ConnackOpens = TRUE\n"
 
     family = ct.Family(
         directory=ct.MODELS / "takeover",

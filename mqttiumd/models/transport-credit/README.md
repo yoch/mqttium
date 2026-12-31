@@ -97,7 +97,7 @@ the task ended with `write_timeout`, and `FinishRetire` reported each
 Complete.
 
 `ConnCore::finish_task` is two steps. `FinishSeal`, under the output lock:
-the queue stops accepting (`OutgoingState::accepting_frames`) and its
+the queue stops accepting (`OutgoingState::takes`) and its
 frames are taken. `FinishPublish`: the receipts the task held and those
 `Task::finish` retired from a partly written batch, in order, then Failed
 for each tracked frame in progress or taken from the queue, into the lane
@@ -357,7 +357,7 @@ list, which must be their order of submission.
 | `Flush` | task | `ConnCore::flush_reports`, each holding of the lanes' lock | `TaskFlush` | the receipts published, wire progress, the receipts held back |
 | `End` | task | `Task::finish`, first | by the code and its guard: `TaskCancelled`; `TaskDeadline` with a write in progress (`write_timeout`); `TaskDeadline` with a refused receipt pending, or `TaskTransportError` once the peer is removed (`write_result_queue_full`); `TaskSealFails`; else `TaskTransportError` | the code |
 | `Retire` | task | `Task::finish`, after `Active::retire_written` | `FinishRetire` | the frames retired Complete; the write's offset, which must be the peer's count less the writes completed before, and whose whole frames are exactly those retired |
-| `Seal` | task | `ConnCore::finish_task`, under the output lock | `FinishSeal` | the frames left in the queue, `accepting_frames` after the seal |
+| `Seal` | task | `ConnCore::finish_task`, under the output lock | `FinishSeal` | the frames left in the queue, whether it takes frames after the seal |
 | `Publish` | task | `ConnCore::finish_task`, under the lanes' lock | `FinishPublish` | the receipts published, wire progress |
 | `Flag` | task | `retire` (`net/reactor.rs`), after `finished` is set | `FinishFlag` | sends `finished` |
 | `Collect` | core | `ConnCore::drain_written`, each receipt taken | `CoreCollect` | the receipt, how many the drain took under its guard (that many records, one section) |
@@ -406,7 +406,7 @@ the runtime's frame table and close.
 
 | Model action | Code | Replay |
 | - | - | - |
-| `CoreSubmit` | `Sink::try_submit`: `Connection::try_send_outgoing`, which is `ConnCore::try_send_outgoing` (`accepting_frames`, then `OUTPUT_SLOTS`), then `frames.insert` (`runtime/sink.rs`) | `a_full_output_queue_refuses_a_frame_until_the_task_takes_one` (`net.rs`) for the bound of the queue. `a_temporarily_full_output_retries_the_same_durable_publish_without_closing` (`runtime_tests.rs`) keeps the refused effect in the outbox and submits it again, with a full substitute for the queue. `accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure` replays the reservation of terminal inputs, which is not this bound |
+| `CoreSubmit` | `Sink::try_submit`: `Connection::try_send_outgoing`, which is `ConnCore::try_send_outgoing` (`OutgoingState::admits`, then `OUTPUT_SLOTS`), then `frames.insert` (`runtime/sink.rs`) | `a_full_output_queue_refuses_a_frame_until_the_task_takes_one` (`net.rs`) for the bound of the queue. `a_temporarily_full_output_retries_the_same_durable_publish_without_closing` (`runtime_tests.rs`) keeps the refused effect in the outbox and submits it again, with a full substitute for the queue. `accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure` replays the reservation of terminal inputs, which is not this bound |
 | `CoreCollect` | `collect_written`; a Failed receipt begins the retirement through `Runtime::close` under the latched facts | `a_real_puback_write_receipt_returns_its_receive_credit` (`runtime_tests.rs`) |
 | `CoreClose` | `Runtime::close`, `Connection::close` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more` (`net.rs`); `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`) |
 | `CoreObserveEnd` | `Incoming::Closed`, or `DrainStatus::Disconnected` from the input lane, in `connections_at` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) reads the fact from the lane; in `a_publish_retained_before_enqueue_reports_failure_and_resumes_the_same_claim` (`runtime_tests.rs`) the runtime removes a peer whose client shut its socket |

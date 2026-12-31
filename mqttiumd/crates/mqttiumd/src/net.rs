@@ -32,8 +32,8 @@ use mqttiumd_contract::pubsub::LiveOrigin;
 
 use crate::codec::{self, ErrorKind};
 use crate::security::{Policy, Principal};
-use crate::session_time::{BrokerClock, SystemClock, TimeError};
-use crate::settings::{PARTIAL_PACKET_TIMEOUT, WRITE_TIMEOUT};
+use crate::session_time::{BrokerClock, TimeError};
+use crate::settings::PARTIAL_PACKET_TIMEOUT;
 use crate::wake::Wake;
 
 #[cfg(all(loom, test))]
@@ -140,9 +140,10 @@ pub(crate) struct TransportLimits {
 }
 
 impl TransportLimits {
+    #[cfg(test)]
     pub(crate) const DEFAULT: Self = Self {
         partial_packet: PARTIAL_PACKET_TIMEOUT,
-        write: WRITE_TIMEOUT,
+        write: crate::settings::WRITE_TIMEOUT,
         room: None,
     };
 
@@ -635,6 +636,16 @@ impl ToCoreState {
     }
 }
 
+/// What the output of a connection takes. A client has its CONNACK before any
+/// other packet (MQTT-3.2.0-1, MQTT-3.14.0-1), and nothing after a DISCONNECT
+/// (MQTT-3.14.4-1): who writes has neither to look at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Takes {
+    Connack,
+    Frames,
+    Nothing,
+}
+
 struct OutgoingState {
     #[cfg(test)]
     held: bool,
@@ -643,7 +654,7 @@ struct OutgoingState {
     /// sequence number of the last one (`enqueue`, the only writer).
     admitted: u64,
     tx_alive: bool,
-    accepting_frames: bool,
+    takes: Takes,
     /// The exchanges at QoS 1 and 2 that the connection runs, if its session
     /// ends with it.
     exchanges: Option<Box<window::Exchanges>>,
@@ -665,6 +676,34 @@ impl OutgoingState {
 }
 
 impl OutgoingState {
+    /// Whether the output takes `frame` now, a place apart.
+    #[inline]
+    fn admits(&mut self, frame: &Write) -> bool {
+        self.takes == Takes::Frames || self.opens(frame)
+    }
+
+    /// The CONNACK opens the output, which has a place: nothing came before it.
+    #[cold]
+    fn opens(&mut self, frame: &Write) -> bool {
+        #[cfg(feature = "mutants")]
+        if self.takes == Takes::Connack
+            && [
+                crate::mutant::Mutant::DisconnectBeforeConnack,
+                crate::mutant::Mutant::PingreqBeforeConnack,
+                crate::mutant::Mutant::RefusedConnectDisconnect,
+            ]
+            .map(crate::mutant::active)
+            .contains(&true)
+        {
+            return true;
+        }
+        let opens = self.takes == Takes::Connack && frame.bytes.first() == Some(&0x20);
+        if opens {
+            self.takes = Takes::Frames;
+        }
+        opens
+    }
+
     fn enqueue(&mut self, frame: Write) {
         // MQTT-3.14.4-1: admit DISCONNECT and seal the FIFO under the same
         // lock for every producer. The socket task still drains the queue.
@@ -673,7 +712,7 @@ impl OutgoingState {
         #[cfg(not(feature = "mutants"))]
         let seal = true;
         if seal && frame.bytes.first() == Some(&0xe0) {
-            self.accepting_frames = false;
+            self.takes = Takes::Nothing;
         }
         self.admitted += 1;
         push_kept(&mut self.queue, frame);
@@ -1399,7 +1438,7 @@ impl ConnCore {
                 queue: VecDeque::new(),
                 admitted: 0,
                 tx_alive: true,
-                accepting_frames: true,
+                takes: Takes::Connack,
                 exchanges: None,
                 sent_seen: 0,
                 #[cfg(feature = "model-trace")]
@@ -1788,7 +1827,7 @@ impl ConnCore {
         };
         #[cfg(feature = "model-trace")]
         let traced = trace_queue_frame(&frame.bytes);
-        if !state.accepting_frames {
+        if !state.admits(&frame) {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| {
                 let label = "Refused";
@@ -1823,7 +1862,7 @@ impl ConnCore {
         // (`mut-no-seal`): admission stays open after a DISCONNECT.
         #[cfg(test)]
         if NO_SEAL.with(std::cell::Cell::get) {
-            state.accepting_frames = true;
+            state.takes = Takes::Frames;
         }
         #[cfg(feature = "model-trace")]
         crate::model_trace::emit(|| trace_queue_record(traced, "Admit", state.queue.len()));
@@ -1870,13 +1909,13 @@ impl ConnCore {
             Ok(guard) => guard,
             Err(_) => return Err(SendError(frame)),
         };
-        while state.accepting_frames && state.queue.len() >= OUTPUT_SLOTS {
+        while state.takes == Takes::Frames && state.queue.len() >= OUTPUT_SLOTS {
             state = match self.changed.wait(state) {
                 Ok(guard) => guard,
                 Err(_) => return Err(SendError(frame)),
             };
         }
-        if !state.accepting_frames {
+        if !state.admits(&frame) {
             return Err(SendError(frame));
         }
         state.enqueue(frame);
@@ -2867,7 +2906,7 @@ impl ConnCore {
     ) {
         let queued: Vec<Kept> = match self.outgoing.lock() {
             Ok(mut out) => {
-                out.accepting_frames = false;
+                out.takes = Takes::Nothing;
                 let mut queued: Vec<_> = out.queue.drain(..).map(Kept::from).collect();
                 if let Some(exchanges) = out.exchanges.take() {
                     queued.extend(exchanges.end().into_iter().map(Kept::from));
@@ -2878,7 +2917,7 @@ impl ConnCore {
                     let frames: Vec<String> = ids.collect();
                     credit_record(
                         "Seal",
-                        serde_json::json!({ "frames": frames, "accepting": out.accepting_frames }),
+                        serde_json::json!({ "frames": frames, "accepting": out.takes == Takes::Frames }),
                     )
                     .sync(out.section())
                 });
@@ -3590,8 +3629,9 @@ const SHORT_RESTS_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "a
 /// Precondition: `stream` must keep the OS default 1-byte `SO_RCVLOWAT`
 /// receive low-water mark; raising `SO_RCVLOWAT` can suppress edge-triggered
 /// readiness for arrivals smaller than the watermark.
-pub fn spawn(stream: TcpStream) -> io::Result<Connection> {
-    let clock = SystemClock::new().map_err(io::Error::other)?;
+#[cfg(test)]
+fn spawn(stream: TcpStream) -> io::Result<Connection> {
+    let clock = crate::session_time::SystemClock::new().map_err(io::Error::other)?;
     spawn_with_clock(stream, Arc::new(BrokerClock::from_ticks(Arc::new(clock))))
 }
 
@@ -3600,7 +3640,8 @@ pub fn spawn(stream: TcpStream) -> io::Result<Connection> {
 ///
 /// Precondition: `stream` must keep the OS default 1-byte `SO_RCVLOWAT`
 /// receive low-water mark.
-pub fn spawn_with_clock(stream: TcpStream, clock: Arc<BrokerClock>) -> io::Result<Connection> {
+#[cfg(test)]
+fn spawn_with_clock(stream: TcpStream, clock: Arc<BrokerClock>) -> io::Result<Connection> {
     spawn_with_wake(stream, clock, Wake::new())
 }
 
@@ -3631,7 +3672,8 @@ fn open_on(
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
     let limits = TransportLimits::writing(TEST_WRITE_TIMEOUT);
     let wire = if is_tls { Wire::Tls } else { Wire::Tcp };
-    open_with(pool, stream, wake, ready, wire, &limits)
+    let (core, connection) = open_with(pool, stream, wake, ready, wire, &limits)?;
+    Ok((core, connection.opened()))
 }
 
 /// What stands between the packets of a connection and its socket.
@@ -3694,7 +3736,8 @@ fn open_with(
 /// because a prior owner may have consumed TCP out-of-band data while leaving
 /// ordinary bytes queued before the urgent mark, and disable coordinator wake
 /// holding (`may_hold_wakes: false`) because `clock` may be caller-supplied.
-pub fn spawn_with_wake(
+#[cfg(test)]
+fn spawn_with_wake(
     stream: TcpStream,
     clock: Arc<BrokerClock>,
     wake: Wake,
@@ -3702,6 +3745,7 @@ pub fn spawn_with_wake(
     spawn_with_wake_on(Reactors::shared()?, stream, clock, wake)
 }
 
+#[cfg(test)]
 fn spawn_with_wake_on(
     pool: &Reactors,
     stream: TcpStream,
@@ -3719,6 +3763,7 @@ fn spawn_with_wake_on(
         TransportLimits::DEFAULT,
         Plain,
     )
+    .map(Connection::opened)
 }
 
 /// Spawns a freshly broker-accepted plain-TCP connection on the shared reactor
@@ -3856,6 +3901,14 @@ pub(crate) fn spawn_tls_on(
 }
 
 impl Connection {
+    /// As once its CONNACK has gone: a test of the transport alone writes what
+    /// it likes.
+    #[cfg(test)]
+    fn opened(self) -> Self {
+        self.core.outgoing.lock().unwrap().takes = Takes::Frames;
+        self
+    }
+
     /// `recv` calls the transport made on this socket so far.
     #[cfg(test)]
     pub(crate) fn socket_reads(&self) -> usize {

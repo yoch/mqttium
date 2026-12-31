@@ -30,7 +30,9 @@ fn with_client<T: Send + 'static>(
     let mut listener = listener(pki, &Places::new(1), PATIENCE);
     listener.websocket = Some(settings());
     set(&mut listener);
-    let connection = spawn_tls_on(driver.pool(), server, listener, Wake::new(), None).unwrap();
+    let connection = spawn_tls_on(driver.pool(), server, listener, Wake::new(), None)
+        .unwrap()
+        .opened();
     let client = client(pki);
     let script = move || script(rustls::StreamOwned::new(client, socket));
     (connection, std::thread::spawn(script))

@@ -187,31 +187,14 @@ fn keep_alive_closes_a_connection_whose_open_is_held() {
 
 /// The CONNECT deadline holds until the CONNACK enters the connection's
 /// output queue, after the session open committed: a connection whose
-/// output queue is full when its open commits is closed one nanosecond
-/// after three seconds from the take of its CONNECT.
+/// CONNACK finds no place among the frames of the broker is closed one
+/// nanosecond after three seconds from the take of its CONNECT.
 #[test]
 fn a_blocked_connack_keeps_the_connect_deadline() {
     with_runtime(128, |runtime, _| {
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, _socket) = peer(runtime);
-        let peer = &runtime.peers[&generation];
-        peer.io.hold_output(true);
-        let mut filler = 0;
-        while peer
-            .io
-            .try_send_outgoing(net::Write {
-                expiry: None,
-                correlation: None,
-                bytes: net::FrameBytes::from(vec![0xd0, 0]),
-                payload: None,
-                report: net::WriteReport::None,
-                live: None,
-            })
-            .is_ok()
-        {
-            filler += 1;
-        }
-        assert!(filler > 0, "the output queue took nothing");
+        runtime.limits.frames = 0;
         runtime
             .connect(
                 generation,
@@ -233,17 +216,13 @@ fn a_blocked_connack_keeps_the_connect_deadline() {
         }
         assert!(
             runtime.peers[&generation].pending,
-            "the CONNACK found room in a full output queue"
+            "the CONNACK found a place"
         );
         clock.advance(taken + CONNECT_DEADLINE - clock.now());
         runtime.turn_at(clock.now()).unwrap();
         assert!(!ended(runtime, generation), "closed at three seconds");
         clock.advance(Duration::from_nanos(1));
         runtime.turn_at(clock.now()).unwrap();
-        runtime
-            .peers
-            .get(&generation)
-            .inspect(|p| p.io.hold_output(false));
         assert!(
             ended(runtime, generation),
             "a connection whose CONNACK is blocked is open past its CONNECT deadline"

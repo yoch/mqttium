@@ -12205,6 +12205,8 @@ mod closing_coverage;
 mod closing_record;
 #[path = "runtime_tests/combined_charging.rs"]
 mod combined_charging;
+#[path = "runtime_tests/connack_first.rs"]
+mod connack_first;
 #[path = "runtime_tests/contenders.rs"]
 mod contenders;
 #[path = "runtime_tests/crowd_that_ends.rs"]

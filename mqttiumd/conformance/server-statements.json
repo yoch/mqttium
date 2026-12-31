@@ -3591,6 +3591,10 @@
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "known_connect_pipeline_cannot_send_disconnect_before_core_connack"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connack_first.rs",
+            "test": "no_disconnect_goes_before_a_connack_that_waits_for_a_place"
           }
         ],
         "evidence_kind": "direct",
@@ -6678,7 +6682,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Since Lot 17 a level-4 PUBLISH its client may not make (a topic reserved for the broker, or one the access rules deny) is acknowledged as usual, the plain PUBACK, or PUBREC then PUBCOMP, and routed nowhere, as Mosquitto answers it (`wire/refused_publish_wire.rs::mqtt311_publish_on_broker_topics_answered_plainly_not_routed`, complementary, no claim). Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_legacy_unauthorized_publish_is_acknowledged_or_closed`, level 4): on the mTLS listener at level 4, a granted QoS 1 PUBLISH is acknowledged (guard); a QoS 1 PUBLISH to a topic not granted, written with a PINGREQ, is answered by its PUBACK or a close, never by the PINGRESP first (`unauthorized-publish-acked-or-closed`). Runtime mutant `legacy-unauthorized-publish-dropped`. (the refusal branch of `runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_packet) On the mTLS listener a PUBLISH to a topic not granted closes the 3.1.1 connection without a packet. The policy is unit-tested, the refusal path is not."
+        "note": "Since Lot 17 a level-4 PUBLISH its client may not make (a topic reserved for the broker, or one the access rules deny) is acknowledged as usual, the plain PUBACK, or PUBREC then PUBCOMP, and routed nowhere, as Mosquitto answers it (`wire/refused_publish_wire.rs::mqtt311_publish_on_broker_topics_answered_plainly_not_routed`, complementary, no claim). Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_legacy_unauthorized_publish_is_acknowledged_or_closed`, level 4): on the mTLS listener at level 4, a granted QoS 1 PUBLISH is acknowledged (guard); a QoS 1 PUBLISH to a topic not granted, sent alone, is answered by its PUBACK or a close (`unauthorized-publish-acked-or-closed`). Runtime mutant `legacy-unauthorized-publish-dropped`. (the refusal branch of `runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_packet) On the mTLS listener a PUBLISH to a topic not granted closes the 3.1.1 connection without a packet. The policy is unit-tested, the refusal path is not."
       },
       {
         "id": "MQTT-3.6.1-1",

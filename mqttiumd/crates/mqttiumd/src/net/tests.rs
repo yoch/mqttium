@@ -1,6 +1,6 @@
 use super::*;
 use crate::session_time::testing::{FakeClock, system, ticks_of};
-use crate::session_time::{SessionClock, TimeError};
+use crate::session_time::{SessionClock, SystemClock, TimeError};
 use mqttiumd_contract::ids::{
     ConnectionGeneration, EffectSeq, LogicalOwnerId, RunEpoch, SessionId,
 };
@@ -1243,6 +1243,7 @@ pub(super) fn spawn_plain_on(
         Plain,
     )
     .unwrap()
+    .opened()
 }
 
 /// Every write of a frame is interrupted by a signal while another
@@ -1716,6 +1717,7 @@ fn the_last_bytes_the_system_takes_start_the_time_again_soon_not_at_the_limit() 
         let pool = Reactors::shared().unwrap();
         let (_, connection) =
             open_with(pool, server, Wake::new(), None, Wire::Tcp, &limits).unwrap();
+        let connection = connection.opened();
         let mut task = manual_task(&connection);
         let mut scratch = ReactorScratch::new();
         connection
@@ -2297,7 +2299,7 @@ fn q1_recorded(no_seal: bool, planted: &str, name: &str) -> (Vec<Vec<u8>>, Vec<S
     }
     let (accepting, queued) = {
         let state = connection.core.outgoing.lock().unwrap();
-        (state.accepting_frames, state.queue.len())
+        (state.takes == Takes::Frames, state.queue.len())
     };
     let mut rest = Vec::new();
     let end = peer.read_to_end(&mut rest).is_ok() && rest.is_empty();
@@ -3532,7 +3534,9 @@ fn spawn_plain_ready_on(
     wake: Wake,
     ready: (Arc<ReadyQueue>, u64),
 ) -> Connection {
-    spawn_with_ready_on(pool, stream, clock, wake, ready, true).unwrap()
+    spawn_with_ready_on(pool, stream, clock, wake, ready, true)
+        .unwrap()
+        .opened()
 }
 
 fn wait_task_rests(connection: &Connection, what: &str) {

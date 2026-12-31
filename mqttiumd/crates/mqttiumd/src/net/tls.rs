@@ -3469,6 +3469,7 @@ pub(super) mod tests {
             limits,
         )
         .unwrap();
+        let connection = connection.opened();
         let mut task = Task {
             core,
             state: ServerConnection::new(security.tls).unwrap(),

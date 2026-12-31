@@ -17,7 +17,7 @@ it. Neither is a proof of that code.
 of frames and the only consumer of receipts, and `finish_close` is one
 step of its thread.
 
-`MDisconnectQueue` covers the output queue admission and seal discipline: see
+`MDisconnectQueue` covers what the output queue admits, and when: see
 its section below.
 
 ## Running
@@ -30,7 +30,7 @@ python ../tools/formal/run_tlc.py --models-dir models/takeover --list
 python ../tools/formal/run_tlc.py --models-dir models/takeover
 ```
 
-The directory contains 21 configurations of `MTakeoverInFlight` and four
+The directory contains 21 configurations of `MTakeoverInFlight` and six
 of `MDisconnectQueue`; the whole directory runs in a few minutes and the
 largest configuration explores 559,605 states. To check only the ordering
 of outgoing MQTT packets, run
@@ -203,8 +203,10 @@ flight; `cancellation_ends_idle_and_partial_socket_tasks` does not.
 
 ## MQTT 5 DISCONNECT on the old connection
 
-`MDisconnectQueue` checks MQTT-3.14.4-1 on one connection from the moment
-a DISCONNECT is submitted for it. The coordinator has the DISCONNECT; a
+`MDisconnectQueue` checks the two ends of what one connection writes: the
+CONNACK first (MQTT-3.2.0-1, MQTT-3.14.0-1), nothing after a DISCONNECT
+(MQTT-3.14.4-1). The coordinator has the DISCONNECT, and the CONNACK before or
+after it unless that one has gone already; a
 second producer has two PUBLISH packets in order, and the queue holds two
 frames. The second producer stands for a
 later submission of the coordinator: every submission takes the same
@@ -222,6 +224,13 @@ being written next, and the later submission being refused. With the defect
 in the code the deterministic test detects the late admission. TLC follows
 that admitted frame through the socket write to exhibit the wire-order
 violation.
+
+`ConnackFirst` requires that no packet goes before the CONNACK. The CONNACK
+waits for a place among the frames of the broker and a DISCONNECT does not, so
+the coordinator may submit the DISCONNECT first: the output refuses it, and the
+connection closes without one (`reach-refused-before-connack`). With
+`mut-opens-on-any` the output takes any packet from the start: the DISCONNECT
+goes first and seals the output, and the client never has its CONNACK.
 
 What this model leaves out:
 
@@ -249,7 +258,8 @@ coordinator submits PUBLISH 1, DISCONNECT (0x8e) and PUBLISH 2, which is
 refused; then the hold is lifted, the real
 socket task writes, the client reads, the core closes the connection) is,
 in its recorded order, an execution of MDisconnectQueue
-(`SealOnDisconnect = TRUE`) that keeps `TypeOK` and `TerminalWire`, whose
+(`SealOnDisconnect` and `ConnackOpens` true, begun once the CONNACK has
+gone) that keeps `TypeOK` and `TerminalWire`, whose
 wire is the client's packets in the order read, and that ends `Finished`.
 Q1 under the test mutant `NO_SEAL` (in `ConnCore::try_send`, after
 `enqueue`: admission stays open after a DISCONNECT, `mut-no-seal`) is

@@ -61,6 +61,7 @@ impl Bench {
         clock: Arc<BrokerClock>,
     ) -> Self {
         client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let connection = connection.opened();
         let task = Task {
             core,
             framing: Framed::new(settings()),

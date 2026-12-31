@@ -1540,25 +1540,10 @@ impl Sink<'_, '_> {
                 {
                     if peer.closing().is_some() {
                         flushing = true;
-                    } else if peer.version != Some(Version::V311) {
-                        let bytes = codec::disconnect_reason(notice);
-                        if bytes.len() <= peer.max_packet_bytes()
-                            && peer
-                                .io
-                                .try_send_outgoing(net::Write {
-                                    expiry: None,
-                                    correlation: None,
-                                    bytes: net::FrameBytes::from(bytes),
-                                    payload: None,
-                                    report: net::WriteReport::Complete,
-                                    live: None,
-                                })
-                                .is_ok()
-                        {
-                            peer.set_closing((code, crate::mono::now()));
-                            self.mark_pending_peers.push(*connection);
-                            flushing = true;
-                        }
+                    } else if peer.tell_disconnect(notice) {
+                        peer.set_closing((code, crate::mono::now()));
+                        self.mark_pending_peers.push(*connection);
+                        flushing = true;
                     }
                 }
                 if !flushing {

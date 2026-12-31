@@ -44,7 +44,7 @@
 (* ended, which the end of the task says too: the model emits none.        *)
 (*                                                                         *)
 (* A task that ends runs `ConnCore::finish_task`, in two critical          *)
-(* sections. Under the output lock the queue is sealed (`accepting_frames`)*)
+(* sections. Under the output lock the queue is sealed (`takes`)           *)
 (* and emptied: no frame is accepted afterwards. Then the pending receipts *)
 (* (those the turn held and those `Task::finish` retired from a partly     *)
 (* written batch), in order, and Failed for the frames in progress and for *)
@@ -119,7 +119,7 @@ VARIABLES
     fault,      \* the core read a terminal receipt it cannot correlate
     cancelled,  \* ConnCore::cancelled, set by the core
     closing,    \* the close is decided: its flush is armed, or it began
-    accepting,  \* OutgoingState::accepting_frames
+    accepting,  \* OutgoingState::takes
     out,        \* OutgoingState::queue
     written,    \* ToCoreState::written
     tpc,        \* the task: "run", "finRetire", "finSeal", "finPublish", "finFlag", "done"

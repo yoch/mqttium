@@ -13,6 +13,9 @@
   earlier message waits for its place: the refusal always decides now, with its own
   reason. When the refusal was that of a SUBSCRIBE or an UNSUBSCRIBE whose answer is
   longer than what the client takes, the Will could be lost.
+- A client never has a DISCONNECT in place of its CONNACK: when the broker ended a
+  connection whose CONNACK still waited for a place, the DISCONNECT went first. The
+  connection is now closed without one.
 
 ## 0.1.0
 

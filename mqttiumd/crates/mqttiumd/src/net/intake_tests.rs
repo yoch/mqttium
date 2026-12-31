@@ -61,7 +61,8 @@ struct Side {
 impl Side {
     /// One whose session is open.
     fn new(limits: &TransportLimits) -> Self {
-        let side = Self::before_its_connect(limits);
+        let mut side = Self::before_its_connect(limits);
+        side.connection = side.connection.opened();
         side.connection.open_input(0);
         side
     }

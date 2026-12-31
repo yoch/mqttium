@@ -7,7 +7,7 @@
 //! task. The core hears of neither: it reads how far the output has got, as it
 //! does for a message at QoS 0 (`live`).
 
-use super::{ConnCore, Incoming, OUTPUT_SLOTS, OutgoingState, Write, WriteReport};
+use super::{ConnCore, Incoming, OUTPUT_SLOTS, OutgoingState, Takes, Write, WriteReport};
 use crate::codec::{self, Version};
 use mqttiumd_contract::ids::OutboundPacketId;
 use mqttiumd_contract::live::{Freed, Line, LiveFrame, OutputMark};
@@ -121,7 +121,7 @@ impl OutgoingState {
     /// What waits enters the output: the PUBRELs as far as there are places,
     /// the messages as far as there are identifiers.
     pub(super) fn go_on(&mut self) {
-        while self.accepting_frames {
+        while self.takes == Takes::Frames {
             let place = self.places() != 0;
             let Some(exchanges) = self.exchanges.as_deref_mut() else {
                 return;
@@ -275,7 +275,7 @@ impl ConnCore {
         let dropped = match self.outgoing.lock().as_deref_mut() {
             Ok(OutgoingState {
                 exchanges: Some(exchanges),
-                accepting_frames: true,
+                takes: Takes::Frames,
                 ..
             }) => {
                 // So an acknowledgement is due, and counts what is taken out.

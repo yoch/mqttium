@@ -1226,6 +1226,35 @@ impl Peer {
         self.max_packet as usize
     }
 
+    /// Puts a DISCONNECT with `reason` in the output, for an MQTT 5 client only:
+    /// MQTT 3.1.1 has no such packet. Whether the output took it.
+    #[cold]
+    #[inline(never)]
+    fn tell_disconnect(&self, reason: u8) -> bool {
+        if self.version == Some(Version::V311) {
+            return false;
+        }
+        let bytes = codec::disconnect_reason(reason);
+        let limit = self.max_packet_bytes();
+        #[cfg(feature = "mutants")]
+        let limit = if crate::mutant::refusal_unbounded() {
+            usize::MAX
+        } else {
+            limit
+        };
+        bytes.len() <= limit
+            && (self.io)
+                .try_send_outgoing(net::Write {
+                    expiry: None,
+                    correlation: None,
+                    bytes: net::FrameBytes::from(bytes),
+                    payload: None,
+                    report: net::WriteReport::Complete,
+                    live: None,
+                })
+                .is_ok()
+    }
+
     #[inline]
     fn created_instant(&self, started: Instant) -> Instant {
         started + Duration::from_nanos(self.created_ns)
@@ -7203,20 +7232,7 @@ impl Runtime<'_> {
         let Some(p) = self.peers.get_mut(&generation) else {
             return Ok(());
         };
-        let bytes = net::FrameBytes::from_slice(&[0xe0, 2, 0x93, 0]);
-        if p.version != Some(codec::Version::V311)
-            && bytes.len() <= p.max_packet_bytes()
-            && p.io
-                .try_send_outgoing(net::Write {
-                    expiry: None,
-                    correlation: None,
-                    bytes,
-                    payload: None,
-                    report: net::WriteReport::Complete,
-                    live: None,
-                })
-                .is_ok()
-        {
+        if p.tell_disconnect(0x93) {
             p.set_closing(("receive_maximum", crate::mono::now()));
             self.pending_peers.insert(generation);
             self.abandon_pending_connect(generation);
@@ -12526,19 +12542,7 @@ impl Runtime<'_> {
             if legacy_close {
                 return self.close(old, "session_taken_over");
             }
-            let bytes = codec::disconnect_reason(0x8e);
-            if peer
-                .io
-                .try_send_outgoing(net::Write {
-                    expiry: None,
-                    correlation: None,
-                    bytes: net::FrameBytes::from(bytes),
-                    payload: None,
-                    report: net::WriteReport::Complete,
-                    live: None,
-                })
-                .is_ok()
-            {
+            if peer.tell_disconnect(0x8e) {
                 #[cfg(feature = "mutants")]
                 let kept_open = crate::mutant::takeover_kept_open(old.get());
                 #[cfg(not(feature = "mutants"))]
@@ -12884,30 +12888,24 @@ impl Runtime<'_> {
             .map_err(event_failure)?;
         if let Some(peer) = self.peers.get_mut(&generation) {
             let version = peer.version.unwrap_or_default();
-            let bytes = if before_connack.is_some() {
-                Some(
-                    codec::session_refusal_for(version, 0x87)
-                        .map_err(|_| Failure::plain("connack_authorization_reason"))?,
-                )
-            } else if version == Version::V5 {
-                Some(codec::disconnect_reason(0x87))
+            let told = if let Some(limit) = before_connack {
+                let bytes = codec::session_refusal_for(version, 0x87)
+                    .map_err(|_| Failure::plain("connack_authorization_reason"))?;
+                bytes.len() <= limit
+                    && (peer.io)
+                        .try_send_outgoing(net::Write {
+                            correlation: None,
+                            bytes: net::FrameBytes::from(bytes),
+                            payload: None,
+                            expiry: None,
+                            report: net::WriteReport::Complete,
+                            live: None,
+                        })
+                        .is_ok()
             } else {
-                None
+                peer.tell_disconnect(0x87)
             };
-            if let Some(bytes) = bytes
-                && bytes.len() <= before_connack.unwrap_or(peer.max_packet_bytes())
-                && peer
-                    .io
-                    .try_send_outgoing(net::Write {
-                        correlation: None,
-                        bytes: net::FrameBytes::from(bytes),
-                        payload: None,
-                        expiry: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    })
-                    .is_ok()
-            {
+            if told {
                 #[cfg(feature = "mutants")]
                 let kept_open = before_connack.is_some()
                     && version == Version::V5
@@ -13055,35 +13053,13 @@ impl Runtime<'_> {
             )
             .map_err(event_failure)?;
         if let Some(p) = self.peers.get_mut(&generation)
-            && p.connected
-            && p.version == Some(codec::Version::V5)
             && p.closing().is_none()
+            && p.tell_disconnect(reason)
         {
-            let bytes = codec::disconnect_reason(reason);
-            let limit = p.max_packet_bytes();
-            #[cfg(feature = "mutants")]
-            let limit = if crate::mutant::refusal_unbounded() {
-                usize::MAX
-            } else {
-                limit
-            };
-            if bytes.len() <= limit
-                && p.io
-                    .try_send_outgoing(net::Write {
-                        expiry: None,
-                        correlation: None,
-                        bytes: net::FrameBytes::from(bytes),
-                        payload: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    })
-                    .is_ok()
-            {
-                p.set_closing((code, crate::mono::now()));
-                self.pending_peers.insert(generation);
-                self.abandon_pending_connect(generation);
-                return Ok(());
-            }
+            p.set_closing((code, crate::mono::now()));
+            self.pending_peers.insert(generation);
+            self.abandon_pending_connect(generation);
+            return Ok(());
         }
         self.close(generation, code)
     }

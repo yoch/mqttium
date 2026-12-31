@@ -70,7 +70,7 @@ Step(r) ==
              \* every report it left was read.
              /\ closed /\ r.finished = 1
              /\ Finished
-             /\ ~accepting /\ r.accepting = 0
+             /\ takes = "Nothing" /\ r.accepting = 0
              /\ Len(out) = r.queued
              /\ r.end = 1 /\ Len(wire) = read
              \* Every frame of the scope asks for a report of its write.
@@ -85,7 +85,7 @@ Witness(r) ==
       [] OTHER -> {}
 
 TraceInit ==
-    /\ Init
+    /\ InitFrames
     /\ cursor = [a \in Actors |-> 0]
     /\ consumed = 0
     /\ witnessed = {}

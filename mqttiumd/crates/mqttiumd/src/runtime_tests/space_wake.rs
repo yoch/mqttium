@@ -25,7 +25,7 @@ fn unreported() -> net::Write {
 #[test]
 fn a_place_freed_in_a_full_output_queue_signals_the_refused_coordinator() {
     with_runtime(128, |runtime, _| {
-        let (generation, mut client) = peer(runtime);
+        let (generation, mut client) = connected(runtime, b"space-wake");
         let io = &runtime.peers[&generation].io;
         io.hold_output(true);
         for _ in 0..net::OUTPUT_SLOTS {

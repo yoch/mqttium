@@ -33,7 +33,7 @@ fn output() -> OutgoingState {
         queue: VecDeque::new(),
         admitted: 0,
         tx_alive: true,
-        accepting_frames: true,
+        takes: Takes::Frames,
         exchanges: Some(Box::new(window::Exchanges::new(codec::Version::V5, 1))),
         sent_seen: 0,
         #[cfg(feature = "model-trace")]
