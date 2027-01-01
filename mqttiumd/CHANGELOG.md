@@ -39,6 +39,10 @@
   waited for its stored messages, the others could stay without theirs, until that
   client came back or the broker was started again. It happened with the default
   settings.
+- A client with TLS that sends many small messages at once is no longer cut. With
+  some sizes, above 33 KB in one burst, or when it ended the connection right behind
+  them, the broker closed it without a reason, its last messages unread, and published
+  its Will. No other client was touched.
 
 ## 0.1.0
 

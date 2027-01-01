@@ -475,12 +475,12 @@ impl io::Read for Ciphertext<'_> {
 }
 
 /// A read that brings nothing and asks the system nothing: it notes the
-/// room it was offered.
-struct Nothing(usize);
+/// room it was offered, if it was.
+struct Nothing(Option<usize>);
 
 impl io::Read for Nothing {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        self.0 = into.len();
+        self.0 = Some(into.len());
         Err(io::ErrorKind::WouldBlock.into())
     }
 }
@@ -885,14 +885,18 @@ impl<F: Framing> Task<F> {
 
     /// Gives back what the buffer of the TLS state took for a long record, up
     /// to 32 KiB that a client at rest would keep: it has `TLS_READ` again
-    /// once a read finds it empty, even one that brings nothing.
+    /// once a read finds it empty, even one that brings nothing. The TLS state
+    /// reads nothing while it holds more than 16 KiB of plaintext, nor after the
+    /// goodbye of the client: the buffer stays then, and counts.
     fn release_buffer(&mut self) {
         if self.machine.buffer > TLS_READ && self.machine.records.between() {
-            let mut offered = Nothing(usize::MAX);
+            let mut offered = Nothing(None);
             let _ = self.state.read_tls(&mut offered);
-            self.machine.buffer = offered.0;
-            #[cfg(test)]
-            self.core.probes.tls_buffers.lock().unwrap().push(offered.0);
+            if let Some(buffer) = offered.0 {
+                self.machine.buffer = buffer;
+                #[cfg(test)]
+                self.core.probes.tls_buffers.lock().unwrap().push(buffer);
+            }
         }
     }
 
@@ -3722,6 +3726,53 @@ pub(super) mod tests {
         assert!(task.machine.buffer > BUFFER_OWN);
         let buffer = task.machine.buffer - BUFFER_OWN;
         takes_of(&room, &connection, packet.len() + buffer);
+    }
+
+    /// The last read of a long record may bring others behind it, or the goodbye
+    /// of the client, when a turn takes fewer packets than they hold. The TLS
+    /// state then offers no buffer: the one that it has counts, until a later
+    /// turn gives it back or the connection ends.
+    #[test]
+    fn a_long_record_and_what_follows_it_hold_more_packets_than_a_turn_takes() {
+        for goodbye in [false, true] {
+            let pki = pki();
+            let room = Arc::new(InputRoom::new(60_000, PACKET_ROOM));
+            let limits = TransportLimits {
+                room: Some(Arc::clone(&room)),
+                ..TransportLimits::DEFAULT
+            };
+            let (mut task, connection, mut client, mut scratch) = direct_with(&pki, &limits);
+            connection.open_input(0);
+            let mut bytes = sealed(&mut client, &[0xc0, 0].repeat(8_192));
+            let mut pings = 8_192;
+            if goodbye {
+                client.conn.send_close_notify();
+                client.conn.write_tls(&mut bytes).unwrap();
+            } else {
+                bytes.extend(sealed(&mut client, &[0xc0, 0].repeat(500)));
+                pings += 500;
+            }
+            (&client.sock).write_all(&bytes).unwrap();
+            let (end, mut lane) = (Instant::now() + SET_UP, VecDeque::new());
+            let packets = |lane: &VecDeque<Incoming>| {
+                let packets = lane
+                    .iter()
+                    .filter(|one| matches!(one, Incoming::Packet { .. }));
+                packets.count()
+            };
+            while packets(&lane) < pings {
+                assert!(Instant::now() < end, "{} of {pings}", packets(&lane));
+                task.readable(false);
+                task.turn(&mut scratch).unwrap();
+                assert!(room.count() <= 2 * pings + RECORD_ROOM);
+                connection.drain_incoming(&mut lane, INPUT_SLOTS);
+            }
+            task.turn(&mut scratch).unwrap();
+            if !goodbye {
+                assert_eq!(task.machine.buffer, TLS_READ);
+                takes_of(&room, &connection, 0);
+            }
+        }
     }
 
     /// The room knows a client whose socket takes no more, as long as it takes no
