@@ -47,6 +47,18 @@ impl Took {
     }
 }
 
+/// The output of a connection has failed: what its client sent before counts, a
+/// DISCONNECT above all. `turn`, its input turn, is played until nothing moves:
+/// a packet may ask for room between two of them.
+#[cold]
+pub(super) fn read_what_came(mut turn: impl FnMut() -> Result<bool, &'static str>) {
+    for _ in 0..BURST {
+        if !matches!(turn(), Ok(true)) {
+            break;
+        }
+    }
+}
+
 /// Whether a turn reads.
 pub(super) enum Opening {
     /// So many packets at most.

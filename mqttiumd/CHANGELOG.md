@@ -54,7 +54,8 @@
   its Will. No other client was touched.
 - A client that says DISCONNECT and closes at once, while messages are on their way
   to it, no longer has its Will published for that. The write that failed ended the
-  connection before the DISCONNECT, already there, was read.
+  connection before the DISCONNECT, already there, was read. Behind more than 32
+  packets of the client that the broker has not taken yet, it is still not read.
 
 ## 0.1.0
 

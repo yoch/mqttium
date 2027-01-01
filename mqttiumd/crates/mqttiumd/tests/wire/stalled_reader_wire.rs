@@ -238,3 +238,68 @@ fn a_connect_sent_during_a_broker_stall_is_answered() {
         }
     }
 }
+
+/// A client says DISCONNECT behind a message and closes, without reading what
+/// was on its way to it: the next write to it fails. The broker had received the
+/// DISCONNECT, which it had not read yet: it publishes no Will.
+#[test]
+fn a_goodbye_behind_a_write_that_fails_discards_the_will() {
+    for mode in MODES {
+        let broker = start_broker(mode);
+        let opened = |connect: &[u8], filter: &[u8]| {
+            let mut stream = client(&broker);
+            stream.write_all(connect).unwrap();
+            let (first, body) = read_packet(&mut stream).unwrap();
+            assert!(first == 0x20 && body[1] == 0, "{mode:?}: CONNACK");
+            let mut subscribe = vec![0, 1, 0];
+            text(filter, &mut subscribe);
+            subscribe.push(0);
+            stream.write_all(&packet(0x82, &subscribe)).unwrap();
+            assert_eq!(read_packet(&mut stream).unwrap().0, 0x90, "SUBACK");
+            stream
+        };
+        let publish = |topic: &[u8], id: u8, length: usize| {
+            let mut body = Vec::new();
+            text(topic, &mut body);
+            body.extend_from_slice(&[0, id, 0]);
+            body.resize(body.len() + length, b'x');
+            packet(0x32, &body)
+        };
+        let mut will = Vec::new();
+        text(b"MQTT", &mut will);
+        will.extend_from_slice(&[5, 0x06, 0, 0, 0]);
+        text(b"leaves", &mut will);
+        will.push(0);
+        text(b"will", &mut will);
+        text(b"gone", &mut will);
+        let mut watch = opened(&connect(b"watches", 0), b"will");
+        let mut leaves = opened(&packet(0x10, &will), b"flood");
+        let mut publisher = opened(&connect(b"publishes", 0), b"nothing");
+        // More than the two sockets hold.
+        for _ in 0..40 {
+            publisher.write_all(&publish(b"flood", 1, 200_000)).unwrap();
+            assert_eq!(read_packet(&mut publisher).unwrap().0, 0x40, "PUBACK");
+        }
+        broker.stall_signal("-STOP");
+        broker.wait_all_stopped();
+        // Longer than what one turn reads.
+        leaves.write_all(&publish(b"mine", 1, 40_000)).unwrap();
+        leaves.write_all(&[0xe0, 0]).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        drop(leaves);
+        broker.stall_signal("-CONT");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while broker.closed().is_empty() {
+            assert!(Instant::now() < deadline, "{mode:?}: never closed");
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(200));
+        publisher.write_all(&publish(b"will", 1, 3)).unwrap();
+        let (_, seen) = read_packet(&mut watch).unwrap();
+        assert!(
+            seen.ends_with(b"xxx"),
+            "{mode:?}: the Will, closed {:?}",
+            broker.closed()
+        );
+    }
+}

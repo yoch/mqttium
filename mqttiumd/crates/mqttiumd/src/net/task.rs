@@ -1,6 +1,6 @@
 //! The task of a connection without TLS, which a reactor runs.
 
-use super::input_turn::{InputSide, Opening, Stop, Took};
+use super::input_turn::{InputSide, Opening, Stop, Took, read_what_came};
 use super::intake::Behind;
 use super::*;
 
@@ -491,11 +491,9 @@ impl<F: Framing> Task<F> {
             .close(took, stop, allowed, behind)
     }
 
-    /// A turn of a connection that goes on.
-    fn serve(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
-        if self.core.is_cancelled() {
-            return Err("cancelled");
-        }
+    /// What a turn does for the output. Whether anything moved.
+    #[inline]
+    fn output_side(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
         scratch.reports_batch.clear();
         let mut progress = self
             .core
@@ -516,6 +514,7 @@ impl<F: Framing> Task<F> {
                 if leaves {
                     self.core.give_room()?;
                 }
+                Ok(progress)
             }
             Err(code) => {
                 // A successful write can precede this failure in the same
@@ -526,21 +525,39 @@ impl<F: Framing> Task<F> {
                         .core
                         .flush_reports(&mut scratch.reports_batch, &mut self.stalled);
                 }
-                // What the client sent before counts, its DISCONNECT above all.
-                self.read_owed = true;
-                let _ = self.input_turn(scratch);
-                return Err(code);
+                Err(code)
             }
         }
+    }
+
+    /// `input_turn`, its bytes counted.
+    #[inline]
+    fn input_side(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
+        let before = self.parser.consumed;
+        let turned = self.input_turn(scratch);
+        scratch.traffic.read(before, self.parser.consumed);
+        turned
+    }
+
+    /// A turn of a connection that goes on.
+    fn serve(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+        if self.core.is_cancelled() {
+            return Err("cancelled");
+        }
+        let mut progress = match self.output_side(scratch) {
+            Ok(moved) => moved,
+            Err(code) => {
+                self.read_owed = true;
+                read_what_came(|| self.input_side(scratch));
+                return Err(code);
+            }
+        };
         #[cfg(test)]
         let input_held = self.core.probes.input_held.load(Ordering::SeqCst);
         #[cfg(not(test))]
         let input_held = false;
         if !input_held {
-            let before = self.parser.consumed;
-            let turned = self.input_turn(scratch);
-            scratch.traffic.read(before, self.parser.consumed);
-            progress |= turned?;
+            progress |= self.input_side(scratch)?;
         }
         let settled = !input_held
             && !self.read_owed

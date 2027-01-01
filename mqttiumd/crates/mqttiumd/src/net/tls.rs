@@ -1,7 +1,7 @@
 //! One rustls connection and one bounded non-blocking task per secure transport.
 
 use super::arrival::Place;
-use super::input_turn::{InputSide, Opening, Stop, Took};
+use super::input_turn::{InputSide, Opening, Stop, Took, read_what_came};
 use super::intake::{Allowance, Behind};
 use super::*;
 use crate::security::HANDSHAKE_BYTES;
@@ -1629,7 +1629,8 @@ impl<F: Framing> Task<F> {
             .close(took, stop, allowed, behind)
     }
 
-    fn active_turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+    /// What an active turn does for the output. Whether anything moved.
+    fn output_side(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
         scratch.reports_batch.clear();
         let mut progress = self
             .core
@@ -1664,12 +1665,7 @@ impl<F: Framing> Task<F> {
         self.core.say_left(&mut scratch.left);
         // A frame in progress stays visible to the terminal facts.
         self.machine.output = output;
-        if let Err(code) = written {
-            // What the client sent before counts, its DISCONNECT above all.
-            self.machine.read_owed = true;
-            let _ = self.input_turn(scratch);
-            return Err(code);
-        }
+        written?;
         let in_progress = match &self.machine.output {
             Some(encoded) if !self.framing.writes_own() => encoded.frame_count(),
             _ => 0,
@@ -1691,11 +1687,28 @@ impl<F: Framing> Task<F> {
         if waits && !held {
             self.core.give_room()?;
         }
-        let owed = self.framing.owes();
+        Ok(progress)
+    }
+
+    /// `input_turn`, its bytes counted.
+    fn input_side(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
         let before = self.machine.parser.consumed;
         let turned = self.input_turn(scratch);
         (scratch.traffic).read(before, self.machine.parser.consumed);
-        progress |= turned?;
+        turned
+    }
+
+    fn active_turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+        let mut progress = match self.output_side(scratch) {
+            Ok(moved) => moved,
+            Err(code) => {
+                self.machine.read_owed = true;
+                read_what_came(|| self.input_side(scratch));
+                return Err(code);
+            }
+        };
+        let owed = self.framing.owes();
+        progress |= self.input_side(scratch)?;
         // What the framing now has to send leaves with the next turn.
         progress |= !owed && self.framing.owes();
         // Nothing a follow-up turn could act on without an event: the read
