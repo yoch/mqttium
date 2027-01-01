@@ -1,6 +1,7 @@
 //! Encapsulated table of outgoing QoS 1/2 deliveries and all secondary indices,
 //! backed by a slot-stable [`BoundedSlab`] and consolidated per-session
 //! [`SessionDeliveries`] index entries.
+use super::lapses::{Lapse, Lapses};
 use super::pubsub::carried_bytes;
 use super::*;
 use crate::contract::ids::OutboundPacketId;
@@ -306,20 +307,6 @@ impl Delivery {
             || self.expiry().is_none_or(|expiry| {
                 now.is_some_and(|now| expiry.state(now) != ExpiryState::Expired)
             })
-    }
-
-    pub(super) fn control_ready(&self, now: Option<MessageTime>) -> bool {
-        !self.retired
-            && match self.phase {
-                Phase::AwaitPuback | Phase::ExpireRetry => {
-                    self.certain_never_started
-                        && self.frame.is_none()
-                        && self.expiry().is_some_and(|expiry| {
-                            now.is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
-                        })
-                }
-                _ => false,
-            }
     }
 
     pub(super) fn in_flight(&self) -> Option<&InFlight> {
@@ -694,8 +681,9 @@ pub(super) struct Deliveries {
     by_target_pi: SegmentedMap<(SessionId, OutboundPacketId), usize>,
     by_session: SegmentedMap<SessionId, SessionDeliveries>,
     by_window: SegmentedMap<ConnectionGeneration, UnorderedIndexSet>,
-    control_candidates: BTreeSet<usize>,
-    expiring: BTreeSet<usize>,
+    lapses: Lapses,
+    /// How many may expire.
+    expiring: usize,
     /// The rows retired and still held: those of sessions that ended, or
     /// expired, while a command was in flight.
     retired: BTreeSet<usize>,
@@ -726,8 +714,8 @@ impl Deliveries {
             by_target_pi: SegmentedMap::with_limit(limit),
             by_session: SegmentedMap::with_limit(max_sessions),
             by_window: SegmentedMap::with_limit(max_sessions),
-            control_candidates: BTreeSet::new(),
-            expiring: BTreeSet::new(),
+            lapses: Lapses::default(),
+            expiring: 0,
             retired: BTreeSet::new(),
             pubrec_pending_count: 0,
             qos0_ready: BTreeMap::new(),
@@ -736,13 +724,18 @@ impl Deliveries {
         })
     }
 
-    pub(super) fn is_control_candidate(d: &Delivery) -> bool {
-        !d.retired
-            && (matches!(d.phase, Phase::ExpireRetry)
-                || (matches!(d.phase, Phase::AwaitPuback)
-                    && d.certain_never_started
-                    && d.frame.is_none()
-                    && d.expiry.is_some()))
+    /// How `d` ends if it expires now, when no client may have received it.
+    fn lapse(d: &Delivery) -> Option<Lapse> {
+        let at = d.expiry()?.expires_at()?;
+        match d.phase {
+            Phase::Queued if d.claim.is_none() => Some(Lapse::Leaves { at }),
+            Phase::AwaitPuback | Phase::ExpireRetry
+                if !d.retired && d.certain_never_started && d.frame.is_none() =>
+            {
+                Some(Lapse::IsRemoved { at })
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn is_pubrec_pending(d: &Delivery) -> bool {
@@ -884,12 +877,17 @@ impl Deliveries {
         self.by_session.get(&session)
     }
 
-    pub(super) fn control_candidates(&self) -> &BTreeSet<usize> {
-        &self.control_candidates
+    /// Those that the store is to remove now, for they have expired and no client
+    /// may have received them: those of `session`, or all of them.
+    pub(super) fn to_remove(
+        &self,
+        session: Option<SessionId>,
+    ) -> impl Iterator<Item = (usize, &Delivery)> {
+        (self.lapses.owed(session)).map(|index| (index, &self.rows[index]))
     }
 
     pub(super) fn has_expiring(&self) -> bool {
-        !self.expiring.is_empty()
+        self.expiring != 0
     }
 
     /// The bytes of the contents loaded.
@@ -1023,12 +1021,10 @@ impl Deliveries {
             }
         }
         self.loaded_bytes = self.loaded_bytes.saturating_add(d.loaded_bytes());
-        if Self::is_control_candidate(d) {
-            self.control_candidates.insert(index);
+        if let Some(lapse) = Self::lapse(d) {
+            self.lapses.enters(index, d.target, lapse);
         }
-        if d.expiry.is_some() {
-            self.expiring.insert(index);
-        }
+        self.expiring += usize::from(d.expiry.is_some());
         if d.retired {
             self.retired.insert(index);
         }
@@ -1082,7 +1078,7 @@ impl Deliveries {
         let was_queued = Self::is_queued_delivery(d);
         let was_behind = d.is_behind();
         let loaded = d.loaded_bytes();
-        let was_ctrl = Self::is_control_candidate(d);
+        let had_lapse = Self::lapse(d);
         let had_expiry = d.expiry.is_some();
         let was_retired = d.retired;
         let was_pubrec = Self::is_pubrec_pending(d);
@@ -1114,12 +1110,10 @@ impl Deliveries {
             }
         }
         self.loaded_bytes = self.loaded_bytes.saturating_sub(loaded);
-        if was_ctrl {
-            self.control_candidates.remove(&index);
+        if let Some(lapse) = had_lapse {
+            self.lapses.goes(index, target, lapse);
         }
-        if had_expiry {
-            self.expiring.remove(&index);
-        }
+        self.expiring -= usize::from(had_expiry);
         if was_retired {
             self.retired.remove(&index);
         }
@@ -1281,7 +1275,7 @@ impl Deliveries {
         let old_inline = Self::is_inline_pending(d);
         let old_unsent = Self::is_unsent_delivery(d);
         let old_queued = Self::is_queued_delivery(d);
-        let old_ctrl = Self::is_control_candidate(d);
+        let old_lapse = Self::lapse(d);
         let old_pubrec = Self::is_pubrec_pending(d);
         let old_qos0_ready = Self::qos0_ready_key(d);
 
@@ -1303,7 +1297,7 @@ impl Deliveries {
         let new_inline = Self::is_inline_pending(d);
         let new_unsent = Self::is_unsent_delivery(d);
         let new_queued = Self::is_queued_delivery(d);
-        let new_ctrl = Self::is_control_candidate(d);
+        let new_lapse = Self::lapse(d);
         let new_pubrec = Self::is_pubrec_pending(d);
         let new_qos0_ready = Self::qos0_ready_key(d);
 
@@ -1432,11 +1426,12 @@ impl Deliveries {
                 }
             }
         }
-        if old_ctrl != new_ctrl {
-            if new_ctrl {
-                self.control_candidates.insert(index);
-            } else {
-                self.control_candidates.remove(&index);
+        if old_lapse != new_lapse {
+            if let Some(lapse) = old_lapse {
+                self.lapses.goes(index, target, lapse);
+            }
+            if let Some(lapse) = new_lapse {
+                self.lapses.enters(index, target, lapse);
             }
         }
         if old_pubrec != new_pubrec {
@@ -1902,29 +1897,23 @@ impl Deliveries {
         freed
     }
 
+    /// The message clock says `now`: the messages that expire, and that only
+    /// memory is to lose, leave. Those of `evicted` lost one, and the gap of
+    /// those of `ends` began at it.
     pub(super) fn evict_expired(
         &mut self,
         now: MessageTime,
         evicted: &mut alloc::vec::Vec<SessionId>,
         ends: &mut alloc::vec::Vec<SessionId>,
     ) {
-        if self.expiring.is_empty() {
-            return;
-        }
-        let expired: alloc::vec::Vec<usize> = self
-            .expiring
-            .iter()
-            .copied()
-            .filter(|&idx| {
-                let d = &self.rows[idx];
-                d.claim.is_none()
-                    && matches!(d.phase, Phase::Queued)
-                    && d.expiry()
-                        .is_some_and(|expiry| expiry.state(now) == ExpiryState::Expired)
-            })
-            .collect();
-        for index in expired {
-            let target = self.rows[index].target;
+        self.lapses.time_is(now);
+        while let Some(index) = self.lapses.take_passed() {
+            let d = &self.rows[index];
+            let target = d.target;
+            if let Some(lapse @ Lapse::IsRemoved { .. }) = Self::lapse(d) {
+                self.lapses.enters(index, target, lapse);
+                continue;
+            }
             evicted.push(target);
             let end = self.end_of_gap(target).map(|end| end.id);
             if end == Some(self.rows[index].id) {
@@ -2254,8 +2243,8 @@ mod tests {
                 .collect();
             self.by_session.clear();
             self.by_window.clear();
-            self.control_candidates.clear();
-            self.expiring.clear();
+            self.lapses.clear();
+            self.expiring = 0;
             self.retired.clear();
             self.pubrec_pending_count = 0;
             self.qos0_ready.clear();
@@ -2408,8 +2397,8 @@ mod tests {
                 all(self.by_target_pi.iter().map(|(&k, &v)| (k, v))),
                 sessions,
                 windows,
-                one(&self.control_candidates),
-                one(&self.expiring),
+                one(&self.lapses),
+                one(self.expiring),
                 one(&self.retired),
                 one(self.pubrec_pending_count),
                 one(&self.qos0_ready),

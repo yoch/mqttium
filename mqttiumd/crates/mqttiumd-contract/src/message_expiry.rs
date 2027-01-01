@@ -58,6 +58,16 @@ impl MessageExpiry {
         }
     }
 
+    /// The first instant at which `state` finds the message expired; none if
+    /// the broker's time ends before.
+    #[must_use]
+    pub const fn expires_at(self) -> Option<u64> {
+        if self.interval == 0 {
+            return Some(0);
+        }
+        (self.observed.logical).checked_add(self.interval as u64 * NANOS_PER_SECOND)
+    }
+
     /// A wake for checking expiry. At clock saturation or for a zero
     /// interval before observation, use `state` to decide expiry.
     #[must_use]
@@ -336,6 +346,22 @@ mod tests {
                 ExpiryState::Fresh { remaining: 2 }
             );
             assert_eq!(expiry(observed, 0).state(at(0)), ExpiryState::Expired);
+        }
+    }
+
+    #[test]
+    fn a_message_expires_at_the_first_instant_that_finds_it_expired() {
+        let expired = |expiry: MessageExpiry, now| expiry.state(at(now)) == ExpiryState::Expired;
+        for observed in [0, 1, 100, u64::MAX - 2_000_000_001, u64::MAX - 1, u64::MAX] {
+            for interval in [0, 1, 2, u32::MAX] {
+                let expiry = expiry(observed, interval);
+                let Some(first) = expiry.expires_at() else {
+                    assert!(!expired(expiry, u64::MAX));
+                    continue;
+                };
+                assert!(expired(expiry, first) && expired(expiry, u64::MAX));
+                assert!(first == 0 || !expired(expiry, first - 1));
+            }
         }
     }
 

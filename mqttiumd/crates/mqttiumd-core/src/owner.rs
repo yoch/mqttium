@@ -76,6 +76,7 @@ mod exchange;
 mod filter_tree;
 mod groups;
 mod identified;
+mod lapses;
 mod lines;
 pub mod order;
 #[cfg(kani)]

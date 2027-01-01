@@ -1058,18 +1058,7 @@ impl Owner {
         }
         let generation = self.connection_of(session);
         let sd = self.pubsub.deliveries.session(session);
-        if self.receipts.control_available()
-            && !self.pubsub.deliveries.control_candidates().is_empty()
-            && !self.session_is_changing(session)
-            && sd.is_some_and(|sd| {
-                sd.all.iter().any(|idx| {
-                    self.pubsub
-                        .deliveries
-                        .row(idx)
-                        .control_ready(self.message_now)
-                })
-            })
-        {
+        if self.receipts.control_available() && self.removals_due(Some(session)).next().is_some() {
             return generation;
         }
         let generation = generation?;
@@ -2987,20 +2976,16 @@ impl Owner {
     /// The expired messages to remove now, which no connection ever sent. Those
     /// of a session with an operation in flight wait for its answer: the store
     /// may have ended the session, and removed them with it. At most
-    /// `MAX_CONCURRENT_SESSION_OPENS` sessions have one.
-    fn removals_due(&self) -> impl Iterator<Item = (usize, &Delivery)> {
-        let deliveries = &self.pubsub.deliveries;
-        let candidates = deliveries.control_candidates().iter();
-        candidates
-            .map(|&slot| (slot, deliveries.row(slot)))
-            .filter(|(_, d)| {
-                d.control_ready(self.message_now) && !self.session_is_changing(d.target)
-            })
+    /// `MAX_CONCURRENT_SESSION_OPENS` sessions have one. Those of `session`, or
+    /// all of them.
+    fn removals_due(&self, session: Option<SessionId>) -> impl Iterator<Item = (usize, &Delivery)> {
+        let owed = self.pubsub.deliveries.to_remove(session);
+        owed.filter(|(_, d)| !self.session_is_changing(d.target))
     }
 
     /// Whether a wake would find a message to remove.
     pub(super) fn has_control_work(&self) -> bool {
-        self.removals_due().next().is_some()
+        self.removals_due(None).next().is_some()
     }
 
     pub(super) fn plan_pubsub_control_work(
@@ -3011,11 +2996,7 @@ impl Owner {
         if !self.receipts.control_available() {
             return Ok(None);
         }
-        let Some((slot, d)) = self
-            .removals_due()
-            .filter(|(_, d)| session.is_none_or(|session| d.target == session))
-            .min_by_key(|(_, d)| d.id)
-        else {
+        let Some((slot, d)) = self.removals_due(session).next() else {
             return Ok(None);
         };
         let in_flight = self.submit_expiry(d, draft)?;
@@ -5443,11 +5424,12 @@ impl Owner {
         room && !self.pubsub.deliveries.session(session).is_some_and(waits)
     }
 
-    /// Fast O(1) check whether `session` definitely has no ready outbound work
-    /// right now (no control candidates, no rescan/after cursor, and all
+    /// Fast check whether `session` definitely has no ready outbound work
+    /// right now (nothing to remove, no rescan/after cursor, and all
     /// deliveries already sent, busy, or inline-pending).
     pub(super) fn session_provably_idle_work(&self, session: SessionId) -> bool {
-        if !self.pubsub.deliveries.control_candidates().is_empty() {
+        let mut to_remove = self.pubsub.deliveries.to_remove(Some(session));
+        if to_remove.next().is_some() {
             return false;
         }
         let Some(generation) = self.connection_of(session) else {
