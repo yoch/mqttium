@@ -515,17 +515,18 @@ impl ConnCore {
         let read = if read > SHORT_PACKET { read as u32 } else { 0 };
         // The packet that was given room has ended, or was dropped; or the
         // record has opened.
-        let ended = if reading.record {
+        let packet_ended = if reading.record {
             allowed.record.is_none()
         } else {
             allowed.came != 0 || allowed.whole != 0 || arrived == 0
         };
-        let ended = ended && intake.given.load(Ordering::Relaxed) != 0;
+        let ended = packet_ended && intake.given.load(Ordering::Relaxed) != 0;
         let change = |core: &Self| {
             let intake = &core.intake;
             intake.read.store(read, Ordering::Relaxed);
             intake.came.store(came, Ordering::Relaxed);
-            if ended {
+            // It may have been given room since the line above.
+            if packet_ended {
                 intake.given.store(0, Ordering::Relaxed);
             }
             if allowed.whole != 0 {

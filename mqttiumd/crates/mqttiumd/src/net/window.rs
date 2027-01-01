@@ -258,11 +258,14 @@ impl ConnCore {
     /// How far the output has got with the messages of exchanges. What was taken
     /// out of the line counts.
     pub(super) fn exchanges_left(&self) -> OutputMark {
+        // Before the lock: what an acknowledgement moves there afterwards is
+        // counted at the next look, and never twice.
+        let gone = self.exchanges_gone.gone();
         let removed = (self.outgoing.lock().ok())
             .and_then(|state| Some(state.exchanges.as_deref()?.removed))
             .unwrap_or_default();
         let (messages, bytes) = removed.since(OutputMark::default());
-        self.exchanges_gone.gone().plus(messages, bytes)
+        gone.plus(messages, bytes)
     }
 
     /// The rights to read have changed: the messages that wait for an identifier
