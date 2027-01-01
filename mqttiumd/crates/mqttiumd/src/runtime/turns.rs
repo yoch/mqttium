@@ -86,8 +86,9 @@ impl Turns {
 /// The sessions that wait to read stored work, in the order they asked. Only
 /// the first may read: it waits for a permit, then for room for its page. A
 /// session keeps its place until its page has come: one that was empty for
-/// want of bytes is asked for again before the reads of those behind it. The
-/// place is that of a connection: the next one takes another.
+/// want of bytes is asked for again before the reads of those behind it. One
+/// that has no connection when it comes first has no turn either: it goes out
+/// (`Runtime::offer_first_reader`).
 #[derive(Debug)]
 pub(crate) struct ReadLine {
     waiting: Turns,
