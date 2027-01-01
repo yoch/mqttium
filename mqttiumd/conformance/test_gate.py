@@ -713,14 +713,14 @@ class Checker(unittest.TestCase):
         )
         diff_path.write_text(saved_diff, encoding="utf-8")
 
-        # 6. Editing normal product code in runtime.rs outside #[cfg(feature = "mutants")] demotes nothing;
+        # 6. Editing normal product code outside #[cfg(feature = "mutants")] demotes nothing;
         #    editing a mutant's #[cfg(feature = "mutants")] block demotes ONLY that claim.
-        rt_path = self.root / "mqttiumd/crates/mqttiumd/src/runtime.rs"
+        marker = "active(crate::mutant::Mutant::PingreqBeforeConnack"
+        sources = (self.root / "mqttiumd/crates/mqttiumd/src").rglob("*.rs")
+        [rt_path] = [p for p in sources if marker in p.read_text(encoding="utf-8")]
         saved_rt = rt_path.read_text(encoding="utf-8")
         rt_path.write_text("// unrelated product edit\n" + saved_rt, encoding="utf-8")
         self.assertEqual(self.errors(), [])
-        marker = "Mutant::PingreqBeforeConnack"
-        self.assertIn(marker, saved_rt)
         rt_path.write_text(saved_rt.replace(marker, marker + " /* edited */", 1), encoding="utf-8")
         errors = self.errors()
         self.assertTrue(
