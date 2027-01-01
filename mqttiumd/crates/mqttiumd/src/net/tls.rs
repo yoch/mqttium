@@ -1406,7 +1406,7 @@ impl<F: Framing> Task<F> {
                     Begun::Waits(again) => return Ok(again),
                     Begun::Expired => {
                         let mut encoded = output.take().expect("the frame begun");
-                        self.core.exchange_did_not_begin(&mut encoded.frame);
+                        self.core.exchange_did_not_begin::<F>(&mut encoded.frame);
                         let expired = Kept::from(encoded.frame).expired(&mut scratch.left);
                         scratch.reports_batch.push(Report::Written(expired));
                         return Ok(true);

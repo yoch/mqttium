@@ -343,7 +343,7 @@ impl<F: Framing> Task<F> {
                     #[cfg(feature = "model-trace")]
                     sender.trace_frames("NotStarted", active.frames());
                     let mut active = self.active.take().expect("the write just judged");
-                    self.core.exchange_did_not_begin(&mut active.frame);
+                    self.core.exchange_did_not_begin::<F>(&mut active.frame);
                     let expired = Kept::from(active.frame).expired(&mut scratch.left);
                     scratch.reports_batch.push(Report::Written(expired));
                     self.tell(scratch, 1)?;

@@ -61,10 +61,14 @@
   had no answer yet at that moment.
 - **Messages with a Message Expiry Interval no longer cost anything while they wait.**
   With many of them held for clients that do not acknowledge, or retained, the broker
-  read them all again, ten times a second or at each message of any client: 18,000
+  read them all again, ten times a second or at each message of any client: 90,000
   retained ones took half of a core at rest, and 40,000 copies sent to 400 clients a
   whole core, with answers a thousand times slower for everybody. It now looks only at
   those whose time has come.
+- **Over WebSocket, a client whose messages expire before they can be sent goes on
+  receiving.** Each message at QoS 1 or 2 with a Message Expiry Interval that expired
+  while the connection was behind took one place of the client's Receive Maximum for
+  good; once all were gone, it received no QoS 1 or 2 message until it connected again.
 - A client that leaves with thousands of shared subscriptions to one filter no longer
   holds the others up: 129 ms for 9,900 of them, now 19 ms.
 

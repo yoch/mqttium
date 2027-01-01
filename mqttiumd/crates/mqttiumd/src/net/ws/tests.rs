@@ -6,10 +6,12 @@ use super::super::intake_tests::{connect, limits, limits_for, whole};
 use super::super::room::{Holder, OWN};
 use super::super::tests::{Driver, reading, socket_pair, timed_frame};
 use super::super::turn_tests::{PLENTY, arrived, pair};
+use super::super::window_tests::message;
 use super::super::*;
 use super::test_fixture::{ANSWER, EXAMPLE, frame};
 use super::{Framed, HEADER_BYTES, Stage, WebSocket};
 use crate::session_time::testing::{FakeClock, system, ticks_of};
+use mqttiumd_contract::packet::Qos;
 
 pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -520,6 +522,26 @@ fn a_message_that_expires_first_leaves_no_byte() {
         "{written:?}"
     );
     assert_eq!(bench.hears(4), [BINARY, 2, 0xd0, 0]);
+}
+
+/// A message at QoS 1 that expires before its first byte gives its Packet
+/// Identifier to the next one, whatever header was before it.
+#[test]
+fn an_exchange_that_expires_first_frees_its_identifier() {
+    for topic in [1, 200, 65_535] {
+        let clock = ticks_of(Arc::new(FakeClock::new(reading(5_000_000_000))));
+        let mut bench = Bench::on(socket_pair(), clock).open();
+        bench.connection.run_exchanges(codec::Version::V5, 1);
+        for message in [
+            message(1, Qos::AtLeastOnce, topic, true),
+            message(2, Qos::AtLeastOnce, 1, false),
+        ] {
+            bench.connection.try_send_outgoing(message).unwrap();
+        }
+        bench.run().unwrap();
+        let next = b"\x82\x0c\x32\x0a\x00\x01t\x00\x01\x00\x00\x00\x00\x02";
+        assert_eq!(bench.hears(next.len()), next, "a topic of {topic} bytes");
+    }
 }
 
 /// The Pong waits for the end of the packet in progress and goes before the

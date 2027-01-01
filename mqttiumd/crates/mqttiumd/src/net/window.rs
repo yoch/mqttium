@@ -7,6 +7,7 @@
 //! task. The core hears of neither: it reads how far the output has got, as it
 //! does for a message at QoS 0 (`live`).
 
+use super::framing::Framing;
 use super::{ConnCore, Incoming, OUTPUT_SLOTS, OutgoingState, Takes, Write, WriteReport};
 use crate::codec::{self, Version};
 use mqttiumd_contract::ids::OutboundPacketId;
@@ -43,17 +44,15 @@ impl Write {
         (self.live.as_ref()).is_some_and(|live| live.line() == Line::Exchanges)
     }
 
-    /// Its Packet Identifier, behind its topic.
-    fn identifier(&mut self) -> Option<&mut [u8]> {
-        let length = self
-            .bytes
-            .iter()
-            .skip(1)
-            .position(|byte| byte & 0x80 == 0)?;
+    /// Its Packet Identifier, behind its topic. Its packet stands `before` bytes
+    /// after its beginning.
+    fn identifier(&mut self, before: usize) -> Option<&mut [u8]> {
+        let packet = self.bytes.get_mut(before..)?;
+        let length = packet.iter().skip(1).position(|byte| byte & 0x80 == 0)?;
         let topic = length + 2;
-        let bytes = self.bytes.get(topic..topic + 2)?;
+        let bytes = packet.get(topic..topic + 2)?;
         let at = topic + 2 + usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
-        self.bytes.get_mut(at..at + 2)
+        packet.get_mut(at..at + 2)
     }
 }
 
@@ -92,7 +91,7 @@ impl OutgoingState {
         let id = (self.exchanges.as_deref()).map_or(id, |exchanges| {
             crate::mutant::outgoing_identifier(exchanges.version, id)
         });
-        if let Some(identifier) = frame.identifier() {
+        if let Some(identifier) = frame.identifier(0) {
             identifier.copy_from_slice(&id.to_be_bytes());
         }
         self.enqueue(frame);
@@ -222,13 +221,14 @@ impl ConnCore {
 
     /// `frame` expired before its first byte. If it was an exchange, its client
     /// has nothing to acknowledge, and the next message takes its identifier.
-    pub(super) fn exchange_did_not_begin(&self, frame: &mut Write) {
+    pub(super) fn exchange_did_not_begin<F: Framing>(&self, frame: &mut Write) {
         if !frame.is_exchange() {
             return;
         }
-        let id = frame
-            .identifier()
+        let id = F::before(frame)
+            .and_then(|before| frame.identifier(before))
             .map(|id| u16::from_be_bytes([id[0], id[1]]));
+        debug_assert!(id.is_some(), "its identifier would be lost");
         let (Some(id), Ok(mut state)) = (id.and_then(OutboundPacketId::new), self.outgoing.lock())
         else {
             return;
