@@ -10,7 +10,6 @@
   and what to do.
 - On a disk almost full, a message is refused only when it finds no room itself, no
   longer when the 256 KiB to 4 MiB that the log reserves ahead do not fit.
-- A message at QoS 1 costs less processor.
 - With `mqttiumd_storage_mode log` or `durable`, a broker killed during a checkpoint
   starts without writing it first: it serves at once, even when the disk has no room
   for the checkpoint, and completes it meanwhile.
