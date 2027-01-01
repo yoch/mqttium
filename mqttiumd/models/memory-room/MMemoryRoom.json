@@ -383,6 +383,28 @@
       "property": "WhoeverWaitsGoes"
     },
     {
+      "config": "MMemoryRoom-repaired-one-that-leaves-behind-its-message.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsBounded",
+        "KeptForItsReceivers",
+        "OnlyFullOrSilentMiss",
+        "NobodyHoldsAnother",
+        "OnlySilentOnesAreClosed"
+      ],
+      "disabled_actions": {
+        "BeginsToSend": "no client has one thread",
+        "Closes": "no silent receiver keeps output past its warning",
+        "HasSent": "no client has one thread",
+        "Passes": "nobody is warned while waiting to publish",
+        "Warns": "what silent receivers keep in output never fills the room",
+        "Withdraws": "no rights change"
+      },
+      "property": "WhoeverWaitsGoes"
+    },
+    {
       "config": "MMemoryRoom-repaired-one-whose-rights-change.cfg",
       "kind": "repaired",
       "expect": "pass",
@@ -505,6 +527,19 @@
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
           "test": "closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line"
+        }
+      ],
+      "property": "WhoeverWaitsGoes",
+      "allow_deadlock": "a wait that nothing ends is the violation itself"
+    },
+    {
+      "config": "MMemoryRoom-mut-one-that-leaves-keeps-its-messages.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order/memory/shortage.rs",
+          "test": "a_reader_that_leaves_wakes_its_own_waiting_message"
         }
       ],
       "property": "WhoeverWaitsGoes",

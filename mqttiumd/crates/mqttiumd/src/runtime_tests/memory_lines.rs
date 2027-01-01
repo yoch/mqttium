@@ -6,6 +6,7 @@ use crate::mono::Frozen;
 use crate::net::reactor::{InlinePool, Reactors};
 use mqttiumd_contract::live::Held;
 use std::io::ErrorKind;
+use std::net::{Shutdown, TcpStream};
 
 /// What a client is sent before it acknowledges some.
 const WINDOW: u16 = 8;
@@ -28,6 +29,7 @@ enum Served {
 struct Client {
     generation: ConnectionGeneration,
     stream: Box<dyn Stream>,
+    socket: TcpStream,
     /// What it has read and is not a whole packet yet.
     read: Vec<u8>,
     /// The packets that it has read and not looked at yet.
@@ -134,6 +136,7 @@ impl Bench<'_, '_> {
         let mut client = Client {
             generation,
             stream,
+            socket,
             read: Vec::new(),
             packets: VecDeque::new(),
             published: 0,
@@ -193,14 +196,26 @@ impl Client {
                 ErrorKind::WouldBlock | ErrorKind::TimedOut
             )),
         }
-        while let [first, length, rest @ ..] = &self.read[..]
-            && let Some(body) = rest.get(..usize::from(*length))
+        while let Some((head, length)) = self.header()
+            && let Some(body) = self.read.get(head..head + length)
         {
-            assert!(*length < 0x80, "a short packet");
-            let packet = (*first, body.to_vec());
-            self.read.drain(..2 + packet.1.len());
+            let packet = (self.read[0], body.to_vec());
+            self.read.drain(..head + length);
             self.packets.push_back(packet);
         }
+    }
+
+    /// The bytes of the fixed header of what it has read, and its Remaining Length.
+    fn header(&self) -> Option<(usize, usize)> {
+        let mut length = 0;
+        for at in 1..5 {
+            let byte = usize::from(*self.read.get(at)?);
+            length |= (byte & 0x7f) << (7 * (at - 1));
+            if byte < 0x80 {
+                return Some((at + 1, length));
+            }
+        }
+        panic!("a Remaining Length has 4 bytes at most")
     }
 
     /// Sends its next message, whose payload begins with its number. Returns its
@@ -564,4 +579,41 @@ fn a_message_that_waits_goes_with_its_publisher() {
         next.publishes(bench, 1, 100);
         assert_eq!(reader.takes(bench, 1), 1);
     });
+}
+
+/// The end of a connection waits for the messages that its client sent before. The
+/// last one is long, and waits for memory. What was kept for that client, at its
+/// connection or in the core, gives its memory back when the end begins: else the
+/// end waits for itself. No time passes here, so nothing that waits is ended by a
+/// limit.
+#[test]
+fn a_client_that_leaves_gives_back_the_memory_that_its_own_message_waits_for() {
+    // Its connection is given 100 messages ahead, of 421 bytes each, and has sent
+    // 8. More than half of the room is there, or in the core.
+    for (kept, room) in [(50, 30_000), (218, 90_000)] {
+        for (last, closed) in [(&[][..], false), (&[], true), (&[0xe0, 0], true)] {
+            with_bench(Served::Threads, room, |bench| {
+                let _clock = Frozen::at(Instant::now());
+                let mut other = bench.client(b"other", ENDS);
+                other.sends(&[0x82, 7, 0, 1, 0, 0, 1, b'o', 1]);
+                other.reads(bench, 0x90);
+                let mut both = bench.reader(b"both", ENDS, 1);
+                let generation = both.generation;
+                for _ in 0..kept {
+                    both.sends_next(1, 100);
+                    both.reads(bench, 0x40);
+                }
+                // A payload of 50,000 bytes.
+                both.sends(&[0x32, 0xd6, 0x86, 3, 0, 1, b'o', 0xff, 0xff, 0]);
+                both.sends(&[7; 50_000]);
+                bench.until(|bench| bench.waiting() == 1);
+                both.sends(last);
+                both.socket.shutdown(Shutdown::Write).unwrap();
+                let _open = (!closed).then_some(both);
+                bench.until(|bench| !bench.runtime.peers.contains_key(&generation));
+                assert_eq!(other.reads(bench, 0x32).len(), 50_006);
+                bench.until(|bench| bench.runtime.owner.memory_lines_taken() == Held::default());
+            });
+        }
+    }
 }

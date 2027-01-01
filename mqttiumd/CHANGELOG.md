@@ -27,6 +27,11 @@
   it had sent on the old one always counts. Under load, one that came behind another
   packet could be lost: the Will was published, and the session expiry that it gave was
   forgotten.
+- A client whose session ends with its connection left while messages that waited for
+  it filled `mqttiumd_clean_session_messages_limit`, and one of its own messages waited
+  for that memory: its end waited for itself. For a minute, or several, no message for
+  such sessions was taken, and clients could not connect again. What waits for a client
+  now gives its memory back as soon as the client leaves.
 
 ## 0.1.0
 

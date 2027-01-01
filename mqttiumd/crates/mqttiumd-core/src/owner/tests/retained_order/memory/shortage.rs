@@ -252,6 +252,37 @@ fn closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line() {
     assert_eq!(taken(&flow), 0);
 }
 
+/// The end of a connection waits for the messages that came on it before. When it
+/// begins, what waits for its client gives its memory back: one of these messages
+/// may wait for it. Nothing more goes to that client.
+#[test]
+fn a_reader_that_leaves_wakes_its_own_waiting_message() {
+    let mut flow = few(MORE);
+    waits_in_the_core(&mut flow);
+    let input = waits(&mut flow, 12, TOPIC, &[2; 20_000]);
+    (flow.world.owner).connection_leaves(ConnectionGeneration::new(12));
+    wakes(&mut flow, 12, input);
+    assert_eq!(writes_all(&mut flow, 11), [&[2; 20_000][..]]);
+    goes(&mut flow, CONN, ASKED, b"to nobody");
+    writes_all(&mut flow, 12);
+    assert_eq!(taken(&flow), 0);
+    ends(&mut flow, 12);
+    assert_eq!(taken(&flow), 0);
+    assert_eq!(lost(&mut flow), []);
+}
+
+/// A client may leave before its session is open. Its line then begins closed.
+#[test]
+fn a_line_that_begins_after_its_client_left_takes_nothing() {
+    let leaving = ConnectionGeneration::new(12);
+    let mut flow = readers_of(MORE, |flow| flow.world.owner.connection_leaves(leaving));
+    goes(&mut flow, CONN, TOPIC, b"to the other one");
+    assert_eq!(writes_all(&mut flow, 11), [b"to the other one"]);
+    assert_eq!(taken(&flow), 0);
+    assert_eq!(writes_all(&mut flow, 12), Vec::<Vec<u8>>::new());
+    assert_eq!(lost(&mut flow), []);
+}
+
 /// What waited in the core for a silent reader makes room at once.
 #[test]
 fn silent_drop_waiting_reply_wakes_the_waiting_room_line() {

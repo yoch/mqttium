@@ -46,9 +46,15 @@ impl Runtime<'_> {
     /// mark also covers the case of a pending CONNECT. A
     /// CONNECT is still answered, for what its client sent behind it: the step
     /// that gives the core the settings then gives it the mark too.
+    ///
+    /// A message kept in memory that waits at the connection for an identifier
+    /// will have none, for its client answers nothing any more: it goes now, with
+    /// those that wait in the core. Else the end may wait for a message that
+    /// waits for their memory (`models/memory-room`).
     pub(super) fn no_longer_reads(&mut self, generation: ConnectionGeneration) {
         if let Some(peer) = self.peers.get(&generation) {
             peer.io.mark_leaving();
+            peer.io.judge_exchanges(|_| false);
             self.owner.connection_leaves(generation);
         }
     }

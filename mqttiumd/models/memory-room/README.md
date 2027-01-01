@@ -48,6 +48,10 @@ replace none of its tests.
    output without being closed (`mut-one-that-keeps-the-room-waits-too`). If
    still silent after the warning interval, the holder is closed
    (`mut-a-silent-one-is-never-closed`).
+7. **A client that leaves keeps nothing.** Its connection ends only once the
+   messages that it sent before have gone, and one of them may wait for room.
+   So all that waits for that client gives its room back when the end begins,
+   not when it is over (`mut-one-that-leaves-keeps-its-messages`).
 
 ## Replays of `MMemoryRoom`
 
@@ -66,16 +70,17 @@ in
 | `MMemoryRoom-mut-a-write-wakes-nobody.cfg` | `WhoeverWaitsGoes` | `write_freeing_memory_room_wakes_the_waiting_room_line` |
 | `MMemoryRoom-mut-a-silent-one-wakes-nobody.cfg` | `WhoeverWaitsGoes` | `marking_a_receiver_silent_wakes_the_waiting_room_line` |
 | `MMemoryRoom-mut-an-end-wakes-nobody.cfg` | `WhoeverWaitsGoes` | `closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line` |
+| `MMemoryRoom-mut-one-that-leaves-keeps-its-messages.cfg` | `WhoeverWaitsGoes` | `a_reader_that_leaves_wakes_its_own_waiting_message` |
 | `MMemoryRoom-mut-what-is-given-up-wakes-nobody.cfg` | `WhoeverWaitsGoes` | `silent_drop_waiting_reply_wakes_the_waiting_room_line` |
 | `MMemoryRoom-mut-a-reload-wakes-nobody.cfg` | `WhoeverWaitsGoes` | `acl_reload_freeing_memory_room_wakes_the_waiting_room_line` |
 | `MMemoryRoom-mut-what-a-reload-took-keeps-room.cfg` | `KeptForItsReceivers` | `acl_reload_withdrawing_waiting_exchanges_releases_memory_room_bytes` |
 
 ## Model-checking results (TLC)
 
-`run_tlc.py --models-dir models/memory-room` passes all 52 configurations
-(760 s total): 18/18 for `MMemoryOrder` (4 repaired, 10 guard, 4 reach) and
-34/34 for `MMemoryRoom` (16 repaired with full action coverage across
-all 19 actions, 11 guard mutants, 7 reach witnesses):
+`run_tlc.py --models-dir models/memory-room` passes all 54 configurations
+(about 900 s in total): 18/18 for `MMemoryOrder` (4 repaired, 10 guard, 4 reach) and
+36/36 for `MMemoryRoom` (17 repaired with full action coverage across
+all 19 actions, 12 guard mutants, 7 reach witnesses):
 
 | `MMemoryRoom-repaired-` | Distinct states | Time |
 | --- | --: | --: |
@@ -89,11 +94,12 @@ all 19 actions, 11 guard mutants, 7 reach witnesses):
 | `one-thread-each-in-a-full-room` | 84,768 | 241.4 s |
 | `one-that-never-acknowledges` | 5,709 | 13.8 s |
 | `one-that-never-acknowledges-and-holds-the-room` | 2,226 | 7.0 s |
-| `one-that-does-not-read` | 4,071 | 14.1 s |
+| `one-that-does-not-read` | 4,491 | 11.2 s |
 | `one-that-does-not-read-and-holds-the-room` | 2,190 | 6.9 s |
 | `one-silent-of-three` | 2,684 | 6.8 s |
 | `a-long-message-beside-short-ones` | 13,822 | 51.5 s |
-| `one-that-ends` | 548 | 4.5 s |
+| `one-that-ends` | 760 | 4.1 s |
+| `one-that-leaves-behind-its-message` | 19,016 | 32.2 s |
 | `one-whose-rights-change` | 3,386 | 6.8 s |
 
 ## Correspondence
@@ -111,7 +117,7 @@ all 19 actions, 11 guard mutants, 7 reach witnesses):
 | `SendsTo` | The connection assigns an identifier and writes a queued message when its window is open (`OutgoingState::go_on`). | `messages_in_memory_reach_their_readers_through_the_io_threads` |
 | `BecomesSilent` | `LineWatch::look`: 2 s without a byte taken or, once it has all, without an acknowledgement. | `a_message_waits_for_those_that_take_and_acknowledge` |
 | `Warns`, `Passes`, `Closes` | `Owner::line_shortage`, then the looks of `RoomNote` at the holders. | `warned_single_threaded_holder_passes_one_message_past_room_limit`, `silent_non_reading_receiver_holding_room_is_closed_after_warning` |
-| `EndsByItself` | `Lines::end`. | `closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line` |
+| `EndsByItself` | `Runtime::no_longer_reads`: `Owner::connection_leaves` for what waits in the core, `ConnCore::judge_exchanges` for what waits at the connection. `Lines::end` comes once the messages of that client have gone. | `closing_a_receiver_freeing_memory_room_wakes_the_waiting_room_line`, `a_client_that_leaves_gives_back_the_memory_that_its_own_message_waits_for` |
 | `Rests` | None: no publisher remains connected. | none |
 
 `MMemoryOrder`:

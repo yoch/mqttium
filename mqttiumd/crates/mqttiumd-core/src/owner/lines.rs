@@ -103,6 +103,8 @@ struct MemoryLine {
     most: usize,
     own: u16,
     maximum_packet_size: usize,
+    /// Its client no longer reads (`Lines::client_leaves`).
+    left: bool,
 }
 
 impl MemoryLine {
@@ -319,19 +321,35 @@ impl Lines {
 
     /// A connection is over. If its session is in memory it ends too.
     pub(super) fn end(&mut self, generation: ConnectionGeneration) {
+        self.client_leaves(generation);
+        self.of.remove(&generation);
         self.waits.ends(generation);
-        if let Some(line) = self.of.remove(&generation) {
-            let held = line.held.into_iter().map(|(_, place)| place);
-            for place in line.waiting.into_iter().chain(held) {
+    }
+
+    /// The client on `generation` no longer reads: what waits for it gives its
+    /// memory back at once, and nothing more comes. Its connection ends only once
+    /// the messages that it sent before are taken, and one of them may wait for
+    /// that memory. The line stays for what the connection has in its output.
+    pub(super) fn client_leaves(&mut self, generation: ConnectionGeneration) {
+        if let Some(line) = self.of.get_mut(&generation) {
+            line.left = true;
+            let held = line.held.drain(..).map(|(_, place)| place);
+            for place in line.waiting.drain(..).chain(held) {
                 self.room.comes_back(place.content.leave_exchanges());
             }
+            self.waits.look();
         }
+    }
+
+    /// The line of `generation`, if its client still reads.
+    fn reads(&self, generation: ConnectionGeneration) -> Option<&MemoryLine> {
+        self.of.get(&generation).filter(|line| !line.left)
     }
 
     /// Whether the connection of one of `targets` may be sent a message now, a
     /// `copy` or another one.
     fn any_open(&self, targets: &[LineTarget], copy: bool) -> bool {
-        let line = |to: &LineTarget| self.of.get(&to.connection.generation);
+        let line = |to: &LineTarget| self.reads(to.connection.generation);
         let mut lines = targets.iter().filter_map(line);
         lines.any(|line| (copy || !line.holds) && line.opens_at(line.gone))
     }
@@ -344,7 +362,9 @@ impl Lines {
         let held = line.and_then(|line| line.held.front());
         Consumes {
             room: room
-                && line.is_none_or(|line| line.waiting.is_empty() && line.opens_at(line.gone)),
+                && line.is_none_or(|line| {
+                    !line.left && line.waiting.is_empty() && line.opens_at(line.gone)
+                }),
             all: line.is_some(),
             last: held.map_or(Revision::new(u64::MAX), |&(copies, _)| copies),
         }
@@ -360,7 +380,7 @@ impl Lines {
     }
 
     /// Gives `content` to each of its receivers: at once, or behind those that
-    /// wait for it. A receiver that has gone gives its part back.
+    /// wait for it. A receiver that has left gives its part back.
     fn gives(
         &mut self,
         content: &Arc<LiveContent>,
@@ -376,7 +396,7 @@ impl Lines {
                 group: to.group,
             };
             let generation = to.connection.generation;
-            match self.of.get_mut(&generation) {
+            match self.of.get_mut(&generation).filter(|line| !line.left) {
                 Some(line) if line.holds && !copy => line.held.push_back((line.copies, place)),
                 Some(line) if line.opens_at(line.gone) => places.push(line.give(generation, place)),
                 Some(line) => line.waiting.push_back(place),
@@ -489,6 +509,7 @@ impl Owner {
             most: most as usize,
             own: (most / 2).clamp(1, u32::from(AHEAD)) as u16,
             maximum_packet_size: maximum_packet_size as usize,
+            left: self.pubsub.connections.leaves(generation),
         };
         self.lines.of.insert(generation, line);
     }
@@ -509,7 +530,7 @@ impl Owner {
     }
 
     /// Takes out of `selected` the receivers at QoS 1 and 2 whose session is in
-    /// memory. One whose connection is over loses the message with its session.
+    /// memory. One whose client has left loses the message with its session.
     /// One that has too many, or too short a Maximum Packet Size, loses it too.
     pub(super) fn take_lines(
         &self,
@@ -531,7 +552,7 @@ impl Owner {
             let Some((_, row)) = self.chosen(target).filter(|(_, row)| row.in_memory) else {
                 return true;
             };
-            let line = |generation| Some((generation, self.lines.of.get(&generation)?));
+            let line = |generation| Some((generation, self.lines.reads(generation)?));
             let Some((generation, line)) = row.connection.and_then(line) else {
                 return false;
             };

@@ -1246,11 +1246,14 @@ impl Owner {
     /// stored, for the next connection. This one takes no stored message to be
     /// sent at QoS 0 any more, which would be lost with it, and its lane is
     /// closed: no later message passes one that is stored (`models/qos0-queue`).
+    /// If its session ends with it, what waits for it in memory goes now
+    /// (`models/memory-room`).
     pub fn connection_leaves(&mut self, generation: ConnectionGeneration) {
         let connections = &mut self.pubsub.connections;
         if connections.index_of(generation).is_some() && !connections.leaves(generation) {
             connections.leave(generation);
             self.pubsub.volatile.hold(generation);
+            self.lines.client_leaves(generation);
         }
     }
 

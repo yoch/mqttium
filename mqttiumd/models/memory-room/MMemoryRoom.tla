@@ -28,6 +28,10 @@
 (* messages of these clients wait for nothing: they pass the limit, one at *)
 (* a time.                                                                 *)
 (*                                                                         *)
+(* A client may leave while a message of its own waits. That message still *)
+(* goes, and the connection ends only then. So what waited for that client *)
+(* gives its room back first: else its own message could wait for it.      *)
+(*                                                                         *)
 (* Left out: the order of the messages (MMemoryOrder), retained vs live    *)
 (* merge (MHeldLive), what the messages with a command wait for, and the   *)
 (* bytes: a message counts 1 or 2.                                         *)
@@ -63,6 +67,7 @@ Mutations == {
     "a-write-wakes-nobody",
     "a-silent-one-wakes-nobody",
     "an-end-wakes-nobody",
+    "one-that-leaves-keeps-its-messages",
     "what-is-given-up-wakes-nobody",
     "a-reload-wakes-nobody",
     "what-a-reload-took-keeps-room"
@@ -85,7 +90,7 @@ VARIABLES
     owes,           \* [Clients -> how many it has taken and not acknowledged]
     silent,         \* [Clients -> BOOLEAN: it did nothing for some time though it could]
     warned,         \* [Clients -> BOOLEAN: it kept the room in a shortage, and took nothing since]
-    gone,           \* [Clients -> BOOLEAN: its connection is over]
+    gone,           \* [Clients -> BOOLEAN: it has left; its messages that were read still go]
     lost,           \* history: those of `Watched' that missed a message
     wronged,        \* history: a non-silent receiver below `Most' missed a message
     closed          \* history: the clients that the broker closed
@@ -317,20 +322,21 @@ BecomesSilent(r) ==
     /\ look' = (look \/ (line # <<>> /\ Mutation # "a-silent-one-wakes-nobody"))
     /\ UNCHANGED <<clientVars, held, at, line, roomVars, flight, warned, gone, pastVars>>
 
-\* The connection is over, and all that it held goes with it.
+\* The client has left, or its connection is closed: all that was kept for it goes. Its own messages
+\* that were read stay, and its connection ends once they have gone. With the mutation, what waits
+\* for it stays as long as one of them does; once they have gone, nobody waits there.
 Leaves(c) ==
+    LET keeps == Mutation = "one-that-leaves-keeps-its-messages" /\ held[c] > 0 IN
     /\ gone' = [gone EXCEPT ![c] = TRUE]
-    /\ Released(Range(queue[c]) \cup Range(out[c]), c)
-    /\ queue' = [queue EXCEPT ![c] = <<>>] /\ out' = [out EXCEPT ![c] = <<>>]
+    /\ Released((IF keeps THEN {} ELSE Range(queue[c])) \cup Range(out[c]), c)
+    /\ queue' = [queue EXCEPT ![c] = IF keeps THEN @ ELSE <<>>]
+    /\ out' = [out EXCEPT ![c] = <<>>]
     /\ drops' = [drops EXCEPT ![c] = FALSE]
     /\ stream' = [stream EXCEPT ![c] = <<>>] /\ sending' = [sending EXCEPT ![c] = FALSE]
     /\ owes' = [owes EXCEPT ![c] = 0] /\ flight' = [flight EXCEPT ![c] = 0]
     /\ silent' = [silent EXCEPT ![c] = FALSE] /\ warned' = [warned EXCEPT ![c] = FALSE]
-    /\ held' = [held EXCEPT ![c] = 0]
-    /\ at' = [at EXCEPT ![c] = "none"]
-    /\ line' = Without(line, c)
-    /\ look' = (look \/ (line' # <<>> /\ Mutation # "an-end-wakes-nobody"))
-    /\ UNCHANGED <<lost, wronged>>
+    /\ look' = (look \/ (line # <<>> /\ Mutation # "an-end-wakes-nobody"))
+    /\ UNCHANGED <<held, at, line, lost, wronged>>
 
 EndsByItself(c) == c \in Ends /\ ~gone[c] /\ Leaves(c) /\ UNCHANGED closed
 
@@ -340,8 +346,8 @@ Closes(r) ==
     /\ Mutation # "a-silent-one-is-never-closed"
     /\ Leaves(r) /\ closed' = closed \cup {r}
 
-\* Those that publish have all gone.
-Rests == (\A c \in Clients : To(c) # {} => gone[c]) /\ UNCHANGED vars
+\* Those that publish have all gone, and their messages too.
+Rests == (\A c \in Clients : To(c) # {} => gone[c] /\ held[c] = 0) /\ UNCHANGED vars
 
 Next ==
     \/ \E c \in Clients :
@@ -399,7 +405,7 @@ OnlySilentOnesAreClosed == closed \subseteq Silent \cup Slow
 \* A message waits in the line only while room lacks.
 NobodyHoldsAnother == ~look /\ line # <<>> => RoomLacks
 
-\* A message that waits goes, or its connection ends.
+\* A message that waits goes.
 WhoeverWaitsGoes == \A c \in Publishers : at[c] # "none" ~> at[c] = "none"
 
 NoWaitForRoomWitness == line = <<>> \/ look
