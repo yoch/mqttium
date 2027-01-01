@@ -3187,10 +3187,10 @@
       },
       "excludes": "Excludes publishing the Will while the connection is alive or omitting it after connection loss in the scoped zero-Will-Delay, zero-Session-Expiry case.",
       "reviewed": {
-        "by": "independent review, independent review, the decision on a Will at the end of a connection in one function",
-        "at": "9f091ed95c43959aa831bf608ae4cd5bca7c96b9",
+        "by": "independent review, the decision on a Will at the end of a connection in one function",
+        "at": "937ed630dde9efc1bf987401b02b8ea66500cc11",
         "witness": "b77922f6d2561440ced77d33b7761e5c1862a26d27ed6aea459bc49458f1fbf0",
-        "mutant": "22f7604e992ed8a25cd24b32322c27d92c32c2812946dee575b6a689007eab85"
+        "mutant": "ec5bfa8a821d4904494ade56878cb53041214c11977cd156503dcd6f77344045"
       },
       "reading": "Scoped to a Will without a Will Delay Interval, of a session that ends with its connection: it is due on the loss itself. The delay and an earlier end of the session are those of `will-published-when-due`, a timely return that of 5.0 MQTT-3.1.3-9."
     },
@@ -9858,10 +9858,10 @@
         "source": "independent review, the last statements of the first version"
       },
       "reviewed": {
-        "by": "independent review, independent review, the decision on a Will at the end of a connection in one function",
-        "at": "9f091ed95c43959aa831bf608ae4cd5bca7c96b9",
+        "by": "independent review, the decision on a Will at the end of a connection in one function",
+        "at": "937ed630dde9efc1bf987401b02b8ea66500cc11",
         "witness": "62a629d86d945361ca5532ff4fb1b0c4484ce1ba10196f5bbb9979003e6763f2",
-        "mutant": "2f5c5aafbb342707df7bb9e91fc83fdc568a449c125177f14b8250b80050e369"
+        "mutant": "89b6eb82e3d330354249f74664d7dc51fa4ed7be0798ad399131fdcf1c9ee9de"
       }
     },
     {
