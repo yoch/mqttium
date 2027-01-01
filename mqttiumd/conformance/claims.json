@@ -124,9 +124,9 @@
         "note": "Read again at the stated commit. The test is unchanged; the check that its helper makes after each step now also covers the indexes of the exchanges, which the planted defect leaves consistent. The defect still sends the refusing PUBREC, then keeps the exchange as if it awaited its PUBREL. The next PUBLISH with that identifier, on the same connection, then gets a PUBREC again and no new admission, and the test fails there. Two refusal reasons are tried, each with DUP clear and set."
       },
       "reviewed": {
-        "by": "independent review, the exchange as one module, the stored commands in parts",
-        "at": "c8aef4ed8d6ce8f73365fd8fa88100cc55f8d40c",
-        "witness": "30ddf5dd08c7d640bd871b0376a7a9ce8cd505e5dab22825e7eade447175dc2d",
+        "by": "independent review, a client that leaves keeps no memory",
+        "at": "a82b512bdc453842b736a570fa799f9b4e033296",
+        "witness": "30eebb11859212eb7c38f94dd4e61593bae35dd15872959117a5f2c0a0b4c066",
         "mutant": "c3285b7be0158f697f44f647d609de3d5d48ddf39298952ef34de54a52a8121e"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
