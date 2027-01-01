@@ -69,7 +69,7 @@ impl Service {
     /// Counts what the store refused in `applied`, and says why the answer is
     /// undecided if it is.
     #[inline]
-    pub(super) fn count(
+    pub(super) fn record_outcome(
         &mut self,
         (operation, kind): (OperationId, CommandKind),
         adds: impl FnOnce() -> Option<Adds>,
@@ -86,11 +86,16 @@ impl Service {
 
     /// Says what the store answered to one command of a group, and returns
     /// that answer.
-    pub(super) fn said(&mut self, recipe: &Recipe, applied: &Applied, group: bool) -> StoreReply {
+    pub(super) fn record_answer(
+        &mut self,
+        recipe: &Recipe,
+        applied: &Applied,
+        group: bool,
+    ) -> StoreReply {
         self.teller.applied(recipe, applied);
         self.teller.result(recipe, applied);
         let command = (recipe.operation(), CommandKind::of(recipe));
-        self.count(command, || Adds::of(recipe), applied, group);
+        self.record_outcome(command, || Adds::of(recipe), applied, group);
         applied.reply()
     }
 

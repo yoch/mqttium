@@ -945,7 +945,9 @@ impl Runtime<'_> {
                 expiry: facts.expiry.unwrap_or(peer.connect_expiry),
                 observed_at: facts.observed_at,
                 explicit: facts.expiry.is_some(),
-                will: peer.will_managed.then(|| ends_with_will(&peer, facts.will)),
+                will: peer
+                    .will_managed
+                    .then(|| ends_with_will(peer.version, facts.will)),
             };
             let mut opening = None;
             if let Some(pending) = self.session_requests.of_mut(generation) {
@@ -1167,10 +1169,10 @@ impl Runtime<'_> {
 
 /// Whether a connection that has a Will ends with it: unless its client said
 /// that it does not, by its DISCONNECT (`said`).
-fn ends_with_will(peer: &Peer, said: Option<bool>) -> bool {
+fn ends_with_will(version: Option<codec::Version>, said: Option<bool>) -> bool {
     #[cfg(feature = "mutants")]
     {
-        let legacy = peer.version == Some(codec::Version::V311);
+        let legacy = version == Some(codec::Version::V311);
         let kept = if legacy {
             crate::mutant::Mutant::LegacyWillKeptAfterDisconnect
         } else {
@@ -1186,6 +1188,7 @@ fn ends_with_will(peer: &Peer, said: Option<bool>) -> bool {
             return !not_published;
         }
     }
-    let _ = peer;
+    #[cfg(not(feature = "mutants"))]
+    let _ = version;
     said.unwrap_or(true)
 }

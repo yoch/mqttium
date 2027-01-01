@@ -70,18 +70,6 @@ impl ConnCore {
         self.link.notify();
     }
 
-    /// At the end of an output turn that has left some of a write, its last
-    /// attempt being just made: ends the connection as `end_for_room` asks.
-    pub(super) fn give_room(&self) -> Result<(), &'static str> {
-        let queued = self.room_queued.load(Ordering::Acquire);
-        if self.published_seq.load(Ordering::Relaxed) < queued
-            && self.taken() < self.room_taken.load(Ordering::Relaxed)
-        {
-            return Err("write_room_needed");
-        }
-        Ok(())
-    }
-
     /// What the system says of the socket, if it does.
     pub(super) fn look(&self) -> Option<unread::Look> {
         #[cfg(test)]

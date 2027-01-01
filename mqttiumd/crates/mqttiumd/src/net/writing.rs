@@ -129,13 +129,6 @@ impl ConnCore {
         Ok(count)
     }
 
-    #[inline]
-    fn count_sent(&self, count: usize) {
-        let sent = self.sent.load(Ordering::Relaxed);
-        self.sent.store(sent + count as u64, Ordering::Relaxed);
-        reactor::note_bytes(count);
-    }
-
     /// One socket write of `head`, then `tail`.
     #[inline]
     pub(super) fn write_socket(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {

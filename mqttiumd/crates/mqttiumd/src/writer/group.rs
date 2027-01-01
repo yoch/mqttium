@@ -300,7 +300,7 @@ impl Service {
             out.push_back(ControlResponse::Lifecycle {
                 effect: *effect,
                 operation: recipe.operation(),
-                reply: self.said(recipe, applied, shared.0),
+                reply: self.record_answer(recipe, applied, shared.0),
                 // `move_permits` moves the command's own permit in.
                 permit: ReplyPermit::none(),
             });
@@ -356,7 +356,7 @@ impl Service {
             lane.pending.push_back(Response::Store {
                 effect: member.effect,
                 operation,
-                reply: self.said(recipe, applied, shared.1),
+                reply: self.record_answer(recipe, applied, shared.1),
                 targets: targets_of(recipe),
             });
         }

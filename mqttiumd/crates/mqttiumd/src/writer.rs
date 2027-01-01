@@ -46,6 +46,7 @@ mod answers;
 mod backend;
 mod direct;
 mod group;
+mod handle;
 #[cfg(feature = "test-hooks")]
 mod held;
 mod opening;
@@ -59,7 +60,7 @@ use answers::{ResolveCreditRelease, has_targets, move_permits, push_targets_of, 
 use backend::StoreBackend;
 #[cfg(feature = "test-hooks")]
 use backend::log_test_controls;
-pub(crate) use direct::{DirectWriter, StoreHandle};
+pub(crate) use direct::DirectWriter;
 #[cfg(test)]
 pub(crate) use direct::{ScriptedReply, TEST_CLOCK, TEST_CLOCK_READING};
 #[cfg(not(test))]
@@ -68,6 +69,7 @@ use group::writer_step;
 use group::writer_step;
 pub(crate) use group::{Member, WriterStep};
 use group::{SessionCommands, group_of_one_for_test, is_grouped, is_wide_request, joins_a_group};
+pub(crate) use handle::StoreHandle;
 #[cfg(all(test, feature = "test-hooks"))]
 use held::recipe_identity_highwater;
 #[cfg(feature = "test-hooks")]

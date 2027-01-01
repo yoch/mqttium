@@ -116,6 +116,30 @@ impl ConnCore {
         }
     }
 
+    /// The bytes of frames that the peer took so far: those the socket took.
+    pub(super) fn taken(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn count_sent(&self, count: usize) {
+        let sent = self.sent.load(Ordering::Relaxed);
+        self.sent.store(sent + count as u64, Ordering::Relaxed);
+        reactor::note_bytes(count);
+    }
+
+    /// At the end of an output turn that has left some of a write, its last
+    /// attempt being just made: ends the connection as `end_for_room` asks.
+    pub(super) fn give_room(&self) -> Result<(), &'static str> {
+        let queued = self.room_queued.load(Ordering::Acquire);
+        if self.published_seq.load(Ordering::Relaxed) < queued
+            && self.taken() < self.room_taken.load(Ordering::Relaxed)
+        {
+            return Err("write_room_needed");
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(super) fn output_of(&self, line: Line) -> &live::Output {
         match line {

@@ -405,11 +405,6 @@ pub(super) struct ConnCore {
 }
 
 impl ConnCore {
-    /// The bytes of frames that the peer took so far: those the socket took.
-    fn taken(&self) -> u64 {
-        self.sent.load(Ordering::Relaxed)
-    }
-
     fn new(
         stream: TcpStream,
         send_buffer: u32,

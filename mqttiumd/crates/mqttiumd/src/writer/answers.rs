@@ -150,7 +150,7 @@ impl Service {
             self.teller.pause_committed(kind, operation);
         }
         self.teller.result(recipe, &applied);
-        self.count((operation, kind), || Adds::of(recipe), &applied, false);
+        self.record_outcome((operation, kind), || Adds::of(recipe), &applied, false);
         let reply = applied.reply();
         #[cfg(feature = "test-hooks")]
         let reply = {
