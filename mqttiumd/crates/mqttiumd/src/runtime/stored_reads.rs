@@ -164,9 +164,15 @@ impl Runtime<'_> {
     }
 
     /// Offers its work again to the session that waits first to read, if a
-    /// permit is free and room came back since it found none.
+    /// permit is free and room came back since it found none. One whose
+    /// connection ended has no turn (`Runtime::queue_work`): it waits no more.
     pub(super) fn offer_first_reader(&mut self) {
         use crate::writer::permits::Pool;
+        while let Some(first) = self.stored_reads.line.first()
+            && self.owner.connection_of(first).is_none()
+        {
+            self.reader_leaves(first);
+        }
         if self.stored_reads.line.is_empty() {
             return;
         }
@@ -192,10 +198,15 @@ impl Runtime<'_> {
         if self.owner.has_ready_work(session) {
             self.queue_work(session);
         } else {
-            self.stored_reads.line.leave(session);
-            self.owner
-                .set_page_reads_wait(self.stored_reads.line.waits_for_room());
+            self.reader_leaves(session);
         }
+    }
+
+    /// `session` waits no more to read, if it did.
+    pub(super) fn reader_leaves(&mut self, session: SessionId) {
+        self.stored_reads.line.leave(session);
+        self.owner
+            .set_page_reads_wait(self.stored_reads.line.waits_for_room());
     }
 
     /// The conservation of the page permits (K = 0), checked at each

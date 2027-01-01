@@ -109,6 +109,7 @@ Mutations == {
     "room-returns-with-the-connection",
     "an-ended-read-ends-the-next-one",
     "an-ended-read-keeps-its-place",
+    "one-that-left-stays-in-the-line",
     "only-the-first-look-sees-them",
     "a-time-starts-again-while-nobody-reads",
     "a-time-stays-for-the-next-content",
@@ -676,7 +677,7 @@ End(s) ==
     /\ taken' = [taken EXCEPT ![s] = 0] /\ page' = [page EXCEPT ![s] = NoPage]
     /\ again' = [again EXCEPT ![s] = Messages] /\ empty' = [empty EXCEPT ![s] = 0]
     /\ state' = [state EXCEPT ![s] = "idle"] /\ want' = [want EXCEPT ![s] = Bound]
-    /\ line' = Without(line, s)
+    /\ line' = IF Mutation = "one-that-left-stays-in-the-line" THEN line ELSE Without(line, s)
     /\ rank' = IF Mutation = "an-ended-read-keeps-its-place" /\ page[s].none
                THEN rank ELSE Without(rank, s)
     /\ rows' = [rows EXCEPT ![s] =

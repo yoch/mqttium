@@ -187,9 +187,7 @@ impl Runtime<'_> {
         self.session_cardinality_dirty = true;
         self.sessions.remove(client_id.as_slice(), retired);
         self.pending_work.remove(&retired);
-        self.stored_reads.line.leave(retired);
-        self.owner
-            .set_page_reads_wait(self.stored_reads.line.waits_for_room());
+        self.reader_leaves(retired);
         // A turn waits in the lane only while its flag is set.
         if self.queued_work_sessions.remove(&retired) {
             note_end_visited(self.inputs.total());

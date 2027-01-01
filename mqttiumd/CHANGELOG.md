@@ -34,6 +34,11 @@
   now gives its memory back as soon as the client leaves.
 - A client with a kept session that connects again while its old connection is still
   open, having stopped reading on it: some messages could come before older ones.
+- **Stored messages no longer stop for everyone.** When many clients with a kept
+  session came back at once, as after a network failure, and one left again while it
+  waited for its stored messages, the others could stay without theirs, until that
+  client came back or the broker was started again. It happened with the default
+  settings.
 
 ## 0.1.0
 

@@ -277,18 +277,17 @@ pub(super) fn six_subscribers_wait_to_read(writers: Writers) {
 
 /// One read admitted at a time. A's delivery, which its connection has not
 /// written, leaves no room; B and C wait to read a publication of theirs. The
-/// session of the first of them ends: it leaves the line. Once A's delivery is
-/// written, the other reads and receives the publication.
-pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
+/// connection of the first of them ends, and its session with it or not, by its
+/// `expiry`: it leaves the line. Once A's delivery is written, the other reads
+/// and receives the publication.
+pub(super) fn one_that_goes_leaves_the_line_of_the_reads(writers: Writers, expiry: SessionExpiry) {
     with_writers(writers, 16, 1, |runtime| {
         let (a, _a_client) = subscriber(runtime, b"retire-a", 8, SessionExpiry::Never, b'a');
         for client_id in [b"retire-b", b"retire-c"] {
             super::release_path::kept_session(runtime, client_id);
         }
-        let (b, mut b_client) =
-            subscriber(runtime, b"retire-b", 8, SessionExpiry::OnDisconnect, b'b');
-        let (c, mut c_client) =
-            subscriber(runtime, b"retire-c", 8, SessionExpiry::OnDisconnect, b'b');
+        let (b, mut b_client) = subscriber(runtime, b"retire-b", 8, expiry, b'b');
+        let (c, mut c_client) = subscriber(runtime, b"retire-c", 8, expiry, b'b');
         let mut publisher = Publisher::new(runtime, b"retire-publisher");
         runtime.peers[&a].io.hold_output(true);
         publisher.publish(runtime, b'a', b"012345678a");
@@ -312,14 +311,11 @@ pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
             (&mut c_client, &mut b_client)
         };
         ended.write_all(&[0xe0, 0]).unwrap();
-        let (retired, end) = served(runtime, PATIENCE, |r| {
-            !r.sessions.holds(first) && r.stored_reads.line.len() == 1
+        let (gone, end) = served(runtime, PATIENCE, |r| {
+            r.owner.connection_of(first).is_none()
+                && r.sessions.holds(first) == (expiry == SessionExpiry::Never)
         });
-        assert!(
-            retired,
-            "the session that ended still waits to read: {}",
-            page_state(runtime, &end)
-        );
+        assert!(gone, "the first is there: {}", page_state(runtime, &end));
         runtime.peers[&a].io.hold_output(false);
         let mut frames = Vec::new();
         let (delivered, end) = served(runtime, PATIENCE, |_| {
@@ -336,12 +332,22 @@ pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
 
 #[test]
 fn threaded_a_retired_session_leaves_the_line_of_the_reads() {
-    a_retired_session_leaves_the_line_of_the_reads(Writers::Threaded);
+    one_that_goes_leaves_the_line_of_the_reads(Writers::Threaded, SessionExpiry::OnDisconnect);
 }
 
 #[test]
 fn direct_a_retired_session_leaves_the_line_of_the_reads() {
-    a_retired_session_leaves_the_line_of_the_reads(Writers::Direct);
+    one_that_goes_leaves_the_line_of_the_reads(Writers::Direct, SessionExpiry::OnDisconnect);
+}
+
+#[test]
+fn threaded_a_client_that_leaves_gives_its_place_in_the_line_of_the_reads() {
+    one_that_goes_leaves_the_line_of_the_reads(Writers::Threaded, SessionExpiry::Never);
+}
+
+#[test]
+fn direct_a_client_that_leaves_gives_its_place_in_the_line_of_the_reads() {
+    one_that_goes_leaves_the_line_of_the_reads(Writers::Direct, SessionExpiry::Never);
 }
 
 /// A's delivery, which its connection has not written, leaves no room, and B

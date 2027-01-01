@@ -156,11 +156,14 @@ impl ReadLine {
         })
     }
 
+    /// The session that waits first.
+    pub(crate) fn first(&self) -> Option<SessionId> {
+        self.waiting.first().map(|(_, first)| first)
+    }
+
     /// Whether `session` is the one that waits first.
     pub(crate) fn is_first(&self, session: SessionId) -> bool {
-        self.waiting
-            .first()
-            .is_some_and(|(_, first)| first == session)
+        self.first() == Some(session)
     }
 
     /// The session to offer its work to. One that found no room is offered it

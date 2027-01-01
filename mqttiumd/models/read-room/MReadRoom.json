@@ -1455,6 +1455,22 @@
       ]
     },
     {
+      "config": "MReadRoom-mut-one-that-left-stays-in-the-line.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OnlyWhoCanSendWaits",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/page_admission.rs",
+          "test": "threaded_a_client_that_leaves_gives_its_place_in_the_line_of_the_reads"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/page_admission.rs",
+          "test": "direct_a_client_that_leaves_gives_its_place_in_the_line_of_the_reads"
+        }
+      ]
+    },
+    {
       "config": "MReadRoom-mut-a-page-keeps-what-cannot-be-sent.cfg",
       "kind": "guard",
       "expect": "violation",

@@ -49,9 +49,10 @@ of its tests.
    after each time. What a client sends counts as what it takes, and so does a
    stop of the broker in reading it, at any moment of the two seconds.
 10. **What a connection has ends with it.** Its contents leave the memory, that
-    of a claim under way once the answer comes. Its read loses its rank at once
-    and its room when its page comes, and that page says nothing of the read of
-    the next connection.
+    of a claim under way once the answer comes. It leaves the line, where it
+    would hold up those behind it. Its read loses its rank at once and its room
+    when its page comes, and that page says nothing of the read of the next
+    connection.
 
 Rules 4 to 7 are there for clients that take what is written and never
 acknowledge it. `Acknowledge` has no fairness: the model includes the behaviours
@@ -390,7 +391,7 @@ its defect in the code.
 | `Receive`, `Report` | the last one | the answer to a packet of the client goes to the transport; the end of its write is reported | `the_report_of_an_answer_is_not_that_of_a_message` (`mut-a-reply-is-taken-for-a-message`) |
 | `Ask`, `Answer` | 6 | the claim or the start of a delivery leaves for the store, and its answer comes | `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-operation-keeps-what-cannot-be-sent`) |
 | `Refuse` | 7 | a claim finds no room for its answer (`no_reply_room`), and `Draft::page_refused` is not set | `a_claim_without_room_for_its_answer_is_not_a_read_refused`, `a_claim_refused_for_its_answer_is_made_again` (`mut-a-refused-claim-waits-as-a-read`) |
-| `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_connection_that_ends_gives_its_room` (`mut-end-of-connection-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-end-keeps-what-cannot-be-sent`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-keeps-its-place`) |
+| `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_connection_that_ends_gives_its_room` (`mut-end-of-connection-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-end-keeps-what-cannot-be-sent`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-keeps-its-place`); `threaded_a_client_that_leaves_gives_its_place_in_the_line_of_the_reads`, `direct_a_client_that_leaves_gives_its_place_in_the_line_of_the_reads` (`mut-one-that-left-stays-in-the-line`) |
 | `Drop` | 1, 10 | the answer to a read of a connection that has ended (`Owner::page_gone`) | `a_page_holds_its_room_after_its_connection` (`mut-room-returns-with-the-connection`, `mut-dropped-answer-keeps-the-room`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-ends-the-next-one`) |
 | `Done` | nothing waits, and everything is acknowledged | none | none |
 
@@ -426,6 +427,9 @@ In the code before, `RoomNote::close` ended the connection itself:
 - Expiry, removals and the frontier of a replay are in `message-expiry` and
   `scan-frontier`.
 - The window of a client is the same on each of its connections.
+- A connection that ends leaves the line at once here. The code takes its place
+  out when it comes first (`Runtime::offer_first_reader`): until then it holds
+  nobody up. A client that is back before that has its former place.
 - Times have no length here: each ends at any moment after it began. That the
   first in the line waits 2 s for silent clients, as many times as they fill the
   part, and 6 s at most for the others, follows from the rules, as no other read
