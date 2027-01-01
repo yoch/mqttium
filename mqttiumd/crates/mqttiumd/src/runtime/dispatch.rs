@@ -298,9 +298,9 @@ impl Runtime<'_> {
         mut ended: Vec<ConnectionGeneration>,
     ) -> Result<(), Failure> {
         let res = close.drain(..).try_for_each(|(generation, code)| {
-            if code == "outgoing_queue_full" && ended.contains(&generation) {
-                // It closes here, and not when its input is read to the end:
-                // what it sent may wait for the frame that its output refused.
+            let decided = if code == "outgoing_queue_full" && ended.contains(&generation) {
+                // Not when its input is read to the end: what it sent may wait
+                // for the frame that its output refused.
                 let why = (self.peers.get(&generation))
                     .and_then(|peer| peer.io.terminal_reason())
                     .unwrap_or(code);
@@ -311,7 +311,18 @@ impl Runtime<'_> {
                 self.close_decided(generation, code)
             } else {
                 self.close(generation, code)
-            }
+            };
+            // Nothing behind a frame that was refused leaves before its
+            // connection closes (`Sink::offer`); a take-over refuses none, and
+            // may look at the old connection first.
+            debug_assert!(
+                decided.is_err()
+                    || code == "session_taken_over"
+                    || (self.peers.get(&generation)).is_none_or(|p| p.closing().is_some()),
+                "connection {} was to close for {code}",
+                generation.get()
+            );
+            decided
         });
         if self.handed.close.is_empty() {
             self.handed.close = close;
