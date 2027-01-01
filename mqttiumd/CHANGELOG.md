@@ -39,6 +39,11 @@
   waited for its stored messages, the others could stay without theirs, until that
   client came back or the broker was started again. It happened with the default
   settings.
+- A client with TLS that left right after its CONNECT, before its CONNACK was
+  sent, stopped every other client until the time allowed for a CONNECT had
+  passed (3 seconds by default), and in rarer cases until the broker was
+  stopped. Such a connection now closes at once, like one without TLS, and
+  nothing waits for it.
 - A client with TLS that sends many small messages at once is no longer cut. With
   some sizes, above 33 KB in one burst, or when it ended the connection right behind
   them, the broker closed it without a reason, its last messages unread, and published

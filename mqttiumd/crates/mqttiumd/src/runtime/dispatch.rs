@@ -298,19 +298,13 @@ impl Runtime<'_> {
         mut ended: Vec<ConnectionGeneration>,
     ) -> Result<(), Failure> {
         let res = close.drain(..).try_for_each(|(generation, code)| {
-            // A terminated TLS sender can reject a queued PINGRESP before
-            // the reactor reaches the normal DISCONNECT already in its reader
-            // lane. The ordered input terminal decides that transport loss.
-            if code == "outgoing_queue_full"
-                && self.peers.get(&generation).is_some_and(|peer| {
-                    peer.io.is_tls()
-                        && peer.io.terminal_reason().is_some()
-                        && peer.closing().is_none()
-                })
-            {
-                Ok(())
-            } else if code == "outgoing_queue_full" && ended.contains(&generation) {
-                self.close_at_transport_end(generation, code)
+            if code == "outgoing_queue_full" && ended.contains(&generation) {
+                // It closes here, and not when its input is read to the end:
+                // what it sent may wait for the frame that its output refused.
+                let why = (self.peers.get(&generation))
+                    .and_then(|peer| peer.io.terminal_reason())
+                    .unwrap_or(code);
+                self.close_at_transport_end(generation, why)
             } else if code == "session_taken_over" {
                 self.takeover_close(generation)
             } else if broker_own_close(code) {
