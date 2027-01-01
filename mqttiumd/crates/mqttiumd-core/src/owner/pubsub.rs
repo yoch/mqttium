@@ -243,7 +243,7 @@ pub const QOS0_CONSUMED_WINDOW: usize = 16;
 pub(super) struct Lost {
     /// That of the first one.
     pub(super) origin: Qos0Origin,
-    /// Its receiver, if it is alone.
+    /// The session that loses them, if it is the same for all.
     pub(super) target: Option<SessionId>,
     pub(super) receivers: u32,
     pub(super) reason: Qos0DropReason,

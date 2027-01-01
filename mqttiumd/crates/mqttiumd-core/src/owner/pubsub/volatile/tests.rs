@@ -300,6 +300,27 @@ fn what_waits_at_the_connections_that_hold_the_most_leaves_first() {
     assert_eq!((queue.lost[0].receivers, queue.lost[0].target), (3, None));
 }
 
+/// What one session loses names it, however many messages it loses. What
+/// several lose names none, and goes on so.
+#[test]
+fn what_one_session_loses_names_it() {
+    let mut queue = Outputs::new(512);
+    let mut lose = |order, session| {
+        queue.lose(Lost {
+            origin: Qos0Origin::Live(message(order, 0, 0).origin),
+            target: Some(SessionId::new(session)),
+            receivers: 1,
+            reason: Qos0DropReason::OutputSaturated,
+        });
+        (queue.lost[0].receivers, queue.lost[0].target)
+    };
+    assert_eq!(lose(1, 7), (1, Some(SessionId::new(7))));
+    assert_eq!(lose(2, 7), (2, Some(SessionId::new(7))));
+    assert_eq!(lose(3, 8), (3, None));
+    assert_eq!(lose(4, 7), (4, None));
+    assert_eq!(queue.lost.len(), 1);
+}
+
 /// A client that was given more has nothing left while its lane is closed: it
 /// begins again at 256 KiB when the lane opens.
 #[test]

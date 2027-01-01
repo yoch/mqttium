@@ -397,10 +397,11 @@ bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
 its properties for each. When a QoS 0 message has no room, those that wait for
 the clients that hold the most are dropped for it, the oldest first: a client
 that does not read costs the others nothing. The journal's `qos0_dropped`
-record gives the number of deliveries lost at a time (`receivers`), with the
-reason `output_saturated`. If what is being written fills the share by itself,
-the message reaches the receivers it has room for and is lost for the others,
-with the reason `capacity_exceeded`. A stored one waits in the store. It is
+record gives the number of deliveries lost at a time (`receivers`), the session
+if one alone loses them (`target`), and the reason `output_saturated`. If what is
+being written fills the share by itself, the message reaches the receivers it has
+room for and is lost for the others, with the reason `capacity_exceeded`. A
+stored one waits in the store. It is
 read for a client that has less than 1 MiB to be written, as long as the
 messages loaded for all of them fill less than half of the share; past that
 half, for one that has less than 64 KiB.

@@ -196,8 +196,8 @@ fn crowded() -> Owner {
     owner
 }
 
-/// What a close loses, as `Qos0Dropped` tells it: the first delivery, its
-/// session if it is alone, and how many there are.
+/// What a close loses, as `Qos0Dropped` tells it: the first delivery, the
+/// session that loses them, and how many there are.
 type Told = (DeliveryId, Option<SessionId>, u32);
 
 /// The coordinator closes `connection`, and the continuation that this starts
@@ -268,10 +268,16 @@ fn a_close_examines_only_the_held_qos0_deliveries_of_its_connection() {
 fn a_close_loses_all_the_messages_held_for_its_connection() {
     let mut owner = crowded();
     let first = delivery_id(OTHERS - 1);
-    assert_eq!(told(&mut owner, CROWDED), Some((first, None, OTHERS)));
+    assert_eq!(
+        told(&mut owner, CROWDED),
+        Some((first, Some(SessionId::new(2)), OTHERS))
+    );
     assert_eq!(owner.pubsub.deliveries.len(), 2);
     let first = delivery_id(OTHERS + 2 * OTHERS / 3);
-    assert_eq!(told(&mut owner, OWN), Some((first, None, 2)));
+    assert_eq!(
+        told(&mut owner, OWN),
+        Some((first, Some(SessionId::new(3)), 2))
+    );
     assert_eq!(owner.pubsub.deliveries.len(), 0);
     assert_eq!(told(&mut owner, OWN + 1), None);
 }

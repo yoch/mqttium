@@ -1482,8 +1482,8 @@ impl Events {
         self.tallies.dropped.load(Ordering::Relaxed)
     }
 
-    /// `receivers` lose a message published at QoS 0, `target` if it is
-    /// told alone. Counted and not written, it counts once for each.
+    /// `receivers` deliveries of messages published at QoS 0 are lost, all of
+    /// them by `target` if it is told. Counted and not written, it counts once for each.
     pub(crate) fn qos0_dropped(
         &self,
         origin: Qos0Origin,

@@ -287,11 +287,13 @@ impl VolatileQueue {
     }
 
     /// `lost` joins what is not told yet for the same reason: never more than
-    /// one record for each waits.
+    /// one record for each waits. It names the session while it is one session's.
     pub(in crate::owner) fn lose(&mut self, lost: Lost) {
         let mut waiting = self.lost.iter_mut();
         if let Some(first) = waiting.find(|first| first.reason == lost.reason) {
-            first.target = None;
+            if first.target != lost.target {
+                first.target = None;
+            }
             first.receivers = first.receivers.saturating_add(lost.receivers);
         } else {
             self.lost.push_back(lost);

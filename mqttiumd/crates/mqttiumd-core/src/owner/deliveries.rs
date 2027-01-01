@@ -2534,11 +2534,11 @@ mod tests {
                 deliveries.push(under_way).unwrap();
             }
             if rows_first {
-                let _ = deliveries.retire_session(TARGET);
+                deliveries.retire_session(TARGET);
                 deliveries.drop_session_cache(TARGET);
             } else {
                 deliveries.drop_session_cache(TARGET);
-                let _ = deliveries.retire_session(TARGET);
+                deliveries.retire_session(TARGET);
             }
             if waits {
                 assert_eq!(deliveries.retired_flights(), 1);
