@@ -32,6 +32,8 @@
   for that memory: its end waited for itself. For a minute, or several, no message for
   such sessions was taken, and clients could not connect again. What waits for a client
   now gives its memory back as soon as the client leaves.
+- A client with a kept session that connects again while its old connection is still
+  open, having stopped reading on it: some messages could come before older ones.
 
 ## 0.1.0
 

@@ -331,6 +331,27 @@ fn no_claim_behind_a_stored_publication() {
     assert!(!is_claimed(&unread.1), "the stored ones are not read yet");
 }
 
+/// A connection that its client leaves claims nothing more. What was stored
+/// for the session meanwhile is for the next connection, and a later message
+/// that this one claimed would be sent again before it (MQTT-4.6.0-1).
+#[test]
+fn a_connection_that_its_client_leaves_claims_no_later_message() {
+    let mut owner = claimable(world());
+    let taken = publish(&mut owner, 1);
+    assert!(is_claimed(&taken.1), "the client reads");
+    let _ = admitted(&mut owner, taken.0, &taken.1);
+
+    owner.connection_leaves(CONNECTION);
+    owner.inline_claim_enabled = false;
+    let stored = publish(&mut owner, 2);
+    owner.inline_claim_enabled = true;
+    assert!(!is_claimed(&stored.1), "the first one is only stored");
+    let _ = admitted(&mut owner, stored.0, &stored.1);
+
+    let later = publish(&mut owner, 3);
+    assert!(!is_claimed(&later.1), "the later one waits behind it");
+}
+
 /// The store gives the deliveries of a session in the order of their
 /// commits, whatever their identities: a Will chose its own long before.
 #[test]

@@ -29,7 +29,8 @@ it:
 1. a claim is planned only when the owner holds every committed row of the
    session and nothing planned earlier can still commit one: no publication
    stored for the session, no Will, no SUBSCRIBE or replay page, no copy still
-   to send;
+   to send. A connection that its client leaves is not told of what is stored
+   since, which is for the next one: it claims nothing;
 2. nothing planned later commits before it: publications, Wills, SUBSCRIBEs
    and replay pages have one lane, first in, first out.
 
@@ -92,6 +93,7 @@ holds (`comparison-*`), but a delivery can wait for ever:
 | `mut-claim-under-pending-will` | A claim is planned while a Will is pending | `ResentInOriginalOrder` violated |
 | `mut-claim-behind-open-publication` | A claim is planned while a publication stored for the session is not answered | `ResentInOriginalOrder` violated |
 | `mut-claim-during-replay` | A claim is planned while a replay stream is active | `WireFollowsCommits` violated |
+| `mut-claim-on-a-connection-that-leaves` | A claim is planned on a connection that its client leaves, which is not told of the message stored before it | `WireFollowsCommits` violated |
 | `mut-page-rewrites-key` | A page gives its key to a row that is in memory without its bytes | `ResentInOriginalOrder` violated |
 | `mut-order-by-publication` | The rows go by publication alone: the copy of a retained value, whose publication is the greater, follows a message committed after its SUBSCRIBE | `WireFollowsCommits` violated |
 | `mut-frontier-of-the-last-replay` | With two replays the store shows the rows up to the cutoff of the last one: a message committed between the two goes before a copy of the first | `WireFollowsCommits` violated |
@@ -149,6 +151,7 @@ the rule of the product.
 | `ApplyPage` | `Owner::plan_work_page`: a page that does not fit the payload cache waits whole; a row in memory keeps its key | `a_page_in_commit_order_with_falling_ids_is_accepted`, `a_page_that_brings_bytes_back_keeps_the_key` |
 | `Send` | `Owner::plan_delivery_emit`, `Deliveries::next_send` | `rows_are_resent_in_commit_order` |
 | `Acknowledge` | The PUBACK of a sent row, its place of the window and its bytes released | `inline_preclaim_burst_respects_receive_maximum_and_emits_fifo` (`pubsub/tests.rs`) |
+| `Leave` | `Owner::connection_leaves`; the scan of what is stored from then on is owed to the next connection (`Owner::settled_connection`) | `a_connection_that_its_client_leaves_claims_no_later_message` |
 | `Disconnect` | `Deliveries::close_generation`; a claim without its answer stays | `product_pubsub_late_claim_result_does_not_overtake_earlier_replay_after_takeover` (`owner/tests.rs`) |
 | `Reconnect` | The new connection starts with a scan | `the_discovery_owed_to_a_connected_session_survives_its_disconnection` |
 | `Evict` | `Deliveries::evict_session`: the bytes of a stored row of a session without connection, while no command of the row is in flight | `a_page_that_brings_bytes_back_keeps_the_key` |

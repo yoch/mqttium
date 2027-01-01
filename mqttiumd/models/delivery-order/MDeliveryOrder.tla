@@ -18,7 +18,8 @@
 (*   lowest cutoff first, and the store shows nothing beyond that one;     *)
 (* - work pages that load the committed rows in the order of the store,    *)
 (*   a window of unacknowledged messages and a bound on the loaded bytes;  *)
-(* - the loss of the connection and of the process;                        *)
+(* - the loss of the connection, at once or some time after its client     *)
+(*   ceased to read, and of the process;                                   *)
 (* - rows that lose their bytes and keep their place: every row a restart  *)
 (*   recovers, and, while the session is absent, some of its rows, whose   *)
 (*   bytes give way to the page of another session.                        *)
@@ -59,6 +60,7 @@ Mutations == {
     "claim-under-pending-will",
     "claim-behind-open-publication",
     "claim-during-replay",
+    "claim-on-a-connection-that-leaves",
     "page-rewrites-key",
     "order-by-publication",
     "frontier-of-the-last-replay"
@@ -80,6 +82,7 @@ VARIABLES
     key,                \* Owner: [Ids -> order_rev by which the owner orders the row]
     replaying,          \* Owner: how many streams of the session are active
     connected,
+    leaves,             \* The client no longer reads: the connection is to end
     dirty,              \* The connection owes a scan
     read,               \* "none", "asked" or "answered"
     page,               \* Rows the answered read carries
@@ -91,12 +94,13 @@ VARIABLES
     cuts, crashes
 
 vars == <<nextId, kind, rev, last, streams, lane, answers, status, own, key,
-          replaying, connected, dirty, read, page, sent, window, done, first,
+          replaying, connected, leaves, dirty, read, page, sent, window, done, first,
           resentBad, cuts, crashes>>
 
 store == <<rev, last, streams, lane, answers>>
 wire == <<sent, window, done, first, resentBad>>
 scan == <<dirty, read, page>>
+link == <<connected, leaves>>
 faults == <<cuts, crashes>>
 
 Before(revA, a, revB, b) == revA < revB \/ (revA = revB /\ a < b)
@@ -128,6 +132,7 @@ Init ==
     /\ key = [p \in Ids |-> 0]
     /\ replaying = 0
     /\ connected = TRUE
+    /\ leaves = FALSE
     /\ dirty = FALSE
     /\ read = "none"
     /\ page = {}
@@ -147,9 +152,12 @@ HasRoom == Cardinality(window) < Window
 \* A message of the session may be claimed inline only when the owner holds
 \* every committed row of the session, and nothing planned before it can still
 \* commit a row for the session: no other publication, no Will, no SUBSCRIBE
-\* or page, no claim whose outcome is unknown, no copy still to send.
+\* or page, no claim whose outcome is unknown, no copy still to send. A
+\* connection that its client leaves is not told of the rows committed since
+\* (`Committed`), and claims none.
 MayClaim ==
     /\ connected /\ ~dirty /\ read = "none"
+    /\ ~leaves \/ Mutation = "claim-on-a-connection-that-leaves"
     /\ Cardinality(Bytes) < Cache
     /\ \A p \in Used : kind[p] = "claim" => status[p] # "unknown"
     /\ Mutation = "claim-behind-open-publication"
@@ -181,7 +189,7 @@ PlanClaim ==
     /\ lane' = Append(lane, nextId)
     /\ window' = IF HasRoom /\ InMemory \subseteq window
                  THEN window \cup {nextId} ELSE window
-    /\ UNCHANGED <<rev, last, streams, answers, replaying, connected, scan,
+    /\ UNCHANGED <<rev, last, streams, answers, replaying, link, scan,
                    sent, done, first, resentBad, faults>>
 
 \* A publication stored for the session: a work page brings its row.
@@ -189,7 +197,7 @@ PlanLive ==
     /\ Cardinality({p \in Used : kind[p] \in {"claim", "live"}}) < Live
     /\ New("live")
     /\ lane' = Append(lane, nextId)
-    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, connected,
+    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, link,
                    scan, wire, faults>>
 
 PlanWill ==
@@ -197,7 +205,7 @@ PlanWill ==
     /\ \A p \in Used : kind[p] # "will"
     /\ New("will")
     /\ lane' = IF Mutation = "will-overtakes-claim" THEN lane ELSE Append(lane, nextId)
-    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, connected,
+    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, link,
                    scan, wire, faults>>
 
 \* The owner makes one change of subscriptions at a time.
@@ -207,7 +215,7 @@ PlanSubscribe ==
     /\ \A p \in Open : kind[p] # "subscribe"
     /\ New("subscribe")
     /\ lane' = Append(lane, nextId)
-    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, connected,
+    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, link,
                    scan, wire, faults>>
 
 \* The page that copies the retained value and exhausts the stream of the lowest cutoff.
@@ -216,7 +224,7 @@ PlanPage ==
     /\ \A p \in Open : kind[p] # "copy"
     /\ New("copy")
     /\ lane' = Append(lane, nextId)
-    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, connected,
+    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, link,
                    scan, wire, faults>>
 
 -----------------------------------------------------------------------------
@@ -248,7 +256,7 @@ CommitGroup ==
             /\ answers' = answers \o
                    [i \in 1..n |-> [id |-> lane[i], lost |-> result # "answered"]]
             /\ lane' = SubSeq(lane, n + 1, Len(lane))
-    /\ UNCHANGED <<nextId, kind, status, own, key, replaying, connected, scan,
+    /\ UNCHANGED <<nextId, kind, status, own, key, replaying, link, scan,
                    wire, faults>>
 
 \* The defect: a Will has a lane of its own, which overtakes the ordinary one.
@@ -259,30 +267,31 @@ CommitWill ==
         /\ rev' = [rev EXCEPT ![p] = last + 1]
         /\ last' = last + 1
     /\ UNCHANGED <<nextId, kind, streams, lane, answers, status, own, key,
-                   replaying, connected, scan, wire, faults>>
+                   replaying, link, scan, wire, faults>>
 
 -----------------------------------------------------------------------------
 \* What the owner learns
 
-\* An operation is known to have committed.
+\* An operation is known to have committed. The scan of the rows it stored is
+\* owed by the connection, or by the next one if the client leaves this one.
 Committed(p, fromReceipt) ==
     /\ status' = [status EXCEPT ![p] = "settled"]
     /\ CASE kind[p] = "claim" ->
             /\ IF fromReceipt /\ Claims = "read-again"
                THEN /\ own' = [own EXCEPT ![p] = "bare"]
                     /\ key' = [key EXCEPT ![p] = 0]
-                    /\ dirty' = TRUE
+                    /\ dirty' = (dirty \/ ~leaves)
                ELSE /\ own' = [own EXCEPT ![p] = "loaded"]
                     /\ key' = IF Claims = "place" THEN key
                               ELSE [key EXCEPT ![p] = rev[p]]
                     /\ UNCHANGED dirty
             /\ UNCHANGED replaying
          [] kind[p] = "subscribe" ->
-            /\ replaying' = replaying + 1 /\ dirty' = TRUE /\ UNCHANGED <<own, key>>
+            /\ replaying' = replaying + 1 /\ dirty' = (dirty \/ ~leaves) /\ UNCHANGED <<own, key>>
          [] kind[p] = "copy" ->
-            /\ replaying' = replaying - 1 /\ dirty' = TRUE /\ UNCHANGED <<own, key>>
+            /\ replaying' = replaying - 1 /\ dirty' = (dirty \/ ~leaves) /\ UNCHANGED <<own, key>>
          [] OTHER ->
-            /\ dirty' = TRUE /\ UNCHANGED <<own, key, replaying>>
+            /\ dirty' = (dirty \/ ~leaves) /\ UNCHANGED <<own, key, replaying>>
 
 \* The next answer of the ordinary lane.
 Answer ==
@@ -293,7 +302,7 @@ Answer ==
           THEN /\ status' = [status EXCEPT ![p] = "unknown"]
                /\ UNCHANGED <<own, key, dirty, replaying>>
           ELSE Committed(p, FALSE)
-    /\ UNCHANGED <<nextId, kind, rev, last, streams, lane, connected, read,
+    /\ UNCHANGED <<nextId, kind, rev, last, streams, lane, link, read,
                    page, wire, faults>>
 
 \* The resolution of an unknown outcome, whatever happened meanwhile: the
@@ -311,7 +320,7 @@ Resolve ==
                 /\ done' = done \cup {p}
                 /\ window' = window \ {p}
                 /\ UNCHANGED <<key, dirty, replaying>>
-    /\ UNCHANGED <<nextId, kind, store, connected, read, page, sent, first,
+    /\ UNCHANGED <<nextId, kind, store, link, read, page, sent, first,
                    resentBad, faults>>
 
 \* The answer of a Will that has a lane of its own.
@@ -320,7 +329,7 @@ AnswerWill ==
     /\ \E p \in Open :
         /\ kind[p] = "will" /\ rev[p] > 0
         /\ Committed(p, FALSE)
-    /\ UNCHANGED <<nextId, kind, store, connected, read, page, wire, faults>>
+    /\ UNCHANGED <<nextId, kind, store, link, read, page, wire, faults>>
 
 -----------------------------------------------------------------------------
 \* Work pages: the committed rows, in the order of the store, up to the cutoff
@@ -329,7 +338,7 @@ AnswerWill ==
 BeginRead ==
     /\ connected /\ dirty /\ read = "none" /\ HasRoom
     /\ dirty' = FALSE /\ read' = "asked" /\ page' = {}
-    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, connected,
+    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, link,
                    wire, faults>>
 
 Frontier == IF Mutation = "frontier-of-the-last-replay" THEN MaxOf(streams) ELSE Min(streams)
@@ -342,7 +351,7 @@ ServeRead ==
     /\ page' = {p \in Wanted :
                   Cardinality({q \in Wanted : Before(rev[q], q, rev[p], p)}) < PageLimit}
     /\ dirty' = (dirty \/ Cardinality(Wanted) > PageLimit)
-    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, connected,
+    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, link,
                    wire, faults>>
 
 \* A row that has no key yet: new in memory, or, with the other rule, resolved
@@ -361,7 +370,7 @@ ApplyPage ==
                  IF p \in rows /\ (WithoutKey(p) \/ Mutation = "page-rewrites-key")
                  THEN rev[p] ELSE key[p]]
     /\ read' = "none" /\ page' = {}
-    /\ UNCHANGED <<nextId, kind, store, status, replaying, connected, dirty,
+    /\ UNCHANGED <<nextId, kind, store, status, replaying, link, dirty,
                    wire, faults>>
 
 -----------------------------------------------------------------------------
@@ -386,7 +395,7 @@ Send ==
         /\ first' = IF p \in Range(first) THEN first ELSE Append(first, p)
         /\ resentBad' = (resentBad \/ \E i, j \in DOMAIN first :
               i < j /\ first[j] = p /\ first[i] \notin (sent \cup done))
-    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, connected,
+    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, link,
                    scan, done, faults>>
 
 Acknowledge ==
@@ -395,13 +404,21 @@ Acknowledge ==
         /\ done' = done \cup {p}
         /\ window' = window \ {p}
         /\ own' = [own EXCEPT ![p] = "absent"]
-    /\ UNCHANGED <<nextId, kind, store, status, key, replaying, connected, scan,
+    /\ UNCHANGED <<nextId, kind, store, status, key, replaying, link, scan,
                    sent, first, resentBad, faults>>
+
+\* The client was seen to read no more, or opened another connection. This one
+\* ends later: what the broker wrote to it goes first.
+Leave ==
+    /\ AllowCut /\ connected /\ ~leaves /\ cuts = 0
+    /\ leaves' = TRUE
+    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, connected,
+                   scan, wire, faults>>
 
 Disconnect ==
     /\ AllowCut /\ connected /\ cuts = 0
-    /\ sent \ done # {}
-    /\ connected' = FALSE /\ cuts' = 1
+    /\ leaves \/ sent \ done # {}
+    /\ connected' = FALSE /\ leaves' = FALSE /\ cuts' = 1
     /\ read' = "none" /\ page' = {} /\ dirty' = TRUE
     /\ sent' = {} /\ window' = {}
     /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, done,
@@ -410,7 +427,7 @@ Disconnect ==
 Reconnect ==
     /\ ~connected
     /\ connected' = TRUE
-    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, scan,
+    /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, leaves, scan,
                    wire, faults>>
 
 \* The page of another session needs the room: a row of the absent session, whose
@@ -421,7 +438,7 @@ Evict ==
     /\ \E p \in InMemory :
         /\ own[p] = "loaded"
         /\ own' = [own EXCEPT ![p] = "bare"]
-    /\ UNCHANGED <<nextId, kind, store, status, key, replaying, connected, scan,
+    /\ UNCHANGED <<nextId, kind, store, status, key, replaying, link, scan,
                    wire, faults>>
 
 \* The process is lost and recovers: every stored row is known again, with
@@ -431,7 +448,7 @@ Crash ==
     /\ AllowCrash /\ crashes = 0
     /\ Stored # {}
     /\ crashes' = 1
-    /\ connected' = FALSE
+    /\ connected' = FALSE /\ leaves' = FALSE
     /\ lane' = <<>> /\ answers' = <<>>
     /\ status' = [p \in Ids |-> "settled"]
     /\ done' = done \cup {p \in Used : rev[p] = 0}
@@ -468,6 +485,7 @@ Next ==
     \/ ApplyPage
     \/ Send
     \/ Acknowledge
+    \/ Leave
     \/ Disconnect
     \/ Reconnect
     \/ Evict
@@ -482,6 +500,7 @@ TypeOK ==
     /\ \A p \in Ids : kind[p] \in Rows \cup {"none", "subscribe", "gone"}
     /\ \A p \in Ids : status[p] \in {"open", "unknown", "settled"}
     /\ \A p \in Ids : own[p] \in {"absent", "pending", "bare", "loaded"}
+    /\ leaves => connected
     /\ window \subseteq Used /\ sent \subseteq Used /\ done \subseteq Used
     /\ Cardinality(window) <= Window
     /\ Cardinality(Bytes) <= Cache

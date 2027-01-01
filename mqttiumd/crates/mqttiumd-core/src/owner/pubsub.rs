@@ -5125,7 +5125,9 @@ impl Owner {
     }
 
     /// `plan_inline_claim` for one of several targets: the message counts
-    /// `bytes`, and `taken` are taken already.
+    /// `bytes`, and `taken` are taken already. A connection that its client
+    /// leaves claims none (`Self::settled_connection`): it is not told of what
+    /// is stored meanwhile for the next one, and the claim would pass it.
     pub(super) fn plan_inline_claim_target(
         &self,
         selected: routing::Selected,
@@ -5139,7 +5141,8 @@ impl Owner {
         let conn_idx = self.pubsub.connection(generation)?;
         let settings = self.pubsub.connections.as_slice()[conn_idx];
         let session_deliveries = self.pubsub.deliveries.session(selected.session);
-        if self.pubsub.connections.has_more(&settings)
+        if settings.leaves
+            || self.pubsub.connections.has_more(&settings)
             || session_deliveries.is_some_and(|sd| {
                 sd.has_behind() || sd.all.len() >= most_claimed(settings.receive_maximum)
             })

@@ -70,6 +70,8 @@ pub(super) struct World {
     pub(super) interval: Option<u32>,
     /// How many times the store has told of messages whose time was over.
     pub(super) swept: usize,
+    /// Whether the client leaves its connection.
+    pub(super) left: bool,
 }
 
 impl World {
@@ -108,6 +110,7 @@ impl World {
             now: 0,
             interval: None,
             swept: 0,
+            left: false,
         }
     }
 
@@ -811,10 +814,19 @@ impl World {
         }
     }
 
+    /// The client reads no more. Its connection ends later (`Self::come_back`).
+    pub(super) fn leave(&mut self) {
+        self.log.push(("leave", self.sent.len()));
+        self.left = true;
+        self.owner.connection_leaves(self.connection);
+        self.work();
+    }
+
     /// The client comes back on another connection: what it did not answer is
     /// sent again.
     pub(super) fn come_back(&mut self) {
         self.log.push(("come back", self.sent.len()));
+        self.left = false;
         self.connection = ConnectionGeneration::new(self.connection.get() + 20);
         self.sent.clear();
         self.unanswered.clear();
@@ -1151,6 +1163,13 @@ fn whatever_happens(seeds: core::ops::RangeInclusive<u64>) -> [usize; 5] {
                         world.write();
                     }
                 }
+                84 if comes_back => {
+                    // Often one that has all that was sent to it.
+                    if random(2) == 0 && !world.left {
+                        world.settle();
+                    }
+                    world.leave();
+                }
                 84..86 => world.release(),
                 86..93 => world.acknowledge(),
                 93..96 => world.complete(),
@@ -1163,6 +1182,9 @@ fn whatever_happens(seeds: core::ops::RangeInclusive<u64>) -> [usize; 5] {
             assert!(world.claimed() <= most, "{} claimed", world.claimed());
         }
         world.interval = None;
+        if comes_back {
+            world.come_back();
+        }
         world.settle();
         world.sweep();
         world.settle();
