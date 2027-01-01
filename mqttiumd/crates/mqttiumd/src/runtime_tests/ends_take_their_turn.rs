@@ -609,7 +609,7 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
         pump(world.runtime);
         let publisher = &world.runtime.peers[&generation];
         let cold = publisher.cold.as_deref().expect("the line holds the end");
-        assert!(cold.waits_in_line(), "the line does not hold the end");
+        assert!(cold.may_rest_in_line(), "the line does not hold the end");
         assert!(!cold.holds_packets(), "a packet is kept in the connection");
         assert!(publisher.io.has_pending_incoming(), "one visit read it all");
         let mut listed = world.runtime.pending_peers.iter();
@@ -621,6 +621,55 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
             end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
         });
         assert!(world.runtime.deferred_inputs.holds_packets_of(generation));
+    });
+}
+
+/// The last packet of an end that waited has left the line, and then the visit
+/// that reads the DISCONNECT closes the connection, whose transport ends later.
+/// No packet leaves the line any more: only the list of the visits brings the
+/// connection to its end, and its client to its next session.
+#[test]
+fn a_close_that_nothing_in_the_line_holds_is_visited_until_it_is_over() {
+    with_held_store(|mut world| {
+        limit(world.runtime, Duration::from_secs(3600));
+        world.runtime.close(world.other.0, "test_close").unwrap();
+        world.given();
+        world.publishes(AT_LEAST_ONCE, b'a');
+        let generation = world.publisher.0;
+        until(world.runtime, |r| {
+            r.deferred_inputs.holds_packets_of(generation)
+        });
+        // As after a visit that a packet kept in the connection ended.
+        let publisher = world.runtime.peers.get_mut(&generation).unwrap();
+        publisher.live_given = true;
+        publisher.cold_mut().end_wait = Some(EndWait {
+            since: Some(Instant::now()),
+            span: Duration::from_secs(3600),
+            input: None,
+            in_line: true,
+            taken: 0,
+        });
+        world.gate.free();
+        leaves_the_line(world.runtime, generation);
+        let publisher = &world.runtime.peers[&generation];
+        let (reached, release) = publisher.io.wire_pause().hold_finish();
+        // Decoded before the next visit, which reads it.
+        world.publisher.1.write_all(&[DISCONNECT, 0]).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !world.runtime.peers[&generation].io.has_pending_incoming() {
+            assert!(Instant::now() < deadline, "set-up: nothing was decoded");
+            thread::sleep(Duration::from_millis(1));
+        }
+        until(world.runtime, |r| r.peers[&generation].closing().is_some());
+        let mut listed = world.runtime.pending_peers.iter();
+        assert!(
+            listed.any(|&listed| listed == generation),
+            "nothing asks for the visit that ends it"
+        );
+        reached.recv_timeout(PATIENCE).unwrap();
+        pump(world.runtime);
+        release.send(()).unwrap();
+        closed(world.runtime, world.directory, generation);
     });
 }
 

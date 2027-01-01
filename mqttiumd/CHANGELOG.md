@@ -39,6 +39,10 @@
   waited for its stored messages, the others could stay without theirs, until that
   client came back or the broker was started again. It happened with the default
   settings.
+- In rare cases a client that left could not come back for a minute: its CONNECT
+  had no answer, and a stop of the broker waited as long. It had sent messages
+  that waited for the store just before it left. Its old connection was not
+  looked at any more once they were stored.
 - A client with TLS that left right after its CONNECT, before its CONNACK was
   sent, stopped every other client until the time allowed for a CONNECT had
   passed (3 seconds by default), and in rarer cases until the broker was

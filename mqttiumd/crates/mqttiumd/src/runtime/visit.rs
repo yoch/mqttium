@@ -273,8 +273,8 @@ impl Runtime<'_> {
         self.peer_deadlines
             .arm(generation, peer, self.started, self.progress_at);
         let left = peer.needs_poll() || input_left || peer.io.has_pending();
-        let in_line = peer.cold.as_deref().is_some_and(PeerCold::waits_in_line);
-        if left && !(in_line && self.rests_in_line(generation)) {
+        let may_rest = (peer.cold.as_deref()).is_some_and(PeerCold::may_rest_in_line);
+        if left && !(may_rest && self.rests_in_line(generation)) {
             self.pending_peers.insert(generation);
         } else {
             self.visited_whole(generation);

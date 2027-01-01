@@ -692,9 +692,13 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return false;
         };
-        let Some(cold) = peer.cold.as_deref().filter(|cold| cold.waits_in_line()) else {
+        let Some(cold) = (peer.cold.as_deref()).filter(|cold| cold.may_rest_in_line()) else {
             return false;
         };
+        // Without one there, none leaves it: nothing would ask for the visit.
+        if !self.deferred_inputs.holds_packets_of(generation) {
+            return false;
+        }
         if cold.retires() {
             return true;
         }

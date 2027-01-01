@@ -136,7 +136,8 @@ pub(super) struct EndWait {
     pub(super) span: Duration,
     /// The end of the input, read and not yet taken.
     pub(super) input: Option<CloseFacts>,
-    /// Packets of the connection wait in `Runtime::deferred_inputs`.
+    /// Packets of the connection waited in `Runtime::deferred_inputs` when this
+    /// was last looked at: for the time only (`limit`), the line knows better.
     pub(super) in_line: bool,
     /// The bytes that the client had taken when its limit was last read
     /// (`Runtime::end_at_limit`).
@@ -319,12 +320,13 @@ impl PeerCold {
             || self.requests.is_some()
     }
 
-    /// Only the core's line holds the end of the connection, but for what its
-    /// transport has read since (`Runtime::rests_in_line`).
-    pub(super) fn waits_in_line(&self) -> bool {
+    /// Nothing in the connection holds its end, which waits: only the core's
+    /// line may, but for what its transport has read since. Whether the line
+    /// does is asked of the line (`Runtime::rests_in_line`).
+    pub(super) fn may_rest_in_line(&self) -> bool {
         self.end_wait
             .as_ref()
-            .is_some_and(|wait| wait.in_line && wait.since.is_some())
+            .is_some_and(|wait| wait.since.is_some())
             && (self.retires()
                 || self.deferred_publish.is_none()
                     && self.requests.is_none()
