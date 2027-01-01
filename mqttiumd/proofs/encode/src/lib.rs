@@ -1699,8 +1699,7 @@ mod harnesses {
         }
 
         // 3. `session_refusal_for`: admits only the 8 documented CONNACK codes.
-        let allowed_session_refusal =
-            matches!(raw_reason, 0x80 | 0x82 | 0x83 | 0x86..=0x89 | 0x97);
+        let allowed_session_refusal = matches!(raw_reason, 0x80 | 0x82 | 0x83 | 0x86..=0x89 | 0x97);
         let sess_res = session_refusal_for(version, raw_reason);
         if !allowed_session_refusal {
             let Err(err) = sess_res else {
