@@ -255,7 +255,7 @@ impl VolatileQueue {
             }
             let (origin, target) = self.drop_oldest(generation)?;
             self.lose(Lost {
-                origin,
+                origin: Qos0Origin::Live(origin),
                 target: Some(target),
                 receivers: 1,
                 reason: Qos0DropReason::OutputSaturated,

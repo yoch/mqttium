@@ -204,7 +204,7 @@ The queue is `owner/qos0_queue.rs`.
 | `Commit` | The store takes the commands in the order of its ordinary lane. | `a_message_at_qos0_comes_after_the_one_before_it` |
 | `Answer` | The coordinator applies the answer of a command (`Owner::plan_queue_answer`): what leaves the queue goes to the lanes (`Owner::plan_queue_leave`); for a row, the hold (`Owner::stored_qos0_known`), then the request to read. | `a_message_known_early_waits_for_the_one_before_it`, `a_refused_message_leaves_its_queue` |
 | `Mark` | The end of a connection begins (`Runtime::no_longer_reads`): the coordinator marks it (`Owner::connection_leaves`), and its shared state. | `a_message_sent_while_the_end_waits_is_kept` |
-| `Leave` | The connection of the reader ends in the owner (`Owner::plan_closed_qos0`). | `only_an_absent_reader_has_a_row` |
+| `Leave` | The connection of the reader ends in the owner (`Owner::plan_qos0_close`). | `only_an_absent_reader_has_a_row` |
 | `Return` | The settings of the new connection are installed (`Owner::hand_discovery_owed`): it asks whether a command that owes it a row is open (`Owner::stored_qos0_open`). | `a_reader_that_comes_back_gets_its_row_first`, `a_reader_that_comes_back_waits_for_every_open_message` |
 | `Take` | Disabled in the single-owner runtime. | none |
 | `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_copy_ends_with_the_connection_of_its_reader` |

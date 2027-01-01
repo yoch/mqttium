@@ -1724,98 +1724,19 @@ impl Deliveries {
         }
     }
 
-    pub(super) fn has_qos0_ready(&self) -> bool {
-        !self.qos0_ready.is_empty()
+    /// Whether messages are held for `generation`: consumed, and behind an
+    /// earlier one that has not left.
+    pub(super) fn holds_qos0(&self, generation: ConnectionGeneration) -> bool {
+        self.qos0_ready.contains_key(&generation)
     }
 
-    /// The deliveries held for `generation`, in the order of their
-    /// identities: the drops its close publishes. Reads those only, and
-    /// allocates nothing.
-    pub(super) fn qos0_ready_for_generation(
-        &self,
-        generation: ConnectionGeneration,
-        work: &dyn WorkObserver,
-    ) -> impl Iterator<Item = (DeliveryId, SessionId, OperationId)> + '_ {
-        let held = self.qos0_ready.get(&generation);
-        work.note(Work::ReadyRowExamined, held.map_or(0, BTreeMap::len));
-        held.into_iter()
-            .flat_map(BTreeMap::values)
-            .filter_map(|&index| {
-                let d = &self.rows[index];
-                match &d.phase {
-                    Phase::Qos0Ready(finished, _) => Some((d.id, d.target, finished.operation)),
-                    _ => None,
-                }
-            })
-    }
-
-    pub(super) fn qos0_ready_for_session(
-        &self,
-        session: SessionId,
-        skip_generation: Option<ConnectionGeneration>,
-    ) -> alloc::vec::Vec<(DeliveryId, SessionId, OperationId)> {
-        if self.qos0_ready.is_empty() {
-            return alloc::vec::Vec::new();
-        }
-        let Some(sd) = self.by_session.get(&session) else {
-            return alloc::vec::Vec::new();
-        };
-        let mut items: alloc::vec::Vec<_> = sd
-            .all
-            .iter()
-            .filter_map(|idx| {
-                let d = &self.rows[idx];
-                match &d.phase {
-                    Phase::Qos0Ready(finished, key) if skip_generation != Some(key.generation) => {
-                        Some((d.id, d.target, finished.operation))
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        items.sort_by_key(|(id, _, _)| *id);
-        items
-    }
-
-    /// The `Qos0Ready` rows that `retire_session(session)` and
-    /// `close_generation(generation)` would drain, counted before anything
-    /// changes. Reads the deliveries held for `generation` and those of `session`.
-    #[cfg(test)]
-    pub(super) fn qos0_ready_drops(
-        &self,
-        session: Option<SessionId>,
-        generation: Option<ConnectionGeneration>,
-        work: &dyn WorkObserver,
-    ) -> usize {
-        if self.qos0_ready.is_empty() {
-            return 0;
-        }
-        // Held for the generation, of another session than `session`.
-        let mut drops = 0;
-        if let Some(held) = generation.and_then(|g| self.qos0_ready.get(&g)) {
-            work.note(Work::ReadyRowExamined, held.len());
-            drops += held
-                .values()
-                .filter(|&&index| session != Some(self.rows[index].target))
-                .count();
-        }
-        // Held by `session`, for any generation.
-        if let Some(sd) = session.and_then(|s| self.by_session.get(&s)) {
-            work.note(Work::ReadyRowExamined, sd.all.len());
-            drops += sd
-                .all
-                .iter()
-                .filter(|&index| matches!(self.rows[index].phase, Phase::Qos0Ready(_, _)))
-                .count();
-        }
-        drops
-    }
-
+    /// Ends what the deliveries know of `generation`. Returns those held for it,
+    /// which leave, in the order of their identities.
     pub(super) fn close_generation(
         &mut self,
         generation: ConnectionGeneration,
         work: &dyn WorkObserver,
-    ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
+    ) -> alloc::vec::Vec<(DeliveryId, Qos, SessionId, Finished)> {
         if let Some(indices) = self.by_window.remove(&generation) {
             for idx in indices {
                 self.rewrite(idx, |delivery| {
@@ -1833,9 +1754,9 @@ impl Deliveries {
         if let Some(held) = self.qos0_ready.remove(&generation) {
             work.note(Work::ReadyRowExamined, held.len());
             for idx in held.into_values() {
-                let (delivery_id, target) = (self.rows[idx].id, self.rows[idx].target);
-                if let Phase::Qos0Ready(finished, _) = &self.rows[idx].phase {
-                    drained.push((delivery_id, target, (**finished).clone()));
+                let d = &self.rows[idx];
+                if let Phase::Qos0Ready(finished, _) = &d.phase {
+                    drained.push((d.id, d.qos, d.target, (**finished).clone()));
                 }
                 self.remove(idx);
             }
@@ -1843,11 +1764,9 @@ impl Deliveries {
         drained
     }
 
-    pub(super) fn retire_session(
-        &mut self,
-        session: SessionId,
-    ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
-        let mut drained = alloc::vec::Vec::new();
+    /// The session has ended, and its connection before it: nothing is held for
+    /// it any more (`Self::close_generation`).
+    pub(super) fn retire_session(&mut self, session: SessionId) {
         let mut indices: alloc::vec::Vec<usize> = self
             .by_session
             .get(&session)
@@ -1881,16 +1800,11 @@ impl Deliveries {
                     }
                 });
             } else {
-                let (delivery_id, target) = (self.rows[index].id, self.rows[index].target);
-                if let Phase::Qos0Ready(finished, _) = &self.rows[index].phase {
-                    drained.push((delivery_id, target, (**finished).clone()));
-                }
+                debug_assert!(!matches!(self.rows[index].phase, Phase::Qos0Ready(..)));
                 self.remove(index);
             }
         }
         self.forget_ended(session);
-        drained.sort_by_key(|(id, _, _)| *id);
-        drained
     }
 
     /// Drops the content of the rows of `session` that cannot be sent now, and

@@ -2808,6 +2808,18 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close() {
                 connection: CONNECTION,
             },
         );
+        // The close starts the continuation that tells what it lost.
+        let continuation = closed_out.iter().find_map(|(_, e)| match e {
+            Effect::Continue { continuation } => Some(*continuation),
+            _ => None,
+        });
+        let closed_out = apply(
+            &mut owner,
+            Input::Continue {
+                continuation: continuation.expect("one held delivery is lost"),
+                budget: WorkUnits::new(1 << 16),
+            },
+        );
         let drops: Vec<_> = closed_out
             .iter()
             .filter_map(|(_, e)| match e {

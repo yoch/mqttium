@@ -44,7 +44,7 @@ use alloc::vec::Vec;
 use super::lines::{LeavesFrom, LineTarget};
 use super::pubsub::{LiveMessage, Lost};
 use super::*;
-use crate::contract::pubsub::{LiveOrigin, Qos0DropReason, VolatilePublicationId};
+use crate::contract::pubsub::{LiveOrigin, Qos0DropReason, Qos0Origin, VolatilePublicationId};
 
 /// Whose messages a queue keeps in order.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -760,7 +760,7 @@ impl Owner {
 
     fn lose_behind(&mut self, origin: LiveOrigin, receivers: u32) {
         self.pubsub.volatile.lose(Lost {
-            origin,
+            origin: Qos0Origin::Live(origin),
             target: None,
             receivers,
             reason: Qos0DropReason::CapacityExceeded,

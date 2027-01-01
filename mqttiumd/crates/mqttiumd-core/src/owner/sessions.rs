@@ -1755,24 +1755,9 @@ impl Owner {
                     SessionChange::Opened { retired, .. } => retired,
                     SessionChange::Detached { .. } => None,
                 };
-                if let Some(retired_session) = retired_session
-                    && self.pubsub.deliveries.has_qos0_ready()
-                {
-                    for (delivery, target, op) in self
-                        .pubsub
-                        .deliveries
-                        .qos0_ready_for_session(retired_session, draft.closed)
-                    {
-                        draft.emit(|| Effect::Qos0Dropped {
-                            origin: crate::contract::pubsub::Qos0Origin::Consumed {
-                                delivery,
-                                operation: op,
-                            },
-                            target: Some(target),
-                            receivers: 1,
-                            reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
-                        })?;
-                    }
+                // Its connection ends with it (`Self::retire_session`).
+                if let Some(attached) = retired_session.and_then(|id| self.connection_of(id)) {
+                    self.plan_qos0_close(attached, draft)?;
                 }
                 let followup = self.followup_for_closed_open(flight, change, draft)?;
                 if let SessionChange::Opened {
@@ -2438,7 +2423,7 @@ impl Owner {
     pub(super) fn retire_session(&mut self, session: SessionId) -> Result<(), CoreFault> {
         if let Some(&index) = self.session_by_id.get(&session) {
             if let Some(generation) = self.sessions.as_slice()[index].connection {
-                for (_, _, done) in self.pubsub.close(generation, &*self.work) {
+                for done in self.pubsub.close(generation, &*self.work) {
                     self.remember_finished(done)?;
                 }
                 self.lines.end(generation);
@@ -2447,9 +2432,7 @@ impl Owner {
         }
         self.remove_routes_of(session);
         self.end_exchanges(self.slots.retire(session))?;
-        for (_, _, done) in self.pubsub.retire_session(session) {
-            self.remember_finished(done)?;
-        }
+        self.pubsub.retire_session(session);
         Ok(())
     }
 }

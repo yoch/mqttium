@@ -237,11 +237,12 @@ const QOS0_PRESSED: usize = QOS0_PARKED - QOS0_WINDOW / 2;
 /// find a place in the output queue.
 pub const QOS0_CONSUMED_WINDOW: usize = 16;
 
-/// Messages lost for want of room, not told yet (`Qos0Dropped`).
+/// Messages lost for want of room, or held for a connection that closed
+/// (`PubSub::close`), not told yet (`Qos0Dropped`).
 #[derive(Debug)]
 pub(super) struct Lost {
     /// That of the first one.
-    pub(super) origin: LiveOrigin,
+    pub(super) origin: Qos0Origin,
     /// Its receiver, if it is alone.
     pub(super) target: Option<SessionId>,
     pub(super) receivers: u32,
@@ -848,27 +849,49 @@ impl State {
         self.deliveries.retired_flights() + self.retained.retired()
     }
 
-    pub(super) fn retire_session(
-        &mut self,
-        session: SessionId,
-    ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
+    pub(super) fn retire_session(&mut self, session: SessionId) {
         self.retained.retire_session(session);
-        self.deliveries.retire_session(session)
+        self.deliveries.retire_session(session);
     }
 
+    /// Ends the connection of `generation`. The messages held for it are lost.
+    /// Returns the operations that had consumed them.
     pub(super) fn close(
         &mut self,
         generation: ConnectionGeneration,
         work: &dyn crate::work::WorkObserver,
-    ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
+    ) -> alloc::vec::Vec<Finished> {
         self.connections.remove_generation(generation);
         self.volatile.end(generation);
-        self.deliveries.close_generation(generation, work)
+        let held = self.deliveries.close_generation(generation, work);
+        let ended = held.into_iter().map(|(delivery, qos, target, finished)| {
+            // Of one at QoS 1 or 2 nothing is told, as when it does not go.
+            if qos == Qos::AtMostOnce {
+                self.volatile.lose(Lost {
+                    origin: Qos0Origin::Consumed {
+                        delivery,
+                        operation: finished.operation,
+                    },
+                    target: Some(target),
+                    receivers: 1,
+                    reason: Qos0DropReason::ConnectionClosed,
+                });
+            }
+            finished
+        });
+        ended.collect()
     }
 
     /// Whether the lane of `generation`, once open, starts the continuation.
-    pub(super) fn close_wakes(&self, generation: ConnectionGeneration) -> bool {
+    fn lane_wakes(&self, generation: ConnectionGeneration) -> bool {
         self.continuation.is_none() && self.volatile.wakes(generation, true)
+    }
+
+    /// Whether the close of `generation` does (`Self::close`): its lane opens,
+    /// to drop what waited, and what is held for it is lost.
+    fn close_wakes(&self, generation: ConnectionGeneration) -> bool {
+        self.lane_wakes(generation)
+            || self.continuation.is_none() && self.deliveries.holds_qos0(generation)
     }
 
     /// Whether it does once its output answers.
@@ -1264,37 +1287,23 @@ impl Owner {
         generation: ConnectionGeneration,
         draft: &mut Draft,
     ) -> Result<Option<ContinuationId>, Stop> {
-        if self.pubsub.close_wakes(generation) {
+        if self.pubsub.lane_wakes(generation) {
             return self.qos0_continuation(draft).map(Some);
         }
         Ok(None)
     }
 
-    /// What the close of `closed` ends: each consumed QoS 0 row held for it
-    /// is dropped, and its lane opens, to drop what waited.
-    pub(super) fn plan_closed_qos0(
+    /// The continuation that the close of `generation` starts. It alone tells
+    /// what the close loses, one effect in each step: a step has room for a few
+    /// effects, and a connection may lose more messages than that.
+    pub(super) fn plan_qos0_close(
         &self,
-        closed: ConnectionGeneration,
+        generation: ConnectionGeneration,
         draft: &mut Draft,
     ) -> Result<(), Stop> {
-        if self.pubsub.deliveries.has_qos0_ready() {
-            for (delivery, target, operation) in self
-                .pubsub
-                .deliveries
-                .qos0_ready_for_generation(closed, &*self.work)
-            {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: Qos0Origin::Consumed {
-                        delivery,
-                        operation,
-                    },
-                    target: Some(target),
-                    receivers: 1,
-                    reason: Qos0DropReason::ConnectionClosed,
-                })?;
-            }
+        if self.pubsub.close_wakes(generation) {
+            draft.closed_continuation = Some(self.qos0_continuation(draft)?);
         }
-        draft.closed_continuation = self.plan_qos0_release(closed, draft)?;
         Ok(())
     }
 
@@ -2024,7 +2033,7 @@ impl Owner {
                 None
             };
             draft.emit(|| Effect::Qos0Dropped {
-                origin: Qos0Origin::Live(lost.origin),
+                origin: lost.origin,
                 target: lost.target,
                 receivers: lost.receivers,
                 reason: lost.reason,
@@ -4967,7 +4976,7 @@ impl Owner {
                     let served = volatile.room(count, payload, part, limit);
                     if served < count {
                         volatile.lose(Lost {
-                            origin,
+                            origin: Qos0Origin::Live(origin),
                             target: None,
                             receivers: number(count - served),
                             reason: Qos0DropReason::CapacityExceeded,

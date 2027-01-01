@@ -1130,7 +1130,7 @@ enum Change {
 
 /// The effects of a plan: at most `MAX_TRANSITION_EFFECTS`, in the order of
 /// their publication, and after them the continuation that a close
-/// (`Owner::plan_closed_qos0`) or the answer to an admission
+/// (`Owner::plan_qos0_close`) or the answer to an admission
 /// (`Owner::plan_queue_answer`) may start.
 #[derive(Debug)]
 struct Effects {
@@ -1180,7 +1180,7 @@ struct Draft {
     effects: alloc::boxed::Box<Effects>,
     progress: Progress,
     closed: Option<ConnectionGeneration>,
-    /// The continuation the close of `closed` starts (`plan_closed_qos0`).
+    /// The continuation a close starts (`plan_qos0_close`).
     closed_continuation: Option<ContinuationId>,
     receipt_issued: Option<receipts::Entry>,
     receipt_consumed: Option<OperationId>,
@@ -2756,7 +2756,7 @@ impl Owner {
             }
         };
         if let Some(closed) = draft.closed
-            && let Err(stop) = self.plan_closed_qos0(closed, draft)
+            && let Err(stop) = self.plan_qos0_close(closed, draft)
         {
             return (stopped(stop), 0);
         }
@@ -5199,16 +5199,16 @@ impl Owner {
                 self.end_answers(session, connection)?;
                 self.keep_discovery_of(session, connection);
             }
-            for (_, _, done) in self.pubsub.close(connection, &*self.work) {
+            for done in self.pubsub.close(connection, &*self.work) {
                 self.remember_finished(done)?;
             }
             self.lines.end(connection);
-            self.pubsub.start_continuation(draft.closed_continuation);
             if let Some(session) = self.session_of(connection) {
                 self.set_session_connection(session, None)?;
             }
             self.remember_closed(connection)?;
         }
+        self.pubsub.start_continuation(draft.closed_continuation);
         self.counters = draft.counters;
         self.revision = revision;
         Ok(draft.progress)

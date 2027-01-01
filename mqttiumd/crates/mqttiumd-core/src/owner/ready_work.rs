@@ -196,40 +196,53 @@ fn crowded() -> Owner {
     owner
 }
 
-/// The `Qos0Dropped` effects of `effects`: the delivery and target.
-fn drops(effects: &[(EffectId, Effect)]) -> Vec<(DeliveryId, Option<SessionId>)> {
-    effects
-        .iter()
-        .filter_map(|(_, effect)| match effect {
-            Effect::Qos0Dropped {
-                origin: crate::contract::pubsub::Qos0Origin::Consumed { delivery, .. },
-                target,
-                reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
-                ..
-            } => Some((*delivery, *target)),
-            _ => None,
-        })
-        .collect()
-}
+/// What a close loses, as `Qos0Dropped` tells it: the first delivery, its
+/// session if it is alone, and how many there are.
+type Told = (DeliveryId, Option<SessionId>, u32);
 
-/// What the coordinator's close of `connection` dropped, and the held
-/// deliveries it examined.
-fn close(owner: &mut Owner, counts: &Counts, connection: u64) -> (usize, usize) {
-    let _ = counts.take(Work::ReadyRowExamined);
-    let effects = applied(
+/// The coordinator closes `connection`, and the continuation that this starts
+/// tells what is lost: one record at most.
+fn told(owner: &mut Owner, connection: u64) -> Option<Told> {
+    let connection = ConnectionGeneration::new(connection);
+    let closed = applied(owner, Input::ConnectionClosed { connection });
+    let continuation = match closed.as_slice() {
+        [] => return None,
+        [(_, Effect::Continue { continuation })] => *continuation,
+        other => panic!("{other:?}"),
+    };
+    let told = applied(
         owner,
-        Input::ConnectionClosed {
-            connection: ConnectionGeneration::new(connection),
+        Input::Continue {
+            continuation,
+            budget: WorkUnits::new(1 << 16),
         },
     );
-    (drops(&effects).len(), counts.take(Work::ReadyRowExamined))
+    let [(_, dropped)] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    let Effect::Qos0Dropped {
+        origin: crate::contract::pubsub::Qos0Origin::Consumed { delivery, .. },
+        target,
+        receivers,
+        reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
+    } = dropped
+    else {
+        panic!("{dropped:?}");
+    };
+    Some((*delivery, *target, *receivers))
+}
+
+/// How many messages the close of `connection` loses, and the held deliveries
+/// it examined.
+fn close(owner: &mut Owner, counts: &Counts, connection: u64) -> (u32, usize) {
+    let _ = counts.take(Work::ReadyRowExamined);
+    let lost = told(owner, connection).map_or(0, |(_, _, count)| count);
+    (lost, counts.take(Work::ReadyRowExamined))
 }
 
 /// 10 000 QoS 0 deliveries held for another connection are not examined
 /// when a connection that holds none closes, nor when one that holds two
-/// closes: that close examines its two when it plans their drops and
-/// again when it removes them, and drops them in the order of their
-/// identities.
+/// closes: that close examines its two when it removes them.
 #[test]
 fn a_close_examines_only_the_held_qos0_deliveries_of_its_connection() {
     let mut owner = crowded();
@@ -243,36 +256,30 @@ fn a_close_examines_only_the_held_qos0_deliveries_of_its_connection() {
     assert_eq!(owner.pubsub.deliveries.len(), OTHERS as usize);
     assert_eq!(
         (stranger, own),
-        ((0, 0), (2, 4)),
+        ((0, 0), (2, 2)),
         "a close examines the held deliveries of its own connection only"
     );
 }
 
-/// The drops of a close come in the order of the identities of the held
-/// deliveries, whatever their order in the slab.
+/// However many messages are held for a connection, its close is one step like
+/// any other. It loses them all, and one record says so: the oldest of them,
+/// and how many.
 #[test]
-fn a_close_drops_its_held_qos0_deliveries_in_the_order_of_their_identities() {
+fn a_close_loses_all_the_messages_held_for_its_connection() {
     let mut owner = crowded();
-    let effects = applied(
-        &mut owner,
-        Input::ConnectionClosed {
-            connection: ConnectionGeneration::new(OWN),
-        },
-    );
-    let target = Some(SessionId::new(3));
-    assert_eq!(
-        drops(&effects),
-        alloc::vec![
-            (delivery_id(OTHERS + 2 * OTHERS / 3), target),
-            (delivery_id(OTHERS + OTHERS / 3), target),
-        ]
-    );
+    let first = delivery_id(OTHERS - 1);
+    assert_eq!(told(&mut owner, CROWDED), Some((first, None, OTHERS)));
+    assert_eq!(owner.pubsub.deliveries.len(), 2);
+    let first = delivery_id(OTHERS + 2 * OTHERS / 3);
+    assert_eq!(told(&mut owner, OWN), Some((first, None, 2)));
+    assert_eq!(owner.pubsub.deliveries.len(), 0);
+    assert_eq!(told(&mut owner, OWN + 1), None);
 }
 
 /// On random tables of held and queued deliveries of four sessions over
-/// four connections, some held rows released again, the drops a close or
-/// retire counts and the deliveries a close drains are those a scan
-/// of the whole table finds, in the order of their identities.
+/// four connections, some held rows released again, those that a close drains
+/// are the ones a scan of the whole table finds, in the order of their
+/// identities.
 #[test]
 fn the_held_qos0_deliveries_found_are_those_of_a_whole_scan() {
     let mut seed = 0x9e37_79b9_u32;
@@ -320,53 +327,21 @@ fn the_held_qos0_deliveries_found_are_those_of_a_whole_scan() {
         for index in released {
             deliveries.mutate(index, |d| d.phase = Phase::Queued);
         }
-        let held_for = |deliveries: &super::deliveries::Deliveries,
-                        session: Option<SessionId>,
-                        generation: Option<ConnectionGeneration>| {
-            let mut found: Vec<(DeliveryId, SessionId)> = deliveries
-                .iter()
-                .map(|(_, d)| d)
-                .filter_map(|d| match &d.phase {
-                    Phase::Qos0Ready(_, key)
-                        if session == Some(d.target) || generation == Some(key.generation) =>
-                    {
-                        Some((d.id, d.target))
-                    }
-                    _ => None,
-                })
-                .collect();
-            found.sort();
-            found
-        };
-        for _ in 0..4 {
-            let session = Some(SessionId::new(u64::from(next() % 5 + 1)));
-            let generation = Some(ConnectionGeneration::new(40 + u64::from(next() % 5)));
-            for (session, generation) in [
-                (session, generation),
-                (session, None),
-                (None, generation),
-                (None, None),
-            ] {
-                assert_eq!(
-                    deliveries.qos0_ready_drops(session, generation, &unobserved),
-                    held_for(deliveries, session, generation).len()
-                );
-            }
-        }
         for generation in [41, 43, 40, 42, 44].map(ConnectionGeneration::new) {
-            let expected = held_for(deliveries, None, Some(generation));
-            let planned: Vec<(DeliveryId, SessionId)> = deliveries
-                .qos0_ready_for_generation(generation, &unobserved)
-                .map(|(delivery, target, _)| (delivery, target))
+            let mut expected: Vec<(DeliveryId, SessionId)> = deliveries
+                .iter()
+                .filter(|(_, d)| matches!(d.phase, Phase::Qos0Ready(_, key) if key.generation == generation))
+                .map(|(_, d)| (d.id, d.target))
                 .collect();
+            expected.sort();
+            assert_eq!(deliveries.holds_qos0(generation), !expected.is_empty());
             let drained: Vec<(DeliveryId, SessionId)> = deliveries
                 .close_generation(generation, &unobserved)
                 .into_iter()
-                .map(|(delivery, target, _)| (delivery, target))
+                .map(|(delivery, _, target, _)| (delivery, target))
                 .collect();
-            assert_eq!(planned, expected);
             assert_eq!(drained, expected);
+            assert!(!deliveries.holds_qos0(generation));
         }
-        assert!(!deliveries.has_qos0_ready());
     }
 }
