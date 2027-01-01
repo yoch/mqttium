@@ -80,9 +80,7 @@ impl Runtime<'_> {
             return Ok(());
         }
         let (target, done) = peer.io.arm_flush();
-        // On TLS the visit of the connection retires it, once the frame
-        // facts before the flush are applied (its terminal grace).
-        if done >= target && !peer.io.is_tls() {
+        if done >= target {
             return self.close(generation, facts.code);
         }
         peer.cold_mut().flush_to(target);

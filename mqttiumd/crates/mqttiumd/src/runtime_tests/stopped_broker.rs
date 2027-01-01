@@ -125,11 +125,11 @@ fn a_client_that_waits_for_a_credit_is_not_closed_by_a_stop() {
     }
 }
 
-/// The broker has 300 ms for what a closing TLS connection still has to say, and
-/// 2 s for the last frame of any: it stops just before their end.
+/// The broker has 2 s for the last frame of a connection: it stops just before
+/// their end.
 #[test]
 fn a_stop_takes_nothing_of_the_end_of_an_output() {
-    use crate::runtime::peer_deadlines::{TLS_TERMINAL_GRACE, deadline_of, fire_instant};
+    use crate::runtime::peer_deadlines::{deadline_of, fire_instant};
     with_runtime(128, |runtime, _| {
         let (generation, _client) = connected(runtime, b"last-frames", SessionExpiry::Never);
         let mut now = Instant::now();
@@ -139,27 +139,21 @@ fn a_stop_takes_nothing_of_the_end_of_an_output() {
                 look(*now);
             }
         };
-        for (kind, span, strict) in [
-            (PeerDeadline::TlsGrace, TLS_TERMINAL_GRACE, false),
-            (PeerDeadline::CloseFlush, CLOSE_FLUSH_FALLBACK, true),
-        ] {
-            // What the stop before gave is used up.
-            run(&mut now, 2 * GRACE);
-            let peer = runtime.peers.get_mut(&generation).unwrap();
-            peer.decide_close_for_test("normal_disconnect", now);
-            peer.cold_mut().tls_grace = true;
-            let due = |runtime: &Runtime<'_>| {
-                let peer = &runtime.peers[&generation];
-                let bounds = &runtime.limits.settings.bounds;
-                deadline_of(peer, kind, runtime.started, runtime.progress_at, bounds)
-            };
-            let end = fire_instant(now, span, strict);
-            assert_eq!(due(runtime), end, "{kind:?}");
-            run(&mut now, span - Duration::from_millis(10));
-            assert_eq!(due(runtime), end, "{kind:?}");
-            now += Duration::from_secs(6);
-            look(now);
-            assert_eq!(due(runtime), Some(now + GRACE), "{kind:?}");
-        }
+        run(&mut now, 2 * GRACE);
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        peer.decide_close_for_test("normal_disconnect", now);
+        let due = |runtime: &Runtime<'_>| {
+            let peer = &runtime.peers[&generation];
+            let bounds = &runtime.limits.settings.bounds;
+            let kind = PeerDeadline::CloseFlush;
+            deadline_of(peer, kind, runtime.started, runtime.progress_at, bounds)
+        };
+        let end = fire_instant(now, CLOSE_FLUSH_FALLBACK, true);
+        assert_eq!(due(runtime), end);
+        run(&mut now, CLOSE_FLUSH_FALLBACK - Duration::from_millis(10));
+        assert_eq!(due(runtime), end);
+        now += Duration::from_secs(6);
+        look(now);
+        assert_eq!(due(runtime), Some(now + GRACE));
     });
 }

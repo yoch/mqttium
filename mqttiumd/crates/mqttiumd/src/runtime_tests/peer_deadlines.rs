@@ -556,48 +556,14 @@ fn the_oracle_rejects_a_missing_keep_alive_masked_or_past() {
     });
 }
 
-/// The one-shot deadline is observed apart from the flag the index keeps: a
-/// TLS grace entered, recorded as fired but never held, is rejected.
+/// Two TLS connections close with their terminal write reported. The one whose
+/// earlier frame fact still waits is there until that fact is applied, however
+/// long this takes; the other one goes at once.
 #[test]
-fn the_oracle_rejects_a_one_shot_deadline_recorded_as_fired_unheld() {
-    with_runtime(128, |runtime, _| {
-        let (grace, _grace_socket) = established(runtime, b"grace-unheld", 0);
-        let now = crate::mono::now();
-        let peer = runtime.peers.get_mut(&grace).unwrap();
-        peer.decide_close_for_test("normal_disconnect", now);
-        let cold = peer.cold_mut();
-        cold.tls_grace = true;
-        cold.grace_entered = true;
-        runtime.pending_peers.insert(grace);
-        set_planted(Planted::OneShotForgotten);
-        runtime.settle_peer_deadlines(now);
-        set_planted(Planted::None);
-        let message = oracle_at(runtime, now);
-        assert!(
-            message.as_deref().is_some_and(|m| m.contains(&format!(
-                "connection {} owes a deadline (TlsGrace)",
-                grace.get()
-            ))),
-            "a one-shot deadline recorded as fired passed the oracle: {message:?}"
-        );
-        // Held, the connection passes.
-        runtime.peers.get_mut(&grace).unwrap().cold_mut().tls_grace = true;
-        runtime.pending_peers.insert(grace);
-        runtime.settle_peer_deadlines(now);
-        assert_eq!(oracle_at(runtime, now), None);
-        runtime.close(grace, "test_end").unwrap();
-    });
-}
-
-/// Of two TLS connections that close with their terminal write reported,
-/// only the one whose earlier frame fact still waits enters the terminal
-/// grace: it alone holds a grace deadline, 300 ms after its close began,
-/// and is closed then; the other is closed at once.
-#[test]
-fn only_a_tls_close_that_entered_its_grace_waits_300_ms() {
+fn a_tls_close_waits_for_the_frame_facts_before_it_only() {
     with_runtime(128, |runtime, directory| {
         let mut opened = Vec::new();
-        for (n, client) in [&b"tls-plain-close"[..], b"tls-grace-close"]
+        for (n, client) in [&b"tls-plain-close"[..], b"tls-fact-close"]
             .into_iter()
             .enumerate()
         {
@@ -616,7 +582,7 @@ fn only_a_tls_close_that_entered_its_grace_waits_300_ms() {
             until(runtime, |r| !r.peers[&generation].io.has_pending_written());
             opened.push((generation, tls));
         }
-        let [(plain, mut plain_tls), (grace, mut grace_tls)]: [_; 2] =
+        let [(plain, mut plain_tls), (late, mut late_tls)]: [_; 2] =
             opened.try_into().ok().unwrap();
         let disconnect =
             |runtime: &mut Runtime<'_>,
@@ -635,49 +601,34 @@ fn only_a_tls_close_that_entered_its_grace_waits_300_ms() {
                 since
             };
 
-        // No frame fact waits: closed on the pass, no grace.
+        // No frame fact waits: closed on the pass.
         let since = disconnect(runtime, plain, &mut plain_tls);
         runtime.connections_at(since).unwrap();
         assert!(ended(runtime, plain), "the plain TLS close waits");
-        assert!(
-            entries_of(runtime, plain)
-                .iter()
-                .all(|(kind, _)| *kind != PeerDeadline::TlsGrace),
-            "a close that entered no grace holds a grace deadline"
-        );
 
         // A PUBACK fact held by a pass budget of zero terminal facts.
         let pass_facts = runtime.limits.pass_facts;
         runtime.limits.pass_facts = 0;
-        runtime.packet(grace, 0x32, publish_body(1)).unwrap();
+        runtime.packet(late, 0x32, publish_body(1)).unwrap();
         until(runtime, |r| {
             r.terminal_inputs.iter().any(|input| {
                 matches!(input, Input::FrameResult { connection, .. }
-                    if connection.generation == grace)
+                    if connection.generation == late)
             })
         });
-        assert_eq!(read_frame(&mut grace_tls).0, 0x40, "PUBACK");
-        let since = disconnect(runtime, grace, &mut grace_tls);
-        runtime.connections_at(since).unwrap();
-        assert!(!ended(runtime, grace), "closed without its grace");
-        runtime.settle_peer_deadlines(since);
-        assert!(
-            entries_of(runtime, grace)
-                .contains(&(PeerDeadline::TlsGrace, since + Duration::from_millis(300))),
-            "the grace deadline is not held at 300 ms: {:?}",
-            entries_of(runtime, grace)
-        );
-        runtime
-            .connections_at(since + Duration::from_millis(300) - Duration::from_nanos(1))
-            .unwrap();
-        assert!(!ended(runtime, grace), "closed before its grace ended");
-        runtime
-            .connections_at(since + Duration::from_millis(300))
-            .unwrap();
+        assert_eq!(read_frame(&mut late_tls).0, 0x40, "PUBACK");
+        let since = disconnect(runtime, late, &mut late_tls);
+        for after in [0, 300, 10_000] {
+            let now = since + Duration::from_millis(after);
+            runtime.connections_at(now).unwrap();
+            assert!(
+                runtime.peers.contains_key(&late),
+                "gone {after} ms after, before the fact of its PUBACK"
+            );
+        }
         runtime.limits.pass_facts = pass_facts;
-        assert!(ended(runtime, grace), "open after its grace");
         until(runtime, |r| {
-            !r.peers.contains_key(&grace) && !r.peers.contains_key(&plain)
+            !r.peers.contains_key(&late) && !r.peers.contains_key(&plain)
         });
     });
 }
@@ -751,13 +702,12 @@ fn a_credit_wait_cleared_by_another_visit_keeps_the_idle_shrink() {
 }
 
 /// A TLS close whose terminal write is held while an earlier frame fact
-/// waits enters no grace: at 300 ms it is still flushing, with no grace
-/// deadline, and its close flush deadline holds. A close timestamp
+/// waits is still flushing, and its close flush deadline holds. A close timestamp
 /// replaced moves that deadline: the entry armed for the first slides to
 /// the replacement, which closes the connection one nanosecond after two
 /// seconds.
 #[test]
-fn a_tls_close_whose_terminal_write_is_held_flushes_without_grace() {
+fn a_tls_close_whose_terminal_write_is_held_flushes_until_its_limit() {
     with_runtime(128, |runtime, directory| {
         let fixtures = directory.join("tls-held");
         std::fs::create_dir_all(&fixtures).unwrap();
@@ -787,16 +737,11 @@ fn a_tls_close_whose_terminal_write_is_held_flushes_without_grace() {
             .unwrap();
         let (_, since) = runtime.peers[&generation].closing().expect("closing");
         let ns = Duration::from_nanos(1);
-        let grace = since + Duration::from_millis(300);
-        for now in [since, grace] {
+        for now in [since, since + Duration::from_millis(300)] {
             runtime.connections_at(now).unwrap();
             runtime.settle_peer_deadlines(now);
             let held = entries_of(runtime, generation);
             assert!(!ended(runtime, generation), "closed at {:?}", now - since);
-            assert!(
-                held.iter().all(|(kind, _)| *kind != PeerDeadline::TlsGrace),
-                "a close whose terminal write is held holds a grace deadline: {held:?}"
-            );
             assert!(
                 held.contains(&(PeerDeadline::CloseFlush, since + CLOSE_FLUSH_FALLBACK + ns)),
                 "the close flush deadline is not held: {held:?}"
@@ -808,8 +753,7 @@ fn a_tls_close_whose_terminal_write_is_held_flushes_without_grace() {
         assert!(
             !cold
                 .flush_target()
-                .is_some_and(|target| peer.io.flush_complete(target))
-                && !cold.tls_grace,
+                .is_some_and(|target| peer.io.flush_complete(target)),
             "the held terminal write flushed"
         );
 

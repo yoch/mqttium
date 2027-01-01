@@ -33,19 +33,9 @@ struct Found {
     deadline_due: bool,
     checks_deadline: bool,
     retiring: Option<&'static str>,
-    tls: bool,
     wire_progress: bool,
     written: bool,
     cold: bool,
-}
-
-/// How the transport of a connection ends, as its visit learns it. On TLS, the
-/// end of the output may come before a DISCONNECT that was read: it waits for
-/// the end of the input.
-struct TransportEnd {
-    tls: bool,
-    code: Option<&'static str>,
-    input_ended: bool,
 }
 
 /// What a visit reads of a connection. How it takes its packets does not change
@@ -305,7 +295,6 @@ impl Runtime<'_> {
                     c.closing().is_some() || c.capacity_wait.is_some() || c.takeover_look.is_some()
                 }),
             retiring: peer.retire_code(),
-            tls: peer.io.is_tls(),
             wire_progress: peer.io.has_pending_wire_progress(),
             written: peer.io.has_pending_written(),
             cold: cold.is_some(),
@@ -321,11 +310,6 @@ impl Runtime<'_> {
         found: &Found,
         pass: &mut Pass,
     ) -> Result<Option<bool>, Failure> {
-        let mut end = TransportEnd {
-            tls: found.tls,
-            code: None,
-            input_ended: false,
-        };
         let mut write_failed = None;
         if found.wire_progress {
             self.wire_progress(generation)?;
@@ -341,7 +325,7 @@ impl Runtime<'_> {
                 None => return Ok(None),
             }
         }
-        let input_left = self.read_input(generation, output_blocked, pass, &mut end)?;
+        let input_left = self.read_input(generation, output_blocked, pass)?;
         let (written, cold) = (self.peers.get(&generation)).map_or((false, false), |peer| {
             (peer.io.has_pending_written(), peer.cold.is_some())
         });
@@ -361,15 +345,10 @@ impl Runtime<'_> {
             }
         }
         if let Some(code) = write_failed {
-            if end.tls {
-                end.code.get_or_insert(code);
-            } else {
-                self.close_at_transport_end(generation, code)?;
-            }
+            self.close_at_transport_end(generation, code)?;
         }
         // The closing flush is done once the transport's watermark reaches its
-        // target: the retirement begins, on TLS once the frame facts before it
-        // are applied.
+        // target: the retirement begins.
         if flushing
             && let Some(code) = self.peers.get(&generation).and_then(|peer| {
                 let cold = peer.cold.as_deref()?;
@@ -377,60 +356,12 @@ impl Runtime<'_> {
                 cold.closing().filter(|_| done).map(|facts| facts.code)
             })
         {
-            if end.tls {
-                end.code.get_or_insert(code);
-            } else {
-                self.close(generation, code)?;
-            }
+            self.close(generation, code)?;
         }
         if holds {
             self.input_end_turn(generation)?;
         }
-        // A TLS write terminal can precede a decoded normal DISCONNECT. Defer
-        // this close until the ordered input terminal. Keep running connection
-        // deadlines while earlier input is held behind Open.
-        if let Some(code) = end.code
-            && (end.input_ended
-                || (self.peers.get(&generation)).is_some_and(|peer| peer.closing().is_some()))
-            && self.tls_ends(generation, code, pass.now)?
-        {
-            return Ok(None);
-        }
         Ok(Some(input_left))
-    }
-
-    /// The transport of a TLS connection has ended: it closes, unless a fact of
-    /// its input still comes, for which it waits a little (`true`).
-    #[cold]
-    fn tls_ends(
-        &mut self,
-        generation: ConnectionGeneration,
-        code: &'static str,
-        now: Instant,
-    ) -> Result<bool, Failure> {
-        self.take_up_before_transport_end(generation)?;
-        self.end_begins(generation);
-        // The two queue observations may race even though they come from one TLS
-        // task. Apply the frame facts while the exact generation still owns its
-        // exchange.
-        self.drain_inputs()?;
-        if self.terminal_inputs_of(generation)
-            && let Some(facts) = self.latch_close_facts(generation, code, None)?
-            && peer_deadlines::end_instant(facts.decided, peer_deadlines::TLS_TERMINAL_GRACE, false)
-                .is_some_and(|at| now < at)
-        {
-            let peer = self.peers.get_mut(&generation).expect("live peer");
-            let cold = peer.cold_mut();
-            cold.tls_grace = true;
-            #[cfg(test)]
-            {
-                cold.grace_entered = true;
-            }
-            self.pending_peers.insert(generation);
-            return Ok(true);
-        }
-        self.close(generation, code)?;
-        Ok(false)
     }
 
     /// The transport gives nothing more: `code` says why.
@@ -439,13 +370,7 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
         code: &'static str,
-        end: &mut TransportEnd,
     ) -> Result<(), Failure> {
-        if end.tls {
-            end.input_ended = true;
-            end.code = Some(code);
-            return Ok(());
-        }
         self.end_begins(generation);
         self.drain_inputs()?;
         self.close_at_transport_end(generation, code)
@@ -458,7 +383,6 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         output_blocked: bool,
         pass: &mut Pass,
-        end: &mut TransportEnd,
     ) -> Result<bool, Failure> {
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(false);
@@ -482,7 +406,7 @@ impl Runtime<'_> {
         input.batch.clear();
         let mut reading = Reading::GoesOn;
         while reading == Reading::GoesOn {
-            reading = self.read_next(generation, output_blocked, &mut input, pass, end)?;
+            reading = self.read_next(generation, output_blocked, &mut input, pass)?;
         }
         if let Some(transport) = input.transport.as_mut() {
             transport.finish(&mut input.batch);
@@ -498,7 +422,6 @@ impl Runtime<'_> {
         output_blocked: bool,
         input: &mut Input,
         pass: &mut Pass,
-        end: &mut TransportEnd,
     ) -> Result<Reading, Failure> {
         if input.is_whole() {
             return Ok(Reading::IsDone);
@@ -548,7 +471,7 @@ impl Runtime<'_> {
                 && input.take(peer, room, pass.most) == DrainStatus::Disconnected
             {
                 let code = peer.io.terminal_reason().unwrap_or("reader_closed");
-                self.input_over(generation, code, end)?;
+                self.input_over(generation, code)?;
                 return Ok(Reading::IsDone);
             }
             let Some(incoming) = input.batch.pop_front() else {
@@ -578,7 +501,7 @@ impl Runtime<'_> {
                     return Ok(Reading::Stops);
                 }
                 net::Incoming::Closed { code } => {
-                    self.input_over(generation, code, end)?;
+                    self.input_over(generation, code)?;
                     return Ok(Reading::Stops);
                 }
             }

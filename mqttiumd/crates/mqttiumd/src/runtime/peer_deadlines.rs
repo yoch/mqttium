@@ -2,7 +2,7 @@
 //! instant its check first holds.
 //!
 //! A connection owes at most one deadline of each kind (`PeerDeadline`):
-//! its close flush, its TLS terminal grace, its CONNECT deadline, the wire
+//! its close flush, its CONNECT deadline, the wire
 //! progress of a publication that waits for its window, a wait for a
 //! credit, its Keep Alive and the shrinking of its idle queues. Each is
 //! computed from the connection's own fields (`deadline_of`), the same
@@ -20,8 +20,7 @@
 //! the kind, moved to the instant it has now when that is later, and
 //! otherwise fired: the connection is visited with its checks
 //! (`Peer::deadline_due`). A fired kind is armed again only when the
-//! connection still owes it after the visit (`arm`), which the one-shot
-//! kind (TLS grace) records as fired.
+//! connection still owes it after the visit (`arm`).
 //!
 //! The strict checks (`now - base > span`) fire at `base + span + 1 ns`
 //! (`fire_instant`): on the nanosecond clock of `Instant` the two are the
@@ -36,9 +35,6 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
-/// How long a TLS connection whose input ended waits for the frame facts
-/// of its exchange before it is closed anyway.
-pub(super) const TLS_TERMINAL_GRACE: Duration = Duration::from_millis(300);
 /// How long a connection stays idle before its queues are shrunk.
 pub(super) const IDLE_SHRINK: Duration = Duration::from_millis(200);
 
@@ -100,9 +96,6 @@ pub(super) enum PeerDeadline {
     /// A closing connection whose terminal frame did not flush
     /// (`CLOSE_FLUSH_FALLBACK`, strict).
     CloseFlush,
-    /// A TLS connection in its terminal grace (`TLS_TERMINAL_GRACE` from
-    /// its closing instant, not strict).
-    TlsGrace,
     /// A connection not yet established (`CONNECT_DEADLINE` from its
     /// acceptance, then from the take of its CONNECT, strict).
     Connect,
@@ -120,9 +113,8 @@ pub(super) enum PeerDeadline {
 }
 
 impl PeerDeadline {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::CloseFlush,
-        Self::TlsGrace,
         Self::Connect,
         Self::CapacityWait,
         Self::Takeover,
@@ -166,9 +158,6 @@ pub(super) fn deadline_of(
         PeerDeadline::CloseFlush => {
             closing.and_then(|(_, since)| end_instant(since, CLOSE_FLUSH_FALLBACK, true))
         }
-        PeerDeadline::TlsGrace => closing
-            .filter(|_| cold.is_some_and(|c| c.tls_grace))
-            .and_then(|(_, since)| end_instant(since, TLS_TERMINAL_GRACE, false)),
         // Once the close is decided, its flush has the limit.
         _ if closing.is_some() => None,
         PeerDeadline::CapacityWait => {
@@ -205,7 +194,7 @@ fn may_owe(peer: &Peer) -> u8 {
     }
     if let Some(cold) = peer.cold.as_deref() {
         if cold.closing().is_some() {
-            kinds |= PeerDeadline::CloseFlush.bit() | PeerDeadline::TlsGrace.bit();
+            kinds |= PeerDeadline::CloseFlush.bit();
         }
         if cold.capacity_wait.is_some() || cold.end_wait.is_some() {
             kinds |= PeerDeadline::CapacityWait.bit();
@@ -474,7 +463,7 @@ impl PeerDeadlines {
                 continue;
             }
             #[cfg(test)]
-            if planted_unarmed(peer, kind) {
+            if planted_unarmed(kind) {
                 continue;
             }
             if let Some(at) = deadline_of(peer, kind, started, progress, &self.bounds) {
@@ -715,11 +704,6 @@ impl PeerDeadlines {
                     self.remove(generation, kind, peer, started);
                     peer.deadline_due = true;
                     keys.push(generation);
-                    if kind == PeerDeadline::TlsGrace
-                        && let Some(cold) = peer.cold.as_deref_mut()
-                    {
-                        cold.tls_grace = false;
-                    }
                 }
             }
         }
@@ -749,25 +733,17 @@ pub(super) enum Planted {
     /// The end of a look at the old connection before a takeover is never
     /// armed: nothing wakes the coordinator for it.
     NoTakeover,
-    /// A one-shot deadline (TLS grace) is recorded as fired when armed, and
-    /// never held.
-    OneShotForgotten,
 }
 
-/// Whether the defect planted leaves `kind` unarmed for `peer`, which it
-/// may record as fired (tests).
+/// Whether the defect planted leaves `kind` unarmed (tests).
 #[cfg(test)]
-fn planted_unarmed(peer: &mut Peer, kind: PeerDeadline) -> bool {
-    match (PLANTED.with(std::cell::Cell::get), kind) {
+fn planted_unarmed(kind: PeerDeadline) -> bool {
+    matches!(
+        (PLANTED.with(std::cell::Cell::get), kind),
         (Planted::NoConnect, PeerDeadline::Connect)
-        | (Planted::NoKeepAlive, PeerDeadline::KeepAlive)
-        | (Planted::NoTakeover, PeerDeadline::Takeover) => true,
-        (Planted::OneShotForgotten, PeerDeadline::TlsGrace) => {
-            peer.cold_mut().tls_grace = false;
-            true
-        }
-        _ => false,
-    }
+            | (Planted::NoKeepAlive, PeerDeadline::KeepAlive)
+            | (Planted::NoTakeover, PeerDeadline::Takeover)
+    )
 }
 
 #[cfg(test)]

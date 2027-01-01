@@ -102,9 +102,6 @@ pub(super) struct PeerCold {
     /// The values of the broker's that the CONNACK announces, until it
     /// carries them (`Runtime::connect_settings`).
     pub(super) connack_values: Option<ConnackValues>,
-    /// The connection entered its TLS terminal grace (`connections_at`)
-    /// and the grace has not fired yet.
-    pub(super) tls_grace: bool,
     /// The closure of an incumbent of its Client Identifier began for this
     /// connection's CONNECT (`Runtime::takeover_begun_for`), whatever held
     /// the attempt since (a policy reload included): it is no longer one
@@ -113,10 +110,6 @@ pub(super) struct PeerCold {
     /// A CONNECT takes this connection's session over once what its client sent
     /// is read, at this instant at the latest. Set once.
     pub(super) takeover_look: Option<Instant>,
-    /// The connection entered its TLS terminal grace, whatever the index
-    /// did since (tests: the oracle's own observation of the grace).
-    #[cfg(test)]
-    pub(super) grace_entered: bool,
 }
 
 /// How long an end for room (`net::ROOM_NEEDED`) waits at most while nothing

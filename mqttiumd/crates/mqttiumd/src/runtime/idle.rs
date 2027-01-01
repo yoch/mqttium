@@ -268,7 +268,7 @@ impl Runtime<'_> {
     /// The oracle of the connections' deadline index, at a point where the
     /// coordinator is about to wait after a pass at `now` (tests): an
     /// independent scan of every connection, with the checks of
-    /// `peer_deadline_check`, of the TLS grace and of the wire progress
+    /// `peer_deadline_check` and of the wire progress
     /// retry, finds each deadline a connection owes, by kind, those past
     /// included. The index must hold, for every connection and kind owed,
     /// an entry no later than the deadline (none missing, none masked by
@@ -276,9 +276,7 @@ impl Runtime<'_> {
     /// pass revalidated only for a deadline of its connection and kind that
     /// is due (a genuinely idle broker does not wait zero; an entry that
     /// fell due after the pass is a lower bound the next pass meets). It
-    /// holds no entry but those the connections have armed. The one-shot
-    /// kind is observed apart from the flag the index keeps: the grace from
-    /// its entry (`PeerCold::grace_entered`).
+    /// holds no entry but those the connections have armed.
     #[cfg(test)]
     pub(super) fn check_peer_deadlines(&self, now: Instant) {
         self.peer_deadlines.check_held(&self.peers);
@@ -377,12 +375,6 @@ impl Runtime<'_> {
                 PeerDeadline::CloseFlush,
                 end_instant(since, CLOSE_FLUSH_FALLBACK, true),
             );
-            if cold.is_some_and(|c| c.grace_entered) {
-                owe(
-                    PeerDeadline::TlsGrace,
-                    end_instant(since, peer_deadlines::TLS_TERMINAL_GRACE, false),
-                );
-            }
             return;
         }
         if !peer.served() {

@@ -78,9 +78,8 @@ impl Runtime<'_> {
         applied?;
         if status == net::DrainStatus::Disconnected {
             self.no_longer_reads(generation);
-            let reason = (self.peers.get(&generation))
-                .filter(|peer| peer.io.is_tls())
-                .and_then(|peer| peer.io.terminal_reason());
+            let peer = self.peers.get(&generation);
+            let reason = peer.and_then(|peer| peer.io.terminal_reason());
             close.get_or_insert(reason.unwrap_or("writer_closed"));
         }
         Ok((close, status))
