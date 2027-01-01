@@ -549,8 +549,18 @@ mod tests {
     /// and nothing waits.
     #[test]
     fn a_closed_reader_counts_every_line() {
-        let (reader, mut sink) = pipe_sink();
-        drop(reader);
+        /// Not a pipe: a process that another test starts may hold its other
+        /// end for an instant.
+        struct Closed;
+        impl io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Sink::to_writer("closed", Box::new(Closed)).unwrap();
         for index in 0..100 {
             sink.offer(SEVERITY_INFO, line(index));
         }
