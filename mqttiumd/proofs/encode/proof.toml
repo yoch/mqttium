@@ -117,8 +117,8 @@ fails = ["E6c: before-CONNACK V5 refusal is valid CONNACK with SP=0"]
 [[mutants]]
 name = "session-refusal-accepts-disconnect-code"
 harnesses = ["disconnect_and_refusals_exact"]
-find = "if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x88 | 0x89 | 0x97) {"
-replace = "if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x88 | 0x89 | 0x8b | 0x97) {"
+find = "if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x86..=0x89 | 0x97) {"
+replace = "if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x86..=0x89 | 0x8b | 0x97) {"
 fails = ["E6m: session_refusal_for rejects disallowed reason codes"]
 
 [[mutants]]
