@@ -71,3 +71,77 @@ impl Lapses {
         self.owed.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    /// Each question answers as a look at every message does, whatever came,
+    /// went and expired before it.
+    #[test]
+    fn the_answers_are_those_of_a_walk_of_all() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let (mut lapses, mut now) = (Lapses::default(), None);
+        let mut all: Vec<Option<(SessionId, Lapse)>> = alloc::vec![None; 64];
+        let (mut left, mut removed) = (0, 0);
+        for _ in 0..50_000 {
+            let index = below(64) as usize;
+            if let Some((session, lapse)) = all[index].take() {
+                lapses.goes(index, session, lapse);
+            } else {
+                let (session, at) = (SessionId::new(below(4)), below(40) + now.unwrap_or(0));
+                let at = if below(8) == 0 { 0 } else { at };
+                let lapse = match below(2) {
+                    0 => Lapse::Leaves { at },
+                    _ => Lapse::IsRemoved { at },
+                };
+                lapses.enters(index, session, lapse);
+                all[index] = Some((session, lapse));
+            }
+            if below(4) == 0 {
+                let time = now.unwrap_or(0) + below(10);
+                now = Some(time);
+                lapses.time_is(MessageTime { logical: time });
+                while let Some(index) = lapses.take_passed() {
+                    let (session, lapse) = all[index].expect("one that is held");
+                    match lapse {
+                        Lapse::IsRemoved { at } if at <= time => {
+                            lapses.enters(index, session, lapse);
+                        }
+                        Lapse::Leaves { at } if at <= time => {
+                            all[index] = None;
+                            left += 1;
+                        }
+                        _ => panic!("{lapse:?} at {time}"),
+                    }
+                }
+                let stays = |held: &Option<(SessionId, Lapse)>| !matches!(held, Some((_, Lapse::Leaves { at })) if *at <= time);
+                assert!(all.iter().all(stays));
+            }
+            for session in [None, Some(SessionId::new(below(4)))] {
+                let owed = |held: &Option<(SessionId, Lapse)>| match held {
+                    Some((of, Lapse::IsRemoved { at })) => {
+                        session.is_none_or(|session| session == *of) && Some(*at) <= now
+                    }
+                    _ => false,
+                };
+                let expected: Vec<_> = (0..64).filter(|&index| owed(&all[index])).collect();
+                let mut found: Vec<_> = lapses.owed(session).collect();
+                found.sort_unstable();
+                assert_eq!(found, expected);
+                removed += found.len();
+            }
+        }
+        assert!(
+            left > 1_000 && removed > 10_000,
+            "{left} left, {removed} owed"
+        );
+    }
+}
