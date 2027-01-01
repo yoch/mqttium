@@ -43,6 +43,8 @@ struct Group {
     /// The whole text of the subscription of its members.
     name: SharedBytes,
     filter: SharedBytes,
+    /// Where the list of that filter has this group.
+    place: usize,
     /// Their routes, by their place in the table.
     members: Vec<usize>,
     /// Where the next pass begins.
@@ -126,31 +128,41 @@ impl Groups {
         let index = self.groups.len();
         let filter = matched(name.as_slice());
         let filter = SharedBytes::copy_from(filter, filter.len()).expect("as long as it is");
-        self.filters.edit(&filter, |groups| groups.push(index));
+        let place = self.filters.edit(&filter, |groups| {
+            groups.push(index);
+            groups.len() - 1
+        });
         self.by_name.insert(name.clone(), index);
         self.groups.push(Group {
             name,
             filter,
+            place,
             members: Vec::with_capacity(1),
             turn: 0,
         });
         index
     }
 
-    /// Removes the group at `index`, where the last one takes its place.
+    /// Removes the group at `index`, where the last one takes its place. Its
+    /// filter may have thousands of groups: none of the others is looked at.
     fn remove(&mut self, index: usize) {
-        let group = self.groups.swap_remove(index);
-        self.by_name.remove(&group.name);
-        self.filters
-            .edit(&group.filter, |groups| groups.retain(|&of| of != index));
-        let last = self.groups.len();
+        let Group {
+            name,
+            filter,
+            place,
+            ..
+        } = self.groups.swap_remove(index);
+        self.by_name.remove(&name);
         if let Some(moved) = self.groups.get(index) {
             self.by_name.insert(moved.name.clone(), index);
-            self.filters.edit(&moved.filter, |groups| {
-                for of in groups.iter_mut().filter(|of| **of == last) {
-                    *of = index;
-                }
-            });
+            (self.filters).edit(&moved.filter, |groups| groups[moved.place] = index);
+        }
+        let follower = self.filters.edit(&filter, |groups| {
+            groups.swap_remove(place);
+            groups.get(place).copied()
+        });
+        if let Some(follower) = follower {
+            self.groups[follower].place = place;
         }
     }
 
@@ -376,8 +388,9 @@ impl Groups {
     pub(super) fn listed(&self) -> Vec<(Vec<u8>, Vec<usize>)> {
         let mut places = Vec::new();
         for (filter, groups) in self.filters.listed() {
-            for of in groups {
+            for (place, of) in groups.into_iter().enumerate() {
                 let group = &self.groups[of];
+                assert_eq!(group.place, place);
                 let kind: &[u8] = if routing::has_wildcard(group.filter.as_slice()) {
                     b"tree:/"
                 } else {
