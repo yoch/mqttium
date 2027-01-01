@@ -721,6 +721,17 @@ fn all_is_read(runtime: &Runtime<'_>, generation: ConnectionGeneration) {
     }
 }
 
+/// Free ports for a test that connects to them once nobody should listen, at a
+/// loopback address of its own (`host`). At the address of the other tests, one
+/// of them could listen on a port given back here, and take that connection
+/// for its client's. Only Linux has all of 127.0.0.0/8.
+fn own_free_addresses<const N: usize>(host: u8) -> [SocketAddr; N] {
+    let host = if cfg!(target_os = "linux") { host } else { 1 };
+    let free =
+        [(); N].map(|()| TcpListener::bind(SocketAddr::from(([127, 0, 0, host], 0))).unwrap());
+    free.each_ref().map(|socket| socket.local_addr().unwrap())
+}
+
 /// The client's end and the broker's end of a TCP connection.
 fn test_connection() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5910,10 +5921,7 @@ fn a_single_owner_start_that_cannot_install_its_loop_is_never_ready_and_frees_it
         cancel.clone(),
     )
     .unwrap();
-    let address = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let [address] = own_free_addresses(2);
     super::start::INSTALL_INLINE_FAILS.with(|fails| fails.set(true));
     let result = run_inner(
         &address,
@@ -5967,9 +5975,7 @@ fn a_run_whose_acceptor_cannot_start_is_never_ready() {
         cancel.clone(),
     )
     .unwrap();
-    let free = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-    let addresses = free.each_ref().map(|socket| socket.local_addr().unwrap());
-    drop(free);
+    let addresses: [_; 2] = own_free_addresses(3);
     let mut endpoints = super::start::Endpoint::single(addresses[0], None);
     endpoints[0].bind.addresses.push(addresses[1]);
     super::start::ACCEPTORS_LEFT.with(|left| left.set(1));
