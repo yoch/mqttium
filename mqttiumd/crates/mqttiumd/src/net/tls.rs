@@ -6,7 +6,7 @@ use super::intake::{Allowance, Behind};
 use super::*;
 use crate::security::HANDSHAKE_BYTES;
 use crate::settings::HANDSHAKE_TIMEOUT;
-use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
+use rustls::{CertificateError, Error, HandshakeKind, ProtocolVersion, ServerConnection};
 use std::io::BufRead as _;
 use std::ops::Range;
 
@@ -1102,7 +1102,10 @@ impl<F: Framing> Task<F> {
             .state
             .protocol_version()
             .is_none_or(|version| u16::from(version) < u16::from(self.min_version))
-            || self.state.handshake_kind() != Some(rustls::HandshakeKind::Full)
+            || !matches!(
+                self.state.handshake_kind(),
+                Some(HandshakeKind::Full | HandshakeKind::FullWithHelloRetryRequest)
+            )
         {
             return Err("tls_handshake_profile");
         }
@@ -1997,10 +2000,23 @@ pub(super) mod tests {
         Connection,
         rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     ) {
+        established_as(pool, pki, clock, client(pki))
+    }
+
+    /// As `established_with_clock`, with `client`.
+    fn established_as(
+        pool: &Reactors,
+        pki: &Pki,
+        clock: Arc<BrokerClock>,
+        client: rustls::ClientConnection,
+    ) -> (
+        Connection,
+        rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    ) {
         let (server, socket) = socket_pair();
         socket.set_read_timeout(Some(SET_UP)).unwrap();
         let connection = spawn_on_with_clock(pool, pki, server, clock);
-        let mut client = rustls::StreamOwned::new(client(pki), socket);
+        let mut client = rustls::StreamOwned::new(client, socket);
         while client.conn.is_handshaking() {
             client.conn.complete_io(&mut client.sock).unwrap();
         }
@@ -2012,6 +2028,13 @@ pub(super) mod tests {
 
     /// A client of the demo credentials, before its handshake.
     pub(in crate::net) fn client(pki: &Pki) -> rustls::ClientConnection {
+        client_with(pki, rustls::crypto::ring::default_provider())
+    }
+
+    fn client_with(
+        pki: &Pki,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> rustls::ClientConnection {
         let certs = |name: &str| {
             rustls_pemfile::certs(&mut std::io::Cursor::new(
                 std::fs::read(pki.0.join(name)).unwrap(),
@@ -2028,12 +2051,58 @@ pub(super) mod tests {
         ))
         .unwrap()
         .unwrap();
-        let config =
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_root_certificates(roots)
-                .with_client_auth_cert(certs("sensor.crt"), key)
-                .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certs("sensor.crt"), key)
+            .unwrap();
         rustls::ClientConnection::new(Arc::new(config), "127.0.0.1".try_into().unwrap()).unwrap()
+    }
+
+    /// A group of keys that a client prefers and that the broker has not.
+    #[derive(Debug)]
+    struct Unknown;
+
+    impl rustls::crypto::SupportedKxGroup for Unknown {
+        fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, Error> {
+            Ok(Box::new(Self))
+        }
+        fn name(&self) -> rustls::NamedGroup {
+            rustls::NamedGroup::secp521r1
+        }
+    }
+
+    impl rustls::crypto::ActiveKeyExchange for Unknown {
+        fn complete(self: Box<Self>, _: &[u8]) -> Result<rustls::crypto::SharedSecret, Error> {
+            Err(Error::General("nobody has this group".into()))
+        }
+        fn pub_key(&self) -> &[u8] {
+            &[4; 133]
+        }
+        fn group(&self) -> rustls::NamedGroup {
+            rustls::NamedGroup::secp521r1
+        }
+    }
+
+    /// A client whose first key is of a group that the broker has not is asked
+    /// for another one (RFC 8446, section 4.1.4), and is served as any other.
+    #[test]
+    fn a_client_asked_for_another_key_is_served() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups.insert(0, &Unknown);
+        let (connection, mut client) =
+            established_as(&pool, &pki, shared_clock(), client_with(&pki, provider));
+        assert_eq!(
+            client.conn.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+        connection.try_send_outgoing(pingresp()).unwrap();
+        let mut heard = [0; 2];
+        client.read_exact(&mut heard).unwrap();
+        assert_eq!(heard, [0xd0, 0]);
     }
 
     /// A PINGRESP, which a transport writes as it is.

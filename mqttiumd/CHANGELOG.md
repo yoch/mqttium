@@ -69,6 +69,9 @@
   receiving.** Each message at QoS 1 or 2 with a Message Expiry Interval that expired
   while the connection was behind took one place of the client's Receive Maximum for
   good; once all were gone, it received no QoS 1 or 2 message until it connected again.
+- A TLS 1.3 client whose first key exchange group the broker does not have, P-521 for
+  example, can connect with another one that both have. It was refused each time, once
+  its handshake was over.
 - A client that leaves with thousands of shared subscriptions to one filter no longer
   holds the others up: 129 ms for 9,900 of them, now 19 ms.
 
