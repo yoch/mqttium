@@ -1753,7 +1753,7 @@ pub fn session_refusal(reason: u8) -> Result<Vec<u8>, Error> {
 /// for any other lifecycle rejection, and the refusals of authentication.
 /// MQTT 3.1.1 maps every one of them outside `0x84..=0x87` to return code 3.
 pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Error> {
-    if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x88 | 0x89 | 0x97) {
+    if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x86..=0x89 | 0x97) {
         return Err(protocol("InvalidConnackRefusal"));
     }
     Ok(match version {
@@ -4625,10 +4625,11 @@ mod tests {
     /// A session open proved fenced is refused with Server unavailable:
     /// 0x88 in MQTT 5.0, return code 3 in MQTT 3.1.1, Session Present 0 in
     /// both. A capacity refusal keeps 0x97 and any other lifecycle
-    /// rejection 0x80; MQTT 3.1.1 has only return code 3 for them all.
+    /// rejection 0x80; MQTT 3.1.1 has only return code 3 for them all. It has
+    /// a code of its own for credentials (0x86, 0x87).
     #[test]
     fn a_fenced_open_is_refused_as_server_unavailable_in_both_versions() {
-        for (reason, legacy) in [(0x88, 3), (0x97, 3), (0x80, 3)] {
+        for (reason, legacy) in [(0x88, 3), (0x97, 3), (0x80, 3), (0x86, 4), (0x87, 5)] {
             assert_eq!(
                 session_refusal_for(Version::V5, reason).unwrap(),
                 [0x20, 3, 0, reason, 0],
