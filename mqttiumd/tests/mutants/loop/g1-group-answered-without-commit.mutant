@@ -17,7 +17,7 @@ diff --git a/mqttiumd/crates/mqttiumd-store-volatile/src/log.rs b/mqttiumd/crate
 +        // MUTANT G1: the frame of the group is not written and its members are
 +        // answered as if it had been.
 +        self.encode_buf.clear();
-+        let prev_len = self.wal_len;
++        let prev_len = self.log.len();
          let mut any_wrote = false;
          let mut logged = to_log.iter().peekable();
          let mut ruled = ruled.into_iter().peekable();
