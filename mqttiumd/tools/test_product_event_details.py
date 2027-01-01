@@ -254,7 +254,10 @@ def emitted_command_kinds() -> set[str]:
     events = source(RUNTIME / "events.rs")
     names = returned_names(events, "impl CommandKind", "pub const fn name(self)")
     for path in runtime_sources():
-        names |= set(re.findall(r'"command_kind"\s*:\s*"([A-Za-z0-9]+)"', source(path)))
+        text = source(path)
+        names |= set(re.findall(r'"command_kind"\s*:\s*"([A-Za-z0-9]+)"', text))
+        # `Sink::submitted` writes the record with the kind that it is given.
+        names |= set(re.findall(r'\.submitted\(\s*\w+,\s*"([A-Za-z0-9]+)"', text))
     return names
 
 
