@@ -47,7 +47,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, LogicalOwnerId, OperationId, OperationSeq, OutboundPacketId,
     PayloadId, PublicationId, PublicationSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
-use mqttiumd_contract::message_expiry::{ExpireDelivery, ExpiryState, MessageTime};
+use mqttiumd_contract::message_expiry::{ExpireDelivery, ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
@@ -279,7 +279,10 @@ pub struct VolatileStore {
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, OriginWitness>,
     pub(crate) open_receipts: OpenReceipts,
-    pub(crate) expiring_publications: usize,
+    /// The messages that may expire, by the instant at which they do. One that
+    /// has expired leaves once a sweep has visited all of its copies: those left
+    /// are claimed, and it is given no other.
+    expiring: BTreeSet<(u64, PublicationId)>,
     /// Monotonic identity high-water mark for the single active scope when
     /// created cleanly; any strictly larger `(pub_seq, payload_seq)` in this
     /// scope is guaranteed unused across publications, payloads, obligations,
@@ -373,6 +376,11 @@ fn text_of(routes: &OrderedMap<SharedBytes, RouteTargets>, filter: &[u8]) -> Sha
     }
 }
 
+/// The place of the message `id` among those that may expire, if it is one.
+fn expires(id: PublicationId, expiry: Option<MessageExpiry>) -> Option<(u64, PublicationId)> {
+    Some((expiry?.expires_at()?, id))
+}
+
 impl VolatileStore {
     #[inline]
     fn is_strictly_fresh_in_hot_scope(
@@ -451,19 +459,38 @@ impl VolatileStore {
         (self.accounts, self.limits)
     }
 
-    /// Whether any publication in memory carries a message expiry interval or
-    /// the store still requires full validation scans.
+    /// Whether a sweep may have something to remove, now or later, or the store
+    /// still requires full validation scans.
     #[inline]
     #[must_use]
     pub fn has_expiring_publications(&self) -> bool {
-        self.expiring_publications != 0 || !self.validated
+        !self.expiring.is_empty() || !self.validated
+    }
+
+    /// Where the page of a sweep starts that visits the first message expired at
+    /// `now`, if there is one: nothing else is to be swept.
+    pub fn first_expired(&mut self, now: MessageTime) -> Option<ExpiryCursor> {
+        loop {
+            let &(at, id) = self.expiring.first()?;
+            if at > now.logical {
+                return None;
+            }
+            // One that a replay alone still owes is as if it had left.
+            if self.is_only_kept(id) {
+                self.expiring.pop_first();
+                continue;
+            }
+            let before = PublicationSeq::new(id.sequence().get().checked_sub(1)?);
+            let before = PublicationId::new(id.incarnation(), id.epoch(), id.owner(), before);
+            return Some(ExpiryCursor::AfterPublication(before));
+        }
     }
 
     #[inline]
     fn insert_message(&mut self, id: PublicationId, message: Message) {
         let rest = message.rest().expect("a new message is in memory");
         self.note_identities(id, rest.payload(id));
-        self.expiring_publications += usize::from(message.expiry().is_some());
+        self.expiring.extend(expires(id, message.expiry()));
         self.publication_order.insert(id);
         self.messages.change(&id).insert(id, message);
     }
@@ -534,7 +561,7 @@ impl VolatileStore {
             hot_witness: None,
             witnesses: BTreeMap::new(),
             open_receipts: OpenReceipts::default(),
-            expiring_publications: 0,
+            expiring: BTreeSet::new(),
             hot_scope_clean: true,
             hot_scope: None,
             hot_max_pub_seq: 0,
@@ -783,7 +810,7 @@ impl VolatileStore {
         let mut messages = Messages::new();
         let mut claims = Claims::new();
         let mut publication_order = PublicationOrder::default();
-        let mut expiring_publications = 0usize;
+        let mut expiring = BTreeSet::new();
         publications(&mut |id, row, content| {
             let mut rest = Rest::of(id, row);
             let (number, length) = match (content, row.retain) {
@@ -806,7 +833,7 @@ impl VolatileStore {
             if kept == Contents::OnFile {
                 message.leave_memory(id, row.retained_version.is_none(), &mut claims);
             }
-            expiring_publications += usize::from(row.expiry.is_some());
+            expiring.extend(expires(id, row.expiry));
             publication_order.insert(id);
             messages.insert(id, message);
             Ok(())
@@ -977,7 +1004,7 @@ impl VolatileStore {
             hot_witness: None,
             witnesses,
             open_receipts,
-            expiring_publications,
+            expiring,
             hot_scope_clean: false,
             hot_scope: None,
             hot_max_pub_seq: 0,
@@ -1369,11 +1396,20 @@ impl VolatileStore {
         }
     }
 
+    /// A sweep visited all the copies of these messages, which have expired.
+    fn forget_swept(&mut self, visited: &[Option<(u64, PublicationId)>]) {
+        for swept in visited.iter().flatten() {
+            self.expiring.remove(swept);
+        }
+    }
+
     /// The message `id`, which nothing refers to any more, leaves.
     #[inline]
     fn forget_message(&mut self, id: PublicationId) {
         let message = self.messages.get(&id).expect("just read");
-        self.expiring_publications -= usize::from(message.expiry().is_some());
+        if let Some(expires) = expires(id, message.expiry()) {
+            self.expiring.remove(&expires);
+        }
         self.publication_order.remove(id);
         self.messages.change(&id).remove(&id);
     }
@@ -3294,7 +3330,8 @@ impl DurableStore for VolatileStore {
         // Preflight all mutations before touching `self`.
         let mut retained_topics_to_release: Vec<SharedBytes> = Vec::new();
         let mut room = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
-        for id in following.by_ref().take(limit as usize) {
+        let mut visited = [None; MESSAGE_EXPIRY_SWEEP_PUBLICATIONS as usize];
+        for (id, visited) in following.by_ref().take(limit as usize).zip(&mut visited) {
             result.next = Some(ExpiryCursor::AfterPublication(id));
             let message = self.messages.get(&id).ok_or(ReadError::InvalidData)?;
             // The copies of a message that has not expired are not read.
@@ -3338,6 +3375,7 @@ impl DurableStore for VolatileStore {
                 result.next = last.map(ExpiryCursor::WithinPublication);
                 break;
             }
+            *visited = expires(id, message.expiry());
             // The retained value goes with the last copies.
             if self.is_retained(id)
                 && let Some(topic) = message.topic()
@@ -3357,9 +3395,11 @@ impl DurableStore for VolatileStore {
         result.more = result.next.is_some();
         drop(following);
         if result.removed.is_empty() && result.retained_removed == 0 {
+            self.forget_swept(&visited);
             return Ok(result);
         }
         let next_rev = self.next_revision().map_err(|_| ReadError::Unavailable)?;
+        self.forget_swept(&visited);
         for topic in retained_topics_to_release {
             self.release_retained_in_place(&topic, false);
         }

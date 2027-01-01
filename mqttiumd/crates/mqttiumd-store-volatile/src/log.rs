@@ -1070,6 +1070,11 @@ impl LogStore {
         &self.store
     }
 
+    /// `VolatileStore::first_expired`.
+    pub fn first_expired(&mut self, now: MessageTime) -> Option<ExpiryCursor> {
+        self.store.first_expired(now)
+    }
+
     /// Checkpoints the full state into the SQLite
     /// database at `<path>` and leaves `<path>.mlog` an empty log rooted at
     /// its revision: completes a rotation in progress, then saves what was

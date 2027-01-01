@@ -245,7 +245,9 @@ impl Service {
         }
     }
 
-    /// Removes a page of the messages whose expiry has passed at `now`.
+    /// Removes a page of the messages whose expiry has passed at `now`. The store
+    /// says where the first of them stands: the messages that have not expired
+    /// may be many, and a sweep does not read them.
     fn expire_messages(
         &mut self,
         now: MessageTime,
@@ -270,11 +272,24 @@ impl Service {
                 }
             })));
         }
-        let result = self.store.expire_messages(now, after, limit);
+        let from = match after {
+            Some(ExpiryCursor::WithinPublication(_)) => after,
+            _ => self.store.first_expired(now),
+        };
+        let result = match from {
+            Some(_) => self.store.expire_messages(now, from, limit),
+            None => Ok(mqttiumd_store_api::MessageExpirySweep::default()),
+        };
         #[cfg(feature = "test-hooks")]
         self.store.set_write_hook(None);
         let sweep = match result {
-            Ok(sweep) => sweep,
+            Ok(mut sweep) => {
+                if !matches!(sweep.next, Some(ExpiryCursor::WithinPublication(_))) {
+                    sweep.next = self.store.first_expired(now);
+                    sweep.more = sweep.next.is_some();
+                }
+                sweep
+            }
             Err(ReadError::Unavailable) => {
                 return ControlResponse::MessageExpiryDeferred { now, after };
             }

@@ -36,6 +36,14 @@ impl StoreBackend {
         }
     }
 
+    /// `VolatileStore::first_expired`.
+    pub(super) fn first_expired(&mut self, now: MessageTime) -> Option<ExpiryCursor> {
+        match self {
+            Self::Log(s) => s.first_expired(now),
+            Self::Volatile { handle, .. } => handle.first_expired(now),
+        }
+    }
+
     /// The messages that `usage` counts, from memory.
     #[inline]
     pub(super) fn held(&self) -> Result<Accounts, ReadError> {

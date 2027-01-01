@@ -7880,6 +7880,47 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
     });
 }
 
+/// A sweep reads the messages that have expired: the broker holds thousands that
+/// have not, and sweeps ten times a second.
+#[test]
+fn a_sweep_asks_no_page_for_the_messages_that_have_not_expired() {
+    use crate::session_time::testing::FakeClock;
+    let sample = |tick| SessionClockReading {
+        domain: [78; 32],
+        tick,
+        civil: 0,
+    };
+    let clock = Arc::new(FakeClock::new(sample(100)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (publisher, mut sender) = peer(runtime);
+        runtime
+            .connect(publisher, connect_packet(b"expiry-retained-source"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut sender).0, 0x20);
+        // Retained messages, the last but one of which expires after a second.
+        for id in 1..=10 {
+            let seconds = if id == 9 { 1 } else { 30 };
+            let message = vec![0, 1, b'a' + id, 0, id, 5, 2, 0, 0, 0, seconds, b'v'];
+            runtime.packet(publisher, 0x33, message).unwrap();
+            until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+            assert_eq!(read_frame(&mut sender).0, 0x40);
+        }
+        for (now, expected) in [(100, 0), (1_000_000_100, 1), (1_000_000_101, 0)] {
+            clock.set(sample(now));
+            runtime.message_sweep.last = Instant::now() - Duration::from_millis(101);
+            runtime.expire_messages().unwrap();
+            let response = next_control_reply(runtime);
+            let ControlResponse::MessageExpiry { result, .. } = &response else {
+                panic!("the answer of a sweep");
+            };
+            let sweep = result.as_ref().unwrap();
+            assert_eq!((sweep.retained_removed, sweep.next), (expected, None));
+            runtime.apply_control_response(response).unwrap();
+        }
+    });
+}
+
 #[test]
 fn a_stopped_clock_cannot_reuse_a_completed_message_expiry_header() {
     use crate::session_time::testing::FakeClock;

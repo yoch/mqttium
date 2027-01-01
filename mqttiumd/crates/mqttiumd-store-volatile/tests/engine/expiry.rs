@@ -27,14 +27,22 @@ fn expiring(twin: &Twin, sequence: u64, targets: &[SessionId], seconds: u32) -> 
     kept(&message, lifetime(seconds))
 }
 
-/// How many messages can expire. The log stores say whether there is one.
-fn can_expire(twin: &Twin) -> usize {
+/// How many messages have a lifetime, and whether the log stores say that a
+/// sweep may have something to take.
+fn lifetimes(twin: &Twin) -> (usize, bool) {
     let state = twin.state();
     let publications = state.publications.values();
     let count = publications.filter(|p| p.expiry.is_some()).count();
-    for log in [&twin.grouped.store, &twin.sequential.store] {
-        assert_eq!(log.store().has_expiring_publications(), count != 0);
-    }
+    let [one, other] =
+        [&twin.grouped, &twin.sequential].map(|log| log.store.store().has_expiring_publications());
+    assert_eq!(one, other);
+    (count, one)
+}
+
+/// How many messages can expire, none of which a sweep has visited.
+fn can_expire(twin: &Twin) -> usize {
+    let (count, to_sweep) = lifetimes(twin);
+    assert_eq!(to_sweep, count != 0);
     count
 }
 
@@ -94,9 +102,9 @@ fn a_store_says_whether_something_can_expire() {
         let message = expiring(&twin, 2, &[b], 1);
         assert!(twin.apply(&message).committed_now());
         assert_eq!(can_expire(&twin), 1);
-        // Its exchange still holds the message.
+        // Its exchange still holds the message, which no sweep visits again.
         assert_eq!(sweep(&mut twin, 1), Ok((1, 1)));
-        assert_eq!(can_expire(&twin), 1);
+        assert_eq!(lifetimes(&twin), (1, false));
         let release = twin.model.release(3, 2, 2);
         assert!(twin.apply(&release).committed_now());
         assert_eq!(can_expire(&twin), 0);
@@ -146,7 +154,8 @@ fn a_replayed_copy_has_the_lifetime_of_its_value() {
         let mut twin = twin.reopen();
         assert_eq!(can_expire(&twin), 2);
         assert_eq!(sweep(&mut twin, 10), Ok((1, 1)));
-        assert_eq!(can_expire(&twin), 1, "what the publisher did not release");
+        let left = lifetimes(&twin);
+        assert_eq!(left, (1, false), "what the publisher did not release");
         let release = twin.model.release(3, 1, 1);
         assert!(twin.apply(&release).committed_now());
         assert_eq!(can_expire(&twin), 0);

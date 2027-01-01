@@ -56,6 +56,17 @@
   to it, no longer has its Will published for that. The write that failed ended the
   connection before the DISCONNECT, already there, was read. Behind more than 32
   packets of the client that the broker has not taken yet, it is still not read.
+- A client with a kept session that left while the broker held more than a few stored
+  messages at QoS 0 for it could stop the whole broker. It took stored writes that
+  had no answer yet at that moment.
+- **Messages with a Message Expiry Interval no longer cost anything while they wait.**
+  With many of them held for clients that do not acknowledge, or retained, the broker
+  read them all again, ten times a second or at each message of any client: 18,000
+  retained ones took half of a core at rest, and 40,000 copies sent to 400 clients a
+  whole core, with answers a thousand times slower for everybody. It now looks only at
+  those whose time has come.
+- A client that leaves with thousands of shared subscriptions to one filter no longer
+  holds the others up: 129 ms for 9,900 of them, now 19 ms.
 
 ## 0.1.0
 

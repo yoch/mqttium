@@ -550,6 +550,67 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
     );
 }
 
+/// A sweep that starts each page where the store says that the first expired
+/// message stands, with commands between its pages, leaves what a walk of every
+/// message leaves, and ends.
+#[test]
+fn a_sweep_from_the_first_expired_removes_what_a_walk_of_all_removes() {
+    let mut random = Random(0x6a09_e667_f3bc_c908);
+    let (mut removed, mut claimed) = (0, 0);
+    for _ in 0..300 {
+        let mut world = drawn(&mut random);
+        let mut run = Run::new();
+        for now in [0, NOW.logical / 2, NOW.logical] {
+            let now = MessageTime { logical: now };
+            let mut pages = 0;
+            while let Some(from) = world.store.first_expired(now) {
+                let page = world.store.expire_messages(now, Some(from), 4).unwrap();
+                removed += page.removed.len();
+                pages += 1;
+                assert!(pages < 1_000, "the sweep goes round at {from:?}");
+                check_order(&world.store);
+                if pages < 20 {
+                    run.step(&mut world, &mut random);
+                }
+            }
+        }
+        let (waiting, retained, sent, _) = sweep_by_definition(&world.store, None, usize::MAX);
+        assert_eq!((waiting, retained), (vec![], 0));
+        claimed += sent;
+    }
+    assert!(
+        removed > 500 && claimed > 500,
+        "{removed} deliveries, {claimed} claimed"
+    );
+}
+
+/// What has not expired is not visited, nor what a sweep has visited.
+#[test]
+fn a_sweep_of_a_large_state_reads_what_has_expired() {
+    let (world, mut state) = world();
+    let id = |sequence| mqttiumd_lab::store::conformance::publication_id(world.epoch, sequence);
+    for sequence in 1..=50_000 {
+        hold(&mut state, id(sequence), &[0], world.c);
+        let interval = if sequence % 10_000 == 0 { 1 } else { 1_000 };
+        state.publications.get_mut(&id(sequence)).unwrap().expiry = Some(MessageExpiry {
+            interval,
+            ..expiry(1)
+        });
+    }
+    let mut store = VolatileStore::reopen(state);
+    for sequence in (10_000..=50_000).step_by(10_000) {
+        let (walked, page) = steps(|| {
+            let from = store.first_expired(NOW);
+            assert_eq!(from, Some(ExpiryCursor::AfterPublication(id(sequence - 1))));
+            store.expire_messages(NOW, from, 4).unwrap()
+        });
+        assert_eq!(page.removed.len(), 1);
+        assert!(walked <= 16, "{walked} steps");
+    }
+    assert_eq!(store.first_expired(NOW), None);
+    assert!(store.has_expiring_publications());
+}
+
 /// `deliveries` live deliveries, four to a publication, all expired.
 fn large(deliveries: u64) -> VolatileStore {
     let (world, mut state) = world();
