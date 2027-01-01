@@ -1664,7 +1664,12 @@ impl<F: Framing> Task<F> {
         self.core.say_left(&mut scratch.left);
         // A frame in progress stays visible to the terminal facts.
         self.machine.output = output;
-        written?;
+        if let Err(code) = written {
+            // What the client sent before counts, its DISCONNECT above all.
+            self.machine.read_owed = true;
+            let _ = self.input_turn(scratch);
+            return Err(code);
+        }
         let in_progress = match &self.machine.output {
             Some(encoded) if !self.framing.writes_own() => encoded.frame_count(),
             _ => 0,
@@ -5212,6 +5217,35 @@ pub(super) mod tests {
         let (reason, took, _) = ended(&pool, &connection, started, 0);
         assert_eq!(reason, Some("tls_read_io"));
         assert!(took < Duration::from_secs(1), "ended after {took:?}");
+    }
+
+    /// A client says goodbye and leaves without reading what it was sent: the
+    /// next write fails, and the goodbye is read all the same.
+    #[test]
+    fn what_a_client_sent_before_a_write_failed_is_read() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let (release, _other) = hold_reactor(&pool);
+        client.sock.set_nodelay(true).unwrap();
+        client.write_all(&[0xe0, 0]).unwrap();
+        client.flush().unwrap();
+        socket2::SockRef::from(&client.sock)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        std::thread::sleep(Duration::from_millis(50));
+        connection.try_send_outgoing(pingresp()).unwrap();
+        let started = Instant::now();
+        release.send(()).unwrap();
+        let (reason, ..) = ended(&pool, &connection, started, 0);
+        assert_eq!(reason, Some("tls_write_io"));
+        let mut lane = std::collections::VecDeque::new();
+        let _ = connection.drain_incoming(&mut lane, INPUT_SLOTS);
+        assert!(
+            matches!(lane.pop_front(), Some(Incoming::Packet { first: 0xe0, .. })),
+            "the goodbye is lost"
+        );
     }
 
     /// The core knows when a transport leaves its input unread, the lane

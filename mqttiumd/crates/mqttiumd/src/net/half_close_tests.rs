@@ -114,6 +114,22 @@ fn receipt(connection: &Connection) -> String {
     }
 }
 
+/// A client says goodbye and leaves without reading what it was sent: the next
+/// write fails, and no readiness told of the goodbye. It is read all the same.
+#[test]
+fn what_a_client_sent_before_a_write_failed_is_read() {
+    let (connection, mut task, mut peer) = manual();
+    peer.write_all(&[0xe0, 0]).unwrap();
+    socket2::SockRef::from(&peer)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(peer);
+    std::thread::sleep(Duration::from_millis(50));
+    (connection.try_send_outgoing(disconnect(0x82, correlation(1)))).unwrap();
+    assert_eq!(run(&mut task, 8), Err("write_io"));
+    assert_eq!(next(&connection), "Packet 0xe0");
+}
+
 /// Holds the next socket read of `connection`: returns the receiver that
 /// hears the read reached and the sender that releases it.
 fn hold_next_read(

@@ -526,6 +526,9 @@ impl<F: Framing> Task<F> {
                         .core
                         .flush_reports(&mut scratch.reports_batch, &mut self.stalled);
                 }
+                // What the client sent before counts, its DISCONNECT above all.
+                self.read_owed = true;
+                let _ = self.input_turn(scratch);
                 return Err(code);
             }
         }

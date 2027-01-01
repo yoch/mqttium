@@ -52,6 +52,9 @@
   some sizes, above 33 KB in one burst, or when it ended the connection right behind
   them, the broker closed it without a reason, its last messages unread, and published
   its Will. No other client was touched.
+- A client that says DISCONNECT and closes at once, while messages are on their way
+  to it, no longer has its Will published for that. The write that failed ended the
+  connection before the DISCONNECT, already there, was read.
 
 ## 0.1.0
 
