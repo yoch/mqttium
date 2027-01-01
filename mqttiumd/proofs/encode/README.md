@@ -75,7 +75,7 @@ PUBLISH encoding (`encode_publication*`, `publication_lengths`,
    error-code filtering with `0x83` fallback, `Session Present == 0` on every
    refusal CONNACK in both versions, MQTT 3.1.1 `1..=5` mapping before
    CONNACK and `None` after CONNACK, and `session_refusal_for` admitting only
-   the 7 documented CONNACK refusal codes.
+   the 8 documented CONNACK refusal codes.
 7. **`acknowledgement_decode_exact`** (`acknowledgement`, `unwind(2)`):
    Exhaustive over both versions, all 256 `first: u8` bytes, and arbitrary
    `0..=4`-byte bodies, proves exact agreement with MQTT 3.1.1 / 5.0

@@ -1698,9 +1698,9 @@ mod harnesses {
             }
         }
 
-        // 3. `session_refusal_for`: admits only the 7 documented CONNACK codes.
+        // 3. `session_refusal_for`: admits only the 8 documented CONNACK codes.
         let allowed_session_refusal =
-            matches!(raw_reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x88 | 0x89 | 0x97);
+            matches!(raw_reason, 0x80 | 0x82 | 0x83 | 0x86..=0x89 | 0x97);
         let sess_res = session_refusal_for(version, raw_reason);
         if !allowed_session_refusal {
             let Err(err) = sess_res else {
@@ -1738,7 +1738,11 @@ mod harnesses {
                     "E6q: V5 session refusal exact"
                 );
             } else {
-                let exp_legacy = if raw_reason == 0x87 { 5 } else { 3 };
+                let exp_legacy = match raw_reason {
+                    0x86 => 4,
+                    0x87 => 5,
+                    _ => 3,
+                };
                 assert!(
                     code == exp_legacy && sess_len == 4,
                     "E6r: V3.1.1 session refusal exact"
