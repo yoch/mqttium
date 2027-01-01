@@ -1943,8 +1943,9 @@ fn the_attempt_that_judges_spares_a_client_that_takes_bytes() {
 }
 
 /// A client that reads nothing and ends its input is closed at the short
-/// limit though the transport reads nothing of it: the poll tells the
-/// end of the input, not a read. Before that end it is not closed.
+/// limit though the transport reads nothing of it until then: the poll tells
+/// the end of the input, not a read. Before that end it is not closed. What
+/// it sent is read once the write has failed.
 #[test]
 fn an_input_that_ends_unread_shortens_the_write() {
     let (server, mut peer) = socket_pair();
@@ -1967,7 +1968,7 @@ fn an_input_that_ends_unread_shortens_the_write() {
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(connection.terminal_reason(), Some("write_timeout"));
-    assert!(!connection.input_ended(), "set-up: the input was read");
+    assert!(connection.input_ended(), "what came before is read");
 }
 
 /// Before an attempt only cancellation and the first byte's message
